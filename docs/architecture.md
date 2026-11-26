@@ -58,7 +58,8 @@ Pillars are singletons. Modules in higher layers call into them via macros
 | `scaling` | `scaling` | `ScalingPressure` - KEDA external-scaler signal (0.0-100.0) |
 | `governor` | `governor` | `UnifiedPressure` self-regulation gate - latches a hard memory signal with weighted soft signals under hysteresis, driving inbound backpressure |
 | `concurrency` | `concurrency` | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` - fire-and-forget, timer, command-queue primitives |
-| `strmatch` | `strmatch` | 4-tier string matcher: `Byte`, `Literal`, `LiteralSet`, `Regex` |
+| `strmatch` | `strmatch` | grippo's string matcher, re-exported: `Byte`, `Literal`, `LiteralSet`, `Regex` |
+| `parse` | `parse` | grippo's layered parse driver, re-exported, with `ParseConfig` from the cascade and `PARSERS` by name |
 | `expression` | `expression` | [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) evaluator (used by transport filters) |
 
 ### L3 - Transport and I/O

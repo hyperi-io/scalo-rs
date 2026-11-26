@@ -30,7 +30,7 @@ features = [
     "metrics-core", "metrics-process", "metrics", "service-metrics",
     "otel", "otel-metrics", "otel-tracing",
     "runtime", "shutdown", "health",
-    "concurrency", "strmatch", "memory", "scaling",
+    "concurrency", "strmatch", "parse", "memory", "scaling",
     "io", "spool", "tiered-sink",
     "worker-pool", "worker-batch", "worker", "worker-msgpack",
     "cli", "cli-service", "bench-memory",
@@ -59,16 +59,18 @@ runtime = ["dirs"]
 config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
 
 yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json"]
-logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc"]
+logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "grippo?/tracing"]
 
 # docs/api/concurrency.md
 concurrency = ["tokio", "tokio-util", "tracing", "metrics-core"]
-strmatch = ["regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr", "tracing", "metrics-core"]
+# grippo's matcher and parse driver, re-exported: docs/pipeline/strmatch.md, docs/pipeline/parse.md
+strmatch = ["dep:grippo", "grippo/strmatch"]
+parse = ["strmatch", "grippo/parse", "serde_json"]
 
 # Tiers, and why `metrics` pulls the OTLP exporters: docs/core-pillars/metrics.md#feature-tiers.
 metrics-core = ["dep:metrics", "tracing"]
 metrics-process = ["metrics-core", "sysinfo", "dep:windows"]
-metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing"]
+metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing", "grippo?/metrics"]
 
 # `metrics` enables `otel-metrics`, never the reverse: the other direction is a cargo feature cycle.
 otel = ["dep:opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "dep:opentelemetry-resource-detectors", "tracing", "tracing-opentelemetry", "serde_json"]
@@ -156,7 +158,7 @@ deployment-test-support = ["deployment", "dotenvy", "dep:tempfile"]
 testcontainers = ["transport-kafka-test-support", "transport-proxy-test-support"]
 
 # docs/reflectable-config-shape.md
-config-schema = ["dep:schemars", "serde_json", "deployment"]
+config-schema = ["dep:schemars", "serde_json", "deployment", "grippo?/schemars"]
 
 version-check = ["reqwest", "tokio", "serde_json", "tracing", "dep:jiff", "dirs", "dep:uuid", "tls"]
 
@@ -209,7 +211,7 @@ wasm-oci = ["wasm", "dep:oci-client", "dep:futures-util"]
 # Can leak secrets: not in `full`, off in every shipping build.
 dangerous-diagnostics = []
 
-full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "tls", "geoip-download", "auth"]
+full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "parse", "tls", "geoip-download", "auth"]
 
 [dependencies]
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
@@ -338,10 +340,10 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 wide = { version = ">=1.7.1, <2", optional = true }
 
 regex = { version = ">=1.13.2, <2", optional = true }
-regex-automata = { version = ">=0.4.19, <0.5", optional = true }
-regex-syntax = { version = ">=0.8.12, <0.9", optional = true }
-aho-corasick = { version = ">=1.1.5, <2", optional = true }
 memchr = { version = ">=2.8.3, <3", optional = true }
+
+# The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
+grippo = { version = ">=0.1.0, <0.2", default-features = false, optional = true }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 tempfile = { version = ">=3.27.0, <4", optional = true }
