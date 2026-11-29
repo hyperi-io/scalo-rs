@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.49](https://github.com/hyperi-io/scalo-rs/compare/v2.14.48...v2.14.49) (2026-11-29)
+
+### Bug Fixes
+
+* **deployment:** suggest values for open fields ([28f200b](https://github.com/hyperi-io/scalo-rs/commit/28f200bcccc9c916d96397683382bdb19f0b41ec))
+
 ## [2.14.48](https://github.com/hyperi-io/scalo-rs/compare/v2.14.47...v2.14.48) (2026-11-28)
 
 ### Bug Fixes
