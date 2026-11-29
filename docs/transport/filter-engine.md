@@ -109,6 +109,11 @@ See [src/transport/filter/classify.rs](../../src/transport/filter/classify.rs).
   counts once: the screen counts only the `dlq` match it takes out. Its
   filters are still evaluated twice when the sender has a `dlq` rule, once by
   the screen and once by the send, a known cost of screening.
+- Every rule run against a record counts in
+  `transport_filter_evaluations_total`, labelled `direction` and `tier`
+  (`1`, `2`, `3`). A record counts each rule up to its first match, and a
+  screened record counts its rules twice, as above. A MsgPack record runs no
+  rules and counts none.
 - `dlq` action produces a `FilteredDlqEntry` returned **inline** in
   `recv()`'s `WorkBatch.dlq_entries` (alongside the passing
   `WorkBatch.records`) -- the transport does **not** route to a DLQ

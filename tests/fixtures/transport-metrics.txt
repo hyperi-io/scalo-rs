@@ -29,6 +29,7 @@ counter transport_dropped_total transport="syslog" reason="kernel"
 counter transport_dropped_total transport="syslog" reason=<reason>
 counter transport_filter_cel_eval_errors_total
 counter transport_filter_cel_payload_skip_total
+counter transport_filter_evaluations_total direction=<dir> tier=<tier>
 counter transport_filter_msgpack_bypass_total direction=<direction.to_string()>
 counter transport_filtered_total direction=<dir> action=<act>
 counter transport_message_too_large_total transport="file"

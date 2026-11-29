@@ -457,11 +457,18 @@ fn tls(registry: &MetricRegistry) {
 fn transport_filter(registry: &MetricRegistry) {
     registry.describe(
         "platform",
-        &[Series::counter(
-            "transport_filtered_total",
-            "Records the transport filter dropped or sent to the DLQ, by direction and action",
-        )
-        .labels(&["direction", "action"])],
+        &[
+            Series::counter(
+                "transport_filtered_total",
+                "Records the transport filter dropped or sent to the DLQ, by direction and action",
+            )
+            .labels(&["direction", "action"]),
+            Series::counter(
+                "transport_filter_evaluations_total",
+                "Filter rules run against records, by direction and tier",
+            )
+            .labels(&["direction", "tier"]),
+        ],
     );
     #[cfg(feature = "metrics")]
     registry.describe(

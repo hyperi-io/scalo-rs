@@ -44,7 +44,7 @@ pub use config::{
 };
 
 use compiled::CompiledFilter;
-use metrics::FilterMetrics;
+use metrics::{FilterMetrics, Tally};
 
 use crate::transport::error::TransportError;
 use crate::transport::types::{BlockOutcome, SendResult};
@@ -282,10 +282,11 @@ impl TransportFilterEngine {
         let mut dlq_entries: Vec<FilteredDlqEntry> = Vec::new();
         let mut filtered_tokens: Vec<K> = Vec::new();
         let mut drop_count: u64 = 0;
+        let mut tally = Tally::default();
 
         for msg in messages {
             let payload = get_payload(&msg);
-            match self.apply_inbound(payload) {
+            match self.apply_tallied(payload, &self.filters_in, FilterDirection::In, &mut tally) {
                 FilterDisposition::Pass => passing.push(msg),
                 FilterDisposition::Drop => {
                     // Intentionally discarded, but it WAS handled: keep its ack
@@ -307,6 +308,7 @@ impl TransportFilterEngine {
                 }
             }
         }
+        self.metrics.count_evaluations(FilterDirection::In, &tally);
 
         FilteredBatch {
             messages: passing,
@@ -331,13 +333,15 @@ impl TransportFilterEngine {
             return false;
         }
         let msgpack = is_likely_msgpack(payload);
+        let mut tally = Tally::default();
         let (matched, misses) = compiled::holding_misses(|| {
             if msgpack {
                 unreadable_action(&self.filters_out)
             } else {
-                first_match(payload, &self.filters_out)
+                first_match(payload, &self.filters_out, &mut tally)
             }
         });
+        self.metrics.count_evaluations(FilterDirection::Out, &tally);
         let dead_lettered = matched == Some(FilterAction::Dlq);
         if dead_lettered {
             if msgpack {
@@ -362,10 +366,18 @@ impl TransportFilterEngine {
     #[inline]
     #[must_use]
     pub fn outbound_one(&self, payload: &[u8]) -> Option<SendResult> {
+        let mut tally = Tally::default();
+        let settled = self.outbound_tallied(payload, &mut tally);
+        self.metrics.count_evaluations(FilterDirection::Out, &tally);
+        settled
+    }
+
+    /// [`Self::outbound_one`], adding its rule evaluations to `tally`.
+    fn outbound_tallied(&self, payload: &[u8], tally: &mut Tally) -> Option<SendResult> {
         if !self.has_outbound_filters() {
             return None;
         }
-        match self.apply_outbound(payload) {
+        match self.apply_tallied(payload, &self.filters_out, FilterDirection::Out, tally) {
             FilterDisposition::Pass => None,
             FilterDisposition::Drop => Some(SendResult::Ok),
             FilterDisposition::Dlq => Some(SendResult::FilteredDlq),
@@ -385,16 +397,20 @@ impl TransportFilterEngine {
             return (items.into_iter().collect(), SendResult::Ok);
         }
         let mut outcome = BlockOutcome::default();
+        let mut tally = Tally::default();
         let kept: Vec<T> = items
             .into_iter()
-            .filter(|item| match self.outbound_one(payload(item)) {
-                None => true,
-                Some(settled) => {
-                    let _ = outcome.add(settled);
-                    false
-                }
-            })
+            .filter(
+                |item| match self.outbound_tallied(payload(item), &mut tally) {
+                    None => true,
+                    Some(settled) => {
+                        let _ = outcome.add(settled);
+                        false
+                    }
+                },
+            )
             .collect();
+        self.metrics.count_evaluations(FilterDirection::Out, &tally);
         (kept, outcome.finish())
     }
 
@@ -403,6 +419,20 @@ impl TransportFilterEngine {
         payload: &[u8],
         filters: &[CompiledFilter],
         direction: FilterDirection,
+    ) -> FilterDisposition {
+        let mut tally = Tally::default();
+        let disposition = self.apply_tallied(payload, filters, direction, &mut tally);
+        self.metrics.count_evaluations(direction, &tally);
+        disposition
+    }
+
+    /// [`Self::apply_filters`], adding its rule evaluations to `tally`.
+    fn apply_tallied(
+        &self,
+        payload: &[u8],
+        filters: &[CompiledFilter],
+        direction: FilterDirection,
+        tally: &mut Tally,
     ) -> FilterDisposition {
         if filters.is_empty() {
             return FilterDisposition::Pass;
@@ -414,7 +444,7 @@ impl TransportFilterEngine {
             count_msgpack_bypass(direction);
             unreadable_action(filters)
         } else {
-            first_match(payload, filters)
+            first_match(payload, filters, tally)
         };
 
         match matched {
@@ -475,9 +505,17 @@ impl TransportFilterEngine {
     }
 }
 
-/// The action of the first of `filters` that `payload` matches, uncounted.
-fn first_match(payload: &[u8], filters: &[CompiledFilter]) -> Option<FilterAction> {
-    filters.iter().find_map(|filter| filter.evaluate(payload))
+/// The action of the first of `filters` that `payload` matches. Each rule it
+/// runs is added to `tally`, and nothing else is counted.
+fn first_match(
+    payload: &[u8],
+    filters: &[CompiledFilter],
+    tally: &mut Tally,
+) -> Option<FilterAction> {
+    filters.iter().find_map(|filter| {
+        tally[filter.tier() as usize] += 1;
+        filter.evaluate(payload)
+    })
 }
 
 /// The action of the first of `filters` that takes a payload no filter can read.
@@ -552,6 +590,120 @@ mod tests {
         assert_eq!(
             engine.apply_inbound(br#"{"any":"thing"}"#),
             FilterDisposition::Pass
+        );
+    }
+
+    /// Counts each `transport_filter_evaluations_total` series it is handed.
+    #[derive(Default)]
+    struct EvalCapture(
+        std::sync::Mutex<
+            std::collections::BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        >,
+    );
+
+    impl EvalCapture {
+        fn totals(&self) -> Vec<(String, u64)> {
+            let series = self.0.lock().unwrap();
+            series
+                .iter()
+                .map(|(k, v)| (k.clone(), v.load(std::sync::atomic::Ordering::Relaxed)))
+                .filter(|(_, n)| *n > 0)
+                .collect()
+        }
+    }
+
+    impl ::metrics::Recorder for EvalCapture {
+        fn describe_counter(
+            &self,
+            _: ::metrics::KeyName,
+            _: Option<::metrics::Unit>,
+            _: ::metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: ::metrics::KeyName,
+            _: Option<::metrics::Unit>,
+            _: ::metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: ::metrics::KeyName,
+            _: Option<::metrics::Unit>,
+            _: ::metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &::metrics::Key,
+            _: &::metrics::Metadata<'_>,
+        ) -> ::metrics::Counter {
+            if key.name() != "transport_filter_evaluations_total" {
+                return ::metrics::Counter::noop();
+            }
+            let labels: Vec<String> = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect();
+            let cell = self
+                .0
+                .lock()
+                .unwrap()
+                .entry(labels.join(","))
+                .or_default()
+                .clone();
+            ::metrics::Counter::from_arc(cell)
+        }
+        fn register_gauge(
+            &self,
+            _: &::metrics::Key,
+            _: &::metrics::Metadata<'_>,
+        ) -> ::metrics::Gauge {
+            ::metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &::metrics::Key,
+            _: &::metrics::Metadata<'_>,
+        ) -> ::metrics::Histogram {
+            ::metrics::Histogram::noop()
+        }
+    }
+
+    /// Every rule a record runs counts once under its direction and tier,
+    /// until the first match. A MsgPack payload runs none.
+    #[test]
+    fn evaluations_count_each_rule_run_by_direction_and_tier() {
+        let rule = |expression: &str| FilterRule {
+            expression: expression.into(),
+            action: FilterAction::Drop,
+        };
+        let inbound = [rule("has(drop_me)"), rule(r#"status == "poison""#)];
+        let outbound = [rule("has(x)")];
+        let engine =
+            TransportFilterEngine::new(&inbound, &outbound, &TransportFilterTierConfig::default())
+                .unwrap();
+        let capture = EvalCapture::default();
+        ::metrics::with_local_recorder(&capture, || {
+            // 1 + 2 + 2 rules run.
+            let batch: Vec<&[u8]> = vec![
+                br#"{"drop_me":1}"#,
+                br#"{"status":"poison"}"#,
+                br#"{"status":"ok"}"#,
+            ];
+            let _ = engine.partition_batch(batch, |m| m, |_| None, |_| ());
+            let _ = engine.apply_inbound(br#"{"y":1}"#);
+            let _ = engine.apply_inbound(&[0x81, 0xa1, b'a', 0x01]);
+            let _ = engine.outbound_one(br#"{"x":1}"#);
+            let _ = engine.partition_outbound([&br#"{"y":1}"#[..], br#"{"x":2}"#], |m| m);
+        });
+        assert_eq!(
+            capture.totals(),
+            vec![
+                ("direction=in,tier=1".to_string(), 7),
+                ("direction=out,tier=1".to_string(), 3),
+            ]
         );
     }
 
