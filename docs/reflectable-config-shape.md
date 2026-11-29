@@ -73,6 +73,7 @@ FieldSpec {
   enum_values: string[]    # allowed values for type=enum; omitted when empty
   example: any | null      # omitted when null
   schema_path: string | null  # dotted path of the option in config-schema; omitted when null
+  suggested_values: string[]  # values a UI offers for an open field; omitted when empty
 }
 
 FieldType (lower_snake_case string):
@@ -83,7 +84,7 @@ Serialisation rules (identical in both languages):
 
 - `type` is the JSON key for a `FieldSpec`'s field type (Rust `#[serde(rename =
   "type")]`, Python field alias `type`).
-- Empty `fields`, `children`, `enum_values` are OMITTED (not `[]`).
+- Empty `fields`, `children`, `enum_values`, `suggested_values` are OMITTED (not `[]`).
 - `null` `maturity`, `default`, `example`, `schema_path` are OMITTED, and so is `secret` when false.
 - Field order = declaration order. Rust uses schemars `preserve_order` +
   serde_json preserve-order, and Python relies on pydantic/dict insertion order. So
@@ -105,8 +106,10 @@ The drift check fails, one line per field, when:
 - `schema_path` is set and the contract has no `config_schema`
 - `enum_values` is set and `schema_path` isn't
 - `enum_values` is set and the option is open, or allows a different set (order is not compared)
+- `enum_values` and `suggested_values` are both set
+- `suggested_values` is set and `schema_path` names a closed option, whose values belong in `enum_values`
 
-A field with neither key isn't checked: a knob read from a free-form map has no schema option to name. Rust runs this as `check_catalogue_against_schema`.
+`enum_values` is a closed set a consumer validates against. `suggested_values` is a list a UI offers while still taking any value, and needs no `schema_path`. A field with neither list and no `schema_path` isn't checked: a knob read from a free-form map has no schema option to name. Rust runs this as `check_catalogue_against_schema`.
 
 `tests/fixtures/reflectable-config/` is a reference pair emitted from a small config: an undocumented enum (`enum`), a documented enum (`oneOf` of `const`), an `Option` of an enum, a nested struct, an array of structs and a map of structs holding an array of enums, with every catalogue field joined.
 

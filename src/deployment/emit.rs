@@ -240,7 +240,9 @@ const MAX_SCHEMA_DEPTH: usize = 32;
 /// A field's [`FieldSpec::schema_path`] must name an option in
 /// `contract.config_schema`. A field with [`FieldSpec::enum_values`] needs a
 /// `schema_path`, and that option must allow the same set of values, as
-/// `enum` or `const`. A field with neither isn't checked. Walks every
+/// `enum` or `const`. A field with [`FieldSpec::suggested_values`] has no
+/// `enum_values`, and an option it names must be open. A field with neither
+/// value list or path isn't checked. Walks every
 /// capability and its children. `docs/reflectable-config-shape.md` has the
 /// rules a path resolves by.
 ///
@@ -288,6 +290,10 @@ fn check_capability(
 /// What disagrees between `field` and `schema`, if anything.
 fn check_field(schema: Option<&Value>, field: &FieldSpec) -> Option<String> {
     let want: BTreeSet<String> = field.enum_values.iter().cloned().collect();
+    let suggests = !field.suggested_values.is_empty();
+    if suggests && !want.is_empty() {
+        return Some("both enum_values and suggested_values, but a field is closed or open".into());
+    }
     let Some(path) = field.schema_path.as_deref() else {
         return (!want.is_empty()).then(|| {
             format!(
@@ -310,7 +316,12 @@ fn check_field(schema: Option<&Value>, field: &FieldSpec) -> Option<String> {
         }
     };
     if want.is_empty() {
-        return None;
+        return closed_set(root, node, 0).filter(|_| suggests).map(|have| {
+            format!(
+                "suggested_values but \"{path}\" in the schema allows only {}, so list them in enum_values",
+                listed(&have)
+            )
+        });
     }
     match closed_set(root, node, 0) {
         None => Some(format!(
@@ -784,6 +795,41 @@ mod tests {
             Case { name: "schema absent", schema: None, path: AT, values: BOTH, want: Some("schema_path \"store.protocol\" is set but the contract has no config_schema") },
         ];
         check_cases(&cases);
+    }
+
+    #[test]
+    fn catalogue_check_keeps_suggestions_on_open_options() {
+        use serde_json::json;
+
+        let open = json!({ "properties": { "store": { "properties": {
+            "protocol": { "type": "string" }
+        } } } });
+        let closed = json!({ "properties": { "store": { "properties": {
+            "protocol": protocol_enum()
+        } } } });
+
+        // (name, schema, schema_path, enum_values, expected finding piece)
+        #[rustfmt::skip]
+        let cases: [(&str, &serde_json::Value, Option<&str>, &[&str], Option<&str>); 5] = [
+            ("open option", &open, Some("store.protocol"), &[], None),
+            ("no schema_path", &closed, None, &[], None),
+            ("closed option", &closed, Some("store.protocol"), &[], Some("suggested_values but \"store.protocol\" in the schema allows only [\"http\", \"native\"], so list them in enum_values")),
+            ("with enum_values", &closed, Some("store.protocol"), BOTH, Some("both enum_values and suggested_values")),
+            ("missing path", &open, Some("store.proto"), &[], Some("names no option in the config schema")),
+        ];
+        for (name, schema, path, values, want) in cases {
+            let mut field = FieldSpec::string("protocol").suggested_values(["http", "grpc"]);
+            field.enum_values = values.iter().map(|v| (*v).to_string()).collect();
+            field.schema_path = path.map(str::to_string);
+            let findings = check_catalogue_against_schema(&joined(Some(schema.clone()), field));
+            match want {
+                None => assert!(findings.is_empty(), "{name}: {findings:?}"),
+                Some(want) => {
+                    assert_eq!(findings.len(), 1, "{name}: {findings:?}");
+                    assert!(findings[0].contains(want), "{name}: {}", findings[0]);
+                }
+            }
+        }
     }
 
     #[test]

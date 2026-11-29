@@ -195,6 +195,11 @@ pub struct FieldSpec {
     /// field with `enum_values` needs one. Omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_path: Option<String>,
+
+    /// Values a UI offers for an open field, which still takes any value. A
+    /// closed set is `enum_values` instead. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_values: Vec<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -216,6 +221,7 @@ impl FieldSpec {
             enum_values: Vec::new(),
             example: None,
             schema_path: None,
+            suggested_values: Vec::new(),
         }
     }
 
@@ -327,6 +333,13 @@ impl FieldSpec {
         self.schema_path = Some(path.into());
         self
     }
+
+    /// Set the values a UI suggests for this open field.
+    #[must_use]
+    pub fn suggested_values(mut self, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.suggested_values = values.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 /// The type of a [`FieldSpec`]. Serialised lower-snake-case.
@@ -387,8 +400,8 @@ mod tests {
     fn empty_and_default_fields_are_omitted() {
         // A plain, non-secret, non-required string field with no default:
         // name/type/required/description are always present (core catalog
-        // fields). secret/default/example/enum_values/schema_path are omitted
-        // for a clean, deterministic catalog.
+        // fields). secret/default/example/enum_values/schema_path/
+        // suggested_values are omitted for a clean, deterministic catalog.
         let f = FieldSpec::string("region");
         let v = serde_json::to_value(&f).unwrap();
         let obj = v.as_object().unwrap();
@@ -402,6 +415,7 @@ mod tests {
         assert!(!obj.contains_key("enum_values"));
         assert!(!obj.contains_key("example"));
         assert!(!obj.contains_key("schema_path"));
+        assert!(!obj.contains_key("suggested_values"));
     }
 
     #[test]
@@ -446,12 +460,14 @@ mod tests {
                 name: "region".into(),
                 schema_path: Some("okta.region".into()),
                 ..FieldSpec::default()
-            });
+            })
+            .field(FieldSpec::string("org").suggested_values(["acme", "globex"]));
         let json = serde_json::to_string(&cap).unwrap();
         let back: Capability = serde_json::from_str(&json).unwrap();
         assert_eq!(cap, back);
         let v = serde_json::to_value(&cap).unwrap();
         assert_eq!(v["fields"][1]["schema_path"], "okta.include");
         assert_eq!(v["fields"][2]["type"], "string");
+        assert_eq!(v["fields"][3]["suggested_values"][1], "globex");
     }
 }
