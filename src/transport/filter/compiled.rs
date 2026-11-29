@@ -803,6 +803,23 @@ mod tests {
     }
 
     #[test]
+    fn tier1_equals_matches_an_escaped_literal() {
+        let filter = CompiledFilter::from_expression(
+            r#"path == "C:\\temp""#,
+            FilterAction::Drop,
+            FilterDirection::In,
+            &TransportFilterTierConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(filter.tier(), FilterTier::Tier1);
+        assert_eq!(
+            filter.evaluate(br#"{"path":"C:\\temp"}"#),
+            Some(FilterAction::Drop)
+        );
+        assert_eq!(filter.evaluate(br#"{"path":"C:\\\\temp"}"#), None);
+    }
+
+    #[test]
     fn tier1_field_exists_matches() {
         let filter = CompiledFilter::from_expression(
             "has(_table)",

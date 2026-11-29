@@ -177,7 +177,7 @@ fn try_tier1(expr: &str) -> Option<Tier1Op> {
     if let Some(caps) = RE_EQ_STR.captures(expr) {
         return Some(Tier1Op::FieldEquals {
             field: caps[1].to_string(),
-            value: caps[2].to_string(),
+            value: decode_literal(&caps[2])?,
         });
     }
 
@@ -185,7 +185,7 @@ fn try_tier1(expr: &str) -> Option<Tier1Op> {
     if let Some(caps) = RE_NEQ_STR.captures(expr) {
         return Some(Tier1Op::FieldNotEquals {
             field: caps[1].to_string(),
-            value: caps[2].to_string(),
+            value: decode_literal(&caps[2])?,
         });
     }
 
@@ -193,7 +193,7 @@ fn try_tier1(expr: &str) -> Option<Tier1Op> {
     if let Some(caps) = RE_STARTS_WITH.captures(expr) {
         return Some(Tier1Op::FieldStartsWith {
             field: caps[1].to_string(),
-            prefix: caps[2].to_string(),
+            prefix: decode_literal(&caps[2])?,
         });
     }
 
@@ -201,7 +201,7 @@ fn try_tier1(expr: &str) -> Option<Tier1Op> {
     if let Some(caps) = RE_ENDS_WITH.captures(expr) {
         return Some(Tier1Op::FieldEndsWith {
             field: caps[1].to_string(),
-            suffix: caps[2].to_string(),
+            suffix: decode_literal(&caps[2])?,
         });
     }
 
@@ -209,11 +209,60 @@ fn try_tier1(expr: &str) -> Option<Tier1Op> {
     if let Some(caps) = RE_CONTAINS.captures(expr) {
         return Some(Tier1Op::FieldContains {
             field: caps[1].to_string(),
-            substring: caps[2].to_string(),
+            substring: decode_literal(&caps[2])?,
         });
     }
 
     None
+}
+
+/// The value of the CEL string literal whose text between the quotes is
+/// `raw`. `None` for an escape CEL rejects, which leaves the rule to Tier 2,
+/// where the CEL parser reports it.
+fn decode_literal(raw: &str) -> Option<String> {
+    if !raw.contains('\\') {
+        return Some(raw.to_owned());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let decoded = match chars.next()? {
+            'a' => '\u{07}',
+            'b' => '\u{08}',
+            'f' => '\u{0c}',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\u{0b}',
+            c @ ('\\' | '?' | '"' | '\'' | '`') => c,
+            'x' | 'X' => hex_char(&mut chars, 2)?,
+            'u' => hex_char(&mut chars, 4)?,
+            'U' => hex_char(&mut chars, 8)?,
+            first @ '0'..='3' => {
+                let mut code = first.to_digit(8)?;
+                for _ in 0..2 {
+                    code = code * 8 + chars.next()?.to_digit(8)?;
+                }
+                char::from_u32(code)?
+            }
+            _ => return None,
+        };
+        out.push(decoded);
+    }
+    Some(out)
+}
+
+/// The character the next `digits` hex digits of `chars` name.
+fn hex_char(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut code = 0u32;
+    for _ in 0..digits {
+        code = code * 16 + chars.next()?.to_digit(16)?;
+    }
+    char::from_u32(code)
 }
 
 /// Whether the expression calls a restricted function (Tier 3), read with the
@@ -307,6 +356,40 @@ mod tests {
             ClassifyResult::Tier1(Tier1Op::FieldEquals { ref field, ref value })
                 if field == "status" && value == "poison"
         ));
+    }
+
+    /// A Tier 1 literal holds the value CEL reads from it, not its text. An
+    /// escape CEL rejects leaves the rule to Tier 2.
+    #[test]
+    fn tier1_literals_are_decoded_as_cel_reads_them() {
+        let cases = [
+            (r#"path == "C:\\temp""#, Some(r"C:\temp")),
+            (r#"m.contains("a\tb")"#, Some("a\tb")),
+            (
+                r#"m.startsWith("\x41\u00e9\U0001F600")"#,
+                Some("A\u{e9}\u{1F600}"),
+            ),
+            (r#"m.endsWith("\101\?\'")"#, Some("A?'")),
+            (r#"m != "\q""#, None),
+            (r#"m == "\u12""#, None),
+            (r#"m == "\uD800""#, None),
+        ];
+        for (expr, want) in cases {
+            let got = match classify(expr).unwrap() {
+                ClassifyResult::Tier1(
+                    Tier1Op::FieldEquals { value, .. }
+                    | Tier1Op::FieldNotEquals { value, .. }
+                    | Tier1Op::FieldStartsWith { prefix: value, .. }
+                    | Tier1Op::FieldEndsWith { suffix: value, .. }
+                    | Tier1Op::FieldContains {
+                        substring: value, ..
+                    },
+                ) => Some(value),
+                ClassifyResult::Tier2 { .. } => None,
+                other => panic!("{expr} classified as {other:?}"),
+            };
+            assert_eq!(got.as_deref(), want, "{expr}");
+        }
     }
 
     #[test]
