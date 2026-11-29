@@ -275,12 +275,10 @@ impl CompiledFilter {
                 action,
                 ..
             } => {
-                // Fast path: pre-compiled memmem Finder, single-segment fields.
-                // SIMD ~10-20ns vs sonic-rs ~200ns. `first_structural_hit`
-                // rejects `"key":` matches inside string values (else false
-                // positives violate `has(field)` semantics).
+                // Fast path for single-segment fields: a pre-compiled memmem
+                // Finder, about 10-20 ns against about 200 ns for sonic-rs.
                 if let Some(n) = needle {
-                    return first_structural_hit(payload, n.find_iter(payload)).map(|_| *action);
+                    return has_top_level_key(payload, n, path).then_some(*action);
                 }
                 // Slow path: nested field, use sonic-rs
                 with_path_refs(path, |refs| {
@@ -296,10 +294,7 @@ impl CompiledFilter {
                 ..
             } => {
                 if let Some(n) = needle {
-                    return match first_structural_hit(payload, n.find_iter(payload)) {
-                        Some(_) => None,
-                        None => Some(*action),
-                    };
+                    return (!has_top_level_key(payload, n, path)).then_some(*action);
                 }
                 with_path_refs(path, |refs| {
                     sonic_rs::get_from_slice(payload, refs)
@@ -483,7 +478,7 @@ fn split_field_path(field: &str) -> Vec<String> {
 /// First memmem `hits` position at a **top-level structural position** --
 /// outside any string AND at object depth 1 (immediate child of the root).
 ///
-/// Tier-1 `FieldExists` / `FieldNotExists` scan raw bytes for `"key":`, which
+/// Tier-1 `FieldExists` / `FieldNotExists` scan raw bytes for `"key"`, which
 /// can also occur inside a string VALUE (e.g. `{"d":"my \"key\": stuff"}`).
 /// Walking once and tracking string-state + depth rejects those false hits.
 ///
@@ -521,7 +516,7 @@ fn first_structural_hit(payload: &[u8], hits: impl IntoIterator<Item = usize>) -
             }
             walk += 1;
         }
-        // Hit is "<field>":; the JSON key is at the same depth as
+        // Hit is "<field>"; the JSON key is at the same depth as
         // its containing object, so depth == 1 means top-level.
         if !in_string && depth == 1 {
             return Some(hit);
@@ -533,21 +528,40 @@ fn first_structural_hit(payload: &[u8], hits: impl IntoIterator<Item = usize>) -
 /// Build a memmem Finder for a single-segment field name. Returns `None`
 /// for nested paths (those fall back to sonic-rs).
 ///
-/// The needle is `"<field>":` -- the JSON key pattern. memchr's SIMD-accelerated
-/// substring search detects this pattern in raw bytes ~10-20ns per call,
-/// vs ~200ns for a full sonic-rs JSON parse.
-///
-/// A raw memmem hit is not a sufficient yes/no answer: the pattern can also
-/// occur inside a string VALUE. The Tier-1 evaluator (`FieldExists` /
-/// `FieldNotExists`) therefore verifies every hit via
-/// [`first_structural_hit`] before declaring the field present, so the
-/// fast path is correct under `has(field)` semantics rather than approximate.
+/// The needle is `"<field>"`, about 10-20 ns a search against about 200 ns
+/// for sonic-rs. [`has_top_level_key`] decides what a hit means.
 fn build_field_needle(path: &[String]) -> Option<memchr::memmem::Finder<'static>> {
     if path.len() != 1 {
         return None;
     }
-    let pattern = format!("\"{}\":", path[0]);
+    let pattern = format!("\"{}\"", path[0]);
     Some(memchr::memmem::Finder::new(&pattern.into_bytes()).into_owned())
+}
+
+/// Whether `payload`'s root object has the key `needle` spells, under
+/// `has(field)` semantics.
+///
+/// A hit counts only where a colon follows, so it is a key and not a value,
+/// and only at the top level outside any string ([`first_structural_hit`]).
+/// A field name is word characters, which only a `\u` escape spells another
+/// way, so with no hit and a `\u` in the payload, sonic-rs decides.
+fn has_top_level_key(payload: &[u8], needle: &memchr::memmem::Finder<'_>, path: &[String]) -> bool {
+    let end = needle.needle().len();
+    let keys = needle
+        .find_iter(payload)
+        .filter(|&at| colon_follows(&payload[at + end..]));
+    if first_structural_hit(payload, keys).is_some() {
+        return true;
+    }
+    memchr::memmem::find(payload, b"\\u").is_some()
+        && with_path_refs(path, |refs| sonic_rs::get_from_slice(payload, refs).is_ok())
+}
+
+/// Whether the first byte of `rest` past JSON whitespace is a colon.
+fn colon_follows(rest: &[u8]) -> bool {
+    rest.iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        == Some(&b':')
 }
 
 /// Extract a string value from a `sonic_rs::LazyValue` as a borrowed `&str`.
@@ -743,6 +757,67 @@ fn evaluate_cel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `has` and `!has` read a top-level key however JSON spells it, and
+    /// never a value, a nested key or a key inside a string.
+    #[test]
+    fn tier1_has_reads_every_spelling_of_a_top_level_key() {
+        let config = TransportFilterTierConfig::default();
+        let has = CompiledFilter::from_expression(
+            "has(k)",
+            FilterAction::Drop,
+            FilterDirection::In,
+            &config,
+        )
+        .unwrap();
+        let not_has = CompiledFilter::from_expression(
+            "!has(k)",
+            FilterAction::Drop,
+            FilterDirection::In,
+            &config,
+        )
+        .unwrap();
+        let cases: [(&[u8], bool); 12] = [
+            (br#"{"k":1}"#, true),
+            (br#"{"k" :1}"#, true),
+            (b"{\"k\"\n:\t1}", true),
+            (br#"{"a":1, "k" : 2}"#, true),
+            (br#"{"\u006b":1}"#, true),
+            (br#"{"a":"k"}"#, false),
+            (br#"{"a":"k" , "b":1}"#, false),
+            (br#"{"a":{"k":1}}"#, false),
+            (br#"{"a":"\"k\": x"}"#, false),
+            (br#"{"kk":1}"#, false),
+            (br#"{"p":"C:\\Windows\\k"}"#, false),
+            (b"{}", false),
+        ];
+        for (payload, present) in cases {
+            let text = String::from_utf8_lossy(payload);
+            assert_eq!(has.evaluate(payload).is_some(), present, "has(k) on {text}");
+            assert_eq!(
+                not_has.evaluate(payload).is_some(),
+                !present,
+                "!has(k) on {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier1_equals_matches_an_escaped_literal() {
+        let filter = CompiledFilter::from_expression(
+            r#"path == "C:\\temp""#,
+            FilterAction::Drop,
+            FilterDirection::In,
+            &TransportFilterTierConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(filter.tier(), FilterTier::Tier1);
+        assert_eq!(
+            filter.evaluate(br#"{"path":"C:\\temp"}"#),
+            Some(FilterAction::Drop)
+        );
+        assert_eq!(filter.evaluate(br#"{"path":"C:\\\\temp"}"#), None);
+    }
 
     #[test]
     fn tier1_field_exists_matches() {
