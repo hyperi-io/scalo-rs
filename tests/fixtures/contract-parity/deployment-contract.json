@@ -252,7 +252,10 @@
           "example": [
             "broker:9092"
           ],
-          "schema_path": "source.brokers"
+          "schema_path": "source.brokers",
+          "suggested_values": [
+            "localhost:9092"
+          ]
         },
         {
           "name": "password",

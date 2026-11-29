@@ -810,6 +810,13 @@
             "string",
             "null"
           ]
+        },
+        "suggested_values": {
+          "description": "Values a UI offers for an open field, which still takes any value. A\nclosed set is `enum_values` instead. Omitted when empty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
