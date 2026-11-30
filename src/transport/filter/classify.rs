@@ -65,20 +65,22 @@ static RE_NOT_HAS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*!\s*has\(\s*([\w.]+)\s*\)\s*$").unwrap());
 
 static RE_EQ_STR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*==\s*"([^"]*)"\s*$"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*==\s*"((?:[^"\\]|\\.)*)"\s*$"#).unwrap());
 
 static RE_NEQ_STR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*!=\s*"([^"]*)"\s*$"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*!=\s*"((?:[^"\\]|\\.)*)"\s*$"#).unwrap());
 
 static RE_STARTS_WITH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*([\w.]+)\s*\.\s*startsWith\(\s*"([^"]*)"\s*\)\s*$"#).unwrap()
+    Regex::new(r#"^\s*([\w.]+)\s*\.\s*startsWith\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$"#).unwrap()
 });
 
-static RE_ENDS_WITH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*\.\s*endsWith\(\s*"([^"]*)"\s*\)\s*$"#).unwrap());
+static RE_ENDS_WITH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*([\w.]+)\s*\.\s*endsWith\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$"#).unwrap()
+});
 
-static RE_CONTAINS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*\.\s*contains\(\s*"([^"]*)"\s*\)\s*$"#).unwrap());
+static RE_CONTAINS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*([\w.]+)\s*\.\s*contains\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$"#).unwrap()
+});
 
 // Restricted function names (Tier 3)
 const RESTRICTED_FUNCTIONS: &[&str] = &[
@@ -370,6 +372,7 @@ mod tests {
                 Some("A\u{e9}\u{1F600}"),
             ),
             (r#"m.endsWith("\101\?\'")"#, Some("A?'")),
+            (r#"msg == "a\"b""#, Some("a\"b")),
             (r#"m != "\q""#, None),
             (r#"m == "\u12""#, None),
             (r#"m == "\uD800""#, None),
