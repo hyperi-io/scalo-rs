@@ -40,6 +40,22 @@ let out = instance.call(|bindings, store| bindings.call_enrich(store, &record))?
 
 `load` compiles, so run it on a blocking thread. `call` is sync. An import that hands the guest data charges `ctx.budget_mut().charge(bytes)` first. Guest state can vanish at any call, so a plugin keeps nothing it can't rebuild.
 
+## A guest as a parser
+
+With `parse` on, `WasmParser<W>` runs a guest as a grippo `Parser`, so `PARSERS` can register it and a chain can name it. The world implements `ParserWorld::parse`, reading the guest's answer into `GuestParse`: no match, or fields whose values are spans of the input or bytes the guest wrote.
+
+```rust
+impl ParserWorld for KvWorld {
+    fn parse(bindings: &Self::Bindings, store: &mut Store<HostCtx<()>>, input: &[u8])
+        -> wasmtime::Result<GuestParse> {
+        // read the guest's spans into GuestField values
+    }
+}
+let parser = WasmParser::new("kv", signature, plugin, || ());
+```
+
+A span reaches the sink borrowed, with no copy, and one outside the input is `ParseError::Malformed`. A deadline or a cap is `ParseError::Limit` and a trap is `ParseError::Other`, each writing no field. Each call checks an instance out of the parser's pool and returns it. The tier is `Backtracking`, since the call deadline is its one bound.
+
 ## Limits
 
 Every call runs under these, and hitting one traps the guest, never the host. The trap replaces the guest before the next call.

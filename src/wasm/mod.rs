@@ -34,6 +34,8 @@ mod host;
 mod metrics;
 #[cfg(feature = "wasm-oci")]
 pub mod oci;
+#[cfg(feature = "parse")]
+mod parser;
 mod plugin;
 mod trust;
 
@@ -43,6 +45,8 @@ mod tests;
 pub use config::WasmConfig;
 pub use engine::{EngineError, LoadError, PluginSource, WasmEngine};
 pub use host::{HostBudget, HostCtx, LimitHit};
+#[cfg(feature = "parse")]
+pub use parser::{GuestField, GuestParse, GuestValue, ParserWorld, WasmParser};
 pub use plugin::{CallError, Instance, Plugin, PluginSlot, World};
 pub use trust::{Signer, TrustPolicy};
 

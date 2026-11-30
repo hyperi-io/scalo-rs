@@ -839,3 +839,165 @@ mod registry {
         );
     }
 }
+
+#[cfg(feature = "parse")]
+mod parser_fixture {
+    wasmtime::component::bindgen!({
+        inline: "
+            package scalo:test;
+            world parsing {
+                export parse: func(input: list<u8>) -> u32;
+            }
+        ",
+    });
+}
+
+/// A parser guest: the offset of the first `:`, or `u32::MAX` when there is
+/// none. An input opening with `!` traps, and one opening with `#` answers an
+/// offset past its end.
+#[cfg(feature = "parse")]
+const PARSER_GUEST: &str = r#"
+(component
+  (core module $m
+    (memory (export "memory") 1)
+    (global $next (mut i32) (i32.const 1024))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $at i32)
+      (local.set $at (global.get $next))
+      (global.set $next (i32.add (global.get $next) (local.get 3)))
+      (local.get $at))
+    (func (export "parse") (param $ptr i32) (param $len i32) (result i32)
+      (local $i i32)
+      (if (i32.eqz (local.get $len)) (then (return (i32.const -1))))
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 33)) (then (unreachable)))
+      (if (i32.eq (i32.load8_u (local.get $ptr)) (i32.const 35))
+        (then (return (i32.add (local.get $len) (i32.const 5)))))
+      (loop $scan
+        (if (i32.lt_u (local.get $i) (local.get $len))
+          (then
+            (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (local.get $i))) (i32.const 58))
+              (then (return (local.get $i))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $scan))))
+      (i32.const -1)))
+  (core instance $i (instantiate $m))
+  (func $parse (param "input" (list u8)) (result u32)
+    (canon lift (core func $i "parse") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
+  (export "parse" (func $parse)))
+"#;
+
+#[cfg(feature = "parse")]
+struct ParserFixture;
+
+#[cfg(feature = "parse")]
+impl World for ParserFixture {
+    type Data = ();
+    type Pre = parser_fixture::ParsingPre<HostCtx<()>>;
+    type Bindings = parser_fixture::Parsing;
+
+    fn link(_linker: &mut Linker<HostCtx<()>>) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn pre(pre: InstancePre<HostCtx<()>>) -> wasmtime::Result<Self::Pre> {
+        parser_fixture::ParsingPre::new(pre)
+    }
+
+    fn instantiate(
+        pre: &Self::Pre,
+        store: &mut Store<HostCtx<()>>,
+    ) -> wasmtime::Result<Self::Bindings> {
+        pre.instantiate(store)
+    }
+}
+
+/// `key` and `value` either side of the `:` as spans of the input, and a
+/// `source` the guest writes.
+#[cfg(feature = "parse")]
+impl ParserWorld for ParserFixture {
+    fn parse(
+        bindings: &Self::Bindings,
+        store: &mut Store<HostCtx<()>>,
+        input: &[u8],
+    ) -> wasmtime::Result<GuestParse> {
+        let at = bindings.call_parse(store, input)?;
+        if at == u32::MAX {
+            return Ok(GuestParse::NoMatch);
+        }
+        let end = u32::try_from(input.len())?.max(at + 1);
+        let field = |name: &str, value| GuestField {
+            name: name.to_owned(),
+            value,
+            hint: crate::parse::Hint::Text,
+        };
+        Ok(GuestParse::Fields(vec![
+            field("key", GuestValue::Span(0..at)),
+            field("value", GuestValue::Span(at + 1..end)),
+            field("source", GuestValue::Bytes(b"wasm".to_vec())),
+        ]))
+    }
+}
+
+/// A guest parser runs through grippo's `Parser`: spans come back borrowed from
+/// the input, written bytes owned, and a trap, a deadline or a bad span is a
+/// parse error that writes no field.
+#[cfg(feature = "parse")]
+#[test]
+fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
+    use std::borrow::Cow;
+
+    use crate::parse::{Fields, ParseError, Parsed, Parser};
+    use crate::strmatch::Signature;
+
+    let engine = WasmEngine::new(test_config()).unwrap();
+    let bytes = wat::parse_str(PARSER_GUEST).unwrap();
+    let plugin = engine
+        .load::<ParserFixture>(unsigned("kv", &bytes), &UNSIGNED_OK)
+        .unwrap();
+    let signature = Signature::builder().any_of([":"]).build().unwrap();
+    let parser = WasmParser::new("kv", signature, plugin, || ());
+    assert_eq!(parser.name(), "kv");
+    assert_eq!(parser.tier(), crate::strmatch::MatcherTier::Backtracking);
+
+    let input = b"host:web-1";
+    let mut out = Fields::new();
+    assert_eq!(parser.parse(input, &mut out).unwrap(), Parsed::Done);
+    let key = out.get("key").unwrap();
+    assert!(
+        matches!(key.bytes, Cow::Borrowed(b"host")),
+        "a span is lent"
+    );
+    assert_eq!(&*out.get("value").unwrap().bytes, b"web-1");
+    assert!(matches!(out.get("source").unwrap().bytes, Cow::Owned(_)));
+
+    let mut out = Fields::new();
+    assert_eq!(
+        parser.parse(b"no colon", &mut out).unwrap(),
+        Parsed::NoMatch
+    );
+    assert!(out.get("key").is_none());
+
+    // (input, the error it gives), each writing no field
+    let cases: [(&[u8], fn(&ParseError) -> bool); 2] = [
+        (b"!trap", |e| matches!(e, ParseError::Other(_))),
+        (b"#past", |e| matches!(e, ParseError::Malformed { .. })),
+    ];
+    for (input, expected) in cases {
+        let mut out = Fields::new();
+        let error = parser.parse(input, &mut out).unwrap_err();
+        assert!(
+            expected(&error),
+            "{}: {error}",
+            String::from_utf8_lossy(input)
+        );
+        assert!(
+            out.get("key").is_none(),
+            "{}",
+            String::from_utf8_lossy(input)
+        );
+    }
+
+    // The trapped instance went back to the pool and serves the next call.
+    let mut out = Fields::new();
+    assert_eq!(parser.parse(b"a:b", &mut out).unwrap(), Parsed::Done);
+}
