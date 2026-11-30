@@ -11,6 +11,7 @@
 //!
 //! Uses the `metrics` crate (no-op if no recorder installed).
 
+use std::panic::AssertUnwindSafe;
 use std::sync::OnceLock;
 
 use super::config::{FilterAction, FilterDirection};
@@ -22,7 +23,9 @@ pub(super) type Tally = [u64; 3];
 pub struct FilterMetrics {
     /// Evaluation counters by direction then tier, registered at first use so
     /// a recorder installed after the engine is built still receives them.
-    evaluations: OnceLock<[[metrics::Counter; 3]; 2]>,
+    /// Asserted unwind-safe so the engine stays `UnwindSafe` as it was: a
+    /// counter is an atomic add, and a panicked init leaves the cell empty.
+    evaluations: AssertUnwindSafe<OnceLock<[[metrics::Counter; 3]; 2]>>,
 }
 
 impl FilterMetrics {
@@ -30,7 +33,7 @@ impl FilterMetrics {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            evaluations: OnceLock::new(),
+            evaluations: AssertUnwindSafe(OnceLock::new()),
         }
     }
 
@@ -94,5 +97,14 @@ mod tests {
     #[test]
     fn metrics_default_does_not_panic() {
         let _metrics = FilterMetrics::default();
+    }
+
+    /// The filter engine stays usable inside `catch_unwind`, as do the
+    /// transports that hold it.
+    #[test]
+    fn the_filter_engine_is_unwind_safe() {
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_unwind_safe::<FilterMetrics>();
+        assert_unwind_safe::<super::super::TransportFilterEngine>();
     }
 }
