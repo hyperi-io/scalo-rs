@@ -448,12 +448,7 @@ fn try_literal_alternation(
         return None;
     }
 
-    let ac = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostFirst)
-        .ascii_case_insensitive(case_insensitive)
-        .build(&literals)
-        .ok()?;
-
+    let ac = set_ac(&literals, outer_anchor, case_insensitive)?;
     Some((ac, outer_anchor, literals))
 }
 
@@ -466,12 +461,7 @@ fn strip_outer_concat_anchors(hir: &Hir) -> Option<(Anchor, &Hir)> {
         return Some((Anchor::Anywhere, hir));
     };
     let (start, body, end) = strip_anchors(parts)?;
-    let anchor = match (start, end) {
-        (true, true) => Anchor::Exact,
-        (true, false) => Anchor::AtStart,
-        (false, true) => Anchor::AtEnd,
-        (false, false) => Anchor::Anywhere,
-    };
+    let anchor = anchor_of(start, end);
     if body.len() == 1 {
         Some((anchor, &body[0]))
     } else {
@@ -479,6 +469,16 @@ fn strip_outer_concat_anchors(hir: &Hir) -> Option<(Anchor, &Hir)> {
         // returning None. The caller can route through the extractor
         // fallback instead.
         None
+    }
+}
+
+/// The anchor a leading `^` and a trailing `$` set.
+fn anchor_of(start: bool, end: bool) -> Anchor {
+    match (start, end) {
+        (true, true) => Anchor::Exact,
+        (true, false) => Anchor::AtStart,
+        (false, true) => Anchor::AtEnd,
+        (false, false) => Anchor::Anywhere,
     }
 }
 
@@ -498,11 +498,7 @@ fn try_single_literal_for_case_insensitive(
     if body_bytes.is_empty() {
         return None;
     }
-    let ac = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostFirst)
-        .ascii_case_insensitive(true)
-        .build([&body_bytes])
-        .ok()?;
+    let ac = set_ac(&[&body_bytes], anchor, true)?;
     Some((ac, anchor, vec![body_bytes]))
 }
 
@@ -514,11 +510,23 @@ fn try_extractor_fallback(
     hir: &Hir,
     case_insensitive: bool,
 ) -> Option<(AhoCorasick, Anchor, Vec<Vec<u8>>)> {
+    // The extractor reads look-arounds as empty, so the outer `^` and `$`
+    // become the set's anchor and any other look-around goes to the engine.
+    let (anchor, body) = match hir.kind() {
+        HirKind::Concat(parts) => {
+            let (start, body, end) = strip_anchors(parts)?;
+            (anchor_of(start, end), Hir::concat(body.to_vec()))
+        }
+        _ => (Anchor::Anywhere, hir.clone()),
+    };
+    if !body.properties().look_set().is_empty() {
+        return None;
+    }
     let mut ex = Extractor::new();
     ex.kind(ExtractKind::Prefix);
     ex.limit_class(CLASS_BYTE_CAP);
     ex.limit_total(LITERAL_SET_CAP);
-    let seq = ex.extract(hir);
+    let seq = ex.extract(&body);
 
     // Require the seq to be exact (every literal terminates a match)
     // and finite. Inexact sequences would need engine re-verification,
@@ -531,13 +539,27 @@ fn try_extractor_fallback(
         return None;
     }
     let owned: Vec<Vec<u8>> = literals.iter().map(|l| l.as_bytes().to_vec()).collect();
-    let bytes: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-    let ac = AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostFirst)
+    let ac = set_ac(&owned, anchor, case_insensitive)?;
+    Some((ac, anchor, owned))
+}
+
+/// The automaton for a literal set under `anchor`. An end-anchored or exact
+/// set walks overlapping matches, so a shorter literal can't hide a longer
+/// one ending at the same place, and that walk needs `MatchKind::Standard`.
+fn set_ac<L: AsRef<[u8]>>(
+    literals: &[L],
+    anchor: Anchor,
+    case_insensitive: bool,
+) -> Option<AhoCorasick> {
+    let kind = match anchor {
+        Anchor::AtEnd | Anchor::Exact => MatchKind::Standard,
+        Anchor::Anywhere | Anchor::AtStart => MatchKind::LeftmostFirst,
+    };
+    AhoCorasick::builder()
+        .match_kind(kind)
         .ascii_case_insensitive(case_insensitive)
-        .build(&bytes)
-        .ok()?;
-    Some((ac, Anchor::Anywhere, owned))
+        .build(literals)
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
