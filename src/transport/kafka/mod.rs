@@ -70,7 +70,7 @@ pub use metrics::{
 };
 pub use openssl_floor::set_openssl_conf;
 pub use producer::{KafkaProducer, ProducerMetrics, ProducerProfile};
-pub use topic_resolver::{TopicRefreshHandle, TopicResolver};
+pub use topic_resolver::{TopicFilters, TopicRefreshHandle, TopicResolver};
 use types::config;
 #[allow(deprecated)]
 pub use types::*;

@@ -9,28 +9,72 @@
 //! Sensitive data masking for tracing log output.
 //!
 //! Provides a [`MaskingWriter`] that intercepts formatted log output and
-//! redacts sensitive field values before writing to the underlying destination.
+//! redacts sensitive field values before writing to the underlying
+//! destination, through a grippo [`Scrubber`].
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use super::credential::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
+use grippo::scrub::config::{GITLEAKS, RuleConfig};
+use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
+use grippo::scrub::{Layers, Scrubber};
 
-/// Redacted value placeholder.
-pub const REDACTED: &str = "[REDACTED]";
+/// The token a credential field or a credential pair in text becomes. A
+/// gitleaks rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
+pub const REDACTED: &str = "[CREDENTIAL_FIELD_REDACTED]";
 
 /// The root key of a JSON line that holds the event's module path.
 const TARGET_KEY: &str = "target";
 
+/// gitleaks' secret rules, credential field names and credential pairs in
+/// text. PII stays in a log line.
+const LOG_LAYERS: Layers = Layers::SECRET.with(Layers::FIELD).with(Layers::TEXT);
+
 /// Default list of sensitive field names to mask.
 ///
-/// A field name holding any of these anywhere in it, in any case and with any
+/// A field name whose last words spell one of these, in any case and with any
 /// separators, is masked. See [`is_credential_name`](super::is_credential_name).
 #[must_use]
 pub fn default_sensitive_fields() -> Vec<String> {
     SENSITIVE_FIELDS.iter().map(ToString::to_string).collect()
+}
+
+/// The log scrubber for `fields`, built once per distinct set. `None` when
+/// `fields` is empty, which turns masking off.
+fn log_scrubber<'f>(fields: impl IntoIterator<Item = &'f String>) -> Option<Arc<Scrubber>> {
+    static RULES: LazyLock<Option<RuleConfig>> =
+        LazyLock::new(|| RuleConfig::from_toml(GITLEAKS).ok());
+    static BUILT: LazyLock<Mutex<HashMap<Vec<String>, Arc<Scrubber>>>> =
+        LazyLock::new(Mutex::default);
+
+    let mut key: Vec<String> = fields.into_iter().cloned().collect();
+    if key.is_empty() {
+        return None;
+    }
+    key.sort_unstable();
+    key.dedup();
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(scrubber) = built.get(&key) {
+        return Some(Arc::clone(scrubber));
+    }
+    let make = |layers: Layers, rules: &RuleConfig| {
+        Scrubber::builder()
+            .layers(layers)
+            .credential_terms(CredentialMatcher::new(&key))
+            .except_fields([TARGET_KEY])
+            .build(rules)
+            .ok()
+    };
+    // Without gitleaks' rules a log line still gets the field and text layers.
+    let scrubber = RULES
+        .as_ref()
+        .and_then(|rules| make(LOG_LAYERS, rules))
+        .or_else(|| make(LOG_LAYERS.without(Layers::SECRET), &RuleConfig::default()))?;
+    let scrubber = Arc::new(scrubber);
+    built.insert(key, Arc::clone(&scrubber));
+    Some(scrubber)
 }
 
 /// Configuration for sensitive field detection.
@@ -74,9 +118,8 @@ impl MaskingLayer {
 
     /// Check if a field name should be masked.
     ///
-    /// A name is masked when one of this layer's fields sits anywhere in it,
-    /// read as written and word by word, so `secretAccessKey` matches
-    /// `secret_access_key`.
+    /// A name is masked when its last words spell one of this layer's fields,
+    /// read word by word, so `secretAccessKey` matches `secret_access_key`.
     #[must_use]
     pub fn should_mask(&self, field_name: &str) -> bool {
         self.matcher.matches(field_name, "")
@@ -109,13 +152,13 @@ where
     W: io::Write,
     F: Fn() -> W + Send + Sync,
 {
-    let matcher = Arc::new(CredentialMatcher::new(&sensitive_fields));
+    let scrubber = log_scrubber(&sensitive_fields);
     let name = service_name.map(Arc::from);
     let version = service_version.map(Arc::from);
     move || MaskingWriter {
         inner: inner(),
         buffer: Vec::with_capacity(512),
-        matcher: Arc::clone(&matcher),
+        scrubber: scrubber.clone(),
         is_json,
         service_name: name.clone(),
         service_version: version.clone(),
@@ -130,16 +173,15 @@ where
 /// set, writes pass through directly with no buffering overhead.
 ///
 /// JSON mode masks the value of every key that names a credential at any
-/// depth, a bare `key` or `value` judged with its parent's name, the second
-/// item of a two-item array inside an array whose first item names one, and
-/// every string with the text rules, except the root `target`, the module path
-/// tracing writes. Text mode masks the line with the text rules: URL
-/// passwords, signed URL query parameters, bearer tokens, `key: value` and
-/// `key=value`.
+/// depth, and every string with gitleaks' rules and the text rules, except the
+/// root `target`, the module path tracing writes. Text mode masks the line
+/// with gitleaks' rules and the text rules: URL passwords, signed URL query
+/// parameters, bearer tokens, `key: value` and `key=value`.
 pub struct MaskingWriter<W: io::Write> {
     inner: W,
     buffer: Vec<u8>,
-    matcher: Arc<CredentialMatcher>,
+    /// `None` when masking is off.
+    scrubber: Option<Arc<Scrubber>>,
     is_json: bool,
     /// Service name injected into JSON log output (JSON mode only).
     service_name: Option<Arc<str>>,
@@ -157,7 +199,7 @@ impl<W: io::Write> MaskingWriter<W> {
         Self {
             inner,
             buffer: Vec::with_capacity(512),
-            matcher: Arc::new(CredentialMatcher::new(sensitive_fields.iter())),
+            scrubber: log_scrubber(sensitive_fields.iter()),
             is_json,
             service_name: None,
             service_version: None,
@@ -173,16 +215,16 @@ impl<W: io::Write> MaskingWriter<W> {
             let redacted: Cow<'_, str> = if self.is_json {
                 Cow::Owned(inject_and_redact_json_line(
                     &line,
-                    &self.matcher,
+                    self.scrubber.as_deref(),
                     self.service_name.as_deref(),
                     self.service_version.as_deref(),
                 ))
             } else {
                 // A coloured `name=value` only reads as a pair with its escapes gone, so a line holding a credential is written without colour.
-                let masked = match mask_text(&strip_ansi(&line), &self.matcher, REDACTED) {
-                    Cow::Borrowed(_) => None,
-                    Cow::Owned(masked) => Some(masked),
-                };
+                let masked = self
+                    .scrubber
+                    .as_deref()
+                    .and_then(|scrubber| scrub_text(scrubber, &strip_ansi(&line)));
                 masked.map_or(Cow::Borrowed(&*line), Cow::Owned)
             };
             self.inner.write_all(redacted.as_bytes())?;
@@ -193,7 +235,7 @@ impl<W: io::Write> MaskingWriter<W> {
 
     /// Returns `true` if this writer must buffer output (masking or injection active).
     fn needs_buffering(&self) -> bool {
-        !self.matcher.is_empty() || self.service_name.is_some() || self.service_version.is_some()
+        self.scrubber.is_some() || self.service_name.is_some() || self.service_version.is_some()
     }
 }
 
@@ -248,129 +290,83 @@ fn strip_ansi(line: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` scrubbed, or `None` when nothing in it is masked.
+fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
+    let masked = scrubber.scrub_text(
+        text.as_bytes(),
+        &mut scrubber.scratch(),
+        &mut scrubber.report(),
+    )?;
+    Some(String::from_utf8_lossy(&masked).into_owned())
+}
+
 /// Inject service fields and redact sensitive fields in a JSON log line.
 ///
 /// Parses the line as JSON, inserts `service` and `version` at the root level
-/// (if provided), walks the object tree and replaces values of sensitive keys
-/// with `[REDACTED]`, leaving the root `target` as written, then re-serialises.
-/// A line that is not JSON is masked as text.
+/// (if provided), scrubs every value but the root `target`, then
+/// re-serialises. A line that is not JSON is scrubbed as text.
 fn inject_and_redact_json_line(
     line: &str,
-    matcher: &CredentialMatcher,
+    scrubber: Option<&Scrubber>,
     service_name: Option<&str>,
     service_version: Option<&str>,
 ) -> String {
     let trimmed = line.trim_end_matches('\n');
-    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let serde_json::Value::Object(ref mut map) = value {
-            if let Some(name) = service_name {
-                map.insert(
-                    "service".to_string(),
-                    serde_json::Value::String(name.to_string()),
-                );
-            }
-            if let Some(ver) = service_version {
-                map.insert(
-                    "version".to_string(),
-                    serde_json::Value::String(ver.to_string()),
-                );
-            }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return scrubber
+            .and_then(|scrubber| scrub_text(scrubber, line))
+            .unwrap_or_else(|| line.to_string());
+    };
+    if let serde_json::Value::Object(ref mut map) = value {
+        if let Some(name) = service_name {
+            map.insert(
+                "service".to_string(),
+                serde_json::Value::String(name.to_string()),
+            );
+        }
+        if let Some(ver) = service_version {
+            map.insert(
+                "version".to_string(),
+                serde_json::Value::String(ver.to_string()),
+            );
+        }
 
-            // Inject K8s context fields (no-op on bare metal -- fields are None)
-            let ctx = crate::env::runtime_context();
-            if let Some(ref pod) = ctx.pod_name {
-                map.insert(
-                    "pod_name".to_string(),
-                    serde_json::Value::String(pod.clone()),
-                );
-            }
-            if let Some(ref ns) = ctx.namespace {
-                map.insert(
-                    "namespace".to_string(),
-                    serde_json::Value::String(ns.clone()),
-                );
-            }
-            if let Some(ref node) = ctx.node_name {
-                map.insert(
-                    "node_name".to_string(),
-                    serde_json::Value::String(node.clone()),
-                );
-            }
+        // Inject K8s context fields (no-op on bare metal -- fields are None)
+        let ctx = crate::env::runtime_context();
+        if let Some(ref pod) = ctx.pod_name {
+            map.insert(
+                "pod_name".to_string(),
+                serde_json::Value::String(pod.clone()),
+            );
         }
-        if !matcher.is_empty() {
-            // The root target is the module path tracing writes, never user data, so it keeps its path.
-            let target = value
-                .get_mut(TARGET_KEY)
-                .filter(|target| target.is_string())
-                .map(std::mem::take);
-            redact_json_value(&mut value, "", false, matcher);
-            if let (Some(target), Some(slot)) = (target, value.get_mut(TARGET_KEY)) {
-                *slot = target;
-            }
+        if let Some(ref ns) = ctx.namespace {
+            map.insert(
+                "namespace".to_string(),
+                serde_json::Value::String(ns.clone()),
+            );
         }
-        let mut result = serde_json::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
-        if line.ends_with('\n') {
-            result.push('\n');
+        if let Some(ref node) = ctx.node_name {
+            map.insert(
+                "node_name".to_string(),
+                serde_json::Value::String(node.clone()),
+            );
         }
-        result
-    } else if matcher.is_empty() {
-        line.to_string()
-    } else {
-        mask_text(line, matcher, REDACTED).into_owned()
     }
-}
-
-/// Redact a JSON value held under `parent`.
-///
-/// A key naming a credential masks its whole value, and a string is masked
-/// with the text rules. `entry` is true for an item of an array, where a
-/// two-item array whose first item names a credential is a `(name, value)`
-/// pair. Under a key a two-item array is a list.
-fn redact_json_value(
-    value: &mut serde_json::Value,
-    parent: &str,
-    entry: bool,
-    matcher: &CredentialMatcher,
-) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, item) in map.iter_mut() {
-                if matcher.matches(key, parent) {
-                    *item = serde_json::Value::String(REDACTED.to_string());
-                } else {
-                    redact_json_value(item, key, false, matcher);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            let is_pair = entry
-                && items.len() == 2
-                && items[0]
-                    .as_str()
-                    .is_some_and(|name| matcher.matches(name, parent));
-            if is_pair {
-                redact_json_value(&mut items[0], parent, true, matcher);
-                items[1] = serde_json::Value::String(REDACTED.to_string());
-                return;
-            }
-            for item in items {
-                redact_json_value(item, parent, true, matcher);
-            }
-        }
-        serde_json::Value::String(text) => {
-            if let Cow::Owned(masked) = mask_text(text, matcher, REDACTED) {
-                *text = masked;
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    if let Some(scrubber) = scrubber {
+        scrubber.scrub_value(&mut value, &mut scrubber.scratch(), &mut scrubber.report());
     }
+    let mut result = serde_json::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
+    if line.ends_with('\n') {
+        result.push('\n');
+    }
+    result
 }
 
 /// Mask sensitive values in a string.
 ///
 /// Masks the value after every `key: value` and `key=value` whose key holds one
 /// of `patterns`, every URL password and every bearer token, writing
-/// `[REDACTED]` in place. A key is judged as [`MaskingLayer::should_mask`]
+/// `[CREDENTIAL_FIELD_REDACTED]` in place. A key is judged as [`MaskingLayer::should_mask`]
 /// judges a field name, so `secretAccessKey` matches `secret_access_key`. A
 /// value runs to its closing quote, past escaped quotes, or to its next quote
 /// when no unescaped one closes it, and a `Name(...)` value such as
@@ -392,7 +388,7 @@ fn redact_json_value(
 /// let dump = "Config { host: \"db\", db_password: Some(\"hunter2\") }";
 /// assert_eq!(
 ///     mask_sensitive_string(dump, &patterns),
-///     "Config { host: \"db\", db_password: [REDACTED] }"
+///     "Config { host: \"db\", db_password: [CREDENTIAL_FIELD_REDACTED] }"
 /// );
 /// ```
 #[must_use]
@@ -423,6 +419,15 @@ mod tests {
         CredentialMatcher::new(fields)
     }
 
+    fn scrubber(fields: &[&str]) -> Option<Arc<Scrubber>> {
+        let fields: Vec<String> = fields.iter().map(|f| (*f).to_owned()).collect();
+        log_scrubber(&fields)
+    }
+
+    fn defaults() -> Option<Arc<Scrubber>> {
+        log_scrubber(&default_sensitive_fields())
+    }
+
     fn writer(
         buf: &Arc<Mutex<Vec<u8>>>,
         fields: &[&str],
@@ -431,11 +436,36 @@ mod tests {
         MaskingWriter {
             inner: TestWriter(Arc::clone(buf)),
             buffer: Vec::new(),
-            matcher: Arc::new(matcher(fields)),
+            scrubber: scrubber(fields),
             is_json,
             service_name: None,
             service_version: None,
         }
+    }
+
+    /// The token is grippo's for a credential field, and a gitleaks rule
+    /// masks a secret under a name no term spells.
+    #[test]
+    fn the_token_is_grippos_and_gitleaks_rules_run() {
+        assert_eq!(
+            REDACTED,
+            format!(
+                "[{}_REDACTED]",
+                grippo::scrub::rule_token(grippo::scrub::FIELD_RULE)
+            )
+        );
+        let key = format!("AKIA{}", "Z7Q2XW4RT6YP3MNB");
+        let line = format!("{{\"fields\":{{\"note\":\"rotated {key} today\"}}}}");
+        let result = inject_and_redact_json_line(&line, defaults().as_deref(), None, None);
+        assert!(!result.contains(&key), "{result}");
+    }
+
+    /// An email stays in a log line: the PII layer is off.
+    #[test]
+    fn pii_stays_in_a_log_line() {
+        let input = r#"{"fields":{"message":"sent to ops@example.com"}}"#;
+        let result = inject_and_redact_json_line(input, defaults().as_deref(), None, None);
+        assert!(result.contains("ops@example.com"), "{result}");
     }
 
     #[test]
@@ -490,7 +520,7 @@ mod tests {
     fn test_mask_sensitive_string() {
         let input = "password=secret123 username=john";
         let result = mask_sensitive_string(input, &["password"]);
-        assert!(result.contains("[REDACTED]"));
+        assert!(result.contains("[CREDENTIAL_FIELD_REDACTED]"));
         assert!(result.contains("username=john"));
     }
 
@@ -500,8 +530,9 @@ mod tests {
     fn test_redact_json_line_sensitive_field() {
         let input =
             "{\"level\":\"INFO\",\"fields\":{\"message\":\"hello\",\"password\":\"secret123\"}}\n";
-        let result = inject_and_redact_json_line(input, &matcher(&["password"]), None, None);
-        assert!(result.contains("[REDACTED]"));
+        let result =
+            inject_and_redact_json_line(input, scrubber(&["password"]).as_deref(), None, None);
+        assert!(result.contains("[CREDENTIAL_FIELD_REDACTED]"));
         assert!(!result.contains("secret123"));
         assert!(result.contains("hello"));
         assert!(result.ends_with('\n'));
@@ -510,7 +541,8 @@ mod tests {
     #[test]
     fn test_redact_json_line_nested() {
         let input = r#"{"fields":{"config":{"token":"abc123","host":"localhost"}}}"#;
-        let result = inject_and_redact_json_line(input, &matcher(&["token"]), None, None);
+        let result =
+            inject_and_redact_json_line(input, scrubber(&["token"]).as_deref(), None, None);
         assert!(!result.contains("abc123"));
         assert!(result.contains("localhost"));
     }
@@ -518,7 +550,8 @@ mod tests {
     #[test]
     fn test_redact_json_line_preserves_non_sensitive() {
         let input = r#"{"level":"INFO","fields":{"username":"john","host":"db.example.com"}}"#;
-        let result = inject_and_redact_json_line(input, &matcher(&["password"]), None, None);
+        let result =
+            inject_and_redact_json_line(input, scrubber(&["password"]).as_deref(), None, None);
         assert!(result.contains("john"));
         assert!(result.contains("db.example.com"));
     }
@@ -526,45 +559,52 @@ mod tests {
     #[test]
     fn test_redact_json_line_invalid_json_passthrough() {
         let input = "this is not json\n";
-        let result = inject_and_redact_json_line(input, &matcher(&["password"]), None, None);
+        let result =
+            inject_and_redact_json_line(input, scrubber(&["password"]).as_deref(), None, None);
         assert_eq!(result, input);
     }
 
     #[test]
     fn a_line_that_is_not_json_is_masked_as_text() {
         let input = "half a line password=secret123 {\n";
-        let result = inject_and_redact_json_line(input, &matcher(&["password"]), None, None);
-        assert_eq!(result, "half a line password=[REDACTED] {\n");
+        let result =
+            inject_and_redact_json_line(input, scrubber(&["password"]).as_deref(), None, None);
+        assert_eq!(
+            result,
+            "half a line password=[CREDENTIAL_FIELD_REDACTED] {\n"
+        );
     }
 
     #[test]
     fn a_json_message_is_masked_as_text() {
         let input =
             r#"{"fields":{"message":"connecting to postgres://svc:p@ss/w@db/app as apiKey=abc"}}"#;
-        let result =
-            inject_and_redact_json_line(input, CredentialMatcher::default_terms(), None, None);
+        let result = inject_and_redact_json_line(input, defaults().as_deref(), None, None);
         // Read the message alone: in a pod the line also gains pod_name and namespace.
         let line: serde_json::Value = serde_json::from_str(&result).expect("still JSON");
         assert_eq!(
             line["fields"]["message"],
-            "connecting to postgres://svc:[REDACTED]@db/app as apiKey=[REDACTED]"
+            "connecting to postgres://svc:[CREDENTIAL_FIELD_REDACTED]@db/app as apiKey=[CREDENTIAL_FIELD_REDACTED]"
         );
     }
 
     #[test]
     fn only_the_root_target_keeps_its_value() {
         let input = r#"{"target":"password::x","fields":{"target":"password::x"}}"#;
-        let result =
-            inject_and_redact_json_line(input, CredentialMatcher::default_terms(), None, None);
+        let result = inject_and_redact_json_line(input, defaults().as_deref(), None, None);
         let line: serde_json::Value = serde_json::from_str(&result).expect("still JSON");
         assert_eq!(line["target"], "password::x");
-        assert_eq!(line["fields"]["target"], "password::[REDACTED]");
+        assert_eq!(
+            line["fields"]["target"],
+            "password::[CREDENTIAL_FIELD_REDACTED]"
+        );
     }
 
     #[test]
     fn a_json_line_with_masking_off_keeps_its_strings() {
         let input = r#"{"fields":{"message":"postgres://svc:pw@db/app"}}"#;
-        let result = inject_and_redact_json_line(input, &matcher(&[]), Some("svc"), None);
+        let result =
+            inject_and_redact_json_line(input, scrubber(&[]).as_deref(), Some("svc"), None);
         assert!(result.contains("postgres://svc:pw@db/app"), "{result}");
     }
 
@@ -584,9 +624,10 @@ mod tests {
             .as_array()
             .expect("structured_cases");
         assert!(cases.len() >= 10, "corpus lost its structured cases");
+        let scrubber = defaults().expect("default fields build a scrubber");
         for case in cases {
             let mut fields = fill(&case["input"]);
-            redact_json_value(&mut fields, "", false, CredentialMatcher::default_terms());
+            scrubber.scrub_value(&mut fields, &mut scrubber.scratch(), &mut scrubber.report());
             assert_eq!(fields, fill(&case["expected"]), "case {}", case["id"]);
         }
     }
@@ -598,7 +639,7 @@ mod tests {
         let input = r#"2026-01-01T00:00:00Z  INFO target: hello password="secret123" user="john""#;
         let result = mask_text(input, &matcher(&["password"]), REDACTED);
         assert!(!result.contains("secret123"));
-        assert!(result.contains("password=[REDACTED]"));
+        assert!(result.contains("password=[CREDENTIAL_FIELD_REDACTED]"));
         assert!(result.contains(r#"user="john""#));
     }
 
@@ -607,7 +648,7 @@ mod tests {
         let input = "2026-01-01T00:00:00Z  INFO target: msg token=abc123 count=42";
         let result = mask_text(input, &matcher(&["token"]), REDACTED);
         assert!(!result.contains("abc123"));
-        assert!(result.contains("token=[REDACTED]"));
+        assert!(result.contains("token=[CREDENTIAL_FIELD_REDACTED]"));
         assert!(result.contains("count=42"));
     }
 
@@ -623,7 +664,7 @@ mod tests {
         let input = r#"2026-01-01T00:00:00Z  INFO target: msg PASSWORD="secret""#;
         let result = mask_text(input, &matcher(&["password"]), REDACTED);
         assert!(!result.contains("secret"));
-        assert!(result.contains("[REDACTED]"));
+        assert!(result.contains("[CREDENTIAL_FIELD_REDACTED]"));
     }
 
     #[test]
@@ -633,7 +674,7 @@ mod tests {
         assert!(!result.contains("pass1"));
         assert!(!result.contains("tok123"));
         assert!(result.contains("host=localhost"));
-        assert_eq!(result.matches("[REDACTED]").count(), 2);
+        assert_eq!(result.matches("[CREDENTIAL_FIELD_REDACTED]").count(), 2);
     }
 
     #[test]
@@ -642,7 +683,7 @@ mod tests {
         let result = mask_text(input, CredentialMatcher::default_terms(), REDACTED);
         assert_eq!(
             result,
-            "2026-01-01T00:00:00Z  INFO scalo::auth::source: refreshed in 3ms token=[REDACTED]"
+            "2026-01-01T00:00:00Z  INFO scalo::auth::source: refreshed in 3ms token=[CREDENTIAL_FIELD_REDACTED]"
         );
         let input = "WARN app::secrets: loaded 3 keys";
         assert_eq!(
@@ -657,12 +698,12 @@ mod tests {
         let field = r#"msg password="a\"b c" user="john""#;
         assert_eq!(
             mask_text(field, defaults, REDACTED),
-            r#"msg password=[REDACTED] user="john""#
+            r#"msg password=[CREDENTIAL_FIELD_REDACTED] user="john""#
         );
         let json = r#"{"password": "a\"b"}"#;
         assert_eq!(
             mask_text(json, defaults, REDACTED),
-            r#"{"password": "[REDACTED]"}"#
+            r#"{"password": "[CREDENTIAL_FIELD_REDACTED]"}"#
         );
     }
 
@@ -725,7 +766,7 @@ mod tests {
         }
         let guard = buf.lock().unwrap();
         let output = String::from_utf8_lossy(&guard);
-        assert!(output.contains("[REDACTED]"));
+        assert!(output.contains("[CREDENTIAL_FIELD_REDACTED]"));
         assert!(!output.contains("secret123"));
         assert!(output.contains("user=john"));
     }
@@ -740,7 +781,7 @@ mod tests {
         }
         let guard = buf.lock().unwrap();
         let output = String::from_utf8_lossy(&guard);
-        assert!(output.contains("[REDACTED]"));
+        assert!(output.contains("[CREDENTIAL_FIELD_REDACTED]"));
         assert!(!output.contains("secret123"));
         assert!(output.contains("hello"));
     }
@@ -751,7 +792,10 @@ mod tests {
             "\x1b[33m WARN\x1b[0m login \x1b[3mpassword\x1b[0m\x1b[2m=\x1b[0m\"hunter2\"\n";
         let clean = "\x1b[33m WARN\x1b[0m login \x1b[3muser\x1b[0m\x1b[2m=\x1b[0m\"svc\"\n";
         for (line, expected) in [
-            (coloured, " WARN login password=[REDACTED]\n"),
+            (
+                coloured,
+                " WARN login password=[CREDENTIAL_FIELD_REDACTED]\n",
+            ),
             (clean, clean),
         ] {
             let buf = Arc::new(Mutex::new(Vec::new()));
@@ -808,7 +852,7 @@ mod tests {
         let guard = buf.lock().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&guard),
-            "INFO app: retry password: [REDACTED] later\n"
+            "INFO app: retry password: [CREDENTIAL_FIELD_REDACTED] later\n"
         );
     }
 }

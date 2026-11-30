@@ -61,7 +61,7 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 | Feature | Adds |
 | --------- | ------ |
 | `worker-pool` | `AdaptiveWorkerPool` (rayon + tokio) with pressure-based scaling |
-| `worker-batch` | Above + `BatchEngine` (SIMD JSON via `sonic-rs`, field interning via `dashmap`) and the `parse_guard` JSON depth pre-check (`wide`) |
+| `worker-batch` | Above + `BatchEngine` (SIMD JSON via `sonic-rs`, field interning via `dashmap`) and the `parse_guard` JSON depth pre-check (grippo `json-depth`) |
 | `worker` | Alias for `worker-batch` -- back-compat |
 
 ### CLI
@@ -78,7 +78,7 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 
 | Feature | Adds |
 | --------- | ------ |
-| `transport` | Base trait architecture, factory, `AnySender`, and the `parse_guard` JSON depth pre-check (`wide`) |
+| `transport` | Base trait architecture, factory, `AnySender`, and the `parse_guard` JSON depth pre-check (grippo `json-depth`) |
 | `transport-trace` | Above + W3C traceparent propagation (pulls `opentelemetry`) |
 | `transport-memory` / `-kafka` / `-grpc` / `-file` / `-pipe` / `-http` | Individual backends -- each pulls its deps and no others. `-grpc` and `-http` pull `tls` for their client TLS |
 | `transport-kafka-config` | `transport::kafka`'s config and token types with no client: `KafkaConfig` and `validate`, the provider presets, `KafkaToken`, `PartitionLease` and the profile constants. Builds and links no librdkafka. `transport-kafka` includes it |
@@ -94,7 +94,7 @@ production apps list what you use.
 
 | Feature | Adds |
 | --------- | ------ |
-| `dlq` | File backend (always available), and the `parse_guard` depth check (`wide`) that keeps a deep original out of `_json` |
+| `dlq` | File backend (always available), and the `parse_guard` depth check (grippo `json-depth`) that keeps a deep original out of `_json` |
 | `dlq-kafka` | Above + Kafka backend (pulls `transport-kafka`) |
 | `dlq-http` | Above + HTTP backend (pulls `reqwest`) |
 
@@ -140,7 +140,7 @@ For full distributed tracing through Kafka/gRPC, enable
 | `auth` | Credential acquisition and placement -- pulls `http` (an exchange is an `HttpClient` call, a placement its signing hook), `arc-swap` for the held credential, and reqwest's `form` and `query` encoders. No signing scheme and no crypto dependency. See [api/auth.md](api/auth.md) |
 | `strmatch` | `scalo::strmatch`, grippo's regex-shaped matcher re-exported: each pattern runs on the cheapest correct engine (byte op, `memmem`, `aho-corasick`, then the regex engine). Pulls `grippo` with its `strmatch` feature, which brings `regex-syntax`, `regex-automata`, `aho-corasick` and `memchr`. Its fall-through WARN needs `logger`, which turns on grippo's `tracing`, and its counter needs `metrics`. See [pipeline/strmatch.md](pipeline/strmatch.md) |
 | `parse` | Above + `scalo::parse`, grippo's layered parse driver re-exported, with `from_cascade()` for the `parse` key and `PARSERS`, a registry of parser constructors that `ParsePlan::compile` resolves names through. Pulls grippo's `parse` feature and `serde_json`. No stock format parser comes with it. `config-schema` turns on grippo's `schemars`, which builds grippo's parse config types whenever `strmatch` is on. See [pipeline/parse.md](pipeline/parse.md) |
-| `rules` | Ordered first-match rules that set target fields: native tests or [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast conditions, literal / copy / lookup values, a per-call clamp, hit counters -- pulls `expression` (CEL), `strmatch` (the `regex` test), and `sonic-rs` with the `parse_guard` depth check (`wide`) for reading JSON bytes. With `config-reload` it adds the reload helper. See [pipeline/rules.md](pipeline/rules.md) |
+| `rules` | Ordered first-match rules that set target fields: native tests or [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast conditions, literal / copy / lookup values, a per-call clamp, hit counters -- pulls `expression` (CEL), `strmatch` (the `regex` test), and `sonic-rs` with the `parse_guard` depth check (grippo `json-depth`) for reading JSON bytes. With `config-reload` it adds the reload helper. See [pipeline/rules.md](pipeline/rules.md) |
 | `tls` | `scalo::tls`: client TLS (`ClientTls` with a profile, a `native`, `platform` or `bundle` trust choice, CA files, a mutual-TLS identity and key pins, built by `build_client_tls`), and server TLS (`ServerTls`) whose certificate reloads from a file or secret, with a handshake helper for any listener. Both read the profiles in [tls-profiles.md](tls-profiles.md). The config sections are in `scalo::tls_config`, which `http-server` and `transport-kafka-config` build without rustls. Built with an explicit aws-lc-rs provider -- pulls `rustls` (aws-lc-rs provider only), `rustls-native-certs`, `rustls-platform-verifier`, `rustls-pki-types`, `tokio-rustls`, `arc-swap` and `tokio`. A `*_secret` source needs `secrets` too. With `http-server` it adds `TlsListener` and TLS on `HttpServer`. See [api/tls.md](api/tls.md). Installs no process default. `install_default_provider()` is for an app's `main`, see [runtime/service-runtime.md](runtime/service-runtime.md#tls-servers-install-the-rustls-crypto-provider-in-main) |
 
 ---
@@ -220,7 +220,7 @@ A handful of dependencies aren't visible from the feature name alone:
   `config-schema` does the same through schemars.
 - `worker-batch` pulls `worker-pool` and `metrics`. `BatchEngine` is
   metric-aware.
-- `parse_guard` -- `json_depth_within` and `MAX_PARSE_DEPTH`, the nesting-depth check to run before parsing untrusted JSON -- compiles with `transport`, `worker-batch`, `rules` or `dlq`, and each pulls `wide` for its SIMD byte compares. There is no feature for the guard alone.
+- `parse_guard` -- `json_depth_within` and `MAX_PARSE_DEPTH`, the nesting-depth check to run before parsing untrusted JSON -- compiles with `transport`, `worker-batch`, `rules` or `dlq`, and each pulls the internal `json-depth` feature, grippo's scan.
 - `rules` pulls `strmatch`, so its regex crates come along even when no row uses the `regex` test, and `expression`, so `cel` comes too.
 - `tiered-sink` pulls `tokio`, `tokio-util` (its shutdown token), `compression` for its spill codec, `libc` for `disk_aware`'s `statvfs` and `windows` for `GetDiskFreeSpaceExW` on Windows, and the spill cache's crates (`futures-util`, `semver`, `parking_lot`), not the `spool` feature. Its `snappy` codec needs `compression-snappy` as well: `TieredSink` keeps a separate cache, and the standalone `Spool` type needs `spool`.
 - `spool` and `tiered-sink` both compile `src/yaque`, the queue derived from yaque 0.6.6. It pulls `futures-util` for the in-process wake, `parking_lot` and `tracing`. No file watcher and no process table: the OS holds the queue's locks.

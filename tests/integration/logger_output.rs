@@ -252,7 +252,7 @@ fn test_json_masking_redacts_sensitive_fields() {
         "token value should be redacted"
     );
     assert!(
-        output.contains("[REDACTED]"),
+        output.contains("[CREDENTIAL_FIELD_REDACTED]"),
         "should contain redacted placeholder"
     );
     assert!(
@@ -298,7 +298,7 @@ fn test_text_masking_redacts_sensitive_fields() {
         "password value should be redacted"
     );
     assert!(
-        output.contains("[REDACTED]"),
+        output.contains("[CREDENTIAL_FIELD_REDACTED]"),
         "should contain redacted placeholder"
     );
     assert!(

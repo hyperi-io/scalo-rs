@@ -58,13 +58,15 @@ shutdown = ["tokio", "tokio-util", "tracing"]
 runtime = ["dirs"]
 config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
 
-yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json"]
-logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "grippo?/tracing"]
+yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json", "dep:grippo", "grippo/scrub"]
+logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:grippo", "grippo/tracing", "grippo/scrub-json"]
 
 # docs/api/concurrency.md
 concurrency = ["tokio", "tokio-util", "tracing", "metrics-core"]
 # grippo's matcher and parse driver, re-exported: docs/pipeline/strmatch.md, docs/pipeline/parse.md
 strmatch = ["dep:grippo", "grippo/strmatch"]
+# grippo's JSON nesting-depth scan behind parse_guard.
+json-depth = ["dep:grippo", "grippo/json-depth"]
 parse = ["strmatch", "grippo/parse", "serde_json"]
 
 # Tiers, and why `metrics` pulls the OTLP exporters: docs/core-pillars/metrics.md#feature-tiers.
@@ -118,7 +120,7 @@ scaling = ["parking_lot", "tracing"]
 
 # docs/feature-flags.md#worker-pool
 worker-pool = ["rayon", "config", "metrics", "concurrency", "tokio", "tokio-util", "sysinfo", "parking_lot", "tracing"]
-worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "dep:wide"]
+worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "json-depth"]
 worker = ["worker-batch"]
 
 worker-msgpack = ["worker", "rmpv"]
@@ -135,8 +137,8 @@ bench-memory = ["cli-service", "deployment", "transport-memory"]
 
 io = ["parking_lot", "dep:jiff", "compression", "tracing", "tokio"]
 
-# `wide` compiles parse_guard, which caps the depth of an original filed under `_json`.
-dlq = ["io", "concurrency", "base64", "serde_json", "serde_json/raw_value", "tokio", "tokio-util", "tracing", "dep:wide"]
+# `json-depth` compiles parse_guard, which caps the depth of an original filed under `_json`.
+dlq = ["io", "concurrency", "base64", "serde_json", "serde_json/raw_value", "tokio", "tokio-util", "tracing", "json-depth"]
 dlq-kafka = ["dlq", "transport-kafka"]
 dlq-http = ["dlq", "reqwest", "tls"]
 
@@ -145,7 +147,7 @@ output-file = ["io", "serde_json", "tracing"]
 expression = ["dep:cel", "serde_json"]
 
 # docs/pipeline/rules.md
-rules = ["expression", "strmatch", "sonic-rs", "memchr", "serde_json", "dep:wide", "tracing"]
+rules = ["expression", "strmatch", "sonic-rs", "memchr", "serde_json", "json-depth", "grippo/json-paths", "grippo/expr", "tracing"]
 
 deployment = ["yaml", "serde_json"]
 # Needs a Docker daemon at test time.
@@ -167,13 +169,13 @@ geoip-download = ["http", "reqwest/query", "dep:flate2", "dep:tar", "tokio", "de
 
 config-reload = ["config", "parking_lot", "tokio", "tracing"]
 
-transport = ["tokio", "serde_json", "rmpv", "regex", "memchr", "sonic-rs", "parking_lot", "tracing", "metrics-core", "bytes", "dep:wide"]
+transport = ["tokio", "serde_json", "rmpv", "regex", "memchr", "sonic-rs", "parking_lot", "tracing", "metrics-core", "bytes", "json-depth", "grippo/expr"]
 transport-trace = ["transport", "dep:opentelemetry"]
 transport-memory = ["transport"]
 # Kafka config and token types with no librdkafka.
 transport-kafka-config = ["transport", "base64"]
 # `rustls-native-certs` reads the OS store into ssl.ca.pem for `trust: native` beside CA files. `arc-swap` holds the consumer a rebuild replaces.
-transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "regex", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap"]
+transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap"]
 # Kafka fixtures for consumer test suites. Needs a Docker daemon at test time.
 transport-kafka-test-support = ["transport-kafka", "deployment-test-support", "dep:tempfile", "tokio/process"]
 # Shaped senders and delivery approaches for tests and benches: src/transport/test_support/mod.rs
@@ -336,8 +338,6 @@ snap = { version = ">=1.1.2, <2", optional = true }
 
 sonic-rs = { version = ">=0.5.12, <1", optional = true }
 
-# The unsafe lives in wide/safe_arch, since this crate denies unsafe_code.
-wide = { version = ">=1.7.1, <2", optional = true }
 
 regex = { version = ">=1.13.2, <2", optional = true }
 memchr = { version = ">=2.8.3, <3", optional = true }
@@ -475,6 +475,16 @@ required-features = ["config"]
 name = "logger_benchmark"
 harness = false
 required-features = ["logger"]
+
+[[bench]]
+name = "masking_benchmark"
+harness = false
+required-features = ["logger"]
+
+[[bench]]
+name = "topic_resolver_benchmark"
+harness = false
+required-features = ["transport-kafka"]
 
 [[bench]]
 name = "engine_benchmark"

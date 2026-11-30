@@ -365,7 +365,7 @@ impl BatchEngine {
     /// Parse, filter, and transform a batch of raw messages.
     ///
     /// Pipeline phases per chunk:
-    /// 1. **Pre-route** -- SIMD field extraction + filter evaluation (sequential, ~100 ns/msg)
+    /// 1. **Pre-route** -- filter evaluation over the raw bytes (sequential)
     /// 2. **Parse** -- `sonic_rs::from_slice` + known-field extraction (sequential, ~1-5 us/msg)
     /// 3. **Transform** -- user closure via rayon `par_iter_mut` (parallel)
     ///

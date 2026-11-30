@@ -54,8 +54,8 @@
 //! };
 //! PARSERS.register("tag", Arc::new(make))?;
 //!
-//! // `format: auto`, the default, picks `tag` by its signature.
-//! let plan = ParsePlan::compile(&scalo::parse::from_cascade()?, &PARSERS)?;
+//! // `chain: auto` picks `tag` by its signature.
+//! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::chain("auto")?, &PARSERS)?;
 //! let mut out = Fields::new();
 //! plan.parse(b"tag:web", &mut plan.source_state(), &mut out);
 //! assert_eq!(out.get("tag").map(|v| &*v.bytes), Some(&b"web"[..]));
@@ -78,25 +78,23 @@ use crate::registry::Registry;
 pub type ParserConstructor =
     dyn Fn(&str, Option<&serde_json::Value>) -> Result<Arc<dyn Parser>, ResolveError> + Send + Sync;
 
-/// Names config reads as keywords, which no parser can take.
-pub const RESERVED_NAMES: &[&str] = &["auto", "raw", "reject"];
+/// Words a chain reads as keywords, which no parser can take.
+pub const RESERVED_NAMES: &[&str] = &["auto", "each", "field", "raw", "reject"];
 
 /// The parser constructors config can name, keyed by format. Register at
 /// startup, before a plan compiles.
 pub static PARSERS: Registry<ParserConstructor> = Registry::new("parser", RESERVED_NAMES);
 
-/// The `parse` section of the cascade, or the defaults when it is absent. A
-/// source with a section of its own reads it with [`crate::cascade::section`].
+/// The `parse` section of the cascade, or `None` when it is absent, since a
+/// config must name its chain. A source with a section of its own reads it
+/// with `crate::cascade::section::<Option<ParseConfig>>`.
 ///
 /// # Errors
 ///
 /// [`CascadeError`] when the section is present but does not deserialise.
-pub fn from_cascade() -> Result<ParseConfig, CascadeError> {
+pub fn from_cascade() -> Result<Option<ParseConfig>, CascadeError> {
     crate::cascade::section("parse")
 }
-
-#[cfg(feature = "transport")]
-impl crate::transport::FromCascade for ParseConfig {}
 
 impl Resolve for Registry<ParserConstructor> {
     fn resolve(
@@ -260,25 +258,22 @@ mod tests {
     #[test]
     fn a_plan_compiles_over_the_registry_by_name_and_by_detection() {
         let registry = registry();
-        let named = ParseConfig {
-            format: FormatChoice::Named(vec!["probe:fw".to_owned()]),
-            ..ParseConfig::default()
-        };
+        let chain = |text: &str| ParseConfig::chain(text).unwrap();
         // (config, input, status, body)
         let cases: [(ParseConfig, &[u8], Status, Option<&[u8]>); 3] = [
-            (named, b"probe:fw:deny", Status::Parsed, Some(b"deny")),
             (
-                ParseConfig::default(),
+                chain("probe:fw"),
+                b"probe:fw:deny",
+                Status::Parsed,
+                Some(b"deny"),
+            ),
+            (
+                chain("auto"),
                 b"probe:allow",
                 Status::Parsed,
                 Some(b"allow"),
             ),
-            (
-                ParseConfig::default(),
-                b"nothing here",
-                Status::Fallback,
-                None,
-            ),
+            (chain("auto"), b"nothing here", Status::Fallback, None),
         ];
         for (config, input, status, body) in cases {
             let plan = ParsePlan::compile(&config, &registry).unwrap();
@@ -297,86 +292,42 @@ mod tests {
     fn every_top_level_key_reaches_parse_config_from_yaml_and_env() {
         use std::collections::BTreeMap;
 
-        let named = |name: &str| FormatChoice::Named(vec![name.to_owned()]);
-        // (key, YAML under `parse:`, env value, the config both give)
-        let cases: [(&str, &str, &str, ParseConfig); 7] = [
+        let with = |edit: fn(&mut ParseConfig)| {
+            let mut config = ParseConfig::chain("syslog").unwrap();
+            edit(&mut config);
+            config
+        };
+        // (key, YAML under `parse:` beside `chain: syslog`, env value, the config both give)
+        let cases: [(&str, &str, &str, ParseConfig); 5] = [
             (
-                "format",
-                "format: syslog",
-                "syslog",
-                ParseConfig {
-                    format: named("syslog"),
-                    ..ParseConfig::default()
-                },
+                "chain",
+                "chain: syslog > auto",
+                "syslog > auto",
+                ParseConfig::chain("syslog > auto").unwrap(),
             ),
+            ("max_depth", "max_depth: 7", "7", with(|c| c.max_depth = 7)),
             (
-                "max_depth",
-                "max_depth: 7",
-                "7",
-                ParseConfig {
-                    max_depth: 7,
-                    ..ParseConfig::default()
-                },
-            ),
-            (
-                "layers",
-                "layers: [{format: syslog, prefix: \"sys.\"}]",
-                "[{format = \"syslog\", prefix = \"sys.\"}]",
-                ParseConfig {
-                    layers: vec![LayerConfig {
-                        format: named("syslog"),
-                        prefix: Some("sys.".to_owned()),
-                        settings: BTreeMap::new(),
-                    }],
-                    ..ParseConfig::default()
-                },
-            ),
-            (
-                "fields",
-                "fields: [{field: message, format: kv}]",
-                "[{field = \"message\", format = \"kv\"}]",
-                ParseConfig {
-                    fields: vec![FieldLayerConfig {
-                        field: "message".to_owned(),
-                        format: named("kv"),
-                        prefix: None,
-                        settings: BTreeMap::new(),
-                    }],
-                    ..ParseConfig::default()
-                },
+                "max_invocations",
+                "max_invocations: 9",
+                "9",
+                with(|c| c.max_invocations = 9),
             ),
             (
                 "fallback",
                 "fallback: reject",
                 "reject",
-                ParseConfig {
-                    fallback: FallbackConfig::Reject,
-                    ..ParseConfig::default()
-                },
+                with(|c| c.fallback = FallbackConfig::Reject),
             ),
             (
-                "identify",
-                "identify: true",
-                "true",
-                ParseConfig {
-                    identify: IdentifyConfig {
-                        enabled: true,
-                        ..IdentifyConfig::default()
-                    },
-                    ..ParseConfig::default()
-                },
-            ),
-            (
-                "syslog",
-                "syslog: {strict: true}",
-                "{strict = true}",
-                ParseConfig {
-                    settings: BTreeMap::from([(
+                "settings",
+                "settings: {syslog: {strict: true}}",
+                "{syslog = {strict = true}}",
+                with(|c| {
+                    c.settings = BTreeMap::from([(
                         "syslog".to_owned(),
                         serde_json::json!({ "strict": true }),
-                    )]),
-                    ..ParseConfig::default()
-                },
+                    )]);
+                }),
             ),
         ];
         let load = |dir: &std::path::Path| {
@@ -388,31 +339,46 @@ mod tests {
                 ..crate::config::ConfigOptions::default()
             })
             .unwrap()
-            .unmarshal_key_registered::<ParseConfig>("parse")
+            .unmarshal_key_registered::<Option<ParseConfig>>("parse")
             .map_err(|e| e.to_string())
         };
         for (key, yaml, env, want) in cases {
+            let base = if key == "chain" {
+                ""
+            } else {
+                "  chain: syslog\n"
+            };
             let yaml_dir = tempfile::tempdir().unwrap();
             let file = yaml_dir.path().join("settings.yaml");
-            std::fs::write(file, format!("parse:\n  {yaml}\n")).unwrap();
-            assert_eq!(load(yaml_dir.path()), Ok(want.clone()), "{key} from YAML");
+            std::fs::write(file, format!("parse:\n{base}  {yaml}\n")).unwrap();
+            assert_eq!(
+                load(yaml_dir.path()),
+                Ok(Some(want.clone())),
+                "{key} from YAML"
+            );
 
+            let mut vars = vec![(
+                format!("PARSEKEYS__PARSE__{}", key.to_ascii_uppercase()),
+                Some(env),
+            )];
+            if key != "chain" {
+                vars.push(("PARSEKEYS__PARSE__CHAIN".to_owned(), Some("syslog")));
+            }
             let empty_dir = tempfile::tempdir().unwrap();
-            let var = format!("PARSEKEYS__PARSE__{}", key.to_ascii_uppercase());
-            let from_env = temp_env::with_var(&var, Some(env), || load(empty_dir.path()));
-            assert_eq!(from_env, Ok(want), "{key} from env");
+            let from_env = temp_env::with_vars(vars, || load(empty_dir.path()));
+            assert_eq!(from_env, Ok(Some(want)), "{key} from env");
         }
     }
 
-    /// `from_cascade` reads the `parse` key, and the defaults stand where the
-    /// section is absent.
+    /// `from_cascade` reads the `parse` key, and is `None` where the section
+    /// is absent.
     #[cfg(feature = "config")]
     #[test]
     fn from_cascade_reads_the_parse_key() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "parse:\n  max_depth: 2\n  fallback: reject\n",
+            "parse:\n  chain: syslog\n  max_depth: 2\n  fallback: reject\n",
         )
         .unwrap();
         crate::config::setup(crate::config::ConfigOptions {
@@ -422,12 +388,12 @@ mod tests {
             ..crate::config::ConfigOptions::default()
         })
         .unwrap();
-        let config = from_cascade().unwrap();
+        let config = from_cascade().unwrap().unwrap();
         assert_eq!(
             (config.max_depth, config.fallback),
             (2, FallbackConfig::Reject)
         );
-        let absent: ParseConfig = crate::cascade::section("absent.parse").unwrap();
-        assert_eq!(absent, ParseConfig::default());
+        let absent: Option<ParseConfig> = crate::cascade::section("absent.parse").unwrap();
+        assert_eq!(absent, None);
     }
 }

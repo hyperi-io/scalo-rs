@@ -142,7 +142,7 @@ impl YamlError {
 
 /// Whether line `index`, or any key it sits under, names a secret.
 fn under_sensitive_key(lines: &[&str], index: usize) -> bool {
-    if crate::sensitive::is_sensitive_name(lines[index]) {
+    if crate::sensitive::is_sensitive_name(key_of(lines[index].trim_start())) {
         return true;
     }
     let mut indent = indentation(lines[index]);

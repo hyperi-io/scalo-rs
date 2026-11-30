@@ -9,7 +9,7 @@ It is built for the hot path. For APIs, orchestrators and integration glue there
 ## What it gives you
 
 - A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
-- Structured logs, JSON in a container and readable text at a terminal. Passwords, tokens, keys, URL passwords and named personal-data fields are written as `[REDACTED]`.
+- Structured logs, JSON in a container and readable text at a terminal. Passwords, tokens, keys, URL passwords, gitleaks-detected secrets and named personal-data fields are written as a redaction token such as `[CREDENTIAL_FIELD_REDACTED]`.
 - Prometheus and OpenTelemetry metrics with the `metrics` feature, with `/livez` and `/readyz` served on the same listener as `/metrics`.
 - `MemoryGuard`, which reads the cgroup memory limit and tells the hot path when to stop taking work, so a service sheds load before the kernel OOM-kills it.
 - Transports for Kafka, gRPC, HTTP, files, pipes and in-memory, behind one sender and receiver interface.

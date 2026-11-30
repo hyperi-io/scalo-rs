@@ -6,11 +6,11 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Classify CEL expressions into performance tiers via text pattern matching.
+//! Classify CEL expressions into performance tiers.
 //!
-//! Tier 1 patterns are detected by regex and executed as SIMD field operations
-//! (no CEL engine). Expressions that don't match Tier 1 are classified as
-//! Tier 2 (standard CEL) or Tier 3 (complex CEL with restricted functions).
+//! Tier 1 is an expression grippo lowers to checks over the raw bytes, with
+//! no CEL engine. One it refuses is Tier 2 (standard CEL) or Tier 3 (complex
+//! CEL with restricted functions).
 
 use std::sync::LazyLock;
 
@@ -19,23 +19,11 @@ use regex::Regex;
 use super::config::FilterTier;
 use crate::cel_lexer::{self, Kind};
 
-/// Recognised Tier 1 operation extracted from the expression text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Tier1Op {
-    FieldExists { field: String },
-    FieldNotExists { field: String },
-    FieldEquals { field: String, value: String },
-    FieldNotEquals { field: String, value: String },
-    FieldStartsWith { field: String, prefix: String },
-    FieldEndsWith { field: String, suffix: String },
-    FieldContains { field: String, substring: String },
-}
-
 /// Result of classifying an expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassifyResult {
-    /// Expression matches a Tier 1 SIMD pattern.
-    Tier1(Tier1Op),
+    /// grippo lowers the expression, with no regex.
+    Tier1,
     /// Expression is valid CEL without restricted functions (Tier 2).
     Tier2 { fields: Vec<String> },
     /// Expression uses restricted functions (Tier 3).
@@ -46,41 +34,12 @@ impl ClassifyResult {
     #[must_use]
     pub fn tier(&self) -> FilterTier {
         match self {
-            Self::Tier1(_) => FilterTier::Tier1,
+            Self::Tier1 => FilterTier::Tier1,
             Self::Tier2 { .. } => FilterTier::Tier2,
             Self::Tier3 { .. } => FilterTier::Tier3,
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tier 1 regex patterns (compiled once via LazyLock)
-// ---------------------------------------------------------------------------
-
-// Field name: word chars + dots for nested paths
-static RE_HAS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*has\(\s*([\w.]+)\s*\)\s*$").unwrap());
-
-static RE_NOT_HAS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*!\s*has\(\s*([\w.]+)\s*\)\s*$").unwrap());
-
-static RE_EQ_STR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*==\s*"((?:[^"\\]|\\.)*)"\s*$"#).unwrap());
-
-static RE_NEQ_STR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*([\w.]+)\s*!=\s*"((?:[^"\\]|\\.)*)"\s*$"#).unwrap());
-
-static RE_STARTS_WITH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*([\w.]+)\s*\.\s*startsWith\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$"#).unwrap()
-});
-
-static RE_ENDS_WITH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*([\w.]+)\s*\.\s*endsWith\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$"#).unwrap()
-});
-
-static RE_CONTAINS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^\s*([\w.]+)\s*\.\s*contains\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*$"#).unwrap()
-});
 
 // Restricted function names (Tier 3)
 const RESTRICTED_FUNCTIONS: &[&str] = &[
@@ -132,9 +91,9 @@ const CEL_KEYWORDS: &[&str] = &[
 ///
 /// ```rust,ignore
 /// let result = classify("has(_table)");
-/// assert!(matches!(result, Ok(ClassifyResult::Tier1(..))));
+/// assert!(matches!(result, Ok(ClassifyResult::Tier1)));
 ///
-/// let result = classify("severity > 3 && source != \"internal\"");
+/// let result = classify("size(tags) > 3");
 /// assert!(matches!(result, Ok(ClassifyResult::Tier2 { .. })));
 /// ```
 pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
@@ -143,9 +102,8 @@ pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
         return Err("empty expression".into());
     }
 
-    // Try Tier 1 patterns first (ordered by expected frequency)
-    if let Some(op) = try_tier1(trimmed) {
-        return Ok(ClassifyResult::Tier1(op));
+    if grippo::expr::Program::compile_with(trimmed, &super::compiled::lowering(false)).is_ok() {
+        return Ok(ClassifyResult::Tier1);
     }
 
     // Not Tier 1 -- check for restricted functions (Tier 3) vs standard (Tier 2)
@@ -157,114 +115,6 @@ pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
     } else {
         Ok(ClassifyResult::Tier2 { fields })
     }
-}
-
-/// Try to match a Tier 1 pattern. Returns `None` if no pattern matches.
-fn try_tier1(expr: &str) -> Option<Tier1Op> {
-    // has(field)
-    if let Some(caps) = RE_HAS.captures(expr) {
-        return Some(Tier1Op::FieldExists {
-            field: caps[1].to_string(),
-        });
-    }
-
-    // !has(field)
-    if let Some(caps) = RE_NOT_HAS.captures(expr) {
-        return Some(Tier1Op::FieldNotExists {
-            field: caps[1].to_string(),
-        });
-    }
-
-    // field == "value"
-    if let Some(caps) = RE_EQ_STR.captures(expr) {
-        return Some(Tier1Op::FieldEquals {
-            field: caps[1].to_string(),
-            value: decode_literal(&caps[2])?,
-        });
-    }
-
-    // field != "value"
-    if let Some(caps) = RE_NEQ_STR.captures(expr) {
-        return Some(Tier1Op::FieldNotEquals {
-            field: caps[1].to_string(),
-            value: decode_literal(&caps[2])?,
-        });
-    }
-
-    // field.startsWith("prefix")
-    if let Some(caps) = RE_STARTS_WITH.captures(expr) {
-        return Some(Tier1Op::FieldStartsWith {
-            field: caps[1].to_string(),
-            prefix: decode_literal(&caps[2])?,
-        });
-    }
-
-    // field.endsWith("suffix")
-    if let Some(caps) = RE_ENDS_WITH.captures(expr) {
-        return Some(Tier1Op::FieldEndsWith {
-            field: caps[1].to_string(),
-            suffix: decode_literal(&caps[2])?,
-        });
-    }
-
-    // field.contains("substring")
-    if let Some(caps) = RE_CONTAINS.captures(expr) {
-        return Some(Tier1Op::FieldContains {
-            field: caps[1].to_string(),
-            substring: decode_literal(&caps[2])?,
-        });
-    }
-
-    None
-}
-
-/// The value of the CEL string literal whose text between the quotes is
-/// `raw`. `None` for an escape CEL rejects, which leaves the rule to Tier 2,
-/// where the CEL parser reports it.
-fn decode_literal(raw: &str) -> Option<String> {
-    if !raw.contains('\\') {
-        return Some(raw.to_owned());
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        let decoded = match chars.next()? {
-            'a' => '\u{07}',
-            'b' => '\u{08}',
-            'f' => '\u{0c}',
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            'v' => '\u{0b}',
-            c @ ('\\' | '?' | '"' | '\'' | '`') => c,
-            'x' | 'X' => hex_char(&mut chars, 2)?,
-            'u' => hex_char(&mut chars, 4)?,
-            'U' => hex_char(&mut chars, 8)?,
-            first @ '0'..='3' => {
-                let mut code = first.to_digit(8)?;
-                for _ in 0..2 {
-                    code = code * 8 + chars.next()?.to_digit(8)?;
-                }
-                char::from_u32(code)?
-            }
-            _ => return None,
-        };
-        out.push(decoded);
-    }
-    Some(out)
-}
-
-/// The character the next `digits` hex digits of `chars` name.
-fn hex_char(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
-    let mut code = 0u32;
-    for _ in 0..digits {
-        code = code * 16 + chars.next()?.to_digit(16)?;
-    }
-    char::from_u32(code)
 }
 
 /// Whether the expression calls a restricted function (Tier 3), read with the
@@ -329,130 +179,31 @@ fn extract_field_references(expr: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Every form grippo lowers is Tier 1: field presence, comparison, the
+    /// string calls, `in` and boolean trees, with any spacing.
     #[test]
-    fn classify_has_field() {
-        let result = classify("has(_table)").unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldExists { ref field }) if field == "_table"
-        ));
-    }
-
-    #[test]
-    fn classify_not_has_field() {
-        let result = classify("!has(_internal)").unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldNotExists { ref field }) if field == "_internal"
-        ));
-    }
-
-    #[test]
-    fn classify_field_equals_string() {
-        let result = classify(r#"status == "poison""#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldEquals { ref field, ref value })
-                if field == "status" && value == "poison"
-        ));
-    }
-
-    /// A Tier 1 literal holds the value CEL reads from it, not its text. An
-    /// escape CEL rejects leaves the rule to Tier 2.
-    #[test]
-    fn tier1_literals_are_decoded_as_cel_reads_them() {
-        let cases = [
-            (r#"path == "C:\\temp""#, Some(r"C:\temp")),
-            (r#"m.contains("a\tb")"#, Some("a\tb")),
-            (
-                r#"m.startsWith("\x41\u00e9\U0001F600")"#,
-                Some("A\u{e9}\u{1F600}"),
-            ),
-            (r#"m.endsWith("\101\?\'")"#, Some("A?'")),
-            (r#"msg == "a\"b""#, Some("a\"b")),
-            (r#"m != "\q""#, None),
-            (r#"m == "\u12""#, None),
-            (r#"m == "\uD800""#, None),
-        ];
-        for (expr, want) in cases {
-            let got = match classify(expr).unwrap() {
-                ClassifyResult::Tier1(
-                    Tier1Op::FieldEquals { value, .. }
-                    | Tier1Op::FieldNotEquals { value, .. }
-                    | Tier1Op::FieldStartsWith { prefix: value, .. }
-                    | Tier1Op::FieldEndsWith { suffix: value, .. }
-                    | Tier1Op::FieldContains {
-                        substring: value, ..
-                    },
-                ) => Some(value),
-                ClassifyResult::Tier2 { .. } => None,
-                other => panic!("{expr} classified as {other:?}"),
-            };
-            assert_eq!(got.as_deref(), want, "{expr}");
+    fn what_grippo_lowers_is_tier1() {
+        for expr in [
+            "has(_table)",
+            "!has(_internal)",
+            "  has( _table )  ",
+            r#"status == "poison""#,
+            r#"source != "internal""#,
+            r#"host.startsWith("prod-")"#,
+            r#"file.endsWith(".log")"#,
+            r#"message.contains("ERROR")"#,
+            r#"metadata.source == "kafka""#,
+            r#"path == "C:\\temp""#,
+            r#"field == "matches""#,
+            r#"severity > 3 && source != "internal""#,
+        ] {
+            assert_eq!(classify(expr).unwrap(), ClassifyResult::Tier1, "{expr:?}");
         }
     }
 
     #[test]
-    fn classify_field_not_equals() {
-        let result = classify(r#"source != "internal""#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldNotEquals { ref field, ref value })
-                if field == "source" && value == "internal"
-        ));
-    }
-
-    #[test]
-    fn classify_starts_with() {
-        let result = classify(r#"host.startsWith("prod-")"#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldStartsWith { ref field, ref prefix })
-                if field == "host" && prefix == "prod-"
-        ));
-    }
-
-    #[test]
-    fn classify_ends_with() {
-        let result = classify(r#"name.endsWith(".log")"#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldEndsWith { ref field, ref suffix })
-                if field == "name" && suffix == ".log"
-        ));
-    }
-
-    #[test]
-    fn classify_contains() {
-        let result = classify(r#"path.contains("/api/")"#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldContains { ref field, ref substring })
-                if field == "path" && substring == "/api/"
-        ));
-    }
-
-    #[test]
-    fn classify_dotted_path() {
-        let result = classify(r#"metadata.source == "aws""#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-        assert!(matches!(
-            result,
-            ClassifyResult::Tier1(Tier1Op::FieldEquals { ref field, ref value })
-                if field == "metadata.source" && value == "aws"
-        ));
-    }
-
-    #[test]
-    fn classify_compound_expression_is_tier2() {
-        let result = classify(r#"severity > 3 && source != "internal""#).unwrap();
+    fn a_compound_expression_grippo_refuses_is_tier2() {
+        let result = classify(r#"size(tags) > 3 && source != "internal""#).unwrap();
         assert_eq!(result.tier(), FilterTier::Tier2);
     }
 
@@ -490,27 +241,14 @@ mod tests {
     }
 
     #[test]
-    fn classify_whitespace_tolerance() {
-        let result = classify("  has( _table )  ").unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
-    }
-
-    #[test]
     fn classify_tier2_extracts_fields() {
-        let result = classify(r#"severity > 3 && source != "internal""#).unwrap();
+        let result = classify(r#"size(tags) > 3 && source != "internal""#).unwrap();
         if let ClassifyResult::Tier2 { fields } = result {
-            assert!(fields.contains(&"severity".to_string()));
+            assert!(fields.contains(&"tags".to_string()));
             assert!(fields.contains(&"source".to_string()));
         } else {
-            panic!("Expected Tier2");
+            panic!("Expected Tier2, got {result:?}");
         }
-    }
-
-    #[test]
-    fn restricted_function_in_string_not_detected() {
-        // "matches" inside a string literal should NOT trigger Tier 3
-        let result = classify(r#"field == "matches""#).unwrap();
-        assert_eq!(result.tier(), FilterTier::Tier1);
     }
 
     /// Regression: real `.matches()` after a same-name
@@ -553,11 +291,11 @@ mod tests {
     }
 
     #[test]
-    fn a_restricted_name_in_a_literal_or_comment_stays_tier2() {
+    fn a_restricted_name_in_a_literal_or_comment_is_not_tier3() {
         for expr in QUOTED_NAMES {
-            assert_eq!(
+            assert_ne!(
                 classify(expr).unwrap().tier(),
-                FilterTier::Tier2,
+                FilterTier::Tier3,
                 "{expr:?}"
             );
         }
@@ -567,10 +305,7 @@ mod tests {
     /// a field nor reads as one.
     #[test]
     fn fields_are_read_as_the_lexer_reads_literals() {
-        let fields = |expr: &str| match classify(expr).unwrap() {
-            ClassifyResult::Tier2 { fields } | ClassifyResult::Tier3 { fields } => fields,
-            other @ ClassifyResult::Tier1(_) => panic!("{expr:?} is {other:?}"),
-        };
+        let fields = extract_field_references;
         assert_eq!(fields(r#"'"' == host || port > 1"#), ["host", "port"]);
         assert_eq!(
             fields(r#"r"severity" == name && b'x' != tag"#),

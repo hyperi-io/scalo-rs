@@ -14,7 +14,7 @@ It all comes wired together, secrets included. In a DFE deployment every Rust se
 ## What it gives you
 
 - A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
-- Structured logs, JSON in a container and readable text at a terminal, with passwords, tokens, keys and named personal-data fields written as `[REDACTED]`.
+- Structured logs, JSON in a container and readable text at a terminal, with passwords, tokens, keys, gitleaks-detected secrets and named personal-data fields written as a redaction token such as `[CREDENTIAL_FIELD_REDACTED]`.
 - Prometheus and OpenTelemetry metrics, with `/livez` and `/readyz` on the same listener as `/metrics`.
 - A cgroup-aware memory guard, so a service stops taking work before the kernel OOM-kills it.
 - Kafka, gRPC, HTTP, file, pipe and in-memory transports behind one sender and receiver interface.

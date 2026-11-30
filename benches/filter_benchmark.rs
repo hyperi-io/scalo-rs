@@ -21,6 +21,9 @@ const SAMPLE_PAYLOAD: &[u8] = br#"{"_table":"events","host":"prod-web01","source
 
 const POISON_PAYLOAD: &[u8] = br#"{"_table":"events","status":"poison","data":"x"}"#;
 
+#[cfg(feature = "expression")]
+const RECORD_1KB: &[u8] = br#"{"_table":"events","timestamp":"2026-04-10T12:00:00.123Z","host":"prod-web07","source":"external","source_type":"syslog","severity":5,"id":1234567,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","tags":["auth","pii","prod"],"event":{"category":"authentication","action":"login","outcome":"failure","risk_score":72,"duration_ms":184},"user":{"name":"alice","id":"u-4821","roles":["admin","ops"],"domain":"corp"},"client":{"ip":"10.20.30.40","port":51544,"geo":{"country":"AU","region":"NSW","city":"Sydney"}},"http":{"method":"POST","path":"/api/v2/session","status":401,"user_agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36","request_bytes":512,"response_bytes":128},"labels":{"cluster":"prod-syd-1","namespace":"ingest","pod":"ingest-7f9c4b6d8-x2kqp","node":"worker-14"},"message":"Authentication failed for user alice from 10.20.30.40: invalid credentials after 3 attempts within the lockout window, account flagged for review by the operations queue"}"#;
+
 fn bench_no_filters_baseline(c: &mut Criterion) {
     let engine = TransportFilterEngine::empty();
 
@@ -206,6 +209,87 @@ fn bench_tier3_regex_cel(c: &mut Criterion) {
     group.finish();
 }
 
+/// One inbound drop rule per case, each asserted to match `RECORD_1KB` before it is timed.
+#[cfg(feature = "expression")]
+fn bench_cel_1kb(
+    c: &mut Criterion,
+    group_name: &str,
+    tier_config: &TransportFilterTierConfig,
+    cases: &[(&str, &str)],
+) {
+    let mut group = c.benchmark_group(group_name);
+    group.throughput(Throughput::Elements(1));
+    for &(name, expression) in cases {
+        let engine = TransportFilterEngine::new(
+            &[FilterRule {
+                expression: expression.into(),
+                action: FilterAction::Drop,
+            }],
+            &[],
+            tier_config,
+        )
+        .unwrap();
+        assert_eq!(
+            engine.apply_inbound(RECORD_1KB),
+            FilterDisposition::Drop,
+            "{expression}"
+        );
+        group.bench_function(name, |b| {
+            b.iter(|| std::hint::black_box(engine.apply_inbound(std::hint::black_box(RECORD_1KB))));
+        });
+    }
+    group.finish();
+}
+
+#[cfg(feature = "expression")]
+fn bench_tier2_cel_1kb(c: &mut Criterion) {
+    let tier_config = TransportFilterTierConfig {
+        allow_cel_filters_in: true,
+        ..Default::default()
+    };
+    bench_cel_1kb(
+        c,
+        "filter_tier2_cel_1kb",
+        &tier_config,
+        &[
+            (
+                "compound_top_level",
+                r#"severity > 3 && source != "internal""#,
+            ),
+            (
+                "compound_nested",
+                r#"event.outcome == "failure" && event.risk_score >= 50"#,
+            ),
+            (
+                "in_list",
+                r#"http.method in ["POST", "PUT"] && user.domain == "corp""#,
+            ),
+        ],
+    );
+}
+
+#[cfg(feature = "expression")]
+fn bench_tier3_cel_1kb(c: &mut Criterion) {
+    let tier_config = TransportFilterTierConfig {
+        allow_cel_filters_in: true,
+        allow_complex_filters_in: true,
+        ..Default::default()
+    };
+    bench_cel_1kb(
+        c,
+        "filter_tier3_cel_1kb",
+        &tier_config,
+        &[
+            ("regex_top_level", r#"host.matches("^prod-web[0-9]+$")"#),
+            (
+                "regex_nested",
+                r#"http.user_agent.matches("Chrome/[0-9]+")"#,
+            ),
+            ("exists", r#"tags.exists(t, t == "pii")"#),
+        ],
+    );
+}
+
 #[cfg(feature = "expression")]
 criterion_group!(
     benches,
@@ -217,6 +301,8 @@ criterion_group!(
     bench_tier1_first_match_wins,
     bench_tier2_compound_cel,
     bench_tier3_regex_cel,
+    bench_tier2_cel_1kb,
+    bench_tier3_cel_1kb,
 );
 
 #[cfg(not(feature = "expression"))]
