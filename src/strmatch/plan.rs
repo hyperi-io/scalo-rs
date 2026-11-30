@@ -211,15 +211,11 @@ fn match_set_is(ac: &AhoCorasick, anchor: Anchor, hay: &[u8]) -> bool {
         // position is 0, so if any match is at position 0, the leftmost is
         // at position 0. Checking the leftmost is sufficient for `AtStart`.
         Anchor::AtStart => ac.find(hay).is_some_and(|m| m.start() == 0),
-        // The leftmost match is not necessarily the rightmost -- its end may
-        // be well short of `hay.len()` even when a later match ends exactly
-        // there. Walk every match.
-        Anchor::AtEnd => ac.find_iter(hay).any(|m| m.end() == hay.len()),
-        // Same problem as `AtEnd`: the leftmost match might satisfy only
-        // the start constraint, while a different match (or none) satisfies
-        // both. Walk every match.
+        // Non-overlapping matches can hide the one that ends at `hay.len()`:
+        // `a` hides `ab` in `ab`. The automaton is `Standard`, so walk them all.
+        Anchor::AtEnd => ac.find_overlapping_iter(hay).any(|m| m.end() == hay.len()),
         Anchor::Exact => ac
-            .find_iter(hay)
+            .find_overlapping_iter(hay)
             .any(|m| m.start() == 0 && m.end() == hay.len()),
     }
 }
@@ -235,19 +231,17 @@ fn match_set_find(ac: &AhoCorasick, anchor: Anchor, hay: &[u8]) -> Option<Match>
             start: m.start(),
             end: m.end(),
         }),
-        // Find any match that ends at `hay.len()` -- not just the leftmost.
+        // The earliest start that ends at `hay.len()`, as the regex finds it.
         Anchor::AtEnd => ac
-            .find_iter(hay)
-            .find(|m| m.end() == hay.len())
+            .find_overlapping_iter(hay)
+            .filter(|m| m.end() == hay.len())
+            .min_by_key(aho_corasick::Match::start)
             .map(|m| Match {
                 start: m.start(),
                 end: m.end(),
             }),
-        // Find any match that satisfies both endpoints. Iterating is
-        // bounded by the number of AC hits in the haystack and short-
-        // circuits on the first satisfying match.
         Anchor::Exact => ac
-            .find_iter(hay)
+            .find_overlapping_iter(hay)
             .find(|m| m.start() == 0 && m.end() == hay.len())
             .map(|m| Match {
                 start: m.start(),
@@ -311,29 +305,15 @@ fn match_shape_find(op: &ShapeOp, hay: &[u8]) -> Option<Match> {
 // ---------------------------------------------------------------------------
 
 fn collect_set(ac: &AhoCorasick, anchor: Anchor, hay: &[u8], out: &mut Vec<Match>) {
-    // AhoCorasick::find_iter yields non-overlapping leftmost-first
-    // matches. For non-`Anywhere` anchors, filter by the position
-    // constraint. In practice an anchored set produces at most one
-    // valid match (since the position is fixed), but we let the
-    // iterator yield naturally and filter.
-    for m in ac.find_iter(hay) {
-        let keep = match anchor {
-            Anchor::Anywhere => true,
-            Anchor::AtStart => m.start() == 0,
-            Anchor::AtEnd => m.end() == hay.len(),
-            Anchor::Exact => m.start() == 0 && m.end() == hay.len(),
-        };
-        if keep {
-            out.push(Match {
-                start: m.start(),
-                end: m.end(),
-            });
-            // For anchored sets there can be at most one match.
-            if !matches!(anchor, Anchor::Anywhere) {
-                break;
-            }
-        }
+    // An anchored set matches at most once.
+    if anchor != Anchor::Anywhere {
+        out.extend(match_set_find(ac, anchor, hay));
+        return;
     }
+    out.extend(ac.find_iter(hay).map(|m| Match {
+        start: m.start(),
+        end: m.end(),
+    }));
 }
 
 fn collect_shape(op: &ShapeOp, hay: &[u8], out: &mut Vec<Match>) {

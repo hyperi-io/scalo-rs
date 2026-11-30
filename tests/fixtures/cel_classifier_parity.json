@@ -13,6 +13,8 @@
     { "expression": "host.endsWith(\".internal\")", "tier": 1, "op_kind": "field_ends_with", "op_field": "host", "op_value": ".internal" },
     { "expression": "message.contains(\"error\")", "tier": 1, "op_kind": "field_contains", "op_field": "message", "op_value": "error" },
     { "expression": "metadata.host.startsWith(\"db-\")", "tier": 1, "op_kind": "field_starts_with", "op_field": "metadata.host", "op_value": "db-" },
+    { "expression": "path == \"C:\\\\temp\"", "tier": 1, "op_kind": "field_equals", "op_field": "path", "op_value": "C:\\temp" },
+    { "expression": "msg == \"a\\\"b\"", "tier": 1, "op_kind": "field_equals", "op_field": "msg", "op_value": "a\"b" },
 
     { "expression": "severity > 3", "tier": 2, "fields": ["severity"] },
     { "expression": "severity > 3 && source != \"internal\"", "tier": 2, "fields": ["severity", "source"] },

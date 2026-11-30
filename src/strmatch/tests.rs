@@ -233,7 +233,7 @@ fn empty_pattern_is_error() {
 mod equivalence {
     use super::*;
 
-    /// Compare `strmatch::is_match` against `regex::is_match` for every
+    /// Compare `strmatch` `is_match` and `find` against `regex` for every
     /// haystack in `cases`. Any divergence is a classification bug.
     fn assert_equivalent(pattern: &str, cases: &[&[u8]]) {
         let m = StrMatcher::new(pattern).unwrap();
@@ -243,6 +243,13 @@ mod equivalence {
                 m.is_match(hay),
                 r.is_match(hay),
                 "divergence on pattern {pattern:?} haystack {hay:?} \
+                 (strmatch tier: {})",
+                m.tier()
+            );
+            assert_eq!(
+                m.find(hay).map(|f| (f.start, f.end)),
+                r.find(hay).map(|f| (f.start(), f.end())),
+                "find divergence on pattern {pattern:?} haystack {hay:?} \
                  (strmatch tier: {})",
                 m.tier()
             );
@@ -289,8 +296,28 @@ mod equivalence {
             b"nothing here",
             b"AKIA1234",
             b"ghp_abc",
+            b"a",
+            b"ab",
+            b"xab",
+            b"abx",
+            b"/api/orders",
+            b"/api/users",
+            b"x/api/orders",
+            b"/api/orders/x",
         ];
-        for pattern in ["foo|bar|baz", "AKIA|ghp_|sk_live_", "^(?:foo|bar|baz)"] {
+        for pattern in [
+            "foo|bar|baz",
+            "AKIA|ghp_|sk_live_",
+            "^(?:foo|bar|baz)",
+            "(?:foo|bar|baz)$",
+            "^(?:foo|bar|baz)$",
+            "(?:a|ab)$",
+            "^(?:a|ab)$",
+            "^(?:ab|a)",
+            "^/api/(orders|users)$",
+            "^/api/(?:orders|users)",
+            "/api/(?:orders|users)$",
+        ] {
             assert_equivalent(pattern, cases);
         }
     }
