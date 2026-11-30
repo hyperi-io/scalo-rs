@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.54](https://github.com/hyperi-io/scalo-rs/compare/v2.14.53...v2.14.54) (2026-11-30)
+
+### Bug Fixes
+
+* move matching and masking onto grippo ([218af9c](https://github.com/hyperi-io/scalo-rs/commit/218af9c082af649f7c6927af62ea724b2cd7c33a))
+
 ## [2.14.53](https://github.com/hyperi-io/scalo-rs/compare/v2.14.52...v2.14.53) (2026-11-30)
 
 ### Bug Fixes
