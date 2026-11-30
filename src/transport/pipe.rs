@@ -525,7 +525,7 @@ mod tests {
     fn config_with_uncompilable_rule() -> PipeTransportConfig {
         PipeTransportConfig {
             filters_in: vec![crate::transport::filter::FilterRule {
-                expression: "size(tags) > 3".into(),
+                expression: "tags == owner".into(),
                 action: crate::transport::filter::FilterAction::Dlq,
             }],
             ..PipeTransportConfig::default()

@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_compound_expression_grippo_refuses_is_tier2() {
-        let result = classify(r#"size(tags) > 3 && source != "internal""#).unwrap();
+        let result = classify(r#"tags == owner && source != "internal""#).unwrap();
         assert_eq!(result.tier(), FilterTier::Tier2);
     }
 
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn classify_tier2_extracts_fields() {
-        let result = classify(r#"size(tags) > 3 && source != "internal""#).unwrap();
+        let result = classify(r#"tags == owner && source != "internal""#).unwrap();
         if let ClassifyResult::Tier2 { fields } = result {
             assert!(fields.contains(&"tags".to_string()));
             assert!(fields.contains(&"source".to_string()));
