@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.50](https://github.com/hyperi-io/scalo-rs/compare/v2.14.49...v2.14.50) (2026-11-30)
+
+### Bug Fixes
+
+* **transport:** filter eval counts, has, escapes ([4885ba2](https://github.com/hyperi-io/scalo-rs/commit/4885ba24dbfc661eadd2e9190ce8c5cf1acdd5f7))
+
 ## [2.14.49](https://github.com/hyperi-io/scalo-rs/compare/v2.14.48...v2.14.49) (2026-11-29)
 
 ### Bug Fixes
