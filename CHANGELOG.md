@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.51](https://github.com/hyperi-io/scalo-rs/compare/v2.14.50...v2.14.51) (2026-11-30)
+
+### Bug Fixes
+
+* **deps:** vector 0.62.0 for the compat tests ([ffeae8f](https://github.com/hyperi-io/scalo-rs/commit/ffeae8f120100bc46edb2375f4a3dba3628919c0))
+* **strmatch:** anchored sets, tier-1 quotes ([d04fc91](https://github.com/hyperi-io/scalo-rs/commit/d04fc9118649036c843bc5d3d44ac2ac389225db))
+
 ## [2.14.50](https://github.com/hyperi-io/scalo-rs/compare/v2.14.49...v2.14.50) (2026-11-30)
 
 ### Bug Fixes
