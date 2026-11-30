@@ -46,10 +46,22 @@ fn bench_tier1_field_exists(c: &mut Criterion) {
     )
     .unwrap();
 
+    let filter = scalo::transport::filter::compiled::CompiledFilter::from_expression(
+        "has(_table)",
+        FilterAction::Drop,
+        scalo::transport::filter::FilterDirection::In,
+        &TransportFilterTierConfig::default(),
+    )
+    .unwrap();
+
     let mut group = c.benchmark_group("filter_tier1_field_exists");
     group.throughput(Throughput::Elements(1));
     group.bench_function("match", |b| {
         b.iter(|| std::hint::black_box(engine.apply_inbound(SAMPLE_PAYLOAD)));
+    });
+    // The rule alone, without the engine's counters around it.
+    group.bench_function("match_rule_only", |b| {
+        b.iter(|| std::hint::black_box(filter.evaluate(SAMPLE_PAYLOAD)));
     });
     group.finish();
 }

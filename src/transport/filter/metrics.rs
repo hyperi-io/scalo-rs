@@ -26,6 +26,8 @@ pub struct FilterMetrics {
     /// Asserted unwind-safe so the engine stays `UnwindSafe` as it was: a
     /// counter is an atomic add, and a panicked init leaves the cell empty.
     evaluations: AssertUnwindSafe<OnceLock<[[metrics::Counter; 3]; 2]>>,
+    /// Match counters by direction then action, registered the same way.
+    matches: AssertUnwindSafe<OnceLock<[[metrics::Counter; 2]; 2]>>,
 }
 
 impl FilterMetrics {
@@ -34,21 +36,28 @@ impl FilterMetrics {
     pub fn new() -> Self {
         Self {
             evaluations: AssertUnwindSafe(OnceLock::new()),
+            matches: AssertUnwindSafe(OnceLock::new()),
         }
     }
 
     /// Record a filter match event.
     pub fn record(&self, direction: FilterDirection, action: FilterAction) {
-        let dir = match direction {
-            FilterDirection::In => "in",
-            FilterDirection::Out => "out",
+        let counters = self.matches.get_or_init(|| {
+            ["in", "out"].map(|dir| {
+                ["drop", "dlq"].map(|act| {
+                    metrics::counter!("transport_filtered_total", "direction" => dir, "action" => act)
+                })
+            })
+        });
+        let by_action = match direction {
+            FilterDirection::In => &counters[0],
+            FilterDirection::Out => &counters[1],
         };
-        let act = match action {
-            FilterAction::Drop => "drop",
-            FilterAction::Dlq => "dlq",
+        let counter = match action {
+            FilterAction::Drop => &by_action[0],
+            FilterAction::Dlq => &by_action[1],
         };
-        metrics::counter!("transport_filtered_total", "direction" => dir, "action" => act)
-            .increment(1);
+        counter.increment(1);
     }
 
     /// Add `tally`'s rule evaluations to `direction`'s counters.
