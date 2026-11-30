@@ -75,6 +75,13 @@
       "minimumReleaseAge": "7 days"
     },
     {
+      "description": "wasmtime moves LTS to LTS: every major divisible by 12 is supported for 24 months, the rest for two. Lift the cap to <61 when 60.0.0 ships.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["wasmtime", "wasmtime-wasi"],
+      "allowedVersions": "<49",
+      "minimumReleaseAge": "7 days"
+    },
+    {
       "description": "tracing core + subscriber + throttle.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["tracing", "tracing-subscriber", "tracing-throttle"],

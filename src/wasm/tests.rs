@@ -723,7 +723,7 @@ mod registry {
 
     /// renovate: datasource=docker depName=registry
     const REGISTRY_IMAGE: &str =
-        "registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373";
+        "registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c";
 
     const REGISTRY_PORT: u16 = 5000;
 
@@ -768,7 +768,7 @@ mod registry {
     }
 
     #[tokio::test]
-    #[ignore = "needs Docker for a registry:2 container -- run: cargo nextest run --run-ignored all --ignore-default-filter"]
+    #[ignore = "needs Docker for a registry container -- run: cargo nextest run --run-ignored all --ignore-default-filter"]
     async fn a_plugin_pulled_from_a_registry_loads_only_under_its_signer() {
         if !crate::deployment::test_support::docker_available() {
             assert!(
