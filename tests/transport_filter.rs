@@ -19,7 +19,8 @@
 #![cfg(feature = "transport-memory")]
 
 use scalo::transport::filter::{
-    FilterAction, FilterDisposition, FilterRule, TransportFilterEngine, TransportFilterTierConfig,
+    CelOnError, FilterAction, FilterDisposition, FilterRule, TransportFilterEngine,
+    TransportFilterTierConfig,
 };
 use scalo::transport::memory::{MemoryConfig, MemoryTransport};
 use scalo::transport::{TransportReceiver, TransportSender};
@@ -339,7 +340,7 @@ async fn mixed_tier1_filters() {
 #[test]
 fn expected_fail_tier2_without_opt_in() {
     let rules = vec![FilterRule {
-        expression: r#"severity > 3 && source != "internal""#.into(),
+        expression: r#"size(tags) > 3 && source != "internal""#.into(),
         action: FilterAction::Drop,
     }];
     let result = TransportFilterEngine::new(&rules, &[], &TransportFilterTierConfig::default());
@@ -559,20 +560,26 @@ fn adversarial_truncated_json() {
     )
     .unwrap();
 
-    // Truncated JSON with `"_table":` pattern: the memmem fast-path detects
-    // the field exists pattern, so it matches the filter (Drop action).
-    // This is safe filtering behaviour -- broken JSON containing the field
-    // pattern is treated as if the field exists.
+    // A truncated record is unreadable, so `cel_on_error` decides: `pass` by default.
+    for payload in [&br#"{"_table":"ev"#[..], br#"{"_table"#, br#"{"#] {
+        assert_eq!(engine.apply_inbound(payload), FilterDisposition::Pass);
+    }
+    let strict = TransportFilterEngine::new(
+        &[FilterRule {
+            expression: "has(_table)".into(),
+            action: FilterAction::Drop,
+        }],
+        &[],
+        &TransportFilterTierConfig {
+            cel_on_error: CelOnError::Match,
+            ..TransportFilterTierConfig::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
-        engine.apply_inbound(br#"{"_table":"ev"#),
+        strict.apply_inbound(br#"{"_table":"ev"#),
         FilterDisposition::Drop
     );
-    // Truncated before the colon: pattern not present, no match
-    assert_eq!(
-        engine.apply_inbound(br#"{"_table"#),
-        FilterDisposition::Pass
-    );
-    assert_eq!(engine.apply_inbound(br#"{"#), FilterDisposition::Pass);
 }
 
 #[test]
@@ -936,8 +943,8 @@ fn tier1_patterns_all_accepted_by_default() {
 #[test]
 fn tier2_patterns_rejected_by_default() {
     let expressions = [
-        r#"severity > 3 && source != "internal""#,
-        r#"count >= 100"#,
+        r#"size(tags) > 3 && source != "internal""#,
+        r#"int(count) >= 100"#,
         r#"a == b"#, // field-to-field comparison
     ];
 
@@ -1353,7 +1360,7 @@ fn tier3_patterns_rejected_by_default() {
 // ============================================================================
 //
 // Loads tests/fixtures/cel_classifier_parity.json and verifies the Rust
-// classifier produces the same tier, op, and field results as the fixture
+// classifier produces the same tier and field results as the fixture
 // expects. A companion Python test runs the SAME fixture through a Python
 // classifier that mirrors this crate's rules.
 //
@@ -1365,7 +1372,7 @@ fn tier3_patterns_rejected_by_default() {
 
 #[test]
 fn classifier_matches_python_fixture() {
-    use scalo::transport::filter::classify::{ClassifyResult, Tier1Op, classify};
+    use scalo::transport::filter::classify::{ClassifyResult, classify};
 
     #[derive(serde::Deserialize)]
     struct Fixture {
@@ -1377,12 +1384,6 @@ fn classifier_matches_python_fixture() {
         expression: String,
         tier: u8,
         #[serde(default)]
-        op_kind: Option<String>,
-        #[serde(default)]
-        op_field: Option<String>,
-        #[serde(default)]
-        op_value: Option<String>,
-        #[serde(default)]
         fields: Option<Vec<String>>,
     }
 
@@ -1390,93 +1391,24 @@ fn classifier_matches_python_fixture() {
         std::fs::read_to_string("tests/fixtures/cel_classifier_parity.json").expect("read fixture");
     let fixture: Fixture = serde_json::from_str(&raw).expect("parse fixture");
 
+    let mut mismatches = Vec::new();
     for case in &fixture.cases {
         let result = classify(&case.expression)
             .unwrap_or_else(|e| panic!("classify failed for {:?}: {}", case.expression, e));
-
-        let actual_tier_num: u8 = match result.tier() {
-            scalo::transport::filter::FilterTier::Tier1 => 1,
-            scalo::transport::filter::FilterTier::Tier2 => 2,
-            scalo::transport::filter::FilterTier::Tier3 => 3,
+        let (tier, mut fields): (u8, Vec<String>) = match result {
+            ClassifyResult::Tier1 => (1, Vec::new()),
+            ClassifyResult::Tier2 { fields } => (2, fields),
+            ClassifyResult::Tier3 { fields } => (3, fields),
         };
-        assert_eq!(
-            actual_tier_num, case.tier,
-            "tier mismatch for {:?}: expected={} actual={}",
-            case.expression, case.tier, actual_tier_num
-        );
-
-        if case.tier == 1 {
-            let ClassifyResult::Tier1(op) = &result else {
-                panic!(
-                    "Tier 1 expected for {:?}, got {:?}",
-                    case.expression, result
-                );
-            };
-            let (kind, field, value) = match op {
-                Tier1Op::FieldExists { field } => ("field_exists", field.as_str(), None),
-                Tier1Op::FieldNotExists { field } => ("field_not_exists", field.as_str(), None),
-                Tier1Op::FieldEquals { field, value } => {
-                    ("field_equals", field.as_str(), Some(value.as_str()))
-                }
-                Tier1Op::FieldNotEquals { field, value } => {
-                    ("field_not_equals", field.as_str(), Some(value.as_str()))
-                }
-                Tier1Op::FieldStartsWith { field, prefix } => {
-                    ("field_starts_with", field.as_str(), Some(prefix.as_str()))
-                }
-                Tier1Op::FieldEndsWith { field, suffix } => {
-                    ("field_ends_with", field.as_str(), Some(suffix.as_str()))
-                }
-                Tier1Op::FieldContains { field, substring } => {
-                    ("field_contains", field.as_str(), Some(substring.as_str()))
-                }
-            };
-            let expected_kind = case.op_kind.as_deref().unwrap_or_else(|| {
-                panic!(
-                    "fixture missing op_kind for Tier 1 case {:?}",
-                    case.expression
-                )
-            });
-            assert_eq!(
-                kind, expected_kind,
-                "op_kind mismatch for {:?}",
-                case.expression
-            );
-            let expected_field = case.op_field.as_deref().unwrap_or_else(|| {
-                panic!(
-                    "fixture missing op_field for Tier 1 case {:?}",
-                    case.expression
-                )
-            });
-            assert_eq!(
-                field, expected_field,
-                "op_field mismatch for {:?}",
-                case.expression
-            );
-            if let Some(expected_value) = case.op_value.as_deref() {
-                assert_eq!(
-                    value,
-                    Some(expected_value),
-                    "op_value mismatch for {:?}",
-                    case.expression
-                );
-            }
-        } else {
-            let actual_fields: Vec<String> = match &result {
-                ClassifyResult::Tier2 { fields } | ClassifyResult::Tier3 { fields } => {
-                    fields.clone()
-                }
-                ClassifyResult::Tier1(_) => unreachable!(),
-            };
-            let mut actual_sorted = actual_fields.clone();
-            actual_sorted.sort();
-            let mut expected_sorted = case.fields.clone().unwrap_or_default();
-            expected_sorted.sort();
-            assert_eq!(
-                actual_sorted, expected_sorted,
-                "fields mismatch for {:?}",
-                case.expression
-            );
+        fields.sort();
+        let mut expected = case.fields.clone().unwrap_or_default();
+        expected.sort();
+        if (tier, &fields) != (case.tier, &expected) {
+            mismatches.push(format!(
+                "{:?}: tier {tier} fields {fields:?}, fixture tier {} fields {expected:?}",
+                case.expression, case.tier
+            ));
         }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

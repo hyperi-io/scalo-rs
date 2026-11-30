@@ -55,18 +55,18 @@ pub enum FilterAction {
 /// Performance tier for filter expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTier {
-    /// SIMD field extraction + string comparison. ~50-100ns/msg. Always enabled.
+    /// An expression grippo lowers, read from the raw bytes. Always enabled.
     Tier1,
-    /// Pre-compiled CEL with extracted fields. ~500ns-1us/msg. Requires opt-in.
+    /// Pre-compiled CEL with extracted fields. Requires opt-in.
     Tier2,
-    /// Complex CEL with restricted functions (regex, iteration). ~5-50us/msg. Requires opt-in.
+    /// Complex CEL with restricted functions (regex, iteration). Requires opt-in.
     Tier3,
 }
 
 impl std::fmt::Display for FilterTier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Tier1 => write!(f, "Tier 1 (SIMD)"),
+            Self::Tier1 => write!(f, "Tier 1 (lowered)"),
             Self::Tier2 => write!(f, "Tier 2 (CEL)"),
             Self::Tier3 => write!(f, "Tier 3 (complex CEL)"),
         }
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn filter_tier_display() {
-        assert_eq!(FilterTier::Tier1.to_string(), "Tier 1 (SIMD)");
+        assert_eq!(FilterTier::Tier1.to_string(), "Tier 1 (lowered)");
         assert_eq!(FilterTier::Tier2.to_string(), "Tier 2 (CEL)");
         assert_eq!(FilterTier::Tier3.to_string(), "Tier 3 (complex CEL)");
     }

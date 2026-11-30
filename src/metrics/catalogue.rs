@@ -787,10 +787,15 @@ mod tests {
 
     /// A series scalo's source writes is in the manifest, and a series in the
     /// manifest is one the source writes.
+    /// Series grippo writes under scalo's `metrics` feature, which no scalo
+    /// source names.
+    const GRIPPO_WRITES: &[&str] = &["strmatch_regex_fallback_total"];
+
     #[test]
     fn every_series_scalo_writes_is_in_the_manifest() {
         let census = metric_names();
         let mut written = census.literal.clone();
+        written.extend(GRIPPO_WRITES.iter().map(ToString::to_string));
         let mut unlisted = Vec::new();
         for (file, expr) in &census.dynamic {
             match DYNAMIC.iter().find(|(f, e, _)| f == file && e == expr) {

@@ -8,15 +8,18 @@
 
 //! # Transport Filter Engine
 //!
-//! Provides transport-level message filtering using CEL syntax with SIMD
-//! fast-path for simple patterns. Embedded in every transport -- filters are
-//! configured via the config cascade and applied automatically.
+//! Provides transport-level message filtering using CEL syntax, with the
+//! expressions grippo lowers read straight from the raw bytes. Embedded in
+//! every transport -- filters are configured via the config cascade and
+//! applied automatically.
 //!
 //! ## Performance Tiers
 //!
-//! - **Tier 1** -- SIMD field extraction (~50-100ns/msg). Always enabled.
-//! - **Tier 2** -- Pre-compiled CEL (~500ns-1us/msg). Requires `allow_cel_filters_in/out`.
-//! - **Tier 3** -- Complex CEL with regex/iteration (~5-50us/msg). Requires `allow_complex_filters_in/out`.
+//! `benches/filter_benchmark.rs` measures each tier.
+//!
+//! - **Tier 1** -- an expression grippo lowers, with no interpreter. Always enabled.
+//! - **Tier 2** -- Pre-compiled CEL. Requires `allow_cel_filters_in/out`.
+//! - **Tier 3** -- Complex CEL with regex/iteration. Requires `allow_complex_filters_in/out`.
 //!
 //! ## Usage
 //!
@@ -519,14 +522,8 @@ fn first_match(
 }
 
 /// The action of the first of `filters` that takes a payload no filter can read.
-#[cfg(feature = "expression")]
 fn unreadable_action(filters: &[CompiledFilter]) -> Option<FilterAction> {
     filters.iter().find_map(CompiledFilter::unreadable_action)
-}
-
-#[cfg(not(feature = "expression"))]
-fn unreadable_action(_filters: &[CompiledFilter]) -> Option<FilterAction> {
-    None
 }
 
 /// Count a MsgPack payload the filters can't read, and warn once per direction
@@ -827,7 +824,7 @@ mod tests {
     #[test]
     fn engine_tier2_rejected_without_opt_in() {
         let rules = vec![FilterRule {
-            expression: r#"severity > 3 && source != "internal""#.into(),
+            expression: r#"size(tags) > 3 && source != "internal""#.into(),
             action: FilterAction::Drop,
         }];
         let result = TransportFilterEngine::new(&rules, &[], &TransportFilterTierConfig::default());
@@ -875,14 +872,17 @@ mod tests {
     }
 
     #[test]
-    fn engine_msgpack_payload_passes_through() {
+    fn engine_msgpack_payload_takes_cel_on_error() {
         // MsgPack fixmap header (0x81)
         let msgpack = &[
             0x81, 0xa6, 0x5f, 0x74, 0x61, 0x62, 0x6c, 0x65, 0xa6, 0x65, 0x76, 0x65, 0x6e, 0x74,
             0x73,
         ];
         // (expression, cel_on_error, disposition)
-        let mut cases = vec![("has(_table)", CelOnError::Match, FilterDisposition::Pass)];
+        let mut cases = vec![
+            ("has(_table)", CelOnError::Pass, FilterDisposition::Pass),
+            ("has(_table)", CelOnError::Match, FilterDisposition::Drop),
+        ];
         if cfg!(feature = "expression") {
             cases.extend([
                 (
@@ -953,7 +953,8 @@ mod tests {
     }
 
     /// Every tier resolves a dotted path through the record's nested objects. A path with
-    /// no value, or a value of the wrong type, can't match and the record passes.
+    /// no value, or a value of the wrong type, can't match and the record passes. `has()`
+    /// below a missing parent is false.
     #[cfg(feature = "expression")]
     #[test]
     fn engine_resolves_nested_fields_in_every_tier() {
@@ -969,7 +970,7 @@ mod tests {
         let wrong_type =
             br#"{"source":{"type":"file","name":"dns"},"event":{"message":5,"n":"seven"}}"#;
         // (expression, payload, dropped)
-        let cases: [(&str, &[u8], bool); 37] = [
+        let cases: [(&str, &[u8], bool); 38] = [
             // Tier 1: raw-byte field extraction.
             (r#"event.message == "a2""#, src, true),
             (r#"event.message == "a2""#, other, false),
@@ -979,6 +980,7 @@ mod tests {
             ("has(event.message)", src, true),
             ("has(event.message)", empty_event, false),
             ("has(event.message)", no_event, false),
+            ("!has(event.message)", empty_event, true),
             ("!has(event.message)", no_event, true),
             (r#"event.fields.level == "debug""#, src, true),
             (r#"event.fields.level == "debug""#, other, false),

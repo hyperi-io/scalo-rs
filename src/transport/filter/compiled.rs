@@ -1,6 +1,6 @@
 // Project:   scalo
 // File:      src/transport/filter/compiled.rs
-// Purpose:   Compiled filter variants with Tier 1 SIMD evaluation
+// Purpose:   Compiled filters: grippo-lowered over raw bytes, else CEL
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -8,78 +8,49 @@
 
 //! Compiled filter representations and evaluation logic.
 //!
-//! Tier 1 filters execute as direct `sonic_rs::get_from_slice()` field
-//! extraction + string comparison. No CEL engine, no allocation beyond
-//! the extracted field value. ~50-100ns per message.
+//! An expression grippo lowers runs over the raw JSON bytes with no
+//! interpreter. One it refuses runs on the CEL interpreter at Tier 2 or 3.
 
-use super::classify::{ClassifyResult, Tier1Op};
-#[cfg(feature = "expression")]
-use super::config::CelOnError;
-use super::config::{FilterAction, FilterDirection, FilterTier, TransportFilterTierConfig};
+use grippo::expr::{Options, Outcome, Program};
+
+use super::classify::ClassifyResult;
+use super::config::{
+    CelOnError, FilterAction, FilterDirection, FilterTier, TransportFilterTierConfig,
+};
+
+/// How a filter expression is lowered: `has(name)` on a root field reads as
+/// presence, `has(a.b)` with `a` absent as false, and `matches()` lowers only
+/// where the tier gate allows regex.
+pub(super) fn lowering(allow_regex: bool) -> Options {
+    let mut options = Options::default();
+    options.root_presence = true;
+    options.missing_parent_false = true;
+    options.allow_regex = allow_regex;
+    options
+}
+
+/// A lowered filter's answer for its outcome.
+fn answer(outcome: Outcome, action: FilterAction, on_error: CelOnError) -> Option<FilterAction> {
+    match outcome {
+        Outcome::True => Some(action),
+        Outcome::False => None,
+        Outcome::Error(_) => (on_error == CelOnError::Match).then_some(action),
+    }
+}
 
 /// A compiled filter ready for hot-path evaluation.
-///
-/// Tier 1 variants bypass the CEL engine entirely -- they use SIMD JSON
-/// field extraction via `sonic_rs::get_from_str()` (zero-copy &str path,
-/// no UTF-8 revalidation per call).
-///
-/// `FieldExists` / `FieldNotExists` for single-segment paths use a
-/// pre-compiled `memchr::memmem::Finder` to detect the `"key":` substring
-/// in raw bytes, bypassing the JSON parser entirely (~10-20ns vs ~200ns).
 #[derive(Debug)]
 pub enum CompiledFilter {
-    // Tier 1 -- SIMD field ops
-    FieldExists {
-        field: String,
-        path: Vec<String>,
-        /// Pre-compiled memmem finder for the `"field":` byte pattern.
-        /// Used as a fast-path when the path is a single segment (no nested).
-        /// `None` for nested paths -- falls back to sonic-rs.
-        needle: Option<memchr::memmem::Finder<'static>>,
-        action: FilterAction,
+    /// An expression grippo lowers, read from the raw bytes. Tier 1, or Tier
+    /// 3 for one that lowers only with `matches()`.
+    Lowered {
+        program: Program,
         expression_text: String,
-    },
-    FieldNotExists {
-        field: String,
-        path: Vec<String>,
-        needle: Option<memchr::memmem::Finder<'static>>,
+        tier: FilterTier,
         action: FilterAction,
-        expression_text: String,
-    },
-    FieldEquals {
-        field: String,
-        path: Vec<String>,
-        value: String,
-        action: FilterAction,
-        expression_text: String,
-    },
-    FieldNotEquals {
-        field: String,
-        path: Vec<String>,
-        value: String,
-        action: FilterAction,
-        expression_text: String,
-    },
-    FieldStartsWith {
-        field: String,
-        path: Vec<String>,
-        prefix: String,
-        action: FilterAction,
-        expression_text: String,
-    },
-    FieldEndsWith {
-        field: String,
-        path: Vec<String>,
-        suffix: String,
-        action: FilterAction,
-        expression_text: String,
-    },
-    FieldContains {
-        field: String,
-        path: Vec<String>,
-        substring: String,
-        action: FilterAction,
-        expression_text: String,
+        /// The answer where cel would raise an error, such as `!=` on a
+        /// missing field.
+        on_error: CelOnError,
     },
     // Tier 2/3 -- CEL expression (feature-gated)
     #[cfg(feature = "expression")]
@@ -128,9 +99,25 @@ impl CompiledFilter {
         }
 
         let expression_text = expr.to_string();
+        let lowered = |allow_regex: bool| Program::compile_with(expr, &lowering(allow_regex)).ok();
+        let program = match classification {
+            ClassifyResult::Tier1 => lowered(false),
+            // The Tier 3 gate already allows a regex.
+            ClassifyResult::Tier3 { .. } => lowered(true),
+            ClassifyResult::Tier2 { .. } => None,
+        };
+        if let Some(program) = program {
+            return Ok(Self::Lowered {
+                program,
+                expression_text,
+                tier,
+                action,
+                on_error: tier_config.cel_on_error,
+            });
+        }
 
         match classification {
-            ClassifyResult::Tier1(op) => Ok(Self::from_tier1_op(op, action, expression_text)),
+            ClassifyResult::Tier1 => Err(format!("filter {expr:?} does not lower")),
             #[cfg(feature = "expression")]
             ClassifyResult::Tier2 { fields } => {
                 super::budget::check_static_budget(expr, &tier_config.budget)
@@ -179,182 +166,22 @@ impl CompiledFilter {
         }
     }
 
-    fn from_tier1_op(op: Tier1Op, action: FilterAction, expression_text: String) -> Self {
-        match op {
-            Tier1Op::FieldExists { field } => {
-                let path = split_field_path(&field);
-                let needle = build_field_needle(&path);
-                Self::FieldExists {
-                    field,
-                    path,
-                    needle,
-                    action,
-                    expression_text,
-                }
-            }
-            Tier1Op::FieldNotExists { field } => {
-                let path = split_field_path(&field);
-                let needle = build_field_needle(&path);
-                Self::FieldNotExists {
-                    field,
-                    path,
-                    needle,
-                    action,
-                    expression_text,
-                }
-            }
-            Tier1Op::FieldEquals { field, value } => {
-                let path = split_field_path(&field);
-                Self::FieldEquals {
-                    field,
-                    path,
-                    value,
-                    action,
-                    expression_text,
-                }
-            }
-            Tier1Op::FieldNotEquals { field, value } => {
-                let path = split_field_path(&field);
-                Self::FieldNotEquals {
-                    field,
-                    path,
-                    value,
-                    action,
-                    expression_text,
-                }
-            }
-            Tier1Op::FieldStartsWith { field, prefix } => {
-                let path = split_field_path(&field);
-                Self::FieldStartsWith {
-                    field,
-                    path,
-                    prefix,
-                    action,
-                    expression_text,
-                }
-            }
-            Tier1Op::FieldEndsWith { field, suffix } => {
-                let path = split_field_path(&field);
-                Self::FieldEndsWith {
-                    field,
-                    path,
-                    suffix,
-                    action,
-                    expression_text,
-                }
-            }
-            Tier1Op::FieldContains { field, substring } => {
-                let path = split_field_path(&field);
-                Self::FieldContains {
-                    field,
-                    path,
-                    substring,
-                    action,
-                    expression_text,
-                }
-            }
-        }
-    }
-
-    /// Evaluate this filter against a raw JSON payload.
+    /// Evaluate this filter against a raw payload.
     ///
-    /// Returns `Some(action)` if the filter matches, `None` otherwise.
-    /// Tier 1: SIMD field extraction via `sonic_rs::get_from_slice()`.
-    ///
-    /// Zero-copy hot path: uses stack arrays for path segments (no Vec
-    /// allocation per message). Single-segment fields are the common case.
+    /// Returns `Some(action)` if the filter matches, `None` otherwise. A
+    /// payload the filter can't judge takes `on_error`.
     #[inline]
     #[must_use]
     pub fn evaluate(&self, payload: &[u8]) -> Option<FilterAction> {
         #[cfg(test)]
         EVALUATIONS.with(|n| n.set(n.get() + 1));
         match self {
-            Self::FieldExists {
-                path,
-                needle,
+            Self::Lowered {
+                program,
                 action,
+                on_error,
                 ..
-            } => {
-                // Fast path for single-segment fields: a pre-compiled memmem
-                // Finder, about 10-20 ns against about 200 ns for sonic-rs.
-                if let Some(n) = needle {
-                    return has_top_level_key(payload, n, path).then_some(*action);
-                }
-                // Slow path: nested field, use sonic-rs
-                with_path_refs(path, |refs| {
-                    sonic_rs::get_from_slice(payload, refs)
-                        .is_ok()
-                        .then_some(*action)
-                })
-            }
-            Self::FieldNotExists {
-                path,
-                needle,
-                action,
-                ..
-            } => {
-                if let Some(n) = needle {
-                    return (!has_top_level_key(payload, n, path)).then_some(*action);
-                }
-                with_path_refs(path, |refs| {
-                    sonic_rs::get_from_slice(payload, refs)
-                        .is_err()
-                        .then_some(*action)
-                })
-            }
-            Self::FieldEquals {
-                path,
-                value,
-                action,
-                ..
-            } => with_path_refs(path, |refs| {
-                let lv = sonic_rs::get_from_slice(payload, refs).ok()?;
-                let field_val = extract_string_value(&lv);
-                (field_val == value.as_str()).then_some(*action)
-            }),
-            Self::FieldNotEquals {
-                path,
-                value,
-                action,
-                ..
-            } => with_path_refs(path, |refs| match sonic_rs::get_from_slice(payload, refs) {
-                Ok(lv) => {
-                    let field_val = extract_string_value(&lv);
-                    (field_val != value.as_str()).then_some(*action)
-                }
-                // Field missing -> not equal to anything -> match
-                Err(_) => Some(*action),
-            }),
-            Self::FieldStartsWith {
-                path,
-                prefix,
-                action,
-                ..
-            } => with_path_refs(path, |refs| {
-                let lv = sonic_rs::get_from_slice(payload, refs).ok()?;
-                let field_val = extract_string_value(&lv);
-                field_val.starts_with(prefix.as_str()).then_some(*action)
-            }),
-            Self::FieldEndsWith {
-                path,
-                suffix,
-                action,
-                ..
-            } => with_path_refs(path, |refs| {
-                let lv = sonic_rs::get_from_slice(payload, refs).ok()?;
-                let field_val = extract_string_value(&lv);
-                field_val.ends_with(suffix.as_str()).then_some(*action)
-            }),
-            Self::FieldContains {
-                path,
-                substring,
-                action,
-                ..
-            } => with_path_refs(path, |refs| {
-                let lv = sonic_rs::get_from_slice(payload, refs).ok()?;
-                let field_val = extract_string_value(&lv);
-                field_val.contains(substring.as_str()).then_some(*action)
-            }),
+            } => answer(program.eval(payload), *action, *on_error),
             #[cfg(feature = "expression")]
             Self::CelExpression {
                 program,
@@ -374,12 +201,17 @@ impl CompiledFilter {
         }
     }
 
-    /// The action this filter takes on a payload it can't read at all: a CEL
-    /// rule's under `cel_on_error: match`, otherwise none.
-    #[cfg(feature = "expression")]
+    /// The action this filter takes on a payload it can't read at all: its
+    /// own under `cel_on_error: match`, otherwise none.
     #[must_use]
     pub(super) fn unreadable_action(&self) -> Option<FilterAction> {
         match self {
+            Self::Lowered {
+                action,
+                on_error: CelOnError::Match,
+                ..
+            } => Some(*action),
+            #[cfg(feature = "expression")]
             Self::CelExpression {
                 action,
                 on_error: CelOnError::Match,
@@ -393,13 +225,7 @@ impl CompiledFilter {
     #[must_use]
     pub fn tier(&self) -> FilterTier {
         match self {
-            Self::FieldExists { .. }
-            | Self::FieldNotExists { .. }
-            | Self::FieldEquals { .. }
-            | Self::FieldNotEquals { .. }
-            | Self::FieldStartsWith { .. }
-            | Self::FieldEndsWith { .. }
-            | Self::FieldContains { .. } => FilterTier::Tier1,
+            Self::Lowered { tier, .. } => *tier,
             #[cfg(feature = "expression")]
             Self::CelExpression { tier, .. } => *tier,
         }
@@ -409,13 +235,7 @@ impl CompiledFilter {
     #[must_use]
     pub fn action(&self) -> FilterAction {
         match self {
-            Self::FieldExists { action, .. }
-            | Self::FieldNotExists { action, .. }
-            | Self::FieldEquals { action, .. }
-            | Self::FieldNotEquals { action, .. }
-            | Self::FieldStartsWith { action, .. }
-            | Self::FieldEndsWith { action, .. }
-            | Self::FieldContains { action, .. } => *action,
+            Self::Lowered { action, .. } => *action,
             #[cfg(feature = "expression")]
             Self::CelExpression { action, .. } => *action,
         }
@@ -425,25 +245,7 @@ impl CompiledFilter {
     #[must_use]
     pub fn expression_text(&self) -> &str {
         match self {
-            Self::FieldExists {
-                expression_text, ..
-            }
-            | Self::FieldNotExists {
-                expression_text, ..
-            }
-            | Self::FieldEquals {
-                expression_text, ..
-            }
-            | Self::FieldNotEquals {
-                expression_text, ..
-            }
-            | Self::FieldStartsWith {
-                expression_text, ..
-            }
-            | Self::FieldEndsWith {
-                expression_text, ..
-            }
-            | Self::FieldContains {
+            Self::Lowered {
                 expression_text, ..
             } => expression_text,
             #[cfg(feature = "expression")]
@@ -468,158 +270,6 @@ fn context_roots(fields: Vec<String>) -> Vec<String> {
         }
     }
     roots
-}
-
-/// Split a dotted field path into segments for `sonic_rs::get_from_slice()`.
-fn split_field_path(field: &str) -> Vec<String> {
-    field.split('.').map(String::from).collect()
-}
-
-/// First memmem `hits` position at a **top-level structural position** --
-/// outside any string AND at object depth 1 (immediate child of the root).
-///
-/// Tier-1 `FieldExists` / `FieldNotExists` scan raw bytes for `"key"`, which
-/// can also occur inside a string VALUE (e.g. `{"d":"my \"key\": stuff"}`).
-/// Walking once and tracking string-state + depth rejects those false hits.
-///
-/// Strict CEL semantics: `has(_table)` on `{"data":{"_table":"events"}}`
-/// must NOT match -- `_table` is at depth 2, not the implicit root. Matching
-/// anywhere outside string values broke this for routed messages where the
-/// same field name commonly appears nested in user data.
-#[inline]
-fn first_structural_hit(payload: &[u8], hits: impl IntoIterator<Item = usize>) -> Option<usize> {
-    let mut in_string = false;
-    let mut depth: i32 = 0;
-    let mut walk = 0usize;
-    for hit in hits {
-        while walk < hit {
-            let b = payload[walk];
-            if in_string {
-                if b == b'"' {
-                    let mut bs = 0usize;
-                    let mut k = walk;
-                    while k > 0 && payload[k - 1] == b'\\' {
-                        bs += 1;
-                        k -= 1;
-                    }
-                    if bs.is_multiple_of(2) {
-                        in_string = false;
-                    }
-                }
-            } else {
-                match b {
-                    b'"' => in_string = true,
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => depth -= 1,
-                    _ => {}
-                }
-            }
-            walk += 1;
-        }
-        // Hit is "<field>"; the JSON key is at the same depth as
-        // its containing object, so depth == 1 means top-level.
-        if !in_string && depth == 1 {
-            return Some(hit);
-        }
-    }
-    None
-}
-
-/// Build a memmem Finder for a single-segment field name. Returns `None`
-/// for nested paths (those fall back to sonic-rs).
-///
-/// The needle is `"<field>"`, about 10-20 ns a search against about 200 ns
-/// for sonic-rs. [`has_top_level_key`] decides what a hit means.
-fn build_field_needle(path: &[String]) -> Option<memchr::memmem::Finder<'static>> {
-    if path.len() != 1 {
-        return None;
-    }
-    let pattern = format!("\"{}\"", path[0]);
-    Some(memchr::memmem::Finder::new(&pattern.into_bytes()).into_owned())
-}
-
-/// Whether `payload`'s root object has the key `needle` spells, under
-/// `has(field)` semantics.
-///
-/// A hit counts only where a colon follows, so it is a key and not a value,
-/// and only at the top level outside any string ([`first_structural_hit`]).
-/// A field name is word characters, which only a `\u` escape spells another
-/// way, so with no hit and a `\u` in the payload, sonic-rs decides.
-fn has_top_level_key(payload: &[u8], needle: &memchr::memmem::Finder<'_>, path: &[String]) -> bool {
-    let end = needle.needle().len();
-    let keys = needle
-        .find_iter(payload)
-        .filter(|&at| colon_follows(&payload[at + end..]));
-    if first_structural_hit(payload, keys).is_some() {
-        return true;
-    }
-    memchr::memmem::find(payload, b"\\u").is_some()
-        && with_path_refs(path, |refs| sonic_rs::get_from_slice(payload, refs).is_ok())
-}
-
-/// Whether the first byte of `rest` past JSON whitespace is a colon.
-fn colon_follows(rest: &[u8]) -> bool {
-    rest.iter()
-        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-        == Some(&b':')
-}
-
-/// Extract a string value from a `sonic_rs::LazyValue` as a borrowed `&str`.
-///
-/// For string values without escapes, returns a zero-copy reference into the
-/// raw payload (most common case). For escaped strings, falls back to
-/// `as_str()` which un-escapes. For non-string values (numbers, booleans),
-/// returns the raw JSON representation.
-///
-/// **Hot path:** uses `is_str()` to fast-check string type, then `memchr` for
-/// SIMD-accelerated escape detection. Zero allocation in the common case.
-fn extract_string_value<'a>(lv: &'a sonic_rs::LazyValue<'a>) -> std::borrow::Cow<'a, str> {
-    use sonic_rs::JsonValueTrait;
-    let raw = lv.as_raw_str();
-
-    if lv.is_str() {
-        // Strip the quotes -- sonic-rs guarantees raw is `"..."` for string values
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-            let inner = &raw[1..raw.len() - 1];
-            // SIMD escape detection via memchr
-            if memchr::memchr(b'\\', inner.as_bytes()).is_none() {
-                return std::borrow::Cow::Borrowed(inner);
-            }
-            // Has escapes -- un-escape via sonic-rs as_str
-            if let Some(s) = lv.as_str() {
-                return std::borrow::Cow::Owned(s.to_string());
-            }
-        }
-    }
-
-    // Non-string value (number, bool, null): return raw representation
-    std::borrow::Cow::Borrowed(raw)
-}
-
-/// Call `f` with a `&[&str]` slice over the field path.
-///
-/// Zero-allocation hot path: stack arrays for paths up to 4 segments deep
-/// (covers >99% of real-world filter expressions). Falls back to a heap
-/// allocation only for paths deeper than 4 segments.
-#[inline]
-fn with_path_refs<R>(path: &[String], f: impl FnOnce(&[&str]) -> R) -> R {
-    match path.len() {
-        0 => f(&[]),
-        1 => f(&[path[0].as_str()]),
-        2 => f(&[path[0].as_str(), path[1].as_str()]),
-        3 => f(&[path[0].as_str(), path[1].as_str(), path[2].as_str()]),
-        4 => f(&[
-            path[0].as_str(),
-            path[1].as_str(),
-            path[2].as_str(),
-            path[3].as_str(),
-        ]),
-        _ => {
-            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-            f(refs.as_slice())
-        }
-    }
 }
 
 #[cfg(test)]
@@ -889,30 +539,6 @@ mod tests {
         assert_eq!(filter.evaluate(payload), None);
     }
 
-    /// `first_structural_hit` returns hits only at depth 1
-    /// (top-level child) AND outside any string. Nested hits skipped.
-    #[test]
-    fn first_structural_hit_only_matches_top_level() {
-        let needle = memchr::memmem::Finder::new(b"\"_table\":");
-
-        // Top-level -- match.
-        let top = br#"{"_table":"events"}"#;
-        let hits: Vec<usize> = needle.find_iter(top).collect();
-        assert_eq!(first_structural_hit(top, hits), Some(1));
-
-        // Nested at depth 2 -- no match.
-        let nested = br#"{"data":{"_table":"events"}}"#;
-        let hits: Vec<usize> = needle.find_iter(nested).collect();
-        assert!(!hits.is_empty(), "memmem must find the nested key");
-        assert_eq!(first_structural_hit(nested, hits), None);
-
-        // Hit inside a string value -- no match (well-formed JSON
-        // would escape the `"`, but defence-in-depth either way).
-        let in_value = br#"{"d":"\"_table\":x"}"#;
-        let hits: Vec<usize> = needle.find_iter(in_value).collect();
-        assert_eq!(first_structural_hit(in_value, hits), None);
-    }
-
     #[test]
     fn tier1_field_not_exists_matches() {
         let filter = CompiledFilter::from_expression(
@@ -970,20 +596,32 @@ mod tests {
         );
     }
 
+    /// `!=` on a missing field is an error, as in cel, so `cel_on_error`
+    /// decides: no action under `pass`, the rule's under `match`.
     #[test]
-    fn tier1_field_not_equals_missing_field_matches() {
-        let filter = CompiledFilter::from_expression(
-            r#"source != "trusted""#,
-            FilterAction::Drop,
-            FilterDirection::In,
-            &TransportFilterTierConfig::default(),
-        )
-        .unwrap();
-        // Missing field is not equal to "trusted"
-        assert_eq!(
-            filter.evaluate(br#"{"other":"value"}"#),
-            Some(FilterAction::Drop)
-        );
+    fn tier1_not_equals_on_a_missing_field_takes_on_error() {
+        for (on_error, expected) in [
+            (CelOnError::Pass, None),
+            (CelOnError::Match, Some(FilterAction::Drop)),
+        ] {
+            let config = TransportFilterTierConfig {
+                cel_on_error: on_error,
+                ..TransportFilterTierConfig::default()
+            };
+            let filter = CompiledFilter::from_expression(
+                r#"source != "trusted""#,
+                FilterAction::Drop,
+                FilterDirection::In,
+                &config,
+            )
+            .unwrap();
+            assert_eq!(filter.tier(), FilterTier::Tier1);
+            assert_eq!(
+                filter.evaluate(br#"{"other":"value"}"#),
+                expected,
+                "{on_error:?}"
+            );
+        }
     }
 
     #[test]
@@ -1121,7 +759,7 @@ mod tests {
     #[test]
     fn tier2_rejected_without_opt_in() {
         let result = CompiledFilter::from_expression(
-            r#"severity > 3 && source != "internal""#,
+            r#"size(tags) > 3 && source != "internal""#,
             FilterAction::Drop,
             FilterDirection::In,
             &TransportFilterTierConfig::default(),
@@ -1206,10 +844,12 @@ mod tests {
             ..FilterBudget::default()
         };
         let allow_high = r#"!(severity == "high")"#;
+        // CEL, so the size cap applies: grippo refuses `size()`.
+        let allow_high_cel = r#"!(severity == "high" && size(severity) > 0)"#;
         let allow_above_3 = "!(severity > 3)";
         let big = format!(r#"{{"severity":"high","pad":"{}"}}"#, "x".repeat(100));
         // (case, expression, payload, dropped under pass, dropped under match)
-        let cases: [(&str, &str, &[u8], bool, bool); 6] = [
+        let cases: [(&str, &str, &[u8], bool, bool); 7] = [
             (
                 "kept: high",
                 allow_high,
@@ -1233,7 +873,20 @@ mod tests {
                 false,
                 true,
             ),
-            ("over the size cap", allow_high, big.as_bytes(), false, true),
+            (
+                "over the size cap",
+                allow_high_cel,
+                big.as_bytes(),
+                false,
+                true,
+            ),
+            (
+                "lowered: no size cap",
+                allow_high,
+                big.as_bytes(),
+                false,
+                false,
+            ),
         ];
         for on_error in [CelOnError::Pass, CelOnError::Match] {
             let tiers = TransportFilterTierConfig {
@@ -1268,7 +921,7 @@ mod tests {
     fn tier_gate_rejection_names_the_transport_filter_tiers_key() {
         let cases = [
             (
-                "severity > 3",
+                "size(tags) > 3",
                 FilterDirection::In,
                 "transport.filter_tiers.allow_cel_filters_in: true",
             ),
@@ -1288,23 +941,5 @@ mod tests {
             .unwrap_err();
             assert!(err.contains(key), "{expr}: error must name {key}: {err}");
         }
-    }
-
-    #[test]
-    fn split_field_path_simple() {
-        assert_eq!(split_field_path("_table"), vec!["_table"]);
-    }
-
-    #[test]
-    fn split_field_path_nested() {
-        assert_eq!(
-            split_field_path("metadata.source"),
-            vec!["metadata", "source"]
-        );
-    }
-
-    #[test]
-    fn split_field_path_deep() {
-        assert_eq!(split_field_path("a.b.c.d"), vec!["a", "b", "c", "d"]);
     }
 }

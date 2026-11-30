@@ -4,7 +4,7 @@
 
 The subscriber wraps stderr in a `MaskingWriter` that redacts sensitive field
 values at the write boundary -- both `password=secret123` and
-`"password":"secret123"` come out `[REDACTED]`. Masking is on by default. Disable
+`"password":"secret123"` come out `[CREDENTIAL_FIELD_REDACTED]`. Masking is on by default. Disable
 it explicitly if you must. JSON lines are enriched with `service` /
 `version` (from `SERVICE_NAME` / `SERVICE_VERSION` or `ServiceApp`) and K8s context
 (`pod_name`, `namespace`, `node_name`) from
@@ -98,11 +98,11 @@ So text piped to a file or another process has no ANSI escapes unless one of the
 
 ## Sensitive-field masking
 
-Applied at the write boundary, so it is the catch-all regardless of how a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`: a name does when one of the [`default_sensitive_fields()`](../../src/logger/credential.rs) sits anywhere in it, case-insensitively. The name is read word by word, so separators and camelCase do not hide a field: `db_password`, `PGPASSWORD`, `x-api-key`, `api.key` and `secretAccessKey` all match. The rule over-masks, and that is accepted: `token_count`, `tokenizer`, `mapping` (on `pin`), `author` (on `auth`) and `email_count` are masked too.
+Applied at the write boundary, so it is the catch-all regardless of how a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`, grippo's `scrub::field` rule: a name does when its last words spell one of the `default_sensitive_fields()`, case-insensitively. The name is read word by word, so separators and camelCase do not hide a field: `db_password`, `x-api-key`, `api.key` and `secretAccessKey` all match. A term of six letters or more also ends a last word part-way, as in `PGPASSWORD`. A term earlier in the name does not count, so `token_count`, `tokenizer`, `mapping`, `author`, `bypass` and `session_count` stay in clear.
 
 The default list covers passwords, tokens, API keys, secrets, keys a qualifying word makes a credential (`signing_key`, `tls_key`, `ssh_key` and the rest, where `routing_key` is not one), auth and session values, certificates, connection strings, and personal data (`ssn`, `tfn`, `medicare`, `credit_card`, `card_number`, `cvv`, `pin`, `email`, `phone`). scalo-py's logger uses the same list and the same rule, and both are checked against one corpus, `tests/fixtures/credential_masking_parity.json`.
 
-JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Every string, the message included, is then masked as text, as below.
+JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Every string, the message included, is then masked by gitleaks' secret rules and as text, as below.
 
 Extend rather than replace:
 
@@ -127,19 +127,19 @@ Text-mode lines, and every string in a JSON line, are masked for:
 - the scheme and credentials after an authorization key, or after any credential key whose value opens with an authentication scheme. See [Authorization and schemes](#authorization-and-schemes).
 - the value after `key: value` and `key=value` whose key names a credential. A quoted value runs to its closing quote, past escaped quotes. One that no unescaped quote closes, such as `"abc\"`, runs to its next quote instead, so honouring escapes never masks less than ignoring them. One with no closing quote at all is masked to the end of its line, or, for a double-quoted value after `:`, which may cross lines, to the end of the text short of a line break that ends it. A `Name(...)` value such as `Some("...")` goes whole: the name is letters, digits and `_`, parentheses nest, and a quoted string inside may hold `)`, span lines, and close at its next quote when no unescaped one follows. One that does not close within 4096 bytes is masked to the end of the text, short of a line break that ends it. An unquoted value runs on across digit groups, so `TFN: 123 456 782` goes whole. For `key::value` and Rust paths, see [Double-colon keys](#double-colon-keys).
 
-All of it writes `[REDACTED]` in place. A coloured text line holding a credential is written without its colour, since its escapes split `name=value` apart.
+All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line holding a credential is written without its colour, since its escapes split `name=value` apart.
 
 | Input | Output |
 | --- | --- |
-| `password=secret123` | `password=[REDACTED]` |
-| `{"clientSecret": "secret123"}` | `{"clientSecret": "[REDACTED]"}` |
-| `x-api-key: secret123` | `x-api-key: [REDACTED]` |
-| `Authorization: SSWS secret123` | `Authorization: [REDACTED]` |
-| `postgres://svc:p@ss/w@db/app` | `postgres://svc:[REDACTED]@db/app` |
-| `token_count=5` | `token_count=[REDACTED]` (over-masked) |
+| `password=secret123` | `password=[CREDENTIAL_FIELD_REDACTED]` |
+| `{"clientSecret": "secret123"}` | `{"clientSecret": "[CREDENTIAL_FIELD_REDACTED]"}` |
+| `x-api-key: secret123` | `x-api-key: [CREDENTIAL_FIELD_REDACTED]` |
+| `Authorization: SSWS secret123` | `Authorization: [CREDENTIAL_FIELD_REDACTED]` |
+| `postgres://svc:p@ss/w@db/app` | `postgres://svc:[CREDENTIAL_FIELD_REDACTED]@db/app` |
+| `token_count=5` | unchanged |
 | `partition_key=order_id` | unchanged |
 
-Beyond URL passwords and bearer tokens, masking reads names, not values. An email address, literal or percent-encoded (`sentinel.user%40example.com` in a URL), or an opaque provider user id such as Okta's `00u1sentinel2abc3`, is written as-is unless the name carrying it holds a field: `email=...` masks, an address inside a sentence does not. scalo-py's logger redacts email addresses by value. scalo-rs has no value scrubber.
+Beyond URL passwords and bearer tokens, masking reads names, not values. gitleaks' secret rules also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. No personal-data rule runs, so an email address, literal or percent-encoded (`sentinel.user%40example.com` in a URL), or an opaque provider user id such as Okta's `00u1sentinel2abc3`, is written as-is unless the name carrying it holds a field: `email=...` masks, an address inside a sentence does not. scalo-py's logger redacts email addresses by value.
 
 ---
 
@@ -153,7 +153,7 @@ After any other credential key, a value whose first word is an authentication sc
 
 ## Double-colon keys
 
-A key may be joined to its value by `::`, so `password::abc` becomes `password::[REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. In text, a path whose first segment names a credential loses the rest: `aws_sdk_secretsmanager::client` becomes `aws_sdk_secretsmanager::[REDACTED]`. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
+A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. In text, a path whose first segment names a credential loses the rest: `aws_sdk_secretsmanager::client` becomes `aws_sdk_secretsmanager::[CREDENTIAL_FIELD_REDACTED]`. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
 
 A Hiera-style key such as `profile::db::password: x` is left in clear, while scalo-py masks it, because in text it reads exactly like a log target and scalo-rs cannot tell the two apart.
 
@@ -243,4 +243,4 @@ denies unsafe code (`#![deny(unsafe_code)]`).
 - [tracing.md](tracing.md) -- spans and `#[instrument]` feed OTel
 - [../auto-wiring.md](../auto-wiring.md) -- singleton install pattern
 - [../feature-flags.md](../feature-flags.md) -- `logger`
-- Source: [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs), [`src/logger/masking.rs`](../../src/logger/masking.rs), [`src/logger/credential.rs`](../../src/logger/credential.rs)
+- Source: [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs), [`src/logger/masking.rs`](../../src/logger/masking.rs), grippo's [`scrub`](https://docs.rs/grippo/latest/grippo/scrub/) module

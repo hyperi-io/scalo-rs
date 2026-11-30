@@ -343,7 +343,11 @@ pub mod concurrency;
 
 #[cfg(feature = "strmatch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "strmatch")))]
-pub mod strmatch;
+pub use grippo::strmatch;
+
+#[cfg(feature = "parse")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parse")))]
+pub mod parse;
 
 #[cfg(feature = "geoip-download")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoip-download")))]

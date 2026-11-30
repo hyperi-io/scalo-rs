@@ -573,7 +573,8 @@ async fn an_oversize_record_counts_one_cel_skip() {
         ),
     ];
     for (case, payload, dead_letters) in cases {
-        let sender = filtering_memory(vec![rule("severity > 3"), rule("has(poison)")], &tiers);
+        // `int()` keeps the rule on CEL, the tier the size cap applies to.
+        let sender = filtering_memory(vec![rule("int(severity) > 3"), rule("has(poison)")], &tiers);
         let stack = SinkStack::new(sender, &fast_cfg());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();

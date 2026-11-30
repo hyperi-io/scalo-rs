@@ -35,7 +35,6 @@
 //! tracing::error!(error = "connection failed", "Database error");
 //! ```
 
-mod credential;
 pub mod format;
 pub mod helpers;
 mod masking;
@@ -57,7 +56,7 @@ use tracing_throttle::{Policy, TracingRateLimitLayer};
 
 use crate::env::ConsoleContext;
 
-pub use credential::{is_credential_name, mask_url_userinfo, url_passwords};
+pub use grippo::scrub::field::{is_credential_name, mask_url_userinfo, url_passwords};
 pub use helpers::{log_debounced, log_sampled, log_state_change};
 pub use masking::{MaskingLayer, MaskingWriter, default_sensitive_fields, mask_sensitive_string};
 pub use security::{SecurityEvent, SecurityOutcome};

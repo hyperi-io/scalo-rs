@@ -124,7 +124,8 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Pipeline | [pipeline/sink-stack.md](pipeline/sink-stack.md) | Outbound control stack: timeout / load-shed / concurrency / retry / rate-limit |
 | Pipeline | [pipeline/dlq.md](pipeline/dlq.md) | File, Kafka, HTTP backends |
 | Pipeline | [pipeline/spool.md](pipeline/spool.md) | Disk-backed async FIFO |
-| Pipeline | [pipeline/strmatch.md](pipeline/strmatch.md) | 4-tier regex->fast-path matcher (Byte / Literal / LiteralSet / Regex) |
+| Pipeline | [pipeline/strmatch.md](pipeline/strmatch.md) | grippo's regex->fast-path matcher (Byte / Literal / LiteralSet / Regex), re-exported |
+| Pipeline | [pipeline/parse.md](pipeline/parse.md) | grippo's layered parse driver: the `parse` cascade keys and parsers by name |
 | Pipeline | [pipeline/rules.md](pipeline/rules.md) | Ordered first-match rules that set target fields: native tests or CEL Fast, clamp, hit counters, hot reload |
 | Pipeline | [pipeline/scaling.md](pipeline/scaling.md) | `ScalingPressure`, KEDA external scaler signal |
 | Other subsystems | [api/README.md](api/README.md) | Section landing |
