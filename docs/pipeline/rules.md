@@ -68,7 +68,7 @@ Rows are listed in one sequence and grouped by target when they compile, each ta
 
 ### Native tests
 
-Every test but `exists` reads the field's text: a string as written, a number or boolean as its JSON text. From raw JSON bytes (`JsonPayload`) a number reads as written, but a `serde_json::Value` formats it with `to_string()`, so `1.50` reads `1.50` from bytes and `1.5` from a `Value`. A missing field, null, an object or an array fails every test, and so passes a negated one.
+Every test but `exists` reads the field's text: a string as written, a boolean as `true` or `false`, and a number as serde_json prints it. So `1.50` reads `1.5`, `1e2` reads `100.0` and `-0` reads `-0.0`, from raw JSON bytes (`JsonPayload`) and from a `serde_json::Value` alike. An integer reads as written. A missing field, null, an object or an array fails every test, and so passes a negated one.
 
 | `op` | Operands | Holds when the text |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ for (field, assignment) in outcome.iter() {
 }
 ```
 
-A record is anything that implements `FieldSource`. `JsonPayload` reads raw JSON bytes lazily with sonic-rs and builds no DOM, after the `parse_guard` depth check (`JsonPayload::trusted` skips it for bytes checked). `serde_json::Value` implements it for a parsed record. An outcome borrows from the set and the record and holds at most `MAX_TARGETS` assignments inline. Native rows over `JsonPayload` allocate only to copy a string that holds escapes. A `serde_json::Value` number is formatted to text, and a CEL condition allocates the values it reads.
+A record is anything that implements `FieldSource`. `JsonPayload` reads raw JSON bytes lazily with sonic-rs and builds no DOM, after the `parse_guard` depth check (`JsonPayload::trusted` skips it for bytes checked). `serde_json::Value` implements it for a parsed record. An outcome borrows from the set and the record and holds at most `MAX_TARGETS` assignments inline. Native rows over `JsonPayload` allocate only to copy a string that holds escapes or to print a number that isn't a plain integer. A `serde_json::Value` number is formatted to text, and a CEL condition allocates the values it reads.
 
 | Outcome | Holds |
 | --- | --- |

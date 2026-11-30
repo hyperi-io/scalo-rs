@@ -148,7 +148,8 @@ impl FieldSource for JsonPayload<'_> {
         match lazy.get_type() {
             JsonType::Null => Lookup::Null,
             JsonType::Object | JsonType::Array => Lookup::Composite,
-            JsonType::Number | JsonType::Boolean => Lookup::Text(lazy.as_raw_cow()),
+            JsonType::Boolean => Lookup::Text(lazy.as_raw_cow()),
+            JsonType::Number => Lookup::Text(normalised_number(lazy.as_raw_cow())),
             JsonType::String => match lazy.as_raw_cow() {
                 // No escape, so the bytes between the quotes are the text.
                 Cow::Borrowed(raw) if memchr::memchr(b'\\', raw.as_bytes()).is_none() => {
@@ -166,6 +167,22 @@ impl FieldSource for JsonPayload<'_> {
         let value: serde_json::Value = sonic_rs::from_str(lazy.as_raw_str()).ok()?;
         Some(crate::expression::evaluator::json_to_cel(&value))
     }
+}
+
+/// A JSON number's text as serde_json prints it, so the raw and parsed paths
+/// agree: `1.50` reads `1.5` and `1e2` reads `100.0`. A plain integer is
+/// already in that form and skips the parse.
+fn normalised_number(raw: Cow<'_, str>) -> Cow<'_, str> {
+    let digits = raw.strip_prefix('-').unwrap_or(&raw);
+    let plain_integer = (1..=18).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'))
+        && raw != "-0";
+    if plain_integer {
+        return raw;
+    }
+    raw.parse::<serde_json::Number>()
+        .map_or(raw, |number| Cow::Owned(number.to_string()))
 }
 
 impl FieldSource for serde_json::Value {
@@ -214,7 +231,7 @@ mod tests {
     /// same over raw bytes and a parsed value.
     #[test]
     fn json_bytes_and_a_parsed_value_agree_on_every_kind() {
-        let text = r#"{"s":"web-1","e":"","n":42,"f":1.5,"b":true,"z":null,"o":{"k":"v"},"a":[1],"esc":"a\"b"}"#;
+        let text = r#"{"s":"web-1","e":"","n":42,"f":1.5,"b":true,"z":null,"o":{"k":"v"},"a":[1],"esc":"a\"b","f0":1.50,"x":1e2,"xn":-2.5E-3,"nz":-0,"neg":-7,"big":18446744073709551616}"#;
         let bytes = JsonPayload::new(text.as_bytes()).unwrap();
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
         let cases = [
@@ -228,6 +245,12 @@ mod tests {
             ("a", Lookup::Composite),
             ("o.k", Lookup::Text(Cow::Borrowed("v"))),
             ("esc", Lookup::Text(Cow::Borrowed("a\"b"))),
+            ("f0", Lookup::Text(Cow::Borrowed("1.5"))),
+            ("x", Lookup::Text(Cow::Borrowed("100.0"))),
+            ("xn", Lookup::Text(Cow::Borrowed("-0.0025"))),
+            ("nz", Lookup::Text(Cow::Borrowed("-0.0"))),
+            ("neg", Lookup::Text(Cow::Borrowed("-7"))),
+            ("big", Lookup::Text(Cow::Borrowed("1.8446744073709552e+19"))),
             ("absent", Lookup::Missing),
             ("s.deeper", Lookup::Missing),
         ];
