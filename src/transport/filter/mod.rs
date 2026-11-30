@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn engine_tier2_rejected_without_opt_in() {
         let rules = vec![FilterRule {
-            expression: r#"size(tags) > 3 && source != "internal""#.into(),
+            expression: r#"tags == owner && source != "internal""#.into(),
             action: FilterAction::Drop,
         }];
         let result = TransportFilterEngine::new(&rules, &[], &TransportFilterTierConfig::default());

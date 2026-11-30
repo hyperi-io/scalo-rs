@@ -340,7 +340,7 @@ async fn mixed_tier1_filters() {
 #[test]
 fn expected_fail_tier2_without_opt_in() {
     let rules = vec![FilterRule {
-        expression: r#"size(tags) > 3 && source != "internal""#.into(),
+        expression: r#"tags == owner && source != "internal""#.into(),
         action: FilterAction::Drop,
     }];
     let result = TransportFilterEngine::new(&rules, &[], &TransportFilterTierConfig::default());
@@ -943,8 +943,8 @@ fn tier1_patterns_all_accepted_by_default() {
 #[test]
 fn tier2_patterns_rejected_by_default() {
     let expressions = [
-        r#"size(tags) > 3 && source != "internal""#,
-        r#"int(count) >= 100"#,
+        r#"tags == owner && source != "internal""#,
+        r#"count >= limit"#,
         r#"a == b"#, // field-to-field comparison
     ];
 

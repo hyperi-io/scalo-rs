@@ -759,7 +759,7 @@ mod tests {
     #[test]
     fn tier2_rejected_without_opt_in() {
         let result = CompiledFilter::from_expression(
-            r#"size(tags) > 3 && source != "internal""#,
+            r#"tags == owner && source != "internal""#,
             FilterAction::Drop,
             FilterDirection::In,
             &TransportFilterTierConfig::default(),
@@ -844,8 +844,8 @@ mod tests {
             ..FilterBudget::default()
         };
         let allow_high = r#"!(severity == "high")"#;
-        // CEL, so the size cap applies: grippo refuses `size()`.
-        let allow_high_cel = r#"!(severity == "high" && size(severity) > 0)"#;
+        // CEL, so the size cap applies: grippo refuses a ternary.
+        let allow_high_cel = r#"!(severity == "high" ? true : false)"#;
         let allow_above_3 = "!(severity > 3)";
         let big = format!(r#"{{"severity":"high","pad":"{}"}}"#, "x".repeat(100));
         // (case, expression, payload, dropped under pass, dropped under match)
@@ -921,7 +921,7 @@ mod tests {
     fn tier_gate_rejection_names_the_transport_filter_tiers_key() {
         let cases = [
             (
-                "size(tags) > 3",
+                "tags == owner",
                 FilterDirection::In,
                 "transport.filter_tiers.allow_cel_filters_in: true",
             ),
