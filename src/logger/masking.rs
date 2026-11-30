@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use grippo::scrub::config::{GITLEAKS, RuleConfig};
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
-use grippo::scrub::{Layers, Scrubber};
+use grippo::scrub::{Layers, Report, ScrubScratch, Scrubber};
 
 /// The token a credential field or a credential pair in text becomes. A
 /// gitleaks rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
@@ -290,13 +290,36 @@ fn strip_ansi(line: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+thread_local! {
+    /// Each scrubber's buffers on this thread, which take a capture set per
+    /// gitleaks rule to build. Scrubbers live for the process, so the
+    /// address names one.
+    static SCRATCH: std::cell::RefCell<Vec<(usize, ScrubScratch, Report)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with this thread's buffers for `scrubber`.
+fn with_scratch<R>(scrubber: &Scrubber, f: impl FnOnce(&mut ScrubScratch, &mut Report) -> R) -> R {
+    let key = std::ptr::from_ref(scrubber) as usize;
+    SCRATCH.with_borrow_mut(|held| {
+        let at = held
+            .iter()
+            .position(|(k, _, _)| *k == key)
+            .unwrap_or_else(|| {
+                held.push((key, scrubber.scratch(), scrubber.report()));
+                held.len() - 1
+            });
+        let (_, scratch, report) = &mut held[at];
+        report.clear();
+        f(scratch, report)
+    })
+}
+
 /// `text` scrubbed, or `None` when nothing in it is masked.
 fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
-    let masked = scrubber.scrub_text(
-        text.as_bytes(),
-        &mut scrubber.scratch(),
-        &mut scrubber.report(),
-    )?;
+    let masked = with_scratch(scrubber, |scratch, report| {
+        scrubber.scrub_text(text.as_bytes(), scratch, report)
+    })?;
     Some(String::from_utf8_lossy(&masked).into_owned())
 }
 
@@ -353,7 +376,9 @@ fn inject_and_redact_json_line(
         }
     }
     if let Some(scrubber) = scrubber {
-        scrubber.scrub_value(&mut value, &mut scrubber.scratch(), &mut scrubber.report());
+        with_scratch(scrubber, |scratch, report| {
+            scrubber.scrub_value(&mut value, scratch, report)
+        });
     }
     let mut result = serde_json::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
     if line.ends_with('\n') {

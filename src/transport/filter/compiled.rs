@@ -173,13 +173,7 @@ impl CompiledFilter {
             } => match program.eval(payload) {
                 Outcome::True => Some(*action),
                 Outcome::False => None,
-                Outcome::Error(_) => {
-                    miss(CelMisses {
-                        skips: 0,
-                        errors: 1,
-                    });
-                    (*on_error == CelOnError::Match).then_some(*action)
-                }
+                Outcome::Error(_) => (*on_error == CelOnError::Match).then_some(*action),
             },
             #[cfg(feature = "expression")]
             Self::CelExpression {
@@ -323,6 +317,7 @@ pub(super) fn count_cel_misses(misses: CelMisses) {
 }
 
 /// Count one miss now, or hold it back while a screen is running.
+#[cfg(feature = "expression")]
 fn miss(add: CelMisses) {
     let held = HELD.with(|held| match held.get() {
         Some(n) => {
