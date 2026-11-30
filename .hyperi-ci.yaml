@@ -42,6 +42,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.41"
       reason: "DecodeLimits gains max_records, the syslog receiver and sender gain config fields, and the file DLQ and output take max_age_days as an Option. Consumers move in lockstep per docs/migrations.md ## 2.14.41."
+    - tool: cargo-semver-checks
+      id: "2.14.54"
+      reason: "Matching, masking and filters move onto grippo: FieldSource takes json() for its cel methods, Lookup gains Number, TopicFilters replaces passes_filters, and the filter classifier and CompiledFilter lose their tier-1 variants. Consumers move in lockstep per docs/migrations/2.14.54.md."
 test:
   enabled: true
   coverage: false
@@ -56,7 +59,7 @@ test:
     features: all
     # Windows and macOS lint every feature but Kafka's librdkafka and testcontainers' Docker.
     windows:
-      features: &off_linux "auth,bench-memory,cli,cli-service,compression,compression-snappy,concurrency,config,config-reload,config-schema,dangerous-diagnostics,deployment,deployment-smoke,deployment-test-support,directory-config,directory-config-git,dlq,dlq-http,expression,geoip-download,governor,health,http,http-server,io,lifecycle,logger,memory,metrics,metrics-core,metrics-process,otel,otel-metrics,otel-tracing,output-file,rules,runtime,scaling,secrets,secrets-all,secrets-aws,secrets-vault,service-metrics,shutdown,sink-stack,spool,strmatch,tiered-sink,tls,top,transport,transport-file,transport-grpc,transport-grpc-vector-compat,transport-http,transport-kafka-config,transport-memory,transport-otlp,transport-pipe,transport-proxy,transport-proxy-test-support,transport-syslog,transport-test-support,transport-trace,version-check,worker,worker-batch,worker-msgpack,worker-pool,yaml"
+      features: &off_linux "auth,bench-memory,cli,cli-service,compression,compression-snappy,concurrency,config,config-reload,config-schema,dangerous-diagnostics,deployment,deployment-smoke,deployment-test-support,directory-config,directory-config-git,dlq,dlq-http,expression,geoip-download,governor,health,http,http-server,io,lifecycle,logger,memory,metrics,metrics-core,metrics-process,otel,otel-metrics,otel-tracing,output-file,parse,parse-stock,rules,runtime,scaling,secrets,secrets-all,secrets-aws,secrets-vault,service-metrics,shutdown,sink-stack,spool,strmatch,tiered-sink,tls,top,transport,transport-file,transport-grpc,transport-grpc-vector-compat,transport-http,transport-kafka-config,transport-memory,transport-otlp,transport-pipe,transport-proxy,transport-proxy-test-support,transport-syslog,transport-test-support,transport-trace,version-check,worker,worker-batch,worker-msgpack,worker-pool,yaml"
       mode: clippy
     macos:
       features: *off_linux
