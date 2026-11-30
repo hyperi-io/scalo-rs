@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.52](https://github.com/hyperi-io/scalo-rs/compare/v2.14.51...v2.14.52) (2026-11-30)
+
+### Bug Fixes
+
+* **deps:** use registry 3 and keep wasmtime LTS ([2964007](https://github.com/hyperi-io/scalo-rs/commit/2964007b04b76e5ad0c0f844a863e707e93aabcb))
+* **transport:** keep the filter engine UnwindSafe ([1872b33](https://github.com/hyperi-io/scalo-rs/commit/1872b339779e326a418a87bac9adda4852eafd4f))
+
 ## [2.14.51](https://github.com/hyperi-io/scalo-rs/compare/v2.14.50...v2.14.51) (2026-11-30)
 
 ### Bug Fixes
