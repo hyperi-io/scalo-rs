@@ -278,6 +278,16 @@ impl CompiledFilter {
         }
     }
 
+    /// The lowered program, for a filter grippo lowers.
+    #[cfg(test)]
+    fn lowered_program(&self) -> Option<&Program> {
+        match self {
+            Self::Lowered { program, .. } => Some(program),
+            #[cfg(feature = "expression")]
+            Self::CelExpression { .. } => None,
+        }
+    }
+
     /// Get the filter's performance tier.
     #[must_use]
     pub fn tier(&self) -> FilterTier {
@@ -547,9 +557,7 @@ mod tests {
                     &config,
                 )
                 .unwrap();
-                let CompiledFilter::Lowered { program, .. } = &filter else {
-                    panic!("{expr} lowers");
-                };
+                let program = filter.lowered_program().expect("every expression lowers");
                 for payload in payloads {
                     assert_eq!(
                         filter.evaluate(payload),
