@@ -373,9 +373,9 @@ aws-config = { version = ">=1.13.4, <2", default-features = false, features = ["
 aws-sdk-secretsmanager = { version = ">=1.130.0, <2", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 
 # Held to the 48 LTS line, moved LTS to LTS. No `cache`: a disk cache of compiled code is a .cwasm.
-wasmtime = { version = ">=48.0.10, <49", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "pooling-allocator", "parallel-compilation", "addr2line"], optional = true }
+wasmtime = { version = ">=51.0.0, <52", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "pooling-allocator", "parallel-compilation", "addr2line"], optional = true }
 # `p2` turns on `wasmtime/async`, which the sync linker compiles in and never calls.
-wasmtime-wasi = { version = ">=48.0.10, <49", default-features = false, features = ["p2"], optional = true }
+wasmtime-wasi = { version = ">=51.0.0, <52", default-features = false, features = ["p2"], optional = true }
 # Verify-only Sigstore, pinned exactly: a 0.x minor every few weeks, each read before it is taken.
 # No `rustls` or `tuf`, so verification never reaches the network. aws-lc-rs is rustls's provider here too.
 sigstore-verify = { version = "=0.17.0", default-features = false, features = ["aws-lc-rs"], optional = true }
