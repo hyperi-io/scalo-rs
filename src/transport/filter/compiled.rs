@@ -19,12 +19,68 @@ use super::config::{
 };
 
 /// How a filter expression is lowered: `has(name)` on a root field reads as
-/// presence, and `matches()` lowers only where the tier gate allows regex.
+/// presence, `has(a.b)` with `a` absent as false, and `matches()` lowers only
+/// where the tier gate allows regex.
 pub(super) fn lowering(allow_regex: bool) -> Options {
     let mut options = Options::default();
     options.root_presence = true;
+    options.missing_parent_false = true;
     options.allow_regex = allow_regex;
     options
+}
+
+/// A lowered filter's answer for its outcome.
+fn answer(outcome: Outcome, action: FilterAction, on_error: CelOnError) -> Option<FilterAction> {
+    match outcome {
+        Outcome::True => Some(action),
+        Outcome::False => None,
+        Outcome::Error(_) => (on_error == CelOnError::Match).then_some(action),
+    }
+}
+
+/// A byte scan that answers a record holding none of a filter's root keys
+/// without reading it, as it would answer `{}`. grippo walks the whole record
+/// to prove a root key absent.
+#[derive(Debug)]
+pub struct Absent {
+    /// `"key"` for each root key, or empty when a key can't be found by its
+    /// bytes alone.
+    needles: Vec<memchr::memmem::Finder<'static>>,
+    /// The filter's answer on `{}`.
+    answer: Option<FilterAction>,
+}
+
+impl Absent {
+    fn new(expr: &str, program: &Program, action: FilterAction, on_error: CelOnError) -> Self {
+        let roots = super::classify::root_names(expr);
+        // A quoted or backtick key isn't an identifier the scan reads.
+        let plain = !roots.is_empty() && !expr.contains(['[', '`']);
+        let needles = if plain {
+            roots
+                .iter()
+                .map(|r| memchr::memmem::Finder::new(format!("\"{r}\"").as_bytes()).into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            needles,
+            answer: answer(program.eval(b"{}"), action, on_error),
+        }
+    }
+
+    /// Whether `payload` is an object holding none of the root keys in any
+    /// spelling, so [`Absent::answer`] is its answer.
+    fn applies(&self, payload: &[u8]) -> bool {
+        if self.needles.is_empty() {
+            return false;
+        }
+        let framed = payload.trim_ascii().first() == Some(&b'{')
+            && payload.trim_ascii().last() == Some(&b'}');
+        framed
+            && memchr::memmem::find(payload, b"\\u").is_none()
+            && self.needles.iter().all(|n| n.find(payload).is_none())
+    }
 }
 
 /// A compiled filter ready for hot-path evaluation.
@@ -34,6 +90,8 @@ pub enum CompiledFilter {
     /// 3 for one that lowers only with `matches()`.
     Lowered {
         program: Program,
+        /// The answer for a record none of whose root keys appear in it.
+        absent: Absent,
         expression_text: String,
         tier: FilterTier,
         action: FilterAction,
@@ -96,12 +154,15 @@ impl CompiledFilter {
             ClassifyResult::Tier2 { .. } => None,
         };
         if let Some(program) = program {
+            let on_error = tier_config.cel_on_error;
+            let absent = Absent::new(expr, &program, action, on_error);
             return Ok(Self::Lowered {
                 program,
+                absent,
                 expression_text,
                 tier,
                 action,
-                on_error: tier_config.cel_on_error,
+                on_error,
             });
         }
 
@@ -167,14 +228,17 @@ impl CompiledFilter {
         match self {
             Self::Lowered {
                 program,
+                absent,
                 action,
                 on_error,
                 ..
-            } => match program.eval(payload) {
-                Outcome::True => Some(*action),
-                Outcome::False => None,
-                Outcome::Error(_) => (*on_error == CelOnError::Match).then_some(*action),
-            },
+            } => {
+                if absent.applies(payload) {
+                    absent.answer
+                } else {
+                    answer(program.eval(payload), *action, *on_error)
+                }
+            }
             #[cfg(feature = "expression")]
             Self::CelExpression {
                 program,
@@ -442,6 +506,59 @@ mod tests {
                 !present,
                 "!has(k) on {text}"
             );
+        }
+    }
+
+    /// The absent-key scan gives the answer grippo gives when it reads the
+    /// whole record, under both `cel_on_error` settings.
+    #[test]
+    fn the_absent_key_scan_agrees_with_a_full_read() {
+        let exprs = [
+            "has(host)",
+            "!has(host)",
+            r#"host == "a""#,
+            r#"host != "a""#,
+            "!has(event.message)",
+            r#"type == "x" || host == "y""#,
+            r#"string.startsWith("p")"#,
+            "count > 3 && !has(debug)",
+        ];
+        let payloads: [&[u8]; 9] = [
+            b"{}",
+            br#"{"other":1}"#,
+            br#"{"host":"a"}"#,
+            br#"{"type":"x"}"#,
+            br#"{"a":"host"}"#,
+            br#"{"h\u006fst":"a"}"#,
+            br#"{"event":{"message":"m"}}"#,
+            br#"{"count":5}"#,
+            br#"{"other":"#,
+        ];
+        for on_error in [CelOnError::Pass, CelOnError::Match] {
+            let config = TransportFilterTierConfig {
+                cel_on_error: on_error,
+                ..TransportFilterTierConfig::default()
+            };
+            for expr in exprs {
+                let filter = CompiledFilter::from_expression(
+                    expr,
+                    FilterAction::Drop,
+                    FilterDirection::In,
+                    &config,
+                )
+                .unwrap();
+                let CompiledFilter::Lowered { program, .. } = &filter else {
+                    panic!("{expr} lowers");
+                };
+                for payload in payloads {
+                    assert_eq!(
+                        filter.evaluate(payload),
+                        answer(program.eval(payload), FilterAction::Drop, on_error),
+                        "{expr} on {} under {on_error:?}",
+                        String::from_utf8_lossy(payload)
+                    );
+                }
+            }
         }
     }
 

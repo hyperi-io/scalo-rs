@@ -587,6 +587,7 @@ impl<'o> Builder<'o> {
     fn when(&mut self, id: &str, at: &str, when: &str) -> Option<Condition> {
         let mut lowering = grippo::expr::Options::default();
         lowering.allow_regex = self.options.profile.allow_regex;
+        lowering.missing_parent_false = true;
         if let Ok(program) = grippo::expr::Program::compile_with(when, &lowering) {
             return Some(Condition::Lowered(program));
         }

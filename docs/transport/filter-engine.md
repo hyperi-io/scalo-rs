@@ -64,7 +64,7 @@ flowchart LR
 
 Each tier costs more than the one before. `benches/filter_benchmark.rs` measures them.
 
-Tier 1 runs grippo's lowered program over the raw JSON bytes, with no CEL interpreter. Its answer is cel's: `!=` on a missing field is an error, which `cel_on_error` decides, and `has(name)` on a root field reads as presence.
+Tier 1 runs grippo's lowered program over the raw JSON bytes, with no CEL interpreter. Its answer is cel's: `!=` on a missing field is an error, which `cel_on_error` decides, `has(name)` on a root field reads as presence, and `has(a.b)` with `a` absent reads false.
 
 Tier 2 compiles the CEL expression once at startup, then evaluates
 against fields extracted via SIMD.
@@ -320,7 +320,6 @@ converts it to JSON upstream.
 | ------ | ------- |
 | String comparison is not constant-time | A timing attack on a high-entropy field value is possible, at low risk |
 | Expressions are logged as written | Each rule's text is logged at INFO at startup, so treat expressions as non-secret |
-| `has(a.b)` with `a` absent is an error | cel reads it that way, so `cel_on_error` decides, and `!has(a.b)` passes under `pass` |
 | MsgPack payloads pass unfiltered | A one-shot warning per direction and `transport_filter_msgpack_bypass_total` make the bypass visible. Under `cel_on_error: match` the first rule takes its action on them |
 | Tier 2/3 CEL has no time budget | `transport.filter_tiers.budget` caps AST size and iteration depth at startup and payload size at evaluation. `program.execute(&ctx)` runs with no time cap, so a costly filter within those caps can hold the ingest thread. A time cap needs support in the upstream `cel` crate |
 

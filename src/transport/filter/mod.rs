@@ -954,7 +954,7 @@ mod tests {
 
     /// Every tier resolves a dotted path through the record's nested objects. A path with
     /// no value, or a value of the wrong type, can't match and the record passes. `has()`
-    /// below a missing parent is an error, as in cel, and passes under `cel_on_error: pass`.
+    /// below a missing parent is false.
     #[cfg(feature = "expression")]
     #[test]
     fn engine_resolves_nested_fields_in_every_tier() {
@@ -981,7 +981,7 @@ mod tests {
             ("has(event.message)", empty_event, false),
             ("has(event.message)", no_event, false),
             ("!has(event.message)", empty_event, true),
-            ("!has(event.message)", no_event, false),
+            ("!has(event.message)", no_event, true),
             (r#"event.fields.level == "debug""#, src, true),
             (r#"event.fields.level == "debug""#, other, false),
             // Tier 2: pre-compiled CEL, no regex.

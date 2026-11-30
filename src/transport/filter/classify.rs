@@ -125,6 +125,34 @@ fn check_restricted_functions(expr: &str) -> bool {
     })
 }
 
+/// Every root name `expr` reads: an identifier outside literals and comments,
+/// not after `.`, not before `(`, and not `true`, `false`, `null` or `in`.
+pub(super) fn root_names(expr: &str) -> Vec<String> {
+    let code = cel_lexer::code_only(expr);
+    let bytes = code.as_bytes();
+    let mut roots: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_alphabetic() || b == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        let name = &code[start..i];
+        let after_dot = code[..start].trim_end().ends_with('.');
+        let before_call = code[i..].trim_start().starts_with('(');
+        let literal = matches!(name, "true" | "false" | "null" | "in");
+        if !after_dot && !before_call && !literal && !roots.iter().any(|r| r == name) {
+            roots.push(name.to_owned());
+        }
+    }
+    roots
+}
+
 /// Extract field references from an expression (for Tier 2/3 CEL context building).
 ///
 /// Scans for identifier patterns that aren't CEL keywords or function names.
