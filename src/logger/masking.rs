@@ -763,6 +763,33 @@ mod tests {
         }
     }
 
+    /// A value next to an invalid UTF-8 byte is still masked: the line is
+    /// read with U+FFFD in its place.
+    #[test]
+    fn a_value_beside_invalid_utf8_is_masked() {
+        let cases: [(&[u8], bool); 6] = [
+            (b"login password=\xffhunter2\n", false),
+            (b"login password=hunter2\xff tail\n", false),
+            (b"login password: \xfe\xffhunter2\n", false),
+            (b"login \xffpassword=hunter2\n", false),
+            (b"{\"password\":\"\xffhunter2\",\"m\":\"x\"}\n", true),
+            (b"{\"m\":\"\xff\",\"password\":\"hunter2\"}\n", true),
+        ];
+        for (line, json) in cases {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut writer = writer(&buf, &["password"], json);
+                io::Write::write_all(&mut writer, line).unwrap();
+            }
+            let out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+            assert!(
+                !out.contains("hunter2"),
+                "{:?} wrote {out:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
     #[test]
     fn ansi_sequences_are_stripped_whole() {
         assert_eq!(strip_ansi("a\x1b[36;2mb\x1b[0mc"), "abc");
