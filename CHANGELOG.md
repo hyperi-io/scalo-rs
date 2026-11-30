@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.53](https://github.com/hyperi-io/scalo-rs/compare/v2.14.52...v2.14.53) (2026-11-30)
+
+### Bug Fixes
+
+* **rules:** read numbers as serde_json prints them ([98842c5](https://github.com/hyperi-io/scalo-rs/commit/98842c5846deb2d108a2b8f27306eba4180637f7))
+
 ## [2.14.52](https://github.com/hyperi-io/scalo-rs/compare/v2.14.51...v2.14.52) (2026-11-30)
 
 ### Bug Fixes
