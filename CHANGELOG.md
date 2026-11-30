@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.55](https://github.com/hyperi-io/scalo-rs/compare/v2.14.54...v2.14.55) (2026-11-30)
+
+### Bug Fixes
+
+* **parse:** take grippo 0.1.3 and its stock parsers ([9361195](https://github.com/hyperi-io/scalo-rs/commit/9361195fca17101bca49577b1d792273db5170d0))
+* **transport:** cache the filter match counters ([27f84ea](https://github.com/hyperi-io/scalo-rs/commit/27f84ea00b6c3b477d37f004b25de3ec9e818c46))
+* **wasm:** run a guest as a grippo parser ([6547f15](https://github.com/hyperi-io/scalo-rs/commit/6547f156104e6d6bddc8bcd1efda029cd8cc61c3))
+
 ## [2.14.54](https://github.com/hyperi-io/scalo-rs/compare/v2.14.53...v2.14.54) (2026-11-30)
 
 ### Bug Fixes
