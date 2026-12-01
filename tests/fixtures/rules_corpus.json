@@ -256,6 +256,23 @@
         { "record": { "event": { "message": "m" }, "a": { "b": { "c": 1 } } }, "expect": { "out": { "value": "deep", "rule": "deep" } } },
         { "record": { "event": { "message": "m" }, "a": {} }, "expect": {} }
       ]
+    },
+    {
+      "name": "when: bool() converts a bool and the CEL spec's string spellings, and any other string fails the row",
+      "config": {
+        "name": "flags",
+        "targets": ["out"],
+        "rules": [
+          { "id": "on", "when": "bool(flag)", "set": { "out": { "value": "on" } } }
+        ]
+      },
+      "cases": [
+        { "record": { "flag": true }, "expect": { "out": { "value": "on", "rule": "on" } } },
+        { "record": { "flag": "True" }, "expect": { "out": { "value": "on", "rule": "on" } } },
+        { "record": { "flag": "t" }, "expect": { "out": { "value": "on", "rule": "on" } } },
+        { "record": { "flag": "0" }, "expect": {} },
+        { "record": { "flag": "yes" }, "expect": {} }
+      ]
     }
   ]
 }

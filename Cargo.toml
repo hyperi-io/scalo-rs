@@ -165,10 +165,10 @@ dlq-http = ["dlq", "reqwest", "tls"]
 
 output-file = ["io", "serde_json", "tracing"]
 
-expression = ["dep:cel", "serde_json"]
+expression = ["dep:cel", "serde_json", "dep:grippo", "grippo/expr"]
 
 # docs/pipeline/rules.md
-rules = ["expression", "strmatch", "sonic-rs", "memchr", "serde_json", "json-depth", "grippo/json-paths", "grippo/expr", "tracing"]
+rules = ["expression", "strmatch", "sonic-rs", "memchr", "serde_json", "json-depth", "grippo/json-paths", "grippo/expr", "grippo/parse", "tracing"]
 
 deployment = ["yaml", "serde_json"]
 # Needs a Docker daemon at test time.

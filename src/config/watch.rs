@@ -35,10 +35,17 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use tokio::time::Instant;
+
+/// The longest wait before a change whose reload failed is handed out again.
+const RETRY_CAP: Duration = Duration::from_secs(60);
+
 /// Which trigger fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigTrigger {
-    /// The watched file's mtime moved forward.
+    /// The watched file is a different file, or the same file changed: its
+    /// resolved target, device, inode, length or mtime differs from the last
+    /// one applied. Call [`ConfigWatch::applied`] once its reload succeeds.
     FileChanged,
     /// The periodic interval elapsed.
     Periodic,
@@ -50,11 +57,18 @@ pub enum ConfigTrigger {
 /// SIGHUP, in any combination.
 ///
 /// [`next_trigger`](Self::next_trigger) resolves only on a REAL change: a poll
-/// tick whose mtime is unchanged loops internally rather than waking the
-/// caller.
+/// tick that finds the file as last applied loops internally rather than
+/// waking the caller. A change stays pending until [`applied`](Self::applied),
+/// so one whose reload failed fires again after a backoff that starts at
+/// twice the poll interval and doubles to a minute.
 pub struct ConfigWatch {
     path: Option<PathBuf>,
-    last_modified: Option<SystemTime>,
+    /// The file as last applied.
+    last: Option<Fingerprint>,
+    /// A change handed out and not yet applied, and when to hand it out again.
+    pending: Option<(Fingerprint, Instant)>,
+    retry_delay: Duration,
+    poll_interval: Duration,
     poll_timer: Option<tokio::time::Interval>,
     periodic_timer: Option<tokio::time::Interval>,
     #[cfg(unix)]
@@ -76,7 +90,10 @@ impl ConfigWatch {
             .map(|_| tokio::time::interval(poll_interval));
         Self {
             path,
-            last_modified: None,
+            last: None,
+            pending: None,
+            retry_delay: poll_interval * 2,
+            poll_interval,
             poll_timer,
             periodic_timer: None,
             #[cfg(unix)]
@@ -84,13 +101,21 @@ impl ConfigWatch {
         }
     }
 
-    /// Seed the baseline mtime so the first change AFTER now is the first
-    /// trigger. Without this the first poll of an existing file reads `None ->
-    /// Some` and counts as a change.
+    /// Seed the baseline so the first change AFTER now is the first trigger.
+    /// Without this the first poll of an existing file counts as a change.
     pub async fn prime(&mut self) {
         if let Some(ref path) = self.path {
-            self.last_modified = file_mtime(path).await;
+            self.last = fingerprint(path).await;
         }
+    }
+
+    /// Record that the change [`next_trigger`](Self::next_trigger) last
+    /// handed out was reloaded, so it stops firing.
+    pub fn applied(&mut self) {
+        if let Some((current, _)) = self.pending.take() {
+            self.last = Some(current);
+        }
+        self.retry_delay = self.poll_interval * 2;
     }
 
     /// Fire [`ConfigTrigger::Periodic`] every `interval`. [`Duration::ZERO`]
@@ -134,29 +159,47 @@ impl ConfigWatch {
 
     /// Wait for the next REAL trigger.
     ///
-    /// A file poll that finds the mtime unmoved does not resolve -- it keeps
-    /// waiting -- so every return is a change the caller should act on.
+    /// A file poll that finds the file as last applied does not resolve -- it
+    /// keeps waiting -- so every return is a change the caller should act on.
+    /// A missing file is no change: the last good config stays.
     pub async fn next_trigger(&mut self) -> ConfigTrigger {
         loop {
             match self.select_trigger().await {
                 ConfigTrigger::FileChanged => {
-                    if let Some(ref path) = self.path {
-                        let current = file_mtime(path).await;
-                        let changed = match (&self.last_modified, &current) {
-                            (Some(last), Some(now)) => now > last,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                        if changed {
-                            self.last_modified = current;
-                            return ConfigTrigger::FileChanged;
-                        }
+                    if self.file_changed().await {
+                        return ConfigTrigger::FileChanged;
                     }
-                    // mtime unmoved -- keep waiting.
                 }
                 other => return other,
             }
         }
+    }
+
+    /// Whether a poll should hand out a change: one not seen before, or a
+    /// pending one whose retry time has come.
+    async fn file_changed(&mut self) -> bool {
+        let Some(ref path) = self.path else {
+            return false;
+        };
+        let Some(current) = fingerprint(path).await else {
+            return false;
+        };
+        if self.last.as_ref() == Some(&current) {
+            self.pending = None;
+            return false;
+        }
+        let now = Instant::now();
+        match &self.pending {
+            Some((seen, retry_at)) if *seen == current => {
+                if now < *retry_at {
+                    return false;
+                }
+                self.retry_delay = (self.retry_delay * 2).min(RETRY_CAP);
+            }
+            _ => self.retry_delay = self.poll_interval * 2,
+        }
+        self.pending = Some((current, now + self.retry_delay));
+        true
     }
 
     /// Select over every enabled trigger. A disabled one parks forever.
@@ -194,13 +237,34 @@ async fn tick(timer: Option<&mut tokio::time::Interval>) {
     }
 }
 
-/// Modification time of a file, or `None` when it cannot be read. Async so a
-/// poll never blocks the runtime thread.
-pub(crate) async fn file_mtime(path: &Path) -> Option<SystemTime> {
-    tokio::fs::metadata(path)
-        .await
-        .ok()
-        .and_then(|m| m.modified().ok())
+/// What identifies a file's contents without reading them. A k8s projected
+/// ConfigMap swaps a `..data` symlink, possibly to an older file, so the
+/// resolved target and the inode count as much as the mtime does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fingerprint {
+    target: Option<PathBuf>,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+/// The file's fingerprint, or `None` when it cannot be read. Async so a poll
+/// never blocks the runtime thread.
+async fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Some(Fingerprint {
+        target: tokio::fs::canonicalize(path).await.ok(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        inode,
+    })
 }
 
 #[cfg(test)]
@@ -236,8 +300,10 @@ mod tests {
         assert_eq!(watch.next_trigger().await, ConfigTrigger::Periodic);
     }
 
+    /// A change fires, fires again after its backoff until applied, and
+    /// stays quiet once applied.
     #[tokio::test]
-    async fn file_change_fires_once_per_change() {
+    async fn a_change_fires_until_applied() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "value: 1").expect("write");
@@ -245,34 +311,62 @@ mod tests {
         let mut watch = ConfigWatch::new(Some(path.clone()), Duration::from_millis(10));
         watch.prime().await;
 
-        // Rewrite with a later mtime. The poll must see it.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let mut f = std::fs::File::create(&path).expect("recreate");
         f.write_all(b"value: 2").expect("write");
         drop(f);
 
-        let trigger = tokio::time::timeout(Duration::from_secs(5), watch.next_trigger())
+        let first = tokio::time::timeout(Duration::from_secs(5), watch.next_trigger())
             .await
             .expect("a changed file must trigger");
-        assert_eq!(trigger, ConfigTrigger::FileChanged);
-
-        // No further change: the poll must not wake the caller again.
+        assert_eq!(first, ConfigTrigger::FileChanged);
+        // Its reload failed: the same change comes back after the backoff.
+        let again = tokio::time::timeout(Duration::from_secs(5), watch.next_trigger())
+            .await
+            .expect("an unapplied change must retry");
+        assert_eq!(again, ConfigTrigger::FileChanged);
+        watch.applied();
         assert!(
-            tokio::time::timeout(Duration::from_millis(120), watch.next_trigger())
+            tokio::time::timeout(Duration::from_millis(150), watch.next_trigger())
                 .await
                 .is_err(),
-            "an unchanged mtime must not resolve next_trigger"
+            "an applied change must not resolve next_trigger"
         );
     }
 
+    /// A k8s ConfigMap swap points the path at an OLDER file. Any difference
+    /// is a change, not only a later mtime.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn file_mtime_reads_existing_and_missing_paths() {
+    async fn a_swap_to_an_older_file_fires() {
+        let dir = TempDir::new().expect("tempdir");
+        let old = dir.path().join("old.yaml");
+        std::fs::write(&old, "value: 1").expect("write old");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let new = dir.path().join("new.yaml");
+        std::fs::write(&new, "value: 2").expect("write new");
+        let link = dir.path().join("config.yaml");
+        std::os::unix::fs::symlink(&new, &link).expect("link");
+
+        let mut watch = ConfigWatch::new(Some(link.clone()), Duration::from_millis(10));
+        watch.prime().await;
+        std::fs::remove_file(&link).expect("unlink");
+        std::os::unix::fs::symlink(&old, &link).expect("relink to the older file");
+
+        let trigger = tokio::time::timeout(Duration::from_secs(5), watch.next_trigger())
+            .await
+            .expect("a swap to an older file must trigger");
+        assert_eq!(trigger, ConfigTrigger::FileChanged);
+    }
+
+    #[tokio::test]
+    async fn fingerprint_reads_existing_and_missing_paths() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("test.txt");
         std::fs::write(&path, "content").expect("write");
 
-        assert!(file_mtime(&path).await.is_some());
-        assert!(file_mtime(&dir.path().join("absent.txt")).await.is_none());
+        assert!(fingerprint(&path).await.is_some());
+        assert!(fingerprint(&dir.path().join("absent.txt")).await.is_none());
     }
 
     #[tokio::test]

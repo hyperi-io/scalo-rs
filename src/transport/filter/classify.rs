@@ -13,7 +13,6 @@
 //! CEL with restricted functions).
 
 use super::config::FilterTier;
-use crate::cel_lexer::{self, Kind};
 
 /// Result of classifying an expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,34 +49,6 @@ const RESTRICTED_FUNCTIONS: &[&str] = &[
     "duration",
 ];
 
-// CEL keywords and built-in function names (NOT field references)
-const CEL_KEYWORDS: &[&str] = &[
-    "true",
-    "false",
-    "null",
-    "in",
-    "has",
-    "size",
-    "int",
-    "uint",
-    "double",
-    "string",
-    "bool",
-    "type",
-    "contains",
-    "startsWith",
-    "endsWith",
-    "matches",
-    "map",
-    "filter",
-    "exists",
-    "all",
-    "exists_one",
-    "existsOne",
-    "timestamp",
-    "duration",
-];
-
 /// Classify a CEL expression into a performance tier.
 ///
 /// Returns `Err` if the expression is syntactically invalid (can't even be
@@ -102,70 +73,25 @@ pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
         return Ok(ClassifyResult::Tier1);
     }
 
-    // Not Tier 1 -- check for restricted functions (Tier 3) vs standard (Tier 2)
-    let has_restricted = check_restricted_functions(trimmed);
-    let fields = extract_field_references(trimmed);
-
-    if has_restricted {
+    // Not Tier 1: Tier 3 when it calls a restricted function, read with the
+    // names the expression profile reads, so the two agree on what is a call.
+    let names = grippo::expr::names(trimmed).map_err(|e| e.to_string())?;
+    let fields = field_references(&names);
+    let restricted = names
+        .calls
+        .iter()
+        .any(|call| RESTRICTED_FUNCTIONS.contains(&call.name));
+    if restricted {
         Ok(ClassifyResult::Tier3 { fields })
     } else {
         Ok(ClassifyResult::Tier2 { fields })
     }
 }
 
-/// Whether the expression calls a restricted function (Tier 3), read with the
-/// lexer the expression profile uses, so the two agree on what is a call.
-fn check_restricted_functions(expr: &str) -> bool {
-    cel_lexer::tokens(expr).any(|token| {
-        token.kind == Kind::Call && RESTRICTED_FUNCTIONS.contains(&&expr[token.start..token.end])
-    })
-}
-
-/// Extract field references from an expression (for Tier 2/3 CEL context building).
-///
-/// Scans for identifier patterns that aren't CEL keywords or function names.
-/// For method calls like `field.matches("...")`, extracts only the receiver field.
-/// Returns unique field names (may include dotted paths for nested access).
-fn extract_field_references(expr: &str) -> Vec<String> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut keep = |start: usize, end: usize| {
-        let ident = &expr[start..end];
-        let base = ident.split('.').next().unwrap_or(ident);
-        if !CEL_KEYWORDS.contains(&base) && !fields.iter().any(|f| f == ident) {
-            fields.push(ident.to_owned());
-        }
-    };
-
-    // The byte range of the dotted name being read.
-    let mut chain: Option<(usize, usize)> = None;
-    for token in cel_lexer::tokens(expr) {
-        let joins = token.kind != Kind::Opaque
-            && chain.is_some_and(|(_, end)| &expr[end..token.start] == ".");
-        if joins {
-            let (start, end) = chain.take().unwrap_or_default();
-            if token.kind == Kind::Call {
-                // A method call: the name before it is the field.
-                keep(start, end);
-            } else {
-                chain = Some((start, token.end));
-            }
-            continue;
-        }
-        if let Some((start, end)) = chain.take() {
-            keep(start, end);
-        }
-        // A bare call such as has() is no field, and nor is the tail of a
-        // number literal such as the `e5` of `1e5`.
-        let after_digit = token.start > 0 && expr.as_bytes()[token.start - 1].is_ascii_digit();
-        if token.kind == Kind::Name && !after_digit {
-            chain = Some((token.start, token.end));
-        }
-    }
-    if let Some((start, end)) = chain {
-        keep(start, end);
-    }
-
-    fields
+/// The field paths an expression reads, for building its Tier 2/3 CEL
+/// context. A method's receiver counts, a bare call's name doesn't.
+fn field_references(names: &grippo::expr::Names<'_>) -> Vec<String> {
+    names.fields.iter().map(ToString::to_string).collect()
 }
 
 #[cfg(test)]
@@ -298,7 +224,7 @@ mod tests {
     /// a field nor reads as one.
     #[test]
     fn fields_are_read_as_the_lexer_reads_literals() {
-        let fields = extract_field_references;
+        let fields = |expr: &str| field_references(&grippo::expr::names(expr).unwrap());
         assert_eq!(fields(r#"'"' == host || port > 1"#), ["host", "port"]);
         assert_eq!(
             fields(r#"r"severity" == name && b'x' != tag"#),
