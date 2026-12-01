@@ -296,7 +296,8 @@ impl std::str::FromStr for LogFormat {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "json" => Ok(Self::Json),
-            "text" | "pretty" | "human" => Ok(Self::Text),
+            // `console` is scalo-py's name for the same format.
+            "text" | "pretty" | "human" | "console" => Ok(Self::Text),
             "auto" => Ok(Self::Auto),
             _ => Err(LoggerError::InvalidFormat(s.to_string())),
         }
@@ -825,6 +826,7 @@ mod tests {
         assert_eq!("json".parse::<LogFormat>().unwrap(), LogFormat::Json);
         assert_eq!("text".parse::<LogFormat>().unwrap(), LogFormat::Text);
         assert_eq!("pretty".parse::<LogFormat>().unwrap(), LogFormat::Text);
+        assert_eq!("Console".parse::<LogFormat>().unwrap(), LogFormat::Text);
         assert_eq!("auto".parse::<LogFormat>().unwrap(), LogFormat::Auto);
         // A bad format string reports InvalidFormat, not InvalidLevel.
         assert!(matches!(

@@ -215,6 +215,47 @@
         { "record": { "h": "abcd" }, "expect": { "_source": { "value": "nc", "rule": "nc" } } },
         { "record": {}, "expect": { "_source": { "value": "nc", "rule": "nc" } } }
       ]
+    },
+    {
+      "name": "number text: a number-shaped literal matches the number as JSON prints it, a string only as written",
+      "config": {
+        "name": "numbers",
+        "targets": ["out"],
+        "rules": [
+          { "id": "one-and-a-half", "match": { "field": "f", "op": "equals", "value": "1.50" }, "set": { "out": { "value": "one-and-a-half" } } },
+          { "id": "hundred", "match": { "field": "f", "op": "equals", "value": "100" }, "set": { "out": { "value": "hundred" } } },
+          { "id": "exp", "match": { "field": "f", "op": "equals", "value": "1e2" }, "set": { "out": { "value": "exp" } } },
+          { "id": "neg-zero", "match": { "field": "f", "op": "equals", "value": "-0" }, "set": { "out": { "value": "neg-zero" } } }
+        ]
+      },
+      "cases": [
+        { "record": { "f": 1.50 }, "expect": { "out": { "value": "one-and-a-half", "rule": "one-and-a-half" } } },
+        { "record": { "f": 1.5 }, "expect": { "out": { "value": "one-and-a-half", "rule": "one-and-a-half" } } },
+        { "record": { "f": "1.50" }, "expect": { "out": { "value": "one-and-a-half", "rule": "one-and-a-half" } } },
+        { "record": { "f": "1.5" }, "expect": {} },
+        { "record": { "f": 100 }, "expect": { "out": { "value": "hundred", "rule": "hundred" } } },
+        { "record": { "f": 1e2 }, "expect": { "out": { "value": "exp", "rule": "exp" } } },
+        { "record": { "f": -0 }, "expect": { "out": { "value": "neg-zero", "rule": "neg-zero" } } },
+        { "record": { "f": { "x": 1 } }, "expect": {} },
+        { "record": { "g": 1.5 }, "expect": {} }
+      ]
+    },
+    {
+      "name": "when: has() on a path whose parent is missing is false, so its negation holds",
+      "config": {
+        "name": "presence",
+        "targets": ["out"],
+        "rules": [
+          { "id": "no-message", "when": "!has(event.message)", "set": { "out": { "value": "no-message" } } },
+          { "id": "deep", "when": "has(a.b.c)", "set": { "out": { "value": "deep" } } }
+        ]
+      },
+      "cases": [
+        { "record": { "x": 1 }, "expect": { "out": { "value": "no-message", "rule": "no-message" } } },
+        { "record": { "event": {} }, "expect": { "out": { "value": "no-message", "rule": "no-message" } } },
+        { "record": { "event": { "message": "m" }, "a": { "b": { "c": 1 } } }, "expect": { "out": { "value": "deep", "rule": "deep" } } },
+        { "record": { "event": { "message": "m" }, "a": {} }, "expect": {} }
+      ]
     }
   ]
 }
