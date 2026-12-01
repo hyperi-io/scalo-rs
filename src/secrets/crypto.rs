@@ -265,14 +265,23 @@ mod tests {
         assert!(!Envelope::looks_like(legacy));
     }
 
-    /// An envelope sealed by aes-gcm 0.10 / hkdf 0.12 / sha2 0.10 still opens,
-    /// so a crypto crate upgrade cannot strand the caches already on disk.
+    /// The shared envelope, sealed by aes-gcm 0.10 / hkdf 0.12 / sha2 0.10,
+    /// still opens, so a crypto crate upgrade can't strand the caches on disk.
+    /// scalo-py opens the same file.
     #[test]
-    fn opens_an_envelope_sealed_by_an_earlier_build() {
-        let sealed =
-            br#"{"v":1,"nonce":"e6lzvA4Se6gKh6aj","ct":"3YO8ohZ66vGVtcUY3Tv9tgEgzuCFLCA3le_fTcM"}"#;
-        let opened = open("kat-key", sealed, &aad_for("kat_slot")).unwrap();
-        assert_eq!(opened, b"kat plaintext");
+    fn opens_the_shared_envelope() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/secrets_cache_envelope.json"
+        ))
+        .unwrap();
+        let text = |name: &str| fixture[name].as_str().unwrap();
+        let opened = open(
+            text("key"),
+            text("envelope").as_bytes(),
+            &aad_for(text("cache_key")),
+        )
+        .unwrap();
+        assert_eq!(opened, text("plaintext").as_bytes());
     }
 
     /// A nonce that is not 12 bytes is refused before decryption.

@@ -43,6 +43,7 @@ SHARED: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("src/logger/masking.rs",),
         ("tests/fixtures/credential_masking_parity.json",),
     ),
+    (("src/secrets/crypto.rs",), ("tests/fixtures/secrets_cache_envelope.json",)),
 )
 
 TRAILER = re.compile(r"^Parity:\s*none\b", re.IGNORECASE | re.MULTILINE)
