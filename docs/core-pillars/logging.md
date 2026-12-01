@@ -139,7 +139,7 @@ All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line ho
 | `token_count=5` | unchanged |
 | `partition_key=order_id` | unchanged |
 
-Beyond URL passwords and bearer tokens, masking reads names, not values. gitleaks' secret rules also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and phone numbers, card numbers, IBANs and Australian ABN, ACN, Medicare and TFN numbers take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
+Beyond URL passwords and bearer tokens, masking reads names, not values. gitleaks' secret rules also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs, Australian ABN, ACN, Medicare and TFN numbers, and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
 
 ---
 
