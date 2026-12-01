@@ -219,6 +219,11 @@ impl SecretCache {
         }
     }
 
+    /// Drop `key` from the memory tier.
+    pub(crate) fn forget_in_memory(&mut self, key: &str) {
+        self.memory.remove(key);
+    }
+
     /// A handle on the disk tier for a caller to run off its lock.
     pub(crate) fn disk_tier(&self) -> Option<DiskTier> {
         self.disk.clone()
@@ -377,6 +382,16 @@ impl DiskTier {
 
         write_private_file_atomic(&cache_file, &payload, self.config.file_mode)?;
         Ok(())
+    }
+
+    /// Remove `key`'s cache file, if it has one.
+    pub(crate) fn remove(&self, key: &str) {
+        let cache_file = self.dir.join(key_to_filename(key));
+        if let Err(e) = std::fs::remove_file(&cache_file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(file = %cache_file.display(), error = %e, "Failed to remove cache file");
+        }
     }
 
     /// A value from disk that is still fresh.

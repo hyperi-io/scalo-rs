@@ -326,7 +326,8 @@ impl SecretsManager {
     }
 
     /// Get a secret from a specific source: a fresh cache entry, else the
-    /// provider, else a stale entry within the grace period.
+    /// provider, else a stale entry within the grace period. A provider that
+    /// says the secret is gone or refused drops the cached entry instead.
     async fn get_from_source(
         &self,
         name: &str,
@@ -353,8 +354,11 @@ impl SecretsManager {
 
         match self.fetch(name, cache_key, source).await {
             Ok(value) => Ok(value),
+            Err(e) if e.is_authoritative() => {
+                self.forget(cache_key).await;
+                Err(e)
+            }
             Err(e) => {
-                // Try stale cache on provider failure
                 if let Some(stale) = self.stale(cache_key).await {
                     warn!(
                         key = %cache_key,
@@ -483,6 +487,19 @@ impl SecretsManager {
         found
     }
 
+    /// Drop `key` from memory, then from disk on the blocking pool.
+    async fn forget(&self, key: &str) {
+        let disk = {
+            let mut cache = self.cache.write();
+            cache.forget_in_memory(key);
+            cache.disk_tier()
+        };
+        if let Some(disk) = disk {
+            let key = key.to_string();
+            let _removed: Option<()> = off_runtime(move || disk.remove(&key)).await;
+        }
+    }
+
     /// The version last cached for `key`, fresh or not: memory, then disk.
     /// TTL and grace period are ignored, and no hit or miss is counted.
     async fn last_version(&self, key: &str) -> Option<String> {
@@ -549,7 +566,8 @@ impl SecretsManager {
     ///
     /// Returns [`SecretsError::RefreshFailed`] naming every source that
     /// failed, after refreshing the rest. A failed source is not answered
-    /// from the stale cache, and its cached value is left as it was.
+    /// from the stale cache. Its cached value is left as it was, unless the
+    /// provider said the secret is gone or refused, which drops it.
     pub async fn refresh_all(&self) -> SecretsResult<()> {
         let mut errors = Vec::new();
 
@@ -557,6 +575,9 @@ impl SecretsManager {
             let key = self.source_key(name);
             let _fetching = Fetching::acquire(&self.in_flight, key).await;
             if let Err(e) = self.fetch(name, key, source).await {
+                if e.is_authoritative() {
+                    self.forget(key).await;
+                }
                 warn!(name = %name, error = %e, "Failed to refresh secret");
                 errors.push(format!("{name}: {e}"));
             }
@@ -858,6 +879,59 @@ mod tests {
             app_three.get("api_token").await.unwrap().data,
             b"first app's token"
         );
+    }
+
+    /// A read error serves the expired copy. A missing secret drops it, so
+    /// the next read error has nothing to serve.
+    #[tokio::test]
+    async fn a_missing_secret_drops_its_stale_copy() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let secret_path = temp_dir.path().join("api-key.txt");
+        std::fs::write(&secret_path, "old-key").unwrap();
+        let config = SecretsConfig {
+            sources: [(
+                "api_key".into(),
+                SecretSource::File {
+                    path: secret_path.to_str().unwrap().into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            cache: CacheConfig {
+                ttl_secs: 0,
+                stale_grace_secs: 3600,
+                ..CacheConfig::default()
+            },
+            ..Default::default()
+        };
+        let manager = SecretsManager::new(config).unwrap();
+        assert_eq!(
+            manager.get("api_key").await.unwrap().as_str().unwrap(),
+            "old-key"
+        );
+
+        // A directory at the path fails the read with an I/O error.
+        std::fs::remove_file(&secret_path).unwrap();
+        std::fs::create_dir(&secret_path).unwrap();
+        let stale = manager
+            .get("api_key")
+            .await
+            .expect("a read error serves stale");
+        assert_eq!(stale.as_str().unwrap(), "old-key");
+
+        std::fs::remove_dir(&secret_path).unwrap();
+        let missing = manager
+            .get("api_key")
+            .await
+            .expect_err("a missing secret is an error");
+        assert!(matches!(missing, SecretsError::NotFound(_)), "{missing}");
+
+        std::fs::create_dir(&secret_path).unwrap();
+        let after = manager
+            .get("api_key")
+            .await
+            .expect_err("no stale copy is left");
+        assert!(matches!(after, SecretsError::IoError(_)), "{after}");
     }
 
     #[tokio::test]
