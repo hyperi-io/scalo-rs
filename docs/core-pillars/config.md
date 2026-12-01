@@ -62,6 +62,8 @@ A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error na
 
 `scalo::yaml::from_str_reporting` returns the keys the target type did not take and lints: indentation that is not a multiple of two, and plain leading-zero or `_`-separated numbers.
 
+An env var's text is typed by its own rule, shared with scalo-py: `true`, `false`, integers, dotted decimals, `[a, b]` lists and `{a=b}` tables are typed, and `True`, `yes`, `1e3`, `0x1F`, `inf` and dates stay text. [env_typing_parity.json](../../tests/fixtures/env_typing_parity.json) is the full table, and both suites run it.
+
 ---
 
 ## Usage

@@ -1,0 +1,27 @@
+{
+  "description": "The value an env var's text becomes in the config cascade, before any typed field reads it. Each case sets <PREFIX>_VALUE to env and reads the key value.",
+  "cases": [
+    {"env": "true", "value": true},
+    {"env": "false", "value": false},
+    {"env": "True", "value": "True"},
+    {"env": "yes", "value": "yes"},
+    {"env": "on", "value": "on"},
+    {"env": "1", "value": 1},
+    {"env": "-5", "value": -5},
+    {"env": "0123", "value": 123},
+    {"env": "1.50", "value": 1.5},
+    {"env": " 8080 ", "value": 8080},
+    {"env": "1e3", "value": "1e3"},
+    {"env": "0x1F", "value": "0x1F"},
+    {"env": "1_000", "value": "1_000"},
+    {"env": "inf", "value": "inf"},
+    {"env": "nan", "value": "nan"},
+    {"env": "2024-01-01", "value": "2024-01-01"},
+    {"env": "\"quoted\"", "value": "quoted"},
+    {"env": "'abc'", "value": "'abc'"},
+    {"env": "[a, b]", "value": ["a", "b"]},
+    {"env": "[\"a\",\"b\"]", "value": ["a", "b"]},
+    {"env": "{a=b}", "value": {"a": "b"}},
+    {"env": "{a=1}", "value": {"a": 1}}
+  ]
+}

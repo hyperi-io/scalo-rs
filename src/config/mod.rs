@@ -922,6 +922,27 @@ mod tests {
         }
     }
 
+    /// An env var's text becomes the value the shared table gives it, which
+    /// scalo-py runs too.
+    #[test]
+    fn env_text_takes_the_shared_typing_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/env_typing_parity.json"))
+                .unwrap();
+        for case in table["cases"].as_array().unwrap() {
+            let text = case["env"].as_str().unwrap();
+            temp_env::with_var("TYPING_VALUE", Some(text), || {
+                let config = Config::new(ConfigOptions {
+                    env_prefix: "TYPING".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                let value: serde_json::Value = config.unmarshal_key("value").unwrap();
+                assert_eq!(value, case["value"], "TYPING_VALUE={text:?}");
+            });
+        }
+    }
+
     /// Every reader gives a field that refuses an env var's parsed value the
     /// variable's text, at a leaf key, a section and the root. A value a
     /// higher layer set is not replaced by the env text beneath it.
