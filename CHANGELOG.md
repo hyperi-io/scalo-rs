@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.56](https://github.com/hyperi-io/scalo-rs/compare/v2.14.55...v2.14.56) (2026-12-01)
+
+### Bug Fixes
+
+* **logger:** make phone masking opt-in ([7c8db95](https://github.com/hyperi-io/scalo-rs/commit/7c8db9546a158d488bbb68ed711ecdb5908f3e69))
+* re-export grippo and mask PII in log lines ([d9cce30](https://github.com/hyperi-io/scalo-rs/commit/d9cce302517368cc332866e71e8792852da605ba))
+
 ## [2.14.55](https://github.com/hyperi-io/scalo-rs/compare/v2.14.54...v2.14.55) (2026-11-30)
 
 ### Bug Fixes
