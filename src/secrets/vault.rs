@@ -66,7 +66,9 @@ pub enum OpenBaoAuth {
         token: SensitiveString,
     },
 
-    /// AppRole authentication.
+    /// AppRole authentication. Written `approle`, Vault's own name, and read
+    /// from `app_role` too.
+    #[serde(rename = "approle", alias = "app_role")]
     AppRole {
         /// Role ID. An identifier (like a username), not a credential.
         role_id: String,
@@ -884,8 +886,13 @@ mod tests {
             mount: "approle".into(),
         };
         let json = serde_json::to_string(&auth).unwrap();
-        assert!(json.contains("\"method\":\"app_role\""));
+        assert!(json.contains("\"method\":\"approle\""));
         assert!(json.contains("role_id"));
+        for method in ["approle", "app_role"] {
+            let text = format!(r#"{{"method":"{method}","role_id":"r","secret_id":"s"}}"#);
+            let read: OpenBaoAuth = serde_json::from_str(&text).unwrap();
+            assert!(matches!(read, OpenBaoAuth::AppRole { .. }), "{method}");
+        }
     }
 
     #[test]

@@ -45,21 +45,6 @@ pub(crate) fn tokens(expr: &str) -> Tokens<'_> {
     }
 }
 
-/// `expr` with every byte of every opaque span replaced by a space, so a
-/// pattern run over it sees only code, at the same byte offsets.
-#[cfg(feature = "transport")]
-pub(crate) fn code_only(expr: &str) -> String {
-    let mut code = String::with_capacity(expr.len());
-    let mut copied = 0;
-    for token in tokens(expr).filter(|t| t.kind == Kind::Opaque) {
-        code.push_str(&expr[copied..token.start]);
-        code.extend(std::iter::repeat_n(' ', token.end - token.start));
-        copied = token.end;
-    }
-    code.push_str(&expr[copied..]);
-    code
-}
-
 /// Bytes between a function name and its `(` that still leave it a call.
 const CALL_GAP: &[u8] = b" \t\r\n\x0c\x0b";
 
@@ -251,21 +236,5 @@ mod tests {
             [(Kind::Call, "m"), (Kind::Opaque, "// c")]
         );
         assert_eq!(read("m;("), [(Kind::Name, "m")]);
-    }
-
-    /// Opaque spans become spaces and the offsets of everything else hold.
-    #[cfg(feature = "transport")]
-    #[test]
-    fn code_only_blanks_every_opaque_span() {
-        let expr = "x == \"é(\" && y.m(br'z') // q\n";
-        let code = code_only(expr);
-        assert_eq!(code.len(), expr.len());
-        let blank = |n: usize| " ".repeat(n);
-        assert_eq!(
-            code,
-            format!("x == {} && y.m({}) {}\n", blank(5), blank(5), blank(4))
-        );
-        // A lone backtick is code, so it is kept.
-        assert_eq!(code_only("` a"), "` a");
     }
 }

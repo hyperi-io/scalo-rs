@@ -12,10 +12,6 @@
 //! no CEL engine. One it refuses is Tier 2 (standard CEL) or Tier 3 (complex
 //! CEL with restricted functions).
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
 use super::config::FilterTier;
 use crate::cel_lexer::{self, Kind};
 
@@ -131,45 +127,42 @@ fn check_restricted_functions(expr: &str) -> bool {
 /// For method calls like `field.matches("...")`, extracts only the receiver field.
 /// Returns unique field names (may include dotted paths for nested access).
 fn extract_field_references(expr: &str) -> Vec<String> {
-    // Match dotted identifier (potentially nested) -- we'll trim trailing method call
-    // segments after matching.
-    static RE_IDENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-zA-Z_][\w.]*").unwrap());
-
     let mut fields: Vec<String> = Vec::new();
+    let mut keep = |start: usize, end: usize| {
+        let ident = &expr[start..end];
+        let base = ident.split('.').next().unwrap_or(ident);
+        if !CEL_KEYWORDS.contains(&base) && !fields.iter().any(|f| f == ident) {
+            fields.push(ident.to_owned());
+        }
+    };
 
-    // Literals and comments read as spaces, so nothing inside one is a field.
-    let code = cel_lexer::code_only(expr);
-
-    for m in RE_IDENT.find_iter(&code) {
-        let mut ident = m.as_str().to_string();
-
-        // If this identifier is immediately followed by '(' (a function call),
-        // strip the last dotted segment (the method name) -- the receiver is
-        // the actual field reference.
-        let after = &code[m.end()..];
-        if after.trim_start().starts_with('(') {
-            if let Some(dot_pos) = ident.rfind('.') {
-                // Method call on a field: keep the receiver
-                ident.truncate(dot_pos);
+    // The byte range of the dotted name being read.
+    let mut chain: Option<(usize, usize)> = None;
+    for token in cel_lexer::tokens(expr) {
+        let joins = token.kind != Kind::Opaque
+            && chain.is_some_and(|(_, end)| &expr[end..token.start] == ".");
+        if joins {
+            let (start, end) = chain.take().unwrap_or_default();
+            if token.kind == Kind::Call {
+                // A method call: the name before it is the field.
+                keep(start, end);
             } else {
-                // Bare function call (e.g., has(), size()) -- not a field
-                continue;
+                chain = Some((start, token.end));
             }
-        }
-
-        if ident.is_empty() {
             continue;
         }
-
-        // Skip CEL keywords (check the leading segment)
-        let base = ident.split('.').next().unwrap_or(&ident);
-        if CEL_KEYWORDS.contains(&base) {
-            continue;
+        if let Some((start, end)) = chain.take() {
+            keep(start, end);
         }
-
-        if !fields.contains(&ident) {
-            fields.push(ident);
+        // A bare call such as has() is no field, and nor is the tail of a
+        // number literal such as the `e5` of `1e5`.
+        let after_digit = token.start > 0 && expr.as_bytes()[token.start - 1].is_ascii_digit();
+        if token.kind == Kind::Name && !after_digit {
+            chain = Some((token.start, token.end));
         }
+    }
+    if let Some((start, end)) = chain {
+        keep(start, end);
     }
 
     fields
@@ -314,6 +307,12 @@ mod tests {
         assert_eq!(
             fields("level > 1 // and source\n || other"),
             ["level", "other"]
+        );
+        // Dotted paths, a method's receiver, a bare call's argument, and no
+        // field read out of a number literal's tail.
+        assert_eq!(
+            fields(r#"a.b.c.startsWith("x") && has(d.e) && size(f) > 1e5 && g.h == 0x1F"#),
+            ["a.b.c", "d.e", "f", "g.h"]
         );
     }
 

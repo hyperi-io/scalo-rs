@@ -56,6 +56,7 @@ The engine runs the transform on the `AdaptiveWorkerPool`. A tiered sink and a s
 | [dlq.md](dlq.md) | file, Kafka and HTTP backends |
 | [strmatch.md](strmatch.md) | grippo's regex to fast-path matcher, re-exported |
 | [parse.md](parse.md) | grippo's layered parse driver, config from the cascade, parsers by name |
+| [grippo.md](grippo.md) | the whole grippo crate as `scalo::grippo`, one feature per grippo feature |
 | [rules.md](rules.md) | ordered first-match rules that set target fields, clamp, hit counters, hot reload |
 | [scaling.md](scaling.md) | `ScalingPressure`, KEDA external scaler signal |
 

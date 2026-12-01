@@ -345,6 +345,12 @@ pub mod concurrency;
 #[cfg_attr(docsrs, doc(cfg(feature = "strmatch")))]
 pub use grippo::strmatch;
 
+/// The grippo crate scalo builds on, so an app reaches it through its scalo
+/// pin. Each `grippo-<name>` feature turns on grippo's feature of that name.
+#[cfg(feature = "grippo")]
+#[cfg_attr(docsrs, doc(cfg(feature = "grippo")))]
+pub use grippo;
+
 #[cfg(feature = "parse")]
 #[cfg_attr(docsrs, doc(cfg(feature = "parse")))]
 pub mod parse;
