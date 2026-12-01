@@ -187,7 +187,8 @@ impl BuiltImage {
         );
 
         let build = Self::docker_cmd(docker_config.path())
-            .args(["build", "--quiet", "-t", &tag, "-f"])
+            // Plain progress keeps each RUN step's output, so a failed apt step says why.
+            .args(["build", "--progress=plain", "-t", &tag, "-f"])
             .arg(&dockerfile_path)
             .arg(ctx.path())
             .output()
