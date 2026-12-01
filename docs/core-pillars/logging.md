@@ -11,6 +11,8 @@ it explicitly if you must. JSON lines are enriched with `service` /
 [`env::runtime_context`](../../src/env.rs). Those K8s fields are absent on bare
 metal. They are set on the line's bytes after its own members, which keep their order and spelling, and so does every value masking leaves alone.
 
+scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Both are tested against [`tests/fixtures/json_log_line_parity.json`](../../tests/fixtures/json_log_line_parity.json).
+
 One writer thread writes every line to stderr. A logging thread formats and masks its line, hands it to a queue of 16,384 lines and carries on, so a stalled stderr pipe never blocks it. When the queue is full the line is dropped and counted: `log_lines_dropped_total` with `metrics` on, and a WARN line naming the count at most every 10 seconds once the writer catches up. At process exit and before a panic message the logger waits up to 1 second for the queue to empty. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
 
 ---

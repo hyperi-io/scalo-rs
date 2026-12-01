@@ -489,9 +489,6 @@ pub fn setup_with_layers(
         .filter(|rust_log| !rust_log.trim().is_empty());
     let mut level_handle = LevelHandle::new(opts.level, rust_log);
 
-    // RFC 3339 timestamp format
-    let timer = UtcTime::rfc_3339();
-
     let span_events = if opts.span_events {
         FmtSpan::NEW | FmtSpan::CLOSE
     } else {
@@ -539,14 +536,7 @@ pub fn setup_with_layers(
                 opts.service_name.clone(),
                 opts.service_version.clone(),
             );
-            let printed = tracing_subscriber::fmt::layer()
-                .json()
-                .with_timer(timer)
-                .with_file(opts.add_source)
-                .with_line_number(opts.add_source)
-                .with_target(true)
-                .with_span_events(span_events)
-                .with_writer(writer);
+            let printed = json_layer(opts.add_source, span_events, writer);
             layer_stack(printed, throttle_filter, otel, layers, &mut level_handle)
         }
         LogFormat::Text => {
@@ -583,6 +573,27 @@ pub fn setup_with_layers(
     crate::config::log_deferred();
 
     Ok(())
+}
+
+/// The JSON line layer: an RFC 3339 UTC timestamp, the target, and the
+/// callsite's file and line when `add_source` is set.
+fn json_layer<S, W>(
+    add_source: bool,
+    span_events: FmtSpan,
+    writer: W,
+) -> impl Layer<S> + Send + Sync + 'static
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + 'static,
+    W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt::layer()
+        .json()
+        .with_timer(UtcTime::rfc_3339())
+        .with_file(add_source)
+        .with_line_number(add_source)
+        .with_target(true)
+        .with_span_events(span_events)
+        .with_writer(writer)
 }
 
 /// Has every callsite ask the per-layer filters on each call.
@@ -820,6 +831,99 @@ fn is_no_color() -> bool {
 mod tests {
     use super::*;
     use tracing_subscriber::filter::LevelFilter;
+
+    /// The lines `json_layer` prints through the masking writer while `body` runs.
+    fn json_lines<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&buf);
+        let sensitive: std::collections::HashSet<String> = default_sensitive_fields()
+            .iter()
+            .map(|field| field.to_lowercase())
+            .collect();
+        let writer = masking::make_masking_writer(
+            move || Sink(Arc::clone(&out)),
+            sensitive,
+            true,
+            Some("svc".into()),
+            Some("1.2.3".into()),
+        );
+        let subscriber = tracing_subscriber::registry()
+            .with(LevelFilter::TRACE)
+            .with(json_layer(true, FmtSpan::NONE, writer));
+        let result = tracing::subscriber::with_default(subscriber, body);
+        let text = String::from_utf8(buf.lock().unwrap().clone()).expect("lines are UTF-8");
+        (result, text.lines().map(str::to_owned).collect())
+    }
+
+    /// The line matches the fixture scalo-py tests against, and each level
+    /// prints under the fixture's name for it.
+    #[test]
+    fn json_line_matches_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/json_log_line_parity.json"
+        ))
+        .expect("fixture parses");
+        let (line_number, lines) = json_lines(|| {
+            let span = tracing::info_span!(target: "app::ingest", "batch", batch_id = "b-7");
+            let _entered = span.enter();
+            let line_number = line!() + 1;
+            tracing::warn!(target: "app::ingest", count = 3, password = "hunter2", "batch rejected");
+            line_number
+        });
+        let [line] = lines.as_slice() else {
+            panic!("one line, got {lines:?}");
+        };
+        let printed: serde_json::Value = serde_json::from_str(line).expect("line parses");
+        let timestamp = printed["timestamp"]
+            .as_str()
+            .expect("timestamp is a string");
+        assert!(
+            timestamp.len() >= 20 && timestamp.as_bytes()[10] == b'T' && timestamp.ends_with('Z'),
+            "RFC 3339 UTC: {timestamp}"
+        );
+        let ctx = crate::env::runtime_context();
+        let k8s: String = [
+            ("pod_name", ctx.pod_name.as_deref()),
+            ("namespace", ctx.namespace.as_deref()),
+            ("node_name", ctx.node_name.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some(format!(",\"{key}\":{}", serde_json::json!(value?))))
+        .collect();
+        let template = fixture["line"].as_str().expect("line is a string");
+        let expected = template
+            .replace("{timestamp}", timestamp)
+            .replace("{filename}", file!())
+            .replace("{line_number}", &line_number.to_string());
+        let expected = format!("{}{k8s}}}", &expected[..expected.len() - 1]);
+        assert_eq!(line, &expected);
+
+        let ((), lines) = json_lines(|| {
+            tracing::trace!("t");
+            tracing::debug!("d");
+            tracing::info!("i");
+            tracing::warn!("w");
+            tracing::error!("e");
+        });
+        let levels: Vec<serde_json::Value> = lines
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("line parses")["level"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(serde_json::Value::from(levels), fixture["levels"]);
+    }
 
     #[test]
     fn test_log_format_from_str() {
