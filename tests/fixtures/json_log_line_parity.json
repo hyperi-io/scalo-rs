@@ -1,0 +1,10 @@
+{
+  "about": "One JSON log line both libraries print for the same event. Emit `event` inside `span` with `service` and `version` set and the callsite's source on, then fill the placeholders in `line` from the printed line and compare byte for byte. {timestamp} is RFC 3339 in UTC with a Z suffix. {filename} and {line_number} are the callsite's. In a pod, `k8s` keys with a value follow `version`, in that order.",
+  "service": "svc",
+  "version": "1.2.3",
+  "span": {"target": "app::ingest", "name": "batch", "fields": {"batch_id": "b-7"}},
+  "event": {"target": "app::ingest", "level": "WARN", "message": "batch rejected", "fields": {"count": 3, "password": "hunter2"}},
+  "line": "{\"timestamp\":\"{timestamp}\",\"level\":\"WARN\",\"fields\":{\"message\":\"batch rejected\",\"count\":3,\"password\":\"[CREDENTIAL_FIELD_REDACTED]\"},\"target\":\"app::ingest\",\"filename\":\"{filename}\",\"line_number\":{line_number},\"span\":{\"batch_id\":\"b-7\",\"name\":\"batch\"},\"spans\":[{\"batch_id\":\"b-7\",\"name\":\"batch\"}],\"service\":\"svc\",\"version\":\"1.2.3\"}",
+  "k8s": ["pod_name", "namespace", "node_name"],
+  "levels": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"]
+}
