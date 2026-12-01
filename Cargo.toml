@@ -91,6 +91,8 @@ grippo-framing = ["grippo", "grippo/framing"]
 grippo-strmatch-backtracking = ["grippo", "grippo/strmatch-backtracking"]
 grippo-parse-backtracking = ["grippo", "grippo/parse-backtracking"]
 grippo-parse-syslog = ["grippo", "grippo/parse-syslog"]
+grippo-parse-kv = ["grippo", "grippo/parse-kv"]
+grippo-parse-csv = ["grippo", "grippo/parse-csv"]
 grippo-scrub = ["grippo", "grippo/scrub"]
 grippo-scrub-json = ["grippo", "grippo/scrub-json"]
 
