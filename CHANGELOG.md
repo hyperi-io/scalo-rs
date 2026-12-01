@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.59](https://github.com/hyperi-io/scalo-rs/compare/v2.14.58...v2.14.59) (2026-12-01)
+
+### Bug Fixes
+
+* add grippo framing, backtracking and syslog passthroughs ([67b8f5d](https://github.com/hyperi-io/scalo-rs/commit/67b8f5dc406c4cdc8eef21ebaa46785f340a9cdc))
+
 ## [2.14.58](https://github.com/hyperi-io/scalo-rs/compare/v2.14.57...v2.14.58) (2026-12-01)
 
 ### Bug Fixes
