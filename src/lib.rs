@@ -122,10 +122,6 @@ pub mod sensitive;
 )]
 pub mod parse_guard;
 
-// CEL lexer shared by the expression profile and the transport filter classifier.
-#[cfg(any(feature = "expression", feature = "transport"))]
-pub(crate) mod cel_lexer;
-
 // Retry backoff with jitter and Retry-After hints, std only.
 pub mod backoff;
 

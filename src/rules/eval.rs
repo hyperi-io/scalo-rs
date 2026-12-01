@@ -355,16 +355,18 @@ impl RuleSet {
             let mut runs = target.runs.iter().peekable();
             let mut index = target.rules.start;
             while index < target.rules.end {
-                let (candidates, next): (&[usize], usize) =
+                // Candidate rows as offsets from `base`, then the next row to try.
+                let (candidates, base, next): (&[usize], usize, usize) =
                     if let Some(run) = runs.next_if(|run| run.rules.start == index) {
                         let found = pass.read(run.field, &slots, &mut cache);
-                        (run.rows(&found), run.rules.end)
+                        (run.rows(&found), run.rules.start, run.rules.end)
                     } else if pass.holds(&self.rules[index].condition, &slots, &mut cache) {
-                        (std::slice::from_ref(&index), index + 1)
+                        (&[0], index, index + 1)
                     } else {
-                        (&[], index + 1)
+                        (&[], index, index + 1)
                     };
-                let assigned = candidates.iter().find_map(|&row| {
+                let assigned = candidates.iter().find_map(|&offset| {
+                    let row = base + offset;
                     let rule = &self.rules[row];
                     pass.resolve(&rule.action, &slots, &mut cache)
                         .map(|value| Assignment {
@@ -575,6 +577,7 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
             json: self.record.json(),
         };
         let mut context = cel::Context::with_env(Arc::clone(env));
+        crate::expression::evaluator::add_bool(&mut context);
         context.set_variable_resolver(&resolver);
         matches!(program.execute(&context), Ok(cel::Value::Bool(true)))
     }

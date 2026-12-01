@@ -246,10 +246,31 @@ pub fn build_context<'a>(
     data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
 ) -> ExpressionResult<Context<'a>> {
     let mut context = Context::default();
+    add_bool(&mut context);
     for (key, value) in data {
         context.add_variable_from_value(key, json_to_cel(value));
     }
     Ok(context)
+}
+
+/// Add CEL's `bool()` conversion, which the profile allows and cel's stdlib
+/// leaves out.
+pub(crate) fn add_bool(context: &mut Context<'_>) {
+    context.add_function("bool", bool_conversion);
+}
+
+/// A bool as it is, and a string spelling one of `1 t true TRUE True` or
+/// `0 f false FALSE False`, per the CEL spec. Anything else is an error.
+fn bool_conversion(ftx: &cel::FunctionContext, value: Value) -> cel::ResolveResult {
+    match value {
+        Value::Bool(b) => Ok(Value::Bool(b)),
+        Value::String(text) => match text.as_str() {
+            "1" | "t" | "true" | "TRUE" | "True" => Ok(Value::Bool(true)),
+            "0" | "f" | "false" | "FALSE" | "False" => Ok(Value::Bool(false)),
+            other => Err(ftx.error(format!("bool(): '{other}' is not a boolean"))),
+        },
+        other => Err(ftx.error(format!("bool(): no conversion from {:?}", other.type_of()))),
+    }
 }
 
 // -- Evaluate Condition --------------------------------------------
@@ -311,6 +332,31 @@ pub(crate) fn json_to_cel(json: &JsonValue) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `bool()` converts a bool and the CEL spec's ten string spellings, and
+    /// refuses any other string or type.
+    #[test]
+    fn bool_converts_what_the_cel_spec_names() {
+        let data: HashMap<String, JsonValue> = HashMap::new();
+        for (expr, want) in [
+            ("bool(true)", Some(true)),
+            ("bool('1')", Some(true)),
+            ("bool('t')", Some(true)),
+            ("bool('TRUE')", Some(true)),
+            ("bool('True')", Some(true)),
+            ("bool('0')", Some(false)),
+            ("bool('f')", Some(false)),
+            ("bool('False')", Some(false)),
+            ("bool('yes')", None),
+            ("bool(1)", None),
+        ] {
+            let got = match evaluate(expr, &data) {
+                Ok(Value::Bool(b)) => Some(b),
+                _ => None,
+            };
+            assert_eq!(got, want, "{expr}");
+        }
+    }
 
     /// Reading the profile before config exists must not pin the default.
     ///

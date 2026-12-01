@@ -73,21 +73,23 @@ const EQUALS_RUN_MIN: usize = 4;
 pub(crate) struct EqualsRun {
     pub(crate) rules: Range<usize>,
     pub(crate) field: FieldId,
-    /// Row indices by literal as written, for a string or boolean.
-    pub(crate) text: HashMap<Box<str>, Box<[usize]>>,
-    /// Row indices by literal as `serde_json` prints it, for a number.
-    pub(crate) number: HashMap<Box<str>, Box<[usize]>>,
+    /// The run's literals, each row's id its offset from `rules.start`,
+    /// compared as the rules engine reads a number.
+    index: grippo::json::LiteralIndex,
 }
 
 impl EqualsRun {
-    /// The rows whose literal matches `found`, in row order.
+    /// The offsets from `rules.start` of the rows whose literal matches
+    /// `found`, in row order.
     pub(crate) fn rows(&self, found: &Lookup<'_>) -> &[usize] {
-        let rows = match found {
-            Lookup::Number(text) => self.number.get(&**text),
-            Lookup::Text(text) => self.text.get(&**text),
-            _ => None,
+        let value = match found {
+            Lookup::Number(text) => grippo::json::Scalar::Number(text),
+            Lookup::Text(text) => grippo::json::Scalar::String(text),
+            _ => return &[],
         };
-        rows.map_or(&[], |rows| rows)
+        let mut rows: &[usize] = &[];
+        self.index.rows_with(0, value, |run| rows = run);
+        rows
     }
 }
 
@@ -116,23 +118,18 @@ fn equals_runs(rules: &[CompiledRule], rows: Range<usize>) -> Box<[EqualsRun]> {
         let end = (start..rows.end)
             .find(|&i| equals_leaf(&rules[i]).is_none_or(|(f, _, _)| f != field))
             .unwrap_or(rows.end);
-        if end - start >= EQUALS_RUN_MIN {
-            let mut text: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-            let mut number: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-            for (row, rule) in rules.iter().enumerate().take(end).skip(start) {
-                if let Some((_, literal, normalised)) = equals_leaf(rule) {
-                    text.entry(literal.into()).or_default().push(row);
-                    number.entry(normalised.into()).or_default().push(row);
-                }
-            }
-            let boxed = |map: HashMap<Box<str>, Vec<usize>>| {
-                map.into_iter().map(|(k, v)| (k, v.into())).collect()
-            };
+        // The index answers by path position, so one fixed key stands for the field.
+        if end - start >= EQUALS_RUN_MIN
+            && let Ok(path) = grippo::path::Path::from_keys(["field"])
+        {
+            let literals = rules[start..end]
+                .iter()
+                .filter_map(equals_leaf)
+                .map(|(_, literal, _)| (path.clone(), literal, grippo::json::Compare::Number));
             runs.push(EqualsRun {
                 rules: start..end,
                 field,
-                text: boxed(text),
-                number: boxed(number),
+                index: grippo::json::LiteralIndex::new(literals),
             });
         }
         start = end;

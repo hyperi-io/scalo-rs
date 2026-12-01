@@ -207,6 +207,8 @@ let current = shared.get();            // clone; or shared.read() for a guard
 
 Reloads are at least `debounce` (500 ms) apart. A trigger inside that window reloads once it ends, so a file edited just after a reload is still applied.
 
+The poll reloads on any change to the file's resolved target, device, inode, length or mtime, so a k8s ConfigMap swap to an older file reloads too. A reload that fails keeps the last good config live and retries the same change, first after twice the poll interval, doubling to a minute, until one succeeds.
+
 `with_registry_update(key)` makes the reloader call `registry::update(key)` after a
 successful reload, firing any `registry::on_change(key, cb)` subscribers:
 

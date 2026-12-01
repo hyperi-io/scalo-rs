@@ -24,9 +24,9 @@
     { "expression": "field == \"value with == in it\"", "tier": 1 },
 
     { "expression": "host.matches(\"^prod-.*$\")", "tier": 3, "fields": ["host"] },
-    { "expression": "tags.exists(t, t == \"hot\")", "tier": 3, "fields": ["tags", "t"] },
-    { "expression": "items.all(i, i.size > 0)", "tier": 3, "fields": ["i", "i.size", "items"] },
-    { "expression": "tags.filter(t, t.startsWith(\"prod\")).size() > 0", "tier": 3, "fields": ["tags", "t"] },
+    { "expression": "tags.exists(t, t == \"hot\")", "tier": 3, "fields": ["tags"] },
+    { "expression": "items.all(i, i.size > 0)", "tier": 3, "fields": ["items"] },
+    { "expression": "tags.filter(t, t.startsWith(\"prod\")).size() > 0", "tier": 3, "fields": ["tags"] },
     { "expression": "timestamp(created_at) > timestamp(\"2026-01-01\")", "tier": 3, "fields": ["created_at"] },
     { "expression": "duration(\"5m\") > duration(\"1m\")", "tier": 3, "fields": [] }
   ]
