@@ -24,8 +24,8 @@
 //! ```yaml
 //! deployment:
 //!   image_registry: registry.example.com/team          # no default -- required
-//!   base_image: debian:trixie-slim@sha256:<digest>     # default: DEFAULT_BASE_IMAGE
-//!   base_distro: trixie                                # default: derived from base_image
+//!   base_image: ubuntu:26.04@sha256:<digest>           # default: DEFAULT_BASE_IMAGE
+//!   base_distro: resolute                              # default: derived from base_image
 //! ```
 //!
 //! # Defaults
@@ -33,8 +33,8 @@
 //! - `image_registry` has none: an organisation's registry is not something a
 //!   library can guess, and [`DeploymentContract::validate`](super::DeploymentContract::validate)
 //!   refuses a contract that names none
-//! - [`DEFAULT_BASE_IMAGE`] = `debian:trixie-slim@sha256:...` -- what the runtime stage builds on
-//! - [`DEFAULT_BASE_DISTRO`] = `trixie` -- which release's package names to emit
+//! - [`DEFAULT_BASE_IMAGE`] = `ubuntu:26.04@sha256:...` -- what the runtime stage builds on
+//! - [`DEFAULT_BASE_DISTRO`] = `resolute` -- which release's package names to emit
 //!
 //! `base_distro` exists because runtime package names are release-specific and
 //! a base image does not always say which release it is. A digest-only

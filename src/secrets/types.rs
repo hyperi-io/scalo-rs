@@ -168,7 +168,9 @@ pub enum SecretSource {
         path: String,
     },
 
-    /// Load from OpenBao/Vault.
+    /// Load from OpenBao/Vault. Written `openbao`, as scalo-py and Vault's
+    /// docs name it, and read from `open_bao` too.
+    #[serde(rename = "openbao", alias = "open_bao")]
     OpenBao {
         /// Secret path in Vault (e.g., "secret/data/myapp/tls").
         path: String,
@@ -405,6 +407,18 @@ mod tests {
         };
         let json = serde_json::to_string(&source).unwrap();
         assert!(json.contains("\"provider\":\"file\""));
+    }
+
+    /// `openbao` is the written name, as scalo-py reads it, and `open_bao` still reads.
+    #[test]
+    fn openbao_source_reads_both_spellings_and_writes_one() {
+        for provider in ["openbao", "open_bao"] {
+            let text = format!(r#"{{"provider":"{provider}","path":"secret/app","key":"k"}}"#);
+            let read: SecretSource = serde_json::from_str(&text).unwrap();
+            assert!(matches!(read, SecretSource::OpenBao { .. }), "{provider}");
+            let written = serde_json::to_string(&read).unwrap();
+            assert!(written.contains(r#""provider":"openbao""#), "{written}");
+        }
     }
 
     #[test]

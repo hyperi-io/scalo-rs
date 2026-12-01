@@ -28,9 +28,9 @@ pub const REDACTED: &str = "[CREDENTIAL_FIELD_REDACTED]";
 /// The root key of a JSON line that holds the event's module path.
 const TARGET_KEY: &str = "target";
 
-/// gitleaks' secret rules, credential field names and credential pairs in
-/// text. PII stays in a log line.
-const LOG_LAYERS: Layers = Layers::SECRET.with(Layers::FIELD).with(Layers::TEXT);
+/// gitleaks' secret rules, credential field names, PII by value (emails,
+/// phones, cards, IBANs, AU ids) and credential pairs in text.
+const LOG_LAYERS: Layers = Layers::ALL;
 
 /// Default list of sensitive field names to mask.
 ///
@@ -485,12 +485,13 @@ mod tests {
         assert!(!result.contains(&key), "{result}");
     }
 
-    /// An email stays in a log line: the PII layer is off.
+    /// An email in a log line is masked by value.
     #[test]
-    fn pii_stays_in_a_log_line() {
+    fn pii_in_a_log_line_is_masked() {
         let input = r#"{"fields":{"message":"sent to ops@example.com"}}"#;
         let result = inject_and_redact_json_line(input, defaults().as_deref(), None, None);
-        assert!(result.contains("ops@example.com"), "{result}");
+        assert!(!result.contains("ops@example.com"), "{result}");
+        assert!(result.contains("[EMAIL_REDACTED]"), "{result}");
     }
 
     #[test]

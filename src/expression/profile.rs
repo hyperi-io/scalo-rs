@@ -86,6 +86,7 @@ pub const DISALLOWED_FUNCTIONS: &[&str] = &[
 /// Each flag unlocks a category of restricted functions. All default
 /// to `false` (blocked). Set explicitly in application config to opt in.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct ProfileConfig {
     /// Allow `matches()` (regex). Unbounded cost per record -- use only
     /// when `contains()`/`startsWith()`/`endsWith()` are insufficient.
@@ -213,6 +214,30 @@ fn restriction_reason(name: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::cel_lexer::is_ident_char;
+
+    /// A section that sets some flags leaves the rest blocked, and a flag
+    /// of the wrong type still fails the load.
+    #[test]
+    fn a_partial_section_defaults_the_flags_it_leaves_out() {
+        for (section, regex, iteration, time) in [
+            (serde_json::json!({}), false, false, false),
+            (serde_json::json!({"allow_regex": true}), true, false, false),
+            (serde_json::json!({"allow_time": true}), false, false, true),
+        ] {
+            let config: ProfileConfig = serde_json::from_value(section.clone()).unwrap();
+            assert_eq!(
+                (
+                    config.allow_regex,
+                    config.allow_iteration,
+                    config.allow_time
+                ),
+                (regex, iteration, time),
+                "{section}"
+            );
+        }
+        let wrong = serde_json::json!({"allow_regex": "maybe"});
+        assert!(serde_json::from_value::<ProfileConfig>(wrong).is_err());
+    }
 
     // -- Default config (all restricted) -------------------------
 

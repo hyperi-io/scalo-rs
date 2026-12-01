@@ -188,14 +188,14 @@ secrets:
   openbao:                    # needs the secrets-vault feature
     address: https://openbao.example.com:8200
     auth:
-      method: kubernetes      # token | app_role | kubernetes
+      method: kubernetes      # token | approle | kubernetes
       role: myapp
     ca_cert: /etc/ssl/openbao-ca.pem
   aws:                        # needs the secrets-aws feature
     region: ap-southeast-2
   sources:
     db_password:
-      provider: open_bao
+      provider: openbao
       path: secret/data/myapp/db
       key: password
     tls_key:
@@ -212,7 +212,7 @@ Each entry under `sources` is a name `get()` takes, routed to one backend:
 | `provider` | Fields | Feature |
 | ---------- | ------ | ------- |
 | `file` | `path` | `secrets` |
-| `open_bao` | `path` as `<mount>/<path>` (the KV v2 `data` segment optional), `key` | `secrets-vault` |
+| `openbao` (or `open_bao`) | `path` as `<mount>/<path>` (the KV v2 `data` segment optional), `key` | `secrets-vault` |
 | `aws` | `secret_id`, plus an optional `key` that picks one key out of a JSON secret | `secrets-aws` |
 
 A source whose backend's feature is off fails with `SecretsError::ProviderNotConfigured`.
@@ -237,7 +237,7 @@ A source whose backend's feature is off fails with `SecretsError::ProviderNotCon
 | `method` | Fields |
 | -------- | ------ |
 | `token` | `token` |
-| `app_role` | `role_id`, `secret_id`, `mount` (default `approle`) |
+| `approle` (or `app_role`) | `role_id`, `secret_id`, `mount` (default `approle`) |
 | `kubernetes` | `role`, `token_path` (default the pod's service account token), `mount` (default `kubernetes`) |
 
 `aws` takes `region` and `endpoint_url`, both optional. An unset region is left to the AWS SDK's own resolution chain.
