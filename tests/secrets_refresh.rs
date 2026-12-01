@@ -98,7 +98,8 @@ async fn refresh_rereads_a_fresh_file_entry() {
 }
 
 /// A source that fails on refresh is reported, not answered from the stale
-/// entry the cache still holds.
+/// entry the cache still holds. A read error leaves that entry for `get`, and
+/// a source that is gone drops it.
 #[tokio::test]
 async fn a_failed_refresh_is_reported_not_served_stale() {
     let secrets = TempDir::new().unwrap();
@@ -107,21 +108,25 @@ async fn a_failed_refresh_is_reported_not_served_stale() {
     let manager = file_manager(&path, caching(cache.path(), 0));
     assert_eq!(read(&manager).await, "first");
 
-    std::fs::remove_file(&path).unwrap();
-
-    match manager.refresh_all().await {
-        Err(SecretsError::RefreshFailed(detail)) => assert!(
-            detail.contains(NAME),
-            "the failure must name the source: {detail}"
-        ),
-        other => panic!("a refresh whose source is gone must fail, got {other:?}"),
+    unreadable(&path);
+    for (case, stale) in [("unreadable", Some("first")), ("gone", None)] {
+        if case == "gone" {
+            std::fs::remove_dir(&path).unwrap();
+        }
+        match manager.refresh_all().await {
+            Err(SecretsError::RefreshFailed(detail)) => assert!(
+                detail.contains(NAME),
+                "{case}: the failure must name the source: {detail}"
+            ),
+            other => panic!("{case}: a refresh whose source fails must fail, got {other:?}"),
+        }
+        let got = manager.get(NAME).await;
+        assert_eq!(
+            got.as_ref().ok().and_then(|v| v.as_str().ok()),
+            stale,
+            "{case}: {got:?}"
+        );
     }
-
-    assert_eq!(
-        read(&manager).await,
-        "first",
-        "get still falls back to the stale value the failed refresh left in place"
-    );
 }
 
 /// With caching off, a provider failure on `get` reaches the caller.
@@ -132,13 +137,20 @@ async fn caching_off_raises_a_provider_failure() {
     let manager = file_manager(&path, no_caching());
     assert_eq!(read(&manager).await, "first");
 
-    std::fs::remove_file(&path).unwrap();
+    unreadable(&path);
 
     let result = manager.get(NAME).await;
     assert!(
-        matches!(result, Err(SecretsError::NotFound(_))),
-        "caching off must not serve a value the source no longer has: {result:?}"
+        matches!(result, Err(SecretsError::IoError(_))),
+        "caching off must not serve a value the source can't give: {result:?}"
     );
+}
+
+/// Put a directory at `path`, so a read of it fails with an I/O error rather
+/// than the not-found answer that drops a cached value.
+fn unreadable(path: &Path) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::create_dir(path).unwrap();
 }
 
 /// The control for the test above: the same steps with caching on and every
@@ -152,7 +164,7 @@ async fn caching_on_serves_the_stale_value_on_a_provider_failure() {
     let manager = file_manager(&path, caching(cache.path(), 0));
     assert_eq!(read(&manager).await, "first");
 
-    std::fs::remove_file(&path).unwrap();
+    unreadable(&path);
 
     assert_eq!(read(&manager).await, "first");
 }

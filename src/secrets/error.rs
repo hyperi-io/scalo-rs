@@ -17,6 +17,14 @@ pub enum SecretsError {
     #[error("secret not found: {0}")]
     NotFound(String),
 
+    /// The provider refuses this secret to a credential it accepts.
+    #[error("access denied: {0}")]
+    Forbidden(String),
+
+    /// The secret is scheduled for deletion.
+    #[error("secret pending deletion: {0}")]
+    PendingDeletion(String),
+
     /// Provider not configured.
     #[error("provider not configured: {0}")]
     ProviderNotConfigured(String),
@@ -48,6 +56,18 @@ pub enum SecretsError {
     /// Configuration error.
     #[error("configuration error: {0}")]
     ConfigError(String),
+}
+
+impl SecretsError {
+    /// Whether the provider has said the secret is gone or refused, so no
+    /// cached copy may stand in for it.
+    #[must_use]
+    pub fn is_authoritative(&self) -> bool {
+        matches!(
+            self,
+            Self::NotFound(_) | Self::Forbidden(_) | Self::PendingDeletion(_)
+        )
+    }
 }
 
 /// Result type for secrets operations.

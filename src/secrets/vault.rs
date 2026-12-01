@@ -496,16 +496,21 @@ impl OpenBaoProvider {
             .path(secret_path)
             .build()
             .map_err(|e| SecretsError::ConfigError(format!("invalid vault path '{path}': {e}")))?;
-        vaultrs::api::exec_with_result(client, endpoint)
-            .await
-            .map_err(|e| {
-                let text = e.to_string();
-                if text.contains("403") || text.contains("permission denied") {
-                    SecretsError::AuthError("Vault token expired or invalid".into())
-                } else {
-                    SecretsError::ProviderError(format!("failed to read secret {path}: {e}"))
-                }
-            })
+        let error = match vaultrs::api::exec_with_result(client, endpoint).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let status = api_status(&error);
+        // A 403 is a policy denial only if the token can still read itself.
+        let lookup_self = if status == Some(403) {
+            match vaultrs::token::lookup_self(client).await {
+                Ok(_) => Some(200),
+                Err(lookup) => api_status(&lookup),
+            }
+        } else {
+            None
+        };
+        Err(openbao_read_error(status, lookup_self, path, &error))
     }
 
     /// Parse a Vault path into its mount and the secret path under that mount.
@@ -533,6 +538,34 @@ impl OpenBaoProvider {
             )));
         }
         Ok((mount.to_string(), secret_path.to_string()))
+    }
+}
+
+/// The HTTP status OpenBao answered with, or `None` when no answer came back.
+fn api_status(error: &vaultrs::error::ClientError) -> Option<u16> {
+    match error {
+        vaultrs::error::ClientError::APIError { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
+/// What a failed read means. `status` is the read's HTTP status and
+/// `lookup_self` the token lookup's after a 403. A 404, or a 403 to a token
+/// that can read itself, is authoritative. A 401, or a 403 the lookup can't
+/// pass, is a bad token. Anything else is a provider failure.
+pub(crate) fn openbao_read_error(
+    status: Option<u16>,
+    lookup_self: Option<u16>,
+    path: &str,
+    detail: &dyn std::fmt::Display,
+) -> SecretsError {
+    match (status, lookup_self) {
+        (Some(404), _) => SecretsError::NotFound(format!("secret '{path}' not found")),
+        (Some(403), Some(200)) => {
+            SecretsError::Forbidden(format!("token policy denies secret '{path}'"))
+        }
+        (Some(401 | 403), _) => SecretsError::AuthError("Vault token expired or invalid".into()),
+        _ => SecretsError::ProviderError(format!("failed to read secret {path}: {detail}")),
     }
 }
 
@@ -564,6 +597,25 @@ impl SecretProvider for OpenBaoProvider {
 mod tests {
     use super::*;
 
+    /// Each OpenBao row of the shared table forgets or serves stale as scalo-py does.
+    #[test]
+    fn read_errors_follow_the_shared_stale_table() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/secrets_stale_parity.json"
+        ))
+        .expect("table parses");
+        let rows = table["openbao"].as_array().expect("openbao rows");
+        assert_ne!(rows.len(), 0, "the table has rows");
+        let status =
+            |value: &serde_json::Value| value.as_u64().and_then(|code| u16::try_from(code).ok());
+        for row in rows {
+            let error =
+                openbao_read_error(status(&row["read"]), status(&row["lookup_self"]), "p", &"e");
+            let forget = row["outcome"] == "forget";
+            assert_eq!(error.is_authoritative(), forget, "{row}: {error}");
+        }
+    }
+
     /// A server that takes the connection and never answers fails the lookup
     /// within `timeout_secs`, rather than hanging the service's startup.
     #[tokio::test]
@@ -585,7 +637,8 @@ mod tests {
     }
 
     /// A fake OpenBao: an AppRole login that issues `token-<n>` and counts
-    /// itself, and a KV v2 read that answers 403 to any token but the newest.
+    /// itself, a KV v2 read that answers 403 to any token but the newest, and
+    /// a token lookup that accepts only `policy-denied`.
     async fn fake_openbao() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -643,6 +696,29 @@ mod tests {
                         (StatusCode::OK, Json(body))
                     }
                 }),
+            )
+            .route(
+                "/v1/auth/token/lookup-self",
+                get(|headers: HeaderMap| async move {
+                    let token = headers.get("X-Vault-Token").and_then(|v| v.to_str().ok());
+                    if token != Some("policy-denied") {
+                        let denied = json!({"errors": ["permission denied"]});
+                        return (StatusCode::FORBIDDEN, Json(denied));
+                    }
+                    let body: Value = json!({
+                        "request_id": "", "lease_id": "", "lease_duration": 0,
+                        "renewable": false, "wrap_info": null, "warnings": null, "auth": null,
+                        "data": {
+                            "accessor": "", "creation_time": 0, "creation_ttl": 0,
+                            "display_name": "", "entity_id": "", "expire_time": null,
+                            "explicit_max_ttl": 0, "id": "policy-denied",
+                            "identity_policies": null, "issue_time": null, "meta": null,
+                            "num_uses": 0, "orphan": true, "path": "", "policies": [],
+                            "renewable": false, "role": null, "ttl": 0
+                        }
+                    });
+                    (StatusCode::OK, Json(body))
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -699,6 +775,17 @@ mod tests {
             .filter(|a| **a == address)
             .count();
         assert_eq!(builds, 1);
+    }
+
+    /// A 403 to a token that can still read itself is the path's policy.
+    #[tokio::test]
+    async fn a_403_to_a_live_token_is_a_policy_denial() {
+        let (address, _) = fake_openbao().await;
+        let provider =
+            OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "policy-denied")).unwrap();
+
+        let err = provider.get("kv/app", "password").await.unwrap_err();
+        assert!(matches!(err, SecretsError::Forbidden(_)), "{err}");
     }
 
     /// The token `from_env` resolved, with every other source of one cleared and

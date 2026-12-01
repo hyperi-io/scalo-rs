@@ -153,13 +153,8 @@ impl AwsProvider {
             .send()
             .await
             .map_err(|e| {
-                if e.to_string().contains("ResourceNotFoundException") {
-                    SecretsError::NotFound(format!("secret not found: {secret_id}"))
-                } else if e.to_string().contains("AccessDenied") {
-                    SecretsError::AuthError(format!("access denied to secret: {secret_id}"))
-                } else {
-                    SecretsError::ProviderError(format!("failed to get secret {secret_id}: {e}"))
-                }
+                use aws_sdk_secretsmanager::error::ProvideErrorMetadata as _;
+                aws_read_error(e.code(), e.message(), secret_id, &e)
             })?;
 
         // Get the secret string (most common) or binary
@@ -206,6 +201,35 @@ impl AwsProvider {
         );
 
         Ok(SecretValue::with_metadata(secret_data, metadata))
+    }
+}
+
+/// What a failed `GetSecretValue` means, from the service's error code and
+/// message. Not found, access denied and a secret scheduled for deletion are
+/// authoritative. "marked deleted" is the moto and LocalStack wording. An expired session token, throttling, a service fault or no
+/// answer at all is a provider failure.
+pub(crate) fn aws_read_error(
+    code: Option<&str>,
+    message: Option<&str>,
+    secret_id: &str,
+    detail: &dyn std::fmt::Display,
+) -> SecretsError {
+    let message = message.unwrap_or_default().to_ascii_lowercase();
+    match code {
+        Some("ResourceNotFoundException") => {
+            SecretsError::NotFound(format!("secret not found: {secret_id}"))
+        }
+        Some("AccessDeniedException") => {
+            SecretsError::Forbidden(format!("access denied to secret: {secret_id}"))
+        }
+        Some("InvalidRequestException")
+            if message.contains("marked for deletion")
+                || message.contains("scheduled for deletion")
+                || message.contains("marked deleted") =>
+        {
+            SecretsError::PendingDeletion(format!("secret {secret_id} is scheduled for deletion"))
+        }
+        _ => SecretsError::ProviderError(format!("failed to get secret {secret_id}: {detail}")),
     }
 }
 
@@ -257,6 +281,22 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("eu-west-1"));
         assert!(json.contains("localhost:4566"));
+    }
+
+    /// Each AWS row of the shared table forgets or serves stale as scalo-py does.
+    #[test]
+    fn read_errors_follow_the_shared_stale_table() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/secrets_stale_parity.json"
+        ))
+        .expect("table parses");
+        let rows = table["aws"].as_array().expect("aws rows");
+        assert_ne!(rows.len(), 0, "the table has rows");
+        for row in rows {
+            let error = aws_read_error(row["code"].as_str(), row["message"].as_str(), "s", &"e");
+            let forget = row["outcome"] == "forget";
+            assert_eq!(error.is_authoritative(), forget, "{row}: {error}");
+        }
     }
 
     // Integration tests would require LocalStack or real AWS credentials
