@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+use grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use grippo::scrub::config::{GITLEAKS, RuleConfig};
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
 use grippo::scrub::{Layers, Report, ScrubScratch, Scrubber};
@@ -214,12 +215,12 @@ impl<W: io::Write> MaskingWriter<W> {
         {
             let line = String::from_utf8_lossy(&self.buffer);
             let redacted: Cow<'_, str> = if self.is_json {
-                Cow::Owned(inject_and_redact_json_line(
+                inject_and_redact_json_line(
                     &line,
                     self.scrubber.as_deref(),
                     self.service_name.as_deref(),
                     self.service_version.as_deref(),
-                ))
+                )
             } else {
                 // A coloured `name=value` only reads as a pair with its escapes gone, so a line holding a credential is written without colour.
                 let masked = self
@@ -324,68 +325,74 @@ fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&masked).into_owned())
 }
 
+thread_local! {
+    /// This thread's key index and splice buffer for JSON lines.
+    static KEYS: std::cell::RefCell<(KeyIndex, Vec<u8>)> =
+        const { std::cell::RefCell::new((KeyIndex::new(), Vec::new())) };
+}
+
 /// Inject service fields and redact sensitive fields in a JSON log line.
 ///
-/// Parses the line as JSON, inserts `service` and `version` at the root level
-/// (if provided), scrubs every value but the root `target`, then
-/// re-serialises. A line that is not JSON is scrubbed as text.
-fn inject_and_redact_json_line(
-    line: &str,
+/// Sets `service`, `version` and the pod's fields as root members on the
+/// line's bytes, then scrubs every value but the root `target` in place, so
+/// every other byte keeps its spelling and a line with nothing to change comes
+/// back as it was. A line that isn't a JSON object is scrubbed as text.
+fn inject_and_redact_json_line<'l>(
+    line: &'l str,
     scrubber: Option<&Scrubber>,
     service_name: Option<&str>,
     service_version: Option<&str>,
-) -> String {
-    let trimmed = line.trim_end_matches('\n');
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return scrubber
+) -> Cow<'l, str> {
+    let body = line.trim_end_matches('\n');
+    let ctx = crate::env::runtime_context();
+    let edits: Vec<Edit<'_>> = [
+        ("service", service_name),
+        ("version", service_version),
+        ("pod_name", ctx.pod_name.as_deref()),
+        ("namespace", ctx.namespace.as_deref()),
+        ("node_name", ctx.node_name.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some(Edit::set(key, Text::string(value?), Park::Never)))
+    .collect();
+    let as_text = || {
+        scrubber
             .and_then(|scrubber| scrub_text(scrubber, line))
-            .unwrap_or_else(|| line.to_string());
+            .map_or(Cow::Borrowed(line), Cow::Owned)
     };
-    if let serde_json::Value::Object(ref mut map) = value {
-        if let Some(name) = service_name {
-            map.insert(
-                "service".to_string(),
-                serde_json::Value::String(name.to_string()),
-            );
-        }
-        if let Some(ver) = service_version {
-            map.insert(
-                "version".to_string(),
-                serde_json::Value::String(ver.to_string()),
-            );
-        }
-
-        // Inject K8s context fields (no-op on bare metal -- fields are None)
-        let ctx = crate::env::runtime_context();
-        if let Some(ref pod) = ctx.pod_name {
-            map.insert(
-                "pod_name".to_string(),
-                serde_json::Value::String(pod.clone()),
-            );
-        }
-        if let Some(ref ns) = ctx.namespace {
-            map.insert(
-                "namespace".to_string(),
-                serde_json::Value::String(ns.clone()),
-            );
-        }
-        if let Some(ref node) = ctx.node_name {
-            map.insert(
-                "node_name".to_string(),
-                serde_json::Value::String(node.clone()),
-            );
-        }
-    }
-    if let Some(scrubber) = scrubber {
-        with_scratch(scrubber, |scratch, report| {
-            scrubber.scrub_value(&mut value, scratch, report)
-        });
-    }
-    let mut result = serde_json::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
-    if line.ends_with('\n') {
-        result.push('\n');
-    }
-    result
+    KEYS.with_borrow_mut(|(index, spliced)| {
+        spliced.clear();
+        let Ok(mut members) = index.read(body.as_bytes()) else {
+            return as_text();
+        };
+        // Two edits never name one key and the read is whole, so a splice can't fail.
+        let record: Option<&[u8]> = match members.splice(&edits, spliced) {
+            Ok(Spliced::Written(bytes)) => Some(bytes),
+            Ok(Spliced::Unchanged(_)) | Err(_) => None,
+        };
+        let masked: Option<Vec<u8>> = match scrubber {
+            Some(scrubber) => {
+                let read = record.unwrap_or(body.as_bytes());
+                let result = with_scratch(scrubber, |scratch, report| {
+                    scrubber.scrub_json_bytes(read, scratch, report)
+                });
+                let Ok(masked) = result else {
+                    return as_text();
+                };
+                masked
+            }
+            None => None,
+        };
+        let out: Vec<u8> = match (masked, record) {
+            (Some(bytes), _) => bytes,
+            (None, Some(bytes)) => bytes.to_vec(),
+            (None, None) => return Cow::Borrowed(line),
+        };
+        let mut out = String::from_utf8(out)
+            .unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned());
+        out.push_str(&line[body.len()..]);
+        Cow::Owned(out)
+    })
 }
 
 /// Mask sensitive values in a string.
@@ -634,6 +641,68 @@ mod tests {
         let result =
             inject_and_redact_json_line(input, scrubber(&[]).as_deref(), Some("svc"), None);
         assert!(result.contains("postgres://svc:pw@db/app"), "{result}");
+    }
+
+    /// Root fields are set on the line's bytes: other members keep their order
+    /// and spelling, a held `service` takes the new value, and a line with
+    /// nothing to change comes back borrowed. In a pod, the pod's fields follow.
+    #[test]
+    fn service_fields_are_set_on_the_lines_bytes() {
+        let pod = crate::env::runtime_context().pod_name.is_some();
+        let masked = defaults();
+        let cases: [(&str, Option<&Scrubber>, Option<&str>, Option<&str>, &str); 5] = [
+            (
+                r#"{"z":1.50,"a":"x"}"#,
+                None,
+                Some("svc"),
+                None,
+                r#"{"z":1.50,"a":"x","service":"svc"}"#,
+            ),
+            (
+                r#"{"service":"old","n":1}"#,
+                None,
+                Some("svc"),
+                Some("1.2"),
+                r#"{"service":"svc","n":1,"version":"1.2"}"#,
+            ),
+            (
+                r#"{"m":"say \"hi\""}"#,
+                None,
+                Some("a\"b"),
+                None,
+                r#"{"m":"say \"hi\"","service":"a\"b"}"#,
+            ),
+            (
+                r#"{"level":"INFO","fields":{"message":"started","n":1.50}}"#,
+                masked.as_deref(),
+                None,
+                None,
+                r#"{"level":"INFO","fields":{"message":"started","n":1.50}}"#,
+            ),
+            (
+                r#"{"fields":{"password":"hunter2"}}"#,
+                masked.as_deref(),
+                Some("svc"),
+                None,
+                r#"{"fields":{"password":"[CREDENTIAL_FIELD_REDACTED]"},"service":"svc"}"#,
+            ),
+        ];
+        for (input, scrubber, name, version, expected) in cases {
+            let line = format!("{input}\n");
+            let result = inject_and_redact_json_line(&line, scrubber, name, version);
+            let open = &expected[..expected.len() - 1];
+            assert!(result.starts_with(open), "{input}: {result}");
+            assert!(result.ends_with("}\n"), "{input}: {result}");
+            if !pod {
+                assert_eq!(result, format!("{expected}\n"), "{input}");
+                assert_eq!(matches!(result, Cow::Borrowed(_)), input == expected);
+            }
+        }
+        let array = "[1, 2]\n";
+        assert_eq!(
+            inject_and_redact_json_line(array, None, Some("svc"), None),
+            array
+        );
     }
 
     /// The structured cases of the shared corpus, walked as a record's fields.
