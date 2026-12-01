@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.57](https://github.com/hyperi-io/scalo-rs/compare/v2.14.56...v2.14.57) (2026-12-01)
+
+### Bug Fixes
+
+* take grippo 0.2 and fix differences with scalo-py ([99cad65](https://github.com/hyperi-io/scalo-rs/commit/99cad65f7b947269782fc99afd427bbf9a82fc49))
+
 ## [2.14.56](https://github.com/hyperi-io/scalo-rs/compare/v2.14.55...v2.14.56) (2026-12-01)
 
 ### Bug Fixes
