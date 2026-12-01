@@ -49,7 +49,7 @@ mod tests {
             codename: String::new(),
             key_fingerprint: VENDOR_FINGERPRINT.into(),
             packages: vec!["vendor-runtime".into()],
-            install_env: Default::default(),
+            install_env: std::collections::BTreeMap::default(),
         });
         deps
     }
