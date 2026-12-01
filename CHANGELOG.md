@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.58](https://github.com/hyperi-io/scalo-rs/compare/v2.14.57...v2.14.58) (2026-12-01)
+
+### Bug Fixes
+
+* reload on any config file change and use grippo's CEL names ([ea0aa54](https://github.com/hyperi-io/scalo-rs/commit/ea0aa54e71d42f06df374e2825778b79dc6f7f12))
+
 ## [2.14.57](https://github.com/hyperi-io/scalo-rs/compare/v2.14.56...v2.14.57) (2026-12-01)
 
 ### Bug Fixes
