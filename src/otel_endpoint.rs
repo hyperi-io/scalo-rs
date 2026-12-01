@@ -55,6 +55,31 @@ pub(crate) fn endpoint_for_protocol(configured: &str, protocol_is_http: bool) ->
     Cow::Owned(format!("{}{authority}:{port}{path}", &endpoint[..7]))
 }
 
+/// `OTEL_EXPORTER_OTLP_<SIGNAL>_<KEY>` when set, else `OTEL_EXPORTER_OTLP_<KEY>`,
+/// trimmed. A blank value is returned, as a blank endpoint turns export off.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+pub(crate) fn signal_env(signal: &str, key: &str) -> Option<String> {
+    [
+        format!("OTEL_EXPORTER_OTLP_{signal}_{key}"),
+        format!("OTEL_EXPORTER_OTLP_{key}"),
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok())
+    .map(|value| value.trim().to_owned())
+}
+
+/// The protocol the OTLP env names for `signal`: `Some(true)` for HTTP
+/// (`http/protobuf`, `http/json`, `http`), `Some(false)` for `grpc`, and
+/// `None` for anything else, which keeps the configured protocol.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+pub(crate) fn env_protocol_is_http(signal: &str) -> Option<bool> {
+    match signal_env(signal, "PROTOCOL")?.as_str() {
+        "grpc" => Some(false),
+        "http/protobuf" | "http/json" | "http" => Some(true),
+        _ => None,
+    }
+}
+
 /// Append an OTLP signal path to a base endpoint, for the HTTP protocol.
 ///
 /// scalo's `endpoint` and `OTEL_EXPORTER_OTLP_ENDPOINT` are base URLs that each

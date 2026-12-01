@@ -160,13 +160,12 @@ pub(crate) fn runtime_available() -> bool {
     tokio::runtime::Handle::try_current().is_ok()
 }
 
-/// The endpoint actually used, with the OTel env var taking precedence.
+/// The endpoint actually used: `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, then
+/// `OTEL_EXPORTER_OTLP_ENDPOINT`, then the configured one.
 ///
 /// Whitespace-only values resolve to empty so `OTEL_EXPORTER_OTLP_ENDPOINT=" "`
 /// reads as "off" rather than as an unparseable URI.
 pub(crate) fn resolved_endpoint(configured: &str) -> String {
-    std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .unwrap_or_else(|_| configured.to_string())
-        .trim()
-        .to_string()
+    crate::otel_endpoint::signal_env("METRICS", "ENDPOINT")
+        .unwrap_or_else(|| configured.trim().to_string())
 }

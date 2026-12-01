@@ -73,8 +73,10 @@ pub enum OtelTracingProtocol {
 /// OpenTelemetry tracing configuration.
 ///
 /// Resolves env-var overrides at build time:
-/// - `OTEL_EXPORTER_OTLP_ENDPOINT` overrides `endpoint`
-/// - `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` | `http/protobuf` | `http`) overrides `protocol`
+/// - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, else `OTEL_EXPORTER_OTLP_ENDPOINT`, overrides `endpoint`
+/// - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`
+///   (`grpc` | `http/protobuf` | `http/json` | `http`), overrides `protocol`. Any
+///   other value keeps the configured protocol.
 /// - `OTEL_SERVICE_NAME` overrides `service_name`
 /// - `OTEL_TRACES_SAMPLER_ARG` overrides `sample_ratio`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,15 +173,14 @@ pub enum OtelTracingError {
 
 fn resolve(config: &OtelTracingConfig) -> OtelTracingConfig {
     let mut resolved = config.clone();
-    if let Ok(v) = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL") {
-        resolved.protocol = match v.as_str() {
-            "http/protobuf" | "http" => OtelTracingProtocol::Http,
-            _ => OtelTracingProtocol::Grpc,
-        };
+    match crate::otel_endpoint::env_protocol_is_http("TRACES") {
+        Some(true) => resolved.protocol = OtelTracingProtocol::Http,
+        Some(false) => resolved.protocol = OtelTracingProtocol::Grpc,
+        None => {}
     }
     // Resolved after the protocol, as the port an endpoint takes depends on it.
-    let endpoint =
-        std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").unwrap_or_else(|_| config.endpoint.clone());
+    let endpoint = crate::otel_endpoint::signal_env("TRACES", "ENDPOINT")
+        .unwrap_or_else(|| config.endpoint.clone());
     resolved.endpoint = crate::otel_endpoint::endpoint_for_protocol(
         &endpoint,
         resolved.protocol == OtelTracingProtocol::Http,
@@ -611,6 +612,67 @@ mod tests {
                 assert_eq!(resolve(&cfg).endpoint, "http://collector:4317");
             },
         );
+    }
+
+    /// The traces variables beat the shared ones, `http/json` is HTTP, and a
+    /// protocol the exporter can't name keeps the configured one.
+    #[test]
+    fn per_signal_env_wins_and_unknown_protocol_keeps_config() {
+        let http_config = OtelTracingConfig {
+            protocol: OtelTracingProtocol::Http,
+            ..OtelTracingConfig::default()
+        };
+        for (shared, signal, protocol, signal_protocol, want_endpoint, want_protocol) in [
+            (
+                Some("http://shared:4317"),
+                Some("http://traces:4318/v1/traces"),
+                None,
+                None,
+                "http://traces:4318/v1/traces",
+                OtelTracingProtocol::Http,
+            ),
+            (
+                None,
+                None,
+                Some("grpc"),
+                Some("http/json"),
+                "http://localhost:4318",
+                OtelTracingProtocol::Http,
+            ),
+            (
+                None,
+                None,
+                Some("bogus"),
+                None,
+                "http://localhost:4318",
+                OtelTracingProtocol::Http,
+            ),
+            (
+                None,
+                None,
+                Some("grpc"),
+                None,
+                "http://localhost:4317",
+                OtelTracingProtocol::Grpc,
+            ),
+        ] {
+            temp_env::with_vars(
+                [
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", shared),
+                    ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", signal),
+                    ("OTEL_EXPORTER_OTLP_PROTOCOL", protocol),
+                    ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", signal_protocol),
+                ],
+                || {
+                    let r = resolve(&http_config);
+                    assert_eq!(r.endpoint, want_endpoint, "{protocol:?} {signal:?}");
+                    assert_eq!(
+                        r.protocol, want_protocol,
+                        "{protocol:?} {signal_protocol:?}"
+                    );
+                },
+            );
+        }
     }
 
     #[test]

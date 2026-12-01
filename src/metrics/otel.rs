@@ -275,14 +275,11 @@ struct ResolvedOtelConfig {
 
 /// Resolve OTel config with env var overrides.
 fn resolve_config(config: &OtelMetricsConfig) -> ResolvedOtelConfig {
-    let protocol = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL")
-        .ok()
-        .and_then(|p| match p.as_str() {
-            "grpc" => Some(OtelProtocol::Grpc),
-            "http/protobuf" | "http" => Some(OtelProtocol::Http),
-            _ => None,
-        })
-        .unwrap_or(config.protocol);
+    let protocol = match crate::otel_endpoint::env_protocol_is_http("METRICS") {
+        Some(true) => OtelProtocol::Http,
+        Some(false) => OtelProtocol::Grpc,
+        None => config.protocol,
+    };
 
     // Resolved after the protocol, as the port an endpoint takes depends on it.
     let endpoint = crate::otel_endpoint::endpoint_for_protocol(

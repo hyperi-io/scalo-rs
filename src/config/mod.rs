@@ -342,16 +342,23 @@ impl Config {
         // Keys are lowercased: TEST_DATABASE_HOST -> database_host
         // Use double underscore for nesting: TEST_DATABASE__HOST -> database.host
         //
-        // Both separators after the prefix are accepted. Stripping only
-        // `{prefix}_` leaves a leading underscore on the nested spelling --
-        // TEST__DATABASE__HOST becomes `_database.host`, a key nothing reads --
-        // and that is the spelling charts emit for secret env vars.
+        // Both separators after the prefix are accepted: TEST__DATABASE__HOST,
+        // the spelling charts emit for secret env vars, reaches database.host.
+        // An empty value counts as unset, as it does in `load_typed`.
         let mut env_text = EnvText::default();
         if !opts.env_prefix.is_empty() {
-            let nested = Env::prefixed(&format!("{}__", opts.env_prefix)).split("__");
-            figment = env_text.merge(figment, nested);
-            let single = Env::prefixed(&format!("{}_", opts.env_prefix)).split("__");
-            figment = env_text.merge(figment, single);
+            let prefix = format!("{}_", opts.env_prefix);
+            let env = Env::raw()
+                .filter_map(move |key| {
+                    if !key.starts_with(&prefix)
+                        || std::env::var_os(key.as_str()).is_some_and(|v| v.is_empty())
+                    {
+                        return None;
+                    }
+                    Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
+                })
+                .split("__");
+            figment = env_text.merge(figment, env);
         }
 
         // 1. CLI args would be merged by the application via merge_cli()
@@ -889,44 +896,30 @@ mod tests {
         );
     }
 
-    /// The nested env spelling must reach the key it names.
-    ///
-    /// `Env::prefixed` strips exactly `{prefix}_`, so `TEST__DATABASE__HOST`
-    /// resolved to `_database.host` -- a leading-underscore key nothing reads
-    /// and serde drops. That is the spelling the contract's secret groups use for
-    /// env vars, so Kafka SASL credentials, ClickHouse passwords and cloud
-    /// credentials all arrived at a key no app consults.
+    /// Both prefix spellings reach the key they name, and an empty value is
+    /// unset. `TEST__DATABASE__HOST` is the spelling the contract's secret
+    /// groups use, and it once landed at `_database.host`, a key nothing reads.
     #[test]
-    fn nested_env_spelling_reaches_the_key_it_names() {
-        temp_env::with_var("TEST__DATABASE__HOST", Some("nested-host"), || {
-            let config = Config::new(ConfigOptions {
-                env_prefix: "TEST".into(),
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(
-                config.get_string("database.host"),
-                Some("nested-host".to_string()),
-                "the double-underscore spelling did not reach database.host"
-            );
-        });
-    }
-
-    /// The single-underscore spelling keeps working.
-    #[test]
-    fn single_underscore_nesting_still_reaches_its_key() {
-        temp_env::with_var("TEST_DATABASE__HOST", Some("single-host"), || {
-            let config = Config::new(ConfigOptions {
-                env_prefix: "TEST".into(),
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(
-                config.get_string("database.host"),
-                Some("single-host".to_string()),
-                "the single-underscore spelling stopped resolving"
-            );
-        });
+    fn env_spellings_reach_their_key_and_empty_is_unset() {
+        for (var, value, expected) in [
+            ("TEST__DATABASE__HOST", "nested-host", Some("nested-host")),
+            ("TEST_DATABASE__HOST", "single-host", Some("single-host")),
+            ("TEST_DATABASE__HOST", "", None),
+            ("TEST__DATABASE__HOST", "", None),
+        ] {
+            temp_env::with_var(var, Some(value), || {
+                let config = Config::new(ConfigOptions {
+                    env_prefix: "TEST".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(
+                    config.get_string("database.host").as_deref(),
+                    expected,
+                    "{var}={value:?}"
+                );
+            });
+        }
     }
 
     /// Every reader gives a field that refuses an env var's parsed value the

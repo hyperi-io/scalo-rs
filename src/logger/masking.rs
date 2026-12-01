@@ -425,6 +425,7 @@ pub fn mask_sensitive_string(input: &str, patterns: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grippo::scrub::field::{is_credential_name, mask_url_userinfo};
     use std::sync::Mutex;
 
     // Shared buffer for testing MaskingWriter (survives writer drop)
@@ -656,6 +657,67 @@ mod tests {
             let mut fields = fill(&case["input"]);
             scrubber.scrub_value(&mut fields, &mut scrubber.scratch(), &mut scrubber.report());
             assert_eq!(fields, fill(&case["expected"]), "case {}", case["id"]);
+        }
+    }
+
+    /// The text, URL, coarse and parent cases of the shared corpus, which
+    /// scalo-py runs too.
+    #[test]
+    fn every_other_section_matches_the_shared_corpus() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/credential_masking_parity.json"
+        ))
+        .expect("corpus parses");
+        let secret = format!("FAKE-{}-{}", "credname", "X".repeat(12));
+        let fill = |text: &str| {
+            text.replace("{pw}", &format!("p@{secret}"))
+                .replace("{secret}", &secret)
+                .replace("{window}", &"x".repeat(4096))
+                .replace("{mask}", REDACTED)
+        };
+        let text_of = |case: &serde_json::Value, key: &str| -> String {
+            fill(
+                case[key]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{key} in {case}")),
+            )
+        };
+        let section = |name: &str| corpus[name].as_array().cloned().expect(name);
+        let fields = default_sensitive_fields();
+        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+        let credentials = matcher(&fields);
+
+        for case in section("text_cases") {
+            let input = text_of(&case, "input");
+            let masked = mask_text(&input, &credentials, REDACTED);
+            assert_eq!(masked, text_of(&case, "expected"), "text {}", case["id"]);
+        }
+        for case in section("url_cases") {
+            let keep_user = case["keep_user"].as_bool().unwrap_or(false);
+            let input = text_of(&case, "input");
+            let masked = mask_url_userinfo(&input, &text_of(&case, "mask"), keep_user);
+            assert_eq!(masked, text_of(&case, "expected"), "url {}", case["id"]);
+        }
+        for case in section("coarse_cases") {
+            let input = text_of(&case, "input");
+            let changed = mask_text(&input, &credentials, REDACTED) != input;
+            assert_eq!(
+                changed,
+                case["should_mask"] == true,
+                "coarse {}",
+                case["id"]
+            );
+        }
+        for case in section("parent_cases") {
+            let name = case["name"].as_str().expect("name");
+            let parent = case["parent"].as_str().expect("parent");
+            let credential = case["credential"] == true;
+            assert_eq!(
+                is_credential_name(name, parent),
+                credential,
+                "parent {}",
+                case["id"]
+            );
         }
     }
 
