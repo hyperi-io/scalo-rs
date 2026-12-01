@@ -64,13 +64,22 @@ const RESTRICTED_FUNCTIONS: &[&str] = &[
 /// assert!(matches!(result, Ok(ClassifyResult::Tier2 { .. })));
 /// ```
 pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
+    classify_compiled(expr).map(|(result, _)| result)
+}
+
+/// [`classify`], with the program grippo lowered a Tier 1 expression to.
+pub(super) fn classify_compiled(
+    expr: &str,
+) -> Result<(ClassifyResult, Option<grippo::expr::Program>), String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Err("empty expression".into());
     }
 
-    if grippo::expr::Program::compile_with(trimmed, &super::compiled::lowering(false)).is_ok() {
-        return Ok(ClassifyResult::Tier1);
+    if let Ok(program) =
+        grippo::expr::Program::compile_with(trimmed, &super::compiled::lowering(false))
+    {
+        return Ok((ClassifyResult::Tier1, Some(program)));
     }
 
     // Not Tier 1: Tier 3 when it calls a restricted function, read with the
@@ -82,9 +91,9 @@ pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
         .iter()
         .any(|call| RESTRICTED_FUNCTIONS.contains(&call.name));
     if restricted {
-        Ok(ClassifyResult::Tier3 { fields })
+        Ok((ClassifyResult::Tier3 { fields }, None))
     } else {
-        Ok(ClassifyResult::Tier2 { fields })
+        Ok((ClassifyResult::Tier2 { fields }, None))
     }
 }
 
