@@ -1636,7 +1636,8 @@ mod tests {
 
     /// `recv` dropped after a single poll, as a losing `select!` arm is,
     /// across lines that straddle the read buffer's fills: every line still
-    /// arrives once, in order, and the last token is the end of the file.
+    /// arrives once, in order, and the last token is the end of the file. A
+    /// thousand more drops at the end of the file deliver nothing.
     #[tokio::test]
     async fn a_recv_dropped_mid_read_loses_no_lines() {
         let dir = TempDir::new().unwrap();
@@ -1651,7 +1652,11 @@ mod tests {
         let mut got = Vec::new();
         let mut last_offset = 0;
         let mut dropped = 0;
-        for _ in 0..10_000 {
+        let mut dropped_at_end = 0;
+        // A deadline, not a count of polls: a loaded host needs more drops
+        // before the read completes.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while dropped_at_end < 1_000 && tokio::time::Instant::now() < deadline {
             // `biased` polls recv exactly once before the ready arm drops it.
             let polled = tokio::select! {
                 biased;
@@ -1670,12 +1675,17 @@ mod tests {
                 );
                 last_offset = batch.commit_tokens.last().unwrap().offset;
             } else {
-                dropped += 1;
+                if got.len() < lines.len() {
+                    dropped += 1;
+                } else {
+                    dropped_at_end += 1;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         }
 
         assert!(dropped > 0, "recv was never dropped mid-read");
+        assert_eq!(dropped_at_end, 1_000, "drops at the end of the file");
         let first_wrong = got.iter().zip(&lines).position(|(g, l)| g != l);
         assert_eq!(
             first_wrong,
