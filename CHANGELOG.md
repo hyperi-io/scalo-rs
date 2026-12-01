@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.60](https://github.com/hyperi-io/scalo-rs/compare/v2.14.59...v2.14.60) (2026-12-01)
+
+### Bug Fixes
+
+* mask JSON log lines in place ([97c6823](https://github.com/hyperi-io/scalo-rs/commit/97c6823c90250d9e974bdb571147b3919dd4e6c3))
+
 ## [2.14.59](https://github.com/hyperi-io/scalo-rs/compare/v2.14.58...v2.14.59) (2026-12-01)
 
 ### Bug Fixes
