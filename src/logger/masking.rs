@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -215,12 +216,12 @@ impl<W: io::Write> MaskingWriter<W> {
         {
             let line = String::from_utf8_lossy(&self.buffer);
             let redacted: Cow<'_, str> = if self.is_json {
-                inject_and_redact_json_line(
+                escape_line_breaks(inject_and_redact_json_line(
                     &line,
                     self.scrubber.as_deref(),
                     self.service_name.as_deref(),
                     self.service_version.as_deref(),
-                )
+                ))
             } else {
                 // A coloured `name=value` only reads as a pair with its escapes gone, so a line holding a credential is written without colour.
                 let masked = self
@@ -237,7 +238,10 @@ impl<W: io::Write> MaskingWriter<W> {
 
     /// Returns `true` if this writer must buffer output (masking or injection active).
     fn needs_buffering(&self) -> bool {
-        self.scrubber.is_some() || self.service_name.is_some() || self.service_version.is_some()
+        self.is_json
+            || self.scrubber.is_some()
+            || self.service_name.is_some()
+            || self.service_version.is_some()
     }
 }
 
@@ -271,6 +275,30 @@ impl<W: io::Write> Drop for MaskingWriter<W> {
 // ---------------------------------------------------------------------------
 
 /// `line` without its ANSI control sequences (`ESC [` ... final byte).
+/// Whether `c` is a C1 control or a line or paragraph separator, which some
+/// readers split a line on.
+fn breaks_lines(c: char) -> bool {
+    matches!(c, '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
+}
+
+/// `line` with each [`breaks_lines`] char written as a `\uXXXX` escape. In a
+/// JSON line they sit only inside strings, where the escape is the same char.
+fn escape_line_breaks(line: Cow<'_, str>) -> Cow<'_, str> {
+    // Their UTF-8 encodings open with 0xC2 or 0xE2.
+    if !line.bytes().any(|b| b == 0xc2 || b == 0xe2) || !line.chars().any(breaks_lines) {
+        return line;
+    }
+    let mut out = String::with_capacity(line.len() + 12);
+    for c in line.chars() {
+        if breaks_lines(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn strip_ansi(line: &str) -> Cow<'_, str> {
     if !line.contains('\x1b') {
         return Cow::Borrowed(line);

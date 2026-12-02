@@ -2,9 +2,86 @@
   "about": "One JSON log line both libraries print for the same event. Emit `event` inside `span` with `service` and `version` set and the callsite's source on, then fill the placeholders in `line` from the printed line and compare byte for byte. {timestamp} is RFC 3339 in UTC with a Z suffix. {filename} and {line_number} are the callsite's. In a pod, `k8s` keys with a value follow `version`, in that order.",
   "service": "svc",
   "version": "1.2.3",
-  "span": {"target": "app::ingest", "name": "batch", "fields": {"batch_id": "b-7"}},
-  "event": {"target": "app::ingest", "level": "WARN", "message": "batch rejected", "fields": {"count": 3, "password": "hunter2"}},
+  "span": {
+    "target": "app::ingest",
+    "name": "batch",
+    "fields": {
+      "batch_id": "b-7"
+    }
+  },
+  "event": {
+    "target": "app::ingest",
+    "level": "WARN",
+    "message": "batch rejected",
+    "fields": {
+      "count": 3,
+      "password": "hunter2"
+    }
+  },
   "line": "{\"timestamp\":\"{timestamp}\",\"level\":\"WARN\",\"fields\":{\"message\":\"batch rejected\",\"count\":3,\"password\":\"[CREDENTIAL_FIELD_REDACTED]\"},\"target\":\"app::ingest\",\"filename\":\"{filename}\",\"line_number\":{line_number},\"span\":{\"batch_id\":\"b-7\",\"name\":\"batch\"},\"spans\":[{\"batch_id\":\"b-7\",\"name\":\"batch\"}],\"service\":\"svc\",\"version\":\"1.2.3\"}",
-  "k8s": ["pod_name", "namespace", "node_name"],
-  "levels": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"]
+  "k8s": [
+    "pod_name",
+    "namespace",
+    "node_name"
+  ],
+  "levels": [
+    "TRACE",
+    "DEBUG",
+    "INFO",
+    "WARN",
+    "ERROR"
+  ],
+  "messages_about": "Each `message`, logged as the event's message, appears in the line as `\"message\":` then `json`, byte for byte. C0 controls, C1 controls (U+0080-U+009F) and U+2028/U+2029 are \\u escapes in lowercase hex, so no reader splits the line on them. Everything else is raw UTF-8.",
+  "messages": [
+    {
+      "name": "nel",
+      "message": "a\u0085b",
+      "json": "\"a\\u0085b\""
+    },
+    {
+      "name": "ls_ps",
+      "message": "a\u2028b\u2029c",
+      "json": "\"a\\u2028b\\u2029c\""
+    },
+    {
+      "name": "c1_csi",
+      "message": "a\u009bb",
+      "json": "\"a\\u009bb\""
+    },
+    {
+      "name": "esc",
+      "message": "a\u001b[2Jb",
+      "json": "\"a\\u001b[2Jb\""
+    },
+    {
+      "name": "emoji_check",
+      "message": "ok \u2705 done",
+      "json": "\"ok \u2705 done\""
+    },
+    {
+      "name": "emoji_warn_vs16",
+      "message": "warn \u26a0\ufe0f x",
+      "json": "\"warn \u26a0\ufe0f x\""
+    },
+    {
+      "name": "latin1",
+      "message": "caf\u00e9",
+      "json": "\"caf\u00e9\""
+    },
+    {
+      "name": "astral",
+      "message": "x \ud83d\ude00 y",
+      "json": "\"x \ud83d\ude00 y\""
+    },
+    {
+      "name": "bidi",
+      "message": "a\u202eb",
+      "json": "\"a\u202eb\""
+    },
+    {
+      "name": "zwsp",
+      "message": "a\u200bb",
+      "json": "\"a\u200bb\""
+    }
+  ]
 }
