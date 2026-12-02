@@ -94,14 +94,14 @@ impl EnvVar {
     /// If a legacy name is used, logs a deprecation warning.
     #[must_use]
     pub fn get(&self) -> Option<String> {
-        // Try standard name first
-        if let Ok(value) = std::env::var(&self.standard) {
-            return Some(value);
+        // A standard name that is set wins, even with a value that isn't UTF-8.
+        if std::env::var_os(&self.standard).is_some() {
+            return crate::env::var(&self.standard);
         }
 
         // Try legacy names
         for legacy_name in &self.legacy {
-            if let Ok(value) = std::env::var(legacy_name) {
+            if let Some(value) = crate::env::var(legacy_name) {
                 log_deprecation_warning(legacy_name, &self.standard);
                 return Some(value);
             }
@@ -142,12 +142,12 @@ impl EnvVar {
     /// Check which name was used (for debugging).
     #[must_use]
     pub fn which_name_used(&self) -> Option<&str> {
-        if std::env::var(&self.standard).is_ok() {
+        if std::env::var_os(&self.standard).is_some() {
             return Some(&self.standard);
         }
         self.legacy
             .iter()
-            .find(|name| std::env::var(name).is_ok())
+            .find(|name| std::env::var_os(name).is_some())
             .map(String::as_str)
     }
 }

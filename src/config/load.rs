@@ -371,9 +371,7 @@ where
     let merged = crate::sensitive::expose_during(|| {
         let env = Env::raw()
             .filter_map(move |key| {
-                if !key.starts_with(&prefix)
-                    || std::env::var(key.as_str()).is_ok_and(|v| v.is_empty())
-                {
+                if !key.starts_with(&prefix) || !crate::env::non_empty_utf8(key.as_str()) {
                     return None;
                 }
                 Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())

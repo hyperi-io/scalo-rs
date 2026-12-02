@@ -215,7 +215,7 @@ impl CommonArgs {
     #[must_use]
     pub fn config_path(&self, env_prefix: &str) -> Option<String> {
         self.config.clone().or_else(|| {
-            let named = std::env::var(format!("{env_prefix}_CONFIG")).ok();
+            let named = crate::env::var(&format!("{env_prefix}_CONFIG"));
             non_blank(named.as_deref())
         })
     }
