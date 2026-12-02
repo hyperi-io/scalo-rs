@@ -21,6 +21,8 @@ Each `grippo-<name>` feature turns on grippo's feature of that name and the re-e
 | `grippo-strmatch-backtracking` | `strmatch-backtracking` | lookaround and backreferences in `strmatch`, on a backtracking engine |
 | `grippo-parse-backtracking` | `parse-backtracking` | the same for grok and dissect patterns |
 | `grippo-parse-syslog` | `parse-syslog` | the syslog parser and its facility and severity tables |
+| `grippo-parse-kv` | `parse-kv` | the key=value parser |
+| `grippo-parse-csv` | `parse-csv` | the CSV parser |
 | `grippo-framing` | `framing` | `grippo::parse::StreamFramer`: records split from a byte stream (LF, octet-counted, NUL for GELF, JSON values, a streaming JSON array), each cut record held up to a cap |
 | `grippo-scrub` | `scrub` | `grippo::scrub::Scrubber`: secret, field and text masking |
 | `grippo-scrub-json` | `scrub-json` | `Scrubber::scrub_value` over a JSON value |
