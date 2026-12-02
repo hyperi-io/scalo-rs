@@ -115,21 +115,13 @@ pub enum PayloadFormat {
 }
 
 impl PayloadFormat {
-    /// Detect format from the first payload byte.
-    ///
-    /// MsgPack map/array lead bytes (0x80-0x9f, 0xdc-0xdf) -> MsgPack;
-    /// everything else (incl. empty) -> JSON.
+    /// MsgPack when [`looks_like_msgpack`](crate::framing::looks_like_msgpack)
+    /// says so, else JSON, the empty payload included.
     #[must_use]
     pub fn detect(payload: &[u8]) -> Self {
-        if payload.is_empty() {
-            return Self::Json;
-        }
-
-        // MsgPack: fixmap (0x80-0x8f), map16/32 (0xde/0xdf), fixarray (0x90-0x9f), array16/32 (0xdc/0xdd)
-        if matches!(payload[0], 0x80..=0x8f | 0xde | 0xdf | 0x90..=0x9f | 0xdc | 0xdd) {
+        if crate::framing::looks_like_msgpack(payload) {
             Self::MsgPack
         } else {
-            // JSON object/array or whitespace-prefixed JSON - default to JSON
             Self::Json
         }
     }
