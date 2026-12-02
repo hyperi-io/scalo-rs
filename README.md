@@ -11,6 +11,10 @@ The runtime layer for Rust data-plane services: config, logging, metrics, health
 
 It all comes wired together, secrets included. In a DFE deployment every Rust service is built on it, so they all read config, log, report and shed load the same way.
 
+![scalo for Rust showing structured logs, layered config, built-in metrics, deployment artefacts from code and redacted secrets](https://hyperi.io/wp-content/uploads/capture/scalo-rs.b55a712a.gif)
+
+More at <https://hyperi.io/open-source/scalo-rs/>.
+
 ## What it gives you
 
 - A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
