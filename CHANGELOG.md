@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.63](https://github.com/hyperi-io/scalo-rs/compare/v2.14.62...v2.14.63) (2026-12-02)
+
+### Bug Fixes
+
+* **grippo:** pass through grippo's kv and csv parsers ([80a98cb](https://github.com/hyperi-io/scalo-rs/commit/80a98cb625bb3ad6a275fd47ab63cc6add3f4cfb))
+* **transport:** compile a tier 1 filter once ([e4e82dd](https://github.com/hyperi-io/scalo-rs/commit/e4e82ddb61222a799628030d36ce25fdff07627c))
+
 ## [2.14.62](https://github.com/hyperi-io/scalo-rs/compare/v2.14.61...v2.14.62) (2026-12-02)
 
 ### Bug Fixes
