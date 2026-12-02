@@ -180,6 +180,7 @@ impl CompiledFilter {
     pub fn evaluate(&self, payload: &[u8]) -> Option<FilterAction> {
         #[cfg(test)]
         EVALUATIONS.with(|n| n.set(n.get() + 1));
+        let payload = crate::framing::without_bom(payload);
         match self {
             Self::Lowered {
                 program,
@@ -443,8 +444,10 @@ mod tests {
             &config,
         )
         .unwrap();
-        let cases: [(&[u8], bool); 12] = [
+        let cases: [(&[u8], bool); 14] = [
             (br#"{"k":1}"#, true),
+            (b"\xEF\xBB\xBF{\"k\":1}", true),
+            (b"\xEF\xBB\xBF{\"a\":1}", false),
             (br#"{"k" :1}"#, true),
             (b"{\"k\"\n:\t1}", true),
             (br#"{"a":1, "k" : 2}"#, true),

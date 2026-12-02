@@ -116,11 +116,11 @@ struct Mapped {
 }
 
 /// Map a store's tree into the config tree. Names map as the env layer maps
-/// them: lowercased, with `__` or `.` nesting.
+/// them: ASCII lowercased, with `__` or `.` nesting.
 fn map(tree: Tree, prefix: &str, out: &mut Mapped) -> Result<Dict, ConfigError> {
     let mut dict = Dict::new();
     for (name, raw) in tree {
-        let path = name.to_lowercase().replace("__", ".");
+        let path = name.to_ascii_lowercase().replace("__", ".");
         if path.split('.').any(str::is_empty) {
             out.skipped
                 .push(format!("'{name}' in '{prefix}' is not a usable key name"));
@@ -440,6 +440,12 @@ mod tests {
             |items: &[&str]| Raw::List(items.iter().map(|i| Raw::Scalar((*i).into())).collect());
         let cases: Vec<(&str, Vec<(&str, Raw)>, serde_json::Value, Vec<&str>)> = vec![
             ("an empty store", vec![], json!({}), vec![]),
+            (
+                "names fold ASCII only, as env names do: the Kelvin sign stays its own key",
+                vec![("K", text("ascii")), ("\u{212A}", text("kelvin"))],
+                json!({"k": "ascii", "\u{212A}": "kelvin"}),
+                vec![],
+            ),
             (
                 "REG_SZ reads as an env var does",
                 vec![

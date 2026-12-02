@@ -2316,6 +2316,12 @@ mod tests {
                 split_records(&[wide, r#"{"n":1.0e2}"#, r#""a,]""#]),
             ),
             (
+                "an array after a UTF-8 byte-order mark",
+                "json_array",
+                "\u{feff}[1,2]".into(),
+                split_records(&["1", "2"]),
+            ),
+            (
                 "the deepest array that splits",
                 "json_array",
                 format!("[{}]", nested(MAX_PARSE_DEPTH)),
@@ -2405,6 +2411,12 @@ mod tests {
                 "ndjson",
                 format!("{{\"a\":1}}\r\n\n  {wide}  \nnot json\n"),
                 split_records(&[r#"{"a":1}"#, wide, "not json"]),
+            ),
+            (
+                "a leading UTF-8 byte-order mark is dropped before the split",
+                "ndjson",
+                "\u{feff}{\"a\":1}\n{\"b\":2}\n".into(),
+                split_records(&[r#"{"a":1}"#, r#"{"b":2}"#]),
             ),
             ("a pretty-printed object", "ndjson", pretty.into(), Whole),
             (

@@ -232,7 +232,8 @@ async fn resolve_file(spec: &str, path: &str) -> Result<String, CredentialError>
         .as_str()
         .map_err(|e| failed(format!("file secret not valid UTF-8: {e}")))?;
     tracing::debug!(path = path, "resolved file credential");
-    Ok(text.to_string())
+    // A Windows editor saves a leading byte-order mark, which no credential holds.
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string())
 }
 
 /// The `SecretsConfig` a one-off `vault:` lookup runs against, with an OpenBao
@@ -618,14 +619,21 @@ mod tests {
         assert!(matches!(err, CredentialError::Vault(_)), "{err:?}");
     }
 
+    /// The file's contents, without a leading byte-order mark.
     #[tokio::test]
     async fn file_spec_reads_the_file_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
-        std::fs::write(&path, "mounted-secret").unwrap();
+        for written in ["mounted-secret", "\u{feff}mounted-secret"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("token");
+            std::fs::write(&path, written).unwrap();
 
-        let spec = format!("file:{}", path.display());
-        assert_eq!(resolve(&spec).await.unwrap(), "mounted-secret");
+            let spec = format!("file:{}", path.display());
+            assert_eq!(
+                resolve(&spec).await.unwrap(),
+                "mounted-secret",
+                "{written:?}"
+            );
+        }
     }
 
     /// A mounted Kubernetes Secret is rewritten in place when it rotates, so the

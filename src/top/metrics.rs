@@ -153,7 +153,7 @@ pub fn parse_prometheus(text: &str) -> ScrapeResult {
 fn parse_metric_line(line: &str, types: &HashMap<String, MetricType>) -> Option<MetricSample> {
     let (name_and_labels, rest) = if let Some(brace_start) = line.find('{') {
         // Has labels: metric_name{labels} value
-        let brace_end = line.find('}')?;
+        let brace_end = brace_start + 1 + unquoted(&line[brace_start + 1..], '}').next()?;
         let name = &line[..brace_start];
         let label_str = &line[brace_start + 1..brace_end];
         let after_brace = line[brace_end + 1..].trim();
@@ -195,9 +195,13 @@ fn parse_labels(label_str: &str) -> HashMap<String, String> {
     for pair in split_label_pairs(label_str) {
         if let Some((key, value)) = pair.split_once('=') {
             let key = key.trim();
-            let value = value.trim().trim_matches('"');
+            let value = value.trim();
+            let quoted = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
             if !key.is_empty() {
-                labels.insert(key.to_string(), value.to_string());
+                labels.insert(key.to_string(), unescape(quoted));
             }
         }
     }
@@ -205,24 +209,52 @@ fn parse_labels(label_str: &str) -> HashMap<String, String> {
     labels
 }
 
+/// Byte offsets of each `target` in `s` outside a quoted label value, where
+/// `\"` and `\\` inside quotes don't end the value.
+fn unquoted(s: &str, target: char) -> impl Iterator<Item = usize> + '_ {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    s.char_indices().filter_map(move |(i, c)| {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            _ if c == target && !in_quotes => return Some(i),
+            _ => {}
+        }
+        None
+    })
+}
+
+/// A label value with the exposition format's `\\`, `\"` and `\n` escapes undone.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Split label string by commas, respecting quoted values.
 fn split_label_pairs(s: &str) -> Vec<&str> {
     let mut pairs = Vec::new();
     let mut start = 0;
-    let mut in_quotes = false;
 
-    for (i, c) in s.char_indices() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                let pair = s[start..i].trim();
-                if !pair.is_empty() {
-                    pairs.push(pair);
-                }
-                start = i + 1;
-            }
-            _ => {}
+    for i in unquoted(s, ',') {
+        let pair = s[start..i].trim();
+        if !pair.is_empty() {
+            pairs.push(pair);
         }
+        start = i + 1;
     }
 
     // Last pair
@@ -511,12 +543,45 @@ mod tests {
         assert_eq!(MetricType::Untyped.as_str(), "untyped");
     }
 
+    /// A comma, a `}`, an escaped quote or backslash, and non-ASCII text in a
+    /// quoted value stay in that value.
     #[test]
     fn test_quoted_label_with_comma() {
-        let text = r#"metric{path="/api/v1,v2",method="GET"} 1"#;
-        let result = parse_prometheus(text);
-        assert_eq!(result.samples.len(), 1);
-        assert_eq!(result.samples[0].labels.get("path").unwrap(), "/api/v1,v2");
-        assert_eq!(result.samples[0].labels.get("method").unwrap(), "GET");
+        let cases = [
+            (
+                r#"metric{path="/api/v1,v2",method="GET"} 1"#,
+                "/api/v1,v2",
+                1.0,
+            ),
+            (r#"metric{path="a}b",method="GET"} 2"#, "a}b", 2.0),
+            (
+                r#"metric{path="say \"hi\", ok",method="GET"} 3"#,
+                r#"say "hi", ok"#,
+                3.0,
+            ),
+            (
+                r#"metric{path="C:\\dir\\",method="GET"} 4"#,
+                r"C:\dir\",
+                4.0,
+            ),
+            (
+                r#"metric{path="東京/café",method="GET"} 5"#,
+                "東京/café",
+                5.0,
+            ),
+            (
+                "metric{path=\"line\\nbreak\",method=\"GET\"} 6",
+                "line\nbreak",
+                6.0,
+            ),
+        ];
+        for (text, path, value) in cases {
+            let result = parse_prometheus(text);
+            assert_eq!(result.samples.len(), 1, "{text}");
+            let sample = &result.samples[0];
+            assert_eq!(sample.labels.get("path").unwrap(), path, "{text}");
+            assert_eq!(sample.labels.get("method").unwrap(), "GET", "{text}");
+            assert_eq!(sample.value, value, "{text}");
+        }
     }
 }

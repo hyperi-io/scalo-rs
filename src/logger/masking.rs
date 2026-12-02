@@ -100,7 +100,7 @@ impl MaskingLayer {
     #[must_use]
     pub fn with_fields(fields: Vec<String>) -> Self {
         let sensitive_fields: HashSet<String> =
-            fields.into_iter().map(|s| s.to_lowercase()).collect();
+            fields.into_iter().map(|s| s.to_ascii_lowercase()).collect();
         let matcher = CredentialMatcher::new(&sensitive_fields);
         Self {
             sensitive_fields,
@@ -112,7 +112,7 @@ impl MaskingLayer {
     #[must_use]
     pub fn add_fields(mut self, fields: Vec<String>) -> Self {
         for field in fields {
-            self.sensitive_fields.insert(field.to_lowercase());
+            self.sensitive_fields.insert(field.to_ascii_lowercase());
         }
         self.matcher = CredentialMatcher::new(&self.sensitive_fields);
         self
