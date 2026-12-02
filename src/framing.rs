@@ -543,7 +543,7 @@ impl Framing for JsonConcat {
     ) -> Result<Decoded<'a>, FramingError> {
         limits.check(unit)?;
         let mut values = Vec::new();
-        let mut at = skip_whitespace(unit, 0);
+        let mut at = skip_leading(unit);
         while let Some(&first) = unit.get(at) {
             if first != b'{' && first != b'[' {
                 return Err(FramingError::UnexpectedByte(at));
@@ -581,7 +581,7 @@ impl Framing for JsonArray {
         limits: &DecodeLimits,
     ) -> Result<Decoded<'a>, FramingError> {
         limits.check(unit)?;
-        let open = skip_whitespace(unit, 0);
+        let open = skip_leading(unit);
         if unit.get(open) != Some(&b'[') {
             return Err(FramingError::NotAnArray(found(unit, open)));
         }
@@ -688,7 +688,7 @@ impl Framing for JsonWrapped {
         limits: &DecodeLimits,
     ) -> Result<Decoded<'a>, FramingError> {
         limits.check(unit)?;
-        let open = skip_whitespace(unit, 0);
+        let open = skip_leading(unit);
         if unit.get(open) != Some(&b'{') {
             return Err(FramingError::NotAnObject(found(unit, open)));
         }
@@ -1240,6 +1240,17 @@ fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
+/// `bytes` without a leading UTF-8 byte-order mark, which JSON parsers refuse
+/// and Windows tools write.
+pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
+/// Where a unit's first value starts, past a byte-order mark and whitespace.
+fn skip_leading(unit: &[u8]) -> usize {
+    skip_whitespace(unit, unit.len() - without_bom(unit).len())
+}
+
 /// What sits at `at`, for an error message.
 fn found(bytes: &[u8], at: usize) -> String {
     bytes.get(at).map_or_else(
@@ -1410,7 +1421,7 @@ mod tests {
     #[test]
     fn each_framing_decodes_these_records() {
         // (framing, unit, records)
-        let cases: [(&dyn Framing, &[u8], &[&[u8]]); 29] = [
+        let cases: [(&dyn Framing, &[u8], &[&[u8]]); 32] = [
             (
                 &Ndjson,
                 b"{\"a\":1}\r\n\n   \n  {\"b\": 2}  \n\t\r\nlast",
@@ -1451,6 +1462,14 @@ mod tests {
                 b" {\"a\":\"}\"} [1,2]\n{}",
                 &[br#"{"a":"}"}"#, b"[1,2]", b"{}"],
             ),
+            // A leading UTF-8 byte-order mark is skipped like whitespace.
+            (
+                &JsonConcat,
+                b"\xEF\xBB\xBF{\"a\":1} {}",
+                &[br#"{"a":1}"#, b"{}"],
+            ),
+            (&JsonArray, b"\xEF\xBB\xBF [1]", &[b"1"]),
+            (&wrapped(), b"\xEF\xBB\xBF{\"records\":[1]}", &[b"1"]),
             (&JsonArray, b"[]", &[]),
             (&JsonArray, b"  [  ]  ", &[]),
             (&JsonArray, b"[1, 2, 3]", &[b"1", b"2", b"3"]),

@@ -78,6 +78,7 @@ impl BodySplit {
 
     /// `body`'s records.
     pub(super) fn parts<'a>(&self, body: &'a [u8]) -> BodyParts<'a> {
+        let body = crate::framing::without_bom(body);
         match self {
             Self::Single => BodyParts::Whole,
             Self::JsonArray => array_parts(body),

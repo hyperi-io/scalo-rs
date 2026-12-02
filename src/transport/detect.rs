@@ -232,6 +232,7 @@ impl Default for FormatDetector {
 /// Optimized for the common case where JSON starts with '{' at position 0.
 #[inline]
 fn detect_format_bytes(payload: &[u8]) -> Option<DetectedFormat> {
+    let payload = crate::framing::without_bom(payload);
     // Fast path: check first byte directly (common case - no leading whitespace)
     let first_byte = *payload.first()?;
 
@@ -291,10 +292,18 @@ mod tests {
 
     #[test]
     fn test_detect_json_with_whitespace() {
-        assert_eq!(
-            detect_format(b"  \n\t{\"key\": 1}"),
-            Some(DetectedFormat::Json)
-        );
+        for payload in [
+            &b"  \n\t{\"key\": 1}"[..],
+            b"\xEF\xBB\xBF{\"key\": 1}",
+            b"\xEF\xBB\xBF \n[1]",
+        ] {
+            assert_eq!(
+                detect_format(payload),
+                Some(DetectedFormat::Json),
+                "{payload:?}"
+            );
+        }
+        assert_eq!(detect_format(b"\xEF\xBB\xBF"), None, "a BOM alone");
     }
 
     #[test]

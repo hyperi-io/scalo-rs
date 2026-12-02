@@ -89,6 +89,7 @@ pub fn parse_payload(payload: &[u8], format: PayloadFormat) -> Result<sonic_rs::
             // Reject pathological nesting with a CHEAP ITERATIVE pre-scan before
             // the recursive SIMD parser runs -- a hostile deeply-nested payload
             // would otherwise exhaust the worker stack and abort the process.
+            let payload = crate::framing::without_bom(payload);
             if !crate::parse_guard::json_depth_within(payload, crate::parse_guard::MAX_PARSE_DEPTH)
             {
                 return Err(ParseError::TooDeep);
@@ -214,12 +215,17 @@ mod tests {
 
     use super::*;
 
+    /// A leading UTF-8 byte-order mark is dropped, as Windows tools write one.
     #[test]
     fn parse_valid_json() {
-        let payload = br#"{"host": "web1", "status": 200}"#;
-        let value = parse_payload(payload, PayloadFormat::Json).unwrap();
-        assert_eq!(value.get("host").and_then(|v| v.as_str()), Some("web1"));
-        assert_eq!(value.get("status").and_then(|v| v.as_u64()), Some(200));
+        for payload in [
+            &br#"{"host": "web1", "status": 200}"#[..],
+            b"\xEF\xBB\xBF{\"host\": \"web1\", \"status\": 200}",
+        ] {
+            let value = parse_payload(payload, PayloadFormat::Json).unwrap();
+            assert_eq!(value.get("host").and_then(|v| v.as_str()), Some("web1"));
+            assert_eq!(value.get("status").and_then(|v| v.as_u64()), Some(200));
+        }
     }
 
     #[test]
