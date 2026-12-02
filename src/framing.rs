@@ -1251,6 +1251,18 @@ fn skip_leading(unit: &[u8]) -> usize {
     skip_whitespace(unit, unit.len() - without_bom(unit).len())
 }
 
+/// Whether `payload` opens as a MessagePack map or array and isn't UTF-8
+/// text. A 0xDC-0xDF lead also starts a two-byte UTF-8 char, and a map or
+/// array whose next byte continues one would hold 32K or more entries, so
+/// valid UTF-8 is read as text.
+#[must_use]
+pub fn looks_like_msgpack(payload: &[u8]) -> bool {
+    payload
+        .first()
+        .is_some_and(|b| matches!(b, 0x80..=0x9f | 0xdc..=0xdf))
+        && std::str::from_utf8(payload).is_err()
+}
+
 /// What sits at `at`, for an error message.
 fn found(bytes: &[u8], at: usize) -> String {
     bytes.get(at).map_or_else(

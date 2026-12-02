@@ -335,7 +335,7 @@ impl TransportFilterEngine {
         if !self.has_dlq_filters_out() {
             return false;
         }
-        let msgpack = is_likely_msgpack(payload);
+        let msgpack = crate::framing::looks_like_msgpack(payload);
         let mut tally = Tally::default();
         let (matched, misses) = compiled::holding_misses(|| {
             if msgpack {
@@ -443,7 +443,7 @@ impl TransportFilterEngine {
 
         // MsgPack bypasses filters (SIMD extraction is JSON-only), except a CEL
         // rule under `cel_on_error: match`.
-        let matched = if is_likely_msgpack(payload) {
+        let matched = if crate::framing::looks_like_msgpack(payload) {
             count_msgpack_bypass(direction);
             unreadable_action(filters)
         } else {
@@ -556,21 +556,6 @@ fn warn_msgpack_bypass_once(direction: FilterDirection) {
              filters are JSON-only. Scrape \
              transport_filter_msgpack_bypass_total for the rate."
         );
-    }
-}
-
-/// Quick heuristic: is this payload likely MsgPack (not JSON)?
-///
-/// Checks the first byte for MsgPack markers. Same heuristic as
-/// `PayloadFormat::detect()` in `types.rs`.
-#[inline]
-fn is_likely_msgpack(payload: &[u8]) -> bool {
-    match payload.first() {
-        Some(b) => matches!(
-            b,
-            0x80..=0x8f | 0xde..=0xdf | 0x90..=0x9f | 0xdc..=0xdd
-        ),
-        None => false, // empty payload is not MsgPack
     }
 }
 
@@ -1050,13 +1035,27 @@ mod tests {
         }
     }
 
+    /// MsgPack map and array leads read as MsgPack. JSON, empty and UTF-8 text
+    /// that opens with a 0xDC-0xDF lead byte (Thaana here) read as text.
     #[test]
-    fn is_likely_msgpack_detection() {
-        assert!(is_likely_msgpack(&[0x81])); // fixmap
-        assert!(is_likely_msgpack(&[0x90])); // fixarray
-        assert!(is_likely_msgpack(&[0xde])); // map16
-        assert!(!is_likely_msgpack(b"{")); // JSON object
-        assert!(!is_likely_msgpack(b"[")); // JSON array
-        assert!(!is_likely_msgpack(b"")); // empty
+    fn looks_like_msgpack_detection() {
+        let cases: [(&[u8], bool); 9] = [
+            (&[0x81, 0xa1, b'k', 0x01], true),
+            (&[0x90], true),
+            (&[0xde, 0x00, 0x01], true),
+            (&[0xdc, 0x00, 0x02, 0x01, 0x02], true),
+            (b"{", false),
+            (b"[", false),
+            (b"", false),
+            ("\u{0780}\u{07a6} log".as_bytes(), false),
+            ("\u{07c0} text".as_bytes(), false),
+        ];
+        for (payload, msgpack) in cases {
+            assert_eq!(
+                crate::framing::looks_like_msgpack(payload),
+                msgpack,
+                "{payload:?}"
+            );
+        }
     }
 }
