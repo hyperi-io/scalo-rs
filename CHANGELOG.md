@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.65](https://github.com/hyperi-io/scalo-rs/compare/v2.14.64...v2.14.65) (2026-12-02)
+
+### Bug Fixes
+
+* **metrics:** warn when two metric names map to one series ([8ef31f1](https://github.com/hyperi-io/scalo-rs/commit/8ef31f16966ec9c4b81c1cd89aae7d23af1a4388))
+* **transport:** count dropped syslog header bytes ([417db8d](https://github.com/hyperi-io/scalo-rs/commit/417db8dd10f1cbb96cb5858f3f007ea0a135ef94))
+
 ## [2.14.64](https://github.com/hyperi-io/scalo-rs/compare/v2.14.63...v2.14.64) (2026-12-02)
 
 ### Bug Fixes
