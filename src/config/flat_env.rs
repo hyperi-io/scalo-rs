@@ -47,8 +47,8 @@ use std::str::FromStr;
 #[must_use]
 pub fn flat_env_string(prefix: &str, suffix: &str) -> Option<String> {
     let key = format!("{prefix}_{suffix}");
-    match std::env::var(&key) {
-        Ok(v) if !v.is_empty() => {
+    match crate::env::var(&key) {
+        Some(v) if !v.is_empty() => {
             tracing::debug!(env_var = %key, "flat env override applied");
             Some(v)
         }
@@ -109,8 +109,8 @@ pub fn flat_env_parsed<T: FromStr>(prefix: &str, suffix: &str) -> Option<T> {
 #[must_use]
 pub fn flat_env_string_sensitive(prefix: &str, suffix: &str) -> Option<String> {
     let key = format!("{prefix}_{suffix}");
-    match std::env::var(&key) {
-        Ok(v) if !v.is_empty() => {
+    match crate::env::var(&key) {
+        Some(v) if !v.is_empty() => {
             tracing::debug!(env_var = %key, "flat env override applied (sensitive, value masked)");
             Some(v)
         }

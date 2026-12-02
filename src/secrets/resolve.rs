@@ -183,7 +183,7 @@ pub async fn resolve_optional(spec: Option<&str>) -> Result<Option<String>, Cred
 }
 
 fn resolve_env(var_name: &str) -> Result<String, CredentialError> {
-    std::env::var(var_name).map_err(|_| CredentialError::MissingEnvVar {
+    crate::env::var(var_name).ok_or_else(|| CredentialError::MissingEnvVar {
         name: var_name.to_string(),
     })
 }

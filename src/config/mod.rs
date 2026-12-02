@@ -360,9 +360,7 @@ impl Config {
             let prefix = format!("{}_", opts.env_prefix);
             let env = Env::raw()
                 .filter_map(move |key| {
-                    if !key.starts_with(&prefix)
-                        || std::env::var_os(key.as_str()).is_some_and(|v| v.is_empty())
-                    {
+                    if !key.starts_with(&prefix) || !crate::env::non_empty_utf8(key.as_str()) {
                         return None;
                     }
                     Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
