@@ -223,25 +223,15 @@ impl MetricRegistry {
             if !inner.namespace.is_empty() {
                 descriptor.name = format!("{}_{}", inner.namespace, descriptor.name);
             }
-            match inner
+            if let Some(held) = inner
                 .descriptors
                 .iter()
                 .find(|held| held.name == descriptor.name)
             {
-                #[cfg_attr(not(feature = "logger"), allow(unused_variables))]
-                Some(held) => {
-                    #[cfg(feature = "logger")]
-                    if held.metric_type != descriptor.metric_type
-                        || held.labels != descriptor.labels
-                        || held.group != descriptor.group
-                    {
-                        tracing::debug!(
-                            metric = %descriptor.name,
-                            "metric described again with a different type, labels or group, keeping the first"
-                        );
-                    }
-                }
-                None => inner.descriptors.push(descriptor),
+                note_redescribed(held, &descriptor);
+            } else {
+                note_exposed_collision(&inner.descriptors, &descriptor);
+                inner.descriptors.push(descriptor);
             }
         }
     }
@@ -393,8 +383,70 @@ pub(crate) fn now_rfc3339() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
 }
 
+/// `name` as the Prometheus exposition writes it: every char outside
+/// `[a-zA-Z0-9_:]`, and a leading digit, becomes `_`.
+#[cfg(feature = "logger")]
+fn note_redescribed(held: &MetricDescriptor, descriptor: &MetricDescriptor) {
+    if held.metric_type != descriptor.metric_type
+        || held.labels != descriptor.labels
+        || held.group != descriptor.group
+    {
+        tracing::debug!(
+            metric = %descriptor.name,
+            "metric described again with a different type, labels or group, keeping the first"
+        );
+    }
+}
+
+#[cfg(not(feature = "logger"))]
+fn note_redescribed(_held: &MetricDescriptor, _descriptor: &MetricDescriptor) {}
+
+#[cfg(feature = "logger")]
+fn note_exposed_collision(held: &[MetricDescriptor], descriptor: &MetricDescriptor) {
+    let exposed = exposed_name(&descriptor.name);
+    if let Some(other) = held.iter().find(|h| exposed_name(&h.name) == exposed) {
+        tracing::warn!(
+            metric = %descriptor.name,
+            other = %other.name,
+            exposed = %exposed,
+            "two metric names expose as one Prometheus series; rename one"
+        );
+    }
+}
+
+#[cfg(not(feature = "logger"))]
+fn note_exposed_collision(_held: &[MetricDescriptor], _descriptor: &MetricDescriptor) {}
+
+#[cfg_attr(not(feature = "logger"), allow(dead_code))]
+fn exposed_name(name: &str) -> String {
+    name.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let ok =
+                c.is_ascii_alphabetic() || c == '_' || c == ':' || (i > 0 && c.is_ascii_digit());
+            if ok { c } else { '_' }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A dot, an accent or a leading digit exposes as `_`, so these names
+    /// share a Prometheus series with their underscore twins.
+    #[test]
+    fn exposed_name_follows_the_prometheus_rule() {
+        let cases = [
+            ("queue_depth", "queue_depth"),
+            ("queue.depth", "queue_depth"),
+            ("queue_d\u{e9}pth", "queue_d_pth"),
+            ("9lives", "_lives"),
+            ("ns:queue_depth2", "ns:queue_depth2"),
+        ];
+        for (name, exposed) in cases {
+            assert_eq!(exposed_name(name), exposed, "{name}");
+        }
+    }
     use super::*;
 
     #[test]
