@@ -923,6 +923,13 @@ mod tests {
             })
             .collect();
         assert_eq!(serde_json::Value::from(levels), fixture["levels"]);
+
+        for row in fixture["messages"].as_array().expect("message rows") {
+            let message = row["message"].as_str().expect("message");
+            let ((), lines) = json_lines(|| tracing::info!("{message}"));
+            let want = format!("\"message\":{}", row["json"].as_str().expect("json"));
+            assert!(lines[0].contains(&want), "{}: {}", row["name"], lines[0]);
+        }
     }
 
     #[test]
