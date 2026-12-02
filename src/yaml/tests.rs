@@ -271,7 +271,6 @@ fn errors_carry_origin_line_and_column_and_no_neighbour_value() {
     let shown = err.to_string();
     assert!(shown.starts_with("db.yaml: "), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
-    assert!(std::error::Error::source(&err).is_some());
 }
 
 #[test]
@@ -399,6 +398,22 @@ fn to_string_accepts_f32_rounding() {
 #[test]
 fn to_string_refuses_what_does_not_read_back() {
     assert!(to_string(&f64::NAN).is_err());
+}
+
+/// The parser's message is in `Display` once, so a printer that walks the
+/// error chain doesn't show it twice.
+#[test]
+fn an_error_states_its_cause_once() {
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code, reason = "only the error is read")]
+    struct Root {
+        sources: u8,
+    }
+    let err = config::<Root>("sorces: 1\n").unwrap_err();
+    assert!(std::error::Error::source(&err).is_none(), "{err}");
+    let text = err.to_string();
+    assert_eq!(text.matches("unknown field `sorces`").count(), 1, "{text}");
 }
 
 #[test]

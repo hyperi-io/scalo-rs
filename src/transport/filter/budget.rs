@@ -68,7 +68,7 @@ pub enum BudgetError {
     #[error("CEL filter payload is {size} bytes, exceeds budget {limit}")]
     PayloadTooLarge { size: usize, limit: usize },
     /// CEL parse failed during budget check.
-    #[error("CEL filter parse failed: {0}")]
+    #[error("CEL filter parse failed {0}")]
     Parse(String),
 }
 
@@ -81,8 +81,8 @@ pub fn check_static_budget(expression: &str, budget: &FilterBudget) -> Result<()
     // `Program::compile` parses + holds the AST. We re-parse here
     // (cheap, config-load only) rather than thread the parsed AST
     // back out of `crate::expression::compile`.
-    let program =
-        cel::Program::compile(expression).map_err(|e| BudgetError::Parse(format!("{e:?}")))?;
+    let program = cel::Program::compile(expression)
+        .map_err(|errors| BudgetError::Parse(parse_failure(&errors)))?;
 
     let mut nodes = 0usize;
     let mut max_depth = 0u8;
@@ -101,6 +101,28 @@ pub fn check_static_budget(expression: &str, budget: &FilterBudget) -> Result<()
         });
     }
     Ok(())
+}
+
+/// Each parse error on one line as `at <line>:<column>: <message>`. cel's own
+/// `Display` adds a multi-line source snippet, and its `Debug` dumps the AST.
+#[cfg(feature = "expression")]
+fn parse_failure(errors: &cel::ParseErrors) -> String {
+    errors
+        .errors
+        .iter()
+        .map(|e| {
+            let message = match (&e.source, e.msg.as_str()) {
+                (Some(source), "UNKNOWN") => source.to_string(),
+                _ => e.msg.clone(),
+            };
+            let message = message
+                .strip_prefix("Syntax error: ")
+                .unwrap_or(&message)
+                .replace("'<EOF>'", "end of input");
+            format!("at {}:{}: {message}", e.pos.0, e.pos.1)
+        })
+        .collect::<Vec<String>>()
+        .join("; ")
 }
 
 /// Payload-size guard at evaluation time.
@@ -257,5 +279,17 @@ mod tests {
         let b = FilterBudget::default();
         let err = check_static_budget("(((", &b).unwrap_err();
         assert!(matches!(err, BudgetError::Parse(_)));
+    }
+
+    /// A parse failure reads as one line with its position, never cel's Debug.
+    #[cfg(feature = "expression")]
+    #[test]
+    fn parse_failure_is_one_line_with_its_position() {
+        let b = FilterBudget::default();
+        let err = check_static_budget(r#"event.mesage.contains("DEBUG""#, &b).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "CEL filter parse failed at 1:30: missing ')' at end of input"
+        );
     }
 }
