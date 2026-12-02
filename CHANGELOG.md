@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.62](https://github.com/hyperi-io/scalo-rs/compare/v2.14.61...v2.14.62) (2026-12-02)
+
+### Bug Fixes
+
+* **deployment:** let an apt repo set env vars for its install ([a79d940](https://github.com/hyperi-io/scalo-rs/commit/a79d94015a21c19077fdf13819a5072fa76f1a79))
+* **secrets:** drop a cached secret the provider says is gone ([d0c61cb](https://github.com/hyperi-io/scalo-rs/commit/d0c61cb5093e821e4b994ba775f07d017b0bc645))
+
 ## [2.14.61](https://github.com/hyperi-io/scalo-rs/compare/v2.14.60...v2.14.61) (2026-12-01)
 
 ### Bug Fixes
