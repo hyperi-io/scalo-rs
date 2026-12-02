@@ -346,7 +346,9 @@ impl Config {
         // the spelling charts emit for secret env vars, reaches database.host.
         // An empty value counts as unset, as it does in `load_typed`.
         let mut env_text = EnvText::default();
-        if !opts.env_prefix.is_empty() {
+        if opts.env_prefix.is_empty() {
+            load::FileNote::NoEnvPrefix.log_or_hold();
+        } else {
             let prefix = format!("{}_", opts.env_prefix);
             let env = Env::raw()
                 .filter_map(move |key| {

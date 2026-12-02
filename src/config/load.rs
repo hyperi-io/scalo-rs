@@ -201,8 +201,12 @@ fn finish<T>(mut config: T, env_prefix: &str) -> Result<T, ConfigError>
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    merge_nested_env(&mut config, env_prefix)?;
-    config.apply_flat_env(env_prefix);
+    if env_prefix.is_empty() {
+        FileNote::NoEnvPrefix.log_or_hold();
+    } else {
+        merge_nested_env(&mut config, env_prefix)?;
+        config.apply_flat_env(env_prefix);
+    }
     config.normalize();
     Ok(config)
 }
@@ -273,6 +277,8 @@ pub(super) enum FileNote {
     ManagedKey { source: String, key: String },
     /// A managed value or store skipped.
     ManagedSkipped { source: String, detail: String },
+    /// The env prefix is empty, so no env var was read.
+    NoEnvPrefix,
 }
 
 impl FileNote {
@@ -305,6 +311,12 @@ impl FileNote {
             }
             Self::ManagedSkipped { source, detail } => {
                 tracing::warn!(source, "managed config skipped: {detail}");
+            }
+            Self::NoEnvPrefix => {
+                tracing::warn!(
+                    "env_prefix is empty, so no environment variable reaches the config -- \
+                     set it to the app's name"
+                );
             }
         }
     }
@@ -442,6 +454,25 @@ mod tests {
                     "an empty variable is unset"
                 );
                 assert!(app.sasl_enabled, "normalize ran last");
+            },
+        );
+    }
+
+    /// An empty prefix reads no env var, not even one starting with `_`, and
+    /// normalise still runs.
+    #[test]
+    fn an_empty_prefix_reads_no_env() {
+        let (_dir, path) = file("name: from-file\n");
+        temp_env::with_vars(
+            [
+                ("_KAFKA__USERNAME", Some("svc")),
+                ("_NAME", Some("from-env")),
+            ],
+            || {
+                let app: App = load_typed(Some(&path), "").unwrap();
+                assert_eq!(app.name, "from-file");
+                assert_eq!(app.kafka.username, "");
+                assert!(!app.sasl_enabled, "normalize ran");
             },
         );
     }
