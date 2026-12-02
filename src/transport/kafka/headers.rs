@@ -17,26 +17,74 @@
 //! one count per header, and logged once per direction. A received header whose
 //! key is not UTF-8 is skipped and counted under `reason="header_key_not_utf8"`.
 
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rdkafka::message::{Header, Headers, OwnedHeaders};
+use rdkafka::bindings::{rd_kafka_header_get_all, rd_kafka_headers_t, rd_kafka_resp_err_t};
+use rdkafka::message::{BorrowedHeaders, Header, Headers, OwnedHeaders};
 
 use crate::transport::propagation::TRACEPARENT_HEADER;
 
 /// A received header whose key is not UTF-8.
 pub(super) struct BadKey;
 
+/// Headers backed by librdkafka's header list.
+pub(super) trait NativeHeaders: Headers {
+    /// The librdkafka header list, live as long as `self`.
+    fn native(&self) -> *const rd_kafka_headers_t;
+}
+
+impl NativeHeaders for BorrowedHeaders {
+    fn native(&self) -> *const rd_kafka_headers_t {
+        // rdkafka's own as_native_ptr: a BorrowedHeaders reference is the list's address.
+        std::ptr::from_ref(self).cast()
+    }
+}
+
+impl NativeHeaders for OwnedHeaders {
+    fn native(&self) -> *const rd_kafka_headers_t {
+        self.as_borrowed().native()
+    }
+}
+
 /// Header `idx` of `headers`, `Ok(None)` past the end.
 ///
-/// rdkafka unwraps the key's UTF-8 conversion, so any producer can panic the
-/// receive with one header. That panic is caught here and read as [`BadKey`]. A
-/// `panic = "abort"` build still aborts.
-pub(super) fn header_at<H: Headers>(
+/// rdkafka's `try_get` unwraps the key's UTF-8 conversion, which a producer can
+/// make panic with one header, and a `panic = "abort"` build dies of it. This
+/// reads the key as bytes from librdkafka and returns [`BadKey`] instead.
+#[allow(
+    unsafe_code,
+    reason = "librdkafka's header accessor, read without rdkafka's UTF-8 unwrap"
+)]
+pub(super) fn header_at<H: NativeHeaders>(
     headers: &H,
     idx: usize,
 ) -> Result<Option<Header<'_, &[u8]>>, BadKey> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| headers.try_get(idx)))
-        .map_err(|_| BadKey)
+    let mut name = std::ptr::null();
+    let mut value = std::ptr::null();
+    let mut size = 0;
+    // SAFETY: `native` is the live header list `headers` borrows, and librdkafka
+    // only writes the three out-pointers.
+    let err = unsafe {
+        rd_kafka_header_get_all(
+            headers.native(),
+            idx,
+            &raw mut name,
+            &raw mut value,
+            &raw mut size,
+        )
+    };
+    if err != rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR {
+        return Ok(None);
+    }
+    // SAFETY: on success `name` is a NUL-terminated string the list owns, and
+    // `value` is null or `size` bytes the list owns, both live as long as `headers`.
+    let key = unsafe { CStr::from_ptr(name) }
+        .to_str()
+        .map_err(|_| BadKey)?;
+    let value =
+        (!value.is_null()).then(|| unsafe { std::slice::from_raw_parts(value.cast::<u8>(), size) });
+    Ok(Some(Header { key, value }))
 }
 
 /// Most headers one record carries across a hop.
@@ -176,7 +224,7 @@ struct Dropped {
 
 /// The record headers for a message's Kafka `headers`, and what was left off.
 /// A header with no value reads as empty.
-fn bounded_receive<H: Headers>(headers: &H) -> (Vec<(String, Vec<u8>)>, Dropped) {
+fn bounded_receive<H: NativeHeaders>(headers: &H) -> (Vec<(String, Vec<u8>)>, Dropped) {
     let total = headers.count();
     let mut budget = Budget::new();
     let mut out = Vec::with_capacity(total.min(MAX_HEADERS));
@@ -200,7 +248,7 @@ fn bounded_receive<H: Headers>(headers: &H) -> (Vec<(String, Vec<u8>)>, Dropped)
 
 /// The record headers for a message's Kafka `headers`, counting and logging
 /// any left off.
-pub(super) fn from_message<H: Headers>(headers: Option<&H>) -> Vec<(String, Vec<u8>)> {
+pub(super) fn from_message<H: NativeHeaders>(headers: Option<&H>) -> Vec<(String, Vec<u8>)> {
     let Some(headers) = headers else {
         return Vec::new();
     };
@@ -395,43 +443,51 @@ mod tests {
         }
     }
 
-    /// Headers whose key at `bad` panics on read, as rdkafka does for a key
-    /// that is not UTF-8.
-    struct BadKeyAt {
-        inner: OwnedHeaders,
-        bad: usize,
+    /// `headers` with a header named by `name`'s raw bytes, as a foreign
+    /// producer can write one.
+    #[allow(unsafe_code, reason = "adds a header rdkafka's API only takes as &str")]
+    fn with_raw_name(headers: OwnedHeaders, name: &[u8]) -> OwnedHeaders {
+        let list = headers.native().cast_mut();
+        let len = isize::try_from(name.len()).unwrap();
+        // SAFETY: `list` is the header list `headers` owns, and librdkafka
+        // copies `name` and the empty value before returning.
+        let err = unsafe {
+            rdkafka::bindings::rd_kafka_header_add(
+                list,
+                name.as_ptr().cast(),
+                len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(err, rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR);
+        headers
     }
 
-    impl Headers for BadKeyAt {
-        fn count(&self) -> usize {
-            self.inner.count()
-        }
-
-        fn try_get(&self, idx: usize) -> Option<Header<'_, &[u8]>> {
-            assert_ne!(idx, self.bad, "header key is not UTF-8");
-            self.inner.try_get(idx)
-        }
-    }
-
+    /// A key that is not UTF-8 (lone 0xFF, "caf" and half of a two-byte char) is skipped and
+    /// counted, with no panic, and the headers around it are kept. librdkafka
+    /// ends a name at its first NUL, so UTF-16LE "A" arrives as "A".
     #[test]
-    fn receive_skips_a_header_whose_key_panics_and_keeps_the_rest() {
-        let mut inner = OwnedHeaders::new();
-        for (name, value) in pairs(3, 1) {
-            inner = inner.insert(Header {
-                key: name.as_str(),
-                value: Some(value.as_slice()),
+    fn receive_skips_a_header_whose_key_is_not_utf8_and_keeps_the_rest() {
+        let cases: [(&[u8], usize, &[&str]); 3] = [
+            (b"\xff", 1, &["h0", "h2"]),
+            (b"caf\xc3", 1, &["h0", "h2"]),
+            (b"A\x00", 0, &["h0", "A", "h2"]),
+        ];
+        for (bad, skipped, kept) in cases {
+            let first = OwnedHeaders::new().insert(Header {
+                key: "h0",
+                value: Some(b"0".as_slice()),
             });
+            let raw = with_raw_name(first, bad).insert(Header {
+                key: "h2",
+                value: Some(b"2".as_slice()),
+            });
+            let (out, dropped) = bounded_receive(&raw);
+            assert_eq!(dropped.bad_key, skipped, "{bad:?}");
+            let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, kept, "{bad:?}");
         }
-        let (out, dropped) = bounded_receive(&BadKeyAt { inner, bad: 1 });
-        assert_eq!(
-            dropped,
-            Dropped {
-                over_cap: 0,
-                bad_key: 1
-            }
-        );
-        let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["h0", "h2"]);
     }
 
     #[test]
