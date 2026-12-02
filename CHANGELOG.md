@@ -3,6 +3,18 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.64](https://github.com/hyperi-io/scalo-rs/compare/v2.14.63...v2.14.64) (2026-12-02)
+
+### Bug Fixes
+
+* **config:** keep quoted non-ASCII env values out of figment's unescape ([53170e4](https://github.com/hyperi-io/scalo-rs/commit/53170e4fbf0f59b440fd6ba865a8d3f1674b0373))
+* **config:** read no env vars when the env prefix is empty ([438bea6](https://github.com/hyperi-io/scalo-rs/commit/438bea6b874c8528d30e2d098dd3f28107230626))
+* **config:** warn and treat non-UTF-8 env values as unset ([d9a42bc](https://github.com/hyperi-io/scalo-rs/commit/d9a42bc2373a35a41d2586ba5e4e3e0565225397))
+* handle BOMs and non-ASCII names in parsing, masking and config ([4ac0f8f](https://github.com/hyperi-io/scalo-rs/commit/4ac0f8fdfbb4741dd9288a775681cd888e79b213))
+* **logger:** escape C1 controls and line separators in JSON lines ([1b26d8c](https://github.com/hyperi-io/scalo-rs/commit/1b26d8ca6ba6abf264e8e159bcb5f3c013fff616))
+* **transport:** read Kafka header names without rdkafka's UTF-8 unwrap ([213c4c0](https://github.com/hyperi-io/scalo-rs/commit/213c4c044a865ea5c8bb248f655e7494a30c5ff3))
+* **transport:** treat valid UTF-8 as text ([a0d98f9](https://github.com/hyperi-io/scalo-rs/commit/a0d98f9e15adf0be0b5e39e0182be69513e03968))
+
 ## [2.14.63](https://github.com/hyperi-io/scalo-rs/compare/v2.14.62...v2.14.63) (2026-12-02)
 
 ### Bug Fixes
