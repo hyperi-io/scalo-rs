@@ -51,7 +51,20 @@ impl EnvText {
             env.iter()
                 .map(|(key, text)| (key.as_str().to_owned(), text)),
         );
-        figment.merge(env)
+        // figment 0.10.19 unescapes a quoted value by slicing bytes at a char
+        // count, which cuts or panics on non-ASCII before the first backslash.
+        // Those values go in as strings decoded here.
+        let unsafe_values: HashMap<String, String> = env
+            .iter()
+            .filter(|(_, text)| trips_figment_unescape(text))
+            .map(|(key, text)| (key.as_str().to_owned(), unescape(&text)))
+            .collect();
+        let skip: Vec<String> = unsafe_values.keys().cloned().collect();
+        // figment lowercases a key after its filters run, so match case-insensitively.
+        let env = env.filter(move |key| !skip.iter().any(|s| key.as_str().eq_ignore_ascii_case(s)));
+        unsafe_values
+            .into_iter()
+            .fold(figment.merge(env), |figment, pair| figment.merge(pair))
     }
 
     /// Deserialise `T` from `figment`, at `key` or the root.
@@ -114,6 +127,21 @@ impl EnvText {
 ///
 /// figment's `extract_inner` appends its key to the error's path after the
 /// path inside the key.
+/// Whether `text` is a quoted value with a non-ASCII char before its first
+/// backslash, which figment 0.10.19's unescape cuts short or panics on.
+fn trips_figment_unescape(text: &str) -> bool {
+    text.len() >= 2
+        && text.starts_with('"')
+        && text.ends_with('"')
+        && text.find('\\').is_some_and(|at| !text[..at].is_ascii())
+}
+
+/// The string a quoted env value spells, its escapes read as JSON's, or the
+/// text as set when they don't read.
+fn unescape(text: &str) -> String {
+    serde_json::from_str(text).unwrap_or_else(|_| text.to_owned())
+}
+
 fn error_path(key: Option<&str>, err: &Error) -> String {
     let outer: Vec<&str> =
         key.map_or_default(|key| key.split('.').filter(|part| !part.is_empty()).collect());

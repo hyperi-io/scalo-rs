@@ -276,8 +276,16 @@ impl Config {
         }
         if !env_prefix.is_empty() {
             probe = probe
-                .merge(Env::prefixed(&format!("{env_prefix}__")).split("__"))
-                .merge(Env::prefixed(&format!("{env_prefix}_")).split("__"));
+                .merge(
+                    Env::prefixed(&format!("{env_prefix}__"))
+                        .split("__")
+                        .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY)),
+                )
+                .merge(
+                    Env::prefixed(&format!("{env_prefix}_"))
+                        .split("__")
+                        .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY)),
+                );
         }
         let app_env: String = probe.extract_inner(crate::env::APP_ENV_KEY).ok()?;
         crate::env::non_blank(&app_env)
