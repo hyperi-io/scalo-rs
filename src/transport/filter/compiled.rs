@@ -82,7 +82,7 @@ impl CompiledFilter {
         direction: FilterDirection,
         tier_config: &TransportFilterTierConfig,
     ) -> Result<Self, String> {
-        let classification = super::classify::classify(expr)?;
+        let (classification, tier1) = super::classify::classify_compiled(expr)?;
 
         // Check tier gate
         let tier = classification.tier();
@@ -101,11 +101,10 @@ impl CompiledFilter {
         }
 
         let expression_text = expr.to_string();
-        let lowered = |allow_regex: bool| Program::compile_with(expr, &lowering(allow_regex)).ok();
         let program = match classification {
-            ClassifyResult::Tier1 => lowered(false),
+            ClassifyResult::Tier1 => tier1,
             // The Tier 3 gate already allows a regex.
-            ClassifyResult::Tier3 { .. } => lowered(true),
+            ClassifyResult::Tier3 { .. } => Program::compile_with(expr, &lowering(true)).ok(),
             ClassifyResult::Tier2 { .. } => None,
         };
         if let Some(program) = program {
