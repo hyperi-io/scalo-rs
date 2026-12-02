@@ -1,6 +1,6 @@
 # Project:   scalo
 # File:      Cargo.toml
-# Purpose:   Self-regulating runtime for data-plane services
+# Purpose:   Rust services from config file to container image
 # Language:  TOML
 #
 # License:   Apache-2.0
@@ -12,7 +12,7 @@ name = "scalo"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
-description = "The runtime layer for Rust data-plane services: config, logging, metrics, health, backpressure and transports."
+description = "scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports."
 license = "Apache-2.0"
 repository = "https://github.com/hyperi-io/scalo-rs"
 documentation = "https://docs.rs/scalo"

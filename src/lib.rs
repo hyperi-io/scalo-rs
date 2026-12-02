@@ -8,12 +8,11 @@
 
 //! # scalo
 //!
-//! Opinionated-for-scale integrated runtime of config, logging, secrets, cli and more for data plane and infrastructure services.
+//! scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
 //!
 //! Opinionated, drop-in, working out of the box. The patterns from blog posts, watercooler chats and beers with your Google mates as actual library -- not a framework you assemble from twenty crates and 8 weeks of munging.
 //!
-//! scalo is the embedded, self-regulating runtime for data-plane services:
-//! opinionated about correctness (backpressure, memory safety and the probe
+//! scalo is opinionated about correctness (backpressure, memory safety and the probe
 //! trinity on by default), unopinionated about your domain -- no web framework,
 //! no ORM, no enforced transport. Built as the foundation for PB/hr data
 //! services.
