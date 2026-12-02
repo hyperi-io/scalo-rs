@@ -18,6 +18,8 @@
     {"env": "nan", "value": "nan"},
     {"env": "2024-01-01", "value": "2024-01-01"},
     {"env": "\"quoted\"", "value": "quoted"},
+    {"env": "\"caf\u00e9\\nx\"", "value": "caf\u00e9\nx"},
+    {"env": "\"\u00e9\u00e9\\\\\"", "value": "\u00e9\u00e9\\"},
     {"env": "'abc'", "value": "'abc'"},
     {"env": "[a, b]", "value": ["a", "b"]},
     {"env": "[\"a\",\"b\"]", "value": ["a", "b"]},
