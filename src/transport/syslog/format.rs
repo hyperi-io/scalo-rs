@@ -199,12 +199,44 @@ fn header_value<'a>(record: &'a Record, name: &str) -> &'a [u8] {
 }
 
 /// Append `value` as a header field: its printable ASCII with no spaces, at
-/// most `max` of it, or `-` when that leaves nothing.
+/// most `max` of it, or `-` when that leaves nothing. Bytes left out for not
+/// being printable ASCII are counted by [`report_dropped`].
 fn write_field(value: &[u8], max: usize, out: &mut Vec<u8>) {
     let begin = out.len();
     out.extend(value.iter().copied().filter(u8::is_ascii_graphic).take(max));
     if out.len() == begin {
         out.push(b'-');
+    }
+    report_dropped(not_printable(value));
+}
+
+/// How many bytes of `value` a header field leaves out for not being
+/// printable ASCII.
+fn not_printable(value: &[u8]) -> usize {
+    value.iter().filter(|b| !b.is_ascii_graphic()).count()
+}
+
+/// Count `dropped` header bytes that weren't printable ASCII, warning the
+/// first time, so a host name losing chars shows up.
+fn report_dropped(dropped: usize) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if dropped == 0 {
+        return;
+    }
+    #[cfg(feature = "metrics")]
+    ::metrics::counter!(
+        "transport_dropped_total",
+        "transport" => "syslog",
+        "reason" => "header_not_printable_ascii"
+    )
+    .increment(dropped as u64);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            dropped,
+            "syslog: a header field held bytes that aren't printable ASCII, which RFC 5424 \
+             leaves out; counted in transport_dropped_total{{reason=\"header_not_printable_ascii\"}}, \
+             logged once"
+        );
     }
 }
 
@@ -475,6 +507,23 @@ mod tests {
     /// `hostname_header` and `msg_id_header` take HOSTNAME and MSGID from each
     /// record, sanitised as every header field is, and `-` where a record has
     /// nothing to give. Unset, a record's headers change nothing.
+    /// Bytes that aren't printable ASCII are left out of a header field and
+    /// counted: a space, a two-byte char, a CJK name and a control byte.
+    #[test]
+    fn header_fields_count_the_bytes_they_leave_out() {
+        let cases: [(&str, &str, usize); 5] = [
+            ("host-01", "host-01", 0),
+            ("my host", "myhost", 1),
+            ("m\u{fc}nchen-01", "mnchen-01", 2),
+            ("\u{6771}\u{4eac}", "-", 6),
+            ("a\tb", "ab", 1),
+        ];
+        for (value, written, dropped) in cases {
+            assert_eq!(header(value, 255), written, "{value:?}");
+            assert_eq!(not_printable(value.as_bytes()), dropped, "{value:?}");
+        }
+    }
+
     #[test]
     fn header_keys_take_hostname_and_msgid_from_each_record() {
         let per_record = |format| SyslogConfig {
