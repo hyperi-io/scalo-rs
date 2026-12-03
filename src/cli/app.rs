@@ -1452,13 +1452,13 @@ mod tests {
             let (status, body) = get(&addr, "/readyz").await;
             assert_eq!(
                 (status, body.as_str()),
-                (503, r#"{"status":"not_ready"}"#),
+                (503, "{\"status\":\"not_ready\"}\n"),
                 "the app's own check is in place before run_service starts"
             );
 
             self.listeners_bound.store(true, Ordering::Release);
             let (status, body) = get(&addr, "/readyz").await;
-            assert_eq!((status, body.as_str()), (200, r#"{"status":"ready"}"#));
+            assert_eq!((status, body.as_str()), (200, "{\"status\":\"ready\"}\n"));
 
             runtime.shutdown.cancel();
             Ok(())

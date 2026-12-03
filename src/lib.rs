@@ -226,6 +226,9 @@ pub mod auth;
 #[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub mod http_server;
 
+#[cfg(any(feature = "metrics", feature = "otel-metrics", feature = "http-server"))]
+mod probe;
+
 // Shared on-disk spool helpers (CRC framing + corrupt-cache quarantine) used by
 // both the standalone Spool and the TieredSink cold path.
 #[cfg(any(feature = "spool", feature = "tiered-sink"))]

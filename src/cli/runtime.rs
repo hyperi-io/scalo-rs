@@ -513,11 +513,14 @@ mod tests {
         let runtime = probe_runtime_at("starting-probe", &addr).await;
 
         let (status, body) = get(&addr, "/readyz").await;
-        assert_eq!((status, body.as_str()), (503, r#"{"status":"starting"}"#));
+        assert_eq!(
+            (status, body.as_str()),
+            (503, "{\"status\":\"starting\"}\n")
+        );
 
         runtime.metrics.set_service_phase(ServicePhase::Running);
         let (status, body) = get(&addr, "/readyz").await;
-        assert_eq!((status, body.as_str()), (200, r#"{"status":"ready"}"#));
+        assert_eq!((status, body.as_str()), (200, "{\"status\":\"ready\"}\n"));
 
         runtime.shutdown.cancel();
     }
