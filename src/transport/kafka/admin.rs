@@ -80,7 +80,11 @@ fn create_topic_requests<'a>(
 /// Build the admin client's config: connection and security, then the profile
 /// defaults and `librdkafka_overrides`, whose keys replace the other librdkafka
 /// name for their property.
-pub(super) fn admin_client_config(config: &KafkaConfig) -> ClientConfig {
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`super::set_tls`] refuses the client.
+pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<ClientConfig> {
     let mut client_config = ClientConfig::new();
 
     client_config.set("bootstrap.servers", config.brokers.join(","));
@@ -98,7 +102,7 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> ClientConfig {
         client_config.set("sasl.password", password.expose());
     }
 
-    super::set_tls(&mut client_config, config);
+    super::set_tls(&mut client_config, config)?;
 
     // Profile defaults and user overrides.
     let rdkafka_config = config.build_librdkafka_config();
@@ -107,7 +111,7 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> ClientConfig {
     // sit on the client's queue for the life of the process.
     client_config.set("statistics.interval.ms", "0");
     super::set_default_ca(&mut client_config);
-    client_config
+    Ok(client_config)
 }
 
 /// Role naming the admin's offset-query consumer in its derived group id.
@@ -155,7 +159,7 @@ impl KafkaAdmin {
     /// threads.
     pub fn new(config: &KafkaConfig) -> TransportResult<Self> {
         let config = &super::checked_config(config)?;
-        let client_config = admin_client_config(config);
+        let client_config = admin_client_config(config)?;
 
         let admin: AdminClient<DefaultClientContext> = client_config
             .create()
@@ -688,7 +692,7 @@ mod tests {
                     .librdkafka_overrides
                     .insert("statistics.interval.ms".to_string(), ms.to_string());
             }
-            let admin = admin_client_config(&config);
+            let admin = admin_client_config(&config).unwrap();
             let consumer = offset_query_consumer_config(&admin, &config);
             for (handle, client) in [("admin client", &admin), ("offset consumer", &consumer)] {
                 assert_eq!(
@@ -814,7 +818,7 @@ mod tests {
             .librdkafka_overrides
             .insert("fetch.message.max.bytes".to_string(), "2097152".to_string());
 
-        let admin = admin_client_config(&config);
+        let admin = admin_client_config(&config).unwrap();
         assert_eq!(admin.get("sasl.mechanism"), None);
         assert_eq!(
             super::super::librdkafka_resolves(&admin, "sasl.mechanisms"),

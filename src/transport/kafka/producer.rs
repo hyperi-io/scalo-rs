@@ -111,7 +111,11 @@ impl ProducerProfile {
 }
 
 /// The librdkafka config `KafkaProducer::new` builds a producer from.
-fn client_config(config: &KafkaConfig, profile: ProducerProfile) -> ClientConfig {
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`super::producer_client_config`] refuses the client.
+fn client_config(config: &KafkaConfig, profile: ProducerProfile) -> TransportResult<ClientConfig> {
     super::producer_client_config(config, profile.settings())
 }
 
@@ -283,7 +287,7 @@ impl KafkaProducer {
         profile: ProducerProfile,
         context: ProducerContext,
     ) -> TransportResult<Self> {
-        let client_config = client_config(&super::checked_config(config)?, profile);
+        let client_config = client_config(&super::checked_config(config)?, profile)?;
         #[cfg(feature = "dlq-kafka")]
         let message_max_bytes = client_config
             .get("message.max.bytes")
@@ -648,7 +652,7 @@ mod tests {
     #[test]
     fn every_profile_defaults_to_zstd_at_level_3() {
         for profile in PROFILES {
-            let built = client_config(&KafkaConfig::default(), profile);
+            let built = client_config(&KafkaConfig::default(), profile).unwrap();
             assert_eq!(built.get("compression.type"), Some("zstd"), "{profile}");
             assert_eq!(built.get("compression.level"), Some("3"), "{profile}");
             assert_eq!(
@@ -673,7 +677,7 @@ mod tests {
             .librdkafka_overrides
             .insert("compression.type".to_string(), "lz4".to_string());
         for profile in PROFILES {
-            let built = client_config(&config, profile);
+            let built = client_config(&config, profile).unwrap();
             assert_eq!(built.get("compression.type"), Some("lz4"), "{profile}");
             assert_eq!(built.get("compression.level"), None, "{profile}");
             assert_eq!(
@@ -694,7 +698,7 @@ mod tests {
             .librdkafka_overrides
             .insert("request.required.acks".to_string(), "0".to_string());
         for profile in PROFILES {
-            let built = client_config(&config, profile);
+            let built = client_config(&config, profile).unwrap();
             assert_eq!(built.get("acks"), None, "{profile}");
             assert_eq!(
                 super::super::librdkafka_resolves(&built, "request.required.acks"),
@@ -712,7 +716,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("linger.ms".to_string(), "250".to_string());
-        let built = client_config(&config, ProducerProfile::HighThroughput);
+        let built = client_config(&config, ProducerProfile::HighThroughput).unwrap();
         assert_eq!(built.get("linger.ms"), Some("250"));
     }
 

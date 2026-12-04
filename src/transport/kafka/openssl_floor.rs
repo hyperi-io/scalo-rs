@@ -18,12 +18,17 @@
 //! and leaves an operator's file alone. With `OPENSSL_CONF` unset the floor
 //! is not set: the deployment sets the variable, or a binary calls
 //! [`set_openssl_conf`] first thing in `main`.
+//!
+//! The floor fails closed: every Kafka TLS client is refused when scalo owns
+//! the file but cannot write it, and so is a later client needing a higher
+//! `MinProtocol` or other TLS 1.3 `Ciphersuites` than the file written.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::crypto::CryptoProfile;
+use crate::crypto::{CryptoProfile, OpenSslLists};
 use crate::tls_config::TlsFailure;
+use crate::transport::error::{TransportError, TransportResult};
 
 /// The first line of every file scalo writes, which marks it as scalo's.
 const FIRST_LINE: &str =
@@ -38,14 +43,16 @@ enum Held {
     Operator(PathBuf),
     /// `OPENSSL_CONF` is unset, so OpenSSL keeps its own floor.
     Unset,
-    /// The file could not be written.
+    /// The file is scalo's but could not be written: its path and the OS error.
     Failed(String),
 }
 
-/// The profile and TLS 1.2 setting the process's Kafka clients run on.
+/// The profile and TLS 1.2 setting the process's Kafka clients run on, and
+/// what the first of them found.
 struct Floor {
     profile: CryptoProfile,
     tls12: bool,
+    held: Held,
 }
 
 static FLOOR: OnceLock<Floor> = OnceLock::new();
@@ -113,41 +120,117 @@ fn is_ours(path: &Path) -> bool {
     }
 }
 
-/// Set the floor for `profile` before the first Kafka TLS client, and warn
-/// when it cannot be set or differs from the one already set.
-pub(super) fn apply(profile: CryptoProfile, tls12: bool) {
-    let floor = FLOOR.get_or_init(|| {
-        let held = match std::env::var_os("OPENSSL_CONF").map(PathBuf::from) {
-            None => Held::Unset,
-            Some(path) if !is_ours(&path) => Held::Operator(path),
-            Some(path) => {
-                let min = profile.openssl_lists(tls12).min_protocol;
-                match write_whole(&path, &config_text(profile, tls12)) {
-                    Ok(()) => Held::Written(min),
-                    Err(e) => Held::Failed(format!("{}: {e}", path.display())),
-                }
+/// Set the floor for `profile` before the first Kafka TLS client, and admit
+/// each client on it.
+///
+/// # Errors
+///
+/// `TransportError::Config` when scalo owns the file `OPENSSL_CONF` names but
+/// could not write it, for every client in the process, or when this client
+/// needs more of the floor than the file written: see [`needs_more`].
+pub(super) fn apply(profile: CryptoProfile, tls12: bool) -> TransportResult<()> {
+    FLOOR
+        .get_or_init(|| {
+            first(
+                profile,
+                tls12,
+                std::env::var_os("OPENSSL_CONF").map(PathBuf::from),
+            )
+        })
+        .admit(profile, tls12)
+}
+
+/// Set the floor for the process's first Kafka TLS client, with
+/// `OPENSSL_CONF` naming `conf`.
+fn first(profile: CryptoProfile, tls12: bool, conf: Option<PathBuf>) -> Floor {
+    let held = match conf {
+        None => Held::Unset,
+        Some(path) if !is_ours(&path) => Held::Operator(path),
+        Some(path) => {
+            let min = profile.openssl_lists(tls12).min_protocol;
+            match write_whole(&path, &config_text(profile, tls12)) {
+                Ok(()) => Held::Written(min),
+                Err(e) => Held::Failed(format!("{}: {e}", path.display())),
             }
-        };
-        report(profile, tls12, &held);
-        if tls12 {
-            tracing::warn!(
-                profile = profile.as_str(),
-                "kafka: TLS 1.2 is allowed, and librdkafka does not report the version a \
-                 broker agrees, so Kafka's TLS 1.2 handshakes are not logged or counted in \
-                 tls_tls12_handshakes_total"
-            );
         }
-        Floor { profile, tls12 }
-    });
-    if (floor.profile, floor.tls12) != (profile, tls12) {
+    };
+    report(profile, tls12, &held);
+    if tls12 && !matches!(held, Held::Failed(_)) {
+        tracing::warn!(
+            profile = profile.as_str(),
+            "kafka: TLS 1.2 is allowed, and librdkafka does not report the version a \
+             broker agrees, so Kafka's TLS 1.2 handshakes are not logged or counted in \
+             tls_tls12_handshakes_total"
+        );
+    }
+    Floor {
+        profile,
+        tls12,
+        held,
+    }
+}
+
+/// OpenSSL's `MinProtocol` values a profile sets, lowest first.
+const MIN_PROTOCOLS: [&str; 2] = ["TLSv1.2", "TLSv1.3"];
+
+/// Whether a client on `client` needs more than the floor file `written`
+/// gives it: a higher `MinProtocol`, or other TLS 1.3 `Ciphersuites`. Groups
+/// and signature algorithms don't count, because the cnsa2 profiles set
+/// theirs on each client through `ssl.curves.list` and `ssl.sigalgs.list`.
+fn needs_more(client: OpenSslLists, written: OpenSslLists) -> bool {
+    let rank = |min: &str| MIN_PROTOCOLS.iter().position(|p| *p == min);
+    rank(client.min_protocol) > rank(written.min_protocol)
+        || client.tls13_ciphersuites != written.tls13_ciphersuites
+}
+
+impl Floor {
+    /// Admit a Kafka TLS client on `profile`, warning when it keeps a floor
+    /// other than its own.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` when the file could not be written, or the
+    /// client needs more than the file written: see [`needs_more`].
+    fn admit(&self, profile: CryptoProfile, tls12: bool) -> TransportResult<()> {
+        if let Held::Failed(why) = &self.held {
+            return Err(TransportError::Config(format!(
+                "kafka: OPENSSL_CONF names a TLS floor file scalo could not write ({why}), so \
+                 librdkafka's OpenSSL would run without profile {}'s floor: point OPENSSL_CONF \
+                 at a writable path",
+                self.profile
+            )));
+        }
+        if (self.profile, self.tls12) == (profile, tls12) {
+            return Ok(());
+        }
+        let (client, written) = (
+            profile.openssl_lists(tls12),
+            self.profile.openssl_lists(self.tls12),
+        );
+        if matches!(self.held, Held::Written(_)) && needs_more(client, written) {
+            return Err(TransportError::Config(format!(
+                "kafka: profile {profile} with allow_tls12={tls12} needs MinProtocol {} and TLS \
+                 1.3 Ciphersuites {}, and OpenSSL keeps the floor file the process's first Kafka \
+                 TLS client wrote, for profile {} with allow_tls12={}: MinProtocol {} and \
+                 Ciphersuites {}. Run every Kafka TLS client in the process on one MinProtocol \
+                 and one set of TLS 1.3 suites",
+                client.min_protocol,
+                client.tls13_ciphersuites,
+                self.profile,
+                self.tls12,
+                written.min_protocol,
+                written.tls13_ciphersuites,
+            )));
+        }
         tracing::warn!(
             profile = profile.as_str(),
             allow_tls12 = tls12,
-            first_profile = floor.profile.as_str(),
-            first_allow_tls12 = floor.tls12,
+            first_profile = self.profile.as_str(),
+            first_allow_tls12 = self.tls12,
             "kafka: OpenSSL takes one TLS floor per process, so this client keeps the first \
              Kafka client's"
         );
+        Ok(())
     }
 }
 
@@ -176,23 +259,8 @@ fn report(profile: CryptoProfile, tls12: bool, held: &Held) {
                 );
             }
         }
-        Held::Failed(why) => {
-            if let Some(gaps) = unenforced(profile, tls12) {
-                tracing::warn!(
-                    error = %why,
-                    profile = profile.as_str(),
-                    "kafka: the OpenSSL TLS floor file could not be written, so librdkafka's \
-                     OpenSSL also takes {gaps}"
-                );
-            } else {
-                tracing::warn!(
-                    error = %why,
-                    profile = profile.as_str(),
-                    "kafka: the OpenSSL TLS floor file could not be written, so TLS 1.3 \
-                     suites run in OpenSSL's order"
-                );
-            }
-        }
+        // Every client gets this as its error, logged where the caller handles it.
+        Held::Failed(_) => {}
     }
 }
 
@@ -550,6 +618,126 @@ mod tests {
                 .unwrap()
                 .ends_with("Groups = MLKEM1024\nSignatureAlgorithms = mldsa87\n")
         );
+    }
+
+    /// Each floor a Kafka client can ask, in config's names.
+    const FLOORS: [(CryptoProfile, bool); 4] = [
+        (CryptoProfile::Standard, true),
+        (CryptoProfile::Standard, false),
+        (CryptoProfile::Cnsa2, false),
+        (CryptoProfile::Cnsa2Strict, false),
+    ];
+
+    /// A file scalo owns but can't write refuses every Kafka TLS client,
+    /// naming the path and the OS error, whatever floor each asks.
+    #[test]
+    fn an_unwritable_floor_file_refuses_every_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("no-such-dir").join("floor.cnf");
+        assert!(is_ours(&path), "a missing file is scalo's to write");
+        for (first_profile, first_tls12) in FLOORS {
+            let floor = first(first_profile, first_tls12, Some(path.clone()));
+            assert!(
+                matches!(&floor.held, Held::Failed(why) if why.starts_with(&*path.to_string_lossy())),
+                "{first_profile}: {:?}",
+                floor.held
+            );
+            for (profile, tls12) in FLOORS {
+                let refusal =
+                    super::super::client_gate::config_refusal(floor.admit(profile, tls12))
+                        .unwrap_or_else(|| {
+                            panic!("{first_profile} then {profile} allow_tls12={tls12} admitted")
+                        });
+                assert!(
+                    refusal.contains(&*path.to_string_lossy())
+                        && refusal.contains("os error")
+                        && refusal.contains(&format!("profile {first_profile}'s floor")),
+                    "{refusal}"
+                );
+            }
+        }
+    }
+
+    /// Only a higher `MinProtocol` or other TLS 1.3 suites need more than the
+    /// written file: groups and signature algorithms don't count.
+    #[test]
+    fn a_client_needs_more_only_for_a_higher_min_protocol_or_other_suites() {
+        let standard = |tls12| CryptoProfile::Standard.openssl_lists(tls12);
+        let strict = CryptoProfile::Cnsa2Strict.openssl_lists(false);
+        let chacha = OpenSslLists {
+            tls13_ciphersuites: "TLS_CHACHA20_POLY1305_SHA256",
+            ..standard(false)
+        };
+        // (case, client, written, needs more)
+        let cases = [
+            ("equal", standard(false), standard(false), false),
+            ("TLS 1.3 over 1.2", standard(false), standard(true), true),
+            ("TLS 1.2 under 1.3", standard(true), standard(false), false),
+            ("other groups and sigalgs", strict, standard(false), false),
+            ("other TLS 1.3 suites", chacha, standard(false), true),
+            ("other suites, lower floor", chacha, strict, true),
+        ];
+        for (case, client, written, more) in cases {
+            assert_eq!(needs_more(client, written), more, "{case}");
+        }
+    }
+
+    /// Once scalo has written the floor, a later client needing a higher
+    /// `MinProtocol` is refused, naming both, and any other keeps the floor:
+    /// cnsa2's groups and signature algorithms go on each client. With the
+    /// floor left to OpenSSL or the operator, none is refused.
+    #[test]
+    fn a_higher_later_floor_is_refused_once_written() {
+        use CryptoProfile::{Cnsa2, Cnsa2Strict, Standard};
+
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("theirs.cnf");
+        std::fs::write(&theirs, "openssl_conf = site\n").unwrap();
+        // (first, later, refused once written)
+        let cases = [
+            ((Standard, true), (Standard, true), false),
+            ((Standard, true), (Standard, false), true),
+            ((Standard, false), (Standard, true), false),
+            ((Standard, true), (Cnsa2, false), true),
+            ((Standard, true), (Cnsa2Strict, false), true),
+            ((Standard, false), (Cnsa2, false), false),
+            ((Standard, false), (Cnsa2Strict, false), false),
+            ((Cnsa2, false), (Cnsa2Strict, false), false),
+            ((Cnsa2, false), (Cnsa2, false), false),
+            ((Cnsa2, false), (Standard, false), false),
+            ((Cnsa2Strict, false), (Cnsa2, false), false),
+            ((Cnsa2Strict, false), (Standard, true), false),
+        ];
+        for (n, ((first_profile, first_tls12), (profile, tls12), refused)) in
+            cases.into_iter().enumerate()
+        {
+            let case = format!(
+                "{first_profile} allow_tls12={first_tls12} then {profile} allow_tls12={tls12}"
+            );
+            let ours = dir.path().join(format!("floor-{n}.cnf"));
+            let written = first(first_profile, first_tls12, Some(ours));
+            assert!(matches!(written.held, Held::Written(_)), "{case}");
+            let refusal = super::super::client_gate::config_refusal(written.admit(profile, tls12));
+            assert_eq!(refusal.is_some(), refused, "{case}: {refusal:?}");
+            if let Some(refusal) = refusal {
+                assert!(
+                    refusal.contains(&format!("profile {profile} with allow_tls12={tls12}"))
+                        && refusal.contains(&format!(
+                            "profile {first_profile} with allow_tls12={first_tls12}"
+                        ))
+                        && refusal.contains("needs MinProtocol TLSv1.3")
+                        && refusal.contains(": MinProtocol TLSv1.2"),
+                    "{case}: {refusal}"
+                );
+            }
+            for (held, conf) in [("unset", None), ("the operator's", Some(theirs.clone()))] {
+                let left = first(first_profile, first_tls12, conf);
+                assert!(
+                    left.admit(profile, tls12).is_ok(),
+                    "{case}, with OPENSSL_CONF {held}"
+                );
+            }
+        }
     }
 
     /// librdkafka's text for a peer with no version the floor allows maps to
