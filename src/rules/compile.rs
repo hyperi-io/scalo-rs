@@ -84,11 +84,11 @@ impl EqualsRun {
     pub(crate) fn rows(&self, found: &Lookup<'_>) -> &[usize] {
         let value = match found {
             Lookup::Number(text) => grippo::json::Scalar::Number(text),
-            Lookup::Text(text) => grippo::json::Scalar::String(text),
+            Lookup::Text(text) => grippo::json::Scalar::Str(text),
             _ => return &[],
         };
         let mut rows: &[usize] = &[];
-        self.index.rows_with(0, value, |run| rows = run);
+        self.index.rows_for(0, value, |run| rows = run);
         rows
     }
 }
@@ -154,7 +154,7 @@ pub(crate) enum Condition {
     Always,
     Native(Matcher),
     /// A `when` grippo lowers, read from the record's JSON.
-    Lowered(grippo::expr::Program),
+    Lowered(Box<grippo::expr::Program>),
     /// A `when` grippo refuses, run on the CEL interpreter.
     Cel(cel::Program),
 }
@@ -586,7 +586,7 @@ impl<'o> Builder<'o> {
         lowering.allow_regex = self.options.profile.allow_regex;
         lowering.missing_parent_false = true;
         if let Ok(program) = grippo::expr::Program::compile_with(when, &lowering) {
-            return Some(Condition::Lowered(program));
+            return Some(Condition::Lowered(Box::new(program)));
         }
         match crate::expression::evaluator::compile_diagnosed(when, &self.options.profile) {
             Ok(program) => {

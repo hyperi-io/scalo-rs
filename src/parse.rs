@@ -18,9 +18,9 @@
 //!
 //! use scalo::parse::{
 //!     FieldSink, FieldValue, Fields, Hint, PARSERS, ParseError, ParsePlan, Parsed, Parser,
-//!     ResolveError,
+//!     ResolveError, Tier,
 //! };
-//! use scalo::strmatch::{MatcherTier, Signature};
+//! use scalo::strmatch::Signature;
 //!
 //! /// `tag:<value>` as a `tag` field.
 //! struct Tag(Signature);
@@ -29,8 +29,8 @@
 //!     fn name(&self) -> &str {
 //!         "tag"
 //!     }
-//!     fn tier(&self) -> MatcherTier {
-//!         MatcherTier::Literal
+//!     fn tier(&self) -> Tier {
+//!         Tier::Literal
 //!     }
 //!     fn signature(&self) -> &Signature {
 //!         &self.0
@@ -55,7 +55,7 @@
 //! PARSERS.register("tag", Arc::new(make))?;
 //!
 //! // `chain: auto` picks `tag` by its signature.
-//! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::chain("auto")?, &PARSERS)?;
+//! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::from_chain("auto")?, &PARSERS)?;
 //! let mut out = Fields::new();
 //! plan.parse(b"tag:web", &mut plan.source_state(), &mut out);
 //! assert_eq!(out.get("tag").map(|v| &*v.bytes), Some(&b"web"[..]));
@@ -170,7 +170,7 @@ impl Resolve for Registry<ParserConstructor> {
 mod tests {
     use super::*;
 
-    use crate::strmatch::{MatcherTier, Signature};
+    use crate::strmatch::Signature;
 
     /// Writes the input after `<name>:` as `body`.
     struct Probe {
@@ -182,8 +182,8 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
-        fn tier(&self) -> MatcherTier {
-            MatcherTier::Literal
+        fn tier(&self) -> Tier {
+            Tier::Literal
         }
         fn signature(&self) -> &Signature {
             &self.signature
@@ -297,22 +297,22 @@ mod tests {
     #[test]
     fn a_plan_compiles_over_the_registry_by_name_and_by_detection() {
         let registry = registry();
-        let chain = |text: &str| ParseConfig::chain(text).unwrap();
+        let chain = |text: &str| ParseConfig::from_chain(text).unwrap();
         // (config, input, status, body)
-        let cases: [(ParseConfig, &[u8], Status, Option<&[u8]>); 3] = [
+        let cases: [(ParseConfig, &[u8], ParseStatus, Option<&[u8]>); 3] = [
             (
                 chain("probe:fw"),
                 b"probe:fw:deny",
-                Status::Parsed,
+                ParseStatus::Parsed,
                 Some(b"deny"),
             ),
             (
                 chain("auto"),
                 b"probe:allow",
-                Status::Parsed,
+                ParseStatus::Parsed,
                 Some(b"allow"),
             ),
-            (chain("auto"), b"nothing here", Status::Fallback, None),
+            (chain("auto"), b"nothing here", ParseStatus::Fallback, None),
         ];
         for (config, input, status, body) in cases {
             let plan = ParsePlan::compile(&config, &registry).unwrap();
@@ -352,7 +352,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let with = |edit: fn(&mut ParseConfig)| {
-            let mut config = ParseConfig::chain("syslog").unwrap();
+            let mut config = ParseConfig::from_chain("syslog").unwrap();
             edit(&mut config);
             config
         };
@@ -362,7 +362,7 @@ mod tests {
                 "chain",
                 "chain: syslog > auto",
                 "syslog > auto",
-                ParseConfig::chain("syslog > auto").unwrap(),
+                ParseConfig::from_chain("syslog > auto").unwrap(),
             ),
             ("max_depth", "max_depth: 7", "7", with(|c| c.max_depth = 7)),
             (

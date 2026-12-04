@@ -280,7 +280,7 @@ fn context_roots(fields: Vec<String>) -> Result<(Vec<String>, grippo::json::Path
     }
     let paths = roots
         .iter()
-        .map(|root| grippo::json::Path::from_keys([root.as_str()]))
+        .map(|root| grippo::path::Path::from_keys([root.as_str()]))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("filter field: {e}"))?;
     Ok((roots, grippo::json::Paths::new(paths)))
@@ -394,7 +394,7 @@ fn evaluate_cel(
     }
 
     let extracted: Vec<(&String, serde_json::Value)> = SLOTS.with_borrow_mut(|slots| {
-        let values = paths.read(payload, slots);
+        let values = paths.read_with(payload, slots);
         fields
             .iter()
             .zip(values.iter())

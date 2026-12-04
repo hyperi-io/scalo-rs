@@ -646,37 +646,16 @@ impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
         let field = &self.pass.set.targets[other].field;
         match self.pass.record.unassigned_target(field) {
             Lookup::Text(text) => Some(cel::Value::String(Arc::new(text.into_owned()))),
-            Lookup::Number(text) => Some(match typed_number(&text) {
-                Typed::Int(n) => cel::Value::Int(n),
-                Typed::Uint(n) => cel::Value::UInt(n),
-                Typed::Double(n) => cel::Value::Float(n),
+            Lookup::Number(text) => Some(match NumberReading::Cel.read(&text) {
+                Some(Number::Int(n)) => cel::Value::Int(n),
+                Some(Number::UInt(n)) => cel::Value::UInt(n),
+                Some(Number::Float(n)) => cel::Value::Float(n),
                 _ => cel::Value::String(Arc::new(text.into_owned())),
             }),
             Lookup::Null => Some(cel::Value::Null),
             Lookup::Composite => self.root(name),
             Lookup::Missing => None,
         }
-    }
-}
-
-/// A number's text typed as a cel context built from JSON types it: an int
-/// when it fits `i64`, then a uint, then a double.
-fn typed_number(text: &str) -> Typed<'static> {
-    text.parse::<i64>()
-        .map(Typed::Int)
-        .or_else(|_| text.parse::<u64>().map(Typed::Uint))
-        .or_else(|_| text.parse::<f64>().map(Typed::Double))
-        .unwrap_or(Typed::Null)
-}
-
-/// A number's text typed without rounding: an int when it fits `i64`, then a
-/// uint, then a double, else the text as written.
-fn typed_number_exact(text: &str) -> Typed<'_> {
-    match NumberReading::Exact.read(text) {
-        Some(Number::Int(n)) => Typed::Int(n),
-        Some(Number::UInt(n)) => Typed::Uint(n),
-        Some(Number::Float(n)) => Typed::Double(n),
-        _ => Typed::Str(Cow::Borrowed(text)),
     }
 }
 
@@ -726,11 +705,12 @@ impl<'r> Record<'r> for Overlay<'r> {
         }
     }
 
+    /// A target's number is typed as the record's JSON types the same text.
     fn typed(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
         match at {
             At::Json(raw) => self.json.typed(raw),
+            At::Target(Lookup::Number(text)) => self.json.typed(text.as_ref()),
             At::Target(Lookup::Text(text)) => Ok(Typed::Str(Cow::Borrowed(text))),
-            At::Target(Lookup::Number(text)) => Ok(typed_number(text)),
             At::Target(_) => Ok(Typed::Null),
         }
     }
@@ -738,7 +718,7 @@ impl<'r> Record<'r> for Overlay<'r> {
     fn typed_exact(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
         match at {
             At::Json(raw) => self.json.typed_exact(raw),
-            At::Target(Lookup::Number(text)) => Ok(typed_number_exact(text)),
+            At::Target(Lookup::Number(text)) => self.json.typed_exact(text.as_ref()),
             At::Target(_) => self.typed(at),
         }
     }
@@ -778,5 +758,42 @@ fn test_holds(check: &Test, found: &Lookup<'_>) -> bool {
             (*min..=*max).contains(&len)
         }
         Test::Regex(matcher) => matcher.is_match(text.as_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A target's number types as the same text does in the record's JSON,
+    /// which is how a lowered `when` reads it in scalo-py too.
+    #[test]
+    fn a_target_number_types_as_the_record_json_does() {
+        // (number text, how both read it)
+        let cases: [(&str, Result<Typed<'_>, Miss>); 7] = [
+            ("-7", Ok(Typed::Int(-7))),
+            ("18446744073709551615", Ok(Typed::Uint(u64::MAX))),
+            (
+                "18446744073709551616",
+                Ok(Typed::Double(18_446_744_073_709_551_616.0)),
+            ),
+            ("1.5", Ok(Typed::Double(1.5))),
+            ("-0.0", Ok(Typed::Double(-0.0))),
+            ("-0", Ok(Typed::Double(-0.0))),
+            ("1e400", Err(Miss::Malformed)),
+        ];
+        for (text, want) in cases {
+            let record = format!("{{\"t\":{text}}}");
+            let json = Json::new(record.as_bytes());
+            let from_record = json.find(&["t"]).and_then(|at| json.typed(at));
+            let targets = [Some(("t", Lookup::Number(Cow::Borrowed(text))))];
+            let overlay = Overlay {
+                json: Json::new(b"{}"),
+                targets: &targets,
+            };
+            let from_target = overlay.find(&["t"]).and_then(|at| overlay.typed(at));
+            assert_eq!(from_target, from_record, "{text}");
+            assert_eq!(from_target, want, "{text}");
+        }
     }
 }

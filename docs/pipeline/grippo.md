@@ -6,10 +6,11 @@ Each `grippo-<name>` feature turns on grippo's feature of that name and the re-e
 
 | scalo feature | grippo feature | Adds |
 | --- | --- | --- |
-| `grippo-json-paths` | `json-paths` | `grippo::json::{Paths, Slots, LiteralIndex}`: many field paths read from raw JSON in one pass |
-| `grippo-json-keys` | `json-keys` | top-level keys found, stripped and set on raw JSON bytes |
+| `grippo-json` | `json` | `grippo::json`: many field paths read from raw JSON in one pass (`Paths`, `Slots`, `LiteralIndex`), top-level keys found, stripped and set on raw bytes, and the nesting-depth check |
+| `grippo-compare-number` | `compare-number` | `json::Compare::Number`: a literal row compared as a number. Pulls `serde_json` |
 | `grippo-record` | `record` | `grippo::record`: a record read by field path |
 | `grippo-expr` | `expr` | `grippo::expr::Program`: a CEL filter lowered to native tests |
+| `grippo-field` | `field` | `grippo::field`: the grok field scanners and their checks, with no parser |
 | `grippo-time` | `time` | `grippo::time`: timestamp text in Java and strftime formats |
 | `grippo-time-tz` | `time-tz` | named time zones for `time` |
 | `grippo-convert` | `convert` | field text to an integer, float, boolean or IP address |
@@ -17,19 +18,21 @@ Each `grippo-<name>` feature turns on grippo's feature of that name and the re-e
 | `grippo-domain` | `domain` | registered domain by the public suffix list |
 | `grippo-ua` | `ua` | user agent, OS and device from a rule table |
 | `grippo-xml` | `xml` | XML documents to records |
-| `grippo-parse-grok` | `parse-grok` | grok patterns |
-| `grippo-strmatch-backtracking` | `strmatch-backtracking` | lookaround and backreferences in `strmatch`, on a backtracking engine |
-| `grippo-parse-backtracking` | `parse-backtracking` | the same for grok and dissect patterns |
-| `grippo-parse-syslog` | `parse-syslog` | the syslog parser and its facility and severity tables |
-| `grippo-parse-kv` | `parse-kv` | the key=value parser |
-| `grippo-parse-csv` | `parse-csv` | the CSV parser |
-| `grippo-framing` | `framing` | `grippo::parse::StreamFramer`: records split from a byte stream (LF, octet-counted, NUL for GELF, JSON values, a streaming JSON array), each cut record held up to a cap |
+| `grippo-glob` | `glob` | `grippo::strmatch::{GlobMatcher, GlobBuilder}`: shell globs |
+| `grippo-grok` | `grok` | grok patterns |
+| `grippo-backtracking` | `backtracking` | lookaround and backreferences in `strmatch` and grok, on a backtracking engine |
+| `grippo-format-syslog` | `format-syslog` | the syslog parser and its facility and severity tables |
+| `grippo-format-kv` | `format-kv` | the key=value parser |
+| `grippo-format-csv` | `format-csv` | the CSV parser |
+| `grippo-format-w3c` | `format-w3c` | the W3C extended log parser |
+| `grippo-format-dissect` | `format-dissect` | the dissect parser |
+| `grippo-decode-text` | `decode-text` | `grippo::decode` and `grippo::charset::Transcoder`: UTF-16 and the WHATWG code pages read to UTF-8, and a stream in one of them decoded before it is split |
+| `grippo-framing` | `framing` | `grippo::framing`: records split from a byte stream (LF, octet-counted, NUL for GELF, JSON values, a streaming JSON array), each cut record held up to a cap |
 | `grippo-scrub` | `scrub` | `grippo::scrub::Scrubber`: secret, field and text masking |
-| `grippo-scrub-json` | `scrub-json` | `Scrubber::scrub_value` over a JSON value |
-| `grippo-decode-text` | `decode-text` | `grippo::charset::Transcoder`: UTF-16 and the WHATWG code pages read to UTF-8, and a stream in one of them decoded before it is split |
+| `grippo-scrub-json` | `scrub-json` | `Scrubber::scrub_value_with` over a JSON value |
 
 ```toml
-scalo = { version = "2.14", features = ["grippo-json-paths", "grippo-time"] }
+scalo = { version = "2.14", features = ["grippo-json", "grippo-time"] }
 ```
 
 ```rust

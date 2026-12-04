@@ -13,7 +13,8 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use grippo::json::{Kind, Path, Paths, Slot, Slots};
+use grippo::json::{Kind, Paths, Slot, Slots};
+use grippo::path::Path;
 
 /// A dotted field path, split once when the rule set compiles.
 #[derive(Debug, Clone)]
@@ -179,7 +180,7 @@ impl FieldSource for JsonPayload<'_> {
     fn lookup(&self, path: &FieldPath) -> Lookup<'_> {
         let slot = SLOTS.with_borrow_mut(|slots| {
             path.read
-                .read(self.bytes, slots)
+                .read_with(self.bytes, slots)
                 .get(0)
                 .unwrap_or(Slot::Malformed)
         });

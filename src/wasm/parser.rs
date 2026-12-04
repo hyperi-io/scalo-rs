@@ -19,7 +19,8 @@ use wasmtime::Store;
 use super::host::{HostCtx, LimitHit};
 use super::plugin::{CallError, Instance, Plugin, World};
 use crate::parse::{FieldSink, FieldValue, Hint, ParseError, Parsed, Parser};
-use crate::strmatch::{MatcherTier, Signature};
+use crate::strmatch::Signature;
+use grippo::Tier;
 
 /// A world whose guest parses one span.
 pub trait ParserWorld: World {
@@ -66,7 +67,7 @@ pub enum GuestValue {
 }
 
 /// A wasm component run as a grippo [`Parser`]. Its tier is
-/// [`MatcherTier::Backtracking`]: the call deadline is its one bound.
+/// [`Tier::Backtracking`]: the call deadline is its one bound.
 pub struct WasmParser<W: ParserWorld> {
     name: String,
     signature: Signature,
@@ -129,8 +130,8 @@ where
         &self.name
     }
 
-    fn tier(&self) -> MatcherTier {
-        MatcherTier::Backtracking
+    fn tier(&self) -> Tier {
+        Tier::Backtracking
     }
 
     fn signature(&self) -> &Signature {

@@ -967,7 +967,7 @@ fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
     let signature = Signature::builder().any_of([":"]).build().unwrap();
     let parser = WasmParser::new("kv", signature, plugin, || ());
     assert_eq!(parser.name(), "kv");
-    assert_eq!(parser.tier(), crate::strmatch::MatcherTier::Backtracking);
+    assert_eq!(parser.tier(), grippo::Tier::Backtracking);
 
     let input = b"host:web-1";
     let mut out = Fields::new();

@@ -19,9 +19,8 @@ use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
-use grippo::scrub::config::{GITLEAKS, RuleConfig};
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
-use grippo::scrub::{Layers, Report, ScrubScratch, Scrubber};
+use grippo::scrub::{GITLEAKS, Layers, Report, RuleConfig, ScrubScratch, Scrubber};
 
 /// The token a credential field or a credential pair in text becomes. A
 /// gitleaks rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
@@ -376,7 +375,7 @@ fn with_scratch<R>(scrubber: &Scrubber, f: impl FnOnce(&mut ScrubScratch, &mut R
 /// `text` scrubbed, or `None` when nothing in it is masked.
 fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
     let masked = with_scratch(scrubber, |scratch, report| {
-        scrubber.scrub_text(text.as_bytes(), scratch, report)
+        scrubber.scrub_text_with(text.as_bytes(), scratch, report)
     })?;
     Some(String::from_utf8_lossy(&masked).into_owned())
 }
@@ -613,13 +612,17 @@ mod tests {
     }
 
     /// A field in another script matches in any case, and one with no letter
-    /// or digit is skipped while the rest still match.
+    /// or digit is skipped by every entry point while the rest still match.
     #[test]
     fn a_field_no_name_can_spell_is_skipped() {
         let fields = |extra: &str| vec!["password".to_owned(), "Пароль".to_owned(), extra.into()];
         assert!(spells_a_name("пароль"));
-        for unspellable in ["＿＿", "--", ""] {
+        for unspellable in ["＿＿", "--", "_", ""] {
             assert!(!spells_a_name(unspellable), "{unspellable:?}");
+            assert!(
+                log_scrubber(&fields(unspellable)).is_some(),
+                "{unspellable:?}"
+            );
             let layer = MaskingLayer::with_fields(fields(unspellable));
             assert!(layer.should_mask("user_password"), "{unspellable:?}");
             assert!(layer.should_mask("ПАРОЛЬ"), "{unspellable:?}");
@@ -809,7 +812,7 @@ mod tests {
         let scrubber = defaults().expect("default fields build a scrubber");
         for case in cases {
             let mut fields = fill(&case["input"]);
-            scrubber.scrub_value(&mut fields, &mut scrubber.scratch(), &mut scrubber.report());
+            scrubber.scrub_value_with(&mut fields, &mut scrubber.scratch(), &mut scrubber.report());
             assert_eq!(fields, fill(&case["expected"]), "case {}", case["id"]);
         }
     }

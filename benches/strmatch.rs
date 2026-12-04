@@ -26,7 +26,7 @@ mod scaling;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-use scalo::strmatch::{MatcherTier, StrMatcher, StrMatcherSet};
+use scalo::strmatch::{StrMatcher, StrMatcherSet, Tier};
 
 const HAYSTACK_SHORT: &[u8] =
     b"2026-05-13T11:00:00.123+11:00 INFO request_id=req_abc123 user=alice action=login src=10.0.0.1";
@@ -38,19 +38,19 @@ fn bench_byte_tier(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(HAYSTACK_SHORT.len() as u64));
 
     let m = StrMatcher::new("x").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Byte);
+    assert_eq!(m.tier(), Tier::Byte);
     g.bench_function("memchr_single_byte", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
 
     let m = StrMatcher::new("[,\t|]").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Byte);
+    assert_eq!(m.tier(), Tier::Byte);
     g.bench_function("memchr3_byte_set", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
 
     let m = StrMatcher::new("^/").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Byte);
+    assert_eq!(m.tier(), Tier::Byte);
     g.bench_function("anchored_single_byte_start", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
@@ -63,13 +63,13 @@ fn bench_literal_tier(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(HAYSTACK_SHORT.len() as u64));
 
     let m = StrMatcher::new(r"^2026-").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Literal);
+    assert_eq!(m.tier(), Tier::Literal);
     g.bench_function("multi_byte_starts_with", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
 
     let m = StrMatcher::new("request_id").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Literal);
+    assert_eq!(m.tier(), Tier::Literal);
     g.bench_function("multi_byte_memmem", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
@@ -82,7 +82,7 @@ fn bench_literal_set_tier(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(HAYSTACK_SHORT.len() as u64));
 
     let m = StrMatcher::new("INFO|WARN|ERROR").unwrap();
-    assert_eq!(m.tier(), MatcherTier::LiteralSet);
+    assert_eq!(m.tier(), Tier::LiteralSet);
     g.bench_function("alternation_3", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
@@ -90,7 +90,7 @@ fn bench_literal_set_tier(c: &mut Criterion) {
     let patterns: Vec<String> = (0..100).map(|i| format!("pattern_{i:03}")).collect();
     let joined = patterns.join("|");
     let m = StrMatcher::new(&joined).unwrap();
-    assert_eq!(m.tier(), MatcherTier::LiteralSet);
+    assert_eq!(m.tier(), Tier::LiteralSet);
     g.bench_function("alternation_100_no_match", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
@@ -103,7 +103,7 @@ fn bench_regex_tier(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(HAYSTACK_SHORT.len() as u64));
 
     let m = StrMatcher::new(r"\w+@\w+").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Regex);
+    assert_eq!(m.tier(), Tier::Regex);
     g.bench_function("word_at_word_short", |b| {
         b.iter(|| std::hint::black_box(m.is_match(std::hint::black_box(HAYSTACK_SHORT))));
     });
@@ -116,7 +116,7 @@ fn bench_regex_threads(c: &mut Criterion) {
     g.throughput(Throughput::Bytes(HAYSTACK_SHORT.len() as u64));
 
     let m = StrMatcher::new(r"\w+@\w+").unwrap();
-    assert_eq!(m.tier(), MatcherTier::Regex);
+    assert_eq!(m.tier(), Tier::Regex);
     for threads in scaling::THREADS {
         g.bench_with_input(
             BenchmarkId::from_parameter(threads),
@@ -147,10 +147,7 @@ fn bench_set_construction(c: &mut Criterion) {
     let counts = set.tier_counts();
     // Each pattern is multi-byte "token_XXXX" -> Literal tier
     assert_eq!(
-        (
-            counts[MatcherTier::Literal.index()],
-            counts.iter().sum::<usize>()
-        ),
+        (counts[Tier::Literal.index()], counts.iter().sum::<usize>()),
         (100, 100),
         "expected 100 Literal-tier patterns",
     );
