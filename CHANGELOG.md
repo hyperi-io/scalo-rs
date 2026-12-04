@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.68](https://github.com/hyperi-io/scalo-rs/compare/v2.14.67...v2.14.68) (2026-12-04)
+
+### Bug Fixes
+
+* **deployment:** correct the native deps doctests ([f76523c](https://github.com/hyperi-io/scalo-rs/commit/f76523c9e963c6004e42bf81bd6b9151f5848f73))
+* **deps:** move to grippo 0.3 and cel 0.16 ([1f7f210](https://github.com/hyperi-io/scalo-rs/commit/1f7f2102ecbf04b1e551898bf83c4c0dcb8d4b59))
+
 ## [2.14.67](https://github.com/hyperi-io/scalo-rs/compare/v2.14.66...v2.14.67) (2026-12-04)
 
 ### Bug Fixes
