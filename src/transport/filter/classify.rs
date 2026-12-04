@@ -89,7 +89,7 @@ pub(super) fn classify_compiled(
     let restricted = names
         .calls
         .iter()
-        .any(|call| RESTRICTED_FUNCTIONS.contains(&call.name));
+        .any(|call| RESTRICTED_FUNCTIONS.contains(&call.function.as_str()));
     if restricted {
         Ok((ClassifyResult::Tier3 { fields }, None))
     } else {

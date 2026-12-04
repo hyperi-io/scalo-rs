@@ -172,7 +172,7 @@ pub fn scan_profile(expr: &str, config: &ProfileConfig) -> Vec<Diagnostic> {
     };
     let mut errors = Vec::new();
     for call in &names.calls {
-        let name = call.name;
+        let name = call.function.as_str();
         if SKIP_NAMES.contains(&name) {
             continue;
         }
@@ -716,6 +716,14 @@ mod tests {
     #[test]
     fn a_vertical_tab_before_the_bracket_is_refused() {
         assert_unreadable("x.matches\x0b(\"a\")");
+    }
+
+    /// The absolute global form resolves to the same function as the method.
+    #[test]
+    fn an_absolute_global_call_is_judged_by_its_function() {
+        let errors = check_profile(r#".matches(x, "^a")"#);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("'matches()'"), "{errors:?}");
     }
 
     /// A call inside a literal or a comment is data, so it is not reported.
