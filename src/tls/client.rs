@@ -45,7 +45,7 @@ pub struct ClientIdentity {
 
 /// What a client TLS config is built from.
 ///
-/// The default is the `strong` profile, [`TrustChoice::Native`], no CA file,
+/// The default is the `standard` profile, [`TrustChoice::Native`], no CA file,
 /// no client certificate and no pin, with the profile settings read from the
 /// cascade when the config is built.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

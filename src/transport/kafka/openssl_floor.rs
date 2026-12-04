@@ -8,9 +8,10 @@
 
 //! librdkafka has no property for a TLS version or for TLS 1.3 suites, so the
 //! profile's floor and TLS 1.3 suites reach its OpenSSL through the config
-//! file `OPENSSL_CONF` names. OpenSSL reads `MinProtocol` and `Ciphersuites`
-//! from it when it creates its first TLS context, once per process, so every
-//! Kafka client in a process takes the first one's.
+//! file `OPENSSL_CONF` names, with the groups and signature algorithms of the
+//! cnsa2 profiles beside them. OpenSSL reads the file when it creates its first
+//! TLS context, once per process, so every Kafka client in a process takes the
+//! first one's.
 //!
 //! scalo writes that file before its first Kafka TLS client. It treats the
 //! file as its own when it does not exist yet or starts with [`FIRST_LINE`],
@@ -49,28 +50,7 @@ struct Floor {
 
 static FLOOR: OnceLock<Floor> = OnceLock::new();
 
-/// OpenSSL's name for the lowest version `tls12` allows.
-fn min_protocol(tls12: bool) -> &'static str {
-    if tls12 { "TLSv1.2" } else { "TLSv1.3" }
-}
-
-/// The profile's TLS 1.3 suites in OpenSSL's names, most preferred first, as
-/// `scalo::tls` offers them. librdkafka's `ssl.cipher.suites` reaches TLS 1.2
-/// only.
-fn tls13_suites(profile: CryptoProfile) -> &'static str {
-    match profile {
-        CryptoProfile::Strong => {
-            "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
-        }
-        CryptoProfile::Commercial => {
-            "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
-        }
-        CryptoProfile::Cnsa2 => "TLS_AES_256_GCM_SHA384",
-    }
-}
-
-/// OpenSSL's TLS 1.3 suites when no config sets them: strong's three, in
-/// strong's order.
+/// OpenSSL's TLS 1.3 suites when no config sets them.
 const OPENSSL_TLS13_DEFAULT: &str =
     "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
 
@@ -81,18 +61,28 @@ fn unenforced(profile: CryptoProfile, tls12: bool) -> Option<String> {
     if !tls12 {
         gaps.push("TLS 1.2, on the profile's TLS 1.2 suites".to_string());
     }
-    if tls13_suites(profile).split(':').count() < OPENSSL_TLS13_DEFAULT.split(':').count() {
+    let suites = profile.openssl_lists(tls12).tls13_ciphersuites;
+    if suites.split(':').count() < OPENSSL_TLS13_DEFAULT.split(':').count() {
         gaps.push(format!(
-            "OpenSSL's TLS 1.3 suites {OPENSSL_TLS13_DEFAULT}, where the profile allows {}",
-            tls13_suites(profile)
+            "OpenSSL's TLS 1.3 suites {OPENSSL_TLS13_DEFAULT}, where the profile allows {suites}"
         ));
     }
     (!gaps.is_empty()).then(|| gaps.join(", and "))
 }
 
-/// An OpenSSL config setting the floor and the TLS 1.3 suites, which OpenSSL
-/// applies to every context it creates.
+/// An OpenSSL config setting the floor and the TLS 1.3 suites, and for the
+/// cnsa2 profiles the groups and signature algorithms, which OpenSSL applies
+/// to every context it creates.
 fn config_text(profile: CryptoProfile, tls12: bool) -> String {
+    let lists = profile.openssl_lists(tls12);
+    let groups = if lists.apply_groups_and_sigalgs {
+        format!(
+            "Groups = {}\nSignatureAlgorithms = {}\n",
+            lists.groups, lists.sigalgs
+        )
+    } else {
+        String::new()
+    };
     format!(
         "{FIRST_LINE}\n\
          openssl_conf = scalo_openssl\n\n\
@@ -102,9 +92,9 @@ fn config_text(profile: CryptoProfile, tls12: bool) -> String {
          system_default = scalo_tls\n\n\
          [scalo_tls]\n\
          MinProtocol = {}\n\
-         Ciphersuites = {}\n",
-        min_protocol(tls12),
-        tls13_suites(profile),
+         Ciphersuites = {}\n\
+         {groups}",
+        lists.min_protocol, lists.tls13_ciphersuites,
     )
 }
 
@@ -131,7 +121,7 @@ pub(super) fn apply(profile: CryptoProfile, tls12: bool) {
             None => Held::Unset,
             Some(path) if !is_ours(&path) => Held::Operator(path),
             Some(path) => {
-                let min = min_protocol(tls12);
+                let min = profile.openssl_lists(tls12).min_protocol;
                 match write_whole(&path, &config_text(profile, tls12)) {
                     Ok(()) => Held::Written(min),
                     Err(e) => Held::Failed(format!("{}: {e}", path.display())),
@@ -264,63 +254,279 @@ fn single_threaded() -> bool {
 mod tests {
     use super::*;
 
-    /// The file sets the floor and the profile's TLS 1.3 suites through
-    /// OpenSSL's system default section, where `ssl.cipher.suites` leaves
-    /// TLS 1.3 on OpenSSL's defaults.
+    /// OpenSSL's name for a suite a profile offers.
+    #[cfg(feature = "tls")]
+    fn openssl_suite(suite: rustls::CipherSuite) -> &'static str {
+        use rustls::CipherSuite as C;
+
+        match suite {
+            C::TLS13_AES_256_GCM_SHA384 => "TLS_AES_256_GCM_SHA384",
+            C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => "ECDHE-ECDSA-AES256-GCM-SHA384",
+            C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => "ECDHE-RSA-AES256-GCM-SHA384",
+            other => panic!("no OpenSSL name for {other:?}"),
+        }
+    }
+
+    /// OpenSSL's name for a group a profile offers.
+    #[cfg(feature = "tls")]
+    fn openssl_group(group: rustls::NamedGroup) -> &'static str {
+        use rustls::NamedGroup as G;
+
+        match group {
+            G::X25519MLKEM768 => "X25519MLKEM768",
+            G::secp256r1MLKEM768 => "SecP256r1MLKEM768",
+            G::MLKEM1024 => "MLKEM1024",
+            G::secp384r1 => "secp384r1",
+            G::secp256r1 => "prime256v1",
+            other if crate::tls::hybrid::is_secp384r1mlkem1024(other) => "SecP384r1MLKEM1024",
+            other => panic!("no OpenSSL name for {other:?}"),
+        }
+    }
+
+    /// The name rustls gives a group, and the RFC 10024 name for the hybrid it
+    /// has no name for.
+    #[cfg(feature = "tls")]
+    fn rustls_group(group: rustls::NamedGroup) -> String {
+        if crate::tls::hybrid::is_secp384r1mlkem1024(group) {
+            "SecP384r1MLKEM1024".to_string()
+        } else {
+            format!("{group:?}")
+        }
+    }
+
+    /// OpenSSL's TLS 1.3 name for a signature scheme a profile accepts.
+    #[cfg(feature = "tls")]
+    fn openssl_scheme(scheme: rustls::SignatureScheme) -> &'static str {
+        use rustls::SignatureScheme as S;
+
+        match scheme {
+            S::ECDSA_NISTP384_SHA384 => "ecdsa_secp384r1_sha384",
+            S::ECDSA_NISTP256_SHA256 => "ecdsa_secp256r1_sha256",
+            S::ECDSA_NISTP521_SHA512 => "ecdsa_secp521r1_sha512",
+            S::RSA_PSS_SHA512 => "rsa_pss_rsae_sha512",
+            S::RSA_PSS_SHA384 => "rsa_pss_rsae_sha384",
+            S::RSA_PSS_SHA256 => "rsa_pss_rsae_sha256",
+            S::RSA_PKCS1_SHA512 => "rsa_pkcs1_sha512",
+            S::RSA_PKCS1_SHA384 => "rsa_pkcs1_sha384",
+            S::RSA_PKCS1_SHA256 => "rsa_pkcs1_sha256",
+            S::ML_DSA_44 => "mldsa44",
+            S::ML_DSA_65 => "mldsa65",
+            S::ML_DSA_87 => "mldsa87",
+            other => panic!("no OpenSSL name for {other:?}"),
+        }
+    }
+
+    /// OpenSSL's name for a protocol version.
+    #[cfg(feature = "tls")]
+    fn openssl_version(version: rustls::ProtocolVersion) -> &'static str {
+        match version {
+            rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3",
+            rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2",
+            other => panic!("no OpenSSL name for {other:?}"),
+        }
+    }
+
+    /// `profile` as the shared fixture writes it, in rustls's names and
+    /// OpenSSL's, with the lists Kafka sets and the floor file for each
+    /// allow_tls12 value, which must all agree.
+    #[cfg(feature = "tls")]
+    fn profile_case(profile: CryptoProfile) -> serde_json::Value {
+        use serde_json::{Value, json};
+
+        use crate::crypto::{KeyShare, TlsProfiles};
+        use crate::tls::ProfileSettings;
+
+        let settable = profile.has_tls12();
+        let on = |tls12: bool| {
+            let profiles = TlsProfiles::default().with_tls12(profile, tls12);
+            ProfileSettings::new(profile, &profiles, KeyShare::Profile)
+        };
+        let (tls13, tls12): (Vec<_>, Vec<_>) = on(true)
+            .cipher_suites()
+            .into_iter()
+            .partition(|s| s.tls13().is_some());
+        let suites = |suites: &[rustls::SupportedCipherSuite]| -> (Vec<String>, String) {
+            let rustls_names = suites.iter().map(|s| format!("{:?}", s.suite())).collect();
+            let openssl: Vec<&str> = suites.iter().map(|s| openssl_suite(s.suite())).collect();
+            (rustls_names, openssl.join(":"))
+        };
+        let ((rustls13, openssl13), (rustls12, openssl12)) = (suites(&tls13), suites(&tls12));
+        let groups: Vec<rustls::NamedGroup> =
+            on(false).kx_groups().iter().map(|g| g.name()).collect();
+        let openssl_groups: Vec<&str> = groups.iter().copied().map(openssl_group).collect();
+        let schemes: Vec<rustls::SignatureScheme> = on(false)
+            .signatures()
+            .mapping
+            .iter()
+            .map(|(s, _)| *s)
+            .collect();
+        let openssl_schemes: Vec<&str> = schemes.iter().copied().map(openssl_scheme).collect();
+
+        let lists = profile.openssl_lists(true);
+        assert_eq!(
+            openssl13, lists.tls13_ciphersuites,
+            "{profile}: TLS 1.3 suites"
+        );
+        assert_eq!(openssl12, lists.tls12_ciphers, "{profile}: TLS 1.2 suites");
+        assert_eq!(openssl_groups.join(":"), lists.groups, "{profile}: groups");
+        assert_eq!(
+            openssl_schemes.join(":"),
+            lists.sigalgs,
+            "{profile}: sigalgs"
+        );
+
+        let settings: Vec<Value> = [false, true]
+            .into_iter()
+            .filter(|tls12| !tls12 || settable)
+            .map(|tls12| {
+                let versions: Vec<&str> = on(tls12)
+                    .versions()
+                    .iter()
+                    .map(|v| openssl_version(v.version))
+                    .collect();
+                let lists = profile.openssl_lists(tls12);
+                let applied =
+                    |list: &str| lists.apply_groups_and_sigalgs.then_some(list.to_string());
+                json!({
+                    "allow_tls12": tls12,
+                    "versions": versions,
+                    "openssl_lists": {
+                        "apply_groups_and_sigalgs": lists.apply_groups_and_sigalgs,
+                        "min_protocol": lists.min_protocol,
+                        "tls13_ciphersuites": lists.tls13_ciphersuites,
+                        "tls12_ciphers": lists.tls12_ciphers,
+                        "groups": lists.groups,
+                        "sigalgs": lists.sigalgs,
+                    },
+                    "kafka": {
+                        "ssl.cipher.suites": super::super::cipher_suites(lists),
+                        "ssl.curves.list": applied(lists.groups),
+                        "ssl.sigalgs.list": applied(lists.sigalgs),
+                    },
+                    "config_text": config_text(profile, tls12),
+                })
+            })
+            .collect();
+        let rustls_groups: Vec<String> = groups.into_iter().map(rustls_group).collect();
+        let rustls_schemes: Vec<String> = schemes.iter().map(|s| format!("{s:?}")).collect();
+        json!({
+            "name": profile.as_str(),
+            "is_default": profile == CryptoProfile::default(),
+            "allow_tls12_default": TlsProfiles::default().options(profile).allow_tls12,
+            "allow_tls12_settable": settable,
+            "fails_closed": !settable,
+            "rustls": {
+                "tls13_suites": rustls13,
+                "tls12_suites": rustls12,
+                "groups": rustls_groups,
+                "signatures": rustls_schemes,
+            },
+            "settings": settings,
+            "wider": profile.wider().map(CryptoProfile::as_str),
+        })
+    }
+
+    /// Each profile in rustls's and OpenSSL's names, its Kafka lists, floor
+    /// file and fallback, and the rules for profile names, built from the code
+    /// here and in `scalo::tls`, match the shared fixture scalo-py asserts.
+    #[cfg(feature = "tls")]
     #[test]
-    fn the_floor_file_sets_the_floor_and_the_tls13_suites() {
-        let cases = [
-            (
-                CryptoProfile::Strong,
-                false,
-                "MinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384:\
-                 TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256\n",
-            ),
-            (
-                CryptoProfile::Commercial,
-                true,
-                "MinProtocol = TLSv1.2\nCiphersuites = TLS_AES_128_GCM_SHA256:\
-                 TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256\n",
-            ),
+    fn the_profiles_match_the_shared_fixture() {
+        use serde_json::{Value, json};
+
+        use crate::crypto::{ProfileNameError, TlsProfiles};
+
+        let cases: Vec<Value> = CryptoProfile::ALL.into_iter().map(profile_case).collect();
+        let refused: Vec<&str> = CryptoProfile::ALL
+            .into_iter()
+            .filter(|p| !p.has_tls12())
+            .map(CryptoProfile::as_str)
+            .collect();
+        let retired: serde_json::Map<String, Value> = crate::crypto::retired_names()
+            .map(|(name, profile)| (name.to_string(), json!(profile.as_str())))
+            .collect();
+        let rules = json!({
+            "default": CryptoProfile::default().as_str(),
+            "retired": retired,
+            "unknown_name_error": ProfileNameError::Unknown("<name>".to_string()).to_string(),
+            "fips_error": ProfileNameError::NoFipsBuild.to_string(),
+            "allow_tls12_key": "tls.profiles.<name>.allow_tls12",
+            "allow_tls12_default": TlsProfiles::default()
+                .options(CryptoProfile::default())
+                .allow_tls12,
+            "allow_tls12_refused": refused,
+        });
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/crypto_profiles_parity.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["rules"], rules);
+        assert_eq!(fixture["cases"], Value::Array(cases));
+        for (name, profile) in crate::crypto::retired_names() {
+            assert_eq!(name.parse::<CryptoProfile>(), Ok(profile), "{name}");
+        }
+        assert_eq!(
+            "nope".parse::<CryptoProfile>(),
+            Err(ProfileNameError::Unknown("nope".to_string()))
+        );
+        assert_eq!(
+            "fips".parse::<CryptoProfile>(),
+            Err(ProfileNameError::NoFipsBuild)
+        );
+    }
+
+    /// The file sets the floor and the TLS 1.3 suites through OpenSSL's system
+    /// default section, where `ssl.cipher.suites` leaves TLS 1.3 on OpenSSL's
+    /// defaults, and the groups and signature algorithms for the cnsa2 profiles.
+    #[test]
+    fn the_floor_file_sets_the_floor_suites_groups_and_sigalgs() {
+        for (profile, tls12, min, lists) in [
+            (CryptoProfile::Standard, false, "TLSv1.3", ""),
+            (CryptoProfile::Standard, true, "TLSv1.2", ""),
             (
                 CryptoProfile::Cnsa2,
                 false,
-                "MinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384\n",
+                "TLSv1.3",
+                "Groups = MLKEM1024:SecP384r1MLKEM1024:secp384r1\n\
+                 SignatureAlgorithms = ecdsa_secp384r1_sha384:mldsa87\n",
             ),
-        ];
-        for (profile, tls12, tail) in cases {
+            (
+                CryptoProfile::Cnsa2Strict,
+                false,
+                "TLSv1.3",
+                "Groups = MLKEM1024\nSignatureAlgorithms = mldsa87\n",
+            ),
+        ] {
             let text = config_text(profile, tls12);
+            let tail = format!(
+                "[scalo_tls]\nMinProtocol = {min}\nCiphersuites = TLS_AES_256_GCM_SHA384\n{lists}"
+            );
             assert!(text.starts_with(FIRST_LINE), "{profile}");
             assert!(text.contains("system_default = scalo_tls"), "{profile}");
-            assert!(text.ends_with(tail), "{profile}: {text}");
+            assert!(text.ends_with(&tail), "{profile}: {text}");
         }
     }
 
     /// With no floor file, the warning names what Kafka takes beyond the
-    /// profile: TLS 1.2 unless it is allowed, and OpenSSL's TLS 1.3 suites
-    /// for cnsa2, whose one suite they widen.
+    /// profile: TLS 1.2 unless it is allowed, and OpenSSL's three TLS 1.3
+    /// suites where every profile allows one.
     #[test]
     fn an_unwritten_floor_names_what_kafka_takes_beyond_the_profile() {
         let tls12 = "TLS 1.2, on the profile's TLS 1.2 suites";
         let suites = "OpenSSL's TLS 1.3 suites TLS_AES_256_GCM_SHA384:\
                       TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where the profile \
                       allows TLS_AES_256_GCM_SHA384";
-        let cases = [
-            (CryptoProfile::Strong, false, Some(tls12.to_string())),
-            (CryptoProfile::Strong, true, None),
-            (CryptoProfile::Commercial, false, Some(tls12.to_string())),
-            (CryptoProfile::Commercial, true, None),
-            (
-                CryptoProfile::Cnsa2,
-                false,
-                Some(format!("{tls12}, and {suites}")),
-            ),
-            (CryptoProfile::Cnsa2, true, Some(suites.to_string())),
-        ];
-        for (profile, allow_tls12, expected) in cases {
+        let both = format!("{tls12}, and {suites}");
+        for (profile, allow_tls12, expected) in [
+            (CryptoProfile::Standard, false, both.as_str()),
+            (CryptoProfile::Standard, true, suites),
+            (CryptoProfile::Cnsa2, false, both.as_str()),
+            (CryptoProfile::Cnsa2Strict, false, both.as_str()),
+        ] {
             assert_eq!(
-                unenforced(profile, allow_tls12),
-                expected,
+                unenforced(profile, allow_tls12).as_deref(),
+                Some(expected),
                 "{profile} allow_tls12={allow_tls12}"
             );
         }
@@ -333,16 +539,16 @@ mod tests {
         let missing = dir.path().join("missing.cnf");
         let ours = dir.path().join("ours.cnf");
         let theirs = dir.path().join("theirs.cnf");
-        std::fs::write(&ours, config_text(CryptoProfile::Strong, true)).unwrap();
+        std::fs::write(&ours, config_text(CryptoProfile::Standard, true)).unwrap();
         std::fs::write(&theirs, "openssl_conf = site\n").unwrap();
         assert!(is_ours(&missing));
         assert!(is_ours(&ours));
         assert!(!is_ours(&theirs));
-        write_whole(&ours, &config_text(CryptoProfile::Cnsa2, false)).unwrap();
+        write_whole(&ours, &config_text(CryptoProfile::Cnsa2Strict, false)).unwrap();
         assert!(
             std::fs::read_to_string(&ours)
                 .unwrap()
-                .ends_with("Ciphersuites = TLS_AES_256_GCM_SHA384\n")
+                .ends_with("Groups = MLKEM1024\nSignatureAlgorithms = mldsa87\n")
         );
     }
 
@@ -350,15 +556,15 @@ mod tests {
     /// the version mismatch, and other failures to nothing.
     #[test]
     fn openssl_version_text_maps_to_the_mismatch() {
-        let strong = |detail| TlsFailure::from_openssl(detail, CryptoProfile::Strong, false);
-        let refused = strong(
+        let standard = |detail| TlsFailure::from_openssl(detail, CryptoProfile::Standard, false);
+        let refused = standard(
             "ssl://127.0.0.1:9093/bootstrap: SSL handshake failed: error:0A00042E:SSL \
              routines::tlsv1 alert protocol version",
         );
         assert_eq!(
             refused.map(|f| f.to_string()).as_deref(),
-            Some("peer supports only TLS 1.2: enable allow_tls12 on profile strong")
+            Some("peer supports only TLS 1.2: enable allow_tls12 on profile standard")
         );
-        assert!(strong("SSL handshake failed: certificate verify failed").is_none());
+        assert!(standard("SSL handshake failed: certificate verify failed").is_none());
     }
 }

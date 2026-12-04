@@ -219,7 +219,7 @@ cargo build --release --features transport-syslog --example syslog_udp_sender --
 | `send_timeout_ms` | 30000 | one send with no deadline of its own |
 | `relp_window` | 128 | RELP messages in flight |
 | `proxy` | `none` | `none`, `system` or an `http://` proxy URL, for `tcp`, `tls` and `relp`: an HTTP CONNECT tunnel with TLS inside it ([http.md](http.md#proxy-redirects-and-logs)) |
-| `tls.profile` | `strong` | `strong`, `commercial` or `cnsa2` ([../tls-profiles.md](../tls-profiles.md)) |
+| `tls.profile` | `standard` | `standard`, `cnsa2` or `cnsa2-strict` ([../tls-profiles.md](../tls-profiles.md)) |
 | `tls.trust` | `native` | `native`, `platform` or `bundle` ([../api/tls.md](../api/tls.md)) |
 | `tls.ca_paths` | none | CA PEM files, one path or a list |
 | `tls.client_cert_path`, `tls.client_key_path` | none | client certificate for mutual TLS, both or neither |

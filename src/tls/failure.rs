@@ -106,20 +106,20 @@ mod tests {
 
         let settings =
             |profile| ProfileSettings::new(profile, &TlsProfiles::default(), KeyShare::Profile);
-        let strong = CryptoProfile::Strong;
+        let standard = CryptoProfile::Standard;
         let cases: Vec<(E, Option<TlsFailure>)> = vec![
             (
                 E::AlertReceived(A::ProtocolVersion),
                 Some(TlsFailure::VersionMismatch {
-                    profile: strong,
+                    profile: standard,
                     tls12_offered: false,
                 }),
             ),
             (
                 E::AlertReceived(A::HandshakeFailure),
                 Some(TlsFailure::NoSharedParameters {
-                    profile: strong,
-                    wider: Some(CryptoProfile::Commercial),
+                    profile: standard,
+                    wider: None,
                 }),
             ),
             (
@@ -155,44 +155,61 @@ mod tests {
         ];
         for (error, want) in cases {
             let name = format!("{error:?}");
-            assert_eq!(TlsFailure::of(&error, settings(strong)), want, "{name}");
+            assert_eq!(TlsFailure::of(&error, settings(standard)), want, "{name}");
             let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
             assert_eq!(
-                TlsFailure::find(&wrapped, settings(strong)),
+                TlsFailure::find(&wrapped, settings(standard)),
                 want,
                 "{name} in an io::Error"
             );
         }
 
-        let message = |error: E, profile| {
-            TlsFailure::of(&error, settings(profile))
-                .unwrap()
-                .to_string()
-        };
+        let tls12_on = ProfileSettings::new(
+            standard,
+            &TlsProfiles::default().with_tls12(standard, true),
+            KeyShare::Profile,
+        );
         let cases = [
             (
                 E::AlertReceived(A::ProtocolVersion),
-                strong,
-                "peer supports only TLS 1.2: enable allow_tls12 on profile strong",
+                settings(standard),
+                "peer supports only TLS 1.2: enable allow_tls12 on profile standard",
             ),
             (
                 E::AlertReceived(A::ProtocolVersion),
-                CryptoProfile::Commercial,
-                "the peer has neither TLS 1.3 nor 1.2, which profile commercial offers",
+                tls12_on,
+                "the peer has neither TLS 1.3 nor 1.2, which profile standard offers",
+            ),
+            (
+                E::AlertReceived(A::HandshakeFailure),
+                settings(standard),
+                "the peer refused every suite and group profile `standard` offers",
             ),
             (
                 E::AlertReceived(A::ProtocolVersion),
-                CryptoProfile::Cnsa2,
+                settings(CryptoProfile::Cnsa2),
                 "the peer has no TLS 1.3, and profile cnsa2 has no TLS 1.2",
             ),
             (
                 E::AlertReceived(A::HandshakeFailure),
-                CryptoProfile::Cnsa2,
-                "the peer refused every suite and group profile `cnsa2` offers: try profile `strong`",
+                settings(CryptoProfile::Cnsa2),
+                "the peer refused every suite and group profile `cnsa2` offers: try profile \
+                 `standard`",
+            ),
+            (
+                E::AlertReceived(A::ProtocolVersion),
+                settings(CryptoProfile::Cnsa2Strict),
+                "the peer has no TLS 1.3, and profile cnsa2-strict has no TLS 1.2",
+            ),
+            (
+                E::AlertReceived(A::HandshakeFailure),
+                settings(CryptoProfile::Cnsa2Strict),
+                "the peer refused every suite and group profile `cnsa2-strict` offers: try \
+                 profile `cnsa2`",
             ),
         ];
-        for (error, profile, want) in cases {
-            assert_eq!(message(error, profile), want);
+        for (error, settings, want) in cases {
+            assert_eq!(TlsFailure::of(&error, settings).unwrap().to_string(), want);
         }
     }
 }

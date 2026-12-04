@@ -6,7 +6,7 @@ The `tls` feature covers both ends of a TLS connection. Every client reads one c
 
 ```yaml
 tls:
-  profile: strong            # strong | commercial | cnsa2
+  profile: standard          # standard | cnsa2 | cnsa2-strict
   trust: native              # native | platform | bundle
   ca_paths: [/etc/tls/ca.pem]
   client_cert_path: /etc/tls/client.pem
@@ -58,7 +58,7 @@ On the server side, `ServerTls` reads a certificate, its key and an optional cli
 
 ```yaml
 tls:
-  profile: strong
+  profile: standard
   cert_file: /etc/tls/tls.crt         # or cert_secret: vault:kv/app/tls:cert
   key_file: /etc/tls/tls.key          # or key_secret
   ca_files: /etc/tls/ca.crt           # or a list, or ca_secret; read only with client_auth
@@ -123,7 +123,7 @@ tokio::spawn(async move {
 
 | Metric | Labels |
 | --- | --- |
-| `tls_handshakes_total` | `protocol` (`1.2`, `1.3`), `key_exchange` (`post_quantum`, `classical`) |
+| `tls_handshakes_total` | `protocol` (`1.2`, `1.3`), `key_exchange` (`mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, `classical`) |
 | `tls_handshake_failures_total` | `reason` (`error`, `timeout`) |
 | `tls_certificate_reloads_total` | `result` (`success`, `failure`) |
 | `tls_tls12_handshakes_total` | `role` (`client`, `server`), `profile` |

@@ -120,7 +120,7 @@ http_client:
   retry_non_idempotent: false
   user_agent: "my-app/1.0"
   tls:
-    profile: strong
+    profile: standard
 ```
 
 `max_retries: 0` disables retries. `user_agent` unset leaves reqwest's

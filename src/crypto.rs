@@ -14,58 +14,64 @@
 //! client and server config from the profile, and Kafka maps it onto
 //! librdkafka's OpenSSL lists.
 //!
+//! Every profile offers TLS_AES_256_GCM_SHA384 alone on TLS 1.3.
+//!
 //! | Profile | TLS | Key exchange |
 //! | --- | --- | --- |
-//! | `strong` (default) | 1.3, and 1.2 only with `allow_tls12` | hybrid post-quantum first |
-//! | `commercial` | 1.3 and 1.2 | hybrid post-quantum first |
-//! | `cnsa2` | 1.3 only | ML-KEM-1024, then P-384 |
+//! | `standard` (default) | 1.3, and 1.2 only with `allow_tls12` | X25519MLKEM768, SecP256r1MLKEM768, ML-KEM-1024, then P-384 and P-256 |
+//! | `cnsa2` | 1.3 only | ML-KEM-1024, SecP384r1MLKEM1024, then P-384 |
+//! | `cnsa2-strict` | 1.3 only | ML-KEM-1024 alone |
 //!
 //! TLS 1.2 is a profile setting, set through the cascade for every connection
-//! that names the profile, never per connection:
+//! that names the profile, never per connection. Only `standard` takes it:
 //!
 //! ```yaml
 //! tls:
 //!   profiles:
-//!     strong:
+//!     standard:
 //!       allow_tls12: true
 //! ```
 //!
+//! The retired names `strong`, `commercial`, `prod` and `devtest` load as
+//! `standard`, and `highsec` as `cnsa2`, each with one warning per process.
 //! `docs/tls-profiles.md` lists each profile's suites, groups and schemes and
 //! what each connects to. FIPS 140-3 is a build mode, not a profile: `fips`
 //! fails at config load on a build without it, and no scalo build has it yet.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-/// A named TLS profile. `strong` is the default.
+/// A named TLS profile. `standard` is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CryptoProfile {
-    /// TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,
-    /// ChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.
+    /// TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid
+    /// post-quantum key exchange first with a classical fallback.
     #[default]
-    Strong,
-    /// TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key
-    /// exchange first: the cheapest profile that is still current.
-    Commercial,
-    /// TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and
-    /// ML-DSA-87 signatures. The CNSA 2.0 shape.
+    Standard,
+    /// TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then
+    /// P-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.
     Cnsa2,
+    /// TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with
+    /// no classical fallback. The CNSA 2.0 TLS 1.3 profile.
+    #[serde(rename = "cnsa2-strict")]
+    Cnsa2Strict,
 }
 
 impl CryptoProfile {
     /// Every profile, in the order the docs list them.
-    pub const ALL: [Self; 3] = [Self::Strong, Self::Commercial, Self::Cnsa2];
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Cnsa2, Self::Cnsa2Strict];
 
     /// The name config uses.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Strong => "strong",
-            Self::Commercial => "commercial",
+            Self::Standard => "standard",
             Self::Cnsa2 => "cnsa2",
+            Self::Cnsa2Strict => "cnsa2-strict",
         }
     }
 
@@ -74,17 +80,147 @@ impl CryptoProfile {
     #[must_use]
     pub fn wider(self) -> Option<Self> {
         match self {
-            Self::Cnsa2 => Some(Self::Strong),
-            Self::Strong => Some(Self::Commercial),
-            Self::Commercial => None,
+            Self::Cnsa2Strict => Some(Self::Cnsa2),
+            Self::Cnsa2 => Some(Self::Standard),
+            Self::Standard => None,
         }
     }
 
     /// Whether the profile can turn TLS 1.2 on at all.
     #[must_use]
     pub fn has_tls12(self) -> bool {
-        !matches!(self, Self::Cnsa2)
+        self == Self::Standard
     }
+
+    /// The profile in OpenSSL 3.5's names, with TLS 1.2 on where
+    /// `allow_tls12` asks and the profile has it: the algorithms `scalo::tls`
+    /// offers, in its order, for a tool that configures OpenSSL from a
+    /// profile name.
+    #[must_use]
+    pub fn openssl_lists(self, allow_tls12: bool) -> OpenSslLists {
+        const AES256: &str = "TLS_AES_256_GCM_SHA384";
+        let tls12 = allow_tls12 && self.has_tls12();
+        let (groups, sigalgs) = match self {
+            Self::Standard => (
+                "X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:secp384r1:prime256v1",
+                "ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256:ecdsa_secp521r1_sha512:\
+                 rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:\
+                 rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256:\
+                 mldsa44:mldsa65:mldsa87",
+            ),
+            Self::Cnsa2 => (
+                "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+                "ecdsa_secp384r1_sha384:mldsa87",
+            ),
+            Self::Cnsa2Strict => ("MLKEM1024", "mldsa87"),
+        };
+        OpenSslLists {
+            apply_groups_and_sigalgs: self != Self::Standard,
+            min_protocol: if tls12 { "TLSv1.2" } else { "TLSv1.3" },
+            tls13_ciphersuites: AES256,
+            tls12_ciphers: if tls12 {
+                "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384"
+            } else {
+                ""
+            },
+            groups,
+            sigalgs,
+        }
+    }
+}
+
+/// A profile in OpenSSL 3.5's names, from [`CryptoProfile::openssl_lists`].
+/// OpenSSL before 3.5 refuses a group list naming an ML-KEM group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OpenSslLists {
+    /// Whether scalo's Kafka clients set `groups` and `sigalgs` on OpenSSL.
+    /// False for `standard`, which takes OpenSSL's defaults, led by
+    /// X25519MLKEM768 on 3.5, and so runs on an OpenSSL before 3.5. True for
+    /// the cnsa2 profiles, which fail closed there.
+    pub apply_groups_and_sigalgs: bool,
+    /// The lowest version, as OpenSSL's `MinProtocol` takes it: `TLSv1.3`,
+    /// or `TLSv1.2` with TLS 1.2 on.
+    pub min_protocol: &'static str,
+    /// The TLS 1.3 suites, for OpenSSL's `Ciphersuites`.
+    pub tls13_ciphersuites: &'static str,
+    /// The TLS 1.2 suites, for OpenSSL's cipher list. Empty with TLS 1.2 off.
+    pub tls12_ciphers: &'static str,
+    /// The key-exchange groups, most preferred first, for OpenSSL's `Groups`.
+    pub groups: &'static str,
+    /// The signature algorithms by their TLS 1.3 names, for OpenSSL's
+    /// `SignatureAlgorithms`.
+    pub sigalgs: &'static str,
+}
+
+/// A retired profile name, the profile it loads as, and what a peer it cuts
+/// off needs.
+struct Retired {
+    name: &'static str,
+    loads_as: CryptoProfile,
+    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
+    escape: &'static str,
+}
+
+const TLS12_ESCAPE: &str = "a TLS 1.2 peer needs tls.profiles.standard.allow_tls12: true";
+
+static RETIRED: [Retired; 5] = [
+    Retired {
+        name: "strong",
+        loads_as: CryptoProfile::Standard,
+        escape: TLS12_ESCAPE,
+    },
+    Retired {
+        name: "commercial",
+        loads_as: CryptoProfile::Standard,
+        escape: TLS12_ESCAPE,
+    },
+    Retired {
+        name: "prod",
+        loads_as: CryptoProfile::Standard,
+        escape: TLS12_ESCAPE,
+    },
+    Retired {
+        name: "devtest",
+        loads_as: CryptoProfile::Standard,
+        escape: TLS12_ESCAPE,
+    },
+    Retired {
+        name: "highsec",
+        loads_as: CryptoProfile::Cnsa2,
+        escape: "a peer without a P-384 certificate needs profile standard on that connection",
+    },
+];
+
+/// Whether each [`RETIRED`] name has logged its warning in this process.
+static RETIRED_WARNED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+
+/// Every retired name and the profile it loads as.
+#[cfg(test)]
+pub(crate) fn retired_names() -> impl Iterator<Item = (&'static str, CryptoProfile)> {
+    RETIRED
+        .iter()
+        .map(|retired| (retired.name, retired.loads_as))
+}
+
+/// The profile retired `name` loads as, warning the first time the process
+/// reads it. `None` for a name that was never retired.
+fn load_retired(name: &str) -> Option<CryptoProfile> {
+    let index = RETIRED.iter().position(|retired| retired.name == name)?;
+    let retired = &RETIRED[index];
+    if !RETIRED_WARNED[index].swap(true, Ordering::Relaxed) {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            retired = retired.name,
+            loads_as = retired.loads_as.as_str(),
+            "TLS profile `{}` is retired and loads as `{}`: name `{}` instead, and {}",
+            retired.name,
+            retired.loads_as,
+            retired.loads_as,
+            retired.escape
+        );
+    }
+    Some(retired.loads_as)
 }
 
 impl std::fmt::Display for CryptoProfile {
@@ -99,24 +235,28 @@ pub enum ProfileNameError {
     /// `fips` names a build mode this build lacks.
     #[error(
         "TLS profile `fips` needs a FIPS 140-3 build of scalo, and this build is not one: \
-         choose strong, commercial or cnsa2"
+         choose standard, cnsa2 or cnsa2-strict"
     )]
     NoFipsBuild,
     /// No profile has this name.
-    #[error("unknown TLS profile `{0}`: choose strong, commercial or cnsa2")]
+    #[error("unknown TLS profile `{0}`: choose standard, cnsa2 or cnsa2-strict")]
     Unknown(String),
 }
 
 impl std::str::FromStr for CryptoProfile {
     type Err = ProfileNameError;
 
+    /// A profile's own name, or a retired name, which loads as its successor
+    /// and warns once.
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         match name {
-            "strong" => Ok(Self::Strong),
-            "commercial" => Ok(Self::Commercial),
+            "standard" => Ok(Self::Standard),
             "cnsa2" => Ok(Self::Cnsa2),
+            "cnsa2-strict" => Ok(Self::Cnsa2Strict),
             "fips" => Err(ProfileNameError::NoFipsBuild),
-            other => Err(ProfileNameError::Unknown(other.to_string())),
+            other => {
+                load_retired(other).ok_or_else(|| ProfileNameError::Unknown(other.to_string()))
+            }
         }
     }
 }
@@ -158,16 +298,14 @@ pub struct ProfileOptions {
 /// The `tls.profiles` cascade section: per-profile settings for every
 /// connection that names the profile.
 ///
-/// `strong` and `cnsa2` default to TLS 1.3 only, `commercial` to TLS 1.3 and
-/// 1.2. `cnsa2` refuses `allow_tls12`.
+/// Both default to TLS 1.3 only. `cnsa2` refuses `allow_tls12`, and
+/// `cnsa2-strict` has no entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct TlsProfiles {
-    /// The `strong` profile.
-    pub strong: ProfileOptions,
-    /// The `commercial` profile.
-    pub commercial: ProfileOptions,
+    /// The `standard` profile.
+    pub standard: ProfileOptions,
     /// The `cnsa2` profile.
     pub cnsa2: ProfileOptions,
 }
@@ -175,8 +313,7 @@ pub struct TlsProfiles {
 impl Default for TlsProfiles {
     fn default() -> Self {
         Self {
-            strong: ProfileOptions { allow_tls12: false },
-            commercial: ProfileOptions { allow_tls12: true },
+            standard: ProfileOptions { allow_tls12: false },
             cnsa2: ProfileOptions { allow_tls12: false },
         }
     }
@@ -207,17 +344,28 @@ struct TlsSection {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SiteProfiles {
-    strong: Option<ProfileOptions>,
-    commercial: Option<ProfileOptions>,
+    standard: Option<ProfileOptions>,
     cnsa2: Option<ProfileOptions>,
+    /// Retired: read as `standard` when `standard` is not set.
+    strong: Option<ProfileOptions>,
+    /// Retired: read as `standard` when neither `standard` nor `strong` is set.
+    commercial: Option<ProfileOptions>,
 }
 
 impl SiteProfiles {
     /// `base` with each profile this section sets replaced.
     fn over(self, base: TlsProfiles) -> TlsProfiles {
+        for (name, set) in [("strong", self.strong), ("commercial", self.commercial)] {
+            if set.is_some() {
+                load_retired(name);
+            }
+        }
         TlsProfiles {
-            strong: self.strong.unwrap_or(base.strong),
-            commercial: self.commercial.unwrap_or(base.commercial),
+            standard: self
+                .standard
+                .or(self.strong)
+                .or(self.commercial)
+                .unwrap_or(base.standard),
             cnsa2: self.cnsa2.unwrap_or(base.cnsa2),
         }
     }
@@ -277,24 +425,26 @@ impl TlsProfiles {
         Ok(())
     }
 
-    /// The settings of `profile`.
+    /// The settings of `profile`. `cnsa2-strict` takes none, so its TLS 1.2
+    /// stays off.
     #[must_use]
     pub fn options(&self, profile: CryptoProfile) -> ProfileOptions {
         match profile {
-            CryptoProfile::Strong => self.strong,
-            CryptoProfile::Commercial => self.commercial,
+            CryptoProfile::Standard => self.standard,
             CryptoProfile::Cnsa2 => self.cnsa2,
+            CryptoProfile::Cnsa2Strict => ProfileOptions { allow_tls12: false },
         }
     }
 
-    /// These settings with `allow_tls12` set on `profile`.
+    /// These settings with `allow_tls12` set on `profile`. `cnsa2-strict`
+    /// has no settings to set, so it leaves these unchanged.
     #[must_use]
     pub fn with_tls12(mut self, profile: CryptoProfile, allow: bool) -> Self {
         let options = ProfileOptions { allow_tls12: allow };
         match profile {
-            CryptoProfile::Strong => self.strong = options,
-            CryptoProfile::Commercial => self.commercial = options,
+            CryptoProfile::Standard => self.standard = options,
             CryptoProfile::Cnsa2 => self.cnsa2 = options,
+            CryptoProfile::Cnsa2Strict => {}
         }
         self
     }
@@ -304,8 +454,9 @@ impl TlsProfiles {
 mod tests {
     use super::*;
 
-    /// Each name reads as its profile, `fips` and any other name fail with
-    /// the reason, and the default is strong with TLS 1.3 only.
+    /// Each name reads as its profile, a retired name as its successor,
+    /// `fips` and any other name fail with the reason, and the default is
+    /// standard with TLS 1.3 only.
     #[test]
     fn profile_names_read_and_fips_fails_at_load() {
         use serde::de::value::{Error, StrDeserializer};
@@ -313,20 +464,142 @@ mod tests {
         let read = |name: &str| CryptoProfile::deserialize(StrDeserializer::<Error>::new(name));
         for profile in CryptoProfile::ALL {
             assert_eq!(read(profile.as_str()).unwrap(), profile);
+            #[cfg(feature = "serde_json")]
+            assert_eq!(
+                serde_json::to_string(&profile).unwrap(),
+                format!("\"{profile}\""),
+                "config writes the name it reads"
+            );
+        }
+        let retired: Vec<(&str, CryptoProfile)> = retired_names().collect();
+        assert_eq!(
+            retired,
+            [
+                ("strong", CryptoProfile::Standard),
+                ("commercial", CryptoProfile::Standard),
+                ("prod", CryptoProfile::Standard),
+                ("devtest", CryptoProfile::Standard),
+                ("highsec", CryptoProfile::Cnsa2),
+            ]
+        );
+        for (name, profile) in retired {
+            assert_eq!(read(name).unwrap(), profile, "{name}");
+            assert_eq!(profile.to_string(), profile.as_str(), "prints the new name");
         }
         for (name, reason) in [
             ("fips", "needs a FIPS 140-3 build"),
-            ("highsec", "unknown TLS profile `highsec`"),
-            ("Strong", "unknown TLS profile `Strong`"),
+            (
+                "Strong",
+                "unknown TLS profile `Strong`: choose standard, cnsa2 or cnsa2-strict",
+            ),
+            ("hybrid", "unknown TLS profile `hybrid`"),
         ] {
             let error = read(name).unwrap_err().to_string();
             assert!(error.contains(reason), "{name}: {error}");
         }
-        assert_eq!(CryptoProfile::default(), CryptoProfile::Strong);
+        assert_eq!(CryptoProfile::default(), CryptoProfile::Standard);
         let defaults = TlsProfiles::default();
-        assert!(!defaults.options(CryptoProfile::Strong).allow_tls12);
-        assert!(defaults.options(CryptoProfile::Commercial).allow_tls12);
+        assert!(!defaults.options(CryptoProfile::Standard).allow_tls12);
         assert!(!defaults.options(CryptoProfile::Cnsa2).allow_tls12);
+        let strict = TlsProfiles::default().with_tls12(CryptoProfile::Cnsa2Strict, true);
+        assert_eq!(strict, defaults, "cnsa2-strict has no setting to change");
+        assert!(!strict.options(CryptoProfile::Cnsa2Strict).allow_tls12);
+        assert_eq!(
+            CryptoProfile::ALL.map(CryptoProfile::has_tls12),
+            [true, false, false]
+        );
+    }
+
+    /// Each profile's OpenSSL lists, for each allow_tls12 value it takes,
+    /// equal the shared fixture's, and a profile without TLS 1.2 ignores
+    /// allow_tls12.
+    #[cfg(feature = "serde_json")]
+    #[test]
+    fn openssl_lists_match_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/crypto_profiles_parity.json"
+        ))
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), CryptoProfile::ALL.len());
+        for (profile, case) in CryptoProfile::ALL.into_iter().zip(cases) {
+            assert_eq!(case["name"], profile.as_str());
+            for row in case["settings"].as_array().unwrap() {
+                let allow = row["allow_tls12"].as_bool().unwrap();
+                let lists = profile.openssl_lists(allow);
+                for (field, got) in [
+                    ("min_protocol", lists.min_protocol),
+                    ("tls13_ciphersuites", lists.tls13_ciphersuites),
+                    ("tls12_ciphers", lists.tls12_ciphers),
+                    ("groups", lists.groups),
+                    ("sigalgs", lists.sigalgs),
+                ] {
+                    assert_eq!(
+                        row["openssl_lists"][field], got,
+                        "{profile} allow_tls12={allow} {field}"
+                    );
+                }
+                assert_eq!(
+                    row["openssl_lists"]["apply_groups_and_sigalgs"],
+                    lists.apply_groups_and_sigalgs,
+                    "{profile}"
+                );
+            }
+            if !profile.has_tls12() {
+                assert_eq!(profile.openssl_lists(true), profile.openssl_lists(false));
+            }
+        }
+    }
+
+    /// A retired name logs one warning per process, naming what it loads as
+    /// and how a cut-off peer gets back.
+    #[cfg(feature = "logger")]
+    #[test]
+    fn a_retired_name_warns_once() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = Sink(Arc::default());
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                assert_eq!("devtest".parse(), Ok(CryptoProfile::Standard));
+            }
+        });
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("is retired").count(), 1, "{logged}");
+        for part in [
+            "`devtest` is retired and loads as `standard`",
+            "tls.profiles.standard.allow_tls12: true",
+        ] {
+            assert!(logged.contains(part), "{part}: {logged}");
+        }
+    }
+
+    /// A `tls.profiles` entry for cnsa2-strict fails the load, so its TLS 1.2
+    /// can't be turned on.
+    #[cfg(feature = "config")]
+    #[test]
+    fn cnsa2_strict_takes_no_cascade_settings() {
+        setup_cascade("tls:\n  profiles:\n    cnsa2-strict:\n      allow_tls12: true\n");
+        let error = TlsProfiles::from_cascade().unwrap_err();
+        assert!(error.contains("cnsa2-strict"), "{error}");
     }
 
     /// Load a `settings.yaml` holding `yaml` as the cascade. The config is
@@ -351,11 +624,11 @@ mod tests {
     #[cfg(feature = "config")]
     #[test]
     fn allow_tls12_reaches_a_profile_through_the_cascade() {
-        setup_cascade("tls:\n  profiles:\n    strong:\n      allow_tls12: true\n");
+        setup_cascade("tls:\n  profiles:\n    standard:\n      allow_tls12: true\n");
         let profiles = TlsProfiles::from_cascade().unwrap();
         assert_eq!(
             profiles,
-            TlsProfiles::default().with_tls12(CryptoProfile::Strong, true)
+            TlsProfiles::default().with_tls12(CryptoProfile::Standard, true)
         );
 
         let refused = TlsProfiles::default().with_tls12(CryptoProfile::Cnsa2, true);
@@ -377,7 +650,7 @@ mod tests {
             Err(AppDefaultError::Invalid(_))
         ));
 
-        let allow = TlsProfiles::default().with_tls12(CryptoProfile::Strong, true);
+        let allow = TlsProfiles::default().with_tls12(CryptoProfile::Standard, true);
         assert_eq!(TlsProfiles::set_app_default(allow), Ok(()));
         assert_eq!(
             TlsProfiles::set_app_default(TlsProfiles::default()),
@@ -392,20 +665,54 @@ mod tests {
     #[test]
     fn the_cascade_section_wins_over_the_app_default_per_profile() {
         TlsProfiles::set_app_default(
-            TlsProfiles::default()
-                .with_tls12(CryptoProfile::Strong, true)
-                .with_tls12(CryptoProfile::Commercial, false),
+            TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
         )
         .unwrap();
-        setup_cascade("tls:\n  profiles:\n    strong:\n      allow_tls12: false\n");
+        setup_cascade("tls:\n  profiles:\n    cnsa2:\n      allow_tls12: false\n");
 
-        // strong from the section, commercial from the app default (the built-in is true).
+        // standard from the app default, cnsa2 from the section.
         let profiles = TlsProfiles::from_cascade().unwrap();
         assert_eq!(
             profiles,
-            TlsProfiles::default()
-                .with_tls12(CryptoProfile::Strong, false)
-                .with_tls12(CryptoProfile::Commercial, false)
+            TlsProfiles::default().with_tls12(CryptoProfile::Standard, true)
         );
+    }
+
+    /// A retired `strong` or `commercial` section sets `standard`, and
+    /// `standard`'s own section wins over both.
+    #[test]
+    fn a_retired_section_sets_standard() {
+        let on = Some(ProfileOptions { allow_tls12: true });
+        let off = Some(ProfileOptions { allow_tls12: false });
+        let base = TlsProfiles::default();
+        for (name, section, allow) in [
+            (
+                "strong",
+                SiteProfiles {
+                    strong: on,
+                    ..SiteProfiles::default()
+                },
+                true,
+            ),
+            (
+                "commercial",
+                SiteProfiles {
+                    commercial: on,
+                    ..SiteProfiles::default()
+                },
+                true,
+            ),
+            (
+                "standard over strong",
+                SiteProfiles {
+                    standard: off,
+                    strong: on,
+                    ..SiteProfiles::default()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(section.over(base).standard.allow_tls12, allow, "{name}");
+        }
     }
 }

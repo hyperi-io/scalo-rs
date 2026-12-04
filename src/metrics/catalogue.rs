@@ -430,7 +430,8 @@ fn tls(registry: &MetricRegistry) {
         &[
             Series::counter(
                 "tls_handshakes_total",
-                "Completed server TLS handshakes, by protocol and key exchange",
+                "Completed server TLS handshakes, by protocol and key exchange \
+                 (mlkem1024, post_quantum or classical)",
             )
             .labels(&["protocol", "key_exchange"]),
             Series::counter(

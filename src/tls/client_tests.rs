@@ -21,10 +21,10 @@ use crate::tls::TlsError;
 use crate::tls::profile::ProfileSettings;
 use crate::tls::test_pki::{Leaf, TestCa, pump};
 
-/// The strong profile on the default settings.
-fn strong() -> ProfileSettings {
+/// The standard profile on the default settings.
+fn standard() -> ProfileSettings {
     ProfileSettings::new(
-        CryptoProfile::Strong,
+        CryptoProfile::Standard,
         &TlsProfiles::default(),
         KeyShare::Profile,
     )
@@ -92,8 +92,8 @@ impl Pki {
 /// A server presenting `leaf`, asking for a client certificate from
 /// `client_ca` when one is given.
 fn server_config(leaf: &Leaf, client_ca: Option<&TestCa>) -> Arc<ServerConfig> {
-    let builder = ServerConfig::builder_with_provider(strong().provider())
-        .with_protocol_versions(strong().versions())
+    let builder = ServerConfig::builder_with_provider(standard().provider())
+        .with_protocol_versions(standard().versions())
         .unwrap();
     let builder = match client_ca {
         Some(ca) => {
@@ -102,7 +102,7 @@ fn server_config(leaf: &Leaf, client_ca: Option<&TestCa>) -> Arc<ServerConfig> {
                 .add(CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap())
                 .unwrap();
             let verifier =
-                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), strong().provider())
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), standard().provider())
                     .build()
                     .unwrap();
             builder.with_client_cert_verifier(verifier)
@@ -296,7 +296,7 @@ fn mutual_tls_presents_the_identity_under_every_trust_choice() {
 }
 
 /// The profile reaches the built config under every trust choice: against a
-/// strong server, cnsa2 agrees AES-256 and P-384, its one group in common.
+/// standard server, cnsa2 agrees AES-256 and ML-KEM-1024, the first of its groups the server has.
 #[test]
 fn the_profile_applies_under_every_trust_choice() {
     let pki = Pki::new();
@@ -326,7 +326,7 @@ fn the_profile_applies_under_every_trust_choice() {
         );
         assert_eq!(
             client.negotiated_key_exchange_group().map(|g| g.name()),
-            Some(rustls::NamedGroup::secp384r1),
+            Some(rustls::NamedGroup::MLKEM1024),
             "{trust}"
         );
     }

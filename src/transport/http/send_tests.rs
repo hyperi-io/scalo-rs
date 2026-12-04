@@ -979,9 +979,9 @@ async fn a_tls_refusal_holds_the_batch_once_no_endpoint_takes_it() {
     );
 }
 
-/// The `tls` section reaches the handshake: a cnsa2 client against a cnsa2
-/// server agrees ML-KEM-1024 and AES-256, where the default strong client
-/// would agree P-384.
+/// The `tls` section reaches the handshake: a cnsa2 client against a
+/// standard server agrees ML-KEM-1024, where the default standard client would
+/// agree X25519MLKEM768.
 #[tokio::test]
 async fn the_tls_section_reaches_the_handshake() {
     use crate::tls::test_pki::{Agreed, Front, TestCa, server_tls};
@@ -989,7 +989,7 @@ async fn the_tls_section_reaches_the_handshake() {
     let target = Server::status(200).await;
     let ca = TestCa::new("http handshake ca");
     let (server, _files) =
-        server_tls(&ca, crate::crypto::CryptoProfile::Cnsa2, &[b"http/1.1"]).await;
+        server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[b"http/1.1"]).await;
     let front = Front::start(server, target.addr).await;
     let ca_file = tempfile::NamedTempFile::new().unwrap();
     tokio::fs::write(ca_file.path(), ca.pem()).await.unwrap();

@@ -10,7 +10,7 @@
 //!
 //! `CacheConfig.encryption_key` (when set) drives AES-256-GCM
 //! encryption of every disk-cache entry. The user-supplied key string
-//! is passed through HKDF-SHA256 (with a fixed library-domain salt)
+//! is passed through HKDF-SHA384 (with a fixed library-domain salt)
 //! to produce the 32-byte AES key -- this means the user can supply
 //! any-length string, including a passphrase, without us assuming
 //! they already have 32 bytes of key material.
@@ -21,15 +21,15 @@
 //!
 //! ```json
 //! {
-//!     "v": 1,
+//!     "v": 2,
 //!     "nonce": "<base64-url-no-pad 12 bytes>",
 //!     "ct":    "<base64-url-no-pad ciphertext+tag>"
 //! }
 //! ```
 //!
-//! Version 1 is the only format. A future v2 would gain a header byte
-//! up front (e.g. AAD-bound version + cipher selector) but until we
-//! need to migrate, the JSON envelope is enough.
+//! Version 2 is the format written. A version 1 envelope, keyed through
+//! HKDF-SHA256, is never opened: the cache reads it as a miss, and the next
+//! fetch rewrites it as version 2.
 //!
 //! ## Nonce strategy
 //!
@@ -50,18 +50,20 @@ use aes_gcm::{Aes256Gcm, Key};
 use base64::Engine;
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::Sha384;
 
 use super::error::{SecretsError, SecretsResult};
 
 /// HKDF salt -- fixed per-library so two services with the same
 /// `encryption_key` produce the same derived key (the user's intent
-/// is "same key = same cache"). Not secret. 32 bytes of high-entropy
-/// constant.
-const HKDF_SALT: &[u8] = b"scalo::secrets::cache::v1::hkdf-salt-32bytes!";
+/// is "same key = same cache"). Not secret. scalo-py derives with the same
+/// bytes.
+const HKDF_SALT: &[u8] = b"scalo::secrets::cache::v2::hkdf-salt";
 const HKDF_INFO: &[u8] = b"scalo secrets disk cache AES-256-GCM key";
 
-const ENVELOPE_VERSION: u8 = 1;
+const ENVELOPE_VERSION: u8 = 2;
+/// The HKDF-SHA256 envelope, which the cache reads as a miss.
+const RETIRED_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12; // 96 bits -- standard for AES-GCM
 
 /// AAD prefix. Domain-separates the cache AAD namespace so a future
@@ -96,19 +98,30 @@ impl Envelope {
     }
 }
 
+/// Why [`open`] returned no plaintext.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum OpenError {
+    /// A version 1 envelope, keyed through HKDF-SHA256, which is never opened.
+    #[error("cache envelope version {RETIRED_VERSION} is retired")]
+    Retired,
+    /// A malformed envelope, an unknown version, or failed authentication.
+    #[error("{0}")]
+    Invalid(String),
+}
+
 /// Derive a 32-byte AES-256-GCM key from a user-supplied string.
 ///
-/// HKDF-SHA256 with a fixed library-domain salt + info. The user's
+/// HKDF-SHA384 with a fixed library-domain salt + info. The user's
 /// `encryption_key` can be any length (passphrase or pre-existing
 /// 32-byte key encoded as text). HKDF normalises it.
 fn derive_key(user_key: &str) -> [u8; 32] {
     // Output buffer, not a key: HKDF-Expand overwrites all 32 bytes or the expect below panics.
     let mut out = [0u8; 32];
     // HKDF-Extract + HKDF-Expand. Both calls are infallible for our
-    // sizes (32-byte output well below the 8160-byte limit).
-    let h = Hkdf::<Sha256>::new(Some(HKDF_SALT), user_key.as_bytes());
+    // sizes (32-byte output well below the 12240-byte limit).
+    let h = Hkdf::<Sha384>::new(Some(HKDF_SALT), user_key.as_bytes());
     h.expand(HKDF_INFO, &mut out)
-        .expect("HKDF expand: 32-byte output within HKDF's 8160-byte ceiling");
+        .expect("HKDF expand: 32-byte output within HKDF-SHA384's 12240-byte ceiling");
     out
 }
 
@@ -148,14 +161,22 @@ pub(super) fn seal(user_key: &str, plaintext: &[u8], aad: &[u8]) -> SecretsResul
 ///
 /// # Errors
 ///
-/// `SecretsError::CacheError` on malformed envelope, wrong version,
+/// [`OpenError::Retired`] on a version 1 envelope, and
+/// [`OpenError::Invalid`] on a malformed envelope, an unknown version,
 /// bad base64, or auth failure (wrong key / AAD / tampered ct).
-pub(super) fn open(user_key: &str, envelope_bytes: &[u8], aad: &[u8]) -> SecretsResult<Vec<u8>> {
+pub(super) fn open(
+    user_key: &str,
+    envelope_bytes: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, OpenError> {
     let envelope: Envelope = serde_json::from_slice(envelope_bytes)
-        .map_err(|e| SecretsError::CacheError(format!("envelope parse: {e}")))?;
+        .map_err(|e| OpenError::Invalid(format!("envelope parse: {e}")))?;
 
+    if envelope.v == RETIRED_VERSION {
+        return Err(OpenError::Retired);
+    }
     if envelope.v != ENVELOPE_VERSION {
-        return Err(SecretsError::CacheError(format!(
+        return Err(OpenError::Invalid(format!(
             "unsupported envelope version {} (expected {ENVELOPE_VERSION})",
             envelope.v
         )));
@@ -163,16 +184,16 @@ pub(super) fn open(user_key: &str, envelope_bytes: &[u8], aad: &[u8]) -> Secrets
 
     let nonce_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(envelope.nonce.as_bytes())
-        .map_err(|e| SecretsError::CacheError(format!("nonce base64: {e}")))?;
+        .map_err(|e| OpenError::Invalid(format!("nonce base64: {e}")))?;
     let nonce = Nonce::<Aes256Gcm>::try_from(nonce_bytes.as_slice()).map_err(|_| {
-        SecretsError::CacheError(format!(
+        OpenError::Invalid(format!(
             "nonce length {} (expected {NONCE_LEN})",
             nonce_bytes.len()
         ))
     })?;
     let ct = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(envelope.ct.as_bytes())
-        .map_err(|e| SecretsError::CacheError(format!("ct base64: {e}")))?;
+        .map_err(|e| OpenError::Invalid(format!("ct base64: {e}")))?;
 
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(derive_key(user_key)));
 
@@ -185,9 +206,7 @@ pub(super) fn open(user_key: &str, envelope_bytes: &[u8], aad: &[u8]) -> Secrets
             },
         )
         .map_err(|_| {
-            SecretsError::CacheError(
-                "decrypt failed: wrong key, wrong AAD, or tampered data".into(),
-            )
+            OpenError::Invalid("decrypt failed: wrong key, wrong AAD, or tampered data".into())
         })
 }
 
@@ -210,7 +229,7 @@ mod tests {
     fn wrong_key_fails_authentication() {
         let env = seal("right-key", b"data", AAD).unwrap();
         let err = open("wrong-key", env.as_bytes(), AAD).unwrap_err();
-        assert!(matches!(err, SecretsError::CacheError(_)));
+        assert!(matches!(err, OpenError::Invalid(_)));
     }
 
     #[test]
@@ -223,7 +242,7 @@ mod tests {
         bytes[start] = if bytes[start] == b'A' { b'B' } else { b'A' };
         env = String::from_utf8(bytes).unwrap();
         let err = open("k", env.as_bytes(), AAD).unwrap_err();
-        assert!(matches!(err, SecretsError::CacheError(_)));
+        assert!(matches!(err, OpenError::Invalid(_)));
     }
 
     /// AAD prevents cross-slot file swaps.
@@ -231,7 +250,7 @@ mod tests {
     fn aad_mismatch_fails_authentication() {
         let env = seal("k", b"db-password", b"db_password").unwrap();
         let err = open("k", env.as_bytes(), b"kafka_password").unwrap_err();
-        assert!(matches!(err, SecretsError::CacheError(_)));
+        assert!(matches!(err, OpenError::Invalid(_)));
     }
 
     /// Domain-separated AAD. A future caller using the
@@ -241,7 +260,7 @@ mod tests {
         let env = seal("k", b"db-password", &aad_for("db_password")).unwrap();
         // Same cache_key bytes, no domain prefix -> must fail.
         let err = open("k", env.as_bytes(), b"db_password").unwrap_err();
-        assert!(matches!(err, SecretsError::CacheError(_)));
+        assert!(matches!(err, OpenError::Invalid(_)));
     }
 
     #[test]
@@ -254,8 +273,9 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_envelope_detects_v1_form() {
+    fn looks_like_envelope_detects_the_sealed_form() {
         let env = seal("k", b"x", AAD).unwrap();
+        assert!(env.starts_with(r#"{"v":2,"#), "{env}");
         assert!(Envelope::looks_like(env.as_bytes()));
     }
 
@@ -265,9 +285,10 @@ mod tests {
         assert!(!Envelope::looks_like(legacy));
     }
 
-    /// The shared envelope, sealed by aes-gcm 0.10 / hkdf 0.12 / sha2 0.10,
-    /// still opens, so a crypto crate upgrade can't strand the caches on disk.
-    /// scalo-py opens the same file.
+    /// The shared fixture's key derives to its bytes and its envelope opens,
+    /// so a crypto crate upgrade can't strand the caches on disk. The
+    /// envelope was sealed outside scalo-rs, and scalo-py checks the same
+    /// file.
     #[test]
     fn opens_the_shared_envelope() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -275,6 +296,14 @@ mod tests {
         ))
         .unwrap();
         let text = |name: &str| fixture[name].as_str().unwrap();
+        let derived =
+            derive_key(text("kdf_user_key"))
+                .iter()
+                .fold(String::new(), |mut hex, byte| {
+                    std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}")).unwrap();
+                    hex
+                });
+        assert_eq!(derived, text("kdf_key_hex"));
         let opened = open(
             text("key"),
             text("envelope").as_bytes(),
@@ -284,18 +313,36 @@ mod tests {
         assert_eq!(opened, text("plaintext").as_bytes());
     }
 
-    /// A nonce that is not 12 bytes is refused before decryption.
+    /// A version 1 envelope is retired even under the key it was sealed
+    /// with, an unknown version is invalid, and a nonce that is not 12 bytes
+    /// is refused before decryption.
     #[test]
-    fn short_nonce_returns_error() {
-        let sealed =
-            br#"{"v":1,"nonce":"e6lzvA4Se6g","ct":"3YO8ohZ66vGVtcUY3Tv9tgEgzuCFLCA3le_fTcM"}"#;
-        let err = open("kat-key", sealed, &aad_for("kat_slot")).unwrap_err();
-        assert!(err.to_string().contains("nonce length 8"), "{err}");
+    fn other_envelope_versions_and_short_nonces_never_decrypt() {
+        let aad = aad_for("kat_slot");
+        let v1 =
+            br#"{"v":1,"nonce":"e6lzvA4Se6gKh6aj","ct":"3YO8ohZ66vGVtcUY3Tv9tgEgzuCFLCA3le_fTcM"}"#;
+        assert!(matches!(open("kat-key", v1, &aad), Err(OpenError::Retired)));
+
+        for (sealed, reason) in [
+            (
+                br#"{"v":3,"nonce":"e6lzvA4Se6gKh6aj","ct":"b_afypMPYrnj3GbTK9BOd69IZhQe-W4jhp33WZ4"}"#
+                    .as_slice(),
+                "unsupported envelope version 3",
+            ),
+            (
+                br#"{"v":2,"nonce":"e6lzvA4Se6g","ct":"b_afypMPYrnj3GbTK9BOd69IZhQe-W4jhp33WZ4"}"#
+                    .as_slice(),
+                "nonce length 8",
+            ),
+        ] {
+            let err = open("kat-key", sealed, &aad).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     #[test]
     fn malformed_envelope_returns_error() {
         let err = open("k", b"not json", AAD).unwrap_err();
-        assert!(matches!(err, SecretsError::CacheError(_)));
+        assert!(matches!(err, OpenError::Invalid(_)));
     }
 }

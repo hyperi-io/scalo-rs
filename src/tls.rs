@@ -66,8 +66,11 @@ use rustls::{NamedGroup, ProtocolVersion};
 
 mod client;
 mod failure;
+pub(crate) mod hybrid;
 #[cfg(test)]
 mod matrix_tests;
+#[cfg(test)]
+mod openssl_interop_tests;
 mod pin;
 mod profile;
 mod server;
@@ -80,7 +83,7 @@ pub(crate) use client::{NoRoots, build_client_tls_with};
 pub use profile::{ProfileSettings, is_post_quantum};
 pub use server::{CertResolver, HandshakeError, Reloaded, ServerTls, ServerTlsOptions};
 
-pub use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+pub use crate::crypto::{CryptoProfile, KeyShare, OpenSslLists, TlsProfiles};
 pub use crate::tls_config::{
     ClientAuth, ClientTlsConfig, InvalidPin, ServerTlsConfig, SpkiPin, TlsFailure, TrustChoice,
     Whose,

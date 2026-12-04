@@ -1714,7 +1714,8 @@ mod tests {
     }
 
     /// Every `tls` key reaches the config through the cascade, from YAML and
-    /// from the environment, which wins, and a single CA path reads as a list.
+    /// from the environment, which wins, a single CA path reads as a list, and
+    /// the retired profile name `commercial` reads as `standard`.
     #[cfg(feature = "config")]
     #[test]
     fn tls_keys_reach_the_config_through_the_cascade() {
@@ -1752,7 +1753,7 @@ mod tests {
         assert_eq!(
             config.tls,
             ClientTlsConfig {
-                profile: CryptoProfile::Commercial,
+                profile: CryptoProfile::Standard,
                 trust: TrustChoice::Platform,
                 ca_paths: vec!["/etc/tls/ca.pem".into()],
                 client_cert_path: Some("/etc/tls/client.pem".into()),

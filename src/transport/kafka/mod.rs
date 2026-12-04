@@ -855,53 +855,25 @@ pub(super) fn set_tls(client_config: &mut ClientConfig, config: &KafkaConfig) {
             .unwrap_or_else(|_| crate::crypto::TlsProfiles::app_default());
         let tls12 = tls.profile.has_tls12() && profiles.options(tls.profile).allow_tls12;
         openssl_floor::apply(tls.profile, tls12);
-        let lists = OpenSslLists::of(tls.profile);
-        client_config.set("ssl.cipher.suites", lists.tls12_ciphers);
-        if let Some(groups) = lists.groups {
-            client_config.set("ssl.curves.list", groups);
-        }
-        if let Some(sigalgs) = lists.sigalgs {
-            client_config.set("ssl.sigalgs.list", sigalgs);
+        let lists = tls.profile.openssl_lists(tls12);
+        client_config.set("ssl.cipher.suites", cipher_suites(lists));
+        if lists.apply_groups_and_sigalgs {
+            client_config.set("ssl.curves.list", lists.groups);
+            client_config.set("ssl.sigalgs.list", lists.sigalgs);
         }
     }
 }
 
-/// A profile in OpenSSL's names, for librdkafka.
-struct OpenSslLists {
-    /// The TLS 1.2 suites, which a peer reaches only where the version floor
-    /// is not set. A profile with no TLS 1.2 suites gives strong's.
-    tls12_ciphers: &'static str,
-    /// Key-exchange groups, set only where the profile needs groups OpenSSL
-    /// 3.5 and later name: older OpenSSL refuses a list naming them.
-    groups: Option<&'static str>,
-    /// Signature schemes, set only where the profile narrows OpenSSL's.
-    sigalgs: Option<&'static str>,
-}
-
-impl OpenSslLists {
-    fn of(profile: crate::crypto::CryptoProfile) -> Self {
-        use crate::crypto::CryptoProfile;
-
-        const STRONG_TLS12: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384";
-        match profile {
-            CryptoProfile::Strong => Self {
-                tls12_ciphers: STRONG_TLS12,
-                groups: None,
-                sigalgs: None,
-            },
-            CryptoProfile::Commercial => Self {
-                tls12_ciphers: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:\
-                                ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:\
-                                ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305",
-                groups: None,
-                sigalgs: None,
-            },
-            CryptoProfile::Cnsa2 => Self {
-                tls12_ciphers: STRONG_TLS12,
-                groups: Some("MLKEM1024:P-384"),
-                sigalgs: Some("ECDSA+SHA384:mldsa87"),
-            },
-        }
+/// librdkafka's `ssl.cipher.suites` for `lists`. With TLS 1.2 off the floor
+/// file refuses it, and standard's TLS 1.2 suites bound what a peer gets
+/// while the file is not written.
+fn cipher_suites(lists: crate::crypto::OpenSslLists) -> &'static str {
+    if lists.tls12_ciphers.is_empty() {
+        crate::crypto::CryptoProfile::Standard
+            .openssl_lists(true)
+            .tls12_ciphers
+    } else {
+        lists.tls12_ciphers
     }
 }
 
@@ -1268,9 +1240,23 @@ fn client_build_error(client: &str, error: &KafkaError) -> TransportError {
             "Failed to create {client}: a librdkafka key or value holds a NUL byte"
         )),
         KafkaError::ClientCreation(reason) if !is_thread_start_failure(reason) => {
-            TransportError::Config(format!("Failed to create {client}: {reason}"))
+            TransportError::Config(format!(
+                "Failed to create {client}: {reason}{}",
+                openssl_3_5_hint(reason)
+            ))
         }
         other => TransportError::Connection(format!("Failed to create {client}: {other}")),
+    }
+}
+
+/// The cause of a refused group or signature list, which only the cnsa2
+/// profiles set: librdkafka's OpenSSL predates the ML-KEM and ML-DSA names.
+/// Empty for any other failure.
+fn openssl_3_5_hint(reason: &str) -> &'static str {
+    if reason.contains("ssl.curves.list") || reason.contains("ssl.sigalgs.list") {
+        ": the cnsa2 profiles need librdkafka built on OpenSSL 3.5 or later"
+    } else {
+        ""
     }
 }
 
@@ -4270,7 +4256,8 @@ mod tests {
     }
 
     /// Only a failure to start the client's threads stays `Connection`: those
-    /// are the `rd_kafka_new` failures a retry can outlast.
+    /// are the `rd_kafka_new` failures a retry can outlast. A refused group
+    /// list names OpenSSL 3.5.
     #[test]
     fn a_thread_start_failure_stays_a_connection_error() {
         for reason in [
@@ -4291,6 +4278,20 @@ mod tests {
         assert!(matches!(error, TransportError::Config(_)), "{error}");
         let error = client_build_error("consumer", &KafkaError::Global(RDKafkaErrorCode::Fail));
         assert!(matches!(error, TransportError::Connection(_)), "{error}");
+        let error = client_build_error(
+            "producer",
+            &KafkaError::ClientCreation(
+                "ssl.curves.list failed: error:0A080106:SSL routines::passed invalid argument: \
+                 group 'MLKEM1024' cannot be set"
+                    .into(),
+            ),
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with("need librdkafka built on OpenSSL 3.5 or later"),
+            "{error}"
+        );
     }
 
     /// With no refresh loop to recover, auto-discovery that cannot reach the
@@ -5222,7 +5223,12 @@ mod tests {
                 client.get("ssl.cipher.suites"),
                 Some("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384")
             );
-            assert_eq!(client.get("ssl.curves.list"), None);
+            assert_eq!(
+                client.get("ssl.curves.list"),
+                None,
+                "standard leaves groups to OpenSSL"
+            );
+            assert_eq!(client.get("ssl.sigalgs.list"), None);
         }
         let native = with(ClientTlsConfig {
             ca_paths: vec![a.clone()],
@@ -5242,8 +5248,22 @@ mod tests {
                 client.get("ssl.key.location"),
                 Some(a.to_string_lossy().as_ref())
             );
-            assert_eq!(client.get("ssl.curves.list"), Some("MLKEM1024:P-384"));
-            assert_eq!(client.get("ssl.sigalgs.list"), Some("ECDSA+SHA384:mldsa87"));
+            assert_eq!(
+                client.get("ssl.curves.list"),
+                Some("MLKEM1024:SecP384r1MLKEM1024:secp384r1")
+            );
+            assert_eq!(
+                client.get("ssl.sigalgs.list"),
+                Some("ecdsa_secp384r1_sha384:mldsa87")
+            );
+        }
+        let strict = with(ClientTlsConfig {
+            profile: CryptoProfile::Cnsa2Strict,
+            ..bundle(vec![a.clone()])
+        });
+        for client in built(&strict) {
+            assert_eq!(client.get("ssl.curves.list"), Some("MLKEM1024"));
+            assert_eq!(client.get("ssl.sigalgs.list"), Some("mldsa87"));
         }
         let plain = KafkaConfig {
             tls: bundle(vec![a.clone()]),

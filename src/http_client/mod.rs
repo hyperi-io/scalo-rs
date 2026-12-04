@@ -68,7 +68,7 @@
 //!   retry_non_idempotent: false
 //!   user_agent: "my-app/1.0"
 //!   tls:
-//!     profile: strong
+//!     profile: standard
 //! ```
 
 pub mod config;
@@ -655,8 +655,9 @@ mod tests {
     }
 
     /// The client's TLS comes from its `tls` section and profile: a TLS
-    /// 1.2-only server is refused on the default strong profile and reached on
-    /// commercial, and a `server_name` is refused at build.
+    /// 1.2-only server is refused on the default standard profile and reached
+    /// once the app default sets allow_tls12, and a `server_name` is refused at
+    /// build.
     #[tokio::test]
     async fn the_tls_section_and_profile_reach_the_handshake() {
         use crate::tls::test_pki::{TestCa, tls12_https_server};
@@ -684,9 +685,13 @@ mod tests {
             .unwrap()
         };
 
-        let refused = client(CryptoProfile::Strong).get(&url).await;
-        assert!(refused.is_err(), "strong reached a TLS 1.2-only server");
-        let reached = client(CryptoProfile::Commercial).get(&url).await.unwrap();
+        let refused = client(CryptoProfile::Standard).get(&url).await;
+        assert!(refused.is_err(), "standard reached a TLS 1.2-only server");
+        crate::tls::TlsProfiles::set_app_default(
+            crate::tls::TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
+        )
+        .unwrap();
+        let reached = client(CryptoProfile::Standard).get(&url).await.unwrap();
         assert_eq!(reached.status(), StatusCode::OK);
 
         let named = HttpClient::new(HttpClientConfig {
@@ -713,6 +718,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.pem");
         std::fs::write(&empty, "").unwrap();
+        // The server below answers TLS 1.2 only.
+        crate::tls::TlsProfiles::set_app_default(
+            crate::tls::TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
+        )
+        .unwrap();
         let client = temp_env::with_vars(
             [
                 ("SSL_CERT_FILE", Some(empty.as_os_str())),
@@ -722,7 +732,7 @@ mod tests {
                 HttpClient::new(HttpClientConfig {
                     max_retries: 0,
                     tls: ClientTlsConfig {
-                        profile: CryptoProfile::Commercial,
+                        profile: CryptoProfile::Standard,
                         ..ClientTlsConfig::default()
                     },
                     ..HttpClientConfig::default()
