@@ -152,9 +152,10 @@ const GROUPS: [(&str, &dyn SupportedKxGroup); 6] = [
     ("X25519", kx::X25519),
 ];
 
-const CERTS: [(&str, &SignatureAlgorithm); 2] = [
+const CERTS: [(&str, &SignatureAlgorithm); 3] = [
     ("ECDSA-P256", &rcgen::PKCS_ECDSA_P256_SHA256),
     ("ECDSA-P384", &rcgen::PKCS_ECDSA_P384_SHA384),
+    ("ML-DSA-87", &rcgen::PKCS_ML_DSA_87),
 ];
 
 const SUITES: [(&str, SupportedCipherSuite); 3] = [
@@ -189,15 +190,22 @@ fn by_cert(c: &mut Criterion) {
     bench_handshakes(c, "tls_handshake_cert", &cases);
 }
 
-/// Each scalo profile as shipped, on an ECDSA P-384 certificate.
+/// Each scalo profile as shipped, on an ECDSA P-384 certificate, or ML-DSA-87
+/// for cnsa2-strict, which refuses every other certificate.
 fn by_profile(c: &mut Criterion) {
-    let pki = Pki::new(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let p384 = Pki::new(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let ml_dsa = Pki::new(&rcgen::PKCS_ML_DSA_87);
     let cases: Vec<Case> = CryptoProfile::ALL
         .iter()
         .map(|profile| {
             let settings =
                 ProfileSettings::new(*profile, &TlsProfiles::default(), KeyShare::Profile);
-            let (client, server) = configs(&settings.provider(), &pki);
+            let pki = if *profile == CryptoProfile::Cnsa2Strict {
+                &ml_dsa
+            } else {
+                &p384
+            };
+            let (client, server) = configs(&settings.provider(), pki);
             (profile.as_str().to_string(), client, server)
         })
         .collect();
