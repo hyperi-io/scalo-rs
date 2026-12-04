@@ -97,38 +97,48 @@ ClickHouse ignores its `ecdhCurve` setting from 25.5 and takes any group in Open
 
 ## What it costs
 
-Measured on desktop-ubuntu, a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle, on 4 Dec 2026. rustls 0.23.48 on the aws-lc-rs provider, release build. Each handshake is client and server in one thread, full TLS 1.3, resumption off, a two-certificate chain. A server alone is about half.
+Measured on desktop-ubuntu, a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle (load 0.00), on 5 Dec 2026. rustls 0.23.48 on the aws-lc-rs provider, release build of `benches/tls_profiles.rs` (`cargo bench --bench tls_profiles --all-features`). Each handshake is client and server in one thread, full TLS 1.3, resumption off, a two-certificate chain. A server alone is about half.
+
+Each profile as shipped:
+
+| Profile | Key exchange and chain | Both ends, median | Bytes on the wire |
+| --- | --- | --- | --- |
+| `standard` | X25519MLKEM768, ECDSA P-384 | 637 us | 3,735 |
+| `cnsa2` | ML-KEM-1024, ECDSA P-384 | 594 us | 4,509 |
+| `cnsa2-strict` | ML-KEM-1024, ML-DSA-87 | 527 us | 23,094 |
 
 Key exchange, on an ECDSA P-384 chain and AES-256-GCM:
 
 | Group | Both ends, median | Bytes on the wire |
 | --- | --- | --- |
-| X25519MLKEM768 | 537 us | 3,727 |
-| SecP256r1MLKEM768 | 573 us | 3,795 |
-| ML-KEM-1024 | 593 us | 4,529 |
-| X25519 | 574 us | 1,455 |
-| P-256 | 623 us | 1,523 |
-| P-384 | 868 us | 1,585 |
+| X25519MLKEM768 | 552 us | 3,730 |
+| SecP256r1MLKEM768 | 576 us | 3,796 |
+| ML-KEM-1024 | 609 us | 4,529 |
+| X25519 | 597 us | 1,456 |
+| P-256 | 627 us | 1,524 |
+| P-384 | 874 us | 1,586 |
 
 Certificate chain, on X25519MLKEM768 and AES-256-GCM:
 
 | Chain | Both ends | Bytes |
 | --- | --- | --- |
-| ECDSA P-256 | 316 us | 3,576 |
-| ECDSA P-384 | 629 us | 3,726 |
+| ECDSA P-256 | 320 us | 3,572 |
+| ECDSA P-384 | 637 us | 3,729 |
+| ML-DSA-87 | 569 us | 22,318 |
 
 Bulk, 1 MiB in 16 KiB records, sealed and opened in one thread:
 
 | Suite | Throughput |
 | --- | --- |
-| AES-128-GCM | 2.17 GiB/s |
-| AES-256-GCM | 1.93 GiB/s |
-| ChaCha20-Poly1305 | 0.94 GiB/s |
+| AES-128-GCM | 2.13 GiB/s |
+| AES-256-GCM | 1.88 GiB/s |
+| ChaCha20-Poly1305 | 0.90 GiB/s |
 
-- ML-KEM costs next to nothing: X25519MLKEM768 runs at X25519's speed, and ML-KEM-1024 adds about 20 us and 3 KB.
-- The P-384 certificate is the biggest cost, 313 us over P-256 a handshake. The P-384 key-exchange fallback adds about 300 us over the hybrids.
-- 1,000 new connections a second on `standard` (X25519MLKEM768, P-384 chain) costs about 0.27 core on the server.
-- AES-256-GCM is 11% slower than AES-128-GCM, and one core seals and opens about 2 GB/s.
+- ML-KEM costs next to nothing. X25519MLKEM768 runs at X25519's speed, and ML-KEM-1024 adds about 10 us and 3 KB over X25519.
+- The P-384 certificate is the biggest cost, 317 us over P-256 a handshake. The P-384 key-exchange fallback adds about 300 us over the hybrids.
+- A handshake on an ML-DSA-87 chain takes less time than on a P-384 one, 569 us against 637 us, but sends 22 KB where P-384 sends 4 KB. `cnsa2-strict` is the fastest profile and the heaviest on the wire.
+- 1,000 new connections a second on `standard` cost about 0.32 core on the server.
+- AES-256-GCM is 12% slower than AES-128-GCM, and one core seals and opens about 2 GB/s.
 
 ## TLS 1.2 and the key share
 
