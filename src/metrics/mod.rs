@@ -1185,7 +1185,7 @@ impl MetricsManager {
                 axum::routing::get(|| async {
                     (
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        r#"{"status":"alive"}"#,
+                        crate::probe::ALIVE,
                     )
                 }),
             )
@@ -1508,7 +1508,7 @@ async fn handle_connection(
         (
             "200 OK",
             Some("application/json"),
-            r#"{"status":"alive"}"#.to_string(),
+            crate::probe::ALIVE.to_string(),
         )
     } else if request_line.starts_with("GET /readyz") {
         let (ready, body) = readiness_fn.answer().wire();

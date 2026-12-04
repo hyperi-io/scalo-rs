@@ -1,0 +1,9 @@
+{
+  "description": "The exact bytes each scalo listener sends on its probe routes: compact JSON, no spaces, ending in one newline. Both libraries assert every row.",
+  "bodies": [
+    {"path": "/livez", "status": 200, "content_type": "application/json", "body": "{\"status\":\"alive\"}\n"},
+    {"path": "/readyz", "status": 200, "content_type": "application/json", "body": "{\"status\":\"ready\"}\n"},
+    {"path": "/readyz", "status": 503, "content_type": "application/json", "when": "the app has not been handed control", "body": "{\"status\":\"starting\"}\n"},
+    {"path": "/readyz", "status": 503, "content_type": "application/json", "when": "a readiness check or health component says no", "body": "{\"status\":\"not_ready\"}\n"}
+  ]
+}

@@ -392,8 +392,11 @@ impl std::future::Future for ServerFuture {
 
 /// Liveness endpoint handler.
 async fn health_live() -> impl IntoResponse {
-    (StatusCode::OK, "OK")
+    (StatusCode::OK, [JSON], crate::probe::ALIVE)
 }
+
+/// The content type of every probe body.
+const JSON: (axum::http::HeaderName, &str) = (axum::http::header::CONTENT_TYPE, "application/json");
 
 /// Readiness endpoint handler.
 ///
@@ -409,9 +412,13 @@ async fn health_ready(ready: Arc<AtomicBool>) -> impl IntoResponse {
     let registry_ready = true;
 
     if locally_ready && registry_ready {
-        (StatusCode::OK, "OK")
+        (StatusCode::OK, [JSON], crate::probe::READY)
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "NOT READY")
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [JSON],
+            crate::probe::NOT_READY,
+        )
     }
 }
 

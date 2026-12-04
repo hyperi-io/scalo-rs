@@ -46,6 +46,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
   issues: write
   packages: write
   pull-requests: write
@@ -66,7 +67,7 @@ jobs:
   # A change to behaviour scalo-py mirrors moves its shared corpus, or says why not.
   parity-corpus:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GH_RUNNER_DEFAULT || 'ubuntu-26.04' }}
     permissions:
       contents: read
     steps:
@@ -81,7 +82,7 @@ jobs:
   notify-scalo-py:
     needs: ci
     if: needs.ci.outputs.will-release == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.GH_RUNNER_DEFAULT || 'ubuntu-26.04' }}
     permissions: {}
     steps:
       - name: App token for scalo-py

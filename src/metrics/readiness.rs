@@ -66,9 +66,9 @@ impl ReadyAnswer {
     #[must_use]
     pub(crate) const fn wire(self) -> (bool, &'static str) {
         match self {
-            Self::Ready => (true, r#"{"status":"ready"}"#),
-            Self::Starting => (false, r#"{"status":"starting"}"#),
-            Self::NotReady => (false, r#"{"status":"not_ready"}"#),
+            Self::Ready => (true, crate::probe::READY),
+            Self::Starting => (false, crate::probe::STARTING),
+            Self::NotReady => (false, crate::probe::NOT_READY),
         }
     }
 }
@@ -196,6 +196,9 @@ mod tests {
         assert!(ReadyAnswer::Ready.wire().0);
         assert!(!ReadyAnswer::Starting.wire().0);
         assert!(!ReadyAnswer::NotReady.wire().0);
-        assert_eq!(ReadyAnswer::Starting.wire().1, r#"{"status":"starting"}"#);
+        assert_eq!(
+            ReadyAnswer::Starting.wire().1,
+            "{\"status\":\"starting\"}\n"
+        );
     }
 }
