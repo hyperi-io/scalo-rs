@@ -15,7 +15,7 @@
 //!
 //! ```yaml
 //! tls:
-//!   profile: strong            # strong | commercial | cnsa2
+//!   profile: standard          # standard | cnsa2 | cnsa2-strict
 //!   trust: native              # native | platform | bundle
 //!   ca_paths: [/etc/tls/ca.pem]
 //!   client_cert_path: /etc/tls/client.pem
@@ -241,8 +241,9 @@ impl schemars::JsonSchema for SpkiPin {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientTlsConfig {
-    /// `strong` (default), `commercial` or `cnsa2`. Per-profile settings, such
-    /// as `allow_tls12`, live in the `tls.profiles` cascade section.
+    /// `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
+    /// settings, such as `allow_tls12`, live in the `tls.profiles` cascade
+    /// section.
     pub profile: CryptoProfile,
     /// `native` (default), `platform` or `bundle`, as in [`TrustChoice`].
     pub trust: TrustChoice,
@@ -474,7 +475,7 @@ impl std::fmt::Display for ClientAuth {
 ///
 /// ```yaml
 /// tls:
-///   profile: strong
+///   profile: standard
 ///   cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
 ///   key_file: /etc/tls/tls.key        # or key_secret
 ///   ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
@@ -487,7 +488,7 @@ impl std::fmt::Display for ClientAuth {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerTlsConfig {
-    /// `strong` (default), `commercial` or `cnsa2`.
+    /// `standard` (default), `cnsa2` or `cnsa2-strict`.
     pub profile: CryptoProfile,
     /// PEM certificate chain, leaf first.
     pub cert_file: Option<PathBuf>,

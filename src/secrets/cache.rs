@@ -287,7 +287,8 @@ impl DiskTier {
     ///
     /// Detects encryption envelopes by their `"v":` JSON marker and
     /// decrypts via [`crypto::open`] when an encryption key is
-    /// configured. A plaintext entry is read only under the same
+    /// configured. A retired envelope version is a miss, logged at debug,
+    /// and the next fetch rewrites it. A plaintext entry is read only under the same
     /// `allow_plaintext_disk_cache` opt-in that lets one be written, and
     /// never once an `encryption_key` is set: either way it is skipped
     /// with a warning and the secret is fetched from its source, which
@@ -314,6 +315,14 @@ impl DiskTier {
             };
             match crypto::open(user_key.expose(), &raw, &crypto::aad_for(key)) {
                 Ok(plain) => plain,
+                Err(crypto::OpenError::Retired) => {
+                    debug!(
+                        file = %cache_file.display(),
+                        "cache file is a retired envelope version -- skipping; the next fetch \
+                         rewrites it",
+                    );
+                    return None;
+                }
                 Err(e) => {
                     tracing::warn!(
                         file = %cache_file.display(),
@@ -875,6 +884,42 @@ mod tests {
         assert!(
             plaintext_left_for(&reader).is_none(),
             "an app with an encryption_key served a plaintext file"
+        );
+    }
+
+    /// A version 1 envelope, sealed under the right key, reads as a miss,
+    /// and the write after the refetch replaces it with version 2.
+    #[test]
+    fn a_version_1_envelope_is_a_miss_and_is_rewritten() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = CacheConfig {
+            enabled: true,
+            directory: Some(temp_dir.path().to_path_buf()),
+            encryption_key: Some(crate::SensitiveString::new("kat-key".to_string())),
+            allow_plaintext_disk_cache: false,
+            ..Default::default()
+        };
+        let file = temp_dir.path().join(key_to_filename("kat_slot"));
+        std::fs::write(
+            &file,
+            br#"{"v":1,"nonce":"e6lzvA4Se6gKh6aj","ct":"3YO8ohZ66vGVtcUY3Tv9tgEgzuCFLCA3le_fTcM"}"#,
+        )
+        .unwrap();
+
+        let mut cache = SecretCache::new(&config).unwrap();
+        assert!(cache.get("kat_slot").is_none());
+        cache
+            .set("kat_slot", &SecretValue::new(b"refetched".to_vec()))
+            .unwrap();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.starts_with(r#"{"v":2,"#), "{written}");
+        assert_eq!(
+            SecretCache::new(&config)
+                .unwrap()
+                .get("kat_slot")
+                .unwrap()
+                .as_bytes(),
+            b"refetched"
         );
     }
 }

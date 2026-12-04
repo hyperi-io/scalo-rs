@@ -98,7 +98,7 @@ pub struct OtlpConfig {
 
     /// Client TLS for an `https://` endpoint, the [`ClientTlsConfig`] every
     /// transport reads. Without it an `https://` endpoint takes the defaults:
-    /// `strong`, the OS root store. With it, the endpoint must be `https://`.
+    /// `standard`, the OS root store. With it, the endpoint must be `https://`.
     /// `server_name` is taken under `grpc` only: under `http` the endpoint's
     /// host is the name checked.
     pub tls: Option<ClientTlsConfig>,

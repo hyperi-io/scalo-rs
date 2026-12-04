@@ -421,9 +421,9 @@ async fn each_stream_protocol_and_framing_round_trips() {
     }
 }
 
-/// The `tls` section reaches the handshake: a cnsa2 client against a cnsa2
-/// receiver agrees ML-KEM-1024 and AES-256, where the default strong client
-/// would agree P-384.
+/// The `tls` section reaches the handshake: a cnsa2 client against a
+/// standard receiver agrees ML-KEM-1024, where the default standard client
+/// would agree X25519MLKEM768.
 #[tokio::test]
 async fn the_tls_section_reaches_the_handshake() {
     use crate::crypto::CryptoProfile;
@@ -431,7 +431,7 @@ async fn the_tls_section_reaches_the_handshake() {
 
     let peer = StreamPeer::start(None, StreamMode::Keep).await;
     let ca = TestCa::new("syslog handshake ca");
-    let (tls, files) = server_tls(&ca, CryptoProfile::Cnsa2, &[]).await;
+    let (tls, files) = server_tls(&ca, CryptoProfile::Standard, &[]).await;
     let front = Front::start(tls, peer.addr).await;
     let ca_file = files.path().join("ca.pem");
     write(&ca_file, &ca.pem());

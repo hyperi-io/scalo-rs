@@ -785,7 +785,7 @@ impl GrpcTransport {
     async fn new_inner(options: GrpcTransportBuilder<'_>) -> TransportResult<Self> {
         let config = options.config;
         config.check_compression()?;
-        config.check_listen()?;
+        config.check_listen(crate::env::is_production())?;
         let pending = options.hold_registry();
         #[cfg(feature = "governor")]
         let pressure = options.pressure;
@@ -900,13 +900,6 @@ impl GrpcTransport {
             local_addr = Some(listener.local_addr().map_err(|e| {
                 TransportError::Config(format!("cannot read the address bound for {addr}: {e}"))
             })?);
-            if config.warns_plaintext_listen(crate::env::is_production()) {
-                tracing::warn!(
-                    listen = %addr,
-                    "gRPC: the Push listener serves plaintext in production -- set listen_tls"
-                );
-            }
-
             let shutdown = async move {
                 sd_rx.await.ok();
             };
@@ -2911,15 +2904,15 @@ mod tests {
     }
 
     /// The `tls` section reaches the handshake: a cnsa2 client against a
-    /// cnsa2 server agrees ML-KEM-1024 and AES-256, where the default strong
-    /// client would agree P-384.
+    /// standard server agrees ML-KEM-1024, where the default standard client
+    /// would agree X25519MLKEM768.
     #[tokio::test]
     async fn the_tls_section_reaches_the_handshake() {
         use crate::tls::test_pki::{Agreed, Front, TestCa, server_tls};
 
         let (server, _) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
         let ca = TestCa::new("grpc handshake ca");
-        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Cnsa2, &[b"h2"]).await;
+        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[b"h2"]).await;
         let front = Front::start(tls, server.local_addr().unwrap()).await;
         let ca_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(ca_file.path(), ca.pem()).unwrap();
@@ -3056,34 +3049,83 @@ mod tests {
         }
     }
 
-    /// The build refuses `listen_tls` with no `listen`, and a plaintext
-    /// listener warns only where the deployment is production.
+    /// The build refuses `listen_tls` with no `listen` anywhere, and a
+    /// plaintext listener off loopback in production unless
+    /// `allow_insecure_transport` opts in.
     #[test]
-    fn listen_tls_needs_listen_and_plaintext_warns_in_production_only() {
+    fn listen_tls_needs_listen_and_production_refuses_plaintext() {
         let tls = Some(crate::tls::ServerTlsConfig::from_files("/c.pem", "/k.pem"));
         let client = GrpcConfig::client("http://peer:6000");
-        let plaintext = GrpcConfig::server("127.0.0.1:6000");
+        let plaintext = GrpcConfig::server("0.0.0.0:6000");
+        let opted_in = GrpcConfig {
+            allow_insecure_transport: true,
+            ..GrpcConfig::server("0.0.0.0:6000")
+        };
         let secured = GrpcConfig {
             listen_tls: tls.clone(),
-            ..GrpcConfig::server("127.0.0.1:6000")
+            ..GrpcConfig::server("0.0.0.0:6000")
         };
         let orphan = GrpcConfig {
             listen_tls: tls,
             ..GrpcConfig::client("http://peer:6000")
         };
-        let refusal = orphan.check_listen().unwrap_err().to_string();
-        assert!(refusal.contains("listen_tls needs listen"), "{refusal}");
-        assert!(secured.check_listen().is_ok());
 
-        for (name, config, production, want) in [
-            ("client only, dev", &client, false, false),
-            ("client only, production", &client, true, false),
-            ("plaintext, dev", &plaintext, false, false),
-            ("plaintext, production", &plaintext, true, true),
-            ("TLS, production", &secured, true, false),
+        let unencrypted = Some("receives data unencrypted");
+        for (name, config, production, refused) in [
+            ("client only, dev", &client, false, None),
+            ("client only, production", &client, true, None),
+            ("plaintext, dev", &plaintext, false, None),
+            ("plaintext, production", &plaintext, true, unencrypted),
+            ("plaintext opted in, production", &opted_in, true, None),
+            ("TLS, production", &secured, true, None),
+            (
+                "listen_tls alone, dev",
+                &orphan,
+                false,
+                Some("listen_tls needs listen"),
+            ),
         ] {
-            assert_eq!(config.warns_plaintext_listen(production), want, "{name}");
+            let got = config.check_listen(production).err().map(|e| e.to_string());
+            match refused {
+                None => assert_eq!(got, None, "{name}"),
+                Some(reason) => assert!(got.is_some_and(|e| e.contains(reason)), "{name}"),
+            }
         }
+
+        for (listen, loopback) in [
+            ("127.0.0.1:6101", true),
+            ("127.0.0.2:6000", true),
+            ("[::1]:6000", true),
+            ("localhost:6000", true),
+            ("LocalHost:6000", true),
+            ("0.0.0.0:6000", false),
+            ("[::]:6000", false),
+            (":6000", false),
+            ("10.0.0.5:6000", false),
+            ("localhost.example:6000", false),
+        ] {
+            let refused = GrpcConfig::server(listen).check_listen(true).is_err();
+            assert_eq!(refused, !loopback, "{listen} in production");
+        }
+    }
+
+    /// A production build of a plaintext listener fails before it binds,
+    /// naming the fix, and one on loopback binds.
+    #[tokio::test]
+    async fn a_production_plaintext_listener_fails_the_build_off_loopback() {
+        let (refused, loopback) = temp_env::async_with_vars(
+            [("APP_ENV", Some("production"))],
+            Box::pin(async {
+                (
+                    GrpcTransport::new(&GrpcConfig::server("0.0.0.0:0")).await,
+                    GrpcTransport::new(&GrpcConfig::server("127.0.0.1:0")).await,
+                )
+            }),
+        )
+        .await;
+        let error = refused.err().map_or_default(|e| e.to_string());
+        assert!(error.contains("set listen_tls"), "{error}");
+        assert!(loopback.is_ok(), "a loopback listener binds in production");
     }
 
     /// Record headers, the dedup key among them, reach `recv` from a

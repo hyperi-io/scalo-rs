@@ -201,7 +201,7 @@ An `https://` endpoint runs TLS with the `tls` section every transport reads ([.
 
 ### Receiving
 
-- TLS: `listen_tls` serves TLS on `listen` with the server section every listener reads ([../api/tls.md](../api/tls.md)): `profile`, `cert_file` or `cert_secret`, `key_file` or `key_secret`, `ca_files`, `client_auth`, `reload_interval_secs` and `handshake_timeout_ms`. The listener offers ALPN `h2`, the one protocol the client accepts. With `client_auth: required`, a client with no certificate from the CA sees a closed connection, so it is `Backpressured`. Unset, `listen` serves plaintext, and with `APP_ENV=production` it logs one warning at bind ([runtime-context](../runtime/runtime-context.md)). `listen_tls` without `listen` is refused at build.
+- TLS: `listen_tls` serves TLS on `listen` with the server section every listener reads ([../api/tls.md](../api/tls.md)): `profile`, `cert_file` or `cert_secret`, `key_file` or `key_secret`, `ca_files`, `client_auth`, `reload_interval_secs` and `handshake_timeout_ms`. The listener offers ALPN `h2`, the one protocol the client accepts. With `client_auth: required`, a client with no certificate from the CA sees a closed connection, so it is `Backpressured`. Unset, `listen` serves plaintext, which the build refuses with `APP_ENV=production` unless `allow_insecure_transport: true` opts in, for an audited case such as mesh-encrypted in-cluster traffic ([runtime-context](../runtime/runtime-context.md)). A loopback `listen` (127.0.0.0/8, `::1` or `localhost`) needs neither, because its traffic never leaves the host or pod. `listen_tls` without `listen` is refused at build.
 
 ```yaml
 transport:
@@ -464,7 +464,7 @@ transport:
 - Body framing: `framing` splits each body into records, and `json` takes an array or NDJSON on one path, see [http.md](http.md#receiving-body-framing). A declared length over `max_body_bytes` is 413 at once. `max_in_flight_bytes` below `max_body_bytes` is refused at construction.
 - Content-Encoding: none or `identity` queues the body as it came. `gzip` and `zstd` are decoded through [`scalo::compression`](../compression.md) before the record is queued, to at most `max_body_bytes`: past that is 413, and bytes that do not decode are 400. Decoding reserves `max_body_bytes` more from `max_in_flight_bytes` for its output, answering 503 when that does not fit, and the record then holds its decoded size. Any other coding, or a list of codings, is 415 before the body is read. Nothing refused is queued.
 
-- Client TLS: the `tls` section ([../api/tls.md](../api/tls.md#client-trust)), with `pin_sha256` for key pins. Unset, it is `strong` with `native` trust. `server_name` is refused: the endpoint's host is the name checked.
+- Client TLS: the `tls` section ([../api/tls.md](../api/tls.md#client-trust)), with `pin_sha256` for key pins. Unset, it is `standard` with `native` trust. `server_name` is refused: the endpoint's host is the name checked.
 - Cancellation safety: send is `reqwest`'s async path -- drop
   cancels the in-flight request. Receive drains from an internal
   mpsc, drop-safe.

@@ -18,7 +18,7 @@ transport:
       resource_attributes:
         deployment.environment.name: prod
       tls:
-        profile: strong           # strong (default), commercial or cnsa2
+        profile: standard         # standard (default), cnsa2 or cnsa2-strict
         trust: bundle             # native (default), platform or bundle
         ca_paths: [/etc/tls/ca.pem]
         client_cert_path: /etc/tls/client.pem
@@ -34,7 +34,7 @@ transport:
   - an `https://` endpoint naming no port keeps 443, where hosted collectors behind a TLS gateway listen
   - a named port is used as given, so `http://localhost:4317` under `http` stays on 4317
   - under `http`, `/v1/logs` and `/v1/metrics` are appended, and an endpoint ending in either is read as the base before it, so `https://collector:4318/v1/logs` sends metrics to `https://collector:4318/v1/metrics`
-- TLS: an `https://` endpoint with no `tls` section takes the defaults (`strong`, the OS root store), and a `tls` section beside an `http://` endpoint is refused at build. The section is the `ClientTlsConfig` every transport reads ([../api/tls.md](../api/tls.md#client-trust)), and both protocols take every key, but `server_name` under `grpc` only: under `http` the endpoint's host is the name checked.
+- TLS: an `https://` endpoint with no `tls` section takes the defaults (`standard`, the OS root store), and a `tls` section beside an `http://` endpoint is refused at build. The section is the `ClientTlsConfig` every transport reads ([../api/tls.md](../api/tls.md#client-trust)), and both protocols take every key, but `server_name` under `grpc` only: under `http` the endpoint's host is the name checked.
 - Headers: gRPC metadata or HTTP headers on every request, commonly an API key. They are never logged or serialised back out, and a name or value the protocol cannot carry fails the build, naming the header and not its value.
 - Deadline: `timeout_ms` (default 10 s, 0 refused) bounds each export, connect and TLS handshake included. `send_batch_by` answers by its deadline when that comes first. Either one running out is `Backpressured`: the records may have arrived, so the retry can duplicate them. gRPC sends the limit as `grpc-timeout` too.
 - Proxy: `proxy` is `none`, `system` or an `http://` proxy URL, as for the HTTP transport ([http.md](http.md#proxy-redirects-and-logs)). gRPC and an `https` collector go through an HTTP CONNECT tunnel. A refused CONNECT is `Backpressured`, so the records are held and sent again. It is counted in `transport_proxy_refused_total`, logged once per run with the proxy's status and the collector's port, and fails `is_healthy()` and the `transport:otlp` health check until an export goes through.

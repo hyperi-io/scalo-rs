@@ -776,19 +776,19 @@ mod tests {
             }
         }
 
-        /// The section's profile reaches the handshake: a strong client meets
-        /// a cnsa2 server on P-384, where a strong server agrees the hybrid.
+        /// The section's profile reaches the handshake: a standard client meets
+        /// a cnsa2 server on ML-KEM-1024, where a standard server agrees X25519MLKEM768.
         #[tokio::test]
         async fn the_tls_section_profile_reaches_the_handshake() {
             let ca = TestCa::new("http profile ca");
             for (profile, group) in [
                 (
-                    crate::crypto::CryptoProfile::Strong,
+                    crate::crypto::CryptoProfile::Standard,
                     rustls::NamedGroup::X25519MLKEM768,
                 ),
                 (
                     crate::crypto::CryptoProfile::Cnsa2,
-                    rustls::NamedGroup::secp384r1,
+                    rustls::NamedGroup::MLKEM1024,
                 ),
             ] {
                 let dir = tempfile::TempDir::new().unwrap();

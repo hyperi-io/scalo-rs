@@ -707,15 +707,10 @@ fn record_handshake(
             Some(ProtocolVersion::TLSv1_2) => "1.2",
             _ => "other",
         };
-        let key_exchange = if group.is_some_and(super::profile::is_post_quantum) {
-            "post_quantum"
-        } else {
-            "classical"
-        };
         metrics::counter!(
             "tls_handshakes_total",
             "protocol" => protocol,
-            "key_exchange" => key_exchange
+            "key_exchange" => super::profile::key_exchange_label(group)
         )
         .increment(1);
     }

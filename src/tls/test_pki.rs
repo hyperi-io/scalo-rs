@@ -26,9 +26,14 @@ use tokio_rustls::client::TlsStream;
 use super::profile::ProfileSettings;
 use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
 
-/// A fresh ECDSA P-384 key, the key every profile verifies, cnsa2 included.
+/// A fresh ECDSA P-384 key, the key every profile but cnsa2-strict verifies.
 fn p384_key() -> KeyPair {
     KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
+}
+
+/// A fresh ML-DSA-87 key, the one key cnsa2-strict verifies.
+fn ml_dsa_87_key() -> KeyPair {
+    KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap()
 }
 
 /// The names a leaf is valid for unless a test names its own.
@@ -66,11 +71,21 @@ impl Leaf {
 
 impl TestCa {
     pub(crate) fn new(name: &str) -> Self {
+        Self::on_key(name, p384_key())
+    }
+
+    /// A CA on an ML-DSA-87 key, so every certificate it signs carries an
+    /// ML-DSA-87 signature.
+    pub(crate) fn ml_dsa_87(name: &str) -> Self {
+        Self::on_key(name, ml_dsa_87_key())
+    }
+
+    fn on_key(name: &str, key: KeyPair) -> Self {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.distinguished_name.push(DnType::CommonName, name);
-        let issuer = CertifiedIssuer::self_signed(params, p384_key()).unwrap();
+        let issuer = CertifiedIssuer::self_signed(params, key).unwrap();
         Self { issuer }
     }
 
@@ -106,6 +121,12 @@ impl TestCa {
     /// A `localhost` server certificate on a P-256 key, which cnsa2 refuses.
     pub(crate) fn server_p256(&self, name: &str) -> Leaf {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        self.leaf_on(name, ExtendedKeyUsagePurpose::ServerAuth, key, LEAF_HOSTS)
+    }
+
+    /// A `localhost` server certificate on an ML-DSA-87 key.
+    pub(crate) fn server_ml_dsa_87(&self, name: &str) -> Leaf {
+        let key = ml_dsa_87_key();
         self.leaf_on(name, ExtendedKeyUsagePurpose::ServerAuth, key, LEAF_HOSTS)
     }
 
@@ -148,7 +169,7 @@ pub(crate) fn connector(ca_pem: &str, identity: Option<&Leaf>, alpn: &[&[u8]]) -
         roots.add(cert.unwrap()).unwrap();
     }
     let settings = ProfileSettings::new(
-        CryptoProfile::Strong,
+        CryptoProfile::Standard,
         &TlsProfiles::default(),
         KeyShare::Profile,
     );
@@ -328,8 +349,18 @@ pub(crate) async fn server_tls_with(
     alpn: &[&[u8]],
     client_auth: super::ClientAuth,
 ) -> (super::ServerTls, tempfile::TempDir) {
+    server_tls_on(ca, &ca.server("front"), profile, alpn, client_auth).await
+}
+
+/// [`server_tls_with`] serving `leaf`, which `ca` signed.
+pub(crate) async fn server_tls_on(
+    ca: &TestCa,
+    leaf: &Leaf,
+    profile: CryptoProfile,
+    alpn: &[&[u8]],
+    client_auth: super::ClientAuth,
+) -> (super::ServerTls, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let leaf = ca.server("front");
     let (cert, key, ca_file) = (
         dir.path().join("cert.pem"),
         dir.path().join("key.pem"),

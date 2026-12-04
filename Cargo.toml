@@ -458,7 +458,8 @@ async-trait = ">=0.1.92, <0.2"
 # Reads the `log` facade's max level in the logger tests. Already in the graph through tracing-log.
 log = ">=0.4.35, <0.5"
 git2 = ">=0.21.0, <0.22"
-rcgen = ">=0.14.10, <0.15"
+# `aws_lc_rs` generates the ML-DSA-87 keys of the cnsa2-strict test PKI. aws-lc-rs is already in the graph through rustls.
+rcgen = { version = ">=0.14.10, <0.15", features = ["aws_lc_rs"] }
 # Builds msgpack test fixtures. The library decodes with rmpv.
 rmp-serde = ">=1.3.1, <2"
 proptest = ">=1.12.0, <2"

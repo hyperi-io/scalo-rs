@@ -1,0 +1,191 @@
+{
+  "description": "Each TLS profile scalo has: its name, whether it is the default, its allow_tls12 default and whether allow_tls12 can be set, whether it fails closed, the suites, groups and signature schemes it offers in rustls's names, and the profile a refused handshake names next. Each settings row is one allow_tls12 value the profile takes, with the versions offered, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, null where it leaves one to OpenSSL, and the OPENSSL_CONF floor file byte for byte. apply_groups_and_sigalgs says whether Kafka and the floor file set the groups and signature algorithms. rustls has no name for SecP384r1MLKEM1024, so the rustls list carries the RFC 10024 name. tls12_suites are those offered with allow_tls12 on, empty where it can't be on. rules hold the default profile, the retired names and what each loads as, the load errors for an unknown name and for fips, the allow_tls12 key and its default, and the profiles that refuse it.",
+  "rules": {
+    "default": "standard",
+    "retired": {
+      "strong": "standard",
+      "commercial": "standard",
+      "prod": "standard",
+      "devtest": "standard",
+      "highsec": "cnsa2"
+    },
+    "unknown_name_error": "unknown TLS profile `<name>`: choose standard, cnsa2 or cnsa2-strict",
+    "fips_error": "TLS profile `fips` needs a FIPS 140-3 build of scalo, and this build is not one: choose standard, cnsa2 or cnsa2-strict",
+    "allow_tls12_key": "tls.profiles.<name>.allow_tls12",
+    "allow_tls12_default": false,
+    "allow_tls12_refused": [
+      "cnsa2",
+      "cnsa2-strict"
+    ]
+  },
+  "cases": [
+    {
+      "name": "standard",
+      "is_default": true,
+      "allow_tls12_default": false,
+      "allow_tls12_settable": true,
+      "fails_closed": false,
+      "rustls": {
+        "tls13_suites": [
+          "TLS13_AES_256_GCM_SHA384"
+        ],
+        "tls12_suites": [
+          "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
+        ],
+        "groups": [
+          "X25519MLKEM768",
+          "secp256r1MLKEM768",
+          "MLKEM1024",
+          "secp384r1",
+          "secp256r1"
+        ],
+        "signatures": [
+          "ECDSA_NISTP384_SHA384",
+          "ECDSA_NISTP256_SHA256",
+          "ECDSA_NISTP521_SHA512",
+          "RSA_PSS_SHA512",
+          "RSA_PSS_SHA384",
+          "RSA_PSS_SHA256",
+          "RSA_PKCS1_SHA512",
+          "RSA_PKCS1_SHA384",
+          "RSA_PKCS1_SHA256",
+          "ML_DSA_44",
+          "ML_DSA_65",
+          "ML_DSA_87"
+        ]
+      },
+      "settings": [
+        {
+          "allow_tls12": false,
+          "versions": [
+            "TLSv1.3"
+          ],
+          "openssl_lists": {
+            "apply_groups_and_sigalgs": false,
+            "min_protocol": "TLSv1.3",
+            "tls13_ciphersuites": "TLS_AES_256_GCM_SHA384",
+            "tls12_ciphers": "",
+            "groups": "X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:secp384r1:prime256v1",
+            "sigalgs": "ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256:mldsa44:mldsa65:mldsa87"
+          },
+          "kafka": {
+            "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+            "ssl.curves.list": null,
+            "ssl.sigalgs.list": null
+          },
+          "config_text": "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start\nopenssl_conf = scalo_openssl\n\n[scalo_openssl]\nssl_conf = scalo_ssl\n\n[scalo_ssl]\nsystem_default = scalo_tls\n\n[scalo_tls]\nMinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384\n"
+        },
+        {
+          "allow_tls12": true,
+          "versions": [
+            "TLSv1.3",
+            "TLSv1.2"
+          ],
+          "openssl_lists": {
+            "apply_groups_and_sigalgs": false,
+            "min_protocol": "TLSv1.2",
+            "tls13_ciphersuites": "TLS_AES_256_GCM_SHA384",
+            "tls12_ciphers": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+            "groups": "X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:secp384r1:prime256v1",
+            "sigalgs": "ecdsa_secp384r1_sha384:ecdsa_secp256r1_sha256:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256:mldsa44:mldsa65:mldsa87"
+          },
+          "kafka": {
+            "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+            "ssl.curves.list": null,
+            "ssl.sigalgs.list": null
+          },
+          "config_text": "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start\nopenssl_conf = scalo_openssl\n\n[scalo_openssl]\nssl_conf = scalo_ssl\n\n[scalo_ssl]\nsystem_default = scalo_tls\n\n[scalo_tls]\nMinProtocol = TLSv1.2\nCiphersuites = TLS_AES_256_GCM_SHA384\n"
+        }
+      ],
+      "wider": null
+    },
+    {
+      "name": "cnsa2",
+      "is_default": false,
+      "allow_tls12_default": false,
+      "allow_tls12_settable": false,
+      "fails_closed": true,
+      "rustls": {
+        "tls13_suites": [
+          "TLS13_AES_256_GCM_SHA384"
+        ],
+        "tls12_suites": [],
+        "groups": [
+          "MLKEM1024",
+          "SecP384r1MLKEM1024",
+          "secp384r1"
+        ],
+        "signatures": [
+          "ECDSA_NISTP384_SHA384",
+          "ML_DSA_87"
+        ]
+      },
+      "settings": [
+        {
+          "allow_tls12": false,
+          "versions": [
+            "TLSv1.3"
+          ],
+          "openssl_lists": {
+            "apply_groups_and_sigalgs": true,
+            "min_protocol": "TLSv1.3",
+            "tls13_ciphersuites": "TLS_AES_256_GCM_SHA384",
+            "tls12_ciphers": "",
+            "groups": "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+            "sigalgs": "ecdsa_secp384r1_sha384:mldsa87"
+          },
+          "kafka": {
+            "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+            "ssl.curves.list": "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+            "ssl.sigalgs.list": "ecdsa_secp384r1_sha384:mldsa87"
+          },
+          "config_text": "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start\nopenssl_conf = scalo_openssl\n\n[scalo_openssl]\nssl_conf = scalo_ssl\n\n[scalo_ssl]\nsystem_default = scalo_tls\n\n[scalo_tls]\nMinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384\nGroups = MLKEM1024:SecP384r1MLKEM1024:secp384r1\nSignatureAlgorithms = ecdsa_secp384r1_sha384:mldsa87\n"
+        }
+      ],
+      "wider": "standard"
+    },
+    {
+      "name": "cnsa2-strict",
+      "is_default": false,
+      "allow_tls12_default": false,
+      "allow_tls12_settable": false,
+      "fails_closed": true,
+      "rustls": {
+        "tls13_suites": [
+          "TLS13_AES_256_GCM_SHA384"
+        ],
+        "tls12_suites": [],
+        "groups": [
+          "MLKEM1024"
+        ],
+        "signatures": [
+          "ML_DSA_87"
+        ]
+      },
+      "settings": [
+        {
+          "allow_tls12": false,
+          "versions": [
+            "TLSv1.3"
+          ],
+          "openssl_lists": {
+            "apply_groups_and_sigalgs": true,
+            "min_protocol": "TLSv1.3",
+            "tls13_ciphersuites": "TLS_AES_256_GCM_SHA384",
+            "tls12_ciphers": "",
+            "groups": "MLKEM1024",
+            "sigalgs": "mldsa87"
+          },
+          "kafka": {
+            "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+            "ssl.curves.list": "MLKEM1024",
+            "ssl.sigalgs.list": "mldsa87"
+          },
+          "config_text": "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start\nopenssl_conf = scalo_openssl\n\n[scalo_openssl]\nssl_conf = scalo_ssl\n\n[scalo_ssl]\nsystem_default = scalo_tls\n\n[scalo_tls]\nMinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384\nGroups = MLKEM1024\nSignatureAlgorithms = mldsa87\n"
+        }
+      ],
+      "wider": "cnsa2"
+    }
+  ]
+}

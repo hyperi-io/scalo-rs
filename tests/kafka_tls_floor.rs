@@ -12,11 +12,11 @@
 //! process of its own, with the environment a deployment would give it, and
 //! sends one record to Apache Kafka in Docker:
 //!
-//! - `strong` against a TLS 1.2-only listener is refused, naming
+//! - `standard` against a TLS 1.2-only listener is refused, naming
 //!   `allow_tls12`.
-//! - `strong` with `allow_tls12` set through the cascade reaches it.
-//! - `strong` reaches a TLS 1.3-only listener.
-//! - With `OPENSSL_CONF` unset nothing sets the floor, so `strong` reaches
+//! - `standard` with `allow_tls12` set through the cascade reaches it.
+//! - `standard` reaches a TLS 1.3-only listener.
+//! - With `OPENSSL_CONF` unset nothing sets the floor, so `standard` reaches
 //!   the TLS 1.2-only listener: the floor, and nothing else, refused row one.
 //!
 //! Skips when Docker is absent, and fails instead of skipping under CI.
@@ -90,7 +90,7 @@ fn ran_as_probe() -> bool {
 }
 
 /// Re-run this binary as the probe against `broker`, with `OPENSSL_CONF` at
-/// `openssl_conf` or unset, and `allow_tls12` on strong when asked. Returns
+/// `openssl_conf` or unset, and `allow_tls12` on standard when asked. Returns
 /// the probe's outcome line.
 fn probe(broker: &str, ca: &str, openssl_conf: Option<&std::path::Path>, tls12: bool) -> String {
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
@@ -104,7 +104,7 @@ fn probe(broker: &str, ca: &str, openssl_conf: Option<&std::path::Path>, tls12: 
     }
     if tls12 {
         command.env(
-            format!("{PREFIX}__TLS__PROFILES__STRONG__ALLOW_TLS12"),
+            format!("{PREFIX}__TLS__PROFILES__STANDARD__ALLOW_TLS12"),
             "true",
         );
     }
@@ -163,15 +163,15 @@ async fn the_floor_holds_on_each_row() {
     // (row, listener, OPENSSL_CONF set, allow_tls12, the outcome starts with, and names)
     let rows: [(&str, &str, bool, bool, &str, &str); 4] = [
         (
-            "strong against TLS 1.2 only",
+            "standard against TLS 1.2 only",
             &broker.tls12_only,
             true,
             false,
             "refused",
-            "peer supports only TLS 1.2: enable allow_tls12 on profile strong",
+            "peer supports only TLS 1.2: enable allow_tls12 on profile standard",
         ),
         (
-            "strong with allow_tls12 against TLS 1.2 only",
+            "standard with allow_tls12 against TLS 1.2 only",
             &broker.tls12_only,
             true,
             true,
@@ -179,7 +179,7 @@ async fn the_floor_holds_on_each_row() {
             "",
         ),
         (
-            "strong against TLS 1.3 only",
+            "standard against TLS 1.3 only",
             &broker.tls13_only,
             true,
             false,
@@ -187,7 +187,7 @@ async fn the_floor_holds_on_each_row() {
             "",
         ),
         (
-            "strong with OPENSSL_CONF unset against TLS 1.2 only",
+            "standard with OPENSSL_CONF unset against TLS 1.2 only",
             &broker.tls12_only,
             false,
             false,

@@ -178,32 +178,32 @@ mod tests {
         let start = std::time::Instant::now();
         let later = start + TLS12_WARN_INTERVAL;
         let cases: [(&str, &'static str, CryptoProfile, std::time::Instant, bool); 5] = [
-            ("first", "warn-a", CryptoProfile::Commercial, start, true),
+            ("first", "warn-a", CryptoProfile::Standard, start, true),
             (
                 "same key, same instant",
                 "warn-a",
-                CryptoProfile::Commercial,
+                CryptoProfile::Standard,
                 start,
                 false,
             ),
             (
                 "another profile",
                 "warn-a",
-                CryptoProfile::Strong,
+                CryptoProfile::Cnsa2,
                 start,
                 true,
             ),
             (
                 "another role",
                 "warn-b",
-                CryptoProfile::Commercial,
+                CryptoProfile::Standard,
                 start,
                 true,
             ),
             (
                 "a full interval later",
                 "warn-a",
-                CryptoProfile::Commercial,
+                CryptoProfile::Standard,
                 later,
                 true,
             ),

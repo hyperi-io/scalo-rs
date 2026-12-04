@@ -48,6 +48,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.54"
       reason: "Matching, masking and filters move onto grippo: FieldSource takes json() for its cel methods, Lookup gains Number, TopicFilters replaces passes_filters, and the filter classifier and CompiledFilter lose their tier-1 variants. Consumers move in lockstep per docs/migrations/2.14.54.md."
+    - tool: cargo-semver-checks
+      id: "2.14.67"
+      reason: "The TLS profile set is replaced (standard, cnsa2, cnsa2-strict), GrpcConfig gains allow_insecure_transport, and the OTLP metric and tracing configs gain tls. Consumers move in lockstep per docs/migrations/2.14.67.md."
 test:
   enabled: true
   coverage: false

@@ -49,9 +49,17 @@ pub struct GrpcConfig {
 
     /// TLS for `listen`: the [`ServerTlsConfig`](crate::tls::ServerTlsConfig)
     /// every listener reads, with its profile, certificate, key, client CAs,
-    /// `client_auth` and reload. Unset, `listen` serves plaintext. It needs
-    /// `listen`.
+    /// `client_auth` and reload. Unset, `listen` serves plaintext, which
+    /// production refuses off loopback without `allow_insecure_transport`. It
+    /// needs `listen`.
     pub listen_tls: Option<crate::tls::ServerTlsConfig>,
+
+    /// Let `listen` serve plaintext in production. Default `false`: the build
+    /// refuses a production listener with no `listen_tls`, so data never
+    /// arrives in the clear by accident. A loopback `listen` (127.0.0.0/8,
+    /// `::1` or `localhost`) needs no opt-in. Set `true` only for an audited
+    /// case, such as mesh-encrypted in-cluster traffic.
+    pub allow_insecure_transport: bool,
 
     /// Client endpoint URI (e.g., "http://loader:6000"). When set, the
     /// transport can send messages to a remote server, over TLS when it is
@@ -124,7 +132,7 @@ pub struct GrpcConfig {
 
     /// Client TLS for an `https://` endpoint, the
     /// [`ClientTlsConfig`](crate::tls::ClientTlsConfig) every transport reads.
-    /// An `https://` endpoint with no section takes the defaults: `strong`,
+    /// An `https://` endpoint with no section takes the defaults: `standard`,
     /// the OS root store, the endpoint's host as the name. A section beside an
     /// `http://` endpoint is refused.
     pub tls: Option<crate::tls::ClientTlsConfig>,
@@ -227,6 +235,7 @@ impl Default for GrpcConfig {
         Self {
             listen: None,
             listen_tls: None,
+            allow_insecure_transport: false,
             endpoint: None,
             recv_buffer_size: 10_000,
             recv_timeout_ms: 100,
@@ -303,27 +312,42 @@ impl GrpcConfig {
             .map_err(|e| crate::transport::TransportError::Config(e.to_string()))
     }
 
-    /// `listen_tls`, which needs `listen`.
+    /// `listen` and `listen_tls` together: `listen_tls` needs `listen`, and a
+    /// production listener on anything but loopback needs `listen_tls` or
+    /// `allow_insecure_transport`. `is_production` is
+    /// [`crate::env::is_production`]'s answer, passed in so the rule can be
+    /// tested for both postures.
     ///
     /// # Errors
     ///
-    /// `TransportError::Config` when `listen_tls` is set with no `listen`.
-    pub(crate) fn check_listen(&self) -> crate::transport::TransportResult<()> {
+    /// `TransportError::Config` when `listen_tls` is set with no `listen`, or
+    /// `listen` would serve plaintext off the host in production.
+    pub(crate) fn check_listen(
+        &self,
+        is_production: bool,
+    ) -> crate::transport::TransportResult<()> {
         if self.listen_tls.is_some() && self.listen.is_none() {
             return Err(crate::transport::TransportError::Config(
                 "gRPC: listen_tls needs listen".to_string(),
             ));
         }
+        if is_production
+            && !self.allow_insecure_transport
+            && self.listen_tls.is_none()
+            && self
+                .listen
+                .as_deref()
+                .is_some_and(|listen| !is_loopback(listen))
+        {
+            return Err(crate::transport::TransportError::Config(
+                "gRPC: listen with no listen_tls receives data unencrypted and is not \
+                 permitted in production -- set listen_tls, or set \
+                 allow_insecure_transport=true to deliberately opt in (e.g. mesh-encrypted \
+                 in-cluster traffic)"
+                    .to_string(),
+            ));
+        }
         Ok(())
-    }
-
-    /// Whether `listen` serves plaintext on a production deployment, which the
-    /// receive server logs once at bind. `is_production` is
-    /// [`crate::env::is_production`]'s answer, passed in so the rule can be
-    /// tested for both postures.
-    #[must_use]
-    pub(crate) fn warns_plaintext_listen(&self, is_production: bool) -> bool {
-        is_production && self.listen.is_some() && self.listen_tls.is_none()
     }
 
     /// Set max message size.
@@ -343,6 +367,17 @@ impl GrpcConfig {
 }
 
 impl crate::transport::traits::FromCascade for GrpcConfig {}
+
+/// Whether `listen` binds a loopback address: an IP in 127.0.0.0/8, `::1`, or
+/// the host `localhost`. Traffic to it never leaves the host.
+fn is_loopback(listen: &str) -> bool {
+    match listen.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr.ip().is_loopback(),
+        Err(_) => listen
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
+    }
+}
 
 #[cfg(all(test, feature = "yaml", feature = "figment"))]
 mod tests {

@@ -12,3 +12,8 @@ regexes = ['''CBBB821E8FAF364F79835C438B1DA6120C2BF624''']
 [[allowlists]]
 description = "Placeholder APT key fingerprint in tests and docs (not a key)"
 regexes = ['''0123456789ABCDEF0123456789ABCDEF01234567''']
+
+# The HKDF-SHA384 test vector in the shared secrets cache fixture, derived from the public passphrase beside it.
+[[allowlists]]
+description = "Secrets cache KDF test vector (derived from a published passphrase, not a key)"
+regexes = ['''7e437b09dbb9133746c73846315dda9d465e0449cf297e700b83c98eab595ac1''']

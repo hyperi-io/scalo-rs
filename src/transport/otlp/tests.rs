@@ -188,7 +188,7 @@ async fn grpc_collector(answer: Answer, seen: Shared, ca: Option<&TestCa>) -> So
     };
     let (tls, _files) = crate::tls::test_pki::server_tls_with(
         ca,
-        crate::crypto::CryptoProfile::Strong,
+        crate::crypto::CryptoProfile::Standard,
         &[b"h2"],
         crate::tls::ClientAuth::Required,
     )
@@ -1299,8 +1299,8 @@ async fn exports_go_through_a_connect_proxy() {
 }
 
 /// The `tls` section reaches the handshake under both protocols: a cnsa2
-/// client against a cnsa2 collector agrees ML-KEM-1024 and AES-256, where the
-/// default strong client would agree P-384.
+/// client against a standard collector agrees ML-KEM-1024, where the default
+/// standard client would agree X25519MLKEM768.
 #[tokio::test]
 async fn the_tls_section_reaches_the_handshake() {
     use crate::tls::test_pki::{Agreed, Front, server_tls};
@@ -1315,7 +1315,7 @@ async fn the_tls_section_reaches_the_handshake() {
         } else {
             http_collector(Answer::Accept, Arc::clone(&seen)).await
         };
-        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Cnsa2, &[alpn]).await;
+        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[alpn]).await;
         let front = Front::start(tls, collector).await;
         let transport = super::OtlpTransport::new(&OtlpConfig {
             endpoint: format!("https://localhost:{}", front.addr.port()),

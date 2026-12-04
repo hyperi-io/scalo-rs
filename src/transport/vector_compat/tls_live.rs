@@ -78,7 +78,7 @@ async fn source_on(ca: &TestCa, profile: CryptoProfile, ask_for_client: bool) ->
 }
 
 async fn source(ca: &TestCa, ask_for_client: bool) -> Source {
-    source_on(ca, CryptoProfile::Strong, ask_for_client).await
+    source_on(ca, CryptoProfile::Standard, ask_for_client).await
 }
 
 /// Push one event and say whether the source took it. An accepted push reaches
@@ -191,13 +191,13 @@ async fn a_client_certificate_reaches_a_source_that_asks_for_one() {
     assert!(push(&client(&source, &with), &mut source, 2).await);
 }
 
-/// The `tls` section reaches the handshake: a cnsa2 client against a cnsa2
-/// source agrees ML-KEM-1024 and AES-256, where the default strong client
-/// would agree P-384.
+/// The `tls` section reaches the handshake: a cnsa2 client against a
+/// standard source agrees ML-KEM-1024, where the default standard client would
+/// agree X25519MLKEM768.
 #[tokio::test]
 async fn the_tls_section_reaches_the_handshake() {
     let ca = TestCa::new("vector-ca");
-    let mut source = source_on(&ca, CryptoProfile::Cnsa2, false).await;
+    let mut source = source_on(&ca, CryptoProfile::Standard, false).await;
     let (_dir, ca_path) = ca_file(&ca);
     let cnsa2 = ClientTlsConfig {
         profile: CryptoProfile::Cnsa2,

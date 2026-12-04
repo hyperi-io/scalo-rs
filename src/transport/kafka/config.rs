@@ -1237,9 +1237,10 @@ pub struct KafkaConfig {
     /// [`ClientTlsConfig`](crate::tls_config::ClientTlsConfig) every transport
     /// reads, mapped onto librdkafka's properties, which owns the TLS stack.
     ///
-    /// `profile` sets the TLS 1.2 cipher list, and cnsa2 its groups and
-    /// signature schemes too. The version floor goes through the file
-    /// `OPENSSL_CONF` names, one per process (`docs/tls-profiles.md`).
+    /// `profile` sets the TLS 1.2 cipher list, the groups and the signature
+    /// schemes, which need librdkafka on OpenSSL 3.5 or later. The version
+    /// floor goes through the file `OPENSSL_CONF` names, one per process
+    /// (`docs/tls-profiles.md`).
     /// `trust: native` with CA files trusts the OS store and the files,
     /// `bundle` the files alone, and `platform` is the Windows certificate
     /// store, taken on Windows only. Pins, `server_name` and a classical
@@ -2336,7 +2337,7 @@ mod tests {
         std::fs::write(
             dir.path().join("settings.yaml"),
             "kafka:\n  brokers: [broker:9093]\n  security_protocol: ssl\n  tls:\n    \
-             profile: commercial\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
+             profile: standard\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
              client_cert_path: /etc/tls/client.crt\n    client_key_path: /etc/tls/client.key\n",
         )
         .unwrap();
