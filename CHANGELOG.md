@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.69](https://github.com/hyperi-io/scalo-rs/compare/v2.14.68...v2.14.69) (2026-12-04)
+
+### Bug Fixes
+
+* **kafka:** reject clients that can't meet their TLS floor ([26ece09](https://github.com/hyperi-io/scalo-rs/commit/26ece099669dbae72455d76a7c688bb3015b0f59)), closes [#254](https://github.com/hyperi-io/scalo-rs/issues/254) [#256](https://github.com/hyperi-io/scalo-rs/issues/256)
+
 ## [2.14.68](https://github.com/hyperi-io/scalo-rs/compare/v2.14.67...v2.14.68) (2026-12-04)
 
 ### Bug Fixes
