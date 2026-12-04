@@ -1,6 +1,6 @@
 # TLS profiles
 
-Every TLS client and server scalo builds names a profile, and the profile sets the protocol versions, cipher suites, key-exchange groups and signature schemes. A connection never builds its own cipher or curve list. There are three profiles, and `strong` is the default. Clients inside other libraries keep those libraries' TLS: Vault through `vaultrs`, AWS Secrets Manager through the AWS SDK, and the OpenTelemetry exporters.
+Every TLS client and server scalo builds names a profile, and the profile sets the protocol versions, cipher suites, key-exchange groups and signature schemes. A connection never builds its own cipher or curve list. There are three profiles, and `strong` is the default. Clients inside other libraries keep those libraries' TLS: Vault through `vaultrs` and AWS Secrets Manager through the AWS SDK.
 
 ```yaml
 transport:

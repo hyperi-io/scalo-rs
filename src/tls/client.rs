@@ -189,6 +189,34 @@ impl ClientTlsConfig {
         }
         Ok(tls)
     }
+
+    /// The [`ClientTls`] a call to `endpoint` runs: `section`, or the defaults
+    /// when there is none, for `https://`, and none for any other scheme.
+    ///
+    /// # Errors
+    ///
+    /// A `section` beside any other scheme, and the errors of
+    /// [`client_tls`](Self::client_tls), as text.
+    #[cfg(any(
+        feature = "transport-grpc",
+        feature = "otel-metrics",
+        feature = "otel-tracing"
+    ))]
+    pub(crate) fn for_endpoint(
+        section: Option<&Self>,
+        endpoint: &str,
+    ) -> Result<Option<ClientTls>, String> {
+        match (super::is_https(endpoint), section) {
+            (false, None) => Ok(None),
+            (false, Some(_)) => Err("TLS: a tls section needs an https:// endpoint".to_string()),
+            (true, section) => section
+                .cloned()
+                .unwrap_or_default()
+                .client_tls()
+                .map(Some)
+                .map_err(|e| e.to_string()),
+        }
+    }
 }
 
 /// Build a rustls [`ClientConfig`] for `tls`.

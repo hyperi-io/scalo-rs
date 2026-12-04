@@ -16,7 +16,7 @@ tls:
   key_share: profile         # profile | classical
 ```
 
-The HTTP, gRPC, OTLP (both protocols), syslog, Vector-compat and Kafka transports all take this section under `tls`. A CA list takes a single path in place of the list. An unknown key fails the load, so the old one-file `ca_path` is refused by name.
+The HTTP, gRPC, OTLP (both protocols), syslog, Vector-compat and Kafka transports all take this section under `tls`, and so do the OTLP metric and span exporters, under `metrics.otel.tls` and `otel_tracing.tls`. A CA list takes a single path in place of the list. An unknown key fails the load, so the old one-file `ca_path` is refused by name.
 
 | `trust` | Accepts a server certificate from | CA files |
 | --- | --- | --- |
@@ -42,9 +42,9 @@ openssl x509 -in server.pem -pubkey -noout | openssl pkey -pubin -outform der \
   | openssl dgst -sha256 -binary | base64
 ```
 
-`server_name` is the name the certificate is checked against and sent as SNI, in place of the endpoint's host. gRPC, OTLP over gRPC, Vector compat and syslog take it. HTTP and OTLP over HTTP check the endpoint's host, and refuse it. Kafka refuses pins, `server_name` and a classical `key_share`, takes `platform` on Windows only, and maps the rest onto librdkafka's properties ([tls-profiles.md](../tls-profiles.md#fips-and-kafka)).
+`server_name` is the name the certificate is checked against and sent as SNI, in place of the endpoint's host. gRPC, OTLP over gRPC, Vector compat and syslog take it, and so do the exporters under `grpc`. HTTP and OTLP over HTTP check the endpoint's host, and refuse it. Kafka refuses pins, `server_name` and a classical `key_share`, takes `platform` on Windows only, and maps the rest onto librdkafka's properties ([tls-profiles.md](../tls-profiles.md#fips-and-kafka)).
 
-The gRPC transports run this config over each stream they dial, so gRPC takes every trust choice, pins and the profile like the rest. The channel asks for ALPN `h2` and refuses a server that does not agree to it. scalo enables none of tonic's own TLS features.
+The gRPC transports and the gRPC exporters run this config over each stream they dial, so gRPC takes every trust choice, pins and the profile like the rest. The channel asks for ALPN `h2` and refuses a server that does not agree to it. scalo enables none of tonic's own TLS features.
 
 The build logs the profile, whether TLS 1.2 is on, the trust choice, the number of CA files and whether mutual TLS is on at info, each file read at debug, and a native root that could not be read at warn. Paths are logged, never key material.
 

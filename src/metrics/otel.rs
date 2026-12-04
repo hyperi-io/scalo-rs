@@ -325,45 +325,60 @@ fn resolve_config(config: &OtelMetricsConfig) -> ResolvedOtelConfig {
     }
 }
 
-/// Build the OTLP metric exporter for the given protocol and endpoint.
+/// Build the OTLP metric exporter for the given protocol and endpoint, on
+/// scalo's client TLS from `tls` for an `https://` endpoint.
 ///
 /// The timeout is the per-attempt deadline, so an endpoint that accepts and
 /// then stalls fails the attempt instead of holding the exporter open.
 fn build_otlp_exporter(
     resolved: &ResolvedOtelConfig,
+    tls: Option<&crate::otel_tls::Section>,
 ) -> Result<opentelemetry_otlp::MetricExporter, MetricsError> {
+    let timeout = resolved.export_timeout;
     match resolved.protocol {
         OtelProtocol::Grpc => {
+            let failed = |e: &dyn std::fmt::Display| {
+                MetricsError::BuildError(format!("OTel gRPC exporter: {e}"))
+            };
             if !resolved.headers.is_empty() {
                 tracing::warn!(
                     "metrics.otel.headers are only applied on the http protocol; \
                      set OTEL_EXPORTER_OTLP_HEADERS for grpc"
                 );
             }
-            opentelemetry_otlp::MetricExporter::builder()
+            let builder = opentelemetry_otlp::MetricExporter::builder()
                 .with_tonic()
                 .with_endpoint(&resolved.endpoint)
-                .with_timeout(resolved.export_timeout)
+                .with_timeout(timeout);
+            crate::otel_tls::on_tonic(builder, &resolved.endpoint, tls, timeout)
+                .map_err(|e| failed(&e))?
                 .build()
-                .map_err(|e| MetricsError::BuildError(format!("OTel gRPC exporter: {e}")))
+                .map_err(|e| failed(&e))
         }
-        // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
-        OtelProtocol::Http => opentelemetry_otlp::MetricExporter::builder()
-            .with_http()
-            .with_endpoint(crate::otel_endpoint::append_signal_path(
-                &resolved.endpoint,
-                "v1/metrics",
-            ))
-            .with_timeout(resolved.export_timeout)
-            .with_headers(
-                resolved
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.expose().to_string()))
-                    .collect(),
-            )
-            .build()
-            .map_err(|e| MetricsError::BuildError(format!("OTel HTTP exporter: {e}"))),
+        OtelProtocol::Http => {
+            let failed = |e: &dyn std::fmt::Display| {
+                MetricsError::BuildError(format!("OTel HTTP exporter: {e}"))
+            };
+            // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
+            let builder = opentelemetry_otlp::MetricExporter::builder()
+                .with_http()
+                .with_endpoint(crate::otel_endpoint::append_signal_path(
+                    &resolved.endpoint,
+                    "v1/metrics",
+                ))
+                .with_timeout(timeout)
+                .with_headers(
+                    resolved
+                        .headers
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.expose().to_string()))
+                        .collect(),
+                );
+            crate::otel_tls::on_http(builder, &resolved.endpoint, tls, timeout)
+                .map_err(|e| failed(&e))?
+                .build()
+                .map_err(|e| failed(&e))
+        }
     }
 }
 
@@ -435,7 +450,7 @@ pub(crate) fn build_otel_recorder(
         return Ok(periodic_recorder(scope_name, exporter, interval, resource));
     }
 
-    let exporter = build_otlp_exporter(&resolved)?;
+    let exporter = build_otlp_exporter(&resolved, config.tls.as_ref())?;
     tracing::info!(
         endpoint = %resolved.endpoint,
         protocol = ?resolved.protocol,
@@ -1163,6 +1178,52 @@ mod tests {
                 assert_eq!(resolved.endpoint, "http://localhost:4317");
             },
         );
+    }
+
+    /// A metric export to an `https://` collector reaches it under each
+    /// protocol when the collector's CA is trusted, and fails with nothing
+    /// reaching it when another CA is.
+    #[cfg(feature = "transport-otlp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metrics_reach_a_tls_collector_on_its_ca_alone() {
+        let collector = crate::otel_tls::test_collector::TlsCollector::start().await;
+        for protocol in [OtelProtocol::Grpc, OtelProtocol::Http] {
+            for trusted in [true, false] {
+                let before = collector.arrived();
+                let resolved = ResolvedOtelConfig {
+                    endpoint: collector.endpoint(protocol == OtelProtocol::Http),
+                    protocol,
+                    export_interval: Duration::from_secs(60),
+                    export_timeout: Duration::from_secs(2),
+                    headers: HashMap::new(),
+                    service_name: "tls-probe".to_string(),
+                    deployment_environment: String::new(),
+                    resource_attributes: HashMap::new(),
+                };
+                let tls = collector.tls(trusted);
+                let exporter =
+                    build_otlp_exporter(&resolved, Some(&tls)).expect("the exporter builds");
+                let provider = SdkMeterProvider::builder()
+                    .with_reader(PeriodicReader::builder(exporter).build())
+                    .build();
+                opentelemetry::metrics::MeterProvider::meter(&provider, "tls")
+                    .u64_counter("tls_probe")
+                    .build()
+                    .add(1, &[]);
+                // The reader exports from its own thread, as in service, so the flush waits off the runtime.
+                let flushed = tokio::task::spawn_blocking(move || {
+                    let flushed = provider.force_flush();
+                    drop(provider);
+                    flushed
+                })
+                .await
+                .expect("the flush thread");
+                let reached = collector.arrived() - before;
+                let case = format!("{protocol:?}, trusted {trusted}");
+                assert_eq!(flushed.is_ok(), trusted, "{case}: {flushed:?}");
+                assert_eq!(reached > 0, trusted, "{case}: {reached} exports arrived");
+            }
+        }
     }
 
     #[test]

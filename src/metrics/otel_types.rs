@@ -91,10 +91,26 @@ pub struct OtelMetricsConfig {
     /// Push through the OTLP transport that `transport.otlp` configures, on
     /// its connection, TLS, proxy and headers, instead of
     /// [`endpoint`](Self::endpoint), [`protocol`](Self::protocol),
-    /// [`headers`](Self::headers) and the export timeout, which are then
-    /// unused. Off by default. Needs scalo's `transport-otlp` feature: without
-    /// it push stays off.
+    /// [`headers`](Self::headers), [`tls`](Self::tls) and the export timeout,
+    /// which are then unused. Off by default. Needs scalo's `transport-otlp`
+    /// feature: without it push stays off.
     pub via_transport: bool,
+
+    /// Client TLS for an `https://` endpoint, the section every scalo client
+    /// reads. An `https://` endpoint with none takes the defaults, and one
+    /// beside an `http://` endpoint fails the exporter's build. `server_name`
+    /// is taken under `grpc` only.
+    #[cfg(feature = "tls")]
+    pub tls: Option<crate::tls::ClientTlsConfig>,
+
+    /// Needs scalo's `tls` feature: without it a `tls` section fails the load,
+    /// and an `https://` endpoint fails the exporter's build.
+    #[cfg(not(feature = "tls"))]
+    #[serde(
+        skip_serializing,
+        deserialize_with = "crate::otel_tls::tls_needs_feature"
+    )]
+    pub tls: Option<std::convert::Infallible>,
 }
 
 impl Default for OtelMetricsConfig {
@@ -109,6 +125,7 @@ impl Default for OtelMetricsConfig {
             export_interval_secs: 60,
             export_timeout_secs: 10,
             via_transport: false,
+            tls: None,
         }
     }
 }

@@ -111,7 +111,7 @@ production apps list what you use.
 
 | Feature | Adds |
 | --------- | ------ |
-| `otel` | Umbrella -- SDK, OTLP exporter, and `opentelemetry-resource-detectors` for the host attributes |
+| `otel` | Umbrella -- SDK, OTLP exporter, and `opentelemetry-resource-detectors` for the host attributes. With `tls` too, an export to an `https://` collector runs on scalo's client TLS. Without it an `https://` endpoint or a `tls` section is refused |
 | `otel-metrics` | Above + bridge `metrics` crate -> OTLP, with `dashmap` holding one handle per metric key, and `concurrency` for the gauge refresh push runs without a server |
 | `otel-tracing` | Above + bridge `tracing` crate -> OTLP (closes the W3C distributed-tracing chain when paired with `transport-trace`) |
 

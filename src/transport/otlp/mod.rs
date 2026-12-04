@@ -634,14 +634,7 @@ fn grpc_wire(
         ));
     }
     let channel_tls = tls
-        .map(|tls| {
-            let rustls = crate::tls::build_client_tls(tls).map_err(|e| e.to_string())?;
-            let name = match &tls.server_name {
-                Some(name) => name.clone(),
-                None => super::tonic_channel::origin_host(url)?,
-            };
-            super::tonic_channel::ChannelTls::new(&rustls, &name)
-        })
+        .map(|tls| super::tonic_channel::ChannelTls::for_origin(tls, url))
         .transpose()
         .map_err(config_error)?;
     let dial = connect_to
