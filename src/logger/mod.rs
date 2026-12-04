@@ -253,9 +253,9 @@ pub enum LoggerError {
     #[error("invalid log format: {0}")]
     InvalidFormat(String),
 
-    /// A sensitive field name the masker can't match: it has no ASCII letter
-    /// or digit, so its values would log in clear.
-    #[error("sensitive field {0:?} has no ASCII letter or digit, so the masker can't match it")]
+    /// A sensitive field name the masker can't match: it has no letter or
+    /// digit, so its values would log in clear.
+    #[error("sensitive field {0:?} has no letter or digit, so the masker can't match it")]
     SensitiveField(String),
 }
 
@@ -505,14 +505,11 @@ pub fn setup_with_layers(
         if let Some(field) = opts
             .sensitive_fields
             .iter()
-            .find(|field| !field.bytes().any(|b| b.is_ascii_alphanumeric()))
+            .find(|field| !masking::spells_a_name(field))
         {
             return Err(LoggerError::SensitiveField(field.clone()));
         }
-        opts.sensitive_fields
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect()
+        opts.sensitive_fields.iter().cloned().collect()
     } else {
         std::collections::HashSet::new()
     };
@@ -944,11 +941,11 @@ mod tests {
         }
     }
 
-    /// A sensitive field with no ASCII letter or digit is refused at setup,
-    /// since the masker would skip it and log its values in clear.
+    /// A sensitive field with no letter or digit is refused at setup, since
+    /// the masker would skip it and log its values in clear.
     #[test]
     fn setup_refuses_a_sensitive_field_the_masker_cant_match() {
-        for field in ["пароль", "密码", "＿＿"] {
+        for field in ["＿＿", "--", ""] {
             let opts = LoggerOptions {
                 sensitive_fields: vec!["password".into(), field.into()],
                 ..LoggerOptions::default()

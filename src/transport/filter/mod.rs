@@ -954,8 +954,9 @@ mod tests {
         let empty_event = br#"{"source":{"type":"file","name":"dns"},"event":{}}"#;
         let wrong_type =
             br#"{"source":{"type":"file","name":"dns"},"event":{"message":5,"n":"seven"}}"#;
+        let accented = r#"{"source":{"name":"dns"},"event":{"message":"héllo","n":7}}"#;
         // (expression, payload, dropped)
-        let cases: [(&str, &[u8], bool); 38] = [
+        let cases: [(&str, &[u8], bool); 41] = [
             // Tier 1: raw-byte field extraction.
             (r#"event.message == "a2""#, src, true),
             (r#"event.message == "a2""#, other, false),
@@ -994,6 +995,14 @@ mod tests {
             ),
             (r"event.tags.size() == 2 && event.n > 5", src, true),
             (r"event.tags.size() == 2 && event.n > 5", other, false),
+            // size() counts characters, not bytes, in every tier.
+            ("size(event.message) == 5", accented.as_bytes(), true),
+            (
+                "size(event.message) == 5 && event.n > 5",
+                accented.as_bytes(),
+                true,
+            ),
+            ("event.message.size() == 6", accented.as_bytes(), false),
             // Tier 3: regex and iteration.
             (r#"event.message.matches("^a")"#, src, true),
             (r#"event.message.matches("^a")"#, other, false),
