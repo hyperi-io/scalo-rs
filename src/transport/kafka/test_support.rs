@@ -52,10 +52,11 @@ use crate::deployment::test_support::shared_service::{
     self, Ready, ServiceSpec, SharedContainer, Suite,
 };
 
-/// Makes the throwaway certificates.
+/// OpenSSL 3.5 in a container: it makes the throwaway certificates, and the
+/// TLS interop tests run it as a peer.
 ///
 /// renovate: datasource=docker depName=alpine/openssl
-const OPENSSL_IMAGE: &str =
+pub const OPENSSL_IMAGE: &str =
     "alpine/openssl:3.5.9@sha256:9698e7956c08e713265da24c4587205beba3eaa6af2b319d73575d30a6ff033e";
 
 /// The broker image every Kafka test starts, as `image:tag@digest`.
