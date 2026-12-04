@@ -711,13 +711,11 @@ mod tests {
         }
     }
 
-    /// cel's lexer refuses a vertical tab, but the scan treats it as a gap so a
-    /// lexer that accepted one could not run the call.
+    /// A vertical tab between tokens is a syntax error, so the profile refuses
+    /// the text rather than letting a call behind one through.
     #[test]
-    fn a_vertical_tab_before_the_bracket_is_still_a_call() {
-        let errors = check_profile("x.matches\x0b(\"a\")");
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("'matches()'"));
+    fn a_vertical_tab_before_the_bracket_is_refused() {
+        assert_unreadable("x.matches\x0b(\"a\")");
     }
 
     /// A call inside a literal or a comment is data, so it is not reported.
@@ -741,14 +739,20 @@ mod tests {
         }
     }
 
-    /// A line break ends a one-line literal, so a call on the next line is seen.
+    /// A line break inside a one-line literal leaves it unclosed, so the text is refused.
     #[test]
     fn a_line_break_ends_a_one_line_literal() {
         for expr in ["\"abc\nx.matches(\"a\")", "r'abc\rx.matches('a')"] {
-            let errors = check_profile(expr);
-            assert_eq!(errors.len(), 1, "{expr:?}: {errors:?}");
-            assert!(errors[0].contains("'matches()'"));
+            assert_unreadable(expr);
         }
+    }
+
+    /// Text cel's lexer rejects is refused whole, so no call in it is judged.
+    fn assert_unreadable(expr: &str) {
+        let errors = check_profile(expr);
+        assert_eq!(errors.len(), 1, "{expr:?}: {errors:?}");
+        assert!(errors[0].contains("can't read"), "{expr:?}: {errors:?}");
+        assert!(cel::Program::compile(expr).is_err(), "{expr:?} parsed");
     }
 
     /// With no closing triple quote, cel reads an empty literal and opens a new
@@ -770,18 +774,14 @@ mod tests {
     #[test]
     fn a_prefix_opens_a_literal_only_as_a_whole_name() {
         // `rb` and `xr` are names, so the backslash escapes the quote and the
-        // plain literal runs on, which cel refuses as a name beside a string.
+        // plain literal never closes. A space after the prefix does the same.
         for expr in [
             r#"rb"\" == "x" || x.matches("a")"#,
             r#"xr"\" == "x" || x.matches("a")"#,
+            r#"r "\" || x.matches("a")"#,
         ] {
-            assert_eq!(check_profile(expr), [] as [String; 0], "{expr:?}");
-            assert!(cel::Program::compile(expr).is_err(), "{expr:?} parsed");
+            assert_unreadable(expr);
         }
-        // A space between the prefix and the quote leaves a name and a plain literal.
-        let expr = r#"r "\" || x.matches("a")"#;
-        assert_eq!(check_profile(expr), [] as [String; 0]);
-        assert!(cel::Program::compile(expr).is_err(), "{expr:?} parsed");
     }
 
     /// A backtick-quoted name is skipped whole, so `//` inside it is not a comment.

@@ -20,7 +20,7 @@ use super::host::{HostCtx, LimitHit};
 use super::plugin::{CallError, Instance, Plugin, World};
 use crate::parse::{FieldSink, FieldValue, Hint, ParseError, Parsed, Parser};
 use crate::strmatch::Signature;
-use grippo::Tier;
+use grippo::{ErrorClass, Tier};
 
 /// A world whose guest parses one span.
 pub trait ParserWorld: World {
@@ -173,9 +173,14 @@ where
     }
 }
 
-/// A call's failure as a parse error: a deadline or a cap is a limit, the
-/// rest is the guest's own.
+/// A call's failure as a parse error: a deadline or a cap is a limit, a full
+/// pool is a limit, a dead instance is state, and a trap or anything else
+/// came from the guest.
 fn call_error(error: CallError) -> ParseError {
+    let other = |class: ErrorClass, error: CallError| ParseError::Other {
+        class,
+        source: Box::new(error),
+    };
     match error {
         CallError::Timeout => ParseError::Limit {
             what: "wasm call deadline",
@@ -189,6 +194,8 @@ fn call_error(error: CallError) -> ParseError {
         CallError::Limit(LimitHit::Budget) => ParseError::Limit {
             what: "wasm host import budget",
         },
-        other => ParseError::Other(Box::new(other)),
+        e @ CallError::Capacity => other(ErrorClass::Limit, e),
+        e @ (CallError::Unhealthy(_) | CallError::Poisoned) => other(ErrorClass::State, e),
+        e @ (CallError::Trap(_) | CallError::Other(_)) => other(ErrorClass::External, e),
     }
 }

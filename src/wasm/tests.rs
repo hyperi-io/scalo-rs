@@ -989,7 +989,15 @@ fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
 
     // (input, the error it gives), each writing no field
     let cases: [(&[u8], fn(&ParseError) -> bool); 2] = [
-        (b"!trap", |e| matches!(e, ParseError::Other(_))),
+        (b"!trap", |e| {
+            matches!(
+                e,
+                ParseError::Other {
+                    class: grippo::ErrorClass::External,
+                    ..
+                }
+            )
+        }),
         (b"#past", |e| matches!(e, ParseError::Malformed { .. })),
     ];
     for (input, expected) in cases {

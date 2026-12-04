@@ -146,8 +146,12 @@ fn bench_set_construction(c: &mut Criterion) {
     let set = StrMatcherSet::new(&patterns).unwrap();
     let counts = set.tier_counts();
     // Each pattern is multi-byte "token_XXXX" -> Literal tier
+    let literal: usize = counts
+        .iter()
+        .find_map(|(tier, n)| (tier == Tier::Literal).then_some(n))
+        .unwrap_or(0);
     assert_eq!(
-        (counts[Tier::Literal.index()], counts.iter().sum::<usize>()),
+        (literal, counts.total()),
         (100, 100),
         "expected 100 Literal-tier patterns",
     );
