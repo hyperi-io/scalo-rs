@@ -69,7 +69,7 @@ mod failure;
 pub(crate) mod hybrid;
 #[cfg(test)]
 mod matrix_tests;
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "transport-kafka-test-support"))]
 mod openssl_interop_tests;
 mod pin;
 mod profile;

@@ -576,6 +576,11 @@ path = "benches/tiered_spill/main.rs"
 harness = false
 required-features = ["tiered-sink", "metrics"]
 
+[[bench]]
+name = "tls_profiles"
+harness = false
+required-features = ["tls"]
+
 # Memory backpressure operational-test harness (not a product binary).
 # Driven under a cgroup --memory limit by scripts/operational-mem-test.sh.
 [[example]]
