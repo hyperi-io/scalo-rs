@@ -28,6 +28,11 @@ const THREADS: usize = 8;
 /// Lines in all, under the queue's capacity so none is dropped.
 const LINES: usize = 8_000;
 
+/// Reads with a pause after each, enough to back the queue up while the child
+/// logs. The rest run at full speed, so draining stays inside the exit flush's
+/// one-second deadline on a loaded host.
+const PAUSED_READS: usize = 32;
+
 fn log_lines() {
     logger::setup(LoggerOptions {
         format: LogFormat::Text,
@@ -47,7 +52,7 @@ fn log_lines() {
 }
 
 /// Run `test` in a child process told to end by `ending`, and return its
-/// stderr, read a chunk at a time with a pause between reads.
+/// stderr, read a chunk at a time with a pause after each of the first reads.
 fn child_stderr(test: &str, ending: &str) -> String {
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", test, "--nocapture", "--test-threads", "1"])
@@ -58,13 +63,15 @@ fn child_stderr(test: &str, ending: &str) -> String {
         .expect("run the child");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (mut out, mut chunk) = (Vec::new(), [0_u8; 4096]);
-    loop {
+    for reads in 0.. {
         let read = stderr.read(&mut chunk).expect("read the child's stderr");
         if read == 0 {
             break;
         }
         out.extend_from_slice(&chunk[..read]);
-        std::thread::sleep(Duration::from_millis(2));
+        if reads < PAUSED_READS {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     child.wait().expect("the child ends");
     String::from_utf8_lossy(&out).into_owned()
