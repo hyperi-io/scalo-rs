@@ -1387,6 +1387,7 @@ mod tests {
     }
 
     /// `recv(max)` dropped after each poll until one completes.
+    #[cfg(unix)]
     async fn recv_dropping_each_poll(reader: &FileTransport, max: usize) -> WorkBatch<FileToken> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         while tokio::time::Instant::now() < deadline {
