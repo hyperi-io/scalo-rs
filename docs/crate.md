@@ -1,6 +1,6 @@
 # scalo
 
-The runtime layer for Rust data-plane services: config, logging, metrics, health, backpressure and transports.
+scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
 
 It all comes wired together, secrets included. Pick the features you need, and each one plugs into the same config and the same metrics.
 

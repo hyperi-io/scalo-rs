@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](https://www.apache.org/licenses/LICENSE-2.0)
 <!-- BADGES:END -->
 
-The runtime layer for Rust data-plane services: config, logging, metrics, health, backpressure and transports.
+scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
 
 It all comes wired together, secrets included. In a DFE deployment every Rust service is built on it, so they all read config, log, report and shed load the same way.
 
