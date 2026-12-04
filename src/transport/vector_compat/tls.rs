@@ -16,7 +16,7 @@
 
 use crate::tls::ClientTlsConfig;
 use crate::transport::error::{TransportError, TransportResult};
-use crate::transport::tonic_channel::{ChannelTls, origin_host};
+use crate::transport::tonic_channel::ChannelTls;
 
 /// The channel TLS `section` names for `endpoint`, with every file read.
 ///
@@ -32,12 +32,7 @@ pub(super) fn channel_tls(
     let tls = section
         .client_tls()
         .map_err(|e| config_error(e.to_string()))?;
-    let rustls = crate::tls::build_client_tls(&tls).map_err(|e| config_error(e.to_string()))?;
-    let name = match &tls.server_name {
-        Some(name) => name.clone(),
-        None => origin_host(endpoint).map_err(config_error)?,
-    };
-    ChannelTls::new(&rustls, &name).map_err(config_error)
+    ChannelTls::for_origin(&tls, endpoint).map_err(config_error)
 }
 
 pub(super) fn config_error(message: String) -> TransportError {

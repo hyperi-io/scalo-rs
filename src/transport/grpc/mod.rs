@@ -449,22 +449,13 @@ fn build_grpc_client_tls(
     endpoint: &str,
 ) -> TransportResult<Option<(ChannelTls, crate::tls::ProfileSettings)>> {
     let fail = |e: &dyn std::fmt::Display| TransportError::Config(format!("gRPC {e}"));
-    let https = endpoint
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
-    let section = match (https, &config.tls) {
-        (false, None) => return Ok(None),
-        (false, Some(_)) => return Err(fail(&"TLS: a tls section needs an https:// endpoint")),
-        (true, section) => section.clone().unwrap_or_default(),
+    let Some(tls) = crate::tls::ClientTlsConfig::for_endpoint(config.tls.as_ref(), endpoint)
+        .map_err(|e| fail(&e))?
+    else {
+        return Ok(None);
     };
-    let tls = section.client_tls().map_err(|e| fail(&e))?;
     let settings = tls.profile_settings().map_err(|e| fail(&e))?;
-    let rustls = crate::tls::build_client_tls(&tls).map_err(|e| fail(&e))?;
-    let name = match &tls.server_name {
-        Some(name) => name.clone(),
-        None => super::tonic_channel::origin_host(endpoint).map_err(|e| fail(&e))?,
-    };
-    let channel = ChannelTls::new(&rustls, &name).map_err(|e| fail(&e))?;
+    let channel = ChannelTls::for_origin(&tls, endpoint).map_err(|e| fail(&e))?;
     Ok(Some((channel, settings)))
 }
 

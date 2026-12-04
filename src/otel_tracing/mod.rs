@@ -114,6 +114,20 @@ pub struct OtelTracingConfig {
     pub batch_max_export_batch_size: usize,
     /// Per-export deadline (milliseconds).
     pub export_timeout_ms: u64,
+    /// Client TLS for an `https://` endpoint, the section every scalo client
+    /// reads. An `https://` endpoint with none takes the defaults, and one
+    /// beside an `http://` endpoint fails the exporter's build. `server_name`
+    /// is taken under `Grpc` only.
+    #[cfg(feature = "tls")]
+    pub tls: Option<crate::tls::ClientTlsConfig>,
+    /// Needs scalo's `tls` feature: without it a `tls` section fails the load,
+    /// and an `https://` endpoint fails the exporter's build.
+    #[cfg(not(feature = "tls"))]
+    #[serde(
+        skip_serializing,
+        deserialize_with = "crate::otel_tls::tls_needs_feature"
+    )]
+    pub tls: Option<std::convert::Infallible>,
 }
 
 impl Default for OtelTracingConfig {
@@ -128,6 +142,7 @@ impl Default for OtelTracingConfig {
             batch_max_queue_size: 2_048,
             batch_max_export_batch_size: 512,
             export_timeout_ms: 10_000,
+            tls: None,
         }
     }
 }
@@ -199,25 +214,39 @@ fn resolve(config: &OtelTracingConfig) -> OtelTracingConfig {
     resolved
 }
 
+/// The OTLP span exporter for `config`'s protocol and endpoint, on scalo's
+/// client TLS for an `https://` endpoint.
 fn build_span_exporter(
     config: &OtelTracingConfig,
 ) -> Result<opentelemetry_otlp::SpanExporter, OtelTracingError> {
     let timeout = std::time::Duration::from_millis(config.export_timeout_ms);
+    let tls_failed = |message: String| OtelTracingError::ExporterBuild {
+        protocol: config.protocol,
+        source: opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(message),
+    };
     let result = match config.protocol {
-        OtelTracingProtocol::Grpc => opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(&config.endpoint)
-            .with_timeout(timeout)
-            .build(),
-        // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
-        OtelTracingProtocol::Http => opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_endpoint(crate::otel_endpoint::append_signal_path(
-                &config.endpoint,
-                "v1/traces",
-            ))
-            .with_timeout(timeout)
-            .build(),
+        OtelTracingProtocol::Grpc => {
+            let builder = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(&config.endpoint)
+                .with_timeout(timeout);
+            crate::otel_tls::on_tonic(builder, &config.endpoint, config.tls.as_ref(), timeout)
+                .map_err(tls_failed)?
+                .build()
+        }
+        OtelTracingProtocol::Http => {
+            // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
+            let builder = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(crate::otel_endpoint::append_signal_path(
+                    &config.endpoint,
+                    "v1/traces",
+                ))
+                .with_timeout(timeout);
+            crate::otel_tls::on_http(builder, &config.endpoint, config.tls.as_ref(), timeout)
+                .map_err(tls_failed)?
+                .build()
+        }
     };
     result.map_err(|source| OtelTracingError::ExporterBuild {
         protocol: config.protocol,
@@ -672,6 +701,48 @@ mod tests {
                     );
                 },
             );
+        }
+    }
+
+    /// A span export to an `https://` collector reaches it under each protocol
+    /// when the collector's CA is trusted, and fails with nothing reaching it
+    /// when another CA is.
+    #[cfg(feature = "transport-otlp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spans_reach_a_tls_collector_on_its_ca_alone() {
+        use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
+
+        let collector = crate::otel_tls::test_collector::TlsCollector::start().await;
+        for protocol in [OtelTracingProtocol::Grpc, OtelTracingProtocol::Http] {
+            for trusted in [true, false] {
+                let before = collector.arrived();
+                let config = OtelTracingConfig {
+                    endpoint: collector.endpoint(protocol == OtelTracingProtocol::Http),
+                    protocol,
+                    export_timeout_ms: 2_000,
+                    tls: Some(collector.tls(trusted)),
+                    ..OtelTracingConfig::default()
+                };
+                let exporter = build_span_exporter(&config).expect("the exporter builds");
+                let provider = SdkTracerProvider::builder()
+                    .with_span_processor(
+                        opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter).build(),
+                    )
+                    .build();
+                provider.tracer("tls").start("tls_probe").end();
+                // The processor exports from its own thread, as in service, so the flush waits off the runtime.
+                let flushed = tokio::task::spawn_blocking(move || {
+                    let flushed = provider.force_flush();
+                    drop(provider);
+                    flushed
+                })
+                .await
+                .expect("the flush thread");
+                let reached = collector.arrived() - before;
+                let case = format!("{protocol:?}, trusted {trusted}");
+                assert_eq!(flushed.is_ok(), trusted, "{case}: {flushed:?}");
+                assert_eq!(reached > 0, trusted, "{case}: {reached} exports arrived");
+            }
         }
     }
 

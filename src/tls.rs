@@ -10,12 +10,12 @@
 //!
 //! Every TLS client scalo builds reads one config section, [`ClientTlsConfig`],
 //! and builds through [`build_client_tls`]: HTTP, OTLP, the HTTP DLQ,
-//! `HttpClient` and the version check over reqwest, gRPC, OTLP-gRPC and Vector
-//! compat over tonic, and syslog over its own stream. Every server reads
-//! [`ServerTlsConfig`] and builds through [`ServerTls`]. Kafka maps the same
-//! section onto librdkafka's properties. Clients inside other libraries keep
-//! those libraries' TLS: Vault through `vaultrs`, AWS Secrets Manager through
-//! the AWS SDK, and the OpenTelemetry exporters.
+//! `HttpClient` and the version check over reqwest, the OTLP HTTP exporters
+//! over hyper, gRPC, OTLP-gRPC, Vector compat and the OTLP gRPC exporters over
+//! tonic, and syslog over its own stream. Every server reads [`ServerTlsConfig`] and
+//! builds through [`ServerTls`]. Kafka maps the same section onto librdkafka's
+//! properties. Clients inside other libraries keep those libraries' TLS: Vault
+//! through `vaultrs` and AWS Secrets Manager through the AWS SDK.
 //!
 //! Versions, suites, groups and signatures come from the section's
 //! [`CryptoProfile`], with its settings from the `tls.profiles` cascade
@@ -203,9 +203,11 @@ pub fn install_default_provider() -> bool {
 /// Whether `url` is an `https://` URL, in any case.
 #[cfg(any(
     feature = "transport-http",
-    feature = "transport-grpc-vector-compat",
+    feature = "transport-grpc",
     feature = "dlq-http",
-    feature = "version-check"
+    feature = "version-check",
+    feature = "otel-metrics",
+    feature = "otel-tracing"
 ))]
 pub(crate) fn is_https(url: &str) -> bool {
     url.get(..8)

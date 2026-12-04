@@ -203,6 +203,19 @@ mod otel_endpoint;
 ))]
 mod otel_resource;
 
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+mod otel_tls;
+
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    all(
+        feature = "tls",
+        any(feature = "otel-metrics", feature = "otel-tracing")
+    )
+))]
+mod tonic_tls;
+
 #[cfg(feature = "otel-tracing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "otel-tracing")))]
 pub mod otel_tracing;
