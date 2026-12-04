@@ -44,6 +44,36 @@ pub fn default_sensitive_fields() -> Vec<String> {
     SENSITIVE_FIELDS.iter().map(ToString::to_string).collect()
 }
 
+/// Whether grippo can match `term`: it holds a letter or digit, so a field name
+/// can spell it.
+pub(crate) fn spells_a_name(term: &str) -> bool {
+    CredentialMatcher::new([term]).is_ok()
+}
+
+/// A matcher over `terms`, skipping each term no field name can spell. A
+/// skipped term is logged once per process, as a warning.
+fn credential_matcher<'t>(terms: impl IntoIterator<Item = &'t str>) -> CredentialMatcher {
+    static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    let mut kept: Vec<&str> = terms.into_iter().collect();
+    if let Ok(matcher) = CredentialMatcher::new(&kept) {
+        return matcher;
+    }
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.retain(|term| {
+        let spells = spells_a_name(term);
+        if !spells && warned.insert((*term).to_owned()) {
+            tracing::warn!(
+                field = term,
+                "sensitive field has no letter or digit, so no field name matches it: skipped"
+            );
+        }
+        spells
+    });
+    // Each kept term built a matcher alone, so the set builds one too.
+    CredentialMatcher::new(&kept).unwrap_or_else(|_| CredentialMatcher::default_terms().clone())
+}
+
 /// The log scrubber for `fields`, built once per distinct set. `None` when
 /// `fields` is empty, which turns masking off.
 fn log_scrubber<'f>(fields: impl IntoIterator<Item = &'f String>) -> Option<Arc<Scrubber>> {
@@ -65,7 +95,7 @@ fn log_scrubber<'f>(fields: impl IntoIterator<Item = &'f String>) -> Option<Arc<
     let make = |layers: Layers, rules: &RuleConfig| {
         Scrubber::builder()
             .layers(layers)
-            .credential_terms(CredentialMatcher::new(&key))
+            .credential_terms(credential_matcher(key.iter().map(String::as_str)))
             .except_fields([TARGET_KEY])
             .build(rules)
             .ok()
@@ -97,25 +127,23 @@ impl MaskingLayer {
         Self::with_fields(default_sensitive_fields())
     }
 
-    /// Create a masking layer with custom sensitive fields.
+    /// Create a masking layer with custom sensitive fields. A field with no
+    /// letter or digit matches no name, so it is skipped with a warning.
     #[must_use]
     pub fn with_fields(fields: Vec<String>) -> Self {
-        let sensitive_fields: HashSet<String> =
-            fields.into_iter().map(|s| s.to_ascii_lowercase()).collect();
-        let matcher = CredentialMatcher::new(&sensitive_fields);
+        let sensitive_fields: HashSet<String> = fields.into_iter().collect();
+        let matcher = credential_matcher(sensitive_fields.iter().map(String::as_str));
         Self {
             sensitive_fields,
             matcher,
         }
     }
 
-    /// Add additional sensitive fields.
+    /// Add additional sensitive fields, skipping as [`MaskingLayer::with_fields`] does.
     #[must_use]
     pub fn add_fields(mut self, fields: Vec<String>) -> Self {
-        for field in fields {
-            self.sensitive_fields.insert(field.to_ascii_lowercase());
-        }
-        self.matcher = CredentialMatcher::new(&self.sensitive_fields);
+        self.sensitive_fields.extend(fields);
+        self.matcher = credential_matcher(self.sensitive_fields.iter().map(String::as_str));
         self
     }
 
@@ -454,7 +482,12 @@ fn inject_and_redact_json_line<'l>(
 /// ```
 #[must_use]
 pub fn mask_sensitive_string(input: &str, patterns: &[&str]) -> String {
-    mask_text(input, &CredentialMatcher::new(patterns), REDACTED).into_owned()
+    mask_text(
+        input,
+        &credential_matcher(patterns.iter().copied()),
+        REDACTED,
+    )
+    .into_owned()
 }
 
 #[cfg(test)]
@@ -478,7 +511,7 @@ mod tests {
     }
 
     fn matcher(fields: &[&str]) -> CredentialMatcher {
-        CredentialMatcher::new(fields)
+        credential_matcher(fields.iter().copied())
     }
 
     fn scrubber(fields: &[&str]) -> Option<Arc<Scrubber>> {
@@ -577,6 +610,30 @@ mod tests {
 
         assert!(layer.should_mask("EmployeeRef"));
         assert!(!MaskingLayer::new().should_mask("EmployeeRef"));
+    }
+
+    /// A field in another script matches in any case, and one with no letter
+    /// or digit is skipped while the rest still match.
+    #[test]
+    fn a_field_no_name_can_spell_is_skipped() {
+        let fields = |extra: &str| vec!["password".to_owned(), "Пароль".to_owned(), extra.into()];
+        assert!(spells_a_name("пароль"));
+        for unspellable in ["＿＿", "--", ""] {
+            assert!(!spells_a_name(unspellable), "{unspellable:?}");
+            let layer = MaskingLayer::with_fields(fields(unspellable));
+            assert!(layer.should_mask("user_password"), "{unspellable:?}");
+            assert!(layer.should_mask("ПАРОЛЬ"), "{unspellable:?}");
+            assert!(layer.should_mask("db_p\u{430}ssword"), "{unspellable:?}");
+            assert!(!layer.should_mask("host"), "{unspellable:?}");
+            let added = MaskingLayer::with_fields(vec!["token".into()])
+                .add_fields(vec![unspellable.into()]);
+            assert!(added.should_mask("token"), "{unspellable:?}");
+            assert_eq!(
+                mask_sensitive_string("пароль=hunter2 host=db", &["пароль", unspellable]),
+                "пароль=[CREDENTIAL_FIELD_REDACTED] host=db",
+                "{unspellable:?}"
+            );
+        }
     }
 
     #[test]

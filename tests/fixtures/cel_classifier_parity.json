@@ -19,6 +19,7 @@
     { "expression": "severity > 3", "tier": 1 },
     { "expression": "severity > 3 && source != \"internal\"", "tier": 1 },
     { "expression": "size(tags) > 0", "tier": 1 },
+    { "expression": "size(\"h\u00e9llo\") == 5", "tier": 2, "fields": [] },
     { "expression": "user.role == admin_role", "tier": 2, "fields": ["user.role", "admin_role"] },
     { "expression": "count >= 10 || count <= 1", "tier": 1 },
     { "expression": "field == \"value with == in it\"", "tier": 1 },

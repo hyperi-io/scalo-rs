@@ -17,6 +17,8 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
+use cel::common::value::{CowVal, Val};
+use grippo::number::{Number, NumberReading};
 use grippo::record::{Json, Miss, Record, Typed};
 
 use super::MAX_TARGETS;
@@ -577,7 +579,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
             json: self.record.json(),
         };
         let mut context = cel::Context::with_env(Arc::clone(env));
-        crate::expression::evaluator::add_bool(&mut context);
         context.set_variable_resolver(&resolver);
         matches!(program.execute(&context), Ok(cel::Value::Bool(true)))
     }
@@ -619,7 +620,16 @@ impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
 }
 
 impl<R: FieldSource + ?Sized> cel::context::VariableResolver for Resolver<'_, '_, R> {
-    fn resolve(&self, name: &str) -> Option<cel::Value> {
+    fn resolve<'b>(&'b self, name: &str) -> Option<CowVal<'b, 'b>> {
+        let value: Box<dyn Val> = self.value(name)?.try_into().ok()?;
+        Some(CowVal::Owned(value))
+    }
+}
+
+impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
+    /// The value a CEL condition reads for `name`: another target's, else the
+    /// record's top-level field.
+    fn value(&self, name: &str) -> Option<cel::Value> {
         let other = self
             .pass
             .set
@@ -657,6 +667,17 @@ fn typed_number(text: &str) -> Typed<'static> {
         .or_else(|_| text.parse::<u64>().map(Typed::Uint))
         .or_else(|_| text.parse::<f64>().map(Typed::Double))
         .unwrap_or(Typed::Null)
+}
+
+/// A number's text typed without rounding: an int when it fits `i64`, then a
+/// uint, then a double, else the text as written.
+fn typed_number_exact(text: &str) -> Typed<'_> {
+    match NumberReading::Exact.read(text) {
+        Some(Number::Int(n)) => Typed::Int(n),
+        Some(Number::UInt(n)) => Typed::Uint(n),
+        Some(Number::Float(n)) => Typed::Double(n),
+        _ => Typed::Str(Cow::Borrowed(text)),
+    }
 }
 
 /// The record's JSON as a lowered `when` reads it, with each other target's
@@ -711,6 +732,14 @@ impl<'r> Record<'r> for Overlay<'r> {
             At::Target(Lookup::Text(text)) => Ok(Typed::Str(Cow::Borrowed(text))),
             At::Target(Lookup::Number(text)) => Ok(typed_number(text)),
             At::Target(_) => Ok(Typed::Null),
+        }
+    }
+
+    fn typed_exact(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+        match at {
+            At::Json(raw) => self.json.typed_exact(raw),
+            At::Target(Lookup::Number(text)) => Ok(typed_number_exact(text)),
+            At::Target(_) => self.typed(at),
         }
     }
 

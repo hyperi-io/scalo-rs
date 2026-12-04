@@ -55,11 +55,10 @@ const CONFIG_TERMS: &[&str] = &["key", "cert", "dsn", "private", "encryption", "
 #[cfg(any(feature = "config", feature = "yaml"))]
 static CONFIG_CREDENTIALS: std::sync::LazyLock<grippo::scrub::field::CredentialMatcher> =
     std::sync::LazyLock::new(|| {
-        grippo::scrub::field::CredentialMatcher::new(
-            grippo::scrub::field::SENSITIVE_FIELDS
-                .iter()
-                .chain(CONFIG_TERMS),
-        )
+        use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS};
+        // Every term holds a letter, so the build can't fail: a test asserts it.
+        CredentialMatcher::new(SENSITIVE_FIELDS.iter().chain(CONFIG_TERMS))
+            .unwrap_or_else(|_| CredentialMatcher::default_terms().clone())
     });
 
 /// Whether a config key names a secret: its last words spell a credential
@@ -342,6 +341,10 @@ mod tests {
             ("private_ip", false),
             ("tls_cert_path", false),
         ];
+        let terms = grippo::scrub::field::SENSITIVE_FIELDS
+            .iter()
+            .chain(CONFIG_TERMS);
+        assert!(grippo::scrub::field::CredentialMatcher::new(terms).is_ok());
         for (name, secret) in cases {
             assert_eq!(is_sensitive_name(name), secret, "{name}");
         }

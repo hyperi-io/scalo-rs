@@ -26,6 +26,7 @@ Each `grippo-<name>` feature turns on grippo's feature of that name and the re-e
 | `grippo-framing` | `framing` | `grippo::parse::StreamFramer`: records split from a byte stream (LF, octet-counted, NUL for GELF, JSON values, a streaming JSON array), each cut record held up to a cap |
 | `grippo-scrub` | `scrub` | `grippo::scrub::Scrubber`: secret, field and text masking |
 | `grippo-scrub-json` | `scrub-json` | `Scrubber::scrub_value` over a JSON value |
+| `grippo-decode-text` | `decode-text` | `grippo::charset::Transcoder`: UTF-16 and the WHATWG code pages read to UTF-8, and a stream in one of them decoded before it is split |
 
 ```toml
 scalo = { version = "2.14", features = ["grippo-json-paths", "grippo-time"] }

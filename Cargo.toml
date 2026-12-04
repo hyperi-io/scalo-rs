@@ -95,6 +95,7 @@ grippo-parse-kv = ["grippo", "grippo/parse-kv"]
 grippo-parse-csv = ["grippo", "grippo/parse-csv"]
 grippo-scrub = ["grippo", "grippo/scrub"]
 grippo-scrub-json = ["grippo", "grippo/scrub-json"]
+grippo-decode-text = ["grippo", "grippo/decode-text"]
 
 # Tiers, and why `metrics` pulls the OTLP exporters: docs/core-pillars/metrics.md#feature-tiers.
 metrics-core = ["dep:metrics", "tracing"]
@@ -242,7 +243,7 @@ wasm-oci = ["wasm", "dep:oci-client", "dep:futures-util"]
 # Can leak secrets: not in `full`, off in every shipping build.
 dangerous-diagnostics = []
 
-full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "parse", "parse-stock", "grippo-json-paths", "grippo-json-keys", "grippo-record", "grippo-expr", "grippo-time", "grippo-time-tz", "grippo-convert", "grippo-uri", "grippo-domain", "grippo-ua", "grippo-xml", "grippo-parse-grok", "grippo-framing", "grippo-strmatch-backtracking", "grippo-parse-backtracking", "grippo-parse-syslog", "grippo-scrub", "grippo-scrub-json", "tls", "geoip-download", "auth"]
+full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "parse", "parse-stock", "grippo-json-paths", "grippo-json-keys", "grippo-record", "grippo-expr", "grippo-time", "grippo-time-tz", "grippo-convert", "grippo-uri", "grippo-domain", "grippo-ua", "grippo-xml", "grippo-parse-grok", "grippo-framing", "grippo-strmatch-backtracking", "grippo-parse-backtracking", "grippo-parse-syslog", "grippo-scrub", "grippo-scrub-json", "grippo-decode-text", "tls", "geoip-download", "auth"]
 
 [dependencies]
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
@@ -269,7 +270,7 @@ schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std
 
 git2 = { version = ">=0.21.0, <0.22", optional = true }
 
-cel = { version = ">=0.14.5, <0.15", features = ["json"], optional = true }
+cel = { version = ">=0.16.1, <0.17", features = ["json"], optional = true }
 
 clap = { version = ">=4.6.10, <5", features = ["derive", "env"], optional = true }
 
@@ -375,7 +376,7 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 memchr = { version = ">=2.8.3, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
-grippo = { version = ">=0.2.3, <0.3", default-features = false, optional = true }
+grippo = { version = ">=0.3.1, <0.4", default-features = false, optional = true }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 tempfile = { version = ">=3.27.0, <4", optional = true }
