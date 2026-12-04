@@ -292,11 +292,11 @@ impl NativeDepsContract {
     /// use scalo::deployment::{BaseDistro, NativeDepsContract};
     ///
     /// let deps = NativeDepsContract::for_features(
-    ///     &["transport-kafka", "spool", "tiered-sink", "secrets"],
+    ///     &["transport-kafka", "spool", "directory-config-git"],
     ///     BaseDistro::Trixie,
     /// );
-    /// assert!(!deps.apt_packages.is_empty());
-    /// assert!(!deps.apt_repos.is_empty());
+    /// assert_eq!(deps.apt_packages.len(), 1);
+    /// assert!(deps.apt_repos.is_empty());
     /// ```
     #[must_use]
     pub fn for_features(features: &[&str], distro: BaseDistro) -> Self {
@@ -326,11 +326,11 @@ impl NativeDepsContract {
     /// use scalo::deployment::NativeDepsContract;
     ///
     /// let deps = NativeDepsContract::for_scalo_features(
-    ///     &["transport-kafka", "spool", "tiered-sink", "secrets"],
+    ///     &["transport-kafka", "spool", "directory-config-git"],
     ///     "debian:trixie-slim",
     /// );
-    /// assert!(!deps.apt_packages.is_empty());
-    /// assert!(!deps.apt_repos.is_empty());
+    /// assert_eq!(deps.apt_packages.len(), 1);
+    /// assert!(deps.apt_repos.is_empty());
     /// assert!(deps.unresolved_base_image.is_none());
     /// ```
     #[must_use]
