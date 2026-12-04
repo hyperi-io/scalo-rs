@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.67](https://github.com/hyperi-io/scalo-rs/compare/v2.14.66...v2.14.67) (2026-12-04)
+
+### Bug Fixes
+
+* define TLS profiles and reject plaintext gRPC ([8771a4a](https://github.com/hyperi-io/scalo-rs/commit/8771a4abbe1b66814da300ebaa1e1f6bb704b26a))
+* **otel:** export OTLP over scalo's client TLS ([07ee8fe](https://github.com/hyperi-io/scalo-rs/commit/07ee8fe2a2c745119aaafec9995f30565f6c1604))
+* **tls:** pin OpenSSL 3.5 for interop tests ([e2c3aa3](https://github.com/hyperi-io/scalo-rs/commit/e2c3aa3e66ae69481cd02c2d1499a3f952027fff))
+
 ## [2.14.66](https://github.com/hyperi-io/scalo-rs/compare/v2.14.65...v2.14.66) (2026-12-04)
 
 ### Bug Fixes
