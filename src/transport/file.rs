@@ -389,6 +389,13 @@ struct ReadState {
     decoder: StreamDecoder,
     /// Lines read but not yet returned, in file order.
     pending: Vec<ReadLine>,
+    /// A stat of the path a holding reader started, kept so a dropped call
+    /// resumes it.
+    path_probe: Option<tokio::task::JoinHandle<Option<FileId>>>,
+    /// A move onto the file a rotation left at the path, kept while it runs so
+    /// a dropped call resumes it. Its position is saved before it finishes,
+    /// so the next call must finish the move before it reads.
+    rotation: Option<tokio::task::JoinHandle<TransportResult<Option<OpenedFile>>>>,
 }
 
 impl ReadState {
@@ -403,8 +410,27 @@ impl ReadState {
             file: id,
             decoder: StreamDecoder::new(Arc::new(Lf), limits),
             pending: Vec::new(),
+            path_probe: None,
+            rotation: None,
         }
     }
+}
+
+/// A read file the first open produced.
+struct OpenedFile {
+    file: tokio::fs::File,
+    /// Byte offset the file was seeked to.
+    start: u64,
+    id: Option<FileId>,
+}
+
+/// Where the read side stands. The open runs as a task kept here, so a `recv`
+/// dropped mid-open resumes it, where a restarted open would never finish
+/// against a caller that drops `recv` after one poll.
+enum ReaderSlot {
+    Unopened,
+    Opening(tokio::task::JoinHandle<TransportResult<OpenedFile>>),
+    Open(Box<ReadState>),
 }
 
 /// A complete line the reader has taken off the file.
@@ -434,9 +460,9 @@ pub struct FileTransport {
     config: FileTransportConfig,
     /// The send side's writer, opened on the first send.
     writer: Mutex<Option<Arc<NdjsonWriter>>>,
-    reader: Mutex<Option<ReadState>>,
+    reader: Mutex<ReaderSlot>,
     /// Set by an `acknowledgements` section, `None` without one.
-    acks: Option<FileAcks>,
+    acks: Option<Arc<FileAcks>>,
     lifecycle: Lifecycle,
     filter_engine: super::filter::TransportFilterEngine,
 }
@@ -479,7 +505,7 @@ impl FileTransport {
         Ok(Self {
             config: config.clone(),
             writer: Mutex::new(None),
-            reader: Mutex::new(None),
+            reader: Mutex::new(ReaderSlot::Unopened),
             acks: None,
             lifecycle: Lifecycle::new::<Self>(|| true),
             filter_engine,
@@ -495,13 +521,13 @@ impl FileTransport {
     /// `AnyReceiver::from_config` reads it from `<key>.file.acknowledgements`.
     #[must_use]
     pub fn with_acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
-        self.acks = Some(FileAcks::new(acknowledgements));
+        self.acks = Some(Arc::new(FileAcks::new(acknowledgements)));
         self
     }
 
     /// The acknowledgement state, when a section turned acknowledgements on.
     fn holding(&self) -> Option<&FileAcks> {
-        self.acks.as_ref().filter(|a| a.config.enabled)
+        self.acks.as_deref().filter(|a| a.config.enabled)
     }
 
     /// Path to the `.pos` sidecar file that tracks read position.
@@ -609,9 +635,13 @@ impl FileTransport {
     }
 
     /// Lazily open the read file handle and seek to committed position.
+    ///
+    /// The open runs as a task held in the reader slot. A dropped call leaves
+    /// the task running and the next call awaits it, so the open finishes even
+    /// for a caller that polls `recv` once and drops it.
     async fn ensure_reader(&self) -> TransportResult<()> {
         let mut guard = self.reader.lock().await;
-        if guard.is_none() {
+        if matches!(*guard, ReaderSlot::Unopened) {
             let path = Path::new(&self.config.path);
 
             // If the file does not exist yet, there is nothing to read
@@ -622,50 +652,72 @@ impl FileTransport {
                 )));
             }
 
-            let saved = Self::load_position(path).await;
-            let (open_path, start) = match self.holding() {
-                Some(_) => self.resume_from(saved).await,
-                None => (path.to_path_buf(), saved.offset),
-            };
-            let mut file = tokio::fs::File::open(&open_path).await.map_err(|e| {
-                TransportError::Connection(format!(
-                    "failed to open '{}' for reading: {e}",
-                    open_path.display()
-                ))
-            })?;
-
-            // Seek to committed position
-            file.seek(std::io::SeekFrom::Start(start))
-                .await
-                .map_err(|e| {
-                    TransportError::Recv(format!("failed to seek to offset {start}: {e}"))
-                })?;
-
-            let id = FileId::of(&file.metadata().await.map_err(|e| {
-                TransportError::Recv(format!("failed to stat '{}': {e}", open_path.display()))
-            })?);
-            if let Some(acks) = self.holding() {
-                let opened = SavedPosition {
-                    offset: start,
-                    file: id,
-                };
-                // Saved at once, so a rotation before the first release still
-                // leaves a sidecar that names this file.
-                if opened != saved {
-                    Self::save_position(path, opened).await?;
-                }
-                acks.held.lock().file = id;
-                *acks.saved.lock().await = opened;
-            }
-            *guard = Some(ReadState::new(file, start, id, self.config.max_line_bytes));
+            let acks = self.holding().and(self.acks.clone());
+            *guard = ReaderSlot::Opening(tokio::spawn(Self::open_reader(path.to_path_buf(), acks)));
         }
+        let ReaderSlot::Opening(task) = &mut *guard else {
+            return Ok(());
+        };
+        // Nothing after this await may yield before the slot is updated: a
+        // drop there would lose the finished open.
+        let joined = task.await;
+        *guard = ReaderSlot::Unopened;
+        let opened = joined
+            .map_err(|e| TransportError::Internal(format!("file reader open failed: {e}")))??;
+        *guard = ReaderSlot::Open(Box::new(ReadState::new(
+            opened.file,
+            opened.start,
+            opened.id,
+            self.config.max_line_bytes,
+        )));
         Ok(())
+    }
+
+    /// Open the file at `path`, seek to the committed position and, with
+    /// acknowledgements held, save and record it.
+    async fn open_reader(
+        path: PathBuf,
+        holding: Option<Arc<FileAcks>>,
+    ) -> TransportResult<OpenedFile> {
+        let saved = Self::load_position(&path).await;
+        let (open_path, start) = match holding {
+            Some(_) => Self::resume_from(&path, saved).await,
+            None => (path.clone(), saved.offset),
+        };
+        let mut file = tokio::fs::File::open(&open_path).await.map_err(|e| {
+            TransportError::Connection(format!(
+                "failed to open '{}' for reading: {e}",
+                open_path.display()
+            ))
+        })?;
+
+        // Seek to committed position
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| TransportError::Recv(format!("failed to seek to offset {start}: {e}")))?;
+
+        let id = FileId::of(&file.metadata().await.map_err(|e| {
+            TransportError::Recv(format!("failed to stat '{}': {e}", open_path.display()))
+        })?);
+        if let Some(acks) = holding {
+            let opened = SavedPosition {
+                offset: start,
+                file: id,
+            };
+            // Saved at once, so a rotation before the first release still
+            // leaves a sidecar that names this file.
+            if opened != saved {
+                Self::save_position(&path, opened).await?;
+            }
+            acks.held.lock().file = id;
+            *acks.saved.lock().await = opened;
+        }
+        Ok(OpenedFile { file, start, id })
     }
 
     /// The file and offset a holding reader resumes from: the saved file, by
     /// inode, when rotation renamed it, else the file at the path.
-    async fn resume_from(&self, saved: SavedPosition) -> (PathBuf, u64) {
-        let path = Path::new(&self.config.path);
+    async fn resume_from(path: &Path, saved: SavedPosition) -> (PathBuf, u64) {
         let Some(want) = saved.file else {
             return (path.to_path_buf(), saved.offset);
         };
@@ -683,7 +735,7 @@ impl FileTransport {
         }
         #[cfg(feature = "logger")]
         tracing::warn!(
-            path = %self.config.path,
+            path = %path.display(),
             offset = saved.offset,
             "File transport: the rotated file the saved position names is gone, so its unread \
              lines are lost and the live file is read from its start"
@@ -724,14 +776,16 @@ impl FileTransport {
     /// rotation once the renamed file is delivered and reading the new file in
     /// the same pass.
     async fn read_pass(&self, state: &mut ReadState, max: usize) -> TransportResult<Vec<ReadLine>> {
-        // Seen before the read, so the read ends the renamed file.
-        let renamed = self.renamed(state).await;
-        let lines = self.read_once(state, max).await?;
-        let Some(acks) = self.holding().filter(|_| renamed && lines.is_empty()) else {
-            return Ok(lines);
-        };
-        if !self.follow_rotation(acks, state).await? {
-            return Ok(lines);
+        if state.rotation.is_none() {
+            // Seen before the read, so the read ends the renamed file.
+            let renamed = self.renamed(state).await;
+            let lines = self.read_once(state, max).await?;
+            if !(renamed && lines.is_empty() && self.holding().is_some()) {
+                return Ok(lines);
+            }
+        }
+        if !self.follow_rotation(state).await? {
+            return Ok(Vec::new());
         }
         self.read_once(state, max).await
     }
@@ -810,56 +864,95 @@ impl FileTransport {
     }
 
     /// Whether a holding reader's file is no longer the one at the path.
-    async fn renamed(&self, state: &ReadState) -> bool {
-        self.holding().is_some()
-            && FileId::at(Path::new(&self.config.path))
-                .await
-                .is_some_and(|live| Some(live) != state.file)
+    ///
+    /// The stat is kept in `state` while it runs. A stat a dropped call
+    /// started is read by the next call: it saw the path no later than that
+    /// call's read does, so a rename it saw is still behind the read.
+    async fn renamed(&self, state: &mut ReadState) -> bool {
+        if self.holding().is_none() {
+            return false;
+        }
+        let probe = state.path_probe.get_or_insert_with(|| {
+            let path = PathBuf::from(&self.config.path);
+            tokio::spawn(async move { FileId::at(&path).await })
+        });
+        // Nothing after this await may yield before the probe is cleared: a
+        // drop there would lose the finished stat.
+        let live = probe.await;
+        state.path_probe = None;
+        matches!(live, Ok(Some(live)) if Some(live) != state.file)
     }
 
     /// Move a holding reader at the end of a file rotation renamed onto the
     /// new file at the path, once every line handed out of the old one is
     /// released delivered.
-    async fn follow_rotation(
-        &self,
-        acks: &FileAcks,
-        state: &mut ReadState,
-    ) -> TransportResult<bool> {
-        let path = Path::new(&self.config.path);
-        if !acks.held.lock().lines.is_empty() {
-            return Ok(false);
-        }
-        let file = match tokio::fs::File::open(path).await {
-            Ok(file) => file,
-            // Renamed away and not yet created again.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                return Err(TransportError::Connection(format!(
-                    "failed to open '{}' for reading: {e}",
-                    self.config.path
-                )));
+    ///
+    /// The move runs as a task kept in `state`, so a dropped call resumes it.
+    async fn follow_rotation(&self, state: &mut ReadState) -> TransportResult<bool> {
+        if state.rotation.is_none() {
+            let Some(acks) = self.holding().and(self.acks.clone()) else {
+                return Ok(false);
+            };
+            if !acks.held.lock().lines.is_empty() {
+                return Ok(false);
             }
-        };
-        let opened = FileId::of(&file.metadata().await.map_err(|e| {
-            TransportError::Recv(format!("failed to stat '{}': {e}", self.config.path))
-        })?);
-        let start = SavedPosition {
-            offset: 0,
-            file: opened,
-        };
-        {
-            let mut saved = acks.saved.lock().await;
-            Self::save_position(path, start).await?;
-            *saved = start;
+            state.rotation = Some(tokio::spawn(Self::open_rotated(
+                PathBuf::from(&self.config.path),
+                acks,
+            )));
         }
-        acks.held.lock().file = opened;
-        *state = ReadState::new(file, 0, opened, self.config.max_line_bytes);
+        let Some(task) = &mut state.rotation else {
+            return Ok(false);
+        };
+        // Nothing after this await may yield before the task is cleared: a
+        // drop there would lose the finished move.
+        let joined = task.await;
+        state.rotation = None;
+        let Some(opened) = joined
+            .map_err(|e| TransportError::Internal(format!("file rotation follow failed: {e}")))??
+        else {
+            return Ok(false);
+        };
+        *state = ReadState::new(opened.file, 0, opened.id, self.config.max_line_bytes);
         #[cfg(feature = "logger")]
         tracing::info!(
             path = %self.config.path,
             "File transport: the rotated file is delivered, reading the new one"
         );
         Ok(true)
+    }
+
+    /// Open the file at `path` and save position 0 in it. `None` when no file
+    /// is there, because the rotation has renamed the old one and not yet
+    /// created the new one.
+    async fn open_rotated(
+        path: PathBuf,
+        acks: Arc<FileAcks>,
+    ) -> TransportResult<Option<OpenedFile>> {
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(TransportError::Connection(format!(
+                    "failed to open '{}' for reading: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let id = FileId::of(&file.metadata().await.map_err(|e| {
+            TransportError::Recv(format!("failed to stat '{}': {e}", path.display()))
+        })?);
+        let start = SavedPosition {
+            offset: 0,
+            file: id,
+        };
+        {
+            let mut saved = acks.saved.lock().await;
+            Self::save_position(&path, start).await?;
+            *saved = start;
+        }
+        acks.held.lock().file = id;
+        Ok(Some(OpenedFile { file, start: 0, id }))
     }
 
     /// Save `offset` in `file` unless a later position is saved already.
@@ -918,8 +1011,12 @@ impl TransportBase for FileTransport {
             drop(synced);
         }
 
-        // Drop reader
-        let _ = self.reader.lock().await.take();
+        // Drop reader, and stop an open still in flight
+        if let ReaderSlot::Opening(task) =
+            std::mem::replace(&mut *self.reader.lock().await, ReaderSlot::Unopened)
+        {
+            task.abort();
+        }
 
         Ok(())
     }
@@ -1002,9 +1099,9 @@ impl TransportReceiver for FileTransport {
         self.ensure_reader().await?;
 
         let mut guard = self.reader.lock().await;
-        let state = guard
-            .as_mut()
-            .ok_or_else(|| TransportError::Internal("reader not initialised".into()))?;
+        let ReaderSlot::Open(state) = &mut *guard else {
+            return Err(TransportError::Internal("reader not initialised".into()));
+        };
 
         let wait_until = (self.config.recv_timeout_ms > 0 && max > 0).then(|| {
             tokio::time::Instant::now()
@@ -1090,7 +1187,7 @@ impl TransportReceiver for FileTransport {
     /// The acknowledgement controls, present once an `acknowledgements`
     /// section was applied.
     fn ack_control(&self) -> Option<&dyn AckControl> {
-        self.acks.as_ref().map(|a| a as &dyn AckControl)
+        self.acks.as_deref().map(|a| a as &dyn AckControl)
     }
 
     /// With acknowledgements on, move the saved position past every line from
@@ -1115,7 +1212,7 @@ impl TransportReceiver for FileTransport {
 impl AcknowledgingReceiver for FileTransport {
     fn acknowledgements(&self) -> AcknowledgementsConfig {
         self.acks
-            .as_ref()
+            .as_deref()
             .map_or(AcknowledgementsConfig::new(false), |a| a.config)
     }
 }
@@ -1287,6 +1384,57 @@ mod tests {
             FileId::at(&live).await,
             "the sidecar names the new file"
         );
+    }
+
+    /// `recv(max)` dropped after each poll until one completes.
+    async fn recv_dropping_each_poll(reader: &FileTransport, max: usize) -> WorkBatch<FileToken> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                biased;
+                batch = reader.recv(max) => return batch.unwrap(),
+                () = std::future::ready(()) => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        panic!("recv never completed");
+    }
+
+    /// A holding reader whose `recv` is dropped after each poll still follows
+    /// a rotation on a slow blocking pool: it finishes the renamed file, then
+    /// moves to the new one and saves 0 in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rotation_is_followed_when_recv_is_dropped_each_poll() {
+        slow_blocking_pool().block_on(async {
+            let dir = TempDir::new().unwrap();
+            let live = dir.path().join("in.ndjson");
+            std::fs::write(&live, "a\nb\n").unwrap();
+            let reader = FileTransport::new(&FileTransportConfig {
+                path: live.to_str().unwrap().to_string(),
+                recv_timeout_ms: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .with_acknowledgements(AcknowledgementsConfig::new(true));
+            let first = recv_dropping_each_poll(&reader, 1).await;
+            assert_eq!(texts(&first), ["a"]);
+            std::fs::rename(&live, dir.path().join("in.ndjson.1")).unwrap();
+            std::fs::write(&live, "c\n").unwrap();
+
+            let tail = recv_dropping_each_poll(&reader, 10).await;
+            assert_eq!(texts(&tail), ["b"], "the renamed file is finished first");
+            for tokens in [&tail.commit_tokens, &first.commit_tokens] {
+                reader
+                    .release(tokens, DeliveryStatus::Delivered)
+                    .await
+                    .unwrap();
+            }
+            let new = recv_dropping_each_poll(&reader, 10).await;
+            assert_eq!(texts(&new), ["c"], "the new file is read from its start");
+            assert_eq!(saved(&dir, "in.ndjson"), 0, "0 in the new file");
+        });
     }
 
     /// A restart whose saved position names a rotated file reads that file's
@@ -1635,11 +1783,39 @@ mod tests {
     }
 
     /// `recv` dropped after a single poll, as a losing `select!` arm is,
-    /// across lines that straddle the read buffer's fills: every line still
-    /// arrives once, in order, and the last token is the end of the file. A
-    /// thousand more drops at the end of the file deliver nothing.
+    /// from the first open through lines that straddle the read buffer's
+    /// fills, with and without acknowledgements: every line still arrives
+    /// once, in order, and the last token is the end of the file. A thousand
+    /// more drops at the end of the file deliver nothing.
     #[tokio::test]
     async fn a_recv_dropped_mid_read_loses_no_lines() {
+        for acknowledged in [false, true] {
+            recv_dropped_after_each_poll(acknowledged).await;
+        }
+    }
+
+    /// A runtime whose blocking pool takes 5 ms to start every blocking call,
+    /// as an idle virtual machine's wake-up can, so no file operation
+    /// finishes inside the poll that started it.
+    fn slow_blocking_pool() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .thread_keep_alive(std::time::Duration::ZERO)
+            .on_thread_start(|| std::thread::sleep(std::time::Duration::from_millis(5)))
+            .build()
+            .unwrap()
+    }
+
+    /// The same drop-after-one-poll read on a slow blocking pool: the first
+    /// open and the stat before each read must still finish.
+    #[test]
+    fn a_recv_dropped_on_a_slow_blocking_pool_still_reads_every_line() {
+        for acknowledged in [false, true] {
+            slow_blocking_pool().block_on(recv_dropped_after_each_poll(acknowledged));
+        }
+    }
+
+    async fn recv_dropped_after_each_poll(acknowledged: bool) {
         let dir = TempDir::new().unwrap();
         let lines: Vec<String> = (0..2_000)
             .map(|n| format!("{{\"n\":{n},\"pad\":\"{}\"}}", "x".repeat(n % 97)))
@@ -1647,7 +1823,14 @@ mod tests {
         let path = dir.path().join("dropped.ndjson");
         let body: String = lines.iter().flat_map(|l| [l.as_str(), "\n"]).collect();
         std::fs::write(&path, &body).unwrap();
-        let transport = make_transport(&dir, "dropped.ndjson").await;
+        // A wait at the end of the file longer than any stalled poll, so a recv
+        // there never returns on its own and only the drops end the loop.
+        let transport = waiting(&dir, "dropped.ndjson", 600_000).await;
+        let transport = if acknowledged {
+            transport.with_acknowledgements(AcknowledgementsConfig::new(true))
+        } else {
+            transport
+        };
 
         let mut got = Vec::new();
         let mut last_offset = 0;
@@ -1684,17 +1867,31 @@ mod tests {
             }
         }
 
-        assert!(dropped > 0, "recv was never dropped mid-read");
-        assert_eq!(dropped_at_end, 1_000, "drops at the end of the file");
+        assert!(
+            dropped > 0,
+            "recv was never dropped mid-read (acknowledged: {acknowledged})"
+        );
+        assert_eq!(
+            dropped_at_end, 1_000,
+            "drops at the end of the file (acknowledged: {acknowledged})"
+        );
         let first_wrong = got.iter().zip(&lines).position(|(g, l)| g != l);
         assert_eq!(
             first_wrong,
             None,
-            "wrong line: got {:?}",
+            "wrong line (acknowledged: {acknowledged}): got {:?}",
             first_wrong.map(|i| &got[i])
         );
-        assert_eq!(got.len(), lines.len(), "lines received");
-        assert_eq!(last_offset, body.len() as u64, "last token offset");
+        assert_eq!(
+            got.len(),
+            lines.len(),
+            "lines received (acknowledged: {acknowledged})"
+        );
+        assert_eq!(
+            last_offset,
+            body.len() as u64,
+            "last token offset (acknowledged: {acknowledged})"
+        );
     }
 
     /// A reader racing an appender sees a half-written line as nothing until
