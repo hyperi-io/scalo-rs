@@ -11,11 +11,13 @@
 //!
 //! Client and server run in one thread over memory, so a result is CPU time
 //! for both ends with no network. Resumption is off, so every handshake is a
-//! full one. Bytes on the wire per handshake print to stderr once per case.
+//! full one. Bytes on the wire per handshake, and the median CPU time on each
+//! side, print to stderr once per case.
 
 use std::io::Read as _;
 use std::io::Write as _;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rcgen::{
@@ -127,6 +129,80 @@ fn connect(
     (c, s, bytes)
 }
 
+/// Time spent on each side of one handshake.
+#[derive(Default)]
+struct Split {
+    client: Duration,
+    server: Duration,
+}
+
+impl Split {
+    fn add(&mut self, side: &Connection, took: Duration) {
+        match side {
+            Connection::Client(_) => self.client += took,
+            Connection::Server(_) => self.server += took,
+        }
+    }
+}
+
+/// As [`transfer`], with each call's time charged to the side that ran it.
+fn transfer_split(
+    from: &mut Connection,
+    to: &mut Connection,
+    wire: &mut Vec<u8>,
+    split: &mut Split,
+) {
+    while from.wants_write() {
+        wire.clear();
+        let start = Instant::now();
+        from.write_tls(wire).unwrap();
+        split.add(from, start.elapsed());
+        let start = Instant::now();
+        let mut pending: &[u8] = wire;
+        while !pending.is_empty() {
+            to.read_tls(&mut pending).unwrap();
+            to.process_new_packets().unwrap();
+        }
+        split.add(to, start.elapsed());
+    }
+}
+
+/// One handshake's time on each side. Nothing blocks in one thread over
+/// memory, so each side's time is its CPU time.
+fn connect_split(client: &Arc<ClientConfig>, server: &Arc<ServerConfig>) -> Split {
+    let mut split = Split::default();
+    let name = ServerName::try_from("localhost").unwrap();
+    let start = Instant::now();
+    let mut c =
+        Connection::Client(rustls::ClientConnection::new(Arc::clone(client), name).unwrap());
+    split.client += start.elapsed();
+    let start = Instant::now();
+    let mut s = Connection::Server(rustls::ServerConnection::new(Arc::clone(server)).unwrap());
+    split.server += start.elapsed();
+    let mut wire = Vec::with_capacity(32 * 1024);
+    while c.is_handshaking() || s.is_handshaking() {
+        transfer_split(&mut c, &mut s, &mut wire, &mut split);
+        transfer_split(&mut s, &mut c, &mut wire, &mut split);
+    }
+    split
+}
+
+/// Handshakes timed per side for each printed median.
+const SPLIT_RUNS: usize = 2_000;
+
+/// The median server and client time over [`SPLIT_RUNS`] handshakes.
+fn median_split(client: &Arc<ClientConfig>, server: &Arc<ServerConfig>) -> (Duration, Duration) {
+    let (mut clients, mut servers): (Vec<Duration>, Vec<Duration>) = (0..SPLIT_RUNS)
+        .map(|_| {
+            let split = connect_split(client, server);
+            (split.client, split.server)
+        })
+        .unzip();
+    clients.sort_unstable();
+    servers.sort_unstable();
+    (servers[SPLIT_RUNS / 2], clients[SPLIT_RUNS / 2])
+}
+
 /// One named client and server pair to time.
 type Case = (String, Arc<ClientConfig>, Arc<ServerConfig>);
 
@@ -136,6 +212,12 @@ fn bench_handshakes(c: &mut Criterion, group_name: &str, cases: &[Case]) {
     for (name, client, server) in cases {
         let (_, _, bytes) = connect(client, server);
         eprintln!("{group_name}/{name}: {bytes} bytes on the wire per handshake");
+        let (server_cpu, client_cpu) = median_split(client, server);
+        eprintln!(
+            "{group_name}/{name}: server {} us, client {} us CPU per handshake (median of {SPLIT_RUNS})",
+            server_cpu.as_micros(),
+            client_cpu.as_micros()
+        );
         group.bench_function(BenchmarkId::from_parameter(name), |b| {
             b.iter(|| std::hint::black_box(connect(client, server)));
         });
