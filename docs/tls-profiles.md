@@ -97,7 +97,7 @@ ClickHouse ignores its `ecdhCurve` setting from 25.5 and takes any group in Open
 
 ## What it costs
 
-Measured on desktop-ubuntu, a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle, on 4 Dec 2026. rustls 0.23.48 on the aws-lc-rs provider, release build. Each handshake is client and server in one thread, full TLS 1.3, resumption off, a two-certificate chain. A server alone is about half. `benches/tls_profiles.rs` reproduces it.
+Measured on desktop-ubuntu, a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle, on 4 Dec 2026. rustls 0.23.48 on the aws-lc-rs provider, release build. Each handshake is client and server in one thread, full TLS 1.3, resumption off, a two-certificate chain. A server alone is about half.
 
 Key exchange, on an ECDSA P-384 chain and AES-256-GCM:
 
@@ -150,7 +150,7 @@ FIPS 140-3 is a build mode, not a profile. AWS-LC 4 is FIPS 140-3 validated (CMV
 
 librdkafka owns its TLS stack on OpenSSL, so for Kafka the profile becomes OpenSSL's lists, and `ssl.cipher.suites` gets the TLS 1.2 suites on every profile. `cnsa2` and `cnsa2-strict` set `ssl.curves.list` to the groups and `ssl.sigalgs.list` to the signature schemes below. `standard` sets neither and takes OpenSSL's defaults, which lead with X25519MLKEM768 on OpenSSL 3.5 and stay classical before it, so `standard` runs on an OpenSSL before 3.5 too. A raw `librdkafka_overrides` key wins over all of these.
 
-`cnsa2` and `cnsa2-strict` on Kafka need librdkafka built on OpenSSL 3.5 or later, because they name ML-KEM groups and ML-DSA signatures. On an older OpenSSL the Kafka client fails to build with an error naming OpenSSL 3.5, and never falls back to classical groups.
+`cnsa2` and `cnsa2-strict` on Kafka need librdkafka built on OpenSSL 3.5 or later, because they name ML-KEM groups and ML-DSA signatures. On an older OpenSSL the Kafka client fails to build with an error naming OpenSSL 3.5, and never falls back to classical groups. A release build links OpenSSL 3.5 statically ([native-deps.md](deployment/native-deps.md)), so this hits only a dev build on the system librdkafka.
 
 | | `standard` | `cnsa2` | `cnsa2-strict` |
 | --- | --- | --- | --- |
