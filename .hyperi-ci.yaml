@@ -54,6 +54,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.68"
       reason: "scalo moves to grippo 0.3 and cel 0.16: expression::build_context returns cel 0.16's Context, and scalo::grippo re-exports grippo 0.3's API. Consumers move in lockstep per docs/migrations/2.14.68.md."
+    - tool: cargo-semver-checks
+      id: "2.14.69"
+      reason: "transport::kafka::producer_client_config returns TransportResult<ClientConfig>, so the Kafka OpenSSL TLS floor can refuse a client. Consumers move in lockstep per docs/migrations/2.14.69.md."
 test:
   enabled: true
   coverage: false

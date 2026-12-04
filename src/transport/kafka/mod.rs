@@ -716,7 +716,14 @@ fn settle_stale_poll(polled: Polled) -> Polled {
 /// classic-only property was set by any of them.
 ///
 /// Only a transport with a `group` builds a consumer.
-fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> ClientConfig {
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`set_tls`] refuses the client.
+fn consumer_client_config(
+    config: &KafkaConfig,
+    protocol: ConsumerProtocol,
+) -> TransportResult<ClientConfig> {
     let mut client_config = ClientConfig::new();
 
     client_config.set("bootstrap.servers", config.brokers.join(","));
@@ -743,7 +750,7 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
         client_config.set("sasl.password", password.expose());
     }
 
-    set_tls(&mut client_config, config);
+    set_tls(&mut client_config, config)?;
 
     client_config.set("client.id", &config.client_id);
     // Fetch-from-follower (KIP-392): with a rack set, the consumer reads
@@ -761,7 +768,7 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
 
     apply_group_protocol(&mut client_config, protocol);
     set_default_ca(&mut client_config);
-    client_config
+    Ok(client_config)
 }
 
 /// Build the librdkafka config every scalo producer runs on: connection and
@@ -773,27 +780,37 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
 /// [`KafkaConfig::apply_provider`] and `validate` first, as scalo's own
 /// constructors do.
 ///
+/// # Errors
+///
+/// `TransportError::Config` when the protocol runs TLS and the process's
+/// OpenSSL TLS floor can't be honoured: scalo owns the file `OPENSSL_CONF`
+/// names but could not write it, or this config needs a higher `MinProtocol`
+/// or other TLS 1.3 suites than the file the process's first Kafka TLS
+/// client wrote.
+///
 /// # Examples
 ///
 /// ```
 /// use scalo::transport::kafka::{KafkaConfig, PRODUCER_HIGH_THROUGHPUT, producer_client_config};
 ///
+/// # fn main() -> Result<(), scalo::transport::TransportError> {
 /// // An override wins over the sizing surface under either librdkafka name.
 /// let config = KafkaConfig::default()
 ///     .with_override("linger.ms", "5")
 ///     .with_override("compression.codec", "lz4");
-/// let client = producer_client_config(&config, PRODUCER_HIGH_THROUGHPUT);
+/// let client = producer_client_config(&config, PRODUCER_HIGH_THROUGHPUT)?;
 ///
 /// assert_eq!(client.get("linger.ms"), Some("5"));
 /// assert_eq!(client.get("compression.codec"), Some("lz4"));
 /// assert_eq!(client.get("compression.type"), None);
 /// assert_eq!(client.get("socket.nagle.disable"), Some("true"));
+/// # Ok(())
+/// # }
 /// ```
-#[must_use]
 pub fn producer_client_config(
     config: &KafkaConfig,
     profile_defaults: &[(&str, &str)],
-) -> ClientConfig {
+) -> TransportResult<ClientConfig> {
     let mut client_config = ClientConfig::new();
     client_config.set("bootstrap.servers", config.brokers.join(","));
     client_config.set("client.id", &config.client_id);
@@ -807,7 +824,7 @@ pub fn producer_client_config(
     if let Some(ref password) = config.sasl_password {
         client_config.set("sasl.password", password.expose());
     }
-    set_tls(&mut client_config, config);
+    set_tls(&mut client_config, config)?;
     // librdkafka's producer default is `true`. Set before the layers, so a raw override wins.
     client_config.set(
         "allow.auto.create.topics",
@@ -817,12 +834,20 @@ pub fn producer_client_config(
     let settings = config.resolved_producer_settings();
     apply_layer(&mut client_config, &raw_layer(&settings));
     set_default_ca(&mut client_config);
-    client_config
+    Ok(client_config)
 }
 
 /// Set librdkafka's TLS properties from the `tls` section of `config`, the
 /// profile's lists only when the protocol runs TLS.
-pub(super) fn set_tls(client_config: &mut ClientConfig, config: &KafkaConfig) {
+///
+/// # Errors
+///
+/// `TransportError::Config` when the protocol runs TLS and the OpenSSL TLS
+/// floor refuses the client: see `openssl_floor::apply`.
+pub(super) fn set_tls(
+    client_config: &mut ClientConfig,
+    config: &KafkaConfig,
+) -> TransportResult<()> {
     use crate::tls_config::TrustChoice;
 
     let tls = &config.tls;
@@ -854,7 +879,7 @@ pub(super) fn set_tls(client_config: &mut ClientConfig, config: &KafkaConfig) {
         let profiles = crate::crypto::TlsProfiles::from_cascade()
             .unwrap_or_else(|_| crate::crypto::TlsProfiles::app_default());
         let tls12 = tls.profile.has_tls12() && profiles.options(tls.profile).allow_tls12;
-        openssl_floor::apply(tls.profile, tls12);
+        openssl_floor::apply(tls.profile, tls12)?;
         let lists = tls.profile.openssl_lists(tls12);
         client_config.set("ssl.cipher.suites", cipher_suites(lists));
         if lists.apply_groups_and_sigalgs {
@@ -862,6 +887,7 @@ pub(super) fn set_tls(client_config: &mut ClientConfig, config: &KafkaConfig) {
             client_config.set("ssl.sigalgs.list", lists.sigalgs);
         }
     }
+    Ok(())
 }
 
 /// librdkafka's `ssl.cipher.suites` for `lists`. With TLS 1.2 off the floor
@@ -1135,12 +1161,16 @@ pub(crate) mod client_gate {
 
 /// The `KafkaTransport` producer's config, with statistics on when no layer
 /// set an interval, since the transport's metrics read them.
-fn transport_producer_config(config: &KafkaConfig) -> ClientConfig {
-    let mut producer_config = producer_client_config(config, &[]);
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`producer_client_config`] refuses the client.
+fn transport_producer_config(config: &KafkaConfig) -> TransportResult<ClientConfig> {
+    let mut producer_config = producer_client_config(config, &[])?;
     if producer_config.get("statistics.interval.ms").is_none() {
         producer_config.set("statistics.interval.ms", "5000");
     }
-    producer_config
+    Ok(producer_config)
 }
 
 /// The value librdkafka itself resolves `key` to once it has taken `built`.
@@ -1491,7 +1521,9 @@ impl KafkaTransport {
         // rdkafka_* Prometheus metrics when a recorder is installed.
         // Consumer and producer each get their own context instance.
         let protocol = config.effective_consumer_protocol();
-        let consumer_config = reads.then(|| consumer_client_config(config, protocol));
+        let consumer_config = reads
+            .then(|| consumer_client_config(config, protocol))
+            .transpose()?;
         let consumer_auth = consumer_config.as_ref().map(RoleAuth::new);
         let consumer = match consumer_config.as_ref().zip(consumer_auth.as_ref()) {
             Some((c, role)) => {
@@ -1571,7 +1603,7 @@ impl KafkaTransport {
             topic_cache.insert(topic.clone(), Arc::from(topic.as_str()));
         }
 
-        let producer_config = transport_producer_config(config);
+        let producer_config = transport_producer_config(config)?;
         let delivery = producer_guarantee(&producer_config);
         let message_max_bytes = producer_config
             .get("message.max.bytes")
@@ -1950,7 +1982,7 @@ impl KafkaTransport {
         let generation = role.auth.generation();
         let topics = self.subscribed_topics.read().clone();
         let client = create_consumer_off_runtime(
-            consumer_client_config(&self.config, protocol),
+            consumer_client_config(&self.config, protocol)?,
             Arc::clone(&role.auth),
             generation,
             Some(topics),
@@ -4337,7 +4369,9 @@ mod tests {
         ];
         for (name, config, interval) in &cases {
             assert_eq!(
-                transport_producer_config(config).get("statistics.interval.ms"),
+                transport_producer_config(config)
+                    .unwrap()
+                    .get("statistics.interval.ms"),
                 Some(*interval),
                 "{name}"
             );
@@ -4372,7 +4406,7 @@ mod tests {
             ..Default::default()
         };
         let lag_under = |config: &KafkaConfig| {
-            let built = consumer_client_config(config, ConsumerProtocol::Classic);
+            let built = consumer_client_config(config, ConsumerProtocol::Classic).unwrap();
             let consumer =
                 create_consumer(&built, &Arc::default(), 0).expect("a consumer builds broker-free");
             consumer.context().stats(stats.clone());
@@ -4603,7 +4637,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let built = consumer_client_config(&config, ConsumerProtocol::Consumer);
+        let built = consumer_client_config(&config, ConsumerProtocol::Consumer).unwrap();
         assert_eq!(built.get("group.protocol"), Some("consumer"));
         for key in CLASSIC_ONLY_CONSUMER_KEYS {
             assert_eq!(
@@ -4626,7 +4660,7 @@ mod tests {
             group: "loader".to_string(),
             ..Default::default()
         };
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("group.protocol"), Some("classic"));
         assert_eq!(
             built.get("session.timeout.ms"),
@@ -4722,7 +4756,7 @@ mod tests {
             .await
             .expect("a consumer transport constructs broker-free");
         assert_eq!(transport.group_protocol(), ConsumerProtocol::Classic);
-        let built = consumer_client_config(&config, config.effective_consumer_protocol());
+        let built = consumer_client_config(&config, config.effective_consumer_protocol()).unwrap();
         assert_eq!(built.get("group.protocol"), Some("classic"));
     }
 
@@ -4787,7 +4821,7 @@ mod tests {
             ..Default::default()
         };
         let consumer = create_consumer(
-            &consumer_client_config(&config, ConsumerProtocol::Classic),
+            &consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
             &Arc::default(),
             0,
         )
@@ -5016,7 +5050,7 @@ mod tests {
     /// The transport producer runs the sizing default, and librdkafka takes it.
     #[test]
     fn transport_producer_defaults_to_zstd_at_level_3() {
-        let built = transport_producer_config(&KafkaConfig::default());
+        let built = transport_producer_config(&KafkaConfig::default()).unwrap();
         assert_eq!(built.get("compression.type"), Some("zstd"));
         assert_eq!(built.get("compression.level"), Some("3"));
         assert_eq!(librdkafka_resolves(&built, "compression.codec"), "zstd");
@@ -5040,10 +5074,10 @@ mod tests {
         ];
         for (name, config, want) in cases {
             for (client, built) in [
-                ("transport", transport_producer_config(&config)),
+                ("transport", transport_producer_config(&config).unwrap()),
                 (
                     "KafkaProducer and the DLQ",
-                    producer_client_config(&config, PRODUCER_LOW_LATENCY),
+                    producer_client_config(&config, PRODUCER_LOW_LATENCY).unwrap(),
                 ),
             ] {
                 // Set, not left unset: rd_kafka_new turns an unset key on for a producer.
@@ -5059,9 +5093,9 @@ mod tests {
                 );
             }
         }
-        let consumer = consumer_client_config(&allowed, ConsumerProtocol::Classic);
+        let consumer = consumer_client_config(&allowed, ConsumerProtocol::Classic).unwrap();
         assert_eq!(consumer.get("allow.auto.create.topics"), None, "consumer");
-        let admin = admin::admin_client_config(&allowed);
+        let admin = admin::admin_client_config(&allowed).unwrap();
         assert_eq!(admin.get("allow.auto.create.topics"), None, "admin");
     }
 
@@ -5078,7 +5112,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("compression.type".to_string(), "lz4".to_string());
-        let built = transport_producer_config(&config);
+        let built = transport_producer_config(&config).unwrap();
         assert_eq!(built.get("compression.type"), Some("lz4"));
         assert_eq!(built.get("compression.level"), None);
         assert_eq!(librdkafka_resolves(&built, "compression.codec"), "lz4");
@@ -5098,7 +5132,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("request.required.acks".to_string(), "1".to_string());
-        let built = transport_producer_config(&config);
+        let built = transport_producer_config(&config).unwrap();
         assert_eq!(built.get("acks"), None);
         assert_eq!(librdkafka_resolves(&built, "request.required.acks"), "1");
     }
@@ -5144,7 +5178,7 @@ mod tests {
                     .librdkafka_overrides
                     .insert(key.to_string(), value.to_string());
             }
-            let built = transport_producer_config(&config);
+            let built = transport_producer_config(&config).unwrap();
             assert_eq!(producer_guarantee(&built), guarantee, "{case}");
         }
     }
@@ -5207,12 +5241,15 @@ mod tests {
             ca_paths: files,
             ..ClientTlsConfig::default()
         };
+        // Every profile runs in this one process, so no floor file is written and none is refused.
         let built = |config: &KafkaConfig| {
-            [
-                consumer_client_config(config, ConsumerProtocol::Classic),
-                producer_client_config(config, &[]),
-                admin::admin_client_config(config),
-            ]
+            temp_env::with_var_unset("OPENSSL_CONF", || {
+                [
+                    consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
+                    producer_client_config(config, &[]).unwrap(),
+                    admin::admin_client_config(config).unwrap(),
+                ]
+            })
         };
 
         for client in built(&with(bundle(vec![a.clone(), b.clone()]))) {
@@ -5414,10 +5451,10 @@ mod tests {
                     let built = [
                         (
                             "consumer",
-                            consumer_client_config(config, ConsumerProtocol::Classic),
+                            consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
                         ),
-                        ("producer", producer_client_config(config, &[])),
-                        ("admin", admin::admin_client_config(config)),
+                        ("producer", producer_client_config(config, &[]).unwrap()),
+                        ("admin", admin::admin_client_config(config).unwrap()),
                     ];
                     for (client, built) in built {
                         assert_eq!(
@@ -5434,7 +5471,8 @@ mod tests {
     /// The default partition fetch reaches librdkafka as the 1 MiB memory bound.
     #[test]
     fn consumer_fetches_1_mib_per_partition_by_default() {
-        let built = consumer_client_config(&KafkaConfig::default(), ConsumerProtocol::Classic);
+        let built =
+            consumer_client_config(&KafkaConfig::default(), ConsumerProtocol::Classic).unwrap();
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
             PARTITION_FETCH_BYTES.to_string()
@@ -5449,7 +5487,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("fetch.message.max.bytes".to_string(), "2097152".to_string());
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("max.partition.fetch.bytes"), None);
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
@@ -5466,7 +5504,7 @@ mod tests {
             .sizing
             .consumer_librdkafka
             .insert("fetch.message.max.bytes".to_string(), "4194304".to_string());
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("max.partition.fetch.bytes"), None);
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
@@ -5477,7 +5515,7 @@ mod tests {
             "max.partition.fetch.bytes".to_string(),
             "8388608".to_string(),
         );
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("fetch.message.max.bytes"), None);
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
@@ -5496,7 +5534,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("sasl.mechanisms".to_string(), "PLAIN".to_string());
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("sasl.mechanisms"), None);
         assert_eq!(
             librdkafka_resolves(&built, "sasl.mechanisms"),
@@ -5512,7 +5550,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("compression.codec".to_string(), "lz4".to_string());
-        let built = transport_producer_config(&config);
+        let built = transport_producer_config(&config).unwrap();
         assert_eq!(built.get("compression.type"), None);
         assert_eq!(librdkafka_resolves(&built, "compression.codec"), "lz4");
     }
@@ -5991,7 +6029,7 @@ mod tests {
             let generation = role.advance_generation();
             rebuild_producer(
                 transport.producer.as_ref().expect("a producer slot"),
-                &transport_producer_config(&transport.config),
+                &transport_producer_config(&transport.config).unwrap(),
                 role,
                 generation,
             )
