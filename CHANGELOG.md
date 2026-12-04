@@ -3,6 +3,15 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.66](https://github.com/hyperi-io/scalo-rs/compare/v2.14.65...v2.14.66) (2026-12-04)
+
+### Bug Fixes
+
+* end every probe body with a newline ([cbcc75f](https://github.com/hyperi-io/scalo-rs/commit/cbcc75f5fde7d16ae7343423f7f8942a66229f00))
+* print CEL parse and YAML errors once and on one line ([4a8ac78](https://github.com/hyperi-io/scalo-rs/commit/4a8ac783463c4269e4895c5ff1c96d83d7dc0f1b))
+* **transport:** build the drop-each-poll test helper on unix only ([868c870](https://github.com/hyperi-io/scalo-rs/commit/868c8705366a73e9a952ebc844f75766080e5c1a))
+* **transport:** keep file open tasks across dropped recv calls ([66e2914](https://github.com/hyperi-io/scalo-rs/commit/66e29148a4a056c1478d68d6f86fbbce955a387a))
+
 ## [2.14.65](https://github.com/hyperi-io/scalo-rs/compare/v2.14.64...v2.14.65) (2026-12-02)
 
 ### Bug Fixes
