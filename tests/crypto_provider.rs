@@ -110,6 +110,10 @@ fn ran_as_probe() -> bool {
         "nothing" => {}
         "helper" => assert!(scalo::tls::install_default_provider(), "installs aws-lc-rs"),
         "ring-then-helper" => {
+            #[allow(
+                deprecated,
+                reason = "any provider other than aws-lc-rs shows the helper keeps it, and ring is the one rustls ships"
+            )]
             rustls::crypto::ring::default_provider()
                 .install_default()
                 .expect("the first install in the process");
