@@ -20,7 +20,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
-use grippo::scrub::{GITLEAKS, Layers, Report, RuleConfig, ScrubScratch, Scrubber};
+use grippo::scrub::{GITLEAKS, Layers, Report, RuleConfig, ScrubRules, ScrubScratch, Scrubber};
 
 /// The token a credential field or a credential pair in text becomes. A
 /// gitleaks rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
@@ -92,11 +92,14 @@ fn log_scrubber<'f>(fields: impl IntoIterator<Item = &'f String>) -> Option<Arc<
         return Some(Arc::clone(scrubber));
     }
     let make = |layers: Layers, rules: &RuleConfig| {
-        Scrubber::builder()
+        ScrubRules::builder()
             .layers(layers)
+            .build(rules)
+            .ok()?
+            .policy()
             .credential_terms(credential_matcher(key.iter().map(String::as_str)))
             .except_fields([TARGET_KEY])
-            .build(rules)
+            .build()
             .ok()
     };
     // Without gitleaks' rules a log line still gets the field and text layers.
@@ -428,13 +431,9 @@ fn inject_and_redact_json_line<'l>(
         let masked: Option<Vec<u8>> = match scrubber {
             Some(scrubber) => {
                 let read = record.unwrap_or(body.as_bytes());
-                let result = with_scratch(scrubber, |scratch, report| {
-                    scrubber.scrub_json_bytes(read, scratch, report)
-                });
-                let Ok(masked) = result else {
-                    return as_text();
-                };
-                masked
+                with_scratch(scrubber, |scratch, report| {
+                    scrubber.scrub_json_with(read, scratch, report)
+                })
             }
             None => None,
         };
