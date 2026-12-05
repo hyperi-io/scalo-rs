@@ -97,8 +97,9 @@ pub fn from_cascade() -> Result<Option<ParseConfig>, CascadeError> {
 }
 
 /// Register grippo's stock formats in [`PARSERS`], one constructor per format,
-/// for the formats `parse-stock` turns on. Each resolves through
-/// [`grippo::format::Formats::stock`], so `kv` and `xml` build from settings.
+/// for the formats this build of grippo turns on. Each resolves through
+/// [`grippo::format::Formats::stock`], so `kv`, `xml`, `csv`, `dissect` and
+/// `grok` build from settings.
 ///
 /// # Errors
 ///
@@ -106,9 +107,9 @@ pub fn from_cascade() -> Result<Option<ParseConfig>, CascadeError> {
 pub fn register_stock() -> Result<(), RegistryError> {
     let formats = Arc::new(grippo::format::Formats::stock());
     let names: std::collections::BTreeSet<String> = formats
-        .candidates()
+        .formats()
         .iter()
-        .map(|p| p.name().split(':').next().unwrap_or_default().to_owned())
+        .map(|name| name.split(':').next().unwrap_or_default().to_owned())
         .collect();
     for format in names {
         let formats = Arc::clone(&formats);
@@ -339,6 +340,12 @@ mod tests {
         let unknown = serde_json::json!({ "x": 1 });
         assert!(PARSERS.resolve("kv:fw", Some(&unknown)).is_err());
         assert!(PARSERS.resolve("cef", Some(&empty)).is_err());
+        // A factory-only format registers too, and wants settings.
+        #[cfg(feature = "grippo-format-dissect")]
+        assert!(matches!(
+            PARSERS.resolve("dissect", None),
+            Err(ResolveError::Settings { .. })
+        ));
         assert!(
             register_stock().is_err(),
             "a second call finds them registered"
