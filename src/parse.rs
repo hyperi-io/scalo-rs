@@ -96,40 +96,24 @@ pub fn from_cascade() -> Result<Option<ParseConfig>, CascadeError> {
     crate::cascade::section("parse")
 }
 
-/// Register grippo's stock parsers in [`PARSERS`], one constructor per format,
-/// for the formats `parse-stock` turns on. A stock parser takes no settings.
+/// Register grippo's stock formats in [`PARSERS`], one constructor per format,
+/// for the formats `parse-stock` turns on. Each resolves through
+/// [`grippo::format::Formats::stock`], so `kv` and `xml` build from settings.
 ///
 /// # Errors
 ///
 /// [`RegistryError`] when a format is registered already.
 pub fn register_stock() -> Result<(), RegistryError> {
-    let mut by_format: std::collections::BTreeMap<String, Vec<Arc<dyn Parser>>> =
-        std::collections::BTreeMap::new();
-    for parser in grippo::format::stock() {
-        let format = parser
-            .name()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        by_format.entry(format).or_default().push(parser);
-    }
-    for (format, parsers) in by_format {
-        let make = move |name: &str,
-                         settings: Option<&serde_json::Value>|
-              -> Result<Arc<dyn Parser>, ResolveError> {
-            let parser = parsers
-                .iter()
-                .find(|p| p.name() == name)
-                .ok_or_else(|| ResolveError::Unknown(name.to_owned()))?;
-            if settings.is_some() {
-                return Err(ResolveError::Settings {
-                    name: name.to_owned(),
-                    reason: "a stock parser takes no settings".to_owned(),
-                });
-            }
-            Ok(Arc::clone(parser))
-        };
+    let formats = Arc::new(grippo::format::Formats::stock());
+    let names: std::collections::BTreeSet<String> = formats
+        .candidates()
+        .iter()
+        .map(|p| p.name().split(':').next().unwrap_or_default().to_owned())
+        .collect();
+    for format in names {
+        let formats = Arc::clone(&formats);
+        let make =
+            move |name: &str, settings: Option<&serde_json::Value>| formats.resolve(name, settings);
         PARSERS.register(&format, Arc::new(make))?;
     }
     Ok(())
@@ -149,7 +133,15 @@ impl Resolve for Registry<ParserConstructor> {
             .get(format)
             .ok_or_else(|| ResolveError::Unknown(name.to_owned()))?;
         let parser = make(name, settings)?;
-        if parser.name() != name {
+        // An instance may build under its format's name: the plan prefixes
+        // fields with the name config gave.
+        let built = parser.name();
+        let fits = if name == format {
+            built == name
+        } else {
+            built.split_once(':').map_or(built, |(f, _)| f) == format
+        };
+        if !fits {
             return Err(ResolveError::Settings {
                 name: name.to_owned(),
                 reason: format!("its constructor built a parser named {:?}", parser.name()),
@@ -255,9 +247,14 @@ mod tests {
         let registry = registry();
         let settings = serde_json::json!({ "x": 1 });
         // (name, settings, the built parser's name or the start of the error)
-        let cases: [(&str, Option<&serde_json::Value>, Result<&str, &str>); 7] = [
+        let cases: [(&str, Option<&serde_json::Value>, Result<&str, &str>); 8] = [
             ("probe", None, Ok("probe")),
             ("probe:fw.eu-1", None, Ok("probe:fw.eu-1")),
+            (
+                "liar:fw",
+                None,
+                Err("parser \"liar:fw\": its constructor built"),
+            ),
             ("needs", Some(&settings), Ok("needs")),
             ("needs", None, Err("parser \"needs\": takes settings")),
             ("missing", None, Err("no parser named \"missing\"")),
@@ -324,8 +321,8 @@ mod tests {
         }
     }
 
-    /// Each stock format resolves by its own name through the registry, and
-    /// takes no settings.
+    /// Each stock format resolves by its own name through the registry. `kv`
+    /// builds from settings, `cef` takes none.
     #[cfg(feature = "parse-stock")]
     #[test]
     fn the_stock_parsers_resolve_by_name() {
@@ -336,8 +333,12 @@ mod tests {
             let parser = PARSERS.resolve(name, None).unwrap();
             assert_eq!(parser.name(), name);
         }
-        let settings = serde_json::json!({ "x": 1 });
-        assert!(PARSERS.resolve("cef", Some(&settings)).is_err());
+        let empty = serde_json::json!({});
+        let parser = PARSERS.resolve("kv:fw", Some(&empty)).unwrap();
+        assert_eq!(parser.name(), "kv");
+        let unknown = serde_json::json!({ "x": 1 });
+        assert!(PARSERS.resolve("kv:fw", Some(&unknown)).is_err());
+        assert!(PARSERS.resolve("cef", Some(&empty)).is_err());
         assert!(
             register_stock().is_err(),
             "a second call finds them registered"
