@@ -53,6 +53,55 @@
       ]
     },
     {
+      "name": "a vertical tab between tokens leaves the condition unreadable, so it is refused",
+      "config": {
+        "targets": ["_source"],
+        "rules": [
+          { "id": "r1", "when": "x.matches\u000b(\"a\")", "set": { "_source": { "value": "x" } } }
+        ]
+      },
+      "findings": [
+        { "severity": "error", "location": "rules[0].when", "rule": "r1", "span": null, "contains": "can't read this expression" }
+      ]
+    },
+    {
+      "name": "a line break inside a one-line literal leaves it unclosed, so the condition is refused",
+      "config": {
+        "targets": ["_source"],
+        "rules": [
+          { "id": "r1", "when": "x == \"abc\ny\"", "set": { "_source": { "value": "x" } } }
+        ]
+      },
+      "findings": [
+        { "severity": "error", "location": "rules[0].when", "rule": "r1", "span": null, "contains": "can't read this expression" }
+      ]
+    },
+    {
+      "name": "a literal left open after an rb name is refused",
+      "config": {
+        "targets": ["_source"],
+        "rules": [
+          { "id": "r1", "when": "rb\"\\\" == \"x\"", "set": { "_source": { "value": "x" } } }
+        ]
+      },
+      "findings": [
+        { "severity": "error", "location": "rules[0].when", "rule": "r1", "span": null, "contains": "can't read this expression" }
+      ]
+    },
+    {
+      "name": "an absolute global call is refused like the method form",
+      "allow_regex": false,
+      "config": {
+        "targets": ["_source"],
+        "rules": [
+          { "id": "r1", "when": ".matches(x, \"^a\")", "set": { "_source": { "value": "x" } } }
+        ]
+      },
+      "findings": [
+        { "severity": "error", "location": "rules[0].when", "rule": "r1", "span": [1, 8], "contains": "matches()" }
+      ]
+    },
+    {
       "name": "a duplicate id is refused",
       "config": {
         "targets": ["_source"],
