@@ -323,13 +323,22 @@ mod tests {
     }
 
     /// Each stock format resolves by its own name through the registry. `kv`
-    /// builds from settings, `cef` takes none.
+    /// and `syslog_nopri` build from settings, `cef` takes none, and `syslog`
+    /// refuses `pri_optional`.
     #[cfg(feature = "parse-stock")]
     #[test]
     fn the_stock_parsers_resolve_by_name() {
         register_stock().unwrap();
         for name in [
-            "cef", "leef", "syslog", "kv", "ndjson", "gelf", "cri", "xml",
+            "cef",
+            "leef",
+            "syslog",
+            "syslog_nopri",
+            "kv",
+            "ndjson",
+            "gelf",
+            "cri",
+            "xml",
         ] {
             let parser = PARSERS.resolve(name, None).unwrap();
             assert_eq!(parser.name(), name);
@@ -340,6 +349,10 @@ mod tests {
         let unknown = serde_json::json!({ "x": 1 });
         assert!(PARSERS.resolve("kv:fw", Some(&unknown)).is_err());
         assert!(PARSERS.resolve("cef", Some(&empty)).is_err());
+        let nopri = serde_json::json!({ "pri_optional": true });
+        assert!(PARSERS.resolve("syslog:fw", Some(&nopri)).is_err());
+        let parser = PARSERS.resolve("syslog_nopri:fw", Some(&empty)).unwrap();
+        assert_eq!(parser.name(), "syslog_nopri");
         // A factory-only format registers too, and wants settings.
         #[cfg(feature = "grippo-format-dissect")]
         assert!(matches!(
