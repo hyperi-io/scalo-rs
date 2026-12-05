@@ -57,7 +57,7 @@
 //! // `chain: auto` picks `tag` by its signature.
 //! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::from_chain("auto")?, &PARSERS)?;
 //! let mut out = Fields::new();
-//! plan.parse(b"tag:web", &mut plan.source_state(), &mut out);
+//! plan.parse(b"tag:web", &mut out);
 //! assert_eq!(out.get("tag").map(|v| &*v.bytes), Some(&b"web"[..]));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -315,7 +315,7 @@ mod tests {
         for (config, input, status, body) in cases {
             let plan = ParsePlan::compile(&config, &registry).unwrap();
             let mut out = Fields::new();
-            let outcome = plan.parse(input, &mut plan.source_state(), &mut out);
+            let outcome = plan.parse(input, &mut out);
             let text = String::from_utf8_lossy(input);
             assert_eq!(outcome.status, status, "{text}");
             assert_eq!(out.get("body").map(|v| &*v.bytes), body, "{text}");
