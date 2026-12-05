@@ -18,8 +18,9 @@ use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use cel::common::value::{CowVal, Val};
+use grippo::Value;
 use grippo::number::{Number, NumberReading};
-use grippo::record::{Json, Miss, Record, Typed};
+use grippo::record::{Json, Kind, Miss, Record};
 
 use super::MAX_TARGETS;
 use super::compile::{Action, Condition, FieldId, Matcher, RuleSet, Test};
@@ -705,21 +706,30 @@ impl<'r> Record<'r> for Overlay<'r> {
         }
     }
 
-    /// A target's number is typed as the record's JSON types the same text.
-    fn typed(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+    fn kind(self, at: At<'r>) -> Result<Kind, Miss> {
         match at {
-            At::Json(raw) => self.json.typed(raw),
-            At::Target(Lookup::Number(text)) => self.json.typed(text.as_ref()),
-            At::Target(Lookup::Text(text)) => Ok(Typed::Str(Cow::Borrowed(text))),
-            At::Target(_) => Ok(Typed::Null),
+            At::Json(raw) => self.json.kind(raw),
+            At::Target(Lookup::Number(_)) => Ok(Kind::Number),
+            At::Target(Lookup::Text(_)) => Ok(Kind::Str),
+            At::Target(_) => Ok(Kind::Null),
         }
     }
 
-    fn typed_exact(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+    /// A target's number reads as the record's JSON reads the same text.
+    fn value(self, at: At<'r>) -> Result<Value<'r>, Miss> {
         match at {
-            At::Json(raw) => self.json.typed_exact(raw),
-            At::Target(Lookup::Number(text)) => self.json.typed_exact(text.as_ref()),
-            At::Target(_) => self.typed(at),
+            At::Json(raw) => self.json.value(raw),
+            At::Target(Lookup::Number(text)) => self.json.value(text.as_ref()),
+            At::Target(Lookup::Text(text)) => Ok(Value::Str(Cow::Borrowed(text))),
+            At::Target(_) => Ok(Value::Null),
+        }
+    }
+
+    fn value_exact(self, at: At<'r>) -> Result<Value<'r>, Miss> {
+        match at {
+            At::Json(raw) => self.json.value_exact(raw),
+            At::Target(Lookup::Number(text)) => self.json.value_exact(text.as_ref()),
+            At::Target(_) => self.value(at),
         }
     }
 
@@ -770,28 +780,28 @@ mod tests {
     #[test]
     fn a_target_number_types_as_the_record_json_does() {
         // (number text, how both read it)
-        let cases: [(&str, Result<Typed<'_>, Miss>); 7] = [
-            ("-7", Ok(Typed::Int(-7))),
-            ("18446744073709551615", Ok(Typed::Uint(u64::MAX))),
+        let cases: [(&str, Result<Value<'_>, Miss>); 7] = [
+            ("-7", Ok(Value::Int(-7))),
+            ("18446744073709551615", Ok(Value::Uint(u64::MAX))),
             (
                 "18446744073709551616",
-                Ok(Typed::Double(18_446_744_073_709_551_616.0)),
+                Ok(Value::Float(18_446_744_073_709_551_616.0)),
             ),
-            ("1.5", Ok(Typed::Double(1.5))),
-            ("-0.0", Ok(Typed::Double(-0.0))),
-            ("-0", Ok(Typed::Double(-0.0))),
+            ("1.5", Ok(Value::Float(1.5))),
+            ("-0.0", Ok(Value::Float(-0.0))),
+            ("-0", Ok(Value::Float(-0.0))),
             ("1e400", Err(Miss::Malformed)),
         ];
         for (text, want) in cases {
             let record = format!("{{\"t\":{text}}}");
             let json = Json::new(record.as_bytes());
-            let from_record = json.find(&["t"]).and_then(|at| json.typed(at));
+            let from_record = json.find(&["t"]).and_then(|at| json.value(at));
             let targets = [Some(("t", Lookup::Number(Cow::Borrowed(text))))];
             let overlay = Overlay {
                 json: Json::new(b"{}"),
                 targets: &targets,
             };
-            let from_target = overlay.find(&["t"]).and_then(|at| overlay.typed(at));
+            let from_target = overlay.find(&["t"]).and_then(|at| overlay.value(at));
             assert_eq!(from_target, from_record, "{text}");
             assert_eq!(from_target, want, "{text}");
         }
