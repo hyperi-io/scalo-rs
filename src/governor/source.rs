@@ -9,7 +9,7 @@
 //! Pressure inputs: normalised readings, sources, and the unified latch.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::memory::MemoryGuard;
@@ -275,6 +275,9 @@ pub struct UnifiedPressure {
     max_hold_nanos: u64,
     /// Holds that reached `max_hold_nanos` and were ended by it.
     expired_holds: AtomicU64,
+    /// Whether a caller that admits work has ever asked the latch. Until one
+    /// has, nothing else can end an expired hold.
+    admitter_seen: AtomicBool,
     clock: HoldClock,
     /// When the last expired-hold warning went out, in Unix epoch ms.
     #[cfg(feature = "logger")]
@@ -295,6 +298,7 @@ impl UnifiedPressure {
             hold: AtomicU64::new(0),
             max_hold_nanos: nanos(Duration::from_secs(DEFAULT_MAX_HOLD_SECS)),
             expired_holds: AtomicU64::new(0),
+            admitter_seen: AtomicBool::new(false),
             clock: HoldClock::Monotonic(Instant::now()),
             #[cfg(feature = "logger")]
             last_expiry_warn_ms: AtomicU64::new(0),
@@ -419,8 +423,10 @@ impl UnifiedPressure {
     /// The latch for a caller that admits no work, such as a sizing lever.
     ///
     /// Arms and releases on the level as [`should_hold`](Self::should_hold)
-    /// does, but never takes the admission a hold past `max_hold` lets
-    /// through, so that admission reaches a caller that admits work.
+    /// does, but leaves the admission a hold past `max_hold` lets through to a
+    /// caller that admits work. Where none has ever asked, it ends the hold
+    /// itself, still answering `true` for that call, so the window the hold
+    /// opens is counted and closes.
     #[must_use]
     pub(crate) fn should_hold_without_admitting(&self) -> bool {
         self.evaluate(false)
@@ -446,6 +452,9 @@ impl UnifiedPressure {
     }
 
     fn evaluate(&self, admitting: bool) -> bool {
+        if admitting && !self.admitter_seen.load(Ordering::Relaxed) {
+            self.admitter_seen.store(true, Ordering::Relaxed);
+        }
         let level = self.level();
         #[cfg(feature = "metrics")]
         self.publish_level(level);
@@ -462,7 +471,13 @@ impl UnifiedPressure {
             self.hold.store(0, Ordering::Release);
             return false;
         }
-        !(admitting && self.end_expired_hold(hold, level))
+        if admitting {
+            return !self.end_expired_hold(hold, level);
+        }
+        if !self.admitter_seen.load(Ordering::Relaxed) {
+            self.end_expired_hold(hold, level);
+        }
+        true
     }
 
     /// End the hold read as `hold` once it has lasted `max_hold`, for exactly

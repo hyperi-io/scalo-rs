@@ -1330,7 +1330,7 @@ impl TransportSender for GrpcTransport {
     /// `RouteBatch`, or one an outbound `dlq` filter matches.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         // Measured as `send_batch` measures it: encoded, as a field of a batch.
-        let framed = as_field(record).len;
+        let framed = batch::record_field_len(record);
         if framed > self.max_message_size {
             return Some(DeadLetterReason::TooLarge {
                 bytes: framed,
@@ -1350,6 +1350,7 @@ struct Framed {
 }
 
 /// `record` as a field of a `Batch` body.
+#[cfg(test)]
 fn as_field(record: &Record) -> Framed {
     let record = batch::record_ref_to_proto(record);
     // The record as a field of `Batch`: its tag, its length prefix, then the
@@ -1391,8 +1392,13 @@ fn frame(record: &Record, limit: usize) -> Option<Framed> {
 fn reframed(records: Vec<&Record>, limit: usize) -> Vec<Framed> {
     records
         .into_iter()
-        .map(as_field)
-        .filter(|framed| framed.len <= limit)
+        .filter_map(|record| {
+            let len = batch::record_field_len(record);
+            (len <= limit).then(|| Framed {
+                record: batch::record_ref_to_proto(record),
+                len,
+            })
+        })
         .collect()
 }
 
