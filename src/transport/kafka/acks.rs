@@ -1015,6 +1015,36 @@ mod tests {
         assert_eq!(targets(&acks, &rebuilt), vec![4]);
     }
 
+    /// A token rebuilt from an offset and the assignment stored beside it keeps
+    /// the stale check: the old copy commits nothing after a rebalance, and the
+    /// copy read again commits.
+    #[test]
+    fn a_token_rebuilt_with_its_assignment_keeps_the_stale_check() {
+        let acks = KafkaAcks::default();
+        acks.rebalanced(vec![change(1, false, 0)]);
+        let old = register(&acks, 0, 0..4);
+        let stored = old[0].assignment();
+        acks.rebalanced(vec![change(2, true, 0), change(3, false, 0)]);
+        let new = register(&acks, 0, 0..4);
+        assert_ne!(new[0].assignment(), stored);
+
+        let rebuild = |tokens: &[KafkaToken], assignment| -> Vec<KafkaToken> {
+            tokens
+                .iter()
+                .map(|t| {
+                    KafkaToken::with_assignment(
+                        Arc::clone(&t.topic),
+                        t.partition,
+                        t.offset,
+                        assignment,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(targets(&acks, &rebuild(&old, stored)), [] as [i64; 0]);
+        assert_eq!(targets(&acks, &rebuild(&new, new[0].assignment())), vec![4]);
+    }
+
     /// Releases the tokens it holds `Errored` when dropped, as the pipeline's
     /// guard does for a block abandoned by a panic.
     #[cfg(feature = "metrics")]

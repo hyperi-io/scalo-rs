@@ -25,12 +25,14 @@ pub struct KafkaToken {
     pub offset: i64,
     /// The assignment of the partition that read the record. Not part of the
     /// token's identity.
-    #[cfg_attr(
-        not(feature = "transport-kafka"),
-        allow(dead_code, reason = "read by the consumer's held-offset record")
-    )]
     pub(in crate::transport::kafka) assignment: u64,
 }
+
+/// Which assignment of its partition read a [`KafkaToken`]. A consumer that
+/// holds many offsets can store it once per partition and rebuild each token
+/// with [`KafkaToken::with_assignment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KafkaAssignment(u64);
 
 impl KafkaToken {
     /// The assignment of a token built with [`new`](Self::new): taken as the
@@ -58,6 +60,30 @@ impl KafkaToken {
             offset,
             assignment: Self::ANY_ASSIGNMENT,
         }
+    }
+
+    /// A token rebuilt from a stored offset and the
+    /// [`assignment`](Self::assignment) of the token `recv` handed out, so a
+    /// release from an older assignment still commits nothing.
+    #[must_use]
+    pub fn with_assignment(
+        topic: Arc<str>,
+        partition: i32,
+        offset: i64,
+        assignment: KafkaAssignment,
+    ) -> Self {
+        Self {
+            topic,
+            partition,
+            offset,
+            assignment: assignment.0,
+        }
+    }
+
+    /// The assignment of its partition that read this token.
+    #[must_use]
+    pub const fn assignment(&self) -> KafkaAssignment {
+        KafkaAssignment(self.assignment)
     }
 }
 
