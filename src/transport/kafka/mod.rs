@@ -876,31 +876,15 @@ pub(super) fn set_tls(
         .any(|p| config.security_protocol.trim().eq_ignore_ascii_case(p));
     if runs_tls {
         // validate refuses a section that does not parse, so the app default stands in only here.
-        let profiles = crate::crypto::TlsProfiles::from_cascade()
-            .unwrap_or_else(|_| crate::crypto::TlsProfiles::app_default());
-        let tls12 = tls.profile.has_tls12() && profiles.options(tls.profile).allow_tls12;
+        let tls12 = allow_tls12(tls.profile).unwrap_or_else(|_| {
+            types::tls_settings::tls12_on(tls.profile, crate::crypto::TlsProfiles::app_default())
+        });
         openssl_floor::apply(tls.profile, tls12)?;
-        let lists = tls.profile.openssl_lists(tls12);
-        client_config.set("ssl.cipher.suites", cipher_suites(lists));
-        if lists.apply_groups_and_sigalgs {
-            client_config.set("ssl.curves.list", lists.groups);
-            client_config.set("ssl.sigalgs.list", lists.sigalgs);
+        for (key, value) in librdkafka_tls_settings(tls.profile, tls12) {
+            client_config.set(key, value);
         }
     }
     Ok(())
-}
-
-/// librdkafka's `ssl.cipher.suites` for `lists`. With TLS 1.2 off the floor
-/// file refuses it, and standard's TLS 1.2 suites bound what a peer gets
-/// while the file is not written.
-fn cipher_suites(lists: crate::crypto::OpenSslLists) -> &'static str {
-    if lists.tls12_ciphers.is_empty() {
-        crate::crypto::CryptoProfile::Standard
-            .openssl_lists(true)
-            .tls12_ciphers
-    } else {
-        lists.tls12_ciphers
-    }
 }
 
 /// The CA files at `files`, after the OS root store when `with_os`, as one
@@ -5207,6 +5191,40 @@ mod tests {
             .await
             .expect("delivery: none accepts fire-and-forget");
         assert_eq!(built.delivery_guarantee(), DeliveryGuarantee::FireAndForget);
+    }
+
+    /// Every client on each profile holds the lists `librdkafka_tls_settings`
+    /// gives an app's child process, and no other.
+    #[test]
+    fn each_client_holds_the_lists_a_child_process_gets() {
+        use crate::crypto::CryptoProfile;
+        use crate::tls_config::ClientTlsConfig;
+
+        for profile in CryptoProfile::ALL {
+            let config = KafkaConfig {
+                security_protocol: "ssl".to_string(),
+                tls: ClientTlsConfig {
+                    profile,
+                    ..ClientTlsConfig::default()
+                },
+                ..KafkaConfig::default()
+            };
+            let settings = librdkafka_tls_settings(profile, allow_tls12(profile).unwrap());
+            // Every profile runs in this one process, so no floor file is written and none is refused.
+            let clients = temp_env::with_var_unset("OPENSSL_CONF", || {
+                [
+                    consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
+                    producer_client_config(&config, &[]).unwrap(),
+                    admin::admin_client_config(&config).unwrap(),
+                ]
+            });
+            for client in clients {
+                for key in ["ssl.cipher.suites", "ssl.curves.list", "ssl.sigalgs.list"] {
+                    let want = settings.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+                    assert_eq!(client.get(key), want, "{profile}: {key}");
+                }
+            }
+        }
     }
 
     /// The `tls` section maps onto librdkafka's properties on every client:

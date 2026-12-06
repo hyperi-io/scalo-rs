@@ -14,8 +14,10 @@
 //! first one's.
 //!
 //! scalo writes that file before its first Kafka TLS client. It treats the
-//! file as its own when it does not exist yet or starts with [`FIRST_LINE`],
-//! and leaves an operator's file alone. With `OPENSSL_CONF` unset the floor
+//! file as its own when it does not exist yet or starts with the line scalo
+//! marks its files with, and leaves an operator's file alone. An app that runs
+//! librdkafka in a child process writes the same file with
+//! [`write_openssl_floor`](super::write_openssl_floor). With `OPENSSL_CONF` unset the floor
 //! is not set: the deployment sets the variable, or a binary calls
 //! [`set_openssl_conf`] first thing in `main`.
 //!
@@ -23,16 +25,15 @@
 //! the file but cannot write it, and so is a later client needing a higher
 //! `MinProtocol` or other TLS 1.3 `Ciphersuites` than the file written.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
+#[cfg(test)]
+use super::types::tls_settings::FIRST_LINE;
+use super::types::tls_settings::{config_text, is_ours, write_whole};
 use crate::crypto::{CryptoProfile, OpenSslLists};
 use crate::tls_config::TlsFailure;
 use crate::transport::error::{TransportError, TransportResult};
-
-/// The first line of every file scalo writes, which marks it as scalo's.
-const FIRST_LINE: &str =
-    "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start";
 
 /// What the first Kafka TLS client found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,49 +76,6 @@ fn unenforced(profile: CryptoProfile, tls12: bool) -> Option<String> {
         ));
     }
     (!gaps.is_empty()).then(|| gaps.join(", and "))
-}
-
-/// An OpenSSL config setting the floor and the TLS 1.3 suites, and for the
-/// cnsa2 profiles the groups and signature algorithms, which OpenSSL applies
-/// to every context it creates.
-fn config_text(profile: CryptoProfile, tls12: bool) -> String {
-    let lists = profile.openssl_lists(tls12);
-    let groups = if lists.apply_groups_and_sigalgs {
-        format!(
-            "Groups = {}\nSignatureAlgorithms = {}\n",
-            lists.groups, lists.sigalgs
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "{FIRST_LINE}\n\
-         openssl_conf = scalo_openssl\n\n\
-         [scalo_openssl]\n\
-         ssl_conf = scalo_ssl\n\n\
-         [scalo_ssl]\n\
-         system_default = scalo_tls\n\n\
-         [scalo_tls]\n\
-         MinProtocol = {}\n\
-         Ciphersuites = {}\n\
-         {groups}",
-        lists.min_protocol, lists.tls13_ciphersuites,
-    )
-}
-
-/// Write `text` to `path` in one rename, so OpenSSL never reads half of it.
-fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
-    let staged = path.with_extension("staged");
-    std::fs::write(&staged, text)?;
-    std::fs::rename(&staged, path)
-}
-
-/// Whether `path` is free for scalo to write: missing, or scalo's.
-fn is_ours(path: &Path) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(text) => text.lines().next() == Some(FIRST_LINE),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
 }
 
 /// Set the floor for `profile` before the first Kafka TLS client, and admit
@@ -453,8 +411,18 @@ mod tests {
                     .map(|v| openssl_version(v.version))
                     .collect();
                 let lists = profile.openssl_lists(tls12);
-                let applied =
-                    |list: &str| lists.apply_groups_and_sigalgs.then_some(list.to_string());
+                let kafka = super::super::librdkafka_tls_settings(profile, tls12);
+                let applied = |key: &str| {
+                    kafka
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, value)| value.to_string())
+                };
+                assert_eq!(
+                    kafka.len(),
+                    1 + 2 * usize::from(lists.apply_groups_and_sigalgs),
+                    "{profile}: only the three lists are set"
+                );
                 json!({
                     "allow_tls12": tls12,
                     "versions": versions,
@@ -467,9 +435,9 @@ mod tests {
                         "sigalgs": lists.sigalgs,
                     },
                     "kafka": {
-                        "ssl.cipher.suites": super::super::cipher_suites(lists),
-                        "ssl.curves.list": applied(lists.groups),
-                        "ssl.sigalgs.list": applied(lists.sigalgs),
+                        "ssl.cipher.suites": applied("ssl.cipher.suites"),
+                        "ssl.curves.list": applied("ssl.curves.list"),
+                        "ssl.sigalgs.list": applied("ssl.sigalgs.list"),
                     },
                     "config_text": config_text(profile, tls12),
                 })

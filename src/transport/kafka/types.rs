@@ -31,6 +31,8 @@ pub mod contract;
 pub(super) mod lease;
 #[path = "providers.rs"]
 pub mod providers;
+#[path = "tls_settings.rs"]
+pub(super) mod tls_settings;
 #[path = "token.rs"]
 pub(super) mod token;
 
@@ -47,4 +49,5 @@ pub use lease::PartitionLease;
 pub use providers::{
     AuthKind, KafkaProvider, KnownProvider, MetadataMode, ProviderCapabilities, SchemaRegistry,
 };
+pub use tls_settings::{allow_tls12, librdkafka_tls_settings, write_openssl_floor};
 pub use token::KafkaToken;
