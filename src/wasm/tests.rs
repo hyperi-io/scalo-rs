@@ -184,13 +184,12 @@ fn run(instance: &mut Instance<FixtureWorld>, op: u32, n: u32) -> Result<u32, Ca
 fn each_limit_traps_with_its_outcome_and_the_next_call_recovers() {
     let plugin = load(test_config());
     let mut instance = plugin.instance(()).unwrap();
-    let cases: [(&str, u32, u32, Result<u32, &str>); 9] = [
+    let cases: [(&str, u32, u32, Result<u32, &str>); 8] = [
         ("a plain call", 0, 7, Ok(7)),
         ("a spin past the deadline", 1, 0, Err("timeout")),
         ("memory within the cap", 2, 1, Ok(1)),
         ("memory past the cap", 2, 100, Err("memory")),
         ("a table past the cap", 3, 1_000, Err("table")),
-        ("unbounded recursion", 4, 0, Err("trap")),
         ("an unreachable", 5, 0, Err("trap")),
         ("imports within the budget", 6, 10, Ok(10)),
         ("imports past the budget", 6, 11, Err("budget")),
@@ -206,14 +205,25 @@ fn each_limit_traps_with_its_outcome_and_the_next_call_recovers() {
     }
 }
 
+/// Unbounded recursion traps as a stack overflow, and the next call recovers.
 #[test]
 fn a_stack_overflow_reports_its_trap_code() {
-    let plugin = load(test_config());
+    // A loaded host can take longer than test_config's 20 ms to fill the stack.
+    let plugin = load(WasmConfig {
+        call_timeout_ms: 5_000,
+        ..test_config()
+    });
     let mut instance = plugin.instance(()).unwrap();
-    assert!(matches!(
-        run(&mut instance, 4, 0),
-        Err(CallError::Trap(Trap::StackOverflow))
-    ));
+    let got = run(&mut instance, 4, 0);
+    assert!(
+        matches!(got, Err(CallError::Trap(Trap::StackOverflow))),
+        "{got:?}"
+    );
+    assert_eq!(
+        run(&mut instance, 0, 1).ok(),
+        Some(1),
+        "the next call recovers"
+    );
 }
 
 #[test]
