@@ -172,16 +172,17 @@ impl ByteBudgetController {
     /// the budget.
     pub fn observe(&self, batch_bytes: u64, process_time: Duration, ingest_interval: Duration) {
         let _ = (process_time, ingest_interval);
-        if batch_bytes > 0 {
-            self.windows_served
-                .store(self.pressure.expired_holds(), Ordering::Release);
-        }
-
-        // The budget admits nothing, so it leaves an expired hold's window to the gates.
+        // The budget admits nothing, so it leaves an expired hold's window to the
+        // gates, and ends the hold itself only where no gate exists.
         if self.pressure.should_hold_without_admitting() {
             self.multiplicative_decrease();
         } else {
             self.additive_increase();
+        }
+        // After the latch, so a hold it just ended is served by this block.
+        if batch_bytes > 0 {
+            self.windows_served
+                .store(self.pressure.expired_holds(), Ordering::Release);
         }
     }
 
@@ -529,6 +530,41 @@ mod tests {
         assert_eq!(gate.evaluate(), Admit::Yes, "the gate gets the window");
         gate.note_received(1);
         assert_eq!(gate.evaluate(), Admit::Hold);
+    }
+
+    /// A source with no gate has nothing to end an expired hold, so the window
+    /// the hold opens closes on the first block that brings records in, and
+    /// the budget goes back to the floor for as long as the hold lasts.
+    #[test]
+    fn a_source_with_no_gate_goes_back_to_the_floor_after_its_window() {
+        let src = Arc::new(MockSource::new(0.85));
+        let now = Arc::new(StdAtomicU64::new(0));
+        let pressure = Arc::new(
+            UnifiedPressure::new(
+                vec![Arc::clone(&src) as Arc<dyn PressureSource>],
+                Hysteresis::new(0.80, 0.65).expect("valid band"),
+            )
+            .with_manual_clock(Arc::clone(&now)),
+        );
+        let ctl = ByteBudgetController::new(test_cfg(), Arc::clone(&pressure));
+        for _ in 0..10 {
+            ctl.observe(500, Duration::ZERO, ms(100));
+        }
+        assert_eq!(ctl.byte_budget(), 1_000, "held at the floor");
+
+        now.store(30_000_000_000, Ordering::Relaxed);
+        assert_eq!(
+            ctl.byte_budget(),
+            10_000,
+            "due: the receive gets the window"
+        );
+
+        ctl.observe(9_000, Duration::ZERO, ms(100));
+        assert_eq!(
+            ctl.byte_budget(),
+            1_000,
+            "records came in, so the window is spent"
+        );
     }
 
     /// Every change to the budget reaches the gauge, the start value included.
