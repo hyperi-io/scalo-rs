@@ -3,6 +3,15 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.70](https://github.com/hyperi-io/scalo-rs/compare/v2.14.69...v2.14.70) (2026-12-06)
+
+### Bug Fixes
+
+* expose Kafka TLS settings and take caller-checked config ([bb98d83](https://github.com/hyperi-io/scalo-rs/commit/bb98d83ff80ad07f3eb548dd915f197ebf4e6140))
+* **kafka:** ignore releases from an older assignment ([980637a](https://github.com/hyperi-io/scalo-rs/commit/980637a0694fd8c6c7db6654dda4496997303c18)), closes [#641](https://github.com/hyperi-io/scalo-rs/issues/641)
+* return held bytes and expire holds without a gate ([de85536](https://github.com/hyperi-io/scalo-rs/commit/de85536c2be636c41af369cdbd0d66afd4c92259)), closes [#643](https://github.com/hyperi-io/scalo-rs/issues/643) [#643](https://github.com/hyperi-io/scalo-rs/issues/643)
+* size pods from the contract memory profile ([740452f](https://github.com/hyperi-io/scalo-rs/commit/740452f5da2b0dce5d816e863fa24b9abf727259)), closes [#639](https://github.com/hyperi-io/scalo-rs/issues/639)
+
 ## [2.14.69](https://github.com/hyperi-io/scalo-rs/compare/v2.14.68...v2.14.69) (2026-12-04)
 
 ### Bug Fixes
