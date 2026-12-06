@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 
 #[cfg(test)]
 use super::types::tls_settings::FIRST_LINE;
-use super::types::tls_settings::{config_text, is_ours, write_whole};
+use super::types::tls_settings::{config_text, is_ours, write_new, write_whole};
 use crate::crypto::{CryptoProfile, OpenSslLists};
 use crate::tls_config::TlsFailure;
 use crate::transport::error::{TransportError, TransportResult};
@@ -231,7 +231,8 @@ pub(super) fn version_failure(detail: &str) -> Option<TlsFailure> {
 }
 
 /// Point `OPENSSL_CONF` at a file scalo writes the Kafka TLS floor into, for
-/// a binary whose deployment does not set it. Returns the path it names.
+/// a binary whose deployment does not set it. Returns the path it names: a
+/// new file in the temp directory under a name no other process can guess.
 ///
 /// Call it first thing in `main`, before the async runtime or any other
 /// thread starts: it changes the process environment. A variable already set
@@ -252,9 +253,7 @@ pub fn set_openssl_conf() -> Result<PathBuf, String> {
                 .to_string(),
         );
     }
-    let path = std::env::temp_dir().join(format!("scalo-openssl-{}.cnf", std::process::id()));
-    write_whole(&path, &config_text(CryptoProfile::default(), false))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let path = new_conf_file()?;
     // SAFETY: the process has one thread, checked above, so nothing reads the
     // environment while it changes.
     #[allow(unsafe_code, reason = "a one-thread process, checked above")]
@@ -262,6 +261,13 @@ pub fn set_openssl_conf() -> Result<PathBuf, String> {
         std::env::set_var("OPENSSL_CONF", &path);
     }
     Ok(path)
+}
+
+/// The new floor file [`set_openssl_conf`] points `OPENSSL_CONF` at, holding
+/// the default profile's floor until the first Kafka TLS client rewrites it.
+fn new_conf_file() -> Result<PathBuf, String> {
+    write_new(&config_text(CryptoProfile::default(), false))
+        .map_err(|e| format!("{}: {e}", std::env::temp_dir().display()))
 }
 
 /// Whether this process runs one thread.
@@ -586,6 +592,70 @@ mod tests {
                 .unwrap()
                 .ends_with("Groups = MLKEM1024\nSignatureAlgorithms = mldsa87\n")
         );
+    }
+
+    /// The file `set_openssl_conf` makes never goes through a link planted at
+    /// the name it once used or that name's staged file. The first client
+    /// then rewrites it in place, and an operator's file is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn set_openssl_conf_never_writes_through_a_planted_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        let operator = dir.path().join("operator.cnf");
+        std::fs::write(&operator, "openssl_conf = site\n").unwrap();
+        let old = std::env::temp_dir().join(format!("scalo-openssl-{}.cnf", std::process::id()));
+        // (case, the planted link)
+        let cases = [
+            ("a link at the old name", old.clone()),
+            (
+                "a link at the old staged name",
+                old.with_extension("staged"),
+            ),
+        ];
+        for (case, planted) in cases {
+            std::fs::write(&victim, "victim\n").unwrap();
+            std::os::unix::fs::symlink(&victim, &planted).unwrap();
+
+            let path = new_conf_file().unwrap();
+            assert_ne!(path, planted, "{case}");
+            assert!(
+                std::fs::symlink_metadata(&path).unwrap().is_file(),
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                config_text(CryptoProfile::default(), false),
+                "{case}"
+            );
+
+            let floor = first(CryptoProfile::Standard, true, Some(path.clone()));
+            assert!(matches!(floor.held, Held::Written(_)), "{case}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                config_text(CryptoProfile::Standard, true),
+                "{case}"
+            );
+            assert!(
+                floor.admit(CryptoProfile::Standard, false).is_err(),
+                "{case}"
+            );
+
+            let left = first(CryptoProfile::Standard, false, Some(operator.clone()));
+            assert!(matches!(left.held, Held::Operator(_)), "{case}");
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "victim\n",
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&operator).unwrap(),
+                "openssl_conf = site\n",
+                "{case}"
+            );
+            std::fs::remove_file(&planted).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     /// Each floor a Kafka client can ask, in config's names.

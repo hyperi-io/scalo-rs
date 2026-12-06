@@ -118,19 +118,42 @@ pub fn write_openssl_floor(
     }
 }
 
-/// The count that makes each temp file name this process creates unique.
+/// The count mixed into each file name this process makes, so no two match.
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 
-/// Write `text` to a new file in the temp directory, refusing a name that
-/// exists so a planted file or link is never written through.
-fn write_new(text: &str) -> std::io::Result<PathBuf> {
+/// A file name no other process can guess: `stem`, the pid and 64 bits from
+/// std's randomly seeded hasher, then `extension`.
+fn unguessable_name(stem: &str, extension: &str) -> String {
+    use std::hash::{BuildHasher as _, Hasher as _};
+
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(NEXT_FILE.fetch_add(1, Ordering::Relaxed));
+    format!(
+        "{stem}-{}-{:016x}.{extension}",
+        std::process::id(),
+        hasher.finish()
+    )
+}
+
+/// Write `text` to a new file in the temp directory under a name no other
+/// process can guess, and return its path.
+pub(crate) fn write_new(text: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir();
-    loop {
-        let n = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(
-            "scalo-openssl-floor-{}-{n}.cnf",
-            std::process::id()
-        ));
+    create_new_at(
+        std::iter::repeat_with(|| dir.join(unguessable_name("scalo-openssl-floor", "cnf"))),
+        text,
+    )
+}
+
+/// Write `text` to the first of `names` that does not exist yet, and return
+/// it. `create_new` is `O_CREAT | O_EXCL`, which fails on any file or link at
+/// the name, so a planted link is never followed.
+///
+/// # Errors
+///
+/// The write fails, or every name is taken.
+fn create_new_at(names: impl Iterator<Item = PathBuf>, text: &str) -> std::io::Result<PathBuf> {
+    for path in names {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -144,6 +167,10 @@ fn write_new(text: &str) -> std::io::Result<PathBuf> {
             Err(e) => return Err(e),
         }
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every candidate name for the TLS floor file is taken",
+    ))
 }
 
 /// An OpenSSL config setting the floor and the TLS 1.3 suites, and for the
@@ -175,10 +202,19 @@ pub(crate) fn config_text(profile: CryptoProfile, tls12: bool) -> String {
 }
 
 /// Write `text` to `path` in one rename, so OpenSSL never reads half of it.
+/// The staged file is new under a name no other process can guess, and the
+/// rename replaces a link at `path` rather than writing through it.
 pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
-    let staged = path.with_extension("staged");
-    std::fs::write(&staged, text)?;
-    std::fs::rename(&staged, path)
+    let stem = path
+        .file_name()
+        .map_or_else(|| "floor".into(), |name| name.to_string_lossy());
+    let staged = create_new_at(
+        std::iter::repeat_with(|| path.with_file_name(unguessable_name(&stem, "staged"))),
+        text,
+    )?;
+    std::fs::rename(&staged, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })
 }
 
 /// Whether `path` is free for scalo to write: missing, or scalo's.
@@ -237,19 +273,63 @@ mod tests {
         );
     }
 
-    /// A planted file at the next temp name is skipped, never written through.
+    /// A file or a link planted at a candidate name is skipped, never written
+    /// through, and with every name taken nothing is written.
+    #[cfg(unix)]
     #[test]
-    fn a_new_temp_file_never_reuses_an_existing_name() {
-        let next = NEXT_FILE.load(Ordering::Relaxed);
-        let planted = std::env::temp_dir().join(format!(
-            "scalo-openssl-floor-{}-{next}.cnf",
-            std::process::id()
-        ));
-        std::fs::write(&planted, "planted\n").unwrap();
-        let written = write_openssl_floor(CryptoProfile::Standard, false, None).unwrap();
-        assert_ne!(written, planted);
-        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted\n");
-        std::fs::remove_file(&planted).unwrap();
-        std::fs::remove_file(&written).unwrap();
+    fn a_new_file_never_writes_through_a_planted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "victim\n").unwrap();
+        let (file, link, free) = ("file.cnf", "link.cnf", "free.cnf");
+        std::fs::write(dir.path().join(file), "planted\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(link)).unwrap();
+        // (case, candidate names, the name written)
+        let cases: [(&str, &[&str], Option<&str>); 4] = [
+            ("a free name", &[free], Some(free)),
+            (
+                "a planted file, then a free name",
+                &[file, "free-2.cnf"],
+                Some("free-2.cnf"),
+            ),
+            (
+                "a planted link, then a free name",
+                &[link, "free-3.cnf"],
+                Some("free-3.cnf"),
+            ),
+            ("every name taken", &[file, link], None),
+        ];
+        for (case, names, want) in cases {
+            let written = create_new_at(names.iter().map(|name| dir.path().join(name)), "floor\n");
+            match (written, want) {
+                (Ok(path), Some(want)) => {
+                    assert_eq!(path, dir.path().join(want), "{case}");
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "floor\n", "{case}");
+                }
+                (Err(e), None) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+                (got, want) => panic!("{case}: wanted {want:?}, got {got:?}"),
+            }
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "victim\n",
+                "{case}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(file)).unwrap(),
+                "planted\n",
+                "{case}"
+            );
+        }
+
+        // Rewriting through write_whole replaces a link at the path, never its target.
+        let floor = dir.path().join("floor.cnf");
+        std::os::unix::fs::symlink(&victim, &floor).unwrap();
+        write_whole(&floor, "floor\n").unwrap();
+        assert!(std::fs::symlink_metadata(&floor).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+
+        let first = unguessable_name("scalo-openssl-floor", "cnf");
+        assert_ne!(first, unguessable_name("scalo-openssl-floor", "cnf"));
+        assert!(first.starts_with(&format!("scalo-openssl-floor-{}-", std::process::id())));
     }
 }
