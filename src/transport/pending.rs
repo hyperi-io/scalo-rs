@@ -302,15 +302,24 @@ impl PendingRegistry {
 
     /// Take the responder of the request at `base` so its handler answers it
     /// as expired, or false when release answered it first.
+    ///
+    /// The entry stays for its late releases but gives its bytes back now, so
+    /// a token nobody releases cannot hold the ceiling.
     fn expire(&self, base: u64) -> bool {
-        let admitted = {
+        let expired = {
             let mut entries = self.entries.lock();
-            entries
-                .get_mut(&base)
-                .and_then(|entry| entry.responder.take().map(|_| entry.admitted))
+            entries.get_mut(&base).and_then(|entry| {
+                let admitted = entry.admitted;
+                entry
+                    .responder
+                    .take()
+                    .map(|_| (admitted, std::mem::take(&mut entry.bytes)))
+            })
         };
-        match admitted {
-            Some(admitted) => {
+        match expired {
+            Some((admitted, bytes)) => {
+                self.return_bytes(bytes);
+                self.publish();
                 self.count_answer("expired", admitted);
                 true
             }
@@ -700,23 +709,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unreleased_request_expires_at_its_budget_and_frees_on_release() {
-        let registry = registry(1024);
-        let mut held = registry.reserve(8).expect("room").hold(
-            0,
-            1,
-            Duration::from_secs(1),
-            DeliveryStatus::Delivered,
-        );
-        held.queued();
+    async fn an_unreleased_request_expires_at_its_budget_and_gives_its_bytes_back() {
+        let registry = registry(100);
+        let mut holds = Vec::new();
+        for base in [0, 1] {
+            let mut held = registry.reserve(50).expect("room").hold(
+                base,
+                1,
+                Duration::from_secs(1),
+                DeliveryStatus::Delivered,
+            );
+            held.queued();
+            holds.push(held);
+        }
+        assert!(registry.reserve(1).is_none(), "the ceiling is full");
 
-        assert_eq!(held.outcome().await, Outcome::Expired);
+        for held in holds {
+            assert_eq!(held.outcome().await, Outcome::Expired);
+        }
+        assert_eq!(registry.snapshot().bytes, 0, "expiry returned the bytes");
+        assert_eq!(registry.snapshot().count, 2, "the records are still out");
+        let admitted = registry.reserve(100).expect("a new request is admitted");
+
+        registry.release([0, 1], DeliveryStatus::Delivered);
         assert_eq!(
             registry.snapshot().bytes,
-            8,
-            "the records are still held after the answer"
+            100,
+            "a late release frees nothing of the new request's"
         );
-        registry.release([0], DeliveryStatus::Delivered);
+        drop(admitted);
         assert_eq!(registry.snapshot().bytes, 0);
         assert_eq!(registry.snapshot().count, 0);
     }
