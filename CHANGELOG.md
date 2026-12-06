@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.71](https://github.com/hyperi-io/scalo-rs/compare/v2.14.70...v2.14.71) (2026-12-06)
+
+### Bug Fixes
+
+* **kafka:** store and restore a token's assignment ([0ac32b4](https://github.com/hyperi-io/scalo-rs/commit/0ac32b42ff75e33114607524e54065af198e0873))
+
 ## [2.14.70](https://github.com/hyperi-io/scalo-rs/compare/v2.14.69...v2.14.70) (2026-12-06)
 
 ### Bug Fixes
