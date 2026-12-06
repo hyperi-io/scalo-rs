@@ -496,6 +496,11 @@ impl ConsumerClient {
     fn retire(&self) {
         self.current.store(false, Ordering::Release);
     }
+
+    /// Whether no rebuild has replaced this client.
+    fn is_current(&self) -> bool {
+        self.current.load(Ordering::Acquire)
+    }
 }
 
 impl std::ops::Deref for ConsumerClient {
@@ -692,6 +697,18 @@ fn action_after_fatal(current: ConsumerProtocol, code: RDKafkaErrorCode) -> Fata
 struct InFlightPoll {
     client: Arc<ConsumerClient>,
     job: tokio::task::JoinHandle<Polled>,
+}
+
+/// One receive's poll, taken under the receive lock.
+struct PollTaken<'a> {
+    polled: Polled,
+    /// The ownership changes the receiving client served, none from a client a
+    /// rebuild replaced.
+    rebalanced: Vec<(u64, Rebalanced)>,
+    /// Whether the client that read the records is still the current one.
+    current: bool,
+    /// Held until the records are held.
+    serial: tokio::sync::MutexGuard<'a, Option<InFlightPoll>>,
 }
 
 /// What a poll job that ran on a client since replaced hands back: its
@@ -1989,6 +2006,9 @@ impl KafkaTransport {
         )
         .await?;
         client.mark_current();
+        // Under the receive lock, so no receive stamps or holds records between
+        // the swap and the new assignment.
+        let serial = self.in_flight.lock().await;
         let old = shared.rcu(|slot| ConsumerSlot {
             client: Arc::clone(&client),
             protocol,
@@ -1996,6 +2016,8 @@ impl KafkaTransport {
             generation,
         });
         old.client.retire();
+        self.acks.rebuilt();
+        drop(serial);
         self.deferred_recv_error.lock().take();
         count_consumer_rebuild(protocol);
         Ok(())
@@ -2956,7 +2978,12 @@ impl KafkaTransport {
         // that never pends starves every other task on the runtime.
         #[cfg(feature = "metrics")]
         let poll_start = std::time::Instant::now();
-        let (polled, rebalanced) = self
+        let PollTaken {
+            polled,
+            rebalanced,
+            current,
+            serial,
+        } = self
             .poll_off_runtime(&consumer, max_msgs, max_bytes)
             .await?;
         // A partition to consume ends the wait for a missing topic.
@@ -2977,6 +3004,8 @@ impl KafkaTransport {
                 return Ok(RecvBatch::from_messages(Vec::new()).into());
             }
             Polled::Failed(err, class) => {
+                // A fatal error rebuilds the consumer, which takes the lock.
+                drop(serial);
                 return self.first_poll_failed(&consumer, err, class).await;
             }
             Polled::Records {
@@ -3015,6 +3044,16 @@ impl KafkaTransport {
         };
         let dropped = drop_read_before_revoke(&mut spans, &revoked_at);
         count_revoke_discarded(REVOKE_STAGE_RECEIVE, dropped as u64);
+        let armed = self.acks.is_armed();
+        if armed {
+            let tokens = spans.iter_mut().map(|span| &mut span.token);
+            if current {
+                self.acks.stamp(tokens);
+            } else {
+                // A replaced client's records are read again by the new one.
+                tokens.for_each(|token| token.assignment = KafkaToken::RETIRED_ASSIGNMENT);
+            }
+        }
 
         // Freeze the arena to ONE refcounted Bytes, then rebuild messages as
         // zero-copy slices into it. All borrowed Kafka buffers are long gone --
@@ -3040,7 +3079,7 @@ impl KafkaTransport {
 
         // Once armed every offset handed out is held until released, so a
         // release out of order never commits past one still in flight.
-        if self.acks.is_armed() {
+        if armed && current {
             self.acks.register(
                 messages
                     .iter()
@@ -3048,6 +3087,7 @@ impl KafkaTransport {
                     .chain(filtered_tokens.iter().map(|t| (t, 0))),
             );
         }
+        drop(serial);
 
         Ok(RecvBatch {
             messages,
@@ -3069,13 +3109,16 @@ impl KafkaTransport {
     /// settled by [`settle_stale_poll`], never against the new client.
     ///
     /// Returns the job's result with the ownership changes `consumer` served
-    /// since the last call took them.
+    /// since the last call took them, and the receive lock. Holding it until
+    /// the records are held keeps their partitions' held offsets in the order
+    /// the polls read them, and keeps a rebuild from starting a new assignment
+    /// between the stamp and the hold.
     async fn poll_off_runtime(
         &self,
         consumer: &Arc<ConsumerClient>,
         max_msgs: usize,
         max_bytes: Option<u64>,
-    ) -> TransportResult<(Polled, Vec<(u64, Rebalanced)>)> {
+    ) -> TransportResult<PollTaken<'_>> {
         let mut in_flight = self.in_flight.lock().await;
         let running = in_flight.get_or_insert_with(|| {
             let job = PollJob {
@@ -3098,14 +3141,25 @@ impl KafkaTransport {
         let polled =
             polled.map_err(|e| TransportError::Recv(format!("kafka poll task failed: {e}")))?;
         // Taken under the lock, so a revoke a waiting receive's poll serves is
-        // left for that receive to check its own records against.
+        // left for that receive to check its own records against. A replaced
+        // client's changes are to partitions a rebuild already reset.
         let rebalanced = consumer.context().take_rebalanced();
+        let consumer_current = consumer.is_current();
         let polled = if stale {
             settle_stale_poll(polled)
         } else {
             polled
         };
-        Ok((polled, rebalanced))
+        Ok(PollTaken {
+            polled,
+            rebalanced: if consumer_current {
+                rebalanced
+            } else {
+                Vec::new()
+            },
+            current: consumer_current && !stale,
+            serial: in_flight,
+        })
     }
 
     /// Settle a poll job that ended on an error before any record: an empty

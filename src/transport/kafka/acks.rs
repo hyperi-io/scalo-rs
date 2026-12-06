@@ -17,8 +17,10 @@
 //!
 //! A partition a rebalance takes away is its next owner's to commit. From the
 //! revoke until an assignment gives it back, nothing of it is held or
-//! committed here, and an offset handed out before the revoke commits nothing
-//! when it is released, even after the partition comes back.
+//! committed here. Each revoke, assign and consumer rebuild starts a new
+//! assignment of the partition, and every token records the assignment that
+//! read it, so a release from an older one commits and withholds nothing,
+//! whichever copy of an offset is released first.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -151,43 +153,6 @@ impl Offsets {
             self.len -= span_len(first.0, below);
             first.0 = below;
         }
-    }
-
-    /// Add every offset of `other`.
-    fn union(&mut self, other: &Self) {
-        let mut all: Vec<(i64, i64)> = self.ranges.iter().chain(&other.ranges).copied().collect();
-        all.sort_unstable();
-        let mut merged = Self::default();
-        for (start, end) in all {
-            match merged.ranges.last_mut() {
-                Some(last) if start <= last.1 => {
-                    if end > last.1 {
-                        merged.len += span_len(last.1, end);
-                        last.1 = end;
-                    }
-                }
-                _ => merged.push(start, end),
-            }
-        }
-        *self = merged;
-    }
-
-    /// The offsets of this set not in `other`.
-    fn difference(&self, other: &Self) -> Self {
-        let mut out = Self::default();
-        let mut from = 0;
-        for &(start, end) in &self.ranges {
-            while other.ranges.get(from).is_some_and(|r| r.1 <= start) {
-                from += 1;
-            }
-            let mut at = start;
-            for &(cut_start, cut_end) in other.ranges[from..].iter().take_while(|r| r.0 < end) {
-                out.push(at, cut_start.min(end));
-                at = at.max(cut_end);
-            }
-            out.push(at, end);
-        }
-        out
     }
 }
 
@@ -376,13 +341,33 @@ struct PartitionHold {
     committed_next: Option<i64>,
     /// Revoked and not assigned again: nothing is held or committed for it.
     unowned: bool,
-    /// Offsets handed out before the last revoke and not released or withheld
-    /// since. The next owner reads them again, so one release of each is the
-    /// old copy's and commits nothing, even once the partition comes back.
-    stale: Offsets,
+    /// Revokes, assigns and rebuilds that started a new assignment of it.
+    resets: u64,
 }
 
 impl PartitionHold {
+    /// The current assignment, which every token read under it records:
+    /// above [`KafkaToken::RETIRED_ASSIGNMENT`] and below
+    /// [`KafkaToken::ANY_ASSIGNMENT`].
+    fn assignment(&self) -> u64 {
+        self.resets.saturating_add(1)
+    }
+
+    /// Whether `token` was read under an assignment before the current one.
+    fn is_older(&self, token: &KafkaToken) -> bool {
+        token.assignment < self.assignment()
+    }
+
+    /// Start a new assignment: nothing of the old one is held, and its next
+    /// owner, this member or another, reads again from the committed offset.
+    fn reset(&mut self, unowned: bool) {
+        *self = Self {
+            unowned,
+            resets: self.resets.saturating_add(1),
+            ..Self::default()
+        };
+    }
+
     /// Record a run `recv` handed out. A run that starts at or below an offset
     /// already held means the consumer read again from there, so the held
     /// offsets from there on are replaced. One that starts at or above the
@@ -459,6 +444,34 @@ impl KafkaAcks {
         self.config
     }
 
+    /// Record in each of `tokens` its partition's current assignment. Call it
+    /// after [`rebalanced`](Self::rebalanced) applies the poll's changes and
+    /// before the records are handed out.
+    pub(super) fn stamp<'t>(&self, tokens: impl IntoIterator<Item = &'t mut KafkaToken>) {
+        let partitions = self.partitions.lock();
+        // A poll returns each partition's records together, so one lookup a run.
+        let mut last: Option<(PartitionKey, u64)> = None;
+        for token in tokens {
+            let assignment = match &last {
+                Some(((topic, partition), assignment))
+                    if *partition == token.partition && *topic == token.topic =>
+                {
+                    *assignment
+                }
+                _ => {
+                    let key = (Arc::clone(&token.topic), token.partition);
+                    let assignment = partitions.get(&key).map_or_else(
+                        || PartitionHold::default().assignment(),
+                        PartitionHold::assignment,
+                    );
+                    last = Some((key, assignment));
+                    assignment
+                }
+            };
+            token.assignment = assignment;
+        }
+    }
+
     /// Hold the offsets of one `recv`: `(token, payload bytes)` per record.
     pub(super) fn register<'t>(&self, handed_out: impl IntoIterator<Item = (&'t KafkaToken, u64)>) {
         let now = Instant::now();
@@ -509,9 +522,8 @@ impl KafkaAcks {
         for token in tokens {
             let key = (Arc::clone(&token.topic), token.partition);
             let hold = partitions.entry(key.clone()).or_default();
-            // A lost partition commits nothing, and a stale offset's first release is the old copy's.
-            let stale = hold.stale.remove(token.offset);
-            if hold.unowned || stale {
+            // A lost partition commits nothing, nor a copy an older assignment read.
+            if hold.unowned || hold.is_older(token) {
                 continue;
             }
             if let Some(run) = hold.run_at(token.offset) {
@@ -544,6 +556,9 @@ impl KafkaAcks {
                 .iter()
                 .filter_map(|t| {
                     let hold = partitions.get_mut(&(Arc::clone(&t.topic), t.partition))?;
+                    if hold.unowned || hold.is_older(t) {
+                        return None;
+                    }
                     let run = hold
                         .runs
                         .iter_mut()
@@ -577,9 +592,9 @@ impl KafkaAcks {
     ///
     /// A revoke ends this member's claim on the partition: its next owner
     /// reads it again from the committed offset, which is below every offset
-    /// held here. So the held offsets and the commit floor go, the offsets
-    /// handed out and not yet released turn stale, and the partition holds and
-    /// commits nothing until an assignment gives it back.
+    /// held here. So the held offsets and the commit floor go, and the
+    /// partition holds and commits nothing until an assignment gives it back.
+    /// Revoke and assign each start a new assignment of the partition.
     pub(super) fn rebalanced(&self, changes: Vec<(u64, Rebalanced)>) -> HashMap<PartitionKey, u64> {
         let mut revoked_at = HashMap::new();
         if changes.is_empty() {
@@ -587,40 +602,32 @@ impl KafkaAcks {
         }
         let mut partitions = self.partitions.lock();
         for (number, change) in changes {
-            match change {
-                Rebalanced::Revoked(lost) => {
-                    for (topic, partition) in lost {
-                        let key = (Arc::<str>::from(topic), partition);
-                        let old = partitions.remove(&key).unwrap_or_default();
-                        let mut stale = old.stale;
-                        // A withheld offset's holder already released it, so only the rest await a release.
-                        for run in &old.runs {
-                            stale.union(&run.unreleased.difference(&run.withheld));
-                        }
-                        partitions.insert(
-                            key.clone(),
-                            PartitionHold {
-                                unowned: true,
-                                stale,
-                                ..PartitionHold::default()
-                            },
-                        );
-                        revoked_at.insert(key, number);
-                    }
-                }
-                Rebalanced::Assigned(given) => {
-                    for (topic, partition) in given {
-                        partitions
-                            .entry((Arc::<str>::from(topic), partition))
-                            .or_default()
-                            .unowned = false;
-                    }
+            let (keys, unowned) = match change {
+                Rebalanced::Revoked(lost) => (lost, true),
+                Rebalanced::Assigned(given) => (given, false),
+            };
+            for (topic, partition) in keys {
+                let key = (Arc::<str>::from(topic), partition);
+                partitions.entry(key.clone()).or_default().reset(unowned);
+                if unowned {
+                    revoked_at.insert(key, number);
                 }
             }
         }
         drop(partitions);
         self.publish_held();
         revoked_at
+    }
+
+    /// Start a new assignment of every partition, unowned until the client
+    /// that replaced the consumer is assigned it. The replaced client read
+    /// from the committed offset, as the new one does, so nothing it held is
+    /// held any more.
+    pub(super) fn rebuilt(&self) {
+        for hold in self.partitions.lock().values_mut() {
+            hold.reset(true);
+        }
+        self.publish_held();
     }
 
     /// Record the commits that landed.
@@ -630,8 +637,6 @@ impl KafkaAcks {
             let hold = partitions.entry(key.clone()).or_default();
             let next = hold.committed_next.map_or(*next, |c| c.max(*next));
             hold.committed_next = Some(next);
-            // A stale offset below the commit can no longer move it.
-            hold.stale.remove_below(next);
         }
     }
 
@@ -733,12 +738,14 @@ mod tests {
         KafkaToken::new(Arc::from("events"), partition, offset)
     }
 
+    /// Stamp and hold `offsets` of `partition`, as `recv` does.
     fn register(
         acks: &KafkaAcks,
         partition: i32,
         offsets: std::ops::Range<i64>,
     ) -> Vec<KafkaToken> {
-        let tokens: Vec<_> = offsets.map(|o| token(partition, o)).collect();
+        let mut tokens: Vec<_> = offsets.map(|o| token(partition, o)).collect();
+        acks.stamp(tokens.iter_mut());
         acks.register(tokens.iter().map(|t| (t, 10)));
         tokens
     }
@@ -903,6 +910,111 @@ mod tests {
         assert_eq!(targets(&acks, &read_again[5..]), vec![20]);
     }
 
+    /// How one copy of a block is released.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Outcome {
+        Delivered,
+        Errored,
+        /// The first half delivered, the rest `Errored`.
+        Split,
+    }
+
+    /// Release `tokens` as `outcome` and return the commits that asks for.
+    fn settle(acks: &KafkaAcks, tokens: &[KafkaToken], outcome: Outcome) -> Vec<i64> {
+        let half = tokens.len() / 2;
+        let (delivered, errored) = match outcome {
+            Outcome::Delivered => (tokens, &[][..]),
+            Outcome::Errored => (&[][..], tokens),
+            Outcome::Split => tokens.split_at(half),
+        };
+        acks.withhold(errored);
+        if delivered.is_empty() {
+            return Vec::new();
+        }
+        targets(acks, delivered)
+    }
+
+    /// A block read, then read again from the committed offset after a
+    /// rebalance or a consumer rebuild, its two copies released in both orders
+    /// with every mix of outcomes. Only the copy read again moves the commit:
+    /// the old copy neither pins it nor commits past an offset the new copy
+    /// released `Errored`.
+    #[test]
+    fn only_the_copy_read_again_moves_the_commit() {
+        #[derive(Debug, Clone, Copy)]
+        enum Event {
+            /// Revoked and assigned back, as the eager protocol does.
+            Rebalance,
+            /// The consumer replaced, and the new client assigned the partition.
+            Rebuild,
+        }
+        let outcomes = [Outcome::Delivered, Outcome::Errored, Outcome::Split];
+        for event in [Event::Rebalance, Event::Rebuild] {
+            for old_outcome in outcomes {
+                for new_outcome in outcomes {
+                    for old_first in [true, false] {
+                        let case = format!(
+                            "{event:?}: old {old_outcome:?}, new {new_outcome:?}, \
+                             old released first {old_first}"
+                        );
+                        let acks = KafkaAcks::default();
+                        acks.rebalanced(vec![change(1, false, 0)]);
+                        let old = register(&acks, 0, 0..10);
+                        match event {
+                            Event::Rebalance => {
+                                acks.rebalanced(vec![change(2, true, 0), change(3, false, 0)]);
+                            }
+                            Event::Rebuild => {
+                                acks.rebuilt();
+                                acks.rebalanced(vec![change(1, false, 0)]);
+                            }
+                        }
+                        let new = register(&acks, 0, 0..10);
+
+                        let mut commits = Vec::new();
+                        if old_first {
+                            commits.extend(settle(&acks, &old, old_outcome));
+                            commits.extend(settle(&acks, &new, new_outcome));
+                        } else {
+                            commits.extend(settle(&acks, &new, new_outcome));
+                            commits.extend(settle(&acks, &old, old_outcome));
+                        }
+                        let (want, withheld): (&[i64], u64) = match new_outcome {
+                            Outcome::Delivered => (&[10], 0),
+                            Outcome::Errored => (&[], 10),
+                            Outcome::Split => (&[5], 5),
+                        };
+                        assert_eq!(commits, want, "{case}");
+                        assert_eq!(acks.withheld(), withheld, "{case}: withheld");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read by a client a rebuild replaced, a token is older than every
+    /// assignment. One built from a stored offset is taken as the current
+    /// assignment's.
+    #[test]
+    fn a_retired_token_commits_nothing_and_a_rebuilt_one_releases_the_current_copy() {
+        let acks = KafkaAcks::default();
+        acks.rebalanced(vec![change(1, false, 0)]);
+        let held = register(&acks, 0, 0..4);
+
+        let mut retired = token(0, 0);
+        retired.assignment = KafkaToken::RETIRED_ASSIGNMENT;
+        assert_eq!(targets(&acks, &[retired]), [] as [i64; 0]);
+        acks.withhold(&[{
+            let mut t = token(0, 1);
+            t.assignment = KafkaToken::RETIRED_ASSIGNMENT;
+            t
+        }]);
+        assert_eq!(acks.withheld(), 0, "a retired release withholds nothing");
+
+        let rebuilt: Vec<_> = held.iter().map(|t| token(0, t.offset)).collect();
+        assert_eq!(targets(&acks, &rebuilt), vec![4]);
+    }
+
     /// Releases the tokens it holds `Errored` when dropped, as the pipeline's
     /// guard does for a block abandoned by a panic.
     #[cfg(feature = "metrics")]
@@ -1060,8 +1172,6 @@ mod tests {
             remove: &'static [i64],
             from: i64,
             below: i64,
-            union: &'static [i64],
-            minus: &'static [i64],
         }
         let of = |set: &BTreeSet<i64>| -> Offsets {
             let mut offsets = Offsets::default();
@@ -1077,8 +1187,6 @@ mod tests {
             remove: &[],
             from: 100,
             below: -1,
-            union: &[],
-            minus: &[],
         };
         let cases = [
             Case {
@@ -1088,8 +1196,7 @@ mod tests {
             },
             Case {
                 name: "splits a range",
-                remove: &[1, 6],
-                minus: &[0],
+                remove: &[0, 1, 6],
                 ..none
             },
             Case {
@@ -1104,13 +1211,6 @@ mod tests {
                 insert: &[0, 9],
                 remove: &[3, 42],
                 below: -100,
-                minus: &[42],
-                ..none
-            },
-            Case {
-                name: "union and difference",
-                union: &[3, 4, 10, 11],
-                minus: &[2, 3, 10],
                 ..none
             },
         ];
@@ -1120,8 +1220,6 @@ mod tests {
             remove,
             from,
             below,
-            union,
-            minus,
         } in cases
         {
             let (mut want, mut got) = (start.clone(), of(&start));
@@ -1135,12 +1233,6 @@ mod tests {
             want.retain(|&o| o < from);
             got.remove_below(below);
             want.retain(|&o| o >= below);
-            let union: BTreeSet<i64> = union.iter().copied().collect();
-            got.union(&of(&union));
-            want.extend(&union);
-            let minus: BTreeSet<i64> = minus.iter().copied().collect();
-            let got = got.difference(&of(&minus));
-            let want: BTreeSet<i64> = want.difference(&minus).copied().collect();
             assert_eq!(got, of(&want), "{case}");
             assert_eq!(got.len(), want.len() as u64, "{case}: len");
             assert!(want.iter().all(|&o| got.contains(o)), "{case}: contains");
@@ -1148,7 +1240,8 @@ mod tests {
     }
 
     fn register_offsets(acks: &KafkaAcks, offsets: &[i64]) -> Vec<KafkaToken> {
-        let tokens: Vec<_> = offsets.iter().map(|&o| token(0, o)).collect();
+        let mut tokens: Vec<_> = offsets.iter().map(|&o| token(0, o)).collect();
+        acks.stamp(tokens.iter_mut());
         acks.register(tokens.iter().map(|t| (t, 10)));
         tokens
     }
@@ -1268,7 +1361,6 @@ mod tests {
                         + r.merged.capacity() * std::mem::size_of::<(u32, u32)>()
                 })
                 .sum::<usize>()
-            + offsets(&hold.stale)
     }
 
     /// An hour at 10k records/s on one partition, received 1000 at a time and

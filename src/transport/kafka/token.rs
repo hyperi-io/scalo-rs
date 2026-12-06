@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 /// Commit token for Kafka transport.
 ///
-/// Contains topic, partition, and offset for consumer group commits.
+/// Contains topic, partition, and offset for consumer group commits. Pass back
+/// the token `recv` handed out: it also records which assignment of its
+/// partition read it, so a release from before a rebalance or a consumer
+/// rebuild commits nothing.
 #[derive(Debug, Clone)]
 pub struct KafkaToken {
     /// Topic name (shared Arc for efficiency).
@@ -20,16 +23,40 @@ pub struct KafkaToken {
     pub partition: i32,
     /// Message offset.
     pub offset: i64,
+    /// The assignment of the partition that read the record. Not part of the
+    /// token's identity.
+    #[cfg_attr(
+        not(feature = "transport-kafka"),
+        allow(dead_code, reason = "read by the consumer's held-offset record")
+    )]
+    pub(in crate::transport::kafka) assignment: u64,
 }
 
 impl KafkaToken {
+    /// The assignment of a token built with [`new`](Self::new): taken as the
+    /// partition's current one.
+    pub(in crate::transport::kafka) const ANY_ASSIGNMENT: u64 = u64::MAX;
+
+    /// The assignment of a record read by a consumer a rebuild has replaced:
+    /// older than every assignment.
+    #[cfg_attr(
+        not(feature = "transport-kafka"),
+        allow(dead_code, reason = "set by the consumer's receive")
+    )]
+    pub(in crate::transport::kafka) const RETIRED_ASSIGNMENT: u64 = 0;
+
     /// Create a new Kafka token.
+    ///
+    /// Its release is taken as one for the partition's current assignment,
+    /// so a token rebuilt from a stored offset can release a copy read again
+    /// after a rebalance.
     #[must_use]
     pub fn new(topic: Arc<str>, partition: i32, offset: i64) -> Self {
         Self {
             topic,
             partition,
             offset,
+            assignment: Self::ANY_ASSIGNMENT,
         }
     }
 }
