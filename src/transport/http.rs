@@ -3092,7 +3092,15 @@ mod tests {
         .expect("receiver");
         let addr = receiver.local_addr().expect("receiver bound");
         let mut stalled = partial_post(addr, &[b'x'; 60], 2).await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // The handler reserves when it reads the head, which a busy host can delay.
+        let in_flight = receiver.in_flight.as_ref().expect("receiving");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while in_flight.available_permits() == 64 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the stalled request reserves its bytes");
         let (code, _) = post(&receiver, "{\"a\":1}").await.expect("post task");
         assert_eq!(code, 503, "the stalled body holds the budget");
 
