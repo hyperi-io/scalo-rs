@@ -203,7 +203,7 @@ transport = ["tokio", "serde_json", "rmpv", "memchr", "sonic-rs", "parking_lot",
 transport-trace = ["transport", "dep:opentelemetry"]
 transport-memory = ["transport"]
 # Kafka config and token types with no librdkafka.
-transport-kafka-config = ["transport", "base64"]
+transport-kafka-config = ["transport", "base64", "dep:zeroize"]
 # `rustls-native-certs` reads the OS store into ssl.ca.pem for `trust: native` beside CA files. `arc-swap` holds the consumer a rebuild replaces.
 transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap"]
 # Kafka fixtures for consumer test suites. Needs a Docker daemon at test time.
@@ -231,7 +231,7 @@ secrets-aws = ["secrets", "aws-config", "aws-sdk-secretsmanager"]
 secrets-all = ["secrets-vault", "secrets-aws"]
 
 # docs/api/tls.md
-tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:arc-swap", "dep:sha2", "base64", "tokio", "tracing"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:arc-swap", "dep:sha2", "dep:zeroize", "base64", "tokio", "tracing"]
 
 # The wasmtime host runtime. Off by default and out of `full`: it adds the compiler to the build.
 wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:sha2", "dep:sigstore-verify", "dep:arc-swap", "metrics-core", "tokio", "tracing"]
@@ -391,6 +391,8 @@ base64 = { version = ">=0.23.1, <0.24", optional = true }
 aes-gcm = { version = ">=0.11.1, <0.12", optional = true }
 hkdf = { version = ">=0.13.0, <0.14", optional = true }
 sha2 = { version = ">=0.11.2, <0.12", optional = true }
+# Wipes a client key held as PEM bytes when its last copy drops.
+zeroize = { version = ">=1.9.0, <2", optional = true }
 
 # FuturesUnordered for the per-record delivery approach, and AtomicWaker for src/yaque's wake.
 # Already in the graph through tonic and tower.

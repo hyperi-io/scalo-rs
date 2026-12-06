@@ -12,31 +12,60 @@
 use std::path::PathBuf;
 
 use figment::value::{Dict, Map};
-use figment::{Error, Metadata, Profile, Provider};
+use figment::{Error, Metadata, Profile, Provider, Source};
 
 /// One YAML file merged into the cascade. A missing file contributes nothing.
 pub(crate) struct YamlFile {
-    path: PathBuf,
+    source: YamlSource,
+}
+
+/// Where a [`YamlFile`] layer's YAML comes from.
+enum YamlSource {
+    /// Read from this path at every merge.
+    Path(PathBuf),
+    /// Text a caller already read, and the label its errors name.
+    Text { label: String, text: String },
 }
 
 impl YamlFile {
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            source: YamlSource::Path(path),
+        }
+    }
+
+    /// A layer of `text`, which no read can swap, with `label` naming it in
+    /// errors.
+    pub(crate) fn text(label: &str, text: &str) -> Self {
+        Self {
+            source: YamlSource::Text {
+                label: label.to_string(),
+                text: text.to_string(),
+            },
+        }
     }
 }
 
 impl Provider for YamlFile {
     fn metadata(&self) -> Metadata {
-        Metadata::from("YAML file", self.path.as_path())
+        match &self.source {
+            YamlSource::Path(path) => Metadata::from("YAML file", path.as_path()),
+            YamlSource::Text { label, .. } => {
+                Metadata::from("YAML file", Source::Custom(label.clone()))
+            }
+        }
     }
 
     fn data(&self) -> Result<Map<Profile, Dict>, Error> {
-        if !self.path.is_file() {
-            return Ok(Map::new());
-        }
         // An empty or comment-only file is null, which is an empty layer.
-        let dict: Option<Dict> = crate::yaml::from_path(&self.path, crate::yaml::Profile::Config)
-            .map_err(|e| Error::from(e.to_string()))?;
+        let dict: Option<Dict> = match &self.source {
+            YamlSource::Path(path) if !path.is_file() => return Ok(Map::new()),
+            YamlSource::Path(path) => crate::yaml::from_path(path, crate::yaml::Profile::Config),
+            YamlSource::Text { label, text } => {
+                crate::yaml::from_str(text, label, crate::yaml::Profile::Config)
+            }
+        }
+        .map_err(|e| Error::from(e.to_string()))?;
         Ok(Profile::Default.collect(dict.unwrap_or_default()))
     }
 }

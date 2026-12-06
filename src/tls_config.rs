@@ -260,6 +260,12 @@ pub struct ClientTlsConfig {
     /// Client private key PEM for mutual TLS, with `client_cert_path`. May
     /// name the same file when it holds both.
     pub client_key_path: Option<PathBuf>,
+    /// The client certificate and key as PEM bytes the app already read, in
+    /// place of the two paths. Set in code only: config never reads it and a
+    /// dump never writes it.
+    #[serde(skip)]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub client_identity_pem: Option<ClientIdentityPem>,
     /// SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the
     /// chain verifies, the key must match one. Empty checks no key.
     pub pin_sha256: Vec<SpkiPin>,
@@ -317,18 +323,105 @@ crate::tls_config::removed_keys! {
     removed_client_key: "client_key" => "client_key_path";
 }
 
+/// A client certificate chain and its private key as PEM bytes, for mutual
+/// TLS from bytes an app read and checked itself.
+///
+/// The key's buffer is wiped when the last clone drops. `Debug` shows the
+/// certificate's length and never the key, and the type has no `Serialize`.
+#[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientIdentityPem {
+    cert_pem: std::sync::Arc<[u8]>,
+    key_pem: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
+}
+
+#[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+impl ClientIdentityPem {
+    /// The certificate, followed by any intermediates the server needs, and
+    /// the private key (PKCS#8, PKCS#1 or SEC1), both PEM. The key's buffer
+    /// moves in, so no copy of it is left behind here.
+    #[must_use]
+    pub fn new(cert_pem: impl Into<Vec<u8>>, key_pem: Vec<u8>) -> Self {
+        let cert_pem: Vec<u8> = cert_pem.into();
+        Self {
+            cert_pem: std::sync::Arc::from(cert_pem),
+            key_pem: std::sync::Arc::new(zeroize::Zeroizing::new(key_pem)),
+        }
+    }
+
+    /// The certificate chain, PEM.
+    #[must_use]
+    pub fn cert_pem(&self) -> &[u8] {
+        &self.cert_pem
+    }
+
+    /// The private key, PEM, for the builders that hand it to a TLS stack.
+    pub(crate) fn key_pem(&self) -> &[u8] {
+        &self.key_pem
+    }
+}
+
+#[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+impl fmt::Debug for ClientIdentityPem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientIdentityPem")
+            .field("cert_pem_bytes", &self.cert_pem.len())
+            .field("key_pem", &crate::sensitive::REDACTED)
+            .finish()
+    }
+}
+
+/// Where a client's certificate and key come from.
+#[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientIdentitySource<'a> {
+    /// Two PEM files, which may be one.
+    Paths { cert: &'a PathBuf, key: &'a PathBuf },
+    /// PEM bytes the app read.
+    Pem(&'a ClientIdentityPem),
+}
+
 #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
 impl ClientTlsConfig {
-    /// The client certificate and key, both or neither.
+    /// The client certificate and key paths, both or neither.
     ///
     /// # Errors
     ///
-    /// When only one is set.
+    /// When only one is set, or the identity is set as PEM bytes, which a
+    /// caller reading only the paths would drop.
     pub fn identity_paths(&self) -> Result<Option<(&PathBuf, &PathBuf)>, String> {
-        match (&self.client_cert_path, &self.client_key_path) {
-            (Some(cert), Some(key)) => Ok(Some((cert, key))),
-            (None, None) => Ok(None),
-            _ => Err("mutual TLS needs both client_cert_path and client_key_path".to_string()),
+        match self.identity()? {
+            None => Ok(None),
+            Some(ClientIdentitySource::Paths { cert, key }) => Ok(Some((cert, key))),
+            Some(ClientIdentitySource::Pem(_)) => Err(
+                "the client identity is set as client_identity_pem, which has no paths".to_string(),
+            ),
+        }
+    }
+
+    /// The client identity: the two paths, the PEM bytes, or none.
+    ///
+    /// # Errors
+    ///
+    /// When only one path is set, or the paths and the PEM bytes are both set.
+    pub(crate) fn identity(&self) -> Result<Option<ClientIdentitySource<'_>>, String> {
+        let paths = match (&self.client_cert_path, &self.client_key_path) {
+            (Some(cert), Some(key)) => Some(ClientIdentitySource::Paths { cert, key }),
+            (None, None) => None,
+            _ => {
+                return Err(
+                    "mutual TLS needs both client_cert_path and client_key_path".to_string()
+                );
+            }
+        };
+        match (paths, &self.client_identity_pem) {
+            (Some(_), Some(_)) => Err(
+                "mutual TLS takes client_cert_path and client_key_path or client_identity_pem, \
+                 not both"
+                    .to_string(),
+            ),
+            (paths, None) => Ok(paths),
+            (None, Some(pem)) => Ok(Some(ClientIdentitySource::Pem(pem))),
         }
     }
 }
@@ -689,5 +782,89 @@ mod tests {
             one_or_many(many).unwrap(),
             [PathBuf::from("/a.pem"), PathBuf::from("/b.pem")]
         );
+    }
+
+    /// The identity is the two paths, the PEM bytes or none, and paths with
+    /// bytes, or one path alone, is refused. The key bytes never show in
+    /// `Debug` or a serialised dump.
+    #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+    #[test]
+    fn the_client_identity_is_paths_or_pem_bytes_never_both() {
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nS3CR3TK3YB1TS\n-----END PRIVATE KEY-----\n";
+        let pem = ClientIdentityPem::new(
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+            KEY.as_bytes().to_vec(),
+        );
+        let (cert, key) = (PathBuf::from("/c.pem"), PathBuf::from("/k.pem"));
+        let with = |cert_path: Option<&PathBuf>, key_path: Option<&PathBuf>, bytes: bool| {
+            ClientTlsConfig {
+                client_cert_path: cert_path.cloned(),
+                client_key_path: key_path.cloned(),
+                client_identity_pem: bytes.then(|| pem.clone()),
+                ..ClientTlsConfig::default()
+            }
+        };
+        let paths = Ok(Some(ClientIdentitySource::Paths {
+            cert: &cert,
+            key: &key,
+        }));
+        // (case, config, identity, identity_paths)
+        let cases = [
+            (
+                "paths only",
+                with(Some(&cert), Some(&key), false),
+                "paths",
+                Ok(true),
+            ),
+            (
+                "bytes only",
+                with(None, None, true),
+                "pem",
+                Err("has no paths"),
+            ),
+            ("neither", with(None, None, false), "none", Ok(false)),
+            (
+                "both",
+                with(Some(&cert), Some(&key), true),
+                "not both",
+                Err("not both"),
+            ),
+            (
+                "one path",
+                with(Some(&cert), None, false),
+                "needs both",
+                Err("needs both"),
+            ),
+            (
+                "one path and bytes",
+                with(None, Some(&key), true),
+                "needs both",
+                Err("needs both"),
+            ),
+        ];
+        for (case, config, identity, by_paths) in cases {
+            match (identity, config.identity()) {
+                ("paths", found) => assert_eq!(found, paths, "{case}"),
+                ("pem", Ok(Some(ClientIdentitySource::Pem(found)))) => {
+                    assert_eq!(found.key_pem(), KEY.as_bytes(), "{case}");
+                }
+                ("none", Ok(None)) => {}
+                (want, Err(error)) => assert!(error.contains(want), "{case}: {error}"),
+                (want, found) => panic!("{case}: wanted {want}, got {found:?}"),
+            }
+            match (by_paths, config.identity_paths()) {
+                (Ok(set), Ok(found)) => assert_eq!(found.is_some(), set, "{case}"),
+                (Err(want), Err(error)) => assert!(error.contains(want), "{case}: {error}"),
+                (want, found) => panic!("{case}: wanted {want:?}, got {found:?}"),
+            }
+            #[allow(unused_mut, reason = "the dump is shown only with serde_json")]
+            let mut shown_forms = vec![format!("{config:?}"), format!("{config:#?}")];
+            #[cfg(feature = "serde_json")]
+            shown_forms.push(serde_json::to_string(&config).unwrap());
+            for shown in shown_forms {
+                assert!(!shown.contains("S3CR3TK3YB1TS"), "{case}: {shown}");
+            }
+        }
+        assert!(format!("{pem:?}").contains("***REDACTED***"));
     }
 }

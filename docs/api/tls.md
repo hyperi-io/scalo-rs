@@ -48,6 +48,12 @@ The gRPC transports and the gRPC exporters run this config over each stream they
 
 The build logs the profile, whether TLS 1.2 is on, the trust choice, the number of CA files and whether mutual TLS is on at info, each file read at debug, and a native root that could not be read at warn. Paths are logged, never key material.
 
+## Client identity from bytes
+
+An app that reads and checks the identity files itself sets `client_identity_pem` to `ClientIdentityPem::new(cert_pem, key_pem)` in place of the two paths, so no second read picks up a swapped file. `ClientTls::with_identity_pem` does the same in code. Paths and bytes both set is refused.
+
+The key's buffer is wiped when its last copy drops, `Debug` prints `***REDACTED***`, and config neither reads nor writes the field. Kafka hands the bytes to librdkafka as `ssl.certificate.pem` and `ssl.key.pem`, and librdkafka's copy of the key is not wiped.
+
 ## Failures
 
 `TlsFailure::find` takes an error chain, reqwest's and tonic's included, and the profile with its settings, and says why the handshake failed: `VersionMismatch`, `NoSharedParameters`, `UntrustedChain`, `NameMismatch`, `Expired`, `NotYetValid`, `PinMismatch` or `ClientCertRejected`, each worded to name the fix. A transport whose handshake fails reports that text.

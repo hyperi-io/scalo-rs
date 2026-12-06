@@ -30,7 +30,9 @@ use super::TlsError;
 use super::pin;
 use super::profile::ProfileSettings;
 use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
-use crate::tls_config::{ClientTlsConfig, SpkiPin, TrustChoice};
+use crate::tls_config::{
+    ClientIdentityPem, ClientIdentitySource, ClientTlsConfig, SpkiPin, TrustChoice,
+};
 
 /// A client certificate chain and its private key, both PEM, for mutual TLS.
 ///
@@ -64,6 +66,9 @@ pub struct ClientTls {
     pub ca_paths: Vec<PathBuf>,
     /// The certificate the client presents, when the server asks for one.
     pub identity: Option<ClientIdentity>,
+    /// The certificate the client presents, as PEM bytes, in place of
+    /// `identity`. Setting both fails the build.
+    pub identity_pem: Option<ClientIdentityPem>,
     /// Pins on the server's public key, checked after its chain verifies.
     /// Empty checks no key.
     pub pin_sha256: Vec<SpkiPin>,
@@ -107,6 +112,19 @@ impl ClientTls {
             key_path: key_path.into(),
         });
         self
+    }
+
+    /// Present the certificate and key in `pem`, bytes the app already read.
+    #[must_use]
+    pub fn with_identity_pem(mut self, pem: ClientIdentityPem) -> Self {
+        self.identity_pem = Some(pem);
+        self
+    }
+
+    /// Whether the client presents a certificate, from files or bytes.
+    #[must_use]
+    pub fn presents_identity(&self) -> bool {
+        self.identity.is_some() || self.identity_pem.is_some()
     }
 
     /// Accept the server's key when it matches `pin`, or any other pin given.
@@ -181,11 +199,14 @@ impl ClientTlsConfig {
             trust: self.trust,
             ca_paths: self.ca_paths.clone(),
             identity: None,
+            identity_pem: None,
             pin_sha256: self.pin_sha256.clone(),
             server_name: self.server_name.clone(),
         };
-        if let Some((cert, key)) = self.identity_paths().map_err(TlsError::Build)? {
-            tls = tls.with_identity(cert, key);
+        match self.identity().map_err(TlsError::Build)? {
+            Some(ClientIdentitySource::Paths { cert, key }) => tls = tls.with_identity(cert, key),
+            Some(ClientIdentitySource::Pem(pem)) => tls = tls.with_identity_pem(pem.clone()),
+            None => {}
         }
         Ok(tls)
     }
@@ -230,8 +251,8 @@ impl ClientTlsConfig {
 /// file, [`TlsError::InvalidPem`] for a key file with no key,
 /// [`TlsError::EmptyTrustStore`] when nothing is trusted (`bundle` with no CA
 /// file), [`TlsError::Profiles`] for refused profile settings, and
-/// [`TlsError::Build`] when the OS verifier cannot start or the key does not
-/// match the certificate.
+/// [`TlsError::Build`] when the OS verifier cannot start, the key does not
+/// match the certificate, or the identity is set as files and as PEM bytes.
 pub fn build_client_tls(tls: &ClientTls) -> Result<Arc<ClientConfig>, TlsError> {
     build_client_tls_with(tls, NoRoots::Fail)
 }
@@ -283,13 +304,20 @@ pub(crate) fn build_client_tls_with(
     let builder = builder
         .dangerous()
         .with_custom_certificate_verifier(pin::checked(verifier, &tls.pin_sha256, tls.profile));
-    let config = match &tls.identity {
-        Some(identity) => {
-            let (chain, key) = read_identity(identity)?;
-            builder
-                .with_client_auth_cert(chain, key)
-                .map_err(|e| TlsError::Build(format!("client certificate: {e}")))?
+    let identity = match (&tls.identity, &tls.identity_pem) {
+        (Some(_), Some(_)) => {
+            return Err(TlsError::Build(
+                "a client identity takes files or PEM bytes, not both".to_string(),
+            ));
         }
+        (Some(files), None) => Some(read_identity(files)?),
+        (None, Some(pem)) => Some(parse_identity_pem(pem)?),
+        (None, None) => None,
+    };
+    let config = match identity {
+        Some((chain, key)) => builder
+            .with_client_auth_cert(chain, key)
+            .map_err(|e| TlsError::Build(format!("client certificate: {e}")))?,
         None => builder.with_no_client_auth(),
     };
     tracing::info!(
@@ -297,7 +325,7 @@ pub(crate) fn build_client_tls_with(
         allow_tls12 = settings.allow_tls12,
         trust = %tls.trust,
         ca_files = tls.ca_paths.len(),
-        mutual_tls = tls.identity.is_some(),
+        mutual_tls = tls.presents_identity(),
         key_pins = tls.pin_sha256.len(),
         "TLS client config built"
     );
@@ -498,6 +526,27 @@ fn read_identity(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
     let chain = read_certs(&identity.cert_path)?;
     let key = read_key(&identity.key_path)?;
+    Ok((chain, key))
+}
+
+/// The certificate chain and key parsed from `pem`. Errors never quote the
+/// key bytes.
+fn parse_identity_pem(
+    pem: &ClientIdentityPem,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem.cert_pem())
+        .filter_map(Result::ok)
+        .collect();
+    if chain.is_empty() {
+        return Err(TlsError::InvalidPem {
+            what: "client certificate",
+            reason: "client_identity_pem holds no certificate".to_string(),
+        });
+    }
+    let key = PrivateKeyDer::from_pem_slice(pem.key_pem()).map_err(|e| TlsError::InvalidPem {
+        what: "client key",
+        reason: format!("client_identity_pem: {e}"),
+    })?;
     Ok((chain, key))
 }
 

@@ -287,7 +287,7 @@ fn check_size(len: usize, origin: &str, profile: Profile) -> Result<(), YamlErro
 }
 
 /// Read a file, refusing one over the profile's byte limit before reading it.
-fn read_capped(path: &Path, profile: Profile) -> Result<String, YamlError> {
+pub(crate) fn read_capped(path: &Path, profile: Profile) -> Result<String, YamlError> {
     let origin = path.display().to_string();
     let len = std::fs::metadata(path)
         .map_err(|e| YamlError::io(&origin, e))?

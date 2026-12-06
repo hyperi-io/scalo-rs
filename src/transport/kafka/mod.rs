@@ -803,7 +803,8 @@ fn consumer_client_config(
 /// OpenSSL TLS floor can't be honoured: scalo owns the file `OPENSSL_CONF`
 /// names but could not write it, or this config needs a higher `MinProtocol`
 /// or other TLS 1.3 suites than the file the process's first Kafka TLS
-/// client wrote.
+/// client wrote. Also when the `tls` client identity is one `validate`
+/// refuses.
 ///
 /// # Examples
 ///
@@ -860,12 +861,14 @@ pub fn producer_client_config(
 /// # Errors
 ///
 /// `TransportError::Config` when the protocol runs TLS and the OpenSSL TLS
-/// floor refuses the client: see `openssl_floor::apply`.
+/// floor refuses the client: see `openssl_floor::apply`, or the client
+/// identity is half a pair of paths, paths and PEM bytes both, or PEM bytes
+/// that are not text.
 pub(super) fn set_tls(
     client_config: &mut ClientConfig,
     config: &KafkaConfig,
 ) -> TransportResult<()> {
-    use crate::tls_config::TrustChoice;
+    use crate::tls_config::{ClientIdentitySource, TrustChoice};
 
     let tls = &config.tls;
     match (tls.trust, tls.ca_paths.as_slice()) {
@@ -884,40 +887,41 @@ pub(super) fn set_tls(
             }
         },
     }
-    if let Some((cert, key)) = tls.identity_paths().ok().flatten() {
-        client_config.set("ssl.certificate.location", cert.to_string_lossy());
-        client_config.set("ssl.key.location", key.to_string_lossy());
+    let identity = tls
+        .identity()
+        .map_err(|e| TransportError::Config(format!("kafka: tls: {e}")))?;
+    match identity {
+        Some(ClientIdentitySource::Paths { cert, key }) => {
+            client_config.set("ssl.certificate.location", cert.to_string_lossy());
+            client_config.set("ssl.key.location", key.to_string_lossy());
+        }
+        Some(ClientIdentitySource::Pem(pem)) => {
+            let text = |pem: &[u8]| {
+                std::str::from_utf8(pem).map(str::to_string).map_err(|_| {
+                    TransportError::Config(
+                        "kafka: tls.client_identity_pem must be PEM text".to_string(),
+                    )
+                })
+            };
+            client_config.set("ssl.certificate.pem", text(pem.cert_pem())?);
+            client_config.set("ssl.key.pem", text(pem.key_pem())?);
+        }
+        None => {}
     }
     let runs_tls = ["ssl", "sasl_ssl"]
         .iter()
         .any(|p| config.security_protocol.trim().eq_ignore_ascii_case(p));
     if runs_tls {
         // validate refuses a section that does not parse, so the app default stands in only here.
-        let profiles = crate::crypto::TlsProfiles::from_cascade()
-            .unwrap_or_else(|_| crate::crypto::TlsProfiles::app_default());
-        let tls12 = tls.profile.has_tls12() && profiles.options(tls.profile).allow_tls12;
+        let tls12 = allow_tls12(tls.profile).unwrap_or_else(|_| {
+            types::tls_settings::tls12_on(tls.profile, crate::crypto::TlsProfiles::app_default())
+        });
         openssl_floor::apply(tls.profile, tls12)?;
-        let lists = tls.profile.openssl_lists(tls12);
-        client_config.set("ssl.cipher.suites", cipher_suites(lists));
-        if lists.apply_groups_and_sigalgs {
-            client_config.set("ssl.curves.list", lists.groups);
-            client_config.set("ssl.sigalgs.list", lists.sigalgs);
+        for (key, value) in librdkafka_tls_settings(tls.profile, tls12) {
+            client_config.set(key, value);
         }
     }
     Ok(())
-}
-
-/// librdkafka's `ssl.cipher.suites` for `lists`. With TLS 1.2 off the floor
-/// file refuses it, and standard's TLS 1.2 suites bound what a peer gets
-/// while the file is not written.
-fn cipher_suites(lists: crate::crypto::OpenSslLists) -> &'static str {
-    if lists.tls12_ciphers.is_empty() {
-        crate::crypto::CryptoProfile::Standard
-            .openssl_lists(true)
-            .tls12_ciphers
-    } else {
-        lists.tls12_ciphers
-    }
 }
 
 /// The CA files at `files`, after the OS root store when `with_os`, as one
@@ -5261,6 +5265,112 @@ mod tests {
             .await
             .expect("delivery: none accepts fire-and-forget");
         assert_eq!(built.delivery_guarantee(), DeliveryGuarantee::FireAndForget);
+    }
+
+    /// Every client on each profile holds the lists `librdkafka_tls_settings`
+    /// gives an app's child process, and no other.
+    #[test]
+    fn each_client_holds_the_lists_a_child_process_gets() {
+        use crate::crypto::CryptoProfile;
+        use crate::tls_config::ClientTlsConfig;
+
+        for profile in CryptoProfile::ALL {
+            let config = KafkaConfig {
+                security_protocol: "ssl".to_string(),
+                tls: ClientTlsConfig {
+                    profile,
+                    ..ClientTlsConfig::default()
+                },
+                ..KafkaConfig::default()
+            };
+            let settings = librdkafka_tls_settings(profile, allow_tls12(profile).unwrap());
+            // Every profile runs in this one process, so no floor file is written and none is refused.
+            let clients = temp_env::with_var_unset("OPENSSL_CONF", || {
+                [
+                    consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
+                    producer_client_config(&config, &[]).unwrap(),
+                    admin::admin_client_config(&config).unwrap(),
+                ]
+            });
+            for client in clients {
+                for key in ["ssl.cipher.suites", "ssl.curves.list", "ssl.sigalgs.list"] {
+                    let want = settings.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+                    assert_eq!(client.get(key), want, "{profile}: {key}");
+                }
+            }
+        }
+    }
+
+    /// A client identity given as PEM bytes reaches every client as
+    /// `ssl.certificate.pem` and `ssl.key.pem`, and bytes beside paths, or
+    /// bytes that are not text, fail validation.
+    #[test]
+    fn a_pem_identity_reaches_librdkafka_as_pem() {
+        use crate::tls_config::{ClientIdentityPem, ClientTlsConfig};
+
+        const CERT: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        const KEY: &str = "-----BEGIN PRIVATE KEY-----\nBBBB\n-----END PRIVATE KEY-----\n";
+        let with = |tls: ClientTlsConfig| KafkaConfig {
+            security_protocol: "ssl".to_string(),
+            tls,
+            ..KafkaConfig::default()
+        };
+        let pem = |key: Vec<u8>| Some(ClientIdentityPem::new(CERT, key));
+        let config = with(ClientTlsConfig {
+            client_identity_pem: pem(KEY.as_bytes().to_vec()),
+            ..ClientTlsConfig::default()
+        });
+        config.validate(false).unwrap();
+        let clients = temp_env::with_var_unset("OPENSSL_CONF", || {
+            [
+                consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
+                producer_client_config(&config, &[]).unwrap(),
+                admin::admin_client_config(&config).unwrap(),
+            ]
+        });
+        for client in clients {
+            assert_eq!(client.get("ssl.certificate.pem"), Some(CERT));
+            assert_eq!(client.get("ssl.key.pem"), Some(KEY));
+            assert_eq!(client.get("ssl.certificate.location"), None);
+            assert_eq!(client.get("ssl.key.location"), None);
+        }
+
+        let refused = [
+            (
+                "paths and bytes",
+                ClientTlsConfig {
+                    client_cert_path: Some("/c.pem".into()),
+                    client_key_path: Some("/k.pem".into()),
+                    client_identity_pem: pem(KEY.as_bytes().to_vec()),
+                    ..ClientTlsConfig::default()
+                },
+                "not both",
+            ),
+            (
+                "bytes that are not text",
+                ClientTlsConfig {
+                    client_identity_pem: pem(vec![0xff, 0xfe]),
+                    ..ClientTlsConfig::default()
+                },
+                "must be PEM text",
+            ),
+        ];
+        for (name, tls, want) in refused {
+            let config = with(tls);
+            let error = config.validate(false).unwrap_err();
+            assert!(error.contains(want), "{name}: {error}");
+            assert!(!error.contains("BBBB"), "{name}: {error}");
+            // A builder called without validate still refuses it.
+            let built = temp_env::with_var_unset("OPENSSL_CONF", || {
+                producer_client_config(&config, &[]).map(drop)
+            });
+            match built {
+                Err(TransportError::Config(error)) => {
+                    assert!(error.contains(want), "{name}: {error}");
+                }
+                other => panic!("{name}: built a client, or failed another way: {other:?}"),
+            }
+        }
     }
 
     /// The `tls` section maps onto librdkafka's properties on every client:
