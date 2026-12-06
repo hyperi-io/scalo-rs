@@ -520,12 +520,14 @@ mod tests {
             window_seconds: 120,
             samples: 120,
             reading: MemoryReading::ProcStatus,
+            sustained_records_per_second: Some(4990),
+            process_rss_bytes: Some(25),
         };
         let mut c = contract();
         c.memory = Some(good.clone());
         c.validate().unwrap();
 
-        let faults: [(fn(&mut MemoryProfile), &str); 8] = [
+        let faults: [(fn(&mut MemoryProfile), &str); 10] = [
             (|p| p.min_bytes = 0, "memory.min_bytes"),
             (|p| p.avg_bytes = 5, "memory.avg_bytes"),
             (|p| p.max_bytes = 15, "memory.avg_bytes"),
@@ -537,6 +539,14 @@ mod tests {
             ),
             (|p| p.load.record_bytes = 0, "memory.load.record_bytes"),
             (|p| p.load.sources = 0, "memory.load.sources"),
+            (
+                |p| p.sustained_records_per_second = Some(0),
+                "memory.sustained_records_per_second",
+            ),
+            (
+                |p| p.process_rss_bytes = Some(0),
+                "memory.process_rss_bytes",
+            ),
         ];
         for (fault, field) in faults {
             let mut profile = good.clone();

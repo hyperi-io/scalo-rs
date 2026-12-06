@@ -319,18 +319,13 @@ my-app generate-artefacts --output-dir ci/ --memory-profile ci/memory-profile.js
 | `min_bytes`, `avg_bytes`, `max_bytes` | Lowest, mean and highest sample. `validate()` needs them above 0 and rising in that order |
 | `load` | `records_per_second`, `record_bytes` and `sources` the run offered |
 | `warmup_seconds`, `window_seconds`, `samples` | How the window was taken |
+| `sustained_records_per_second` | Records a second the pipeline took from the source over the window, against `load.records_per_second`. A run more than 10 percent below the offered rate fails and writes no profile |
+| `process_rss_bytes` | Highest resident size of the bench process alone over the window, to compare with `max_bytes` when `reading` is a cgroup |
 | `reading` | `cgroup-v2` or `cgroup-v1`, the cgroup working set of every process in it. `proc-status`, this process's `VmRSS`. `working-set` on Windows, `task-info` on macOS |
 
 Run the bench in the app's own image to read `cgroup-v2`, the figure kubelet evicts on. In a CI runner's container the cgroup covers the runner too.
 
-The scalo-service chart does not read `memory`. A chart that does sets `requests.memory` from `avg_bytes` and `limits.memory` from `max_bytes` plus a headroom it chooses, above its library default and below the contract's `resources` and the deployment's `resources` values, so either of those still wins. Helm reads the figures as floats, so they go through `int64` before `toString`, or `104857600` renders as `1.048576e+08`:
-
-```yaml
-{{- with $contract.memory }}
-{{- $_ := set $resources.requests "memory" (.avg_bytes | int64 | toString) }}
-{{- $_ := set $resources.limits "memory" (mulf .max_bytes (addf 1 $.Values.memoryHeadroom) | ceil | int64 | toString) }}
-{{- end }}
-```
+The scalo-service chart sets `requests.memory` from `avg_bytes` and `limits.memory` from `max_bytes` plus 25 percent, above its library default and below the contract's `resources` and the deployment's `resources` values, so either of those still wins. The 25 percent is a constant in `_resources.tpl`, because a bench window samples the peak and never bounds it. A contract with no `memory` block keeps the library default of 128Mi requested and 512Mi limited. Helm reads the figures as floats, so the chart passes them through `int64` before `toString`, or `104857600` renders as `1.048576e+08`.
 
 A plain byte count is a Kubernetes memory quantity, so no unit is added.
 

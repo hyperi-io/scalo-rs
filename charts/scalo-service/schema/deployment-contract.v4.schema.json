@@ -960,7 +960,7 @@
       }
     },
     "MemoryProfile": {
-      "description": "Memory a service held over one `bench-memory` run, and the load it ran under.\n\nA chart can take its memory request from `avg_bytes` and its limit from\n`max_bytes` plus headroom, below the contract's `resources` and the\ndeployment's values. The contract's `validate()` rejects a profile with a\nzero figure, or whose min, average and max bytes do not rise in that order.",
+      "description": "Memory a service held over one `bench-memory` run, and the load it ran under.\n\nThe scalo-service chart takes its memory request from `avg_bytes` and its\nlimit from `max_bytes` plus 25 percent, below the contract's `resources`\nand the deployment's values. The contract's `validate()` rejects a profile with a\nzero figure, or whose min, average and max bytes do not rise in that order.",
       "type": "object",
       "properties": {
         "min_bytes": {
@@ -985,6 +985,15 @@
           "description": "The load offered while the samples were taken.",
           "$ref": "#/$defs/BenchLoad"
         },
+        "sustained_records_per_second": {
+          "description": "Records a second the pipeline took from the source over the sample\nwindow. A run that fell more than the bench's margin behind\n`load.records_per_second` writes no profile, so a profile that has it\nkept up. Absent from a profile written before the bench measured it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
+        },
         "warmup_seconds": {
           "description": "Seconds the load ran before the first sample.",
           "type": "integer",
@@ -1006,6 +1015,15 @@
         "reading": {
           "description": "What each sample read.",
           "$ref": "#/$defs/MemoryReading"
+        },
+        "process_rss_bytes": {
+          "description": "Highest resident size of the bench process alone over the window, in\nbytes, to compare with `max_bytes` when `reading` is a cgroup, which\nalso counts every other process in it. Absent from a profile written\nbefore the bench recorded it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
         }
       },
       "required": [

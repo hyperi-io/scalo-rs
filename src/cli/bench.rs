@@ -14,9 +14,13 @@
 //! After `--warmup-seconds` the figure [`UsageSource::detect`] picks, the one
 //! the memory guard reads by default, is sampled every `--sample-interval-ms`
 //! for `--window-seconds`, and the profile goes to `--output` for
-//! `generate-artefacts --memory-profile`.
+//! `generate-artefacts --memory-profile`. The profile also records the rate
+//! the pipeline took records at, and the bench process's own resident size
+//! beside the figure sampled, which a cgroup reading inflates with every other
+//! process in the cgroup.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
@@ -54,6 +58,12 @@ const DRAIN_BATCH: usize = 1000;
 /// How long the pipeline has to return once the window ends.
 const STOP_GRACE: Duration = Duration::from_secs(30);
 
+/// How far below the offered rate the pipeline may fall, in percent, before
+/// the run fails. A pipeline further behind buffers records, so its memory
+/// describes a different load, and a scheduler hiccup on a busy runner stays
+/// well inside 10.
+const SUSTAINED_MARGIN_PERCENT: u64 = 10;
+
 /// The bytes of the smallest record, `{"body":""}`.
 const RECORD_FRAME: usize = 11;
 
@@ -66,6 +76,7 @@ pub(super) async fn run<A: ServiceApp>(
 ) -> Result<(), CliError> {
     let plan = Plan::from_args(args)?;
     let usage = UsageSource::detect();
+    let process = process_source();
     let reading = memory_reading(&usage).ok_or_else(|| {
         CliError::Service(
             "this platform reports no memory figure for the process, so there is nothing to \
@@ -94,6 +105,7 @@ pub(super) async fn run<A: ServiceApp>(
     tokio::pin!(pipeline);
 
     let load = Load::start(&plan, &ends);
+    let accepted = Arc::clone(&load.accepted);
     let samples = tokio::select! {
         stopped = &mut pipeline => {
             load.stop().await?;
@@ -101,7 +113,7 @@ pub(super) async fn run<A: ServiceApp>(
                 CliError::Service("the bench pipeline returned before the window ended".into())
             }));
         }
-        samples = sample(&usage, &plan) => samples,
+        samples = sample(&usage, process.as_ref(), &plan, &accepted) => samples,
     };
     load.stop_producers();
     shutdown.cancel();
@@ -114,7 +126,10 @@ pub(super) async fn run<A: ServiceApp>(
         ))
     })??;
 
-    let profile = samples?.into_profile(&plan, reading)?;
+    let samples = samples?;
+    let sustained = samples.sustained;
+    kept_up(plan.load.records_per_second, sustained)?;
+    let profile = samples.into_profile(&plan, reading)?;
     tokio::fs::write(&args.output, artefact_json(&profile, "memory profile")?)
         .await
         .map_err(|e| CliError::Service(format!("failed to write {}: {e}", args.output)))?;
@@ -128,6 +143,47 @@ pub(super) async fn run<A: ServiceApp>(
         ("max", profile.max_bytes),
     ] {
         output::print_kv(name, &format_args!("{bytes} bytes"));
+    }
+    output::print_kv(
+        "records per second",
+        &format_args!(
+            "{sustained} sustained of {} offered",
+            plan.load.records_per_second
+        ),
+    );
+    if let Some(bytes) = profile.process_rss_bytes {
+        output::print_kv("process rss", &format_args!("{bytes} bytes"));
+    }
+    Ok(())
+}
+
+/// The source for this process's own resident size, whichever the OS gives.
+fn process_source() -> Option<UsageSource> {
+    [
+        UsageSource::ProcStatus("/proc/self".into()),
+        UsageSource::WorkingSet,
+        UsageSource::TaskInfo,
+    ]
+    .into_iter()
+    .find(|source| source.read().is_some())
+}
+
+/// Records a second taken over `elapsed`, rounded down.
+fn sustained_rate(taken: u64, elapsed: Duration) -> u64 {
+    let micros = elapsed.as_micros().max(1);
+    u64::try_from(u128::from(taken) * 1_000_000 / micros).unwrap_or(u64::MAX)
+}
+
+/// Fail a run whose pipeline took records more than the margin below the
+/// rate offered.
+fn kept_up(offered: u64, sustained: u64) -> Result<(), CliError> {
+    let floor = offered.saturating_mul(100 - SUSTAINED_MARGIN_PERCENT) / 100;
+    if sustained < floor {
+        return Err(CliError::Service(format!(
+            "the pipeline took {sustained} records a second against {offered} offered, more than \
+             {SUSTAINED_MARGIN_PERCENT}% behind, so its memory describes a different load -- \
+             lower --records-per-second"
+        )));
     }
     Ok(())
 }
@@ -216,6 +272,8 @@ struct Load {
     drain: JoinHandle<()>,
     stop_producers: CancellationToken,
     stop_drain: CancellationToken,
+    /// Records the source has taken from the producers so far.
+    accepted: Arc<AtomicU64>,
 }
 
 impl Load {
@@ -223,6 +281,7 @@ impl Load {
     fn start(plan: &Plan, bench: &BenchPipeline) -> Self {
         let stop_producers = CancellationToken::new();
         let stop_drain = CancellationToken::new();
+        let accepted = Arc::new(AtomicU64::new(0));
         let sources = u64::from(plan.load.sources);
         let (share, extra) = (
             plan.load.records_per_second / sources,
@@ -235,6 +294,7 @@ impl Load {
                     Arc::clone(&bench.source),
                     rate,
                     Arc::clone(&plan.record),
+                    Arc::clone(&accepted),
                     stop_producers.clone(),
                 ))
             })
@@ -245,6 +305,7 @@ impl Load {
             drain,
             stop_producers,
             stop_drain,
+            accepted,
         }
     }
 
@@ -266,11 +327,13 @@ impl Load {
 }
 
 /// Offer `record` to `source` at `rate` a second until `stop`, catching up
-/// after a tick that ran late and waiting while the source is full.
+/// after a tick that ran late and waiting while the source is full. Each
+/// record the source takes adds one to `accepted`.
 async fn produce(
     source: Arc<MemoryTransport>,
     rate: u64,
     record: Arc<Vec<u8>>,
+    accepted: Arc<AtomicU64>,
     stop: CancellationToken,
 ) {
     let start = Instant::now();
@@ -291,6 +354,7 @@ async fn produce(
                     if offered.is_err() {
                         return;
                     }
+                    accepted.fetch_add(1, Ordering::Relaxed);
                 }
             }
             sent += 1;
@@ -313,12 +377,19 @@ async fn drain(sink: Arc<MemoryTransport>, stop: CancellationToken) {
 }
 
 /// Wait out the warm-up, then read `usage` at the end of each interval of
-/// the window.
-async fn sample(usage: &UsageSource, plan: &Plan) -> Result<Samples, CliError> {
+/// the window, with the process's own size from `process` and the rate
+/// `accepted` grew at across the window.
+async fn sample(
+    usage: &UsageSource,
+    process: Option<&UsageSource>,
+    plan: &Plan,
+    accepted: &AtomicU64,
+) -> Result<Samples, CliError> {
     tokio::time::sleep(Duration::from_secs(u64::from(plan.warmup_seconds))).await;
     let mut tick = tokio::time::interval(plan.interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
+    let (started, taken_before) = (Instant::now(), accepted.load(Ordering::Relaxed));
     let mut samples = Samples::default();
     for _ in 0..plan.samples {
         tick.tick().await;
@@ -329,7 +400,12 @@ async fn sample(usage: &UsageSource, plan: &Plan) -> Result<Samples, CliError> {
             ))
         })?;
         samples.add(bytes);
+        samples.add_process(process.and_then(UsageSource::read));
     }
+    let taken = accepted
+        .load(Ordering::Relaxed)
+        .saturating_sub(taken_before);
+    samples.sustained = sustained_rate(taken, started.elapsed());
     Ok(samples)
 }
 
@@ -341,6 +417,8 @@ struct Samples {
     max: u64,
     sum: u128,
     count: u32,
+    process_max: u64,
+    sustained: u64,
 }
 
 impl Samples {
@@ -353,6 +431,10 @@ impl Samples {
         self.max = self.max.max(bytes);
         self.sum += u128::from(bytes);
         self.count = self.count.saturating_add(1);
+    }
+
+    fn add_process(&mut self, bytes: Option<u64>) {
+        self.process_max = self.process_max.max(bytes.unwrap_or(0));
     }
 
     fn into_profile(self, plan: &Plan, reading: MemoryReading) -> Result<MemoryProfile, CliError> {
@@ -370,6 +452,8 @@ impl Samples {
             window_seconds: plan.window_seconds,
             samples: self.count,
             reading,
+            sustained_records_per_second: Some(self.sustained),
+            process_rss_bytes: (self.process_max > 0).then_some(self.process_max),
         };
         match profile.fault() {
             None => Ok(profile),
@@ -508,6 +592,33 @@ mod tests {
             Some(profile.reading),
             memory_reading(&UsageSource::detect())
         );
+        let sustained = profile.sustained_records_per_second.expect("recorded");
+        assert!(
+            (1800..=2200).contains(&sustained),
+            "sustained {sustained} of 2000 offered"
+        );
+        assert!(profile.process_rss_bytes.is_some_and(|bytes| bytes > 0));
+    }
+
+    /// The rate is records over elapsed time, and a run more than the margin
+    /// below the offered rate fails while one at the margin passes.
+    #[test]
+    fn a_pipeline_behind_the_offered_rate_fails_the_run() {
+        assert_eq!(sustained_rate(9990, Duration::from_secs(2)), 4995);
+        assert_eq!(sustained_rate(1, Duration::ZERO), 1_000_000);
+        assert_eq!(sustained_rate(0, Duration::from_secs(1)), 0);
+
+        assert!(kept_up(5000, 5000).is_ok());
+        assert!(kept_up(5000, 4500).is_ok());
+        for sustained in [4499, 100, 0] {
+            let err = kept_up(5000, sustained).expect_err("behind");
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("took {sustained} records"))
+                    && text.contains("5000 offered"),
+                "{text}"
+            );
+        }
     }
 
     /// An app with no bench pipeline exits non-zero and writes no profile.
