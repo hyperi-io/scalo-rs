@@ -1,0 +1,10 @@
+apiVersion: v2
+appVersion: v1.0.0
+dependencies:
+- name: scalo-service
+  repository: file://../../..
+  version: 0.0.0
+description: A service sized from its memory profile
+name: mem-bench
+type: application
+version: 1.0.0

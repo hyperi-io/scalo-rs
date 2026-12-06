@@ -1,0 +1,32 @@
+{
+  "schema_version": 4,
+  "app_name": "mem-bench",
+  "description": "A service sized from its memory profile",
+  "metrics_port": 9090,
+  "health": {
+    "liveness_path": "/livez",
+    "readiness_path": "/readyz",
+    "metrics_path": "/metrics"
+  },
+  "env_prefix": "MEM_BENCH",
+  "metric_prefix": "site",
+  "image_registry": "registry.example.com/team",
+  "extra_ports": [
+    { "name": "http", "port": 8080, "protocol": "TCP" }
+  ],
+  "keda": null,
+  "service_account": "none",
+  "memory": {
+    "min_bytes": 83886080,
+    "avg_bytes": 104857600,
+    "max_bytes": 134217728,
+    "load": { "records_per_second": 5000, "record_bytes": 1024, "sources": 1 },
+    "sustained_records_per_second": 4990,
+    "warmup_seconds": 30,
+    "window_seconds": 120,
+    "samples": 120,
+    "reading": "cgroup-v2",
+    "process_rss_bytes": 98566144
+  },
+  "openssl_conf": ""
+}

@@ -371,6 +371,40 @@ mod tests {
         );
     }
 
+    /// Compose limits memory to 1G without a memory profile, and to the
+    /// profile's `max_bytes` plus 25 percent with one.
+    #[test]
+    fn test_compose_memory_limit_follows_the_memory_profile() {
+        let mut contract = test_contract();
+        let without = generate_compose_fragment(&contract).unwrap();
+        assert!(
+            without.contains("memory: ${EVENT_LOADER_MEM_LIMIT:-1G}"),
+            "{without}"
+        );
+
+        contract.memory = Some(crate::deployment::MemoryProfile {
+            min_bytes: 1 << 20,
+            avg_bytes: 2 << 20,
+            max_bytes: 100 << 20,
+            load: crate::deployment::BenchLoad {
+                records_per_second: 5000,
+                record_bytes: 1024,
+                sources: 1,
+            },
+            warmup_seconds: 0,
+            window_seconds: 1,
+            samples: 1,
+            reading: crate::deployment::MemoryReading::ProcStatus,
+            sustained_records_per_second: Some(5000),
+            process_rss_bytes: Some(1 << 20),
+        });
+        let with = generate_compose_fragment(&contract).unwrap();
+        assert!(
+            with.contains("memory: ${EVENT_LOADER_MEM_LIMIT:-131072000b}"),
+            "{with}"
+        );
+    }
+
     /// A compose port with no protocol publishes TCP only, so a UDP listener
     /// would be unreachable from the host.
     #[test]

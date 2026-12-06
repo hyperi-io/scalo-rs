@@ -1,0 +1,54 @@
+suite: a contract with a memory profile
+templates:
+  - deployment.yaml
+release:
+  name: release
+  namespace: apps
+tests:
+  - it: requests the average and limits the highest sample plus 25 percent
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: "104857600"
+            limits:
+              cpu: 500m
+              memory: "167772160"
+
+  - it: lets values replace the profile's figures and drop one with an empty string
+    set:
+      resources.requests.memory: 512Mi
+      resources.limits.memory: ""
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+
+  - it: raises the limit to a request above it, in any unit
+    set:
+      resources.requests.memory: 512Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+  - it: leaves a request at or below the limit alone
+    set:
+      resources.requests.memory: 160Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: "167772160"

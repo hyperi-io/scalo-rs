@@ -112,7 +112,8 @@ The config file and every file set sit base64-encoded under the ConfigMap's `bin
 | `keda` | ScaledObject bounds and triggers | KEDA off |
 | `writable_paths[]` | emptyDir or claim per path; `/tmp` is always added. Each emptyDir with a `size_limit` is named in `SCALO_WRITABLE_PATH_LIMITS` as `path=quantity`, so a scalo spool there stays under the limit | `/tmp` only |
 | `termination_grace_seconds` | `terminationGracePeriodSeconds` | 45 |
-| `resources` | requests and limits over the library default | 100m / 128Mi requested, 500m / 512Mi limit |
+| `memory` | `requests.memory` from `avg_bytes`, `limits.memory` from `max_bytes` plus 25 percent, below `resources` | none, so `resources` or the library default |
+| `resources` | requests and limits over the memory profile and the library default | 100m / 128Mi requested, 500m / 512Mi limit |
 | `security` | uid, gid, fsGroup, read-only root filesystem, added capabilities | 1000, 1000, 1000, read-only, none |
 | `singleton` | one replica, Recreate, no autoscaler, no budget | false |
 | `service_account` | `own`: a ServiceAccount the pod runs as; `none`: no ServiceAccount, and the pod names none, so it runs as the namespace's `default` account | `own` |
@@ -138,7 +139,7 @@ A condition reads its `path` from values. A path under `config.` reads the confi
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | Names, or `{name}` entries |
 | `replicaCount` | 1 | Pods while nothing autoscales the workload |
-| `resources` | contract, then library default | Requests and limits; an empty string drops an entry |
+| `resources` | contract `resources`, then `memory`, then library default | Requests and limits; an empty string drops an entry |
 | `terminationGracePeriodSeconds` | contract | Read with `hasKey`, so 0 holds |
 | `strategy` | derived | Replaces the derived Recreate or surge-first strategy |
 | `keda.enabled` | contract | KEDA on or off |

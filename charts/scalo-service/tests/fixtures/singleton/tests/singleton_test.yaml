@@ -101,7 +101,7 @@ tests:
           path: spec.template.spec.containers[0].startupProbe.failureThreshold
           value: 60
 
-  - it: fills the contract's partial resources from the library default
+  - it: lets the contract's resources win over its memory profile and fills the rest from the profile and the library default
     template: deployment.yaml
     asserts:
       - equal:
@@ -112,7 +112,7 @@ tests:
               memory: 64Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: "104857600"
 
   - it: lets podSecurityContext enabled false drop the pod security context
     template: deployment.yaml

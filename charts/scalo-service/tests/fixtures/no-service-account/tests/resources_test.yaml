@@ -1,0 +1,18 @@
+suite: a contract with no memory profile or resources
+templates:
+  - deployment.yaml
+release:
+  name: release
+  namespace: apps
+tests:
+  - it: keeps the library default requests and limits
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
