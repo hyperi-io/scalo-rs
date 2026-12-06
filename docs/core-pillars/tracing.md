@@ -128,12 +128,11 @@ transport backend -- no per-app wiring.
 
 ## Exporter
 
-OTLP gRPC over `tonic` by default (endpoint `http://localhost:4317`), OTLP
-HTTP/protobuf optional. With no endpoint configured the default follows the
-protocol: `http://localhost:4318` once `protocol` or `OTEL_EXPORTER_OTLP_PROTOCOL`
-picks `http`. On the `http` protocol `endpoint` is a base URL, the
+OTLP gRPC over `tonic` by default, OTLP HTTP/protobuf optional. The endpoint is `http://localhost` by default. An `http://` endpoint naming no port takes 4317, or 4318 once `protocol` or `OTEL_EXPORTER_OTLP_PROTOCOL` picks `http`. A named port, or `https://` naming none (443), is used as given. On the `http` protocol `endpoint` is a base URL, the
 way the OTel spec defines `OTEL_EXPORTER_OTLP_ENDPOINT`, and `/v1/traces` is
 appended to it. An endpoint that ends in `/v1/traces` is used as given.
+An `https://` endpoint exports on scalo's client TLS from `otel_tracing.tls`, as
+metrics do ([metrics.md](metrics.md#otel-mode)).
 The batch processor coalesces spans every 5 seconds
 (`batch_scheduled_delay_ms`) with a 2 048-span queue (`batch_max_queue_size`).
 Tune both for high-volume services.
@@ -154,7 +153,7 @@ monitoring for export loss.
 
 | Item | Purpose |
 | --- | --- |
-| `OtelTracingConfig` | `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms` |
+| `OtelTracingConfig` | `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms`, `tls` |
 | `OtelTracingProtocol::{Grpc, Http}` | OTLP transport choice |
 | `build_tracer_layer(&cfg)` | Returns `(layer, provider)` and installs the provider as global |
 | `provider.shutdown()` | Flush + stop the batch exporter (call on graceful exit) |

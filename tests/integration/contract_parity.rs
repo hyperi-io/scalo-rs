@@ -12,28 +12,33 @@
 //! scalo-py keeps a copy of the file and parses it with its own models, so a
 //! field scalo adds here fails scalo-py's suite until its models carry it. The
 //! sample sets every optional field, so `skip_serializing_if` leaves none of
-//! them out of the fixture.
+//! them out of the fixture. `v1-output.txt` beside it pins the contract
+//! identity annotations, which scalo-py renders and compares the same way.
 //!
-//! Regenerate after a deliberate contract change, then copy the file to
+//! Regenerate after a deliberate contract change, then copy both files to
 //! scalo-py's `tests/fixtures/contract-parity/`:
 //!
 //! ```text
 //! env SCALO_WRITE_PARITY_FIXTURE=1 cargo nextest run --all-features -E 'test(contract_parity)'
 //! ```
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use scalo::SensitiveString;
 use scalo::deployment::{
-    AptRepoContract, BaseDistro, CONTRACT_SCHEMA_VERSION, Capability, DeploymentContract,
-    FieldSpec, HealthContract, ImageProfile, KafkaLagTrigger, KedaConfig, KedaContract,
-    NativeDepsContract, OciLabels, PortCondition, PortContract, ResourceList, ResourcesContract,
-    SecretEnvContract, SecretGroupContract, SecurityContract, ServiceAccount, WritablePath,
-    config_schema_json, contract_schema_file_name,
+    AptRepoContract, BaseDistro, CONTRACT_SCHEMA_VERSION, Capability, ContractIdentity,
+    DEFAULT_LABEL_NAMESPACE, DeploymentContract, FieldSpec, HealthContract, ImageProfile,
+    KafkaLagTrigger, KedaConfig, KedaContract, NativeDepsContract, OciLabels, PortCondition,
+    PortContract, ResourceList, ResourcesContract, SecretEnvContract, SecretGroupContract,
+    SecurityContract, ServiceAccount, WritablePath, config_schema_json, contract_schema_file_name,
 };
 use scalo::schemars;
 
 const FIXTURE: &str = "tests/fixtures/contract-parity/deployment-contract.json";
+
+/// The contract identity annotations, the same file scalo-py checks against.
+const IDENTITY_FIXTURE: &str = "tests/fixtures/contract-parity/v1-output.txt";
 
 /// Where the committed contract JSON Schema lives, relative to the crate root.
 const SCHEMA_DIR: &str = "charts/scalo-service/schema";
@@ -88,6 +93,7 @@ fn parity_contract() -> DeploymentContract {
         codename: "trixie".into(),
         key_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
         packages: vec!["vendor-runtime".into()],
+        install_env: std::collections::BTreeMap::default(),
     });
     native_deps.unresolved_base_image = Some("registry.example.com/base@sha256:0123".into());
     native_deps.contradicted_base_image = Some("debian:bookworm-slim".into());
@@ -176,7 +182,9 @@ fn parity_contract() -> DeploymentContract {
                     FieldSpec::string("brokers")
                         .required()
                         .description("Broker list.")
-                        .example(serde_json::json!(["broker:9092"])),
+                        .example(serde_json::json!(["broker:9092"]))
+                        .schema_path("source.brokers")
+                        .suggested_values(["localhost:9092"]),
                 )
                 .field(FieldSpec::secret("password").description("Broker password."))
                 .field(
@@ -216,6 +224,8 @@ fn parity_contract() -> DeploymentContract {
         singleton: false,
         service_account: ServiceAccount::None,
         hot_paths: vec!["rules".into(), "routing.source_rules".into()],
+        openssl_conf: String::new(),
+        memory: None,
     }
 }
 
@@ -240,6 +250,45 @@ fn contract_parity_fixture_matches_the_emitted_contract() {
     );
 }
 
+/// The contract identity annotations, rendered from the inputs scalo-py's
+/// copy of `v1-output.txt` names, one `=== <section> ===` block per form.
+fn identity_output() -> String {
+    let id = ContractIdentity::new(
+        "0123456789abcdef0123456789abcdef01234567",
+        "ghcr.io/hyperi-io/dfe-loader:v2.7.3",
+    )
+    .expect("valid identity");
+    let mut out = format!(
+        "=== dockerfile-labels ===\n{}\n",
+        id.as_dockerfile_labels(DEFAULT_LABEL_NAMESPACE)
+    );
+    for indent in [0, 2, 4] {
+        writeln!(
+            out,
+            "=== yaml-annotations-indent-{indent} ===\n{}",
+            id.as_yaml_annotations(DEFAULT_LABEL_NAMESPACE, indent)
+        )
+        .expect("writing to a String");
+    }
+    out
+}
+
+#[test]
+fn contract_parity_identity_matches_the_golden_output() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(IDENTITY_FIXTURE);
+    let rendered = identity_output();
+    if std::env::var_os("SCALO_WRITE_PARITY_FIXTURE").is_some() {
+        std::fs::write(&path, &rendered).expect("write the identity fixture");
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).expect("read the identity fixture");
+    pretty_assertions::assert_eq!(
+        committed,
+        rendered,
+        "the identity scheme changed: regenerate {IDENTITY_FIXTURE} and copy it to scalo-py"
+    );
+}
+
 #[test]
 fn contract_parity_fixture_carries_every_optional_key() {
     let value: serde_json::Value = serde_json::from_str(&emitted()).expect("contract JSON");
@@ -258,6 +307,8 @@ fn contract_parity_fixture_carries_every_optional_key() {
         "/capabilities/0/maturity",
         "/capabilities/0/children",
         "/capabilities/0/fields/0/example",
+        "/capabilities/0/fields/0/schema_path",
+        "/capabilities/0/fields/0/suggested_values",
         "/capabilities/0/fields/1/secret",
         "/capabilities/0/fields/2/default",
         "/capabilities/0/fields/2/enum_values",
@@ -276,6 +327,7 @@ fn contract_parity_fixture_carries_every_optional_key() {
         "/singleton",
         "/service_account",
         "/hot_paths",
+        "/openssl_conf",
         "/config_schema/$defs/SourceSection/properties/batch_size/x-scalo-dial",
     ] {
         assert!(

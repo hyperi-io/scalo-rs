@@ -24,8 +24,8 @@
 //! ```yaml
 //! deployment:
 //!   image_registry: registry.example.com/team          # no default -- required
-//!   base_image: debian:trixie-slim@sha256:<digest>     # default: DEFAULT_BASE_IMAGE
-//!   base_distro: trixie                                # default: derived from base_image
+//!   base_image: ubuntu:26.04@sha256:<digest>           # default: DEFAULT_BASE_IMAGE
+//!   base_distro: resolute                              # default: derived from base_image
 //! ```
 //!
 //! # Defaults
@@ -33,8 +33,8 @@
 //! - `image_registry` has none: an organisation's registry is not something a
 //!   library can guess, and [`DeploymentContract::validate`](super::DeploymentContract::validate)
 //!   refuses a contract that names none
-//! - [`DEFAULT_BASE_IMAGE`] = `debian:trixie-slim@sha256:...` -- what the runtime stage builds on
-//! - [`DEFAULT_BASE_DISTRO`] = `trixie` -- which release's package names to emit
+//! - [`DEFAULT_BASE_IMAGE`] = `ubuntu:26.04@sha256:...` -- what the runtime stage builds on
+//! - [`DEFAULT_BASE_DISTRO`] = `resolute` -- which release's package names to emit
 //!
 //! `base_distro` exists because runtime package names are release-specific and
 //! a base image does not always say which release it is. A digest-only
@@ -51,22 +51,22 @@ use super::native_deps::BaseDistro;
 
 /// Default base image for the runtime stage.
 ///
-/// Pulled from Docker Hub (no registry prefix). Debian "trixie" slim: smaller
-/// and fewer CVEs than a full ubuntu base, and its glibc matches the debian
-/// trixie CI builders so binaries built on CI run as-is. Override via
-/// `deployment.base_image` in the YAML cascade (keep glibc(runtime) >=
-/// glibc(build). musl/alpine unsupported -- see docs/deployment/native-deps.md).
+/// Pulled from Docker Hub (no registry prefix). Ubuntu 26.04 LTS "resolute",
+/// with glibc 2.43, so a binary built against an older glibc runs on it.
+/// Override via `deployment.base_image` in the YAML cascade (keep
+/// glibc(runtime) >= glibc(build). musl/alpine unsupported -- see
+/// docs/deployment/native-deps.md).
 ///
 /// Pinned to the multi-arch index digest so every build of one scalo release
 /// gets the same bytes on amd64 and arm64. Renovate refreshes the digest.
-// renovate: datasource=docker depName=debian
+// renovate: datasource=docker depName=ubuntu
 pub const DEFAULT_BASE_IMAGE: &str =
-    "debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad";
+    "ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db";
 
 /// Default distro release the generated runtime package names target.
 ///
 /// Kept in step with [`DEFAULT_BASE_IMAGE`]: change one, change the other.
-pub const DEFAULT_BASE_DISTRO: BaseDistro = BaseDistro::Trixie;
+pub const DEFAULT_BASE_DISTRO: BaseDistro = BaseDistro::Resolute;
 
 /// Read the publish-target image registry from the config cascade.
 ///
@@ -168,8 +168,8 @@ mod tests {
     fn default_base_image_is_pinned_by_digest() {
         // Asserts the shape rather than the digest, which Renovate moves.
         let digest = DEFAULT_BASE_IMAGE
-            .strip_prefix("debian:trixie-slim@sha256:")
-            .unwrap_or_else(|| panic!("not a digest-pinned trixie-slim: {DEFAULT_BASE_IMAGE}"));
+            .strip_prefix("ubuntu:26.04@sha256:")
+            .unwrap_or_else(|| panic!("not a digest-pinned ubuntu:26.04: {DEFAULT_BASE_IMAGE}"));
         assert_eq!(digest.len(), 64, "sha256 digest is 64 hex chars: {digest}");
         assert!(
             digest

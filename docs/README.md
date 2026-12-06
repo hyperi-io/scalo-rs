@@ -5,8 +5,9 @@ Shared Rust library for data-plane services. A service built on `run_app` gets t
 This is the index. Read [architecture.md](architecture.md) for the
 10,000-foot view of how the modules fit together, [integration.md](integration.md)
 for a recipe walkthrough on building a data-plane service, [auto-wiring.md](auto-wiring.md)
-for what is wired in for you, and [feature-flags.md](feature-flags.md)
-for how features cascade into one another.
+for what is wired in for you, [feature-flags.md](feature-flags.md)
+for how features cascade into one another, and [platforms.md](platforms.md)
+for what differs on macOS and Windows.
 
 ---
 
@@ -66,7 +67,7 @@ flowchart LR
     class artefacts store
 ```
 
-*Figure 1. L3 Components -- scalo. The dashed box is the app built on scalo.* Up: top of scalo-rs. Down: [L4 Detail -- Module layers](architecture.md), [L4 Detail -- Service lifecycle](runtime/service-runtime.md), [L4 Detail -- Self-regulation loop](self-regulation.md), [L4 Detail -- Pipeline stages](pipeline/README.md), [L4 Detail -- Transport traits](transport/README.md), [L4 Detail -- Contract to chart](deployment/contract.md).
+*Figure 1. L3 Components -- scalo. Your ServiceApp is the app built on scalo, outside the library.* Up: top of scalo-rs. Down: [L4 Detail -- Module layers](architecture.md), [L4 Detail -- Service lifecycle](runtime/service-runtime.md), [L4 Detail -- Self-regulation loop](self-regulation.md), [L4 Detail -- Pipeline stages](pipeline/README.md), [L4 Detail -- Transport traits](transport/README.md), [L4 Detail -- Contract to chart](deployment/contract.md).
 
 The runtime builds the worker pool and batch engine only when `worker-pool` or `worker-batch` is on. Transports, the tiered sink and the DLQ are built by the app in `run_service`.
 
@@ -86,6 +87,7 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Data plane | [kafka-path.md](kafka-path.md) | The three batch sizes, sizing profiles and librdkafka names, how the byte budget moves, the partition-limited diagnostic |
 | Core pillars | [core-pillars/README.md](core-pillars/README.md) | Section landing |
 | Core pillars | [core-pillars/config.md](core-pillars/config.md) | 7-layer cascade, hot-reload, registry, `/config` endpoint |
+| Core pillars | [core-pillars/managed-config.md](core-pillars/managed-config.md) | Opt-in Group Policy and MDM layer, after the files and before env vars |
 | Core pillars | [core-pillars/logging.md](core-pillars/logging.md) | tracing setup, JSON/text autodetect, masking, flood control |
 | Core pillars | [core-pillars/metrics.md](core-pillars/metrics.md) | Prometheus, the manifest, transport throughput, OTel mode |
 | Core pillars | [core-pillars/tracing.md](core-pillars/tracing.md) | OTel, W3C traceparent, transport propagation |
@@ -97,9 +99,17 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Runtime | [runtime/runtime-context.md](runtime/runtime-context.md) | Kubernetes, Docker, container and bare-metal detection, pod metadata |
 | Runtime | [runtime/memory.md](runtime/memory.md) | `MemoryGuard`, cgroup-aware backpressure |
 | Transport | [transport/README.md](transport/README.md) | Trait architecture, factory, `AnySender`, commit tokens |
-| Transport | [transport/backends.md](transport/backends.md) | Kafka, gRPC, Memory, File, Pipe, HTTP |
-| Transport | [transport/filter-engine.md](transport/filter-engine.md) | 3-tier filter (SIMD / compiled CEL / complex CEL) |
+| Transport | [transport/backends.md](transport/backends.md) | Kafka, gRPC, Memory, File, Pipe, HTTP, Syslog, OTLP |
+| Transport | [transport/syslog.md](transport/syslog.md) | RFC 5424 and 3164 over TCP, TLS, UDP and RELP, and how each failure answers |
+| Transport | [transport/grpc.md](transport/grpc.md) | gRPC `send_batch` blocks joined into one call |
+| Transport | [transport/http.md](transport/http.md) | HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers |
+| Transport | [transport/otlp.md](transport/otlp.md) | OTLP log records to a collector over gRPC or HTTP, and how each answer maps |
+| Transport | [transport/filter-engine.md](transport/filter-engine.md) | 3-tier filter (SIMD / compiled [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) / complex CEL) |
 | Transport | [transport/routing.md](transport/routing.md) | `RoutedSender`, the named sink set: routes, fan-out |
+| Transport | [transport/delivery-path.md](transport/delivery-path.md) | Inline delivery, the gRPC fan-in buffer, the benched alternatives and their numbers, parked parallel fan-out |
+| Transport | [transport/custom.md](transport/custom.md) | Writing a custom sender, registering it by type name, the delivery guarantee |
+| Transport | [compression.md](compression.md) | The `compression` key every surface reads, the codecs each takes, the block and stream engines |
+| Transport | [transport/framing.md](transport/framing.md) | NDJSON, JSON array, RFC 6587 and the other batch framings, decode limits, streams, your own framing |
 | Deployment | [deployment/README.md](deployment/README.md) | Section landing |
 | Deployment | [deployment/contract.md](deployment/contract.md) | `DeploymentContract` struct, schema versioning |
 | Deployment | [deployment/artefacts.md](deployment/artefacts.md) | Generated Dockerfile, container manifest, contract JSON |
@@ -113,22 +123,25 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Pipeline | [pipeline/tiered-sink.md](pipeline/tiered-sink.md) | Resilient delivery, disk spillover, circuit breaker |
 | Pipeline | [pipeline/sink-stack.md](pipeline/sink-stack.md) | Outbound control stack: timeout / load-shed / concurrency / retry / rate-limit |
 | Pipeline | [pipeline/dlq.md](pipeline/dlq.md) | File, Kafka, HTTP backends |
-| Pipeline | [pipeline/spool.md](pipeline/spool.md) | Disk-backed async FIFO (yaque) |
-| Pipeline | [pipeline/strmatch.md](pipeline/strmatch.md) | 4-tier regex->fast-path matcher (Byte / Literal / LiteralSet / Regex) |
+| Pipeline | [pipeline/spool.md](pipeline/spool.md) | Disk-backed async FIFO |
+| Pipeline | [pipeline/strmatch.md](pipeline/strmatch.md) | grippo's regex->fast-path matcher (Byte / Literal / LiteralSet / Regex), re-exported |
+| Pipeline | [pipeline/parse.md](pipeline/parse.md) | grippo's layered parse driver: the `parse` cascade keys and parsers by name |
 | Pipeline | [pipeline/rules.md](pipeline/rules.md) | Ordered first-match rules that set target fields: native tests or CEL Fast, clamp, hit counters, hot reload |
 | Pipeline | [pipeline/scaling.md](pipeline/scaling.md) | `ScalingPressure`, KEDA external scaler signal |
 | Other subsystems | [api/README.md](api/README.md) | Section landing |
 | Other subsystems | [api/auth.md](api/auth.md) | Credential acquisition and placement |
+| Other subsystems | [api/wasm.md](api/wasm.md) | WebAssembly component plugins under limits, loaded only when a trusted signer signed them |
 | Other subsystems | [api/secrets.md](api/secrets.md) | OpenBao/Vault, AWS Secrets Manager |
 | Other subsystems | [api/http-server.md](api/http-server.md) | axum server, probe wiring, route extensions |
-| Other subsystems | [api/tls.md](api/tls.md) | Server TLS, certificate reload from file or secret, handshake helper |
+| Other subsystems | [api/tls.md](api/tls.md) | The one client and server TLS section, certificate reload from file or secret, handshake helper |
+| Other subsystems | [tls-profiles.md](tls-profiles.md) | The `standard`, `cnsa2` and `cnsa2-strict` profiles, who can connect, what they cost, TLS 1.2 and the Kafka floor |
 | Other subsystems | [api/http-client.md](api/http-client.md) | `reqwest` + retry + request signing |
 | Other subsystems | [api/directory-config.md](api/directory-config.md) | YAML directory store with optional `git2` |
 | Other subsystems | [api/concurrency.md](api/concurrency.md) | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` |
 | Other subsystems | [api/geoip-download.md](api/geoip-download.md) | GeoIP database provisioning |
 | Other subsystems | [version-check.md](version-check.md) | Opt-out startup version check |
 | Reference | [reflectable-config-shape.md](reflectable-config-shape.md) | The schema and capability catalogue scalo and scalo-py both emit |
-| Reference | [migrations.md](migrations.md) | API and behaviour changes by scalo version |
+| Reference | [migrations.md](migrations.md), [migrations/](migrations/) | API and behaviour changes by scalo version |
 | Reference | [migrating.md](migrating.md) | Moving from hyperi-rustlib to scalo |
 | Reference | [dependency-duplication.md](dependency-duplication.md) | Duplicate crate versions in the dependency tree |
 | Reference | [dts-rust-memory-tier-list.md](dts-rust-memory-tier-list.md) | Rust memory structures, tier list |

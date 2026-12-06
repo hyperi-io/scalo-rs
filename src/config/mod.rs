@@ -22,6 +22,9 @@
 //! 6. `defaults.yaml`
 //! 7. Hard-coded defaults
 //!
+//! An app that names a [`ManagedSource`] adds a layer between 3 and 4: the
+//! settings Group Policy or an MDM pushes.
+//!
 //! ## How .env Files Work in the Cascade
 //!
 //! `.env` in the working directory (parent directories are not searched) is
@@ -33,6 +36,20 @@
 //!
 //! Use the `env_compat` module for standardised environment variable names
 //! with legacy alias support and deprecation warnings.
+//!
+//! ## Environment Variable Values
+//!
+//! A value is parsed before any field reads it: `8080` is a number, `true` a
+//! bool, `[a, b]` a list. A field that refuses the parsed value gets the text
+//! the variable was set to, trimmed, so `0123` reaches a `String` field as
+//! `0123` and a `u16` field as 123.
+//!
+//! ## A Cascade Without the Global
+//!
+//! [`setup`] and [`load_typed`] keep the first cascade set up in a process.
+//! [`Config::new`] and [`load_typed_cascade`] build one into a value instead,
+//! holding the environment it was built in, so tests sharing a process each
+//! read their own. `setup` and `load_typed` build theirs the same way.
 //!
 //! ## Example
 //!
@@ -52,13 +69,18 @@
 //! ```
 
 pub mod env_compat;
+mod env_text;
 pub mod flat_env;
 mod load;
+mod managed;
 pub mod registry;
 pub mod sensitive;
 mod yaml_file;
 
-pub use load::{load_typed, log_deferred};
+pub use load::{
+    Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_strict, log_deferred,
+};
+pub use managed::ManagedSource;
 
 #[cfg(feature = "config-reload")]
 pub mod reloader;
@@ -78,6 +100,8 @@ use figment::providers::{Env, Serialized};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+use self::env_text::EnvText;
+use self::managed::ManagedLayer;
 use self::yaml_file::YamlFile;
 use crate::env::get_app_env;
 
@@ -122,20 +146,38 @@ pub struct ConfigOptions {
     /// Environment variable prefix (e.g., "MYAPP" for MYAPP_DATABASE_HOST).
     pub env_prefix: String,
 
-    /// Override the detected app environment (dev, staging, prod).
+    /// The app's own default app environment (dev, staging, prod), below
+    /// `APP_ENV`, `ENVIRONMENT`, `ENV` and the cascade's `app_env` key. It
+    /// picks `settings.{env}.yaml` and is what `get_app_env` returns when none
+    /// of those names the environment.
     pub app_env: Option<String>,
 
     /// Application name for user-scoped config discovery.
     ///
-    /// When set, enables searching `~/.config/{app_name}/` for config files.
+    /// When set, enables searching `~/.config/{app_name}/` for config files,
+    /// unless `search_standard_paths` is off.
     /// Falls back to the bare `APP_NAME` environment variable if not
     /// explicitly provided.
     ///
     /// Default: None (user config directory not searched)
     pub app_name: Option<String>,
 
-    /// Additional paths to search for config files.
+    /// Additional paths to search for config files: a directory searched for
+    /// `defaults.yaml`, `settings.yaml` and `settings.{env}.yaml`, or a file
+    /// that is the `settings` layer outright.
     pub config_paths: Vec<PathBuf>,
+
+    /// Whether to search the standard locations for config files: the current
+    /// directory, `./config/`, `/config/` and `~/.config/{app_name}/`.
+    ///
+    /// Turn it off for a service that must read only the files it was pointed
+    /// at, such as one running with privileges, so nothing in the working
+    /// directory or a user's home reaches its config. `config_paths` is
+    /// searched either way. `cli::CommonArgs::to_config_options` and
+    /// [`load_typed`] turn it off when a file is named, as they do `.env`.
+    ///
+    /// Default: true
+    pub search_standard_paths: bool,
 
     /// Whether to load `.env` files.
     ///
@@ -152,6 +194,13 @@ pub struct ConfigOptions {
     /// Only applies when `load_dotenv` is true.
     /// Default: false (opt-in, matching scalo-py)
     pub load_home_dotenv: bool,
+
+    /// The OS store an administrator manages this app's settings through:
+    /// Group Policy on Windows, MDM managed preferences on macOS. It merges
+    /// after every config file and before env vars. See [`ManagedSource`].
+    ///
+    /// Default: None, so nothing is read.
+    pub managed: Option<ManagedSource>,
 }
 
 impl Default for ConfigOptions {
@@ -161,10 +210,22 @@ impl Default for ConfigOptions {
             app_env: None,
             app_name: None,
             config_paths: Vec::new(),
+            search_standard_paths: true,
             load_dotenv: true,
             load_home_dotenv: false,
+            managed: None,
         }
     }
+}
+
+/// Where [`Config::find_config_files`] looks.
+struct SearchPaths<'a> {
+    /// `ConfigOptions::config_paths`.
+    extra: &'a [PathBuf],
+    /// Whether to search the standard locations.
+    standard: bool,
+    /// The name `~/.config/` is searched under, when there is one.
+    app_name: Option<&'a str>,
 }
 
 /// Configuration manager wrapping Figment.
@@ -172,6 +233,10 @@ impl Default for ConfigOptions {
 pub struct Config {
     figment: Figment,
     env_prefix: String,
+    /// `ConfigOptions::app_env`, when it holds a value.
+    app_env_default: Option<String>,
+    /// The env layers' text, for a field that refuses a parsed env value.
+    env_text: EnvText,
 }
 
 impl Config {
@@ -190,12 +255,47 @@ impl Config {
     /// # Errors
     ///
     /// [`ConfigError::LoadError`] when a `config_paths` entry does not exist,
-    /// or names a file that cannot be read or parsed.
+    /// or names a file that cannot be read or parsed, or the managed store
+    /// can't be read. [`ConfigError::InvalidValue`] when the managed store
+    /// holds a secret.
     pub fn new(opts: ConfigOptions) -> Result<Self, ConfigError> {
+        let layer = managed::read(opts.managed.as_ref())?;
+        Self::build(opts, layer.as_ref())
+    }
+
+    /// The `app_env` key of `files` with the managed policy and the prefixed
+    /// variables over it, as the finished cascade gives it.
+    fn app_env_key(
+        files: &Figment,
+        managed: Option<&ManagedLayer>,
+        env_prefix: &str,
+    ) -> Option<String> {
+        let mut probe = files.clone();
+        if let Some(layer) = managed {
+            probe = probe.merge(layer);
+        }
+        if !env_prefix.is_empty() {
+            probe = probe
+                .merge(
+                    Env::prefixed(&format!("{env_prefix}__"))
+                        .split("__")
+                        .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY)),
+                )
+                .merge(
+                    Env::prefixed(&format!("{env_prefix}_"))
+                        .split("__")
+                        .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY)),
+                );
+        }
+        let app_env: String = probe.extract_inner(crate::env::APP_ENV_KEY).ok()?;
+        crate::env::non_blank(&app_env)
+    }
+
+    /// [`Config::new`] with the managed layer already read.
+    fn build(opts: ConfigOptions, managed: Option<&ManagedLayer>) -> Result<Self, ConfigError> {
         for path in &opts.config_paths {
             Self::check_named_path(path)?;
         }
-        let app_env = opts.app_env.unwrap_or_else(get_app_env);
         let resolved_app_name = Self::resolve_app_name(opts.app_name.as_deref());
         let app_name_ref = resolved_app_name.as_deref();
 
@@ -211,20 +311,37 @@ impl Config {
         // 7. Hard-coded defaults (lowest priority)
         figment = figment.merge(Serialized::defaults(HardcodedDefaults::default()));
 
+        let search = SearchPaths {
+            extra: &opts.config_paths,
+            standard: opts.search_standard_paths,
+            app_name: app_name_ref,
+        };
+
         // 6. defaults.yaml
-        for path in Self::find_config_files("defaults", &opts.config_paths, app_name_ref) {
+        for path in Self::find_config_files("defaults", &search) {
             figment = figment.merge(YamlFile::new(path));
         }
 
         // 5. settings.yaml
-        for path in Self::find_config_files("settings", &opts.config_paths, app_name_ref) {
+        for path in Self::find_config_files("settings", &search) {
             figment = figment.merge(YamlFile::new(path));
         }
 
-        // 4. settings.{env}.yaml
+        // 4. settings.{env}.yaml, for the environment `get_app_env` resolves
+        // once the cascade is set up.
+        let app_env_default = opts.app_env.as_deref().and_then(crate::env::non_blank);
+        let app_env = crate::env::app_env_from_vars()
+            .or_else(|| Self::app_env_key(&figment, managed, &opts.env_prefix))
+            .or_else(|| app_env_default.clone())
+            .unwrap_or_else(|| crate::env::DEFAULT_APP_ENV.to_string());
         let env_settings = format!("settings.{app_env}");
-        for path in Self::find_config_files(&env_settings, &opts.config_paths, app_name_ref) {
+        for path in Self::find_config_files(&env_settings, &search) {
             figment = figment.merge(YamlFile::new(path));
+        }
+
+        // Managed policy beats every file, and env vars beat it.
+        if let Some(layer) = managed {
+            figment = figment.merge(layer);
         }
 
         // 3. .env file values are already loaded into env vars
@@ -233,13 +350,23 @@ impl Config {
         // Keys are lowercased: TEST_DATABASE_HOST -> database_host
         // Use double underscore for nesting: TEST_DATABASE__HOST -> database.host
         //
-        // Both separators after the prefix are accepted. Stripping only
-        // `{prefix}_` leaves a leading underscore on the nested spelling --
-        // TEST__DATABASE__HOST becomes `_database.host`, a key nothing reads --
-        // and that is the spelling charts emit for secret env vars.
-        if !opts.env_prefix.is_empty() {
-            figment = figment.merge(Env::prefixed(&format!("{}__", opts.env_prefix)).split("__"));
-            figment = figment.merge(Env::prefixed(&format!("{}_", opts.env_prefix)).split("__"));
+        // Both separators after the prefix are accepted: TEST__DATABASE__HOST,
+        // the spelling charts emit for secret env vars, reaches database.host.
+        // An empty value counts as unset, as it does in `load_typed`.
+        let mut env_text = EnvText::default();
+        if opts.env_prefix.is_empty() {
+            load::FileNote::NoEnvPrefix.log_or_hold();
+        } else {
+            let prefix = format!("{}_", opts.env_prefix);
+            let env = Env::raw()
+                .filter_map(move |key| {
+                    if !key.starts_with(&prefix) || !crate::env::non_empty_utf8(key.as_str()) {
+                        return None;
+                    }
+                    Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
+                })
+                .split("__");
+            figment = env_text.merge(figment, env);
         }
 
         // 1. CLI args would be merged by the application via merge_cli()
@@ -247,7 +374,15 @@ impl Config {
         Ok(Self {
             figment,
             env_prefix: opts.env_prefix,
+            app_env_default,
+            env_text,
         })
+    }
+
+    /// `ConfigOptions::app_env`, the app's own default app environment, when
+    /// it holds a value.
+    pub(crate) fn app_env_default(&self) -> Option<&str> {
+        self.app_env_default.as_deref()
     }
 
     /// Load `.env` files: `~/.env` (global defaults) then `project_dir/.env`
@@ -316,55 +451,56 @@ impl Config {
     /// 3. Container mount: `/config/{name}.yaml` (always checked)
     /// 4. User config: `~/.config/{app_name}/{name}.yaml` (when app_name set)
     /// 5. Extra paths from `ConfigOptions::config_paths`
-    fn find_config_files(
-        base_name: &str,
-        extra_paths: &[PathBuf],
-        app_name: Option<&str>,
-    ) -> Vec<PathBuf> {
+    ///
+    /// Locations 1 to 4 are the standard ones, searched only when
+    /// `search.standard` is set.
+    fn find_config_files(base_name: &str, search: &SearchPaths<'_>) -> Vec<PathBuf> {
         let mut files = Vec::new();
         let extensions = ["yaml", "yml"];
 
-        // 1. Current directory
-        for ext in &extensions {
-            let path = PathBuf::from(format!("{base_name}.{ext}"));
-            if path.exists() {
-                files.push(path);
-                break;
-            }
-        }
-
-        // 2. Project config subdirectory
-        for ext in &extensions {
-            let path = PathBuf::from(format!("config/{base_name}.{ext}"));
-            if path.exists() {
-                files.push(path);
-                break;
-            }
-        }
-
-        // 3. Container config mount (/config/)
-        let container_config = PathBuf::from("/config");
-        if container_config.is_dir() {
+        if search.standard {
+            // 1. Current directory
             for ext in &extensions {
-                let path = container_config.join(format!("{base_name}.{ext}"));
+                let path = PathBuf::from(format!("{base_name}.{ext}"));
                 if path.exists() {
                     files.push(path);
                     break;
                 }
             }
-        }
 
-        // 4. User config directory (~/.config/{app_name}/)
-        if let Some(name) = app_name
-            && let Some(config_dir) = dirs::config_dir()
-        {
-            let user_config = config_dir.join(name);
-            if user_config.is_dir() {
+            // 2. Project config subdirectory
+            for ext in &extensions {
+                let path = PathBuf::from(format!("config/{base_name}.{ext}"));
+                if path.exists() {
+                    files.push(path);
+                    break;
+                }
+            }
+
+            // 3. Container config mount (/config/)
+            let container_config = PathBuf::from("/config");
+            if container_config.is_dir() {
                 for ext in &extensions {
-                    let path = user_config.join(format!("{base_name}.{ext}"));
+                    let path = container_config.join(format!("{base_name}.{ext}"));
                     if path.exists() {
                         files.push(path);
                         break;
+                    }
+                }
+            }
+
+            // 4. User config directory (~/.config/{app_name}/)
+            if let Some(name) = search.app_name
+                && let Some(config_dir) = dirs::config_dir()
+            {
+                let user_config = config_dir.join(name);
+                if user_config.is_dir() {
+                    for ext in &extensions {
+                        let path = user_config.join(format!("{base_name}.{ext}"));
+                        if path.exists() {
+                            files.push(path);
+                            break;
+                        }
                     }
                 }
             }
@@ -374,7 +510,7 @@ impl Config {
         // (`--config` passes a file, which no base name can be joined onto).
         // A named file belongs to the settings layer only -- it is one document,
         // and it outranks defaults.yaml because the operator chose it.
-        for base in extra_paths {
+        for base in search.extra {
             if base.is_file() {
                 if base_name == "settings" {
                     files.push(base.clone());
@@ -402,28 +538,33 @@ impl Config {
         self
     }
 
+    /// Deserialise `T` at `key`, or the whole cascade.
+    fn extract<T: DeserializeOwned>(&self, key: Option<&str>) -> Result<T, figment::Error> {
+        self.env_text.extract(&self.figment, key)
+    }
+
     /// Get a string value.
     #[must_use]
     pub fn get_string(&self, key: &str) -> Option<String> {
-        self.figment.extract_inner::<String>(key).ok()
+        self.extract(Some(key)).ok()
     }
 
     /// Get an integer value.
     #[must_use]
     pub fn get_int(&self, key: &str) -> Option<i64> {
-        self.figment.extract_inner::<i64>(key).ok()
+        self.extract(Some(key)).ok()
     }
 
     /// Get a float value.
     #[must_use]
     pub fn get_float(&self, key: &str) -> Option<f64> {
-        self.figment.extract_inner::<f64>(key).ok()
+        self.extract(Some(key)).ok()
     }
 
     /// Get a boolean value.
     #[must_use]
     pub fn get_bool(&self, key: &str) -> Option<bool> {
-        self.figment.extract_inner::<bool>(key).ok()
+        self.extract(Some(key)).ok()
     }
 
     /// Get a duration value (parses strings like "30s", "5m", "1h").
@@ -436,7 +577,7 @@ impl Config {
     /// Get a list of strings.
     #[must_use]
     pub fn get_string_list(&self, key: &str) -> Option<Vec<String>> {
-        self.figment.extract_inner::<Vec<String>>(key).ok()
+        self.extract(Some(key)).ok()
     }
 
     /// Check if a key exists.
@@ -451,7 +592,7 @@ impl Config {
     ///
     /// Returns an error if deserialisation fails.
     pub fn unmarshal<T: DeserializeOwned>(&self) -> Result<T, ConfigError> {
-        self.figment.extract().map_err(ConfigError::ExtractError)
+        self.extract(None).map_err(ConfigError::ExtractError)
     }
 
     /// Deserialise a specific key into a typed struct.
@@ -460,9 +601,7 @@ impl Config {
     ///
     /// Returns an error if deserialisation fails.
     pub fn unmarshal_key<T: DeserializeOwned>(&self, key: &str) -> Result<T, ConfigError> {
-        self.figment
-            .extract_inner(key)
-            .map_err(ConfigError::ExtractError)
+        self.extract(Some(key)).map_err(ConfigError::ExtractError)
     }
 
     /// Deserialise a specific key and auto-register it in the config registry.
@@ -544,7 +683,16 @@ pub fn setup(opts: ConfigOptions) -> Result<(), ConfigError> {
     let config = Config::new(opts)?;
     CONFIG
         .set(config)
-        .map_err(|_| ConfigError::AlreadyInitialised)
+        .map_err(|_| ConfigError::AlreadyInitialised)?;
+    // Resolved once the cascade can name it, so a default posture is logged at load.
+    let _ = get_app_env();
+    Ok(())
+}
+
+/// The global configuration once [`setup`] has run, with no warning when it
+/// has not.
+pub(crate) fn loaded() -> Option<&'static Config> {
+    CONFIG.get()
 }
 
 /// Get the global configuration.
@@ -616,8 +764,10 @@ mod tests {
         assert!(opts.app_env.is_none());
         assert!(opts.app_name.is_none());
         assert_eq!(opts.config_paths, [] as [std::path::PathBuf; 0]);
+        assert!(opts.search_standard_paths);
         assert!(opts.load_dotenv);
         assert!(!opts.load_home_dotenv);
+        assert!(opts.managed.is_none());
     }
 
     #[test]
@@ -646,6 +796,82 @@ mod tests {
             })
             .unwrap();
             assert_eq!(config.get_string("host"), Some("testhost".to_string()));
+        });
+    }
+
+    /// `app_env` in the files, the managed policy or a prefixed variable picks
+    /// `settings.{env}.yaml` and names the environment, and the bare variables
+    /// win over it.
+    #[test]
+    fn app_env_picks_the_settings_file_below_the_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "app_env: staging\nmarker: base\n",
+        )
+        .unwrap();
+        for env in ["staging", "production"] {
+            std::fs::write(
+                dir.path().join(format!("settings.{env}.yaml")),
+                format!("marker: {env}\n"),
+            )
+            .unwrap();
+        }
+        let unset: [(&str, Option<&str>); 4] = [
+            ("APP_ENV", None),
+            ("ENVIRONMENT", None),
+            ("ENV", None),
+            ("APPENVTEST_APP_ENV", None),
+        ];
+        // (variable set, marker loaded and app_env the cascade gives)
+        let cases = [
+            (None, "staging", "staging"),
+            (Some(("APP_ENV", "production")), "production", "staging"),
+            (
+                Some(("APPENVTEST_APP_ENV", "production")),
+                "production",
+                "production",
+            ),
+            (Some(("ENV", "production")), "production", "staging"),
+        ];
+        for (var, marker, key) in cases {
+            let vars = unset.map(|(name, _)| {
+                (
+                    name,
+                    var.and_then(|(set, value)| (set == name).then_some(value)),
+                )
+            });
+            temp_env::with_vars(vars, || {
+                let config = Config::new(ConfigOptions {
+                    env_prefix: "APPENVTEST".into(),
+                    config_paths: vec![dir.path().to_path_buf()],
+                    search_standard_paths: false,
+                    load_dotenv: false,
+                    ..ConfigOptions::default()
+                })
+                .unwrap();
+                assert_eq!(
+                    config.get_string("marker").as_deref(),
+                    Some(marker),
+                    "{var:?}"
+                );
+                assert_eq!(
+                    config.get_string("app_env").as_deref(),
+                    Some(key),
+                    "{var:?}"
+                );
+            });
+        }
+        temp_env::with_vars(unset, || {
+            setup(ConfigOptions {
+                env_prefix: "APPENVTEST".into(),
+                config_paths: vec![dir.path().to_path_buf()],
+                search_standard_paths: false,
+                load_dotenv: false,
+                ..ConfigOptions::default()
+            })
+            .unwrap();
+            assert_eq!(get_app_env(), "staging", "the loaded cascade names it");
         });
     }
 
@@ -678,43 +904,98 @@ mod tests {
         );
     }
 
-    /// The nested env spelling must reach the key it names.
-    ///
-    /// `Env::prefixed` strips exactly `{prefix}_`, so `TEST__DATABASE__HOST`
-    /// resolved to `_database.host` -- a leading-underscore key nothing reads
-    /// and serde drops. That is the spelling the contract's secret groups use for
-    /// env vars, so Kafka SASL credentials, ClickHouse passwords and cloud
-    /// credentials all arrived at a key no app consults.
+    /// Both prefix spellings reach the key they name, and an empty value is
+    /// unset. `TEST__DATABASE__HOST` is the spelling the contract's secret
+    /// groups use, and it once landed at `_database.host`, a key nothing reads.
     #[test]
-    fn nested_env_spelling_reaches_the_key_it_names() {
-        temp_env::with_var("TEST__DATABASE__HOST", Some("nested-host"), || {
-            let config = Config::new(ConfigOptions {
-                env_prefix: "TEST".into(),
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(
-                config.get_string("database.host"),
-                Some("nested-host".to_string()),
-                "the double-underscore spelling did not reach database.host"
-            );
-        });
+    fn env_spellings_reach_their_key_and_empty_is_unset() {
+        for (var, value, expected) in [
+            ("TEST__DATABASE__HOST", "nested-host", Some("nested-host")),
+            ("TEST_DATABASE__HOST", "single-host", Some("single-host")),
+            ("TEST_DATABASE__HOST", "", None),
+            ("TEST__DATABASE__HOST", "", None),
+        ] {
+            temp_env::with_var(var, Some(value), || {
+                let config = Config::new(ConfigOptions {
+                    env_prefix: "TEST".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(
+                    config.get_string("database.host").as_deref(),
+                    expected,
+                    "{var}={value:?}"
+                );
+            });
+        }
     }
 
-    /// The single-underscore spelling keeps working.
+    /// An env var's text becomes the value the shared table gives it, which
+    /// scalo-py runs too.
     #[test]
-    fn single_underscore_nesting_still_reaches_its_key() {
-        temp_env::with_var("TEST_DATABASE__HOST", Some("single-host"), || {
+    fn env_text_takes_the_shared_typing_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/env_typing_parity.json"))
+                .unwrap();
+        for case in table["cases"].as_array().unwrap() {
+            let text = case["env"].as_str().unwrap();
+            temp_env::with_var("TYPING_VALUE", Some(text), || {
+                let config = Config::new(ConfigOptions {
+                    env_prefix: "TYPING".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                let value: serde_json::Value = config.unmarshal_key("value").unwrap();
+                assert_eq!(value, case["value"], "TYPING_VALUE={text:?}");
+            });
+        }
+    }
+
+    /// Every reader gives a field that refuses an env var's parsed value the
+    /// variable's text, at a leaf key, a section and the root. A value a
+    /// higher layer set is not replaced by the env text beneath it.
+    #[test]
+    fn every_reader_gives_a_string_field_the_env_text() {
+        #[derive(Debug, Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Kafka {
+            password: String,
+            port: u16,
+        }
+        #[derive(Debug, Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Root {
+            kafka: Kafka,
+        }
+
+        let vars = [
+            ("READTEST__KAFKA__PASSWORD", Some("0123")),
+            ("READTEST_KAFKA__PORT", Some("0123")),
+        ];
+        temp_env::with_vars(vars, || {
             let config = Config::new(ConfigOptions {
-                env_prefix: "TEST".into(),
+                env_prefix: "READTEST".into(),
+                search_standard_paths: false,
+                load_dotenv: false,
                 ..Default::default()
             })
             .unwrap();
+            assert_eq!(config.get_string("kafka.password").as_deref(), Some("0123"));
+            assert_eq!(config.get_int("kafka.port"), Some(123));
+            let kafka: Kafka = config.unmarshal_key("kafka").unwrap();
+            assert_eq!((kafka.password.as_str(), kafka.port), ("0123", 123));
+            let root: Root = config.unmarshal().unwrap();
             assert_eq!(
-                config.get_string("database.host"),
-                Some("single-host".to_string()),
-                "the single-underscore spelling stopped resolving"
+                (root.kafka.password.as_str(), root.kafka.port),
+                ("0123", 123)
             );
+
+            let cli = std::collections::BTreeMap::from([(
+                "kafka",
+                std::collections::BTreeMap::from([("password", 7)]),
+            )]);
+            let config = config.merge_cli(cli);
+            assert_eq!(config.get_string("kafka.password"), None, "a CLI number");
         });
     }
 

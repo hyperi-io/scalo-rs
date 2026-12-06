@@ -1,0 +1,16 @@
+=== dockerfile-labels ===
+LABEL io.scalo.contract.version="v1"
+LABEL io.scalo.contract.source-commit="0123456789abcdef0123456789abcdef01234567"
+LABEL io.scalo.contract.image-ref="ghcr.io/hyperi-io/dfe-loader:v2.7.3"
+=== yaml-annotations-indent-0 ===
+io.scalo.contract.version: "v1"
+io.scalo.contract.source-commit: "0123456789abcdef0123456789abcdef01234567"
+io.scalo.contract.image-ref: "ghcr.io/hyperi-io/dfe-loader:v2.7.3"
+=== yaml-annotations-indent-2 ===
+  io.scalo.contract.version: "v1"
+  io.scalo.contract.source-commit: "0123456789abcdef0123456789abcdef01234567"
+  io.scalo.contract.image-ref: "ghcr.io/hyperi-io/dfe-loader:v2.7.3"
+=== yaml-annotations-indent-4 ===
+    io.scalo.contract.version: "v1"
+    io.scalo.contract.source-commit: "0123456789abcdef0123456789abcdef01234567"
+    io.scalo.contract.image-ref: "ghcr.io/hyperi-io/dfe-loader:v2.7.3"

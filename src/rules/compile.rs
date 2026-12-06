@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use super::config::{MatchConfig, MatchOp, RuleConfig, RuleSetConfig, SetAction};
 use super::error::{RuleDiagnostic, RulesError};
-use super::field::FieldPath;
+use super::field::{FieldPath, Lookup};
 use super::usage::Usage;
 use super::{CompileOptions, MAX_TARGETS};
 use crate::strmatch::StrMatcher;
@@ -61,6 +61,80 @@ impl std::fmt::Debug for RuleSet {
 pub(crate) struct Target {
     pub(crate) field: FieldPath,
     pub(crate) rules: Range<usize>,
+    /// Its equals runs, in row order.
+    pub(crate) runs: Box<[EqualsRun]>,
+}
+
+/// The fewest consecutive `equals` rows on one field that get an index.
+const EQUALS_RUN_MIN: usize = 4;
+
+/// Consecutive rows of one target that each test one field `equals` a
+/// literal, answered with one read and one hash lookup.
+pub(crate) struct EqualsRun {
+    pub(crate) rules: Range<usize>,
+    pub(crate) field: FieldId,
+    /// The run's literals, each row's id its offset from `rules.start`,
+    /// compared as the rules engine reads a number.
+    index: grippo::json::LiteralIndex,
+}
+
+impl EqualsRun {
+    /// The offsets from `rules.start` of the rows whose literal matches
+    /// `found`, in row order.
+    pub(crate) fn rows(&self, found: &Lookup<'_>) -> &[usize] {
+        let value = match found {
+            Lookup::Number(text) => grippo::json::Scalar::Number(text),
+            Lookup::Text(text) => grippo::json::Scalar::String(text),
+            _ => return &[],
+        };
+        let mut rows: &[usize] = &[];
+        self.index.rows_with(0, value, |run| rows = run);
+        rows
+    }
+}
+
+/// The field and test of a row that is a bare `equals`.
+fn equals_leaf(rule: &CompiledRule) -> Option<(FieldId, &str, &str)> {
+    match &rule.condition {
+        Condition::Native(Matcher::Leaf {
+            field,
+            test: Test::Equals { text, number },
+            negate: false,
+        }) => Some((*field, text, number)),
+        _ => None,
+    }
+}
+
+/// Every run of at least [`EQUALS_RUN_MIN`] bare `equals` rows on one field
+/// within `rows`.
+fn equals_runs(rules: &[CompiledRule], rows: Range<usize>) -> Box<[EqualsRun]> {
+    let mut runs = Vec::new();
+    let mut start = rows.start;
+    while start < rows.end {
+        let Some((field, _, _)) = equals_leaf(&rules[start]) else {
+            start += 1;
+            continue;
+        };
+        let end = (start..rows.end)
+            .find(|&i| equals_leaf(&rules[i]).is_none_or(|(f, _, _)| f != field))
+            .unwrap_or(rows.end);
+        // The index answers by path position, so one fixed key stands for the field.
+        if end - start >= EQUALS_RUN_MIN
+            && let Ok(path) = grippo::path::Path::from_keys(["field"])
+        {
+            let literals = rules[start..end]
+                .iter()
+                .filter_map(equals_leaf)
+                .map(|(_, literal, _)| (path.clone(), literal, grippo::json::Compare::Number));
+            runs.push(EqualsRun {
+                rules: start..end,
+                field,
+                index: grippo::json::LiteralIndex::new(literals),
+            });
+        }
+        start = end;
+    }
+    runs.into()
 }
 
 pub(crate) struct FieldSlot {
@@ -79,6 +153,9 @@ pub(crate) struct CompiledRule {
 pub(crate) enum Condition {
     Always,
     Native(Matcher),
+    /// A `when` grippo lowers, read from the record's JSON.
+    Lowered(grippo::expr::Program),
+    /// A `when` grippo refuses, run on the CEL interpreter.
     Cel(cel::Program),
 }
 
@@ -95,12 +172,23 @@ pub(crate) enum Matcher {
 }
 
 pub(crate) enum Test {
-    Equals(Box<str>),
+    /// The literal as written for text, and as `serde_json` prints it for a
+    /// number when it is one.
+    Equals {
+        text: Box<str>,
+        number: Box<str>,
+    },
     StartsWith(Box<str>),
     EndsWith(Box<str>),
     Contains(Box<memchr::memmem::Finder<'static>>),
-    PrefixAndSuffix { prefix: Box<str>, suffix: Box<str> },
-    Length { min: usize, max: usize },
+    PrefixAndSuffix {
+        prefix: Box<str>,
+        suffix: Box<str>,
+    },
+    Length {
+        min: usize,
+        max: usize,
+    },
     Exists,
     Regex(Box<StrMatcher>),
 }
@@ -295,7 +383,11 @@ impl<'o> Builder<'o> {
         let targets: Box<[Target]> = targets
             .into_iter()
             .zip(ranges)
-            .map(|(field, rules)| Target { field, rules })
+            .map(|(field, rules)| Target {
+                field,
+                runs: equals_runs(&compiled, rules.clone()),
+                rules,
+            })
             .collect();
         let ids: Vec<&str> = compiled.iter().map(|r| &*r.id).collect();
         let usage = Usage::new(&config.name, &ids);
@@ -490,6 +582,12 @@ impl<'o> Builder<'o> {
     }
 
     fn when(&mut self, id: &str, at: &str, when: &str) -> Option<Condition> {
+        let mut lowering = grippo::expr::Options::default();
+        lowering.allow_regex = self.options.profile.allow_regex;
+        lowering.missing_parent_false = true;
+        if let Ok(program) = grippo::expr::Program::compile_with(when, &lowering) {
+            return Some(Condition::Lowered(program));
+        }
         match crate::expression::evaluator::compile_diagnosed(when, &self.options.profile) {
             Ok(program) => {
                 self.needs_cel = true;
@@ -582,7 +680,10 @@ impl<'o> Builder<'o> {
         }
         let value = || m.value.as_deref().map(Box::<str>::from);
         let test = match op {
-            MatchOp::Equals => value().map(Test::Equals),
+            MatchOp::Equals => value().map(|text| Test::Equals {
+                number: super::field::normalised_number(std::borrow::Cow::Borrowed(&*text)).into(),
+                text,
+            }),
             MatchOp::StartsWith => value().map(Test::StartsWith),
             MatchOp::EndsWith => value().map(Test::EndsWith),
             MatchOp::Contains => m.value.as_deref().map(|needle| {

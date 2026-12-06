@@ -1,6 +1,6 @@
 # scalo
 
-The runtime layer for Rust data-plane services: config, logging, metrics, health, backpressure and transports.
+scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
 
 It all comes wired together, secrets included. Pick the features you need, and each one plugs into the same config and the same metrics.
 
@@ -9,7 +9,7 @@ It is built for the hot path. For APIs, orchestrators and integration glue there
 ## What it gives you
 
 - A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
-- Structured logs, JSON in a container and readable text at a terminal. Passwords, tokens, keys, URL passwords and named personal-data fields are written as `[REDACTED]`.
+- Structured logs, JSON in a container and readable text at a terminal. Passwords, tokens, keys, URL passwords, gitleaks-detected secrets and named personal-data fields are written as a redaction token such as `[CREDENTIAL_FIELD_REDACTED]`.
 - Prometheus and OpenTelemetry metrics with the `metrics` feature, with `/livez` and `/readyz` served on the same listener as `/metrics`.
 - `MemoryGuard`, which reads the cgroup memory limit and tells the hot path when to stop taking work, so a service sheds load before the kernel OOM-kills it.
 - Transports for Kafka, gRPC, HTTP, files, pipes and in-memory, behind one sender and receiver interface.

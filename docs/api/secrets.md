@@ -62,6 +62,8 @@ syntax instead of each hand-rolling its own env/vault lookup:
 | `env:VAR` | the environment variable `VAR` (hard error if unset) |
 | anything else | the literal string |
 
+Every `aws:` lookup in a process shares one AWS client for each region and endpoint pair, so the SDK config loads once rather than once per spec. Every `vault:` lookup against one OpenBao connection shares one logged-in client. A rotated `~/.vault-token` is read by the next lookup and gets a client of its own, and an AppRole or Kubernetes token that expires is replaced by a fresh login. Neither caches the value it reads.
+
 ```rust
 use scalo::secrets::resolve;
 
@@ -79,9 +81,9 @@ feature is off.
 
 ## Caching
 
-`get()` serves a cached value until `ttl_secs` passes, then goes back to the backend. If the backend fails, `get()` serves the expired value for up to `stale_grace_secs` more before returning the error. The disk tier is written only with an `encryption_key`, or with `allow_plaintext_disk_cache` outside production. Without either the cache is memory-only. `SecretsManager` reads and writes the disk tier on tokio's blocking pool with no cache lock held, so a slow cache volume stalls only the lookup waiting on it.
+`get()` serves a cached value until `ttl_secs` passes, then goes back to the backend. If the backend fails, `get()` serves the expired value for up to `stale_grace_secs` more before returning the error, unless the failure is authoritative, which drops the cached value. The disk tier is written only with an `encryption_key`, or with `allow_plaintext_disk_cache` outside production. Without either the cache is memory-only. `SecretsManager` reads and writes the disk tier on tokio's blocking pool with no cache lock held, so a slow cache volume stalls only the lookup waiting on it. An entry is keyed on the source's name and a digest of what it reads: the file's absolute path, or the OpenBao address, namespace, path and key, or the AWS region, endpoint, secret id and key. Two apps sharing a cache directory with a same-named source that points elsewhere never read each other's entry.
 
-`refresh_all()` re-fetches every source in `secrets.sources` from its backend, fresh entries included, and replaces the cached values, so the next `get()` returns them. A source that fails is named in the returned `SecretsError::RefreshFailed` and keeps its cached value, and the other sources still refresh. Unlike `get()`, `refresh_all()` never answers a failed source from the stale cache. Paths read with `get_file()` are not refreshed. Fetches of one source run one at a time across `get()` and `refresh_all()`, so the cache ends on the value read last, and a `get()` that waited returns what the fetch before it cached. `clear_cache()` drops the cache without re-fetching.
+`refresh_all()` re-fetches every source in `secrets.sources` from its backend, fresh entries included, and replaces the cached values, so the next `get()` returns them. A source that fails is named in the returned `SecretsError::RefreshFailed` and keeps its cached value, unless the failure is authoritative, which drops it. The other sources still refresh. Unlike `get()`, `refresh_all()` never answers a failed source from the stale cache. Paths read with `get_file()` are not refreshed. Fetches of one source run one at a time across `get()` and `refresh_all()`, so the cache ends on the value read last, and a `get()` that waited returns what the fetch before it cached. `clear_cache()` drops the cache without re-fetching.
 
 `spawn_refresh(shutdown)` runs `refresh_all()` in the background until the `CancellationToken` fires. Each wait is `refresh_interval_secs` plus up to `refresh_jitter_secs`, drawn afresh every time so replicas do not refresh in step, and the first refresh comes after one wait. A failed source is logged and the next refresh runs on schedule. It starts nothing and returns `None` when the interval is `0`, caching is off, or `sources` is empty. `mgr` is an `Arc<SecretsManager>`, and the handle it returns ends once the token fires.
 
@@ -186,14 +188,14 @@ secrets:
   openbao:                    # needs the secrets-vault feature
     address: https://openbao.example.com:8200
     auth:
-      method: kubernetes      # token | app_role | kubernetes
+      method: kubernetes      # token | approle | kubernetes
       role: myapp
     ca_cert: /etc/ssl/openbao-ca.pem
   aws:                        # needs the secrets-aws feature
     region: ap-southeast-2
   sources:
     db_password:
-      provider: open_bao
+      provider: openbao
       path: secret/data/myapp/db
       key: password
     tls_key:
@@ -210,7 +212,7 @@ Each entry under `sources` is a name `get()` takes, routed to one backend:
 | `provider` | Fields | Feature |
 | ---------- | ------ | ------- |
 | `file` | `path` | `secrets` |
-| `open_bao` | `path` as `<mount>/<path>` (the KV v2 `data` segment optional), `key` | `secrets-vault` |
+| `openbao` (or `open_bao`) | `path` as `<mount>/<path>` (the KV v2 `data` segment optional), `key` | `secrets-vault` |
 | `aws` | `secret_id`, plus an optional `key` that picks one key out of a JSON secret | `secrets-aws` |
 
 A source whose backend's feature is off fails with `SecretsError::ProviderNotConfigured`.
@@ -235,7 +237,7 @@ A source whose backend's feature is off fails with `SecretsError::ProviderNotCon
 | `method` | Fields |
 | -------- | ------ |
 | `token` | `token` |
-| `app_role` | `role_id`, `secret_id`, `mount` (default `approle`) |
+| `approle` (or `app_role`) | `role_id`, `secret_id`, `mount` (default `approle`) |
 | `kubernetes` | `role`, `token_path` (default the pod's service account token), `mount` (default `kubernetes`) |
 
 `aws` takes `region` and `endpoint_url`, both optional. An unset region is left to the AWS SDK's own resolution chain.
@@ -262,6 +264,7 @@ A source whose backend's feature is off fails with `SecretsError::ProviderNotCon
 | `resolve(spec) -> String` | Resolve a `vault:<mount>/<path>:<key>`, `bao:`, `openbao:`, `file:`, `aws:`, `env:` or literal credential spec |
 | `resolve_optional(Option<spec>) -> Option<String>` | As `resolve`, but `None`/empty in -> `None` out |
 | `CredentialError` | Failure modes for `resolve` / `resolve_optional` |
+| `SecretsError::is_authoritative()` | True for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused, so no cached copy is served. OpenBao: a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token, served stale. AWS: `ResourceNotFoundException`, `AccessDeniedException`, or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../tests/fixtures/secrets_stale_parity.json) |
 
 ---
 

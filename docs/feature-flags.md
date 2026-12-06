@@ -15,6 +15,10 @@ What a feature does is in the subsystem doc each row links. This page says which
 scalo = "<version>"   # default features: config, logger
 ```
 
+To build against an unreleased commit, depend on it by git and `rev`, with the same `default-features` and `features`: `scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "<sha>" }`. A `[patch.crates-io]` entry does not apply: the repository's `Cargo.toml` says `0.0.0`, and the release stamps the real version, so Cargo reports the patch as unused.
+
+Every feature builds on Linux, macOS and Windows, given the C libraries the native ones need ([deployment/native-deps.md](deployment/native-deps.md)). Linux is the core platform. [platforms.md](platforms.md) lists what behaves differently off it: the memory guard's usage source, shutdown signals, SIGHUP reload, spool directory flushes, container metrics and default paths.
+
 That's it. The default set covers:
 
 - 7-layer config cascade, with YAML parsed through `scalo::yaml`
@@ -57,7 +61,7 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 | Feature | Adds |
 | --------- | ------ |
 | `worker-pool` | `AdaptiveWorkerPool` (rayon + tokio) with pressure-based scaling |
-| `worker-batch` | Above + `BatchEngine` (SIMD JSON via `sonic-rs`, field interning via `dashmap`) and the `parse_guard` JSON depth pre-check (`wide`) |
+| `worker-batch` | Above + `BatchEngine` (SIMD JSON via `sonic-rs`, field interning via `dashmap`) and the `parse_guard` JSON depth pre-check (grippo `json-depth`) |
 | `worker` | Alias for `worker-batch` -- back-compat |
 
 ### CLI
@@ -67,18 +71,21 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 | `cli` | `clap`-based `CommonArgs`, `StandardCommand`, `VersionInfo`, output helpers |
 | `cli-service` | Above + `ServiceApp` trait, `run_app`, `ServiceRuntime` (pulls `health + metrics + memory + scaling + shutdown + governor + lifecycle`). `health` is what lets a transport, a circuit or a paused gate fail `/readyz`. No transport comes with it: add the `transport-*` backends, and `sink-stack` for `outbound_sink_stack`. The worker pool is opt-in: add `worker-pool`, or `worker-batch` for the pool plus `BatchEngine` |
 | `lifecycle` | Idle-until-configured gate (`WorkState`, `IdleGate`, `pipeline_idle`) -- folded into `cli-service` |
+| `bench-memory` | Above + the `bench-memory` subcommand and `ServiceApp::bench_pipeline`, which measure the contract's `memory` block (pulls `deployment` and `transport-memory`). See [deployment/contract.md](deployment/contract.md#memory) |
 | `top` | Above + `ratatui` TUI metrics dashboard |
 
 ### Transport
 
 | Feature | Adds |
 | --------- | ------ |
-| `transport` | Base trait architecture, factory, `AnySender`, and the `parse_guard` JSON depth pre-check (`wide`) |
+| `transport` | Base trait architecture, factory, `AnySender`, and the `parse_guard` JSON depth pre-check (grippo `json-depth`) |
 | `transport-trace` | Above + W3C traceparent propagation (pulls `opentelemetry`) |
-| `transport-memory` / `-kafka` / `-grpc` / `-file` / `-pipe` / `-http` | Individual backends -- each pulls its deps and no others |
+| `transport-memory` / `-kafka` / `-grpc` / `-file` / `-pipe` / `-http` | Individual backends -- each pulls its deps and no others. `-grpc` and `-http` pull `tls` for their client TLS |
 | `transport-kafka-config` | `transport::kafka`'s config and token types with no client: `KafkaConfig` and `validate`, the provider presets, `KafkaToken`, `PartitionLease` and the profile constants. Builds and links no librdkafka. `transport-kafka` includes it |
 | `transport-grpc-vector-compat` | Vector.dev wire-compat for a transform consumer |
-| `transport-all` | All six backends |
+| `transport-syslog` | Syslog sent over TCP, TLS, UDP and RELP, and received over TCP, TLS and UDP ([transport/syslog.md](transport/syslog.md)). Pulls `tls`, `jiff`, `sysinfo`, `tokio-util`, `concurrency`, `socket2`, `quinn-udp`, `ipnet` and `ipnet-trie` |
+| `transport-otlp` | OTLP log records and metrics to a collector over gRPC or HTTP/protobuf, send only ([transport/otlp.md](transport/otlp.md)). Pulls `tls`, `reqwest`, `tonic`, `opentelemetry-proto` and `opentelemetry-resource-detectors`, and needs no `protoc` |
+| `transport-all` | All seven backends |
 
 Pick backends explicitly. `transport-all` is a convenience for tests. In
 production apps list what you use.
@@ -87,7 +94,7 @@ production apps list what you use.
 
 | Feature | Adds |
 | --------- | ------ |
-| `dlq` | File backend (always available), and the `parse_guard` depth check (`wide`) that keeps a deep original out of `_json` |
+| `dlq` | File backend (always available), and the `parse_guard` depth check (grippo `json-depth`) that keeps a deep original out of `_json` |
 | `dlq-kafka` | Above + Kafka backend (pulls `transport-kafka`) |
 | `dlq-http` | Above + HTTP backend (pulls `reqwest`) |
 
@@ -104,8 +111,8 @@ production apps list what you use.
 
 | Feature | Adds |
 | --------- | ------ |
-| `otel` | Umbrella -- SDK, OTLP exporter |
-| `otel-metrics` | Above + bridge `metrics` crate -> OTLP, with `dashmap` holding one handle per metric key |
+| `otel` | Umbrella -- SDK, OTLP exporter, and `opentelemetry-resource-detectors` for the host attributes. With `tls` too, an export to an `https://` collector runs on scalo's client TLS. Without it an `https://` endpoint or a `tls` section is refused |
+| `otel-metrics` | Above + bridge `metrics` crate -> OTLP, with `dashmap` holding one handle per metric key, and `concurrency` for the gauge refresh push runs without a server |
 | `otel-tracing` | Above + bridge `tracing` crate -> OTLP (closes the W3C distributed-tracing chain when paired with `transport-trace`) |
 
 For full distributed tracing through Kafka/gRPC, enable
@@ -127,10 +134,18 @@ For full distributed tracing through Kafka/gRPC, enable
 | Feature | Adds |
 | --------- | ------ |
 | `yaml` | `scalo::yaml`: parse and emit YAML with scalo's rules, budgets, located errors and unknown-key reports -- pulls `serde-saphyr` (safe Rust, no libyaml), `serde_ignored` and `serde_json`. On with `config`, `directory-config` and `deployment`. See [core-pillars/config.md](core-pillars/config.md#yaml-parsing-rules) |
+| `compression` | The zstd, LZ4 and gzip engines behind `scalo::compression` (`Compressor`, `CompressorPool`, `Encoder`, `Decoder`), and tonic's gzip and zstd -- pulls `zstd`, `lz4_flex` and `flate2`. The config types are compiled without it. `spool`, `tiered-sink`, `io` and `transport-http` pull it. `transport-grpc` and `transport-otlp` turn on tonic's gzip alone, `transport-otlp` adds `flate2`, and `geoip-download` takes `flate2`, so none of them compiles LZ4 or zstd. gRPC zstd needs `compression`. See [compression.md](compression.md) |
+| `compression-snappy` | Above + the snappy engine (`snap`), which the tiered sink's `snappy` codec needs. Kafka's snappy is librdkafka's and needs neither |
 | `geoip-download` | MMDB database provisioning -- pulls `http` (the shared `HttpClient`), plus `flate2` and `tar` for the provider archive formats. Files onto disk only, no lookup engine. Each download is capped by `auto_download.max_database_bytes` and read as an MMDB before it replaces the local copy. See [api/geoip-download.md](api/geoip-download.md) |
 | `auth` | Credential acquisition and placement -- pulls `http` (an exchange is an `HttpClient` call, a placement its signing hook), `arc-swap` for the held credential, and reqwest's `form` and `query` encoders. No signing scheme and no crypto dependency. See [api/auth.md](api/auth.md) |
-| `tls` | `scalo::tls`: client TLS trust (`TlsTrust`, native + webpki + extra PEM roots) and `build_client_config`, and server TLS (`ServerTls`) whose certificate reloads from a file or secret, with a handshake helper for any listener. Built with an explicit aws-lc-rs provider -- pulls `rustls` (aws-lc-rs provider only), `rustls-native-certs`, `rustls-pki-types`, `webpki-roots`, `tokio-rustls`, `arc-swap` and `tokio`. A `*_secret` source needs `secrets` too. With `http-server` it adds `TlsListener` and TLS on `HttpServer`. See [api/tls.md](api/tls.md). Installs no process default. `install_default_provider()` is for an app's `main`, see [runtime/service-runtime.md](runtime/service-runtime.md#tls-servers-install-the-rustls-crypto-provider-in-main) |
-| `rules` | Ordered first-match rules that set target fields: native tests or CEL Fast conditions, literal / copy / lookup values, a per-call clamp, hit counters -- pulls `expression` (CEL), `strmatch` (the `regex` test), and `sonic-rs` with the `parse_guard` depth check (`wide`) for reading JSON bytes. With `config-reload` it adds the reload helper. See [pipeline/rules.md](pipeline/rules.md) |
+| `strmatch` | `scalo::strmatch`, grippo's regex-shaped matcher re-exported: each pattern runs on the cheapest correct engine (byte op, `memmem`, `aho-corasick`, then the regex engine). Pulls `grippo` with its `strmatch` feature, which brings `regex-syntax`, `regex-automata`, `aho-corasick` and `memchr`. Its fall-through WARN needs `logger`, which turns on grippo's `tracing`, and its counter needs `metrics`. See [pipeline/strmatch.md](pipeline/strmatch.md) |
+| `parse` | Above + `scalo::parse`, grippo's layered parse driver re-exported, with `from_cascade()` for the `parse` key and `PARSERS`, a registry of parser constructors that `ParsePlan::compile` resolves names through. Pulls grippo's `parse` feature and `serde_json`. No stock format parser comes with it: `parse-stock` adds them. `config-schema` turns on grippo's `schemars`, which builds grippo's parse config types whenever `strmatch` is on. See [pipeline/parse.md](pipeline/parse.md) |
+| `parse-stock` | Above + grippo's stock parsers (cef, cri, gelf, kv, leef, ndjson, syslog, xml), which `parse::register_stock()` puts in `PARSERS` |
+| `logger-phone` | `logger` + phone numbers masked by value in log lines, through grippo's `scrub-phone`. Its `rlibphonenumber` crate needs `protoc` at build time, so it is not in `logger` or `full` |
+| `grippo` | `scalo::grippo`, the whole grippo crate re-exported, so an app reaches grippo through its scalo pin. See [pipeline/grippo.md](pipeline/grippo.md) |
+| `grippo-<name>` | Above + grippo's feature of that name: `json-paths`, `json-keys`, `record`, `expr`, `time`, `time-tz`, `convert`, `uri`, `domain`, `ua`, `xml`, `parse-grok`, `framing`, `strmatch-backtracking`, `parse-backtracking`, `parse-syslog`, `scrub`, `scrub-json`, `decode-text`. The modules each adds are in [pipeline/grippo.md](pipeline/grippo.md) |
+| `rules` | Ordered first-match rules that set target fields: native tests or [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast conditions, literal / copy / lookup values, a per-call clamp, hit counters -- pulls `expression` (CEL), `strmatch` (the `regex` test), and `sonic-rs` with the `parse_guard` depth check (grippo `json-depth`) for reading JSON bytes. With `config-reload` it adds the reload helper. See [pipeline/rules.md](pipeline/rules.md) |
+| `tls` | `scalo::tls`: client TLS (`ClientTls` with a profile, a `native`, `platform` or `bundle` trust choice, CA files, a mutual-TLS identity and key pins, built by `build_client_tls`), and server TLS (`ServerTls`) whose certificate reloads from a file or secret, with a handshake helper for any listener. Both read the profiles in [tls-profiles.md](tls-profiles.md). The config sections are in `scalo::tls_config`, which `http-server` and `transport-kafka-config` build without rustls. Built with an explicit aws-lc-rs provider -- pulls `rustls` (aws-lc-rs provider only), `rustls-native-certs`, `rustls-platform-verifier`, `rustls-pki-types`, `tokio-rustls`, `arc-swap` and `tokio`. A `*_secret` source needs `secrets` too. With `http-server` it adds `TlsListener` and TLS on `HttpServer`. See [api/tls.md](api/tls.md). Installs no process default. `install_default_provider()` is for an app's `main`, see [runtime/service-runtime.md](runtime/service-runtime.md#tls-servers-install-the-rustls-crypto-provider-in-main) |
 
 ---
 
@@ -152,10 +167,10 @@ Some features pull in `*-sys` crates that link C libraries. The hyperi-ci releas
 
 | Feature | `-sys` crate | Build package | Runtime package |
 | --------- | -------------- | --------------- | ----------------- |
-| `transport-kafka` | `rdkafka-sys` | release: hyperi-ci's static librdkafka and OpenSSL prefix. dev: `librdkafka-dev`, no older than the librdkafka in the resolved `rdkafka-sys` version's `+` suffix. macOS: `cmake` (bundled source) | -- (statically linked) |
+| `transport-kafka` | `rdkafka-sys` (and `rustls-native-certs`, pure Rust, to read the OS store for `trust: native` beside CA files) | release: hyperi-ci's static librdkafka and OpenSSL prefix. dev: `librdkafka-dev`, no older than the librdkafka in the resolved `rdkafka-sys` version's `+` suffix. macOS: `cmake` (bundled source) | -- (statically linked) |
 | `transport-kafka-config` | -- | -- | -- |
 | `directory-config-git` | `libgit2-sys`, `libz-sys` | `libgit2-dev`, `zlib1g-dev` | `libgit2-1.9` (release-specific) |
-| `spool` / `tiered-sink` | `zstd-sys` | -- (bundled source) | -- (statically linked) |
+| `spool` / `compression` | `zstd-sys` | -- (bundled source) | -- (statically linked) |
 | `secrets-aws` | `aws-lc-sys` | -- (compiled from source) | -- (statically linked) |
 
 The libgit2 package name has the library version in it, so it differs per base release - the value above is for the default base. The build variables, the full table and the `NativeDepsContract` that wires this into generated artefacts are in [deployment/native-deps.md](deployment/native-deps.md).
@@ -183,11 +198,15 @@ These are left out of `full` because they are diagnostic, smoke-test or specialt
 | `deployment-smoke` | Runs `docker build` + `docker run` on the generated Dockerfile as part of tests. Needs a Docker daemon |
 | `deployment-test-support` | Test helpers for consumer suites: tool probes, kind clusters, `assert_peak_memory` (a test's peak resident set fails over the contract's memory limit and warns over its request, read from `ResourcesContract`, so no test hard-codes a budget). `assert_peak_memory_of` judges a peak the caller measured, for a child process. With `transport` + `worker-batch` the delivery conformance harness ([deployment/conformance.md](deployment/conformance.md)). On Unix, `test_support::shared_service`: one container per backing service per test run, which the first nextest process creates and every other joins by name, removed by a watcher once the run's nextest process exits. Ports bind the daemon host's loopback, an ssh daemon gets an `ssh -L` tunnel per port, and a remote `tcp://` daemon is refused without `HYPERI_TEST_DOCKER_BIND`. Containers are named under `HYPERI_TEST_CONTAINER_PREFIX` (else `<repo>-test`) and labelled with their owner's host, PID namespace, pid and start time, so a create sweeps a dead owner's containers, and another host's only once their 4 h lease lapses. `start_alone` starts one a test holds by itself, `container_name` and `test_name!` name it, and `lookup` and `pets_allowed` read the `HYPERI_TEST_*` settings from the environment, the project `.env` and the file `HYPERI_TEST_ENV_FILE` names. Pulls `dotenvy` and `tempfile` |
 | `worker-msgpack` | MsgPack payload decoding in the `BatchEngine` parse stage (`rmpv`) |
+| `wasm` | `scalo::wasm`: WebAssembly component plugins on wasmtime 48 LTS, under CPU, memory, table, stack and import caps, loaded only when a trusted signer signed them. Pulls `wasmtime` with Cranelift, `wasmtime-wasi`, `sigstore-verify`, `sha2`, `arc-swap` and `metrics-core`. Out of `full` because it adds a compiler to the build. See [api/wasm.md](api/wasm.md) |
+| `wasm-test-support` | `wasm` plus `wat`, so tests can write guests as WAT. Never in a shipping build |
+| `wasm-oci` | `wasm` plus `scalo::wasm::oci`, which pulls a plugin's `.wasm` and signature layers from an OCI registry over HTTPS. Pulls `oci-client` and its reqwest TLS stack on the aws-lc-rs provider. Out of `full`, and nothing calls the pull by default. See [api/wasm.md](api/wasm.md#pulling-from-a-registry) |
 | `top` | The `ratatui` TUI metrics dashboard. Pulls `cli-service` |
 | `dangerous-diagnostics` | `dump_effective_unredacted()`, the effective config with no redaction, for one-off operator debugging. Off in every shipping build |
-| `transport-kafka-test-support` | Kafka fixtures for a consumer's tests, Unix only, in `scalo::transport::kafka::test_support`. It holds `KAFKA_IMAGE` (the one pinned `apache/kafka` image, as `image:tag@digest`), `kafka_tag()` for `testcontainers-modules`, `require_docker()` (skip without Docker locally, fail when `CI` is set), `shared_kafka(suite)`, the run's one PLAINTEXT broker through `shared_service`, `kafka_spec(host_port)` for a broker a test holds alone, and `TlsBroker`, a single-node broker with TLS, mTLS and SASL_SSL SCRAM-SHA-512 listeners and the certificates for them, driven through the docker CLI and named for the suite. Enable it on a dev-dependency. It pulls `transport-kafka`, `deployment-test-support`, `tempfile` and tokio's `process`, and needs a Docker daemon when the tests run |
+| `transport-kafka-test-support` | Kafka fixtures for a consumer's tests, Unix only, in `scalo::transport::kafka::test_support`. It holds `KAFKA_IMAGE` (the one pinned `apache/kafka` image, as `image:tag@digest`), `kafka_tag()` for `testcontainers-modules`, `require_docker()` (skip without Docker locally, fail when `CI` is set), `shared_kafka(suite)`, the run's one PLAINTEXT broker through `shared_service`, `kafka_spec(host_port)` for a broker a test holds alone, and `TlsBroker`, a single-node broker with TLS, mTLS, SASL_SSL SCRAM-SHA-512, TLS 1.2-only and TLS 1.3-only listeners and the certificates for them, driven through the docker CLI and named for the suite. Enable it on a dev-dependency. It pulls `transport-kafka`, `deployment-test-support`, `tempfile` and tokio's `process`, and needs a Docker daemon when the tests run |
+| `transport-proxy-test-support` | A real Squid for proxy tests, Unix only, in `scalo::transport::proxy::squid`. `Squid::shared()` is the run's one container through `shared_service`, with a URL for a proxy that opens any tunnel, one that opens port 443 only (403), one that wants credentials (407) and the same with the right ones. `TARGET_HOST` resolves only inside Squid, to the machine running the tests, and `password()` is the run's random proxy password. The Docker daemon has to run on that machine. It pulls `transport-proxy`, `deployment-test-support` and `uuid` |
 | `transport-test-support` | Send-path fixtures in `scalo::transport::test_support`. `shaped::ShapedSender` is a `TransportSender` whose call latency, per-record and per-KiB cost, confirmation window, all-or-nothing or per-record outcome, byte-capped queue, calls-in-flight cap and faults (slow, down, refuse a record, stall) are set by `ShapedConfig`, on tokio's clock so a paused-time test runs it in virtual time. `kafka_like()` and `grpc_like()` are the two presets, and `PRESETS_CALIBRATED` says whether their numbers came from the real transports. `delivery` holds the `DeliveryApproach` trait, its registry by name, and the memory-guard lease every approach takes for a batch. The `delivery_path` bench and `tests/delivery_invariants.rs` run on it. Pulls `transport`, `memory` and `futures-util` |
-| `testcontainers` | Builds scalo's real-broker tests, and with `secrets-vault` its OpenBao tests, which need a Docker daemon. Implies `transport-kafka-test-support`, which holds the image pin. They run on the run's shared broker and shared OpenBao, except a test that stops or pauses its broker, which holds one alone. nextest runs at most three of those at once, the `own-broker` test group in `.config/nextest.toml`. [tests/TESTING.md](../tests/TESTING.md) says which tests are core and which full |
+| `testcontainers` | Builds scalo's real-broker tests, and with `secrets-vault` its OpenBao tests, which need a Docker daemon. Implies `transport-kafka-test-support`, which holds the image pin, and `transport-proxy-test-support`. They run on the run's shared broker and shared OpenBao, except a test that stops or pauses its broker, which holds one alone. nextest runs at most three of those at once, the `own-broker` test group in `.config/nextest.toml`. [tests/TESTING.md](../tests/TESTING.md) says which tests are core and which full |
 
 ---
 
@@ -205,13 +224,15 @@ A handful of dependencies aren't visible from the feature name alone:
   `config-schema` does the same through schemars.
 - `worker-batch` pulls `worker-pool` and `metrics`. `BatchEngine` is
   metric-aware.
-- `parse_guard` -- `json_depth_within` and `MAX_PARSE_DEPTH`, the nesting-depth check to run before parsing untrusted JSON -- compiles with `transport`, `worker-batch`, `rules` or `dlq`, and each pulls `wide` for its SIMD byte compares. There is no feature for the guard alone.
+- `parse_guard` -- `json_depth_within` and `MAX_PARSE_DEPTH`, the nesting-depth check to run before parsing untrusted JSON -- compiles with `transport`, `worker-batch`, `rules` or `dlq`, and each pulls the internal `json-depth` feature, grippo's scan.
 - `rules` pulls `strmatch`, so its regex crates come along even when no row uses the `regex` test, and `expression`, so `cel` comes too.
-- `tiered-sink` pulls `tokio`, `tokio-util` (its shutdown token) and the spill cache's crates (`yaque`, `zstd`), not the `spool` feature: `TieredSink` keeps a separate cache, and the standalone `Spool` type needs `spool`.
-- `spool` pulls `tokio`: `Spool::open` opens the queue on tokio's blocking
+- `tiered-sink` pulls `tokio`, `tokio-util` (its shutdown token), `compression` for its spill codec, `libc` for `disk_aware`'s `statvfs` and `windows` for `GetDiskFreeSpaceExW` on Windows, and the spill cache's crates (`futures-util`, `semver`, `parking_lot`), not the `spool` feature. Its `snappy` codec needs `compression-snappy` as well: `TieredSink` keeps a separate cache, and the standalone `Spool` type needs `spool`.
+- `spool` and `tiered-sink` both compile `src/yaque`, the queue derived from yaque 0.6.6. It pulls `futures-util` for the in-process wake, `parking_lot` and `tracing`. No file watcher and no process table: the OS holds the queue's locks.
+- `spool` pulls `compression` for its zstd codec, `concurrency` for its timed sync, `semver`, which checks a queue's version file, and `tokio`: `Spool::open` opens the queue on tokio's blocking
   pool, so it needs a tokio runtime.
+- With `memory`, `Spool::with_memory_guard` and `TieredSink::with_memory_guard` reserve each record before the read that loads it.
 - `dlq` needs `concurrency` (for the `BackgroundSink` actor that
-  drains queued entries).
+  drains queued entries). `metrics`, `worker-pool`, `tiered-sink` and `transport-kafka` pull it for their `PeriodicWorker` timers, and it adds no crate any of them lacked.
 
 Across the service stack:
 

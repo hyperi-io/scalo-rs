@@ -73,15 +73,15 @@ use scalo::deployment::{
 
 fn test_contract() -> DeploymentContract {
     DeploymentContract {
-        app_name: "hyperi-contract-test".into(),
-        binary_name: "hyperi-contract-test".into(),
+        app_name: "contract-test".into(),
+        binary_name: "contract-test".into(),
         description: "Throwaway test app for scalo contract e2e".into(),
         metrics_port: 9090,
         health: HealthContract::default(),
         env_prefix: "HCT".into(),
         metric_prefix: "hct".into(),
         config_mount_path: "/etc/hct/config.yaml".into(),
-        image_registry: "ghcr.io/hyperi-io".into(),
+        image_registry: "registry.example.com/team".into(),
         extra_ports: vec![],
         unbound_listen_paths: vec![],
         entrypoint_args: vec![],
@@ -100,6 +100,8 @@ fn test_contract() -> DeploymentContract {
         singleton: false,
         service_account: scalo::deployment::ServiceAccount::Own,
         hot_paths: vec![],
+        openssl_conf: scalo::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+        memory: None,
         keda: None,
         default_config: None,
         depends_on: vec![],
@@ -109,7 +111,7 @@ fn test_contract() -> DeploymentContract {
 fn test_identity() -> ContractIdentity {
     ContractIdentity::new(
         "0123456789abcdef0123456789abcdef01234567",
-        "ghcr.io/hyperi-io/hyperi-contract-test:test",
+        "registry.example.com/team/contract-test:test",
     )
     .expect("fixture identity must validate")
 }
@@ -125,10 +127,10 @@ fn write_mock_binary(build_ctx: &Path, binary_name: &str) -> std::io::Result<()>
           # Mock binary for scalo contract-artefact e2e test.\n\
           # The real consumer's binary is replaced by this stub during testing.\n\
           if [ \"$1\" = \"--help\" ] || [ \"$1\" = \"-h\" ]; then\n\
-          \x20 echo \"hyperi-contract-test: ok\"\n\
+          \x20 echo \"contract-test: ok\"\n\
           \x20 exit 0\n\
           fi\n\
-          echo \"hyperi-contract-test: started (mock)\"\n\
+          echo \"contract-test: started (mock)\"\n\
           exit 0\n",
     )?;
     drop(f);
@@ -179,13 +181,14 @@ impl BuiltImage {
         .expect("write empty docker config");
 
         let tag = format!(
-            "hyperi-contract-test:e2e-{suffix}-{pid}",
+            "contract-test:e2e-{suffix}-{pid}",
             suffix = tag_suffix,
             pid = std::process::id(),
         );
 
         let build = Self::docker_cmd(docker_config.path())
-            .args(["build", "--quiet", "-t", &tag, "-f"])
+            // Plain progress keeps each RUN step's output, so a failed apt step says why.
+            .args(["build", "--progress=plain", "-t", &tag, "-f"])
             .arg(&dockerfile_path)
             .arg(ctx.path())
             .output()
@@ -279,7 +282,7 @@ fn tier_a_dockerfile_builds_and_image_runs() {
         "docker run failed: stdout={stdout} stderr={stderr}",
     );
     assert!(
-        stdout.contains("hyperi-contract-test: ok"),
+        stdout.contains("contract-test: ok"),
         "container ran but did not produce expected output: stdout={stdout} stderr={stderr}",
     );
     assert_runs_as_appuser(&image);
@@ -340,6 +343,7 @@ fn tier_a_dockerfile_with_native_deps_builds() {
             codename: "bookworm".into(),
             key_fingerprint: "CBBB821E8FAF364F79835C438B1DA6120C2BF624".into(),
             packages: vec!["librdkafka1".into()],
+            install_env: std::collections::BTreeMap::default(),
         });
     // A failure here means a generated package name does not resolve on this
     // release -- the assertion inside `build` prints the apt output.

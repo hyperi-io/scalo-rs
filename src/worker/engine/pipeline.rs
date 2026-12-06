@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use super::driver::note_recv_block_bytes;
 use super::driver::{
     CommitMode, DRAIN_IDLE_LIMIT, Delivery, LoopTicker, RecvCap, RetryWindow, SHUTDOWN_RETRY_LIMIT,
-    SubBlockDrain, close_source, note_recovered, note_transient, recv_capped, settle_recv,
-    stop_after_abandoned,
+    SubBlockDrain, close_source, note_recovered, note_transient, off_worker, recv_capped,
+    settle_recv, stop_after_abandoned,
 };
 use super::{BatchEngine, EngineError, FilterDlqPolicy};
 use crate::backoff::Backoff;
@@ -385,8 +385,7 @@ where
                     let ingest_interval = {
                         let now = std::time::Instant::now();
                         let interval = last_recv
-                            .map(|prev| now.saturating_duration_since(prev))
-                            .unwrap_or_default();
+                            .map_or_default(|prev| now.saturating_duration_since(prev));
                         last_recv = Some(now);
                         interval
                     };
@@ -676,7 +675,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
     {
         #[cfg(feature = "memory")]
         let _lease = self.engine.lease_ingress_batch(&batch);
-        let mut out = process(batch)?;
+        let mut out = off_worker(|| process(batch))?;
         dead.extend(
             std::mem::take(&mut out.dlq_entries)
                 .into_iter()
@@ -739,7 +738,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             let sub_block: WorkBatch<R::Token> = WorkBatch::from_records(sub_records);
             #[cfg(feature = "memory")]
             let _lease = self.engine.lease_ingress_batch(&sub_block);
-            let mut out = process(sub_block)?;
+            let mut out = off_worker(|| process(sub_block))?;
             let mut dead: Vec<DeadLetter> = std::mem::take(&mut out.dlq_entries)
                 .into_iter()
                 .map(|entry| DeadLetter {
@@ -804,7 +803,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
     }
 
     /// Write `dead` as one piece of the block: `Rejected` once the DLQ holds it,
-    /// `Dropped` for an entry no DLQ backend can ever hold.
+    /// `Dropped` for an entry no DLQ backend can ever hold, whether
+    /// `Dlq::refusal` names it before the write or the broker refuses it for
+    /// its size after.
     ///
     /// A DLQ write that fails is retried with backoff, holding the block, until
     /// it lands, the hold deadline comes (`Expired`, the piece `Errored`), or
@@ -929,6 +930,24 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 Err(e @ crate::dlq::DlqError::Closed) => {
                     tracing::warn!(error = %e, "The DLQ has shut down; the block is not released");
                     return (Some(DeliveryStatus::Errored), SinkEnd::Sunk);
+                }
+                Err(crate::dlq::DlqError::Refused(refused)) => {
+                    note_recovered("dlq", failures);
+                    let dropped = entries.iter().filter(|e| refused.contains(e)).count();
+                    for _ in 0..dropped {
+                        count_dropped_dead_letter(crate::transport::ack::TOO_LARGE);
+                    }
+                    if dropped > 0 {
+                        tracing::warn!(
+                            dropped,
+                            "The DLQ's broker refused a dead letter for its size; it is dropped"
+                        );
+                        status = status.max(DeliveryStatus::Dropped);
+                    }
+                    if dropped < entries.len() {
+                        status = status.max(DeliveryStatus::Rejected);
+                    }
+                    return (Some(status), SinkEnd::Sunk);
                 }
                 Err(e) => {
                     failures = failures.saturating_add(1);

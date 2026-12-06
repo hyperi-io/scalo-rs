@@ -132,7 +132,7 @@ mod tests {
             env_prefix: "TEST_APP".into(),
             metric_prefix: "test".into(),
             config_mount_path: "/etc/test/config.yaml".into(),
-            image_registry: "ghcr.io/hyperi-io".into(),
+            image_registry: "registry.example.com/team".into(),
             extra_ports: vec![],
             unbound_listen_paths: vec![],
             entrypoint_args: vec!["--config".into(), "/etc/test/config.yaml".into()],
@@ -156,6 +156,8 @@ mod tests {
             singleton: false,
             service_account: super::super::ServiceAccount::Own,
             hot_paths: vec![],
+            openssl_conf: crate::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+            memory: None,
         }
     }
 

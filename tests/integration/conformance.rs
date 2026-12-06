@@ -8,28 +8,32 @@
 
 //! Every record whose source ack is released arrives, under each fault the
 //! harness injects: the engine pipeline builder over a pull-shaped source, a
-//! push-shaped source built armed, and the real gRPC server built armed, and a
-//! hand-rolled `SourceAck` loop over the push source.
+//! push-shaped source built armed, the real gRPC and HTTP servers built
+//! armed and the real file source, and a hand-rolled `SourceAck` loop over
+//! the push source. The same engine pipeline
+//! sends through `AnySender::Custom` too, the path an app's own sender takes.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use scalo::deployment::test_support::conformance::{Case, Fault, FaultSink, Ledger, Verdict};
 use scalo::transport::{
-    DeliveryStatus, Record, SendResult, SourceAck, TransportError, TransportReceiver,
-    TransportSender, WorkBatch,
+    AnySender, DeliveryStatus, Record, SendResult, SourceAck, TransportBase, TransportError,
+    TransportReceiver, TransportSender, WorkBatch,
 };
 use scalo::worker::{BatchEngine, BatchProcessingConfig, EngineError};
 use tokio_util::sync::CancellationToken;
 
-/// Hand a block to the fault sink, mapping its answer onto the engine's retry rules.
-async fn deliver(sink: &FaultSink, records: &[Record]) -> Result<(), EngineError> {
+/// Hand a block to the sink, mapping its answer onto the engine's retry rules.
+async fn deliver<S: TransportSender>(sink: &S, records: &[Record]) -> Result<(), EngineError> {
     match sink.send_batch(records).await {
         SendResult::Ok => Ok(()),
         // Names no record, so the block is never released as delivered.
         SendResult::FilteredDlq => Err(EngineError::Sink("the sink dead-lettered a record".into())),
-        SendResult::Backpressured => Err(TransportError::Backpressure.into()),
-        SendResult::Fatal(e) => Err(EngineError::Sink(e.to_string())),
+        SendResult::Backpressured | SendResult::RetryAfter(_) => {
+            Err(TransportError::Backpressure.into())
+        }
+        SendResult::Fatal(e) | SendResult::Reject(e) => Err(EngineError::Sink(e.to_string())),
     }
 }
 
@@ -37,10 +41,37 @@ async fn deliver(sink: &FaultSink, records: &[Record]) -> Result<(), EngineError
 async fn engine_pipeline<R>(
     source: Arc<R>,
     sink: Arc<FaultSink>,
+    ledger: Ledger,
+    shutdown: CancellationToken,
+) where
+    R: TransportReceiver + 'static,
+{
+    engine_pipeline_via(source, sink, ledger, shutdown).await;
+}
+
+/// The engine pipeline sending through `AnySender::Custom` wrapping the fault sink.
+async fn custom_pipeline<R>(
+    source: Arc<R>,
+    sink: Arc<FaultSink>,
+    ledger: Ledger,
+    shutdown: CancellationToken,
+) where
+    R: TransportReceiver + 'static,
+{
+    let custom = Arc::new(AnySender::Custom(sink));
+    assert_eq!(custom.name(), "conformance-sink", "the custom arm forwards");
+    engine_pipeline_via(source, custom, ledger, shutdown).await;
+}
+
+/// The engine pipeline builder, an identity process, any sender.
+async fn engine_pipeline_via<R, S>(
+    source: Arc<R>,
+    sink: Arc<S>,
     _ledger: Ledger,
     shutdown: CancellationToken,
 ) where
     R: TransportReceiver + 'static,
+    S: TransportSender + 'static,
 {
     let engine = BatchEngine::new(BatchProcessingConfig::default());
     let _ = engine
@@ -50,7 +81,7 @@ async fn engine_pipeline<R>(
         .run(Ok, |out: &WorkBatch<R::Token>| {
             let sink = Arc::clone(&sink);
             let records = out.records.clone();
-            async move { deliver(&sink, &records).await }
+            async move { deliver(&*sink, &records).await }
         })
         .await;
 }
@@ -65,8 +96,8 @@ async fn send_block(
         match sink.send_batch(records).await {
             SendResult::Ok => return Some(DeliveryStatus::Delivered),
             SendResult::FilteredDlq => return Some(DeliveryStatus::Rejected),
-            SendResult::Fatal(_) => return Some(DeliveryStatus::Errored),
-            SendResult::Backpressured => {
+            SendResult::Fatal(_) | SendResult::Reject(_) => return Some(DeliveryStatus::Errored),
+            SendResult::Backpressured | SendResult::RetryAfter(_) => {
                 if shutdown.is_cancelled() {
                     return None;
                 }
@@ -157,6 +188,18 @@ async fn push_via_builder(fault: Fault) -> Verdict {
         .await
 }
 
+async fn pull_custom(fault: Fault) -> Verdict {
+    Case::new(fault)
+        .run_pull(|source, sink, ledger, shutdown| custom_pipeline(source, sink, ledger, shutdown))
+        .await
+}
+
+async fn push_custom(fault: Fault) -> Verdict {
+    Case::new(fault)
+        .run_push(|source, sink, ledger, shutdown| custom_pipeline(source, sink, ledger, shutdown))
+        .await
+}
+
 /// Nothing acknowledged is lost, and after the restart every record was acknowledged.
 #[track_caller]
 fn assert_conforms(verdict: &Verdict) {
@@ -243,6 +286,24 @@ async fn engine_push_two_instances_over_one_source() {
     assert_conforms(&push_via_builder(Fault::TwoInstances).await);
 }
 
+/// Every fault over a pull source, with the sink behind `AnySender::Custom`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_pull_custom_sender_conforms_under_every_fault() {
+    for fault in Fault::ALL {
+        eprintln!("{fault:?}");
+        assert_conforms(&pull_custom(fault).await);
+    }
+}
+
+/// Every fault over a push source, with the sink behind `AnySender::Custom`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_push_custom_sender_conforms_under_every_fault() {
+    for fault in Fault::ALL {
+        eprintln!("{fault:?}");
+        assert_conforms(&push_custom(fault).await);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_harness_catches_a_pull_ack_released_before_delivery() {
     let verdict = Case::new(Fault::KillMidBatch)
@@ -275,36 +336,40 @@ async fn the_harness_catches_a_push_source_answered_at_enqueue() {
     );
 }
 
-/// The real gRPC receive server under the engine pipeline.
-#[cfg(feature = "transport-grpc")]
-mod grpc {
+/// Poll `ready` every 5 ms until it holds or `within` passes. Whether it held.
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-file",
+    all(feature = "transport-http", feature = "http-server")
+))]
+async fn poll_until(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let until = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < until {
+        if ready() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ready()
+}
+
+/// A real push server killed mid-batch under the engine pipeline: the steps
+/// the gRPC and HTTP servers share.
+#[cfg(any(
+    feature = "transport-grpc",
+    all(feature = "transport-http", feature = "http-server")
+))]
+mod push_server {
     use super::*;
     use scalo::deployment::test_support::conformance::{marked_payloads, marker_of};
-    use scalo::transport::{GrpcConfig, GrpcTransport, PayloadFormat, RecordMeta};
+    use scalo::transport::{PayloadFormat, RecordMeta};
+    use std::future::Future;
     use std::sync::Mutex;
 
-    type Current = Arc<Mutex<Option<Arc<GrpcTransport>>>>;
+    /// The client the pushing task sends through, `None` while no server is up.
+    type Current<C> = Arc<Mutex<Option<Arc<C>>>>;
 
-    /// A receive server, built armed or with the unarmed default.
-    async fn server(armed: bool) -> Arc<GrpcTransport> {
-        Arc::new(
-            GrpcTransport::builder(&GrpcConfig::server("127.0.0.1:0"))
-                .armed(armed)
-                .start()
-                .await
-                .expect("server"),
-        )
-    }
-
-    /// A client of `server` that gives up on a send after 5 s.
-    async fn client_of(server: &GrpcTransport) -> Arc<GrpcTransport> {
-        let uri = format!("http://{}", server.local_addr().expect("bound"));
-        let mut config = GrpcConfig::client(&uri);
-        config.send_timeout_ms = 5_000;
-        Arc::new(GrpcTransport::new(&config).await.expect("client"))
-    }
-
-    fn records(payloads: &[bytes::Bytes]) -> Vec<Record> {
+    pub(super) fn records(payloads: &[bytes::Bytes]) -> Vec<Record> {
         payloads
             .iter()
             .map(|p| Record {
@@ -321,7 +386,7 @@ mod grpc {
 
     /// Send each request of 10 records to whichever server is up, resending it
     /// until it is answered OK, and mark its records acknowledged then.
-    async fn push_until_answered(current: Current, ledger: Ledger, n: u64) {
+    async fn push_until_answered<C: TransportSender>(current: Current<C>, ledger: Ledger, n: u64) {
         for request in marked_payloads(n).chunks(10) {
             let block = records(request);
             loop {
@@ -339,28 +404,25 @@ mod grpc {
         }
     }
 
-    async fn poll_until(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
-        let until = tokio::time::Instant::now() + within;
-        while tokio::time::Instant::now() < until {
-            if ready() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        ready()
-    }
-
-    /// A gRPC server built armed takes pushes before its pipeline runs, and is
-    /// killed while the engine pipeline holds the send carrying the middle
-    /// marker: every acknowledged record arrives after a new server takes over.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn engine_grpc_armed_kill_mid_batch() {
+    /// A server built armed by `server` takes pushes before its pipeline runs,
+    /// and is killed while the engine pipeline holds the send carrying the
+    /// middle marker: every acknowledged record arrives after a new server
+    /// takes over.
+    pub(super) async fn armed_kill_mid_batch<R, C, SF, CF>(
+        server: impl Fn() -> SF,
+        client_of: impl Fn(Arc<R>) -> CF,
+    ) where
+        R: TransportReceiver + 'static,
+        C: TransportSender + 'static,
+        SF: Future<Output = Arc<R>>,
+        CF: Future<Output = Arc<C>>,
+    {
         let ledger = Ledger::with_records(200);
         let sink = FaultSink::new(ledger.clone());
         sink.hold_at(100);
 
-        let first = server(true).await;
-        let current: Current = Arc::new(Mutex::new(Some(client_of(&first).await)));
+        let first = server().await;
+        let current: Current<C> = Arc::new(Mutex::new(Some(client_of(Arc::clone(&first)).await)));
         let pushing = tokio::spawn(push_until_answered(
             Arc::clone(&current),
             ledger.clone(),
@@ -386,8 +448,8 @@ mod grpc {
         drop(first);
         sink.unhold();
 
-        let second = server(true).await;
-        *current.lock().expect("current") = Some(client_of(&second).await);
+        let second = server().await;
+        *current.lock().expect("current") = Some(client_of(Arc::clone(&second)).await);
         let shutdown = CancellationToken::new();
         let restarted = tokio::spawn(engine_pipeline(
             Arc::clone(&second),
@@ -406,14 +468,14 @@ mod grpc {
         assert_conforms(&ledger.verdict());
     }
 
-    /// The opt-out an app gets by not arming: the default server answers a
-    /// push OK as soon as it is queued, before anything has received it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_unarmed_grpc_default_answers_at_enqueue() {
-        let server = server(false).await;
-        let client = client_of(&server).await;
+    /// The opt-out an app gets by not arming: `server`, built unarmed, answers
+    /// a push OK as soon as it is queued, before anything has received it.
+    pub(super) async fn unarmed_answers_at_enqueue<R, C>(server: &R, client: &C)
+    where
+        R: TransportReceiver,
+        C: TransportSender,
+    {
         let block = records(&marked_payloads(3));
-
         let answered = client.send_batch(&block).await;
         assert!(
             matches!(answered, SendResult::Ok),
@@ -432,5 +494,216 @@ mod grpc {
             }
         }
         assert_eq!(received, 3, "all three queued after their OK");
+    }
+}
+
+/// The real gRPC receive server under the engine pipeline.
+#[cfg(feature = "transport-grpc")]
+mod grpc {
+    use super::push_server::{armed_kill_mid_batch, unarmed_answers_at_enqueue};
+    use scalo::transport::{GrpcConfig, GrpcTransport};
+    use std::sync::Arc;
+
+    /// A receive server, built armed or with the unarmed default.
+    async fn server(armed: bool) -> Arc<GrpcTransport> {
+        Arc::new(
+            GrpcTransport::builder(&GrpcConfig::server("127.0.0.1:0"))
+                .armed(armed)
+                .start()
+                .await
+                .expect("server"),
+        )
+    }
+
+    /// A client of `server` that gives up on a send after 5 s.
+    async fn client_of(server: Arc<GrpcTransport>) -> Arc<GrpcTransport> {
+        let uri = format!("http://{}", server.local_addr().expect("bound"));
+        let mut config = GrpcConfig::client(&uri);
+        config.send_timeout_ms = 5_000;
+        Arc::new(GrpcTransport::new(&config).await.expect("client"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn engine_grpc_armed_kill_mid_batch() {
+        armed_kill_mid_batch(|| server(true), client_of).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_unarmed_grpc_default_answers_at_enqueue() {
+        let server = server(false).await;
+        let client = client_of(Arc::clone(&server)).await;
+        unarmed_answers_at_enqueue(&*server, &*client).await;
+    }
+}
+
+/// The real HTTP receive server under the engine pipeline, each request one
+/// NDJSON body of 10 records.
+#[cfg(all(feature = "transport-http", feature = "http-server"))]
+mod http {
+    use super::push_server::{armed_kill_mid_batch, unarmed_answers_at_enqueue};
+    use scalo::transport::AcknowledgementsConfig;
+    use scalo::transport::http::{HttpTransport, HttpTransportConfig};
+    use std::sync::Arc;
+
+    fn ndjson(mut config: HttpTransportConfig) -> HttpTransportConfig {
+        config.framing.framing_type = "ndjson".into();
+        config
+    }
+
+    /// A receive server with acknowledgements on, built armed or with the
+    /// unarmed default.
+    async fn server(armed: bool) -> Arc<HttpTransport> {
+        Arc::new(
+            HttpTransport::builder(&ndjson(HttpTransportConfig::receiver("127.0.0.1:0")))
+                .acknowledgements(AcknowledgementsConfig::new(true))
+                .armed(armed)
+                .start()
+                .await
+                .expect("server"),
+        )
+    }
+
+    /// A client of `server` that gives up on a send after 5 s.
+    async fn client_of(server: Arc<HttpTransport>) -> Arc<HttpTransport> {
+        let url = format!("http://{}/ingest", server.local_addr().expect("bound"));
+        let mut config = ndjson(HttpTransportConfig::sender(&url));
+        config.send_timeout_ms = 5_000;
+        Arc::new(HttpTransport::new(&config).await.expect("client"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn engine_http_armed_kill_mid_batch() {
+        armed_kill_mid_batch(|| server(true), client_of).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_unarmed_http_default_answers_at_enqueue() {
+        let server = server(false).await;
+        let client = client_of(Arc::clone(&server)).await;
+        unarmed_answers_at_enqueue(&*server, &*client).await;
+    }
+}
+
+/// The real file source under the engine pipeline, its acknowledgements on:
+/// killed mid-batch with no close or flush, then a new reader over the same
+/// file and sidecar.
+#[cfg(feature = "transport-file")]
+mod file {
+    use super::*;
+    use scalo::deployment::test_support::conformance::{marked_payloads, marker_of};
+    use scalo::transport::AcknowledgementsConfig;
+    use scalo::transport::file::{FileTransport, FileTransportConfig};
+    use std::path::Path;
+
+    /// The markers 0 to 199, as NDJSON lines.
+    fn lines() -> Vec<Vec<u8>> {
+        marked_payloads(200)
+            .iter()
+            .map(|p| [p.as_ref(), b"\n"].concat())
+            .collect()
+    }
+
+    async fn reader(path: &Path) -> Arc<FileTransport> {
+        let config = FileTransportConfig {
+            path: path.display().to_string(),
+            ..FileTransportConfig::default()
+        };
+        let reader = FileTransport::new(&config).await.expect("reader");
+        Arc::new(reader.with_acknowledgements(AcknowledgementsConfig::new(true)))
+    }
+
+    /// The offset the sidecar of `path` holds.
+    fn saved(path: &Path) -> u64 {
+        let pos = path.with_extension("ndjson.pos");
+        std::fs::read_to_string(pos)
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Kill the pipeline while the sink holds marker 100, with the file
+    /// rotated under the reader first when `rotate` is set: every line the
+    /// saved position had passed arrived, and the restart delivers the rest,
+    /// the rotated file's tail included.
+    async fn kill_mid_batch(rotate: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let live = dir.path().join("in.ndjson");
+        let lines = lines();
+        let split = if rotate { 150 } else { 200 };
+        std::fs::write(&live, lines[..split].concat()).expect("write");
+
+        let ledger = Ledger::with_records(200);
+        let sink = FaultSink::new(ledger.clone());
+        sink.hold_at(100);
+        let first = reader(&live).await;
+        let running = tokio::spawn(engine_pipeline(
+            Arc::clone(&first),
+            Arc::new(sink.instance(0)),
+            ledger.clone(),
+            CancellationToken::new(),
+        ));
+        assert!(
+            poll_until(Duration::from_secs(30), || sink.held_by() == Some(0)).await,
+            "the send carrying marker 100 never reached the sink"
+        );
+        if rotate {
+            std::fs::rename(&live, dir.path().join("in.ndjson.1")).expect("rotate");
+            std::fs::write(&live, lines[split..].concat()).expect("write");
+        }
+        // Kill: the pipeline dies mid-send and the reader goes, closing nothing.
+        running.abort();
+        let _ = running.await;
+        drop(first);
+        sink.unhold();
+
+        // What the saved position passed in the first file is acknowledged.
+        let at_kill = saved(&live);
+        let mut end = 0;
+        for line in &lines[..split] {
+            end += line.len() as u64;
+            if end <= at_kill {
+                ledger.acked(marker_of(line.trim_ascii_end()).expect("marked"));
+            }
+        }
+        assert!(
+            at_kill < end,
+            "the held send kept the position short of the end"
+        );
+
+        let restarted = reader(&live).await;
+        let shutdown = CancellationToken::new();
+        let draining = tokio::spawn(engine_pipeline(
+            Arc::clone(&restarted),
+            Arc::new(sink.instance(1)),
+            ledger.clone(),
+            shutdown.clone(),
+        ));
+        let live_len = std::fs::metadata(&live).expect("live").len();
+        assert!(
+            poll_until(Duration::from_secs(60), || ledger.verdict().arrived == 200
+                && saved(&live) == live_len)
+            .await,
+            "the restart delivers and saves every line: {:?}",
+            ledger.verdict()
+        );
+        for m in 0..200 {
+            ledger.acked(m);
+        }
+        shutdown.cancel();
+        let _ = draining.await;
+        assert_conforms(&ledger.verdict());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn engine_file_kill_mid_batch() {
+        kill_mid_batch(false).await;
+    }
+
+    /// A rotation before the held lines are released loses none of the
+    /// renamed file's tail.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn engine_file_rotated_then_killed_mid_batch() {
+        kill_mid_batch(true).await;
     }
 }

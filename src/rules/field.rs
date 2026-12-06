@@ -11,12 +11,31 @@
 //! `serde_json::Value`, for a record already parsed.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+
+use grippo::json::{Kind, Path, Paths, Slot, Slots};
 
 /// A dotted field path, split once when the rule set compiles.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct FieldPath {
     text: Box<str>,
     segments: Box<[String]>,
+    /// The path compiled for a raw JSON read.
+    read: Paths,
+}
+
+impl PartialEq for FieldPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for FieldPath {}
+
+impl std::hash::Hash for FieldPath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+    }
 }
 
 impl FieldPath {
@@ -26,9 +45,12 @@ impl FieldPath {
         if text.is_empty() || text.split('.').any(str::is_empty) {
             return None;
         }
+        let segments: Box<[String]> = text.split('.').map(str::to_string).collect();
+        let read = Paths::new([Path::from_keys(segments.iter()).ok()?]);
         Some(Self {
             text: text.into(),
-            segments: text.split('.').map(str::to_string).collect(),
+            segments,
+            read,
         })
     }
 
@@ -59,8 +81,11 @@ pub enum Lookup<'a> {
     Missing,
     /// JSON null.
     Null,
-    /// A string as written, or a number or boolean as its JSON text.
+    /// A string, decoded, or a boolean as its JSON text.
     Text(Cow<'a, str>),
+    /// A number's text as `serde_json` prints it: `1.50` reads `1.5`, `1e2`
+    /// reads `100.0`, and an integer reads as written.
+    Number(Cow<'a, str>),
     /// An object or an array.
     Composite,
 }
@@ -70,8 +95,17 @@ impl<'a> Lookup<'a> {
     #[must_use]
     pub fn present_text(self) -> Option<Cow<'a, str>> {
         match self {
-            Self::Text(text) if !text.is_empty() => Some(text),
-            Self::Missing | Self::Null | Self::Text(_) | Self::Composite => None,
+            Self::Text(text) | Self::Number(text) if !text.is_empty() => Some(text),
+            Self::Missing | Self::Null | Self::Text(_) | Self::Number(_) | Self::Composite => None,
+        }
+    }
+
+    /// The text of a string, boolean or number.
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) | Self::Number(text) => Some(text),
+            Self::Missing | Self::Null | Self::Composite => None,
         }
     }
 }
@@ -84,8 +118,9 @@ pub trait FieldSource: Sync {
     /// What the record holds at `path`.
     fn lookup(&self, path: &FieldPath) -> Lookup<'_>;
 
-    /// The top-level field `name` as a CEL value, for a condition that names it.
-    fn cel_value(&self, name: &str) -> Option<cel::Value>;
+    /// The record as JSON bytes, which a `when` condition reads. `None` makes
+    /// every `when` condition false.
+    fn json(&self) -> Option<Cow<'_, [u8]>>;
 
     /// What another target's rows read at target field `path` while no row has
     /// assigned that target: one evaluated earlier that no row set, or one not
@@ -96,12 +131,6 @@ pub trait FieldSource: Sync {
     /// for a value in the record that other targets' rows must not act on.
     fn unassigned_target(&self, path: &FieldPath) -> Lookup<'_> {
         self.lookup(path)
-    }
-
-    /// The CEL twin of [`unassigned_target`](Self::unassigned_target), for a
-    /// condition that names the top-level target field `name`.
-    fn unassigned_target_cel(&self, name: &str) -> Option<cel::Value> {
-        self.cel_value(name)
     }
 }
 
@@ -139,33 +168,52 @@ impl<'a> JsonPayload<'a> {
     }
 }
 
+thread_local! {
+    /// Scratch for [`JsonPayload`] reads, reused from one lookup to the next.
+    static SLOTS: RefCell<Slots> = const { RefCell::new(Slots::new()) };
+}
+
 impl FieldSource for JsonPayload<'_> {
+    /// The first value at `path`, read by grippo with every value it passes
+    /// checked. A malformed one is [`Lookup::Missing`].
     fn lookup(&self, path: &FieldPath) -> Lookup<'_> {
-        use sonic_rs::{JsonType, JsonValueTrait};
-        let Ok(lazy) = sonic_rs::get_from_slice(self.bytes, path.segments()) else {
+        let slot = SLOTS.with_borrow_mut(|slots| {
+            path.read
+                .read(self.bytes, slots)
+                .get(0)
+                .unwrap_or(Slot::Malformed)
+        });
+        let Slot::Found(raw) = slot else {
             return Lookup::Missing;
         };
-        match lazy.get_type() {
-            JsonType::Null => Lookup::Null,
-            JsonType::Object | JsonType::Array => Lookup::Composite,
-            JsonType::Number | JsonType::Boolean => Lookup::Text(lazy.as_raw_cow()),
-            JsonType::String => match lazy.as_raw_cow() {
-                // No escape, so the bytes between the quotes are the text.
-                Cow::Borrowed(raw) if memchr::memchr(b'\\', raw.as_bytes()).is_none() => {
-                    Lookup::Text(Cow::Borrowed(&raw[1..raw.len() - 1]))
-                }
-                _ => lazy.as_str().map_or(Lookup::Missing, |text| {
-                    Lookup::Text(Cow::Owned(text.to_owned()))
-                }),
-            },
+        match raw.kind() {
+            Kind::Null => Lookup::Null,
+            Kind::Object | Kind::Array => Lookup::Composite,
+            Kind::Bool => Lookup::Text(Cow::Borrowed(raw.text())),
+            Kind::Number => Lookup::Number(normalised_number(Cow::Borrowed(raw.text()))),
+            Kind::String => raw.to_str().map_or(Lookup::Missing, Lookup::Text),
         }
     }
 
-    fn cel_value(&self, name: &str) -> Option<cel::Value> {
-        let lazy = sonic_rs::get_from_slice(self.bytes, [name]).ok()?;
-        let value: serde_json::Value = sonic_rs::from_str(lazy.as_raw_str()).ok()?;
-        Some(crate::expression::evaluator::json_to_cel(&value))
+    fn json(&self) -> Option<Cow<'_, [u8]>> {
+        Some(Cow::Borrowed(self.bytes))
     }
+}
+
+/// A JSON number's text as serde_json prints it, so the raw and parsed paths
+/// agree: `1.50` reads `1.5` and `1e2` reads `100.0`. A plain integer is
+/// already in that form and skips the parse.
+pub(crate) fn normalised_number(raw: Cow<'_, str>) -> Cow<'_, str> {
+    let digits = raw.strip_prefix('-').unwrap_or(&raw);
+    let plain_integer = (1..=18).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'))
+        && raw != "-0";
+    if plain_integer {
+        return raw;
+    }
+    raw.parse::<serde_json::Number>()
+        .map_or(raw, |number| Cow::Owned(number.to_string()))
 }
 
 impl FieldSource for serde_json::Value {
@@ -182,15 +230,15 @@ impl FieldSource for serde_json::Value {
             serde_json::Value::Bool(b) => {
                 Lookup::Text(Cow::Borrowed(if *b { "true" } else { "false" }))
             }
-            serde_json::Value::Number(n) => Lookup::Text(Cow::Owned(n.to_string())),
+            serde_json::Value::Number(n) => Lookup::Number(Cow::Owned(n.to_string())),
             serde_json::Value::String(s) => Lookup::Text(Cow::Borrowed(s)),
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => Lookup::Composite,
         }
     }
 
-    fn cel_value(&self, name: &str) -> Option<cel::Value> {
-        self.get(name)
-            .map(crate::expression::evaluator::json_to_cel)
+    /// The value written out, so a `when` condition costs one serialisation.
+    fn json(&self) -> Option<Cow<'_, [u8]>> {
+        serde_json::to_vec(self).ok().map(Cow::Owned)
     }
 }
 
@@ -214,26 +262,52 @@ mod tests {
     /// same over raw bytes and a parsed value.
     #[test]
     fn json_bytes_and_a_parsed_value_agree_on_every_kind() {
-        let text = r#"{"s":"web-1","e":"","n":42,"f":1.5,"b":true,"z":null,"o":{"k":"v"},"a":[1],"esc":"a\"b"}"#;
+        let text = r#"{"s":"web-1","e":"","n":42,"f":1.5,"b":true,"z":null,"o":{"k":"v"},"a":[1],"esc":"a\"b","f0":1.50,"x":1e2,"xn":-2.5E-3,"nz":-0,"neg":-7,"big":18446744073709551616}"#;
         let bytes = JsonPayload::new(text.as_bytes()).unwrap();
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
         let cases = [
             ("s", Lookup::Text(Cow::Borrowed("web-1"))),
             ("e", Lookup::Text(Cow::Borrowed(""))),
-            ("n", Lookup::Text(Cow::Borrowed("42"))),
-            ("f", Lookup::Text(Cow::Borrowed("1.5"))),
+            ("n", Lookup::Number(Cow::Borrowed("42"))),
+            ("f", Lookup::Number(Cow::Borrowed("1.5"))),
             ("b", Lookup::Text(Cow::Borrowed("true"))),
             ("z", Lookup::Null),
             ("o", Lookup::Composite),
             ("a", Lookup::Composite),
             ("o.k", Lookup::Text(Cow::Borrowed("v"))),
             ("esc", Lookup::Text(Cow::Borrowed("a\"b"))),
+            ("f0", Lookup::Number(Cow::Borrowed("1.5"))),
+            ("x", Lookup::Number(Cow::Borrowed("100.0"))),
+            ("xn", Lookup::Number(Cow::Borrowed("-0.0025"))),
+            ("nz", Lookup::Number(Cow::Borrowed("-0.0"))),
+            ("neg", Lookup::Number(Cow::Borrowed("-7"))),
+            (
+                "big",
+                Lookup::Number(Cow::Borrowed("1.8446744073709552e+19")),
+            ),
             ("absent", Lookup::Missing),
             ("s.deeper", Lookup::Missing),
         ];
         for (field, expected) in cases {
             assert_eq!(bytes.lookup(&path(field)), expected, "bytes {field}");
             assert_eq!(value.lookup(&path(field)), expected, "value {field}");
+        }
+    }
+
+    /// The raw read takes the first of duplicate keys, decodes an escaped key,
+    /// and finds nothing in a malformed value.
+    #[test]
+    fn json_bytes_read_the_first_duplicate_and_escaped_keys() {
+        let text = br#"{"dup":"first","dup":"second","k\u0065y":"v","bad":"\x"}"#;
+        let payload = JsonPayload::new(text).unwrap();
+        // (field, what the bytes give)
+        let cases = [
+            ("dup", Lookup::Text(Cow::Borrowed("first"))),
+            ("key", Lookup::Text(Cow::Borrowed("v"))),
+            ("bad", Lookup::Missing),
+        ];
+        for (field, expected) in cases {
+            assert_eq!(payload.lookup(&path(field)), expected, "{field}");
         }
     }
 
@@ -274,14 +348,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cel_value_reads_a_top_level_field_from_either_source() {
+    fn either_source_hands_over_the_record_as_json() {
         let text = r#"{"n":3,"o":{"k":"v"}}"#;
         let bytes = JsonPayload::new(text.as_bytes()).unwrap();
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
-        assert_eq!(bytes.cel_value("n"), Some(cel::Value::Int(3)));
-        assert_eq!(value.cel_value("n"), Some(cel::Value::Int(3)));
-        assert!(bytes.cel_value("o").is_some());
-        assert_eq!(bytes.cel_value("absent"), None);
-        assert_eq!(value.cel_value("absent"), None);
+        assert_eq!(bytes.json().as_deref(), Some(text.as_bytes()));
+        let written: serde_json::Value = serde_json::from_slice(&value.json().unwrap()).unwrap();
+        assert_eq!(written, value);
     }
 }

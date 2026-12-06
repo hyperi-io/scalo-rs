@@ -21,7 +21,7 @@
 //! | Layer | Mechanism | Catches |
 //! |-------|-----------|---------|
 //! | `#[serde(skip_serializing)]` | Field absent from output | Fields that should never appear |
-//! | Heuristic auto-redaction | Field name pattern matching | Common names: password, secret, token, key |
+//! | Heuristic auto-redaction | A field name's last words | Common names: password, secret, token, key, dsn |
 //! | `SensitiveString` type | Value always serialises as redacted | Non-obvious fields: connection_string, dsn |
 //!
 //! # Usage
@@ -44,33 +44,30 @@ use std::fmt;
 use serde::de::Deserializer;
 use serde::ser::Serializer;
 
-const REDACTED: &str = "***REDACTED***";
+pub(crate) const REDACTED: &str = "***REDACTED***";
 
-/// Name fragments that mark a field as secret.
-///
-/// Any field name whose lowercase form contains one of these is treated as a
-/// secret by the config registry dump and the YAML error snippet. A safety net
-/// only: [`SensitiveString`] on the field type is the primary protection.
+/// Terms added to grippo's credential names for a config dump, where a
+/// bare `key` or `dsn` holds a secret more often than in a log line.
 #[cfg(any(feature = "config", feature = "yaml"))]
-pub(crate) const SENSITIVE_PATTERNS: &[&str] = &[
-    "password",
-    "secret",
-    "token",
-    "key",
-    "credential",
-    "auth",
-    "private",
-    "cert",
-    "encryption",
-    "connection_string",
-    "dsn",
-];
+const CONFIG_TERMS: &[&str] = &["key", "cert", "dsn", "private", "encryption", "auth_code"];
 
-/// Whether `name` contains one of the [`SENSITIVE_PATTERNS`], ignoring case.
+/// grippo's credential terms and [`CONFIG_TERMS`].
+#[cfg(any(feature = "config", feature = "yaml"))]
+static CONFIG_CREDENTIALS: std::sync::LazyLock<grippo::scrub::field::CredentialMatcher> =
+    std::sync::LazyLock::new(|| {
+        use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS};
+        // Every term holds a letter, so the build can't fail: a test asserts it.
+        CredentialMatcher::new(SENSITIVE_FIELDS.iter().chain(CONFIG_TERMS))
+            .unwrap_or_else(|_| CredentialMatcher::default_terms().clone())
+    });
+
+/// Whether a config key names a secret: its last words spell a credential
+/// term, as grippo reads a field name. The config registry dump and the YAML
+/// error snippet mask what it names. A safety net only: [`SensitiveString`]
+/// on the field type is the primary protection.
 #[cfg(any(feature = "config", feature = "yaml"))]
 pub(crate) fn is_sensitive_name(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    SENSITIVE_PATTERNS.iter().any(|p| lower.contains(p))
+    CONFIG_CREDENTIALS.matches(name, "")
 }
 
 thread_local! {
@@ -320,12 +317,37 @@ mod tests {
 
     #[cfg(any(feature = "config", feature = "yaml"))]
     #[test]
-    fn sensitive_names_match_case_insensitively_by_fragment() {
-        assert!(is_sensitive_name("DB_PASSWORD"));
-        assert!(is_sensitive_name("api_key"));
-        assert!(is_sensitive_name("sasl.Token"));
-        assert!(!is_sensitive_name("hostname"));
-        assert!(!is_sensitive_name("port"));
+    fn sensitive_names_match_by_their_last_words() {
+        // (name, names a secret)
+        let cases = [
+            ("DB_PASSWORD", true),
+            ("api_key", true),
+            ("sasl.Token", true),
+            ("key", true),
+            ("tls_key", true),
+            ("cert", true),
+            ("dsn", true),
+            ("database_dsn", true),
+            ("private_data", true),
+            ("encryption_key", true),
+            ("connection_string", true),
+            ("auth_code", true),
+            ("oauth_auth_code", true),
+            ("status_code", false),
+            ("hostname", false),
+            ("port", false),
+            ("tokenizer", false),
+            ("author", false),
+            ("private_ip", false),
+            ("tls_cert_path", false),
+        ];
+        let terms = grippo::scrub::field::SENSITIVE_FIELDS
+            .iter()
+            .chain(CONFIG_TERMS);
+        assert!(grippo::scrub::field::CredentialMatcher::new(terms).is_ok());
+        for (name, secret) in cases {
+            assert_eq!(is_sensitive_name(name), secret, "{name}");
+        }
     }
 
     #[test]

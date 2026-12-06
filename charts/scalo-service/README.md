@@ -50,20 +50,20 @@ The library reads `files/contract.json` from the thin chart, not from itself, so
 
 A release pipeline runs these steps after it builds the image. Nothing here depends on a particular tool: they reproduce a thin chart by hand or in any language.
 
-1. **Validate the contract.** Pick `schema/deployment-contract.v<N>.schema.json` for the contract's `schema_version`. No such file means this library release cannot render that contract. The contract must validate against it without error.
-2. **Copy the skeleton.** Copy `skeleton/` to a directory named after the contract's `app_name`.
-3. **Write `files/contract.json`.** The contract, byte for byte as the service emitted or committed it.
-4. **Fill in `Chart.yaml`.** Set `name` to `app_name`, `version` to the service's release version, and `appVersion` to the image tag exactly as pushed, `v` included. Set `description` to the contract's when it has one. Replace `dependencies` with one entry: `name: scalo-service`, the library `version`, and the `repository` it is pulled from.
-5. **Find the dials.** A contract with no `config_schema`, or a null one, has none. Otherwise walk it from its root, carrying a dotted path:
+1. Validate the contract. Pick `schema/deployment-contract.v<N>.schema.json` for the contract's `schema_version`. No such file means this library release cannot render that contract. The contract must validate against it without error.
+2. Copy the skeleton. Copy `skeleton/` to a directory named after the contract's `app_name`.
+3. Write `files/contract.json`. The contract, byte for byte as the service emitted or committed it.
+4. Fill in `Chart.yaml`. Set `name` to `app_name`, `version` to the service's release version, and `appVersion` to the image tag exactly as pushed, `v` included. Set `description` to the contract's when it has one. Replace `dependencies` with one entry: `name: scalo-service`, the library `version`, and the `repository` it is pulled from.
+5. Find the dials. A contract with no `config_schema`, or a null one, has none. Otherwise walk it from its root, carrying a dotted path:
    - a node carrying `x-scalo-dial` is a dial at the current path, recorded once, and nothing beneath it is walked; its value must be `big` or `small`, and every name on its path must be one or more ASCII letters, digits, `_` or `-`, because each becomes a key in `values.yaml`
    - a `$ref` is followed to its target at the same path, at most once per reference along one branch
    - each `properties` entry is walked at `<path>.<name>`, in name order
    - each `allOf`, `anyOf` and `oneOf` branch is walked at the same path
 
    `scalo::deployment::dials` is this walk, and the test suite checks the fixtures against it.
-6. **Inline each dial.** Replace every local `$ref` inside a dial with its target, keys on the node beside the `$ref` winning. Keep every constraint (`minimum`, `maximum`, `enum`, `pattern`, `default`) and the `x-scalo-dial` marker.
-7. **Write `values.schema.json`.** Start from `skeleton/values.schema.json`, the fragment. Add `properties.config` as `{"type": "object"}`, and for each dial path `a.b.c` nest `properties.a` and `properties.b` as `{"type": "object"}` objects under it and set `properties.c` to the inlined dial. When the fragment has no top-level `$schema`, set it to the `$schema` of the contract's `config_schema`. A fragment that already declares `properties.config` is an error.
-8. **Write `values.yaml`.** `config: {}`, `image.digest` set to the digest built for the tag, and one comment line per dial, `# config.<path>: <default>  # <tier>`, so an operator sees what can be tuned without it being set.
+6. Inline each dial. Replace every local `$ref` inside a dial with its target, keys on the node beside the `$ref` winning. Keep every constraint (`minimum`, `maximum`, `enum`, `pattern`, `default`) and the `x-scalo-dial` marker.
+7. Write `values.schema.json`. Start from `skeleton/values.schema.json`, the fragment. Add `properties.config` as `{"type": "object"}`, and for each dial path `a.b.c` nest `properties.a` and `properties.b` as `{"type": "object"}` objects under it and set `properties.c` to the inlined dial. When the fragment has no top-level `$schema`, set it to the `$schema` of the contract's `config_schema`. A fragment that already declares `properties.config` is an error.
+8. Write `values.yaml`. `config: {}`, `image.digest` set to the digest built for the tag, and one comment line per dial, `# config.<path>: <default>  # <tier>`, so an operator sees what can be tuned without it being set.
 
 Write the files these steps derive (`Chart.yaml`, `values.schema.json`, `values.yaml`) with sorted keys and no timestamp, so one assembler given the same inputs writes the same bytes. Two assemblers may differ in comments and layout, never in what the chart renders.
 
@@ -117,6 +117,7 @@ The config file and every file set sit base64-encoded under the ConfigMap's `bin
 | `singleton` | one replica, Recreate, no autoscaler, no budget | false |
 | `service_account` | `own`: a ServiceAccount the pod runs as; `none`: no ServiceAccount, and the pod names none, so it runs as the namespace's `default` account | `own` |
 | `hot_paths` | dotted config paths left out of the pod's `checksum/config`, with any parent the removal empties, so an edit there reaches the mounted file without rolling the pods. Ignored under `configMount.subPath`, whose file never refreshes | every config key counts |
+| `openssl_conf` | `OPENSSL_CONF`, the file a Kafka client writes its OpenSSL TLS floor into. `extraEnv.OPENSSL_CONF` or `integrationEnv.OPENSSL_CONF` replaces it | `/tmp/scalo-openssl.cnf`; empty sets none |
 
 A condition reads its `path` from values. A path under `config.` reads the config the app ends up running: the contract's `default_config`, then `config`, then `configOverrides`. So a port the app opens by default is open without anyone setting it. A missing or null value never satisfies a condition.
 
@@ -154,7 +155,8 @@ A condition reads its `path` from values. A path under `config.` reads the confi
 | `pdb.enabled`, `pdb.minAvailable`, `pdb.maxUnavailable` | on, derived | Disruption budget |
 | `podSecurityContext` | from contract `security` | Merged over; `enabled: false` drops it |
 | `containerSecurityContext` | from contract `security` | Merged over |
-| `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | none | Scheduling |
+| `nodeSelector`, `tolerations`, `topologySpreadConstraints`, `priorityClassName` | none | Scheduling |
+| `affinity` | a preferred pod anti-affinity on `kubernetes.io/hostname`, weight 100, when more than one pod can run (replicaCount above 1, KEDA or the HPA), none for a singleton | Scheduling. A non-empty value set here replaces the default, unmerged. `{}` counts as unset |
 | `workingDir`, `args` | none, contract `entrypoint_args` | Container |
 | `startupProbe`, `livenessProbe`, `readinessProbe` | derived | Merged over each probe |
 | `config` | `{}` | App config file; dials are validated, other keys pass, and a key set to null is left out so the app's default applies |
@@ -168,12 +170,13 @@ A condition reads its `path` from values. A path under `config.` reads the confi
 | `publicService.enabled`, `type`, `loadBalancerIP`, `udpLoadBalancerIP`, `loadBalancerClass`, `loadBalancerSourceRanges`, `externalTrafficPolicy`, `annotations` | off, `LoadBalancer` | Load balancers for public ports. `loadBalancerIP` pins the TCP/SCTP Service only and `udpLoadBalancerIP` pins the UDP Service, since many clouds refuse two Services on one address |
 | `networkPolicy.enabled`, `from`, `publicFrom` | off, the namespace, any source | Ingress policy |
 | `serviceAccount.create`, `name`, `mountToken`, `annotations` | contract `service_account`, fullname, false | Service account; the token stays unmounted unless asked. With none created, the pod runs as `name` when set, else names none |
-| `extraEnv` | `{}` | Env by name: a scalar through `tpl`, an object as its `valueFrom`; a name the chart derives is dropped |
+| `extraEnv` | `{}` | Env by name: a scalar through `tpl`, an object as its `valueFrom`. A name the chart derives is dropped, except `OPENSSL_CONF`, which replaces the contract's. Wins a name `integrationEnv` also sets |
+| `integrationEnv` | `{}` | Env a platform sets for an integration, the same shape as `extraEnv`. Renders after it, and loses a name to it or to the chart's own derived names, except `OPENSSL_CONF` |
 | `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts`, `initContainers`, `sidecars` | `[]` | Passed through `tpl` |
 | `extraPorts[{name, port, protocol, appProtocol, public}]` | `[]` | Ports beside the contract's, on the container and Services |
 | `extraObjects` | `[]` | Extra documents, maps or strings, through `tpl` |
 | `otel.endpoint`, `otel.protocol`, `otel.serviceName` | none, `grpc`, fullname | OTLP export env |
-| `telemetry.prometheus.scrape` | true | Scrape annotations |
+| `telemetry.prometheus.scrape` | true | Scrape annotations. Set it `false` wherever the app's own config turns `/metrics` off, or a collector scrapes 404 and records `up=0` |
 | `versionCheck.enabled`, `sendInstanceId`, `apiUrl`, `instanceId` | unset | Version-check env, each only when set |
 | `reload.enabled`, `reload.secrets`, `reload.configmaps` | off | Stakater Reloader annotations |
 

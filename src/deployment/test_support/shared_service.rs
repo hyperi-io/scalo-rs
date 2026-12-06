@@ -64,7 +64,7 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// How long a container stays another host's after its owner labels it: past
 /// the longest full run, so a sweep from elsewhere never takes a live one.
-pub const LEASE: Duration = Duration::from_secs(4 * 3600);
+pub const LEASE: Duration = Duration::from_hours(4);
 
 /// The repo whose suite starts the containers, for names, labels, the run log
 /// and the `HYPERI_TEST_*` lookup.
@@ -599,9 +599,51 @@ fn open_tunnel(target: &str, port: Option<u16>, container: &SharedContainer) -> 
         .unwrap_or_else(|_| panic!("no pid for the ssh tunnel to {target}"))
 }
 
+/// Pull attempts for an image not yet on the daemon.
+const PULL_ATTEMPTS: u32 = 4;
+
+/// The wait between pull attempts: 2 s doubling to 16 s.
+const PULL_BACKOFF: crate::backoff::Backoff =
+    crate::backoff::Backoff::new(Duration::from_secs(2), Duration::from_secs(16));
+
+/// Pull `image` through `run` unless the daemon has it, retrying a failed pull
+/// [`PULL_ATTEMPTS`] times in all, so one registry error doesn't fail the run.
+/// The last failure's output, when every attempt failed.
+fn pull_with(
+    image: &str,
+    pause: impl Fn(Duration),
+    mut run: impl FnMut(&[&str]) -> Output,
+) -> Result<(), Output> {
+    if run(&["image", "inspect", "--format", "{{.Id}}", image])
+        .status
+        .success()
+    {
+        return Ok(());
+    }
+    let mut failures = 0;
+    loop {
+        let out = run(&["pull", "--quiet", image]);
+        if out.status.success() {
+            return Ok(());
+        }
+        failures += 1;
+        if failures >= PULL_ATTEMPTS {
+            return Err(out);
+        }
+        pause(PULL_BACKOFF.delay(failures));
+    }
+}
+
 /// Create the container. False when another process created it first.
 fn create(suite: &Suite, spec: &ServiceSpec, name: &str, daemon: &Daemon, owner: u32) -> bool {
     reap_dead_owners(suite);
+    if let Err(out) = pull_with(&spec.image, std::thread::sleep, docker) {
+        panic!(
+            "pull {} after {PULL_ATTEMPTS} attempts: {}",
+            spec.image,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let (bind, _) = daemon.binding(suite);
     let mut args: Vec<String> = vec!["create".into(), "--name".into(), name.into()];
     for (key, value) in labels(suite, spec.service, owner) {
@@ -710,6 +752,7 @@ fn now_secs() -> u64 {
 
 /// Labels on every container: suite, repo, service, run, owner and lease.
 #[must_use]
+// The io.hyperi.test.* keys are read back by the sweep, which runs across processes and hosts.
 pub fn labels(suite: &Suite, service: &str, owner_pid: u32) -> Vec<(String, String)> {
     let owner = Owner::of(owner_pid);
     vec![
@@ -830,7 +873,7 @@ fi
         .arg(owner.to_string())
         .arg(container.unwrap_or(""))
         .arg(suite.log_path())
-        .arg(process.map(|p| p.to_string()).unwrap_or_default())
+        .arg(process.map_or_default(|p| p.to_string()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -961,8 +1004,7 @@ fn wait_reachable(container: &SharedContainer, deadline: Instant) {
 fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
     (host, port)
         .to_socket_addrs()
-        .map(Iterator::collect)
-        .unwrap_or_default()
+        .map_or_default(Iterator::collect)
 }
 
 /// The first of `addrs` that accepts a connection, tried in order, so a name
@@ -1026,6 +1068,7 @@ pub fn run_owner_pid() -> u32 {
     }
 }
 
+// The HYPERI_TEST_* names are read from .env files and CI, so they are a contract.
 /// A `HYPERI_TEST_*` setting: the process environment, then the project
 /// `.env`, then the file named by `HYPERI_TEST_ENV_FILE`. Empty counts as unset.
 #[must_use]
@@ -1077,6 +1120,60 @@ pub fn docker(args: &[&str]) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A docker run that exits `ok` or not, saying `stderr`.
+    fn exit(ok: bool, stderr: &str) -> Output {
+        #[cfg(unix)]
+        let status = std::os::unix::process::ExitStatusExt::from_raw(if ok { 0 } else { 256 });
+        #[cfg(windows)]
+        let status = std::os::windows::process::ExitStatusExt::from_raw(u32::from(!ok));
+        Output {
+            status,
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    /// An image on the daemon is not pulled. One the registry fails once is
+    /// pulled on the retry, after one pause. One that fails every attempt
+    /// returns the last failure after `PULL_ATTEMPTS` pulls.
+    #[test]
+    fn a_failed_pull_is_retried_and_a_present_image_is_not_pulled() {
+        let cases: [(&str, bool, usize, Result<(), &str>, usize); 3] = [
+            ("present", true, 0, Ok(()), 0),
+            ("one 502", false, 1, Ok(()), 1),
+            ("down", false, usize::MAX, Err("502 Bad Gateway"), 3),
+        ];
+        for (case, present, failing_pulls, want, want_pauses) in cases {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let pauses = std::cell::Cell::new(0);
+            let result = pull_with(
+                "img:1",
+                |_| pauses.set(pauses.get() + 1),
+                |args| {
+                    calls.borrow_mut().push(args[0].to_string());
+                    if args[0] == "image" {
+                        return exit(present, "");
+                    }
+                    let pulls = calls.borrow().iter().filter(|c| *c == "pull").count();
+                    exit(pulls > failing_pulls, "502 Bad Gateway")
+                },
+            );
+            let pulls = calls.borrow().iter().filter(|c| *c == "pull").count();
+            match want {
+                Ok(()) => assert!(result.is_ok(), "{case}"),
+                Err(text) => {
+                    let out = result.expect_err(case);
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains(text),
+                        "{case}"
+                    );
+                    assert_eq!(pulls, PULL_ATTEMPTS as usize, "{case}");
+                }
+            }
+            assert_eq!(pauses.get(), want_pauses, "{case}: pauses");
+        }
+    }
 
     const SUITE: Suite = Suite {
         repo: "r",

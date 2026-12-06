@@ -244,7 +244,7 @@ pub fn evaluate<'a>(
 /// json feature (serde integration).
 pub fn build_context<'a>(
     data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
-) -> ExpressionResult<Context<'a>> {
+) -> ExpressionResult<Context<'a, 'a>> {
     let mut context = Context::default();
     for (key, value) in data {
         context.add_variable_from_value(key, json_to_cel(value));
@@ -311,6 +311,31 @@ pub(crate) fn json_to_cel(json: &JsonValue) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cel's stdlib `bool()` converts a bool and the CEL spec's ten string
+    /// spellings, and refuses any other string or type.
+    #[test]
+    fn bool_converts_what_the_cel_spec_names() {
+        let data: HashMap<String, JsonValue> = HashMap::new();
+        for (expr, want) in [
+            ("bool(true)", Some(true)),
+            ("bool('1')", Some(true)),
+            ("bool('t')", Some(true)),
+            ("bool('TRUE')", Some(true)),
+            ("bool('True')", Some(true)),
+            ("bool('0')", Some(false)),
+            ("bool('f')", Some(false)),
+            ("bool('False')", Some(false)),
+            ("bool('yes')", None),
+            ("bool(1)", None),
+        ] {
+            let got = match evaluate(expr, &data) {
+                Ok(Value::Bool(b)) => Some(b),
+                _ => None,
+            };
+            assert_eq!(got, want, "{expr}");
+        }
+    }
 
     /// Reading the profile before config exists must not pin the default.
     ///

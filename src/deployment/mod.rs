@@ -74,6 +74,8 @@
 //!     singleton: false,
 //!     service_account: ServiceAccount::Own,
 //!     hot_paths: vec![],
+//!     openssl_conf: scalo::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+//!     memory: None,
 //! };
 //!
 //! // Generate production Dockerfile (without identity annotations. New
@@ -101,6 +103,7 @@ mod error;
 pub mod generate;
 mod keda;
 mod listeners;
+mod memory_profile;
 mod native_deps;
 mod registry;
 mod schema_compat;
@@ -114,10 +117,10 @@ pub mod waves;
 pub use app_project::{AppProjectContract, AppProjectDestination, generate_argocd_app_project};
 pub use capability::{Capability, FieldSpec, FieldType};
 pub use contract::{
-    CONTRACT_SCHEMA_VERSION, DEFAULT_LABEL_NAMESPACE, DEFAULT_METRICS_PORT, DeploymentContract,
-    HealthContract, ImageProfile, OciLabels, PortCondition, PortContract, ResourceList,
-    ResourcesContract, SecretEnvContract, SecretGroupContract, SecurityContract, ServiceAccount,
-    WritablePath,
+    CONTRACT_SCHEMA_VERSION, DEFAULT_LABEL_NAMESPACE, DEFAULT_METRICS_PORT, DEFAULT_OPENSSL_CONF,
+    DeploymentContract, HealthContract, ImageProfile, OciLabels, PortCondition, PortContract,
+    ResourceList, ResourcesContract, SecretEnvContract, SecretGroupContract, SecurityContract,
+    ServiceAccount, WritablePath,
 };
 pub use contract_identity::{ContractIdentity, IdentityError, KEY_SEGMENT, VERSION};
 #[cfg(feature = "config-schema")]
@@ -126,8 +129,8 @@ pub use dials::{DIAL_KEYWORD, DIAL_TIERS, DialError, dials};
 #[cfg(feature = "config-schema")]
 pub use emit::config_schema_json;
 pub use emit::{
-    assert_listeners_declared, assert_no_config_artifact_drift, check_config_artifact_drift,
-    emit_config_artifacts,
+    assert_listeners_declared, assert_no_config_artifact_drift, check_catalogue_against_schema,
+    check_config_artifact_drift, emit_config_artifacts,
 };
 pub use error::{ContractMismatch, DeploymentError};
 pub use generate::{
@@ -135,6 +138,7 @@ pub use generate::{
     generate_runtime_stage,
 };
 pub use keda::{KafkaLagTrigger, KedaConfig, KedaContract};
+pub use memory_profile::{BenchLoad, MemoryProfile, MemoryReading};
 pub use native_deps::{AptRepoContract, BaseDistro, NativeDepsContract};
 pub use registry::{
     DEFAULT_BASE_DISTRO, DEFAULT_BASE_IMAGE, base_distro_from_cascade, base_image_from_cascade,

@@ -27,12 +27,12 @@
 //! println!("Resolved topics: {:?}", topics);
 //! ```
 
-use regex::Regex;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::admin::KafkaAdmin;
 use super::config::{KafkaConfig, SuppressionRule};
+use crate::strmatch::StrMatcherSet;
 use crate::transport::error::{TransportError, TransportResult};
 
 // ============================================================================
@@ -48,8 +48,7 @@ use crate::transport::error::{TransportError, TransportResult};
 pub struct TopicResolver {
     config: KafkaConfig,
     suppression_rules: Vec<SuppressionRule>,
-    include_patterns: Vec<Regex>,
-    exclude_patterns: Vec<Regex>,
+    filters: TopicFilters,
 }
 
 impl TopicResolver {
@@ -67,13 +66,11 @@ impl TopicResolver {
     pub fn new(config: &KafkaConfig) -> TransportResult<Self> {
         // Refuse a bad config now: a refresh treats a failure as transient.
         drop(KafkaAdmin::new(config)?);
-        let include_patterns = compile_patterns(&config.topic_include)?;
-        let exclude_patterns = compile_patterns(&config.topic_exclude)?;
+        let filters = TopicFilters::new(&config.topic_include, &config.topic_exclude)?;
         Ok(Self {
             suppression_rules: config.topic_suppression_rules.clone(),
             config: config.clone(),
-            include_patterns,
-            exclude_patterns,
+            filters,
         })
     }
 
@@ -97,7 +94,7 @@ impl TopicResolver {
 
         let mut resolved: Vec<String> = after_suppression
             .into_iter()
-            .filter(|t| passes_filters(t, &self.include_patterns, &self.exclude_patterns))
+            .filter(|t| self.filters.passes(t))
             .collect();
 
         resolved.sort();
@@ -119,22 +116,8 @@ impl std::fmt::Debug for TopicResolver {
                     .map(|r| format!("{} -> {}", r.preferred_suffix, r.suppressed_suffix))
                     .collect::<Vec<_>>(),
             )
-            .field(
-                "include_patterns",
-                &self
-                    .include_patterns
-                    .iter()
-                    .map(Regex::as_str)
-                    .collect::<Vec<_>>(),
-            )
-            .field(
-                "exclude_patterns",
-                &self
-                    .exclude_patterns
-                    .iter()
-                    .map(Regex::as_str)
-                    .collect::<Vec<_>>(),
-            )
+            .field("include_patterns", &self.config.topic_include)
+            .field("exclude_patterns", &self.config.topic_exclude)
             .finish_non_exhaustive()
     }
 }
@@ -182,20 +165,58 @@ pub fn apply_suppression_rules(topics: Vec<String>, rules: &[SuppressionRule]) -
 // Filter Logic
 // ============================================================================
 
-/// Check if a topic passes include/exclude regex filters.
+/// Include and exclude regex patterns over topic names.
 ///
 /// - **Include**: if patterns exist, the topic MUST match at least one (OR).
 ///   Empty include list means all topics are accepted.
 /// - **Exclude**: the topic MUST NOT match any pattern (OR). Exclude wins over include.
-#[must_use]
-pub fn passes_filters(topic: &str, include: &[Regex], exclude: &[Regex]) -> bool {
-    if !include.is_empty() && !include.iter().any(|r| r.is_match(topic)) {
-        return false;
+pub struct TopicFilters {
+    include: Option<StrMatcherSet>,
+    exclude: Option<StrMatcherSet>,
+}
+
+impl TopicFilters {
+    /// Compile `include` and `exclude`, each read as one set.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Config`] naming the pattern a set refuses.
+    pub fn new(include: &[String], exclude: &[String]) -> TransportResult<Self> {
+        Ok(Self {
+            include: compile_set(include)?,
+            exclude: compile_set(exclude)?,
+        })
     }
-    if exclude.iter().any(|r| r.is_match(topic)) {
-        return false;
+
+    /// Whether `topic` passes both lists.
+    #[must_use]
+    pub fn passes(&self, topic: &str) -> bool {
+        self.include
+            .as_ref()
+            .is_none_or(|set| set.is_match(topic.as_bytes()))
+            && !self
+                .exclude
+                .as_ref()
+                .is_some_and(|set| set.is_match(topic.as_bytes()))
     }
-    true
+}
+
+impl std::fmt::Debug for TopicFilters {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopicFilters")
+            .field("include", &self.include.is_some())
+            .field("exclude", &self.exclude.is_some())
+            .finish()
+    }
+}
+
+fn compile_set(patterns: &[String]) -> TransportResult<Option<StrMatcherSet>> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    StrMatcherSet::new(patterns)
+        .map(Some)
+        .map_err(|e| TransportError::Config(format!("Invalid topic filter regex: {e}")))
 }
 
 /// [`TopicResolver::resolve`] on tokio's blocking pool, where its broker
@@ -208,17 +229,6 @@ pub(super) async fn resolve_off_runtime(
     tokio::task::spawn_blocking(move || resolver.resolve())
         .await
         .map_err(|e| TransportError::Internal(format!("topic resolve task failed: {e}")))?
-}
-
-fn compile_patterns(patterns: &[String]) -> TransportResult<Vec<Regex>> {
-    patterns
-        .iter()
-        .map(|p| {
-            Regex::new(p).map_err(|e| {
-                TransportError::Config(format!("Invalid topic filter regex '{p}': {e}"))
-            })
-        })
-        .collect()
 }
 
 // ============================================================================
@@ -461,41 +471,42 @@ mod tests {
         assert!(result.contains(&"other_land".to_string()));
     }
 
-    #[test]
-    fn passes_filters_empty() {
-        assert!(passes_filters("auth_land", &[], &[]));
+    fn strings(patterns: &[&str]) -> Vec<String> {
+        patterns.iter().map(|p| (*p).to_owned()).collect()
     }
 
     #[test]
-    fn passes_filters_include_only() {
-        let include = vec![Regex::new("^auth").unwrap()];
-        assert!(passes_filters("auth_land", &include, &[]));
-        assert!(!passes_filters("events_land", &include, &[]));
-    }
-
-    #[test]
-    fn passes_filters_exclude_only() {
-        let exclude = vec![Regex::new("^test_").unwrap()];
-        assert!(passes_filters("auth_land", &[], &exclude));
-        assert!(!passes_filters("test_land", &[], &exclude));
-    }
-
-    #[test]
-    fn passes_filters_both() {
-        let include = vec![Regex::new("_land$").unwrap()];
-        let exclude = vec![Regex::new("^test_").unwrap()];
-        assert!(passes_filters("auth_land", &include, &exclude));
-        assert!(!passes_filters("test_land", &include, &exclude));
-        assert!(!passes_filters("auth_load", &include, &exclude));
+    fn filters_apply_include_then_exclude() {
+        // (include, exclude, topic, passes)
+        let cases: [(&[&str], &[&str], &str, bool); 9] = [
+            (&[], &[], "auth_land", true),
+            (&["^auth"], &[], "auth_land", true),
+            (&["^auth"], &[], "events_land", false),
+            (&[], &["^test_"], "auth_land", true),
+            (&[], &["^test_"], "test_land", false),
+            (&["_land$"], &["^test_"], "auth_land", true),
+            (&["_land$"], &["^test_"], "test_land", false),
+            (&["_land$"], &["^test_"], "auth_load", false),
+            (&["^auth", "_land$"], &[], "events_land", true),
+        ];
+        for (include, exclude, topic, passes) in cases {
+            let filters = TopicFilters::new(&strings(include), &strings(exclude)).unwrap();
+            assert_eq!(
+                filters.passes(topic),
+                passes,
+                "{include:?} {exclude:?} {topic}"
+            );
+        }
     }
 
     #[test]
     fn default_excludes_drop_dlq_and_internal_topics() {
-        let exclude =
-            compile_patterns(&crate::transport::KafkaConfig::default().topic_exclude).unwrap();
+        let filters =
+            TopicFilters::new(&[], &crate::transport::KafkaConfig::default().topic_exclude)
+                .unwrap();
         for dropped in [
-            "dfe_loader_dlq",
-            "dfe_transform_dlq",
+            "event_loader_dlq",
+            "event_transform_dlq",
             "__consumer_offsets",
             "strimzi.cruisecontrol.metrics",
             "strimzi.cruisecontrol.partitionmetricsamples",
@@ -506,7 +517,7 @@ mod tests {
             "connect-offsets",
             "connect-status",
         ] {
-            assert!(!passes_filters(dropped, &[], &exclude), "{dropped} passed");
+            assert!(!filters.passes(dropped), "{dropped} passed");
         }
         for kept in [
             "default_land",
@@ -515,21 +526,17 @@ mod tests {
             "connect-events_land",
             "confluent_land",
         ] {
-            assert!(passes_filters(kept, &[], &exclude), "{kept} was dropped");
+            assert!(filters.passes(kept), "{kept} was dropped");
         }
     }
 
     #[test]
-    fn compile_patterns_invalid_regex() {
-        let result = compile_patterns(&["[invalid".to_string()]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn compile_patterns_valid() {
-        let result = compile_patterns(&["^auth".to_string(), "_land$".to_string()]);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().len(), 2);
+    fn an_invalid_pattern_is_refused() {
+        let err = TopicFilters::new(&strings(&["^auth", "[invalid"]), &[]).unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid topic filter regex"),
+            "{err}"
+        );
     }
 
     /// A shutdown ends the loop at once, not when the broker metadata fetch of

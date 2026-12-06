@@ -3,6 +3,368 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.69](https://github.com/hyperi-io/scalo-rs/compare/v2.14.68...v2.14.69) (2026-12-04)
+
+### Bug Fixes
+
+* **kafka:** reject clients that can't meet their TLS floor ([26ece09](https://github.com/hyperi-io/scalo-rs/commit/26ece099669dbae72455d76a7c688bb3015b0f59)), closes [#254](https://github.com/hyperi-io/scalo-rs/issues/254) [#256](https://github.com/hyperi-io/scalo-rs/issues/256)
+
+## [2.14.68](https://github.com/hyperi-io/scalo-rs/compare/v2.14.67...v2.14.68) (2026-12-04)
+
+### Bug Fixes
+
+* **deployment:** correct the native deps doctests ([f76523c](https://github.com/hyperi-io/scalo-rs/commit/f76523c9e963c6004e42bf81bd6b9151f5848f73))
+* **deps:** move to grippo 0.3 and cel 0.16 ([1f7f210](https://github.com/hyperi-io/scalo-rs/commit/1f7f2102ecbf04b1e551898bf83c4c0dcb8d4b59))
+
+## [2.14.67](https://github.com/hyperi-io/scalo-rs/compare/v2.14.66...v2.14.67) (2026-12-04)
+
+### Bug Fixes
+
+* define TLS profiles and reject plaintext gRPC ([8771a4a](https://github.com/hyperi-io/scalo-rs/commit/8771a4abbe1b66814da300ebaa1e1f6bb704b26a))
+* **otel:** export OTLP over scalo's client TLS ([07ee8fe](https://github.com/hyperi-io/scalo-rs/commit/07ee8fe2a2c745119aaafec9995f30565f6c1604))
+* **tls:** pin OpenSSL 3.5 for interop tests ([e2c3aa3](https://github.com/hyperi-io/scalo-rs/commit/e2c3aa3e66ae69481cd02c2d1499a3f952027fff))
+
+## [2.14.66](https://github.com/hyperi-io/scalo-rs/compare/v2.14.65...v2.14.66) (2026-12-04)
+
+### Bug Fixes
+
+* end every probe body with a newline ([cbcc75f](https://github.com/hyperi-io/scalo-rs/commit/cbcc75f5fde7d16ae7343423f7f8942a66229f00))
+* print CEL parse and YAML errors once and on one line ([4a8ac78](https://github.com/hyperi-io/scalo-rs/commit/4a8ac783463c4269e4895c5ff1c96d83d7dc0f1b))
+* **transport:** build the drop-each-poll test helper on unix only ([868c870](https://github.com/hyperi-io/scalo-rs/commit/868c8705366a73e9a952ebc844f75766080e5c1a))
+* **transport:** keep file open tasks across dropped recv calls ([66e2914](https://github.com/hyperi-io/scalo-rs/commit/66e29148a4a056c1478d68d6f86fbbce955a387a))
+
+## [2.14.65](https://github.com/hyperi-io/scalo-rs/compare/v2.14.64...v2.14.65) (2026-12-02)
+
+### Bug Fixes
+
+* **metrics:** warn when two metric names map to one series ([8ef31f1](https://github.com/hyperi-io/scalo-rs/commit/8ef31f16966ec9c4b81c1cd89aae7d23af1a4388))
+* **transport:** count dropped syslog header bytes ([417db8d](https://github.com/hyperi-io/scalo-rs/commit/417db8dd10f1cbb96cb5858f3f007ea0a135ef94))
+
+## [2.14.64](https://github.com/hyperi-io/scalo-rs/compare/v2.14.63...v2.14.64) (2026-12-02)
+
+### Bug Fixes
+
+* **config:** keep quoted non-ASCII env values out of figment's unescape ([53170e4](https://github.com/hyperi-io/scalo-rs/commit/53170e4fbf0f59b440fd6ba865a8d3f1674b0373))
+* **config:** read no env vars when the env prefix is empty ([438bea6](https://github.com/hyperi-io/scalo-rs/commit/438bea6b874c8528d30e2d098dd3f28107230626))
+* **config:** warn and treat non-UTF-8 env values as unset ([d9a42bc](https://github.com/hyperi-io/scalo-rs/commit/d9a42bc2373a35a41d2586ba5e4e3e0565225397))
+* handle BOMs and non-ASCII names in parsing, masking and config ([4ac0f8f](https://github.com/hyperi-io/scalo-rs/commit/4ac0f8fdfbb4741dd9288a775681cd888e79b213))
+* **logger:** escape C1 controls and line separators in JSON lines ([1b26d8c](https://github.com/hyperi-io/scalo-rs/commit/1b26d8ca6ba6abf264e8e159bcb5f3c013fff616))
+* **transport:** read Kafka header names without rdkafka's UTF-8 unwrap ([213c4c0](https://github.com/hyperi-io/scalo-rs/commit/213c4c044a865ea5c8bb248f655e7494a30c5ff3))
+* **transport:** treat valid UTF-8 as text ([a0d98f9](https://github.com/hyperi-io/scalo-rs/commit/a0d98f9e15adf0be0b5e39e0182be69513e03968))
+
+## [2.14.63](https://github.com/hyperi-io/scalo-rs/compare/v2.14.62...v2.14.63) (2026-12-02)
+
+### Bug Fixes
+
+* **grippo:** pass through grippo's kv and csv parsers ([80a98cb](https://github.com/hyperi-io/scalo-rs/commit/80a98cb625bb3ad6a275fd47ab63cc6add3f4cfb))
+* **transport:** compile a tier 1 filter once ([e4e82dd](https://github.com/hyperi-io/scalo-rs/commit/e4e82ddb61222a799628030d36ce25fdff07627c))
+
+## [2.14.62](https://github.com/hyperi-io/scalo-rs/compare/v2.14.61...v2.14.62) (2026-12-02)
+
+### Bug Fixes
+
+* **deployment:** let an apt repo set env vars for its install ([a79d940](https://github.com/hyperi-io/scalo-rs/commit/a79d94015a21c19077fdf13819a5072fa76f1a79))
+* **secrets:** drop a cached secret the provider says is gone ([d0c61cb](https://github.com/hyperi-io/scalo-rs/commit/d0c61cb5093e821e4b994ba775f07d017b0bc645))
+
+## [2.14.61](https://github.com/hyperi-io/scalo-rs/compare/v2.14.60...v2.14.61) (2026-12-01)
+
+### Bug Fixes
+
+* **deps:** raise the grippo floor to 0.2.3 ([8592738](https://github.com/hyperi-io/scalo-rs/commit/85927387eaf796eb2b4c8e7f820aeea625a3fba2))
+
+## [2.14.60](https://github.com/hyperi-io/scalo-rs/compare/v2.14.59...v2.14.60) (2026-12-01)
+
+### Bug Fixes
+
+* mask JSON log lines in place ([97c6823](https://github.com/hyperi-io/scalo-rs/commit/97c6823c90250d9e974bdb571147b3919dd4e6c3))
+
+## [2.14.59](https://github.com/hyperi-io/scalo-rs/compare/v2.14.58...v2.14.59) (2026-12-01)
+
+### Bug Fixes
+
+* add grippo framing, backtracking and syslog passthroughs ([67b8f5d](https://github.com/hyperi-io/scalo-rs/commit/67b8f5dc406c4cdc8eef21ebaa46785f340a9cdc))
+
+## [2.14.58](https://github.com/hyperi-io/scalo-rs/compare/v2.14.57...v2.14.58) (2026-12-01)
+
+### Bug Fixes
+
+* reload on any config file change and use grippo's CEL names ([ea0aa54](https://github.com/hyperi-io/scalo-rs/commit/ea0aa54e71d42f06df374e2825778b79dc6f7f12))
+
+## [2.14.57](https://github.com/hyperi-io/scalo-rs/compare/v2.14.56...v2.14.57) (2026-12-01)
+
+### Bug Fixes
+
+* take grippo 0.2 and fix differences with scalo-py ([99cad65](https://github.com/hyperi-io/scalo-rs/commit/99cad65f7b947269782fc99afd427bbf9a82fc49))
+
+## [2.14.56](https://github.com/hyperi-io/scalo-rs/compare/v2.14.55...v2.14.56) (2026-12-01)
+
+### Bug Fixes
+
+* **logger:** make phone masking opt-in ([7c8db95](https://github.com/hyperi-io/scalo-rs/commit/7c8db9546a158d488bbb68ed711ecdb5908f3e69))
+* re-export grippo and mask PII in log lines ([d9cce30](https://github.com/hyperi-io/scalo-rs/commit/d9cce302517368cc332866e71e8792852da605ba))
+
+## [2.14.55](https://github.com/hyperi-io/scalo-rs/compare/v2.14.54...v2.14.55) (2026-11-30)
+
+### Bug Fixes
+
+* **parse:** take grippo 0.1.3 and its stock parsers ([9361195](https://github.com/hyperi-io/scalo-rs/commit/9361195fca17101bca49577b1d792273db5170d0))
+* **transport:** cache the filter match counters ([27f84ea](https://github.com/hyperi-io/scalo-rs/commit/27f84ea00b6c3b477d37f004b25de3ec9e818c46))
+* **wasm:** run a guest as a grippo parser ([6547f15](https://github.com/hyperi-io/scalo-rs/commit/6547f156104e6d6bddc8bcd1efda029cd8cc61c3))
+
+## [2.14.54](https://github.com/hyperi-io/scalo-rs/compare/v2.14.53...v2.14.54) (2026-11-30)
+
+### Bug Fixes
+
+* move matching and masking onto grippo ([218af9c](https://github.com/hyperi-io/scalo-rs/commit/218af9c082af649f7c6927af62ea724b2cd7c33a))
+
+## [2.14.53](https://github.com/hyperi-io/scalo-rs/compare/v2.14.52...v2.14.53) (2026-11-30)
+
+### Bug Fixes
+
+* **rules:** read numbers as serde_json prints them ([98842c5](https://github.com/hyperi-io/scalo-rs/commit/98842c5846deb2d108a2b8f27306eba4180637f7))
+
+## [2.14.52](https://github.com/hyperi-io/scalo-rs/compare/v2.14.51...v2.14.52) (2026-11-30)
+
+### Bug Fixes
+
+* **deps:** use registry 3 and keep wasmtime LTS ([2964007](https://github.com/hyperi-io/scalo-rs/commit/2964007b04b76e5ad0c0f844a863e707e93aabcb))
+* **transport:** keep the filter engine UnwindSafe ([1872b33](https://github.com/hyperi-io/scalo-rs/commit/1872b339779e326a418a87bac9adda4852eafd4f))
+
+## [2.14.51](https://github.com/hyperi-io/scalo-rs/compare/v2.14.50...v2.14.51) (2026-11-30)
+
+### Bug Fixes
+
+* **deps:** vector 0.62.0 for the compat tests ([ffeae8f](https://github.com/hyperi-io/scalo-rs/commit/ffeae8f120100bc46edb2375f4a3dba3628919c0))
+* **strmatch:** anchored sets, tier-1 quotes ([d04fc91](https://github.com/hyperi-io/scalo-rs/commit/d04fc9118649036c843bc5d3d44ac2ac389225db))
+
+## [2.14.50](https://github.com/hyperi-io/scalo-rs/compare/v2.14.49...v2.14.50) (2026-11-30)
+
+### Bug Fixes
+
+* **transport:** filter eval counts, has, escapes ([4885ba2](https://github.com/hyperi-io/scalo-rs/commit/4885ba24dbfc661eadd2e9190ce8c5cf1acdd5f7))
+
+## [2.14.49](https://github.com/hyperi-io/scalo-rs/compare/v2.14.48...v2.14.49) (2026-11-29)
+
+### Bug Fixes
+
+* **deployment:** suggest values for open fields ([28f200b](https://github.com/hyperi-io/scalo-rs/commit/28f200bcccc9c916d96397683382bdb19f0b41ec))
+
+## [2.14.48](https://github.com/hyperi-io/scalo-rs/compare/v2.14.47...v2.14.48) (2026-11-28)
+
+### Bug Fixes
+
+* **auth:** take tokio Instant for credential renewal ([94c83e3](https://github.com/hyperi-io/scalo-rs/commit/94c83e3e21a1ed61a42113d5fa4264b1c5f8385d)), closes [#678](https://github.com/hyperi-io/scalo-rs/issues/678)
+* **governor:** wait for rate limit tokens on tokio's timer ([f871176](https://github.com/hyperi-io/scalo-rs/commit/f87117682a3dce803614db3ecc0094f55e50a287)), closes [#679](https://github.com/hyperi-io/scalo-rs/issues/679)
+* **http:** compress outbound bodies off the runtime worker ([9ae7cf8](https://github.com/hyperi-io/scalo-rs/commit/9ae7cf8fdcc8f6a84d779d397f793a420e47fad1)), closes [#672](https://github.com/hyperi-io/scalo-rs/issues/672)
+* **http:** move body splitting off the runtime worker ([43700b1](https://github.com/hyperi-io/scalo-rs/commit/43700b1112bd844cee498c6a3d045077e65ff811)), closes [#673](https://github.com/hyperi-io/scalo-rs/issues/673)
+* **kafka:** find a released offset's run by binary search ([eb9f58c](https://github.com/hyperi-io/scalo-rs/commit/eb9f58c38ac57557aa3aea5729ebf0a975554ffe)), closes [#676](https://github.com/hyperi-io/scalo-rs/issues/676)
+* **logger:** write log lines from one thread ([8e41d6c](https://github.com/hyperi-io/scalo-rs/commit/8e41d6ca148c87c34482727f8331f77303a92fb1)), closes [#674](https://github.com/hyperi-io/scalo-rs/issues/674)
+* **metrics:** refresh process gauges off the runtime worker ([8b694a1](https://github.com/hyperi-io/scalo-rs/commit/8b694a145b1ed35c1b6b6ccc63afce0186567a3b)), closes [#677](https://github.com/hyperi-io/scalo-rs/issues/677)
+* **runtime:** refuse to start below the x86_64 CPU floor ([661f191](https://github.com/hyperi-io/scalo-rs/commit/661f19104ccb2696685b25d7ce1b0fbdce78a2ac))
+* **test:** add tokio compatibility checks ([cefa07c](https://github.com/hyperi-io/scalo-rs/commit/cefa07cc5a426f89380243f452e88625a6be297b))
+* **transport:** take tokio Instant for deadlines ([4932b45](https://github.com/hyperi-io/scalo-rs/commit/4932b45d91da0367352c4af292c41cad90c2ba8a)), closes [#678](https://github.com/hyperi-io/scalo-rs/issues/678)
+* **worker:** lease the pool semaphore per split ([eab390c](https://github.com/hyperi-io/scalo-rs/commit/eab390ce701c96c73b589a2cc5f6b94620e3f383)), closes [#671](https://github.com/hyperi-io/scalo-rs/issues/671)
+
+## [2.14.47](https://github.com/hyperi-io/scalo-rs/compare/v2.14.46...v2.14.47) (2026-11-27)
+
+### Bug Fixes
+
+* **grpc:** reserve coalescer room before framing a block ([b24e30f](https://github.com/hyperi-io/scalo-rs/commit/b24e30ff795d6e413b95ed2db989bccdc8afd625)), closes [#523](https://github.com/hyperi-io/scalo-rs/issues/523)
+* **http:** add a request body timeout ([4afcb4e](https://github.com/hyperi-io/scalo-rs/commit/4afcb4ec5083e7629ecc6bdea40fedeee31084ac)), closes [#643](https://github.com/hyperi-io/scalo-rs/issues/643)
+* **metrics:** reuse recorder and warn on settings mismatch ([71813d4](https://github.com/hyperi-io/scalo-rs/commit/71813d40f5fb6a9313a7f34dadb81f8547f94912)), closes [#645](https://github.com/hyperi-io/scalo-rs/issues/645)
+* **syslog:** cap the UDP batch and count cut-off TCP frames ([6542c9e](https://github.com/hyperi-io/scalo-rs/commit/6542c9ee0db93fe341e97adbd8cb117b1dd7ed72)), closes [#644](https://github.com/hyperi-io/scalo-rs/issues/644)
+* **test:** check that slow processes run off the worker ([dbfe5bd](https://github.com/hyperi-io/scalo-rs/commit/dbfe5bddee8bcc5be62a9e5dea4240bcd0b2a3eb)), closes [#642](https://github.com/hyperi-io/scalo-rs/issues/642)
+
+## [2.14.46](https://github.com/hyperi-io/scalo-rs/compare/v2.14.45...v2.14.46) (2026-11-27)
+
+### Bug Fixes
+
+* **config:** add load_typed_strict for misspelt keys ([b6079d3](https://github.com/hyperi-io/scalo-rs/commit/b6079d334aa55b4dc2910724deae82e6f93618cd)), closes [#517](https://github.com/hyperi-io/scalo-rs/issues/517)
+* **deployment:** build runtime images on ubuntu:26.04 ([25444ea](https://github.com/hyperi-io/scalo-rs/commit/25444ea3c347fc98539ace77125cbc71b54ae723)), closes [#519](https://github.com/hyperi-io/scalo-rs/issues/519)
+* **deployment:** retry image pulls before creating test containers ([b511d46](https://github.com/hyperi-io/scalo-rs/commit/b511d46bc3590c0954f8208cf10a17da5ee23279)), closes [#435](https://github.com/hyperi-io/scalo-rs/issues/435)
+* **dlq:** mark DlqError non_exhaustive ([0737480](https://github.com/hyperi-io/scalo-rs/commit/0737480e2f9d566bce8fb04aeb0901bab79567e5)), closes [#518](https://github.com/hyperi-io/scalo-rs/issues/518)
+* **grpc:** withdraw expired joined blocks ([f6e4230](https://github.com/hyperi-io/scalo-rs/commit/f6e42303327232c5ccc645285fc7f6b62a540da6)), closes [#523](https://github.com/hyperi-io/scalo-rs/issues/523)
+* **kafka:** remove ssl_skip_verify ([9ecbcc9](https://github.com/hyperi-io/scalo-rs/commit/9ecbcc9cff2b14e3da29af27c88419be041d29fa))
+* **shutdown:** read the shutdown section at the first signal ([dc4732a](https://github.com/hyperi-io/scalo-rs/commit/dc4732a2e0b014e676f108358260426713ddfc54))
+* **transport:** read the new file on the first pass after rotation ([59f954d](https://github.com/hyperi-io/scalo-rs/commit/59f954d96cd6fdc85fcaaba5fe22d30e457e0f6e))
+
+## [2.14.45](https://github.com/hyperi-io/scalo-rs/compare/v2.14.44...v2.14.45) (2026-11-27)
+
+### Bug Fixes
+
+* **grpc:** limit a listener's queued bytes, streams and requests ([027fdfa](https://github.com/hyperi-io/scalo-rs/commit/027fdfa01098e85c4410b3078f35e093c548e4ca)), closes [#651](https://github.com/hyperi-io/scalo-rs/issues/651)
+* **kafka:** keep a sender ready while another topic delivers ([6ba3bc1](https://github.com/hyperi-io/scalo-rs/commit/6ba3bc1519c478e6957c43f2967f34d4c46e5a44)), closes [#650](https://github.com/hyperi-io/scalo-rs/issues/650)
+
+## [2.14.44](https://github.com/hyperi-io/scalo-rs/compare/v2.14.43...v2.14.44) (2026-11-27)
+
+### Bug Fixes
+
+* **auth:** cap token and OTLP response bodies ([f14bd7e](https://github.com/hyperi-io/scalo-rs/commit/f14bd7eddedeab6e58d288886845612b921f1231))
+
+## [2.14.43](https://github.com/hyperi-io/scalo-rs/compare/v2.14.42...v2.14.43) (2026-11-27)
+
+### Bug Fixes
+
+* config deadlock, CEL MsgPack filtering, docs ([e4e4318](https://github.com/hyperi-io/scalo-rs/commit/e4e4318c283d3d3b8b978ef7b9172e8009b6a977))
+
+## [2.14.42](https://github.com/hyperi-io/scalo-rs/compare/v2.14.41...v2.14.42) (2026-11-27)
+
+### Bug Fixes
+
+* **chart:** let an overlay replace a platform's env in scalo-service ([6ea34da](https://github.com/hyperi-io/scalo-rs/commit/6ea34dab7214ed0a24c8f50674629c6a022dd520))
+* **chart:** spread scalo-service pods across nodes by default ([331efd5](https://github.com/hyperi-io/scalo-rs/commit/331efd59e5e0acc70cea0d30ae84e2122e08b06d))
+* **config:** snapshot version with its config ([57c5975](https://github.com/hyperi-io/scalo-rs/commit/57c5975813058312ff6ccc2af665b1ac1777ebe2)), closes [#427](https://github.com/hyperi-io/scalo-rs/issues/427)
+* **deployment:** add memory profiles to contracts ([eccd9ba](https://github.com/hyperi-io/scalo-rs/commit/eccd9baca92dc1673e2854784417a394ae05f31a)), closes [#384](https://github.com/hyperi-io/scalo-rs/issues/384)
+* **engine:** run process off the runtime worker ([1f6239f](https://github.com/hyperi-io/scalo-rs/commit/1f6239f1383a5c836bb65934d9e4f5778fda06b7)), closes [#431](https://github.com/hyperi-io/scalo-rs/issues/431)
+* **file:** save the read position in file order ([da08148](https://github.com/hyperi-io/scalo-rs/commit/da08148f4a190b4e7bf26fea790c11014b768bf2)), closes [#270](https://github.com/hyperi-io/scalo-rs/issues/270)
+* **file:** wait at EOF before returning an empty batch ([342721c](https://github.com/hyperi-io/scalo-rs/commit/342721c5a7951dc9f27fc53db47e46c92a7918af)), closes [#619](https://github.com/hyperi-io/scalo-rs/issues/619)
+* **governor:** remove gate health entry on drop ([f970c88](https://github.com/hyperi-io/scalo-rs/commit/f970c8830ebb62b1245d1f4d8c27daffd7916028)), closes [#428](https://github.com/hyperi-io/scalo-rs/issues/428)
+* **governor:** use the start budget for release window receives ([f1ef789](https://github.com/hyperi-io/scalo-rs/commit/f1ef7897e5e20b53d601cfeaedc54c008b41267b))
+* **grpc:** serve TLS on the Push listener ([4f095af](https://github.com/hyperi-io/scalo-rs/commit/4f095af7ec377f1beea4a079de1f678312044c4b))
+* **http:** hold POST responses until records are released ([16c0801](https://github.com/hyperi-io/scalo-rs/commit/16c0801969579f7dd38f283908c77897fb241108)), closes [#270](https://github.com/hyperi-io/scalo-rs/issues/270)
+* **kafka:** hold acknowledged offsets as ranges ([68f34c8](https://github.com/hyperi-io/scalo-rs/commit/68f34c8669164ddbd6499821be755ef24cb7b809)), closes [#208](https://github.com/hyperi-io/scalo-rs/issues/208)
+* **kafka:** rebuild the consumer on the blocking pool ([4d2dfae](https://github.com/hyperi-io/scalo-rs/commit/4d2dfae2ebf16ea7bdffc8d02d437b1940b9d297)), closes [#230](https://github.com/hyperi-io/scalo-rs/issues/230)
+* **metrics:** add per-org ingest usage group ([966179e](https://github.com/hyperi-io/scalo-rs/commit/966179e83387f07d384e493656ba93dc207b5fc1)), closes [#373](https://github.com/hyperi-io/scalo-rs/issues/373)
+* **metrics:** expire idle counters and histograms ([259030a](https://github.com/hyperi-io/scalo-rs/commit/259030a2793e5b023e02e7f1dea976f0f9d99f07)), closes [#432](https://github.com/hyperi-io/scalo-rs/issues/432)
+* replace DFE and HyperI example names ([4a56137](https://github.com/hyperi-io/scalo-rs/commit/4a561373de631ad0cf0a341a5bcf93fdb1223338))
+* **shutdown:** add a drain deadline and a second signal exit ([321df2a](https://github.com/hyperi-io/scalo-rs/commit/321df2a271f65ed250bad77effd7065c96ebb153))
+* **tls:** let an app set the TLS profile defaults ([d512e0b](https://github.com/hyperi-io/scalo-rs/commit/d512e0b250df8f5d3109b87e67876e67020a7b06))
+* **tls:** warn about TLS 1.2 once an hour per role and profile ([c84bd32](https://github.com/hyperi-io/scalo-rs/commit/c84bd32f3a7ba2c3e46a28cb58081d009b1af3b0))
+
+## [2.14.41](https://github.com/hyperi-io/scalo-rs/compare/v2.14.40...v2.14.41) (2026-11-26)
+
+### Bug Fixes
+
+* **build:** line-tables-only debuginfo for tests ([1b297b2](https://github.com/hyperi-io/scalo-rs/commit/1b297b2a8ebc07903f316908ec95c1f0f8fdab47))
+* **ci:** fail the quality stage on any rustdoc warning ([dbc6880](https://github.com/hyperi-io/scalo-rs/commit/dbc6880070ed71db9ad6c860cbee4c57d91151a4))
+* **concurrency:** split batches at the byte limit ([d374235](https://github.com/hyperi-io/scalo-rs/commit/d374235d26d661dd5b2ea4235d94e1d6c35ec96a))
+* **deployment:** join each catalogue field to its schema option ([2473a41](https://github.com/hyperi-io/scalo-rs/commit/2473a41033ca84a5cef662220c193d7dbcd76a44))
+* **docs:** make doc links resolve in every feature build ([afaa943](https://github.com/hyperi-io/scalo-rs/commit/afaa943fbf16d27ee588d67d78eaad241c6f5d00))
+* **filter:** support CEL rule actions on evaluation errors ([96e8dc0](https://github.com/hyperi-io/scalo-rs/commit/96e8dc00a043fce9073ab4f185f56f044eec5863))
+* **kafka:** preserve record headers across a hop ([220eac2](https://github.com/hyperi-io/scalo-rs/commit/220eac23d0c61f71f973a1e1c9cd7e82814d24ba))
+* **kafka:** set the message timestamp from the record ([13aede1](https://github.com/hyperi-io/scalo-rs/commit/13aede1a7800f48d5ab911ce1134995d70ee2369))
+* **metrics:** describe every series scalo writes in the manifest ([6ac3128](https://github.com/hyperi-io/scalo-rs/commit/6ac31282236905079e964ee61537a6b1744a3dbe)), closes [#137](https://github.com/hyperi-io/scalo-rs/issues/137)
+* **metrics:** render the installed recorder from a later manager ([27bd43f](https://github.com/hyperi-io/scalo-rs/commit/27bd43f26e2c757da2996a919af73ec3c46f41f3))
+* **secrets:** key each cached source on what it reads ([d686764](https://github.com/hyperi-io/scalo-rs/commit/d6867648ed011fa8e900d02751bc4006feea5823))
+* **secrets:** reuse one logged-in Vault client per connection ([702ec9d](https://github.com/hyperi-io/scalo-rs/commit/702ec9debccf8e13e324df9d590ff27fbe092a7a))
+* **secrets:** share one AWS client across one-off lookups ([f5008b9](https://github.com/hyperi-io/scalo-rs/commit/f5008b9ee250e281bed7a53b5cd8bfd05f795c58))
+* **syslog:** use the time_unix_nano header for timestamps ([3e7546e](https://github.com/hyperi-io/scalo-rs/commit/3e7546e8195ccc0dc07ec3b3e94194216e1283c2))
+* **transport:** add syslog receiver limits and UDP batching ([a2c786a](https://github.com/hyperi-io/scalo-rs/commit/a2c786a8894a45ca2670ba1b417399e1778162ba))
+* **transport:** add UDP syslog sender and listener examples ([fd6bfc6](https://github.com/hyperi-io/scalo-rs/commit/fd6bfc6b7b7fc9d4cd75c094e341fd8ede3c72df))
+* **transport:** split HTTP bodies by framing ([1f6b4b4](https://github.com/hyperi-io/scalo-rs/commit/1f6b4b47cf37059babc5104fa3c03a1a36e06060))
+* **transport:** syslog resolver and numbered DLQ ([29935b7](https://github.com/hyperi-io/scalo-rs/commit/29935b7eb708fa9cbccf64e27ccd1d5e4bc5918b))
+* **wasm:** host signed WebAssembly component plugins under limits ([fb3d4ab](https://github.com/hyperi-io/scalo-rs/commit/fb3d4ab99260a0d5b9595fd13184aea53ad69cc2))
+* **wasm:** log a guest's stdout and stderr with its plugin name ([8b03a33](https://github.com/hyperi-io/scalo-rs/commit/8b03a334baf5db8bd259b96d19a47db7bd59afd0))
+* **wasm:** pull plugins from an OCI registry ([dcbf58c](https://github.com/hyperi-io/scalo-rs/commit/dcbf58c78bd586cb493bcf173abeecafeafe00c0))
+
+## [2.14.40](https://github.com/hyperi-io/scalo-rs/compare/v2.14.39...v2.14.40) (2026-11-26)
+
+### Bug Fixes
+
+* **deps:** raise jiff to 1.0.3, test timestamps ([#576](https://github.com/hyperi-io/scalo-rs/issues/576)) ([94dd715](https://github.com/hyperi-io/scalo-rs/commit/94dd715165fda19d5eafb942e27993ac45130b0e)), closes [BurntSushi/jiff#723](https://github.com/BurntSushi/jiff/issues/723)
+* **deps:** update dependencies, pin Rust 1.100 ([c09ade5](https://github.com/hyperi-io/scalo-rs/commit/c09ade51b1f7a2742ae2f88ccd22e5c23c9c3125))
+* **io:** use shared backoff for ndjson writer retries ([26a9df7](https://github.com/hyperi-io/scalo-rs/commit/26a9df7f1c3418c4e612ff27cec97a83b44d8a97))
+* **kafka:** resume partitions reassigned after a hold ([abbbad2](https://github.com/hyperi-io/scalo-rs/commit/abbbad24c6d8aaad2789c5e1f7f729069916b801))
+* **kafka:** wait for deleted topics to return ([45e81ba](https://github.com/hyperi-io/scalo-rs/commit/45e81ba43f912d86eddfe297c916f05811935634))
+* **logger:** support extra tracing layers ([60a9ad6](https://github.com/hyperi-io/scalo-rs/commit/60a9ad67cd9d915087ed1bba8df6d0013612f192)), closes [tokio-rs/tracing#2519](https://github.com/tokio-rs/tracing/issues/2519)
+* **metrics:** register metrics through one helper ([1845c26](https://github.com/hyperi-io/scalo-rs/commit/1845c262e887bca87caacba87b23e664c445c133))
+* **metrics:** report byte and time units over OTLP ([9be925a](https://github.com/hyperi-io/scalo-rs/commit/9be925a04932ccbc636926f07a4a13f3978f2d97))
+* **runtime:** stop three listener and drop bugs ([00a95bf](https://github.com/hyperi-io/scalo-rs/commit/00a95bff0652d8e76f19bf844bbf48ad51af5654))
+* **spool:** return a typed error for spools with live owners ([0df9af1](https://github.com/hyperi-io/scalo-rs/commit/0df9af17b89b9b4a487ad127dc90918707c862cc))
+* **tls:** set OPENSSL_CONF from the deployment contract ([77892cb](https://github.com/hyperi-io/scalo-rs/commit/77892cb43c312c93c3639c7c8816701cefe6f75b))
+* **tls:** use one tls section and profiles ([e8a3c79](https://github.com/hyperi-io/scalo-rs/commit/e8a3c79aeacfc5a5739368d29ff30de2661c5fff))
+* **transport:** add a syslog receiver ([92fa539](https://github.com/hyperi-io/scalo-rs/commit/92fa539819667b1332174364a2827144f011278b)), closes [#557](https://github.com/hyperi-io/scalo-rs/issues/557)
+* **transport:** add resolver and numbered rotation ([49f5a32](https://github.com/hyperi-io/scalo-rs/commit/49f5a324c469c1ec9b5b9c3f2c25a1ba99537a0d))
+* **transport:** share one held-bytes ledger across ack paths ([d4073a7](https://github.com/hyperi-io/scalo-rs/commit/d4073a7246529ed67a9b812bb8b70f56799546d5))
+* **worker:** register the worker config sections ([1748360](https://github.com/hyperi-io/scalo-rs/commit/17483605d67244c09187ffb8c2ef590db3b9e812))
+
+## [2.14.39](https://github.com/hyperi-io/scalo-rs/compare/v2.14.38...v2.14.39) (2026-11-25)
+
+### Bug Fixes
+
+* **metrics:** edge app process gauges and Windows and macOS fallbacks ([dba1f24](https://github.com/hyperi-io/scalo-rs/commit/dba1f24e1a1e31b55c5af840419e0b2a140ea83d))
+* **spool:** batch spills and acknowledge after disk sync ([147c7fd](https://github.com/hyperi-io/scalo-rs/commit/147c7fdbde113482c684ee9f5adc364ed59faa88))
+* **spool:** repair the yaque queue and tag each record ([a2dd345](https://github.com/hyperi-io/scalo-rs/commit/a2dd345a199f73fddb842a01ea21f6b21d783b00))
+* **transport:** send metrics over OTLP transport ([e960176](https://github.com/hyperi-io/scalo-rs/commit/e960176cb4e0a2d30ddbe2c8cef447c44c17b201))
+
+## [2.14.38](https://github.com/hyperi-io/scalo-rs/compare/v2.14.37...v2.14.38) (2026-11-24)
+
+### Bug Fixes
+
+* **backoff:** use Backoff in backon's retry loop ([b52a643](https://github.com/hyperi-io/scalo-rs/commit/b52a643cf427c120f1c391724ce50f3bca077275))
+* **runtime:** move timer loops to PeriodicWorker ([7aec198](https://github.com/hyperi-io/scalo-rs/commit/7aec1984759a67031642805b56c7f75878d41712))
+
+## [2.14.37](https://github.com/hyperi-io/scalo-rs/compare/v2.14.36...v2.14.37) (2026-11-24)
+
+### Bug Fixes
+
+* **kafka:** one set of client profiles ([4d052c5](https://github.com/hyperi-io/scalo-rs/commit/4d052c5e445f6fe8d50d2815e394250a18dc0115))
+* **transport:** count screened CEL skips once ([#567](https://github.com/hyperi-io/scalo-rs/issues/567)) ([0f5f5ac](https://github.com/hyperi-io/scalo-rs/commit/0f5f5ac43476eb2ad9a58289b5067387f5365ff0))
+* **transport:** link zstd for gRPC only with compression ([#563](https://github.com/hyperi-io/scalo-rs/issues/563)) ([5cb8155](https://github.com/hyperi-io/scalo-rs/commit/5cb8155b1587c3cd2f28fc40cd3a4598ecbbf347))
+* **transport:** share send code across transports ([db3dffb](https://github.com/hyperi-io/scalo-rs/commit/db3dffb4c33d48bd379a099492c3fcabf852ae05))
+
+## [2.14.36](https://github.com/hyperi-io/scalo-rs/compare/v2.14.35...v2.14.36) (2026-11-24)
+
+### Bug Fixes
+
+* **compression:** share codec settings and engines ([#562](https://github.com/hyperi-io/scalo-rs/issues/562)) ([a3c8041](https://github.com/hyperi-io/scalo-rs/commit/a3c8041352f3cfcb004a9e9a34b6fa0c296b86b8))
+
+## [2.14.35](https://github.com/hyperi-io/scalo-rs/compare/v2.14.34...v2.14.35) (2026-11-24)
+
+### Bug Fixes
+
+* **otlp:** redact OTLP header values in Debug ([#559](https://github.com/hyperi-io/scalo-rs/issues/559)) ([ca196b9](https://github.com/hyperi-io/scalo-rs/commit/ca196b9f1a9d44b523600a3618fd9af21f733f42))
+* **spool:** use a copy of yaque 0.6.6 for spool and tiered-sink ([#560](https://github.com/hyperi-io/scalo-rs/issues/560)) ([cd91f4d](https://github.com/hyperi-io/scalo-rs/commit/cd91f4d1e97ee6b412e11123f84d4efc630e57e0))
+* **transport:** fail gRPC on server cert or name rejection ([902bf05](https://github.com/hyperi-io/scalo-rs/commit/902bf05a84fc4a3c99cbcae387ff28849d81affe))
+* **transport:** hold records on proxy refusal ([#558](https://github.com/hyperi-io/scalo-rs/issues/558)) ([2333b86](https://github.com/hyperi-io/scalo-rs/commit/2333b866b65cfc084856a67251c2304e53fa74c5))
+
+## [2.14.34](https://github.com/hyperi-io/scalo-rs/compare/v2.14.33...v2.14.34) (2026-11-23)
+
+### Bug Fixes
+
+* **config:** keep env text and return a separate cascade ([bf5a387](https://github.com/hyperi-io/scalo-rs/commit/bf5a387f2307c5a1d8f00e5f64e234d58beb6100))
+* **config:** read Group Policy and MDM settings ([0e539c9](https://github.com/hyperi-io/scalo-rs/commit/0e539c97bca7bee91775e77646c457a56fb3298a))
+* **deps:** raise aws-sdk minimum versions ([fdd7406](https://github.com/hyperi-io/scalo-rs/commit/fdd7406ee6b20186c31dbfb3dc485d07e53b2abb))
+* **deps:** replace chrono with jiff and std ([ce578d4](https://github.com/hyperi-io/scalo-rs/commit/ce578d44230569f84aec37331a50bd34815d518f))
+* **deps:** update rdkafka to >=0.40.0, <0.41 ([4898e84](https://github.com/hyperi-io/scalo-rs/commit/4898e845fa822901d9807fddc56ca086564d7d87))
+* **deps:** update rust-dependencies ([1bebda2](https://github.com/hyperi-io/scalo-rs/commit/1bebda24f44b69f2d2791099993d44f15c382edf))
+* **deps:** update tonic-prost to >=0.14.6, <0.15 ([adc5d8c](https://github.com/hyperi-io/scalo-rs/commit/adc5d8c12483ce065d0fd1dae162ec186d2992b1))
+* **filter:** match CEL rules on nested fields ([8a3ddc8](https://github.com/hyperi-io/scalo-rs/commit/8a3ddc8170b4d9d4e1196f994c859182e0c189f9))
+* **framing:** use one trait for batch framing ([996e2e4](https://github.com/hyperi-io/scalo-rs/commit/996e2e4d4689edaa95a1482521f5f70898a1143c))
+* **grpc:** coalesce small send_batch blocks ([3f64922](https://github.com/hyperi-io/scalo-rs/commit/3f64922c4b6e6e0c21931b6287a0226ec0d1b93d))
+* **http:** skip retry on TLS cert and pin errors ([24dfbb3](https://github.com/hyperi-io/scalo-rs/commit/24dfbb3342e1b74709209bc3acf9e57498212baf))
+* **io:** rotate by size, sync, cut partial lines ([53d1b14](https://github.com/hyperi-io/scalo-rs/commit/53d1b14b5df775bcfda6561ac241e2107c72ad49))
+* **logger:** change the log level at run time ([a7d9a15](https://github.com/hyperi-io/scalo-rs/commit/a7d9a151e9ba4fb566804187acfec19a2bedcc8b))
+* **memory:** read usage on Windows and macOS ([1f1456c](https://github.com/hyperi-io/scalo-rs/commit/1f1456c78e820e9fa1986e89ddc0a2b7d84efd53))
+* **test:** hold the macOS dial clock and pick the Vector asset ([57e5fcb](https://github.com/hyperi-io/scalo-rs/commit/57e5fcb0e041294ed39b10280ac3c5f1e40a2049)), closes [#550](https://github.com/hyperi-io/scalo-rs/issues/550)
+* **tls:** add client certs, CA pin and trust modes ([4123d69](https://github.com/hyperi-io/scalo-rs/commit/4123d696f2582f7b58f1fa48ce4239bdaa1fa63a))
+* **tls:** pin the server's public key ([6020759](https://github.com/hyperi-io/scalo-rs/commit/6020759acdfb11317c14aaba94ae83016324c31f))
+* **transport:** add custom senders, check delivery ([c5e7d4c](https://github.com/hyperi-io/scalo-rs/commit/c5e7d4cf454b88308589123cc0c99d6bde37de67))
+* **transport:** add HTTP auth, framing, failover ([99493ab](https://github.com/hyperi-io/scalo-rs/commit/99493ab13a9020c6d5d2c18d28bdb3e0b5933abc))
+* **transport:** send logs over OTLP ([d52d2b8](https://github.com/hyperi-io/scalo-rs/commit/d52d2b8119a1d25d6198e03a11520ce5a22c0208))
+* **transport:** send OTLP through the egress proxy ([93a6254](https://github.com/hyperi-io/scalo-rs/commit/93a62547c29a1a61c39273372748cfdc2e3b182c))
+* **transport:** send records to syslog receivers ([3fd804c](https://github.com/hyperi-io/scalo-rs/commit/3fd804ca88e339bb4e0fd1505e0606a43260b32a))
+* **transport:** share one egress proxy setting ([08213cf](https://github.com/hyperi-io/scalo-rs/commit/08213cf8adad6afcd076375722967ee40c8fc783))
+
+## [2.14.33](https://github.com/hyperi-io/scalo-rs/compare/v2.14.32...v2.14.33) (2026-11-21)
+
+### Bug Fixes
+
+* **cli:** read the file <PREFIX>_CONFIG names ([b415588](https://github.com/hyperi-io/scalo-rs/commit/b415588bb7a04eb77df17b0235dc3ec4d5bffcb4))
+* **config:** skip standard paths when given a config file ([619e706](https://github.com/hyperi-io/scalo-rs/commit/619e7064e8f4a56c72452441c9c9134d9d843a3b))
+* **dlq:** drop a dead letter the broker rejects ([ecb7407](https://github.com/hyperi-io/scalo-rs/commit/ecb7407900e9b2f1fb2ffa13779b61dbc6ca7579))
+* **docs:** correct docs for KEDA lagThreshold and enabled ([30dfab2](https://github.com/hyperi-io/scalo-rs/commit/30dfab27de27b1c85cffbfb47169b032ad18c141))
+* **grpc:** set TCP_NODELAY on accepted connections ([98ad9c4](https://github.com/hyperi-io/scalo-rs/commit/98ad9c44a7156fb931eec0c41ffe0dcf1369e882))
+* **kafka:** cap each receive at max_poll_records ([10d0bcc](https://github.com/hyperi-io/scalo-rs/commit/10d0bcca163992fcabce0047da4b0627aad6b5bb))
+* **kafka:** publish series for the lowest 256 partitions ([b28e8b6](https://github.com/hyperi-io/scalo-rs/commit/b28e8b67afb3fe6aacafdc5d6946acb4eca6d6fb))
+* **kafka:** size the recv arena when there is no byte cap ([86c4579](https://github.com/hyperi-io/scalo-rs/commit/86c4579c4ca1df75007757f912e6563f718559f4))
+* **kafka:** wait for the rebuilt producer in the refusal test ([027d838](https://github.com/hyperi-io/scalo-rs/commit/027d8380314bbb873571125004515ec012d4c9cc))
+* **spool:** recover lost receive positions and add push sync ([352db1f](https://github.com/hyperi-io/scalo-rs/commit/352db1f9da828c4d247789cce7b4767f0080c8ca))
+* **spool:** reject bad queue files before yaque ([b046bda](https://github.com/hyperi-io/scalo-rs/commit/b046bda2f96aef9fa0b9bf6bf60828bbce7c63c9))
+* **tiered-sink:** drop a dead letter the DLQ broker rejects ([4b0d48f](https://github.com/hyperi-io/scalo-rs/commit/4b0d48ff471fa248cc501ad1b71e88784541462a))
+* **tiered-sink:** sync spills before accepting them when configured ([593542d](https://github.com/hyperi-io/scalo-rs/commit/593542d21f443b152e9c73e8f58cfe5d9da82620))
+* **vector-compat:** add TLS to VectorCompatClient ([ca0c81c](https://github.com/hyperi-io/scalo-rs/commit/ca0c81c6d507d9160d9c4cc88a49fbc0e7fed71a))
+
 ## [2.14.32](https://github.com/hyperi-io/scalo-rs/compare/v2.14.31...v2.14.32) (2026-11-19)
 
 ### Bug Fixes

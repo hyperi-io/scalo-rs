@@ -18,8 +18,8 @@
 //! ```text
 //! /var/spool/scalo/dlq/loader/
 //! |-- dlq.ndjson              # Current file
-//! |-- dlq.ndjson.20260302T14  # Rotated (hourly)
-//! `-- dlq.ndjson.20260302T13.gz  # Compressed
+//! |-- dlq.ndjson.20260302T140000     # Rotated, local time of the rotation
+//! `-- dlq.ndjson.20260302T080000.gz  # Compressed, past the six newest
 //! ```
 
 use tracing::debug;
@@ -77,12 +77,8 @@ impl FileDlqInner {
             return Ok(());
         }
 
-        let mut buf = Vec::with_capacity(batch.len() * 256);
-        for entry in batch {
-            serde_json::to_writer(&mut buf, entry)
-                .map_err(|e| DlqError::Serialization(format!("DLQ serialise: {e}")))?;
-            buf.push(b'\n');
-        }
+        let buf = DlqEntry::ndjson(batch)
+            .map_err(|e| DlqError::Serialization(format!("DLQ serialise: {e}")))?;
 
         let count = batch.len() as u64;
         self.writer
@@ -105,11 +101,8 @@ impl FileDlqInner {
         Ok(())
     }
 
-    /// Flush buffered bytes to the kernel page cache.
-    ///
-    /// See [`crate::io::NdjsonWriter::flush`] for the durability
-    /// caveat -- best-effort through the kernel page cache
-    /// only.
+    /// Sync the DLQ file's data to disk when `durable` is set. See
+    /// [`crate::io::NdjsonWriter::flush`].
     ///
     /// # Errors
     ///
@@ -146,8 +139,9 @@ mod tests {
             enabled: true,
             path: dir.to_path_buf(),
             rotation: RotationPeriod::Daily,
-            max_age_days: 1,
-            compress_rotated: false,
+            max_age_days: Some(1),
+            compress_rotated: crate::compression::Compression::NONE,
+            ..FileDlqConfig::default()
         }
     }
 
@@ -171,6 +165,25 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let parsed: DlqEntry = serde_json::from_str(lines[0]).expect("parse");
         assert_eq!(parsed.reason, "parse_error");
+    }
+
+    /// The file holds each entry as its JSON followed by one newline.
+    #[tokio::test]
+    async fn send_batch_writes_one_json_line_per_entry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut backend = FileDlqInner::new(&cfg(dir.path()), "lines").expect("create");
+        let entries = [
+            DlqEntry::new("svc", "parse_error", b"a".to_vec()),
+            DlqEntry::new("svc", "too_large", b"b\n".to_vec()),
+        ];
+        backend.send_batch(&entries).await.expect("send");
+        let mut expected = Vec::new();
+        for entry in &entries {
+            expected.extend(serde_json::to_vec(entry).expect("serialise"));
+            expected.push(b'\n');
+        }
+        let written = std::fs::read(dir.path().join("lines/dlq.ndjson")).expect("read");
+        assert_eq!(written, expected);
     }
 
     #[tokio::test]

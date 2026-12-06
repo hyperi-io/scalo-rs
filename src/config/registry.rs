@@ -161,8 +161,7 @@ pub fn dump_defaults() -> JsonValue {
 
 const REDACTED: &str = "***REDACTED***";
 
-/// Recursively redact fields whose name matches
-/// [`SENSITIVE_PATTERNS`](crate::sensitive::SENSITIVE_PATTERNS).
+/// Recursively redact fields whose name is a credential name.
 fn redact_sensitive_fields(obj: &mut serde_json::Map<String, JsonValue>) {
     for (key, value) in obj.iter_mut() {
         if crate::sensitive::is_sensitive_name(key) {
@@ -597,7 +596,7 @@ mod tests {
     /// Config struct that exercises ALL sensitive field name patterns.
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
     struct AllSensitivePatterns {
-        // Each SENSITIVE_PATTERNS entry must be covered
+        // One field per credential term the dump masks
         my_password: String,
         db_secret: String,
         api_token: String,
@@ -605,7 +604,7 @@ mod tests {
         aws_credential: String,
         oauth_auth_code: String,
         private_data: String,
-        tls_cert_path: String,
+        tls_cert: String,
         // Non-sensitive controls (must NOT be redacted)
         hostname: String,
         port: u16,
@@ -625,7 +624,7 @@ mod tests {
             aws_credential: "cred345".into(),
             oauth_auth_code: "auth678".into(),
             private_data: "priv901".into(),
-            tls_cert_path: "/etc/tls/cert.pem".into(),
+            tls_cert: "-----BEGIN CERTIFICATE-----".into(),
             hostname: "db.prod.internal".into(),
             port: 5432,
             enabled: true,
@@ -647,7 +646,7 @@ mod tests {
         );
         assert_eq!(section["oauth_auth_code"], REDACTED, "auth pattern missed");
         assert_eq!(section["private_data"], REDACTED, "private pattern missed");
-        assert_eq!(section["tls_cert_path"], REDACTED, "cert pattern missed");
+        assert_eq!(section["tls_cert"], REDACTED, "cert pattern missed");
 
         // Non-sensitive fields MUST be preserved
         assert_eq!(section["hostname"], "db.prod.internal");

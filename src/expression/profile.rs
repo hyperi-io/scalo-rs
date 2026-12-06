@@ -14,7 +14,6 @@
 //! unlocked per-category via [`ProfileConfig`].
 
 use super::diagnostic::{Diagnostic, Span};
-use crate::cel_lexer::{self, Kind};
 
 /// CEL functions allowed unconditionally in the profile.
 ///
@@ -86,6 +85,7 @@ pub const DISALLOWED_FUNCTIONS: &[&str] = &[
 /// Each flag unlocks a category of restricted functions. All default
 /// to `false` (blocked). Set explicitly in application config to opt in.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub struct ProfileConfig {
     /// Allow `matches()` (regex). Unbounded cost per record -- use only
     /// when `contains()`/`startsWith()`/`endsWith()` are insufficient.
@@ -160,17 +160,24 @@ pub fn scan_profile(expr: &str, config: &ProfileConfig) -> Vec<Diagnostic> {
     // validated nothing at all.
     let blocked = config.blocked_functions();
 
-    let mut errors = Vec::new();
-    for token in cel_lexer::tokens(expr) {
-        if token.kind != Kind::Call {
-            continue;
+    // Text the lexer can't read fails closed, so no call in it slips past.
+    let names = match grippo::expr::names(expr) {
+        Ok(names) => names,
+        Err(refusal) => {
+            return vec![Diagnostic::new(
+                format!("The expression profile can't read this expression: {refusal}"),
+                None,
+            )];
         }
-        let name = &expr[token.start..token.end];
+    };
+    let mut errors = Vec::new();
+    for call in &names.calls {
+        let name = call.name;
         if SKIP_NAMES.contains(&name) {
             continue;
         }
 
-        let span = Some(Span::new(token.start, token.end));
+        let span = Some(Span::new(call.span.start, call.span.end));
         if blocked.contains(&name) {
             let reason = restriction_reason(name);
             errors.push(Diagnostic::new(
@@ -212,7 +219,34 @@ fn restriction_reason(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cel_lexer::is_ident_char;
+
+    fn is_ident_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    /// A section that sets some flags leaves the rest blocked, and a flag
+    /// of the wrong type still fails the load.
+    #[test]
+    fn a_partial_section_defaults_the_flags_it_leaves_out() {
+        for (section, regex, iteration, time) in [
+            (serde_json::json!({}), false, false, false),
+            (serde_json::json!({"allow_regex": true}), true, false, false),
+            (serde_json::json!({"allow_time": true}), false, false, true),
+        ] {
+            let config: ProfileConfig = serde_json::from_value(section.clone()).unwrap();
+            assert_eq!(
+                (
+                    config.allow_regex,
+                    config.allow_iteration,
+                    config.allow_time
+                ),
+                (regex, iteration, time),
+                "{section}"
+            );
+        }
+        let wrong = serde_json::json!({"allow_regex": "maybe"});
+        assert!(serde_json::from_value::<ProfileConfig>(wrong).is_err());
+    }
 
     // -- Default config (all restricted) -------------------------
 

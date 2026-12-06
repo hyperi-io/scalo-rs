@@ -156,7 +156,7 @@ flowchart LR
     class latch core
 ```
 
-*Figure 1. L4 Detail -- Self-regulation loop. The dotted source is attached only by a gRPC receive server built with a governor.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Self-regulation loop. The held-answers source is attached only by a gRPC receive server built with a governor.* Up: [L3 Components -- scalo](README.md).
 
 - The latch (`UnifiedPressure`, `src/governor/source.rs`) arms at
   `pause_above` and releases at `resume_below`. A hold is bounded in time:
@@ -175,7 +175,7 @@ flowchart LR
 
 ## The byte budget
 
-`ByteBudgetController` (`src/governor/budget.rs`) is an AIMD (additive-increase / multiplicative-decrease) lever that sizes the inbound byte budget: the payload bytes one receive retains and one sub-block holds. The byte budget shrinks only while the latch holds: each held block shrinks it by `md_factor` toward its floor, and otherwise each block grows it by the profile's step toward the profile's ceiling. How busy a stage is, CPU saturation included, is the autoscaler's signal, not the budget's. Under a backlog a stage is about as busy at every block size, so a budget that shrank on busyness would fall to its floor and cap throughput at the sink's per-call cost. See [kafka-path.md](kafka-path.md) for the PROCESS byte-budget's place among the three Kafka batch sizes.
+`ByteBudgetController` (`src/governor/budget.rs`) is an AIMD (additive-increase / multiplicative-decrease) lever that sizes the inbound byte budget: the payload bytes one receive retains and one sub-block holds. The byte budget shrinks only while the latch holds: each held block shrinks it by `md_factor` toward its floor, and otherwise each block grows it by the profile's step toward the profile's ceiling. How busy a stage is, CPU saturation included, is the autoscaler's signal, not the budget's. Under a backlog a stage is about as busy at every block size, so a budget that shrank on busyness would fall to its floor and cap throughput at the sink's per-call cost. A release window's receives get the start budget, not the floor, until one returns records. See [kafka-path.md](kafka-path.md) for the PROCESS byte-budget's place among the three Kafka batch sizes.
 
 The controller starts at `start_bytes`, large enough that a cold pipeline is not throttled. While the latch holds, each block shrinks the budget toward its floor, and once the latch opens each block adds the profile's step toward the ceiling, so recovery takes several blocks. A budget at or above the received block's bytes keeps the block as a SINGLE sub-block, as the whole-batch loop does.
 
@@ -204,7 +204,7 @@ live in [backpressure.md](backpressure.md).
 With the `health` feature, each gate registers a
 `self_regulation:<source>` health component that is `Unhealthy` while
 the source is paused, so `/readyz` answers 503 while nothing is consumed.
-A dropped gate reads healthy.
+Dropping the gate removes the component.
 
 The gate fires each edge once (`ObservingActuator` in `src/governor/gate.rs`) and logs a brake-reason line on each:
 

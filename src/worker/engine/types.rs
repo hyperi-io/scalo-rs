@@ -29,16 +29,11 @@ pub enum PayloadFormat {
 }
 
 impl PayloadFormat {
-    /// Detect format from payload bytes.
-    ///
-    /// MsgPack maps start with 0x80-0x8f (fixmap) or 0xde/0xdf (map16/map32).
-    /// JSON objects start with `{` (0x7b).
+    /// MsgPack when [`looks_like_msgpack`](crate::framing::looks_like_msgpack)
+    /// says so, else JSON, the empty payload included.
     #[must_use]
     pub fn detect(payload: &[u8]) -> Self {
-        if payload.is_empty() {
-            return Self::Json;
-        }
-        if matches!(payload[0], 0x80..=0x8f | 0xde | 0xdf | 0x90..=0x9f | 0xdc | 0xdd) {
+        if crate::framing::looks_like_msgpack(payload) {
             Self::MsgPack
         } else {
             Self::Json

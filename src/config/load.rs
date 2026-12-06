@@ -17,8 +17,10 @@ use figment::providers::{Env, Serialized};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::env_text::EnvText;
 use super::flat_env::{ApplyFlatEnv, Normalize};
-use super::{Config, ConfigError, ConfigOptions, setup};
+use super::managed::{self, ManagedLayer, ManagedSource};
+use super::{CONFIG, Config, ConfigError, ConfigOptions};
 use crate::yaml::{self, Profile};
 
 /// Load an app's config struct.
@@ -35,15 +37,20 @@ use crate::yaml::{self, Profile};
 ///
 /// 1. `{env_prefix}_` variables nest with `__`, after either separator:
 ///    `APP__KAFKA__BROKERS` and `APP_KAFKA__BROKERS` both set
-///    `kafka.brokers`. An empty variable counts as unset.
+///    `kafka.brokers`. An empty variable counts as unset. A field that
+///    refuses a variable's parsed value gets its text, so `0123` reaches a
+///    `String` field as `0123`.
 /// 2. [`ApplyFlatEnv`] applies the flat spellings (`APP_KAFKA_BROKERS`).
 /// 3. [`Normalize`] fills in implied settings.
 ///
 /// The global cascade is also set up, with the file as its settings layer, so
 /// the sections the scalo runtime reads (`metrics`, `version_check`, ...)
 /// resolve from the same file. A later call, such as a reload, keeps the
-/// first cascade. `.env` is read only when no `path` is given, so a working
-/// tree's `.env` never reaches a deployment that names its file.
+/// first cascade. [`load_typed_cascade`] returns the cascade instead of
+/// setting it up. `.env` and the standard config locations (the working
+/// directory, `/config/` and the user's `~/.config/`) are read only when no
+/// `path` is given, so nothing outside the named file reaches a deployment
+/// that names it.
 ///
 /// Step 1 round-trips `T` through `Serialize` when a prefixed variable is set,
 /// with secrets exposed for the round trip. A `#[serde(skip)]` field comes back
@@ -58,34 +65,182 @@ pub fn load_typed<T>(path: Option<&str>, env_prefix: &str) -> Result<T, ConfigEr
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
+    load(path, env_prefix, None, Unknown::Note)
+}
+
+/// [`load_typed`] on the file at `path`, refusing a nested key no field of `T`
+/// takes, such as a misspelt one, instead of logging it and loading the rest.
+/// A top-level key no field takes is still logged, as a runtime section may
+/// read it.
+///
+/// # Errors
+///
+/// As [`load_typed`], plus [`ConfigError::InvalidValue`] naming the first
+/// unknown nested key and the file.
+pub fn load_typed_strict<T>(path: &str, env_prefix: &str) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    load(Some(path), env_prefix, None, Unknown::Refuse)
+}
+
+/// What a read does with a nested key no field takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unknown {
+    /// Log it and load the rest.
+    Note,
+    /// Fail the read.
+    Refuse,
+}
+
+/// [`load_typed`], with the store `managed` names merged after the file and
+/// before env vars, in `T` and in the global cascade. Call it again to reread
+/// the store on a reload. A key set there round-trips `T` as step 1 does.
+///
+/// # Errors
+///
+/// As [`load_typed`], plus [`ConfigError::InvalidValue`] when the store holds
+/// a secret and [`ConfigError::LoadError`] when it can't be read.
+pub fn load_typed_managed<T>(
+    path: Option<&str>,
+    env_prefix: &str,
+    managed: &ManagedSource,
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    load(path, env_prefix, Some(managed), Unknown::Note)
+}
+
+/// An app's config struct and the cascade it was read from.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Loaded<T> {
+    /// The app's config struct.
+    pub config: T,
+    /// The cascade, built as [`load_typed`] builds the global one.
+    pub cascade: Config,
+}
+
+/// [`load_typed`] that returns the cascade it builds instead of setting up the
+/// global one. `managed` is merged as [`load_typed_managed`] merges it.
+///
+/// The environment is read before it returns, so a test that calls it inside
+/// `temp_env` keeps that environment to its own result: a load in another
+/// thread neither sees it nor shares its cascade. [`load_typed`] and
+/// [`load_typed_managed`] build their cascade the same way. [`Normalize`] runs
+/// with the global cascade, if one is set up, not this one.
+///
+/// # Errors
+///
+/// As [`load_typed_managed`].
+pub fn load_typed_cascade<T>(
+    path: Option<&str>,
+    env_prefix: &str,
+    managed: Option<&ManagedSource>,
+) -> Result<Loaded<T>, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    let (cascade, read) = read_typed(path, env_prefix, managed, Unknown::Note)?;
+    let config = finish(read?, env_prefix)?;
+    Ok(Loaded { config, cascade })
+}
+
+fn load<T>(
+    path: Option<&str>,
+    env_prefix: &str,
+    source: Option<&ManagedSource>,
+    unknown: Unknown,
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    let (cascade, read) = read_typed(path, env_prefix, source, unknown)?;
+    // The first cascade set up is kept, so a reload leaves it in place.
+    let _ = CONFIG.set(cascade);
+    finish(read?, env_prefix)
+}
+
+/// The cascade, and `T` read from the named file or from that cascade.
+///
+/// The outer error is the cascade's, the inner one `T`'s.
+fn read_typed<T>(
+    path: Option<&str>,
+    env_prefix: &str,
+    source: Option<&ManagedSource>,
+    unknown: Unknown,
+) -> Result<(Config, Result<T, ConfigError>), ConfigError>
+where
+    T: DeserializeOwned + Serialize,
+{
     let options = ConfigOptions {
         env_prefix: env_prefix.to_string(),
         config_paths: path.map(PathBuf::from).into_iter().collect(),
+        search_standard_paths: path.is_none(),
         load_dotenv: path.is_none(),
+        managed: source.cloned(),
         ..ConfigOptions::default()
     };
     // The file is read first so its errors are `Yaml`, located, before the
     // cascade refuses the same file.
-    let from_file: Option<T> = path.map(|path| read_file(Path::new(path))).transpose()?;
-    match setup(options.clone()) {
-        Ok(()) | Err(ConfigError::AlreadyInitialised) => {}
-        Err(e) => return Err(e),
-    }
-
-    let mut config: T = match from_file {
-        Some(config) => config,
-        None => Config::new(options)?.unmarshal()?,
+    let from_file: Option<T> = path
+        .map(|path| read_file(Path::new(path), unknown))
+        .transpose()?;
+    let layer = managed::read(source)?;
+    let cascade = Config::build(options, layer.as_ref())?;
+    let read = match from_file {
+        Some(config) => overlay(config, layer.as_ref()),
+        None => cascade.unmarshal(),
     };
-    merge_nested_env(&mut config, env_prefix)?;
-    config.apply_flat_env(env_prefix);
+    Ok((cascade, read))
+}
+
+/// Nested env, flat env and [`Normalize`], on `T` as [`read_typed`] read it.
+fn finish<T>(mut config: T, env_prefix: &str) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    if env_prefix.is_empty() {
+        FileNote::NoEnvPrefix.log_or_hold();
+    } else {
+        merge_nested_env(&mut config, env_prefix)?;
+        config.apply_flat_env(env_prefix);
+    }
     config.normalize();
     Ok(config)
 }
 
-/// Parse the named file into `T`, logging the keys it skipped and the lints.
-fn read_file<T: DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
+/// Merge the managed layer onto `config`, read from its file.
+fn overlay<T>(config: T, layer: Option<&ManagedLayer>) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize,
+{
+    let Some(layer) = layer.filter(|layer| !layer.is_empty()) else {
+        return Ok(config);
+    };
+    // Secrets serialise as the mask outside an expose window.
+    let merged = crate::sensitive::expose_during(|| {
+        Figment::from(Serialized::defaults(&config))
+            .merge(layer)
+            .extract::<T>()
+    })?;
+    Ok(merged)
+}
+
+/// Parse the named file into `T`, logging the keys it skipped and the lints,
+/// or refusing an unknown nested key under [`Unknown::Refuse`].
+fn read_file<T: DeserializeOwned>(path: &Path, unknown: Unknown) -> Result<T, ConfigError> {
     let loaded = yaml::from_path_reporting::<T>(path, Profile::Config)?;
     let file = path.display().to_string();
+    if unknown == Unknown::Refuse
+        && let Some(key) = loaded.unknown_keys.iter().find(|key| key.contains('.'))
+    {
+        return Err(ConfigError::InvalidValue {
+            key: key.clone(),
+            reason: format!("no config field takes this key in {file}; check its spelling"),
+        });
+    }
     for key in loaded.unknown_keys {
         let path = file.clone();
         if key.contains('.') {
@@ -108,14 +263,22 @@ fn read_file<T: DeserializeOwned>(path: &Path) -> Result<T, ConfigError> {
 /// Notes [`load_typed`] made before any subscriber existed, for [`log_deferred`].
 static HELD: Mutex<Vec<FileNote>> = Mutex::new(Vec::new());
 
-/// A log line about the config file [`load_typed`] read.
-enum FileNote {
+/// A log line about a config source read, perhaps before logging is set up.
+pub(super) enum FileNote {
     /// A nested key no field took.
     UnknownKey { key: String, path: String },
     /// A top-level key no field took, which a runtime section may read.
     RuntimeKey { key: String, path: String },
     /// A lint the parse raised.
     Lint { path: String, lint: yaml::Lint },
+    /// The managed layer was read.
+    ManagedRead { source: String, keys: usize },
+    /// A key the managed layer set. Its value is never logged.
+    ManagedKey { source: String, key: String },
+    /// A managed value or store skipped.
+    ManagedSkipped { source: String, detail: String },
+    /// The env prefix is empty, so no env var was read.
+    NoEnvPrefix,
 }
 
 impl FileNote {
@@ -140,11 +303,26 @@ impl FileNote {
                     lint.message
                 );
             }
+            Self::ManagedRead { source, keys } => {
+                tracing::info!(source, keys, "managed config layer read");
+            }
+            Self::ManagedKey { source, key } => {
+                tracing::debug!(source, key, "managed config key set");
+            }
+            Self::ManagedSkipped { source, detail } => {
+                tracing::warn!(source, "managed config skipped: {detail}");
+            }
+            Self::NoEnvPrefix => {
+                tracing::warn!(
+                    "env_prefix is empty, so no environment variable reaches the config -- \
+                     set it to the app's name"
+                );
+            }
         }
     }
 
     /// Log now when a subscriber exists, else hold the note for [`log_deferred`].
-    fn log_or_hold(self) {
+    pub(super) fn log_or_hold(self) {
         let subscribed = tracing::dispatcher::get_default(|current| {
             !current.is::<tracing::subscriber::NoSubscriber>()
         });
@@ -193,17 +371,15 @@ where
     let merged = crate::sensitive::expose_during(|| {
         let env = Env::raw()
             .filter_map(move |key| {
-                if !key.starts_with(&prefix)
-                    || std::env::var(key.as_str()).is_ok_and(|v| v.is_empty())
-                {
+                if !key.starts_with(&prefix) || !crate::env::non_empty_utf8(key.as_str()) {
                     return None;
                 }
                 Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
             })
             .split("__");
-        Figment::from(Serialized::defaults(&*config))
-            .merge(env)
-            .extract::<T>()
+        let mut env_text = EnvText::default();
+        let figment = env_text.merge(Figment::from(Serialized::defaults(&*config)), env);
+        env_text.extract::<T>(&figment, None)
     })?;
     *config = merged;
     Ok(())
@@ -280,6 +456,25 @@ mod tests {
         );
     }
 
+    /// An empty prefix reads no env var, not even one starting with `_`, and
+    /// normalise still runs.
+    #[test]
+    fn an_empty_prefix_reads_no_env() {
+        let (_dir, path) = file("name: from-file\n");
+        temp_env::with_vars(
+            [
+                ("_KAFKA__USERNAME", Some("svc")),
+                ("_NAME", Some("from-env")),
+            ],
+            || {
+                let app: App = load_typed(Some(&path), "").unwrap();
+                assert_eq!(app.name, "from-file");
+                assert_eq!(app.kafka.username, "");
+                assert!(!app.sasl_enabled, "normalize ran");
+            },
+        );
+    }
+
     #[test]
     fn a_missing_named_file_is_an_error() {
         let err = load_typed::<App>(Some("/nonexistent/app.yaml"), "LOADTEST").unwrap_err();
@@ -296,6 +491,23 @@ mod tests {
         assert_eq!(err.line, Some(3));
     }
 
+    /// The managed layer beats the named file key by key, and a secret from
+    /// the file survives the round trip.
+    #[test]
+    fn the_managed_layer_overlays_the_file() {
+        let (_dir, path) = file("name: from-file\nkafka:\n  brokers: [a]\n  password: hunter2\n");
+        let dict: figment::value::Dict = [("name".to_string(), "from-policy".into())].into();
+        let layer = ManagedLayer::new("test".into(), dict);
+        let app: App = overlay(
+            read_file(Path::new(&path), Unknown::Note).unwrap(),
+            Some(&layer),
+        )
+        .unwrap();
+        assert_eq!(app.name, "from-policy");
+        assert_eq!(app.kafka.brokers, ["a"]);
+        assert_eq!(app.kafka.password.expose(), "hunter2");
+    }
+
     /// No `path` reads the cascade, nested env included.
     #[test]
     fn no_path_reads_the_cascade() {
@@ -303,6 +515,125 @@ mod tests {
             let app: App = load_typed(None, "LOADTEST").unwrap();
             assert_eq!(app.kafka.username, "cascade-user");
             assert!(app.sasl_enabled);
+        });
+    }
+
+    #[derive(Debug, Default, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Typed {
+        text: String,
+        secret: SensitiveString,
+        port: u16,
+        ratio: f64,
+        on: bool,
+    }
+
+    impl ApplyFlatEnv for Typed {
+        fn apply_flat_env(&mut self, _prefix: &str) {}
+    }
+
+    impl Normalize for Typed {}
+
+    /// What a load with one env var set must do.
+    enum Expect {
+        /// Load, and the struct passes the check.
+        Read(fn(&Typed) -> bool),
+        /// Fail, naming the value as figment parsed it.
+        Refused(&'static str),
+    }
+
+    /// A field that refuses an env var's parsed value gets its text, numbers
+    /// and bools still parse, and a value no reading fits is refused with
+    /// the parsed value's error. Through the cascade and through a file.
+    #[test]
+    fn env_values_keep_their_text_where_the_field_needs_it() {
+        use Expect::{Read, Refused};
+        let cases: [(&str, &str, Expect); 14] = [
+            ("TEXT", "0123", Read(|t| t.text == "0123")),
+            ("TEXT", "007", Read(|t| t.text == "007")),
+            ("TEXT", "true", Read(|t| t.text == "true")),
+            ("TEXT", "1e5", Read(|t| t.text == "1e5")),
+            ("TEXT", "1.10", Read(|t| t.text == "1.10")),
+            ("TEXT", "[a, b]", Read(|t| t.text == "[a, b]")),
+            ("TEXT", " 0123\n", Read(|t| t.text == "0123")),
+            ("SECRET", "0123", Read(|t| t.secret.expose() == "0123")),
+            ("PORT", "0123", Read(|t| t.port == 123)),
+            (
+                "RATIO",
+                "0.1",
+                Read(|t| t.ratio.to_bits() == 0.1_f64.to_bits()),
+            ),
+            ("ON", "true", Read(|t| t.on)),
+            ("PORT", "abc", Refused("\"abc\"")),
+            ("PORT", "[1]", Refused("sequence")),
+            ("ON", "yes", Refused("\"yes\"")),
+        ];
+        let (_dir, file) = file("text: from-file\n");
+        for (var, value, expect) in &cases {
+            for path in [None, Some(file.as_str())] {
+                let name = format!("ENVTEXT__{var}={value:?} with file {path:?}");
+                let loaded = temp_env::with_var(format!("ENVTEXT__{var}"), Some(value), || {
+                    load_typed::<Typed>(path, "ENVTEXT")
+                });
+                match (expect, loaded) {
+                    (Read(check), Ok(typed)) => assert!(check(&typed), "{name}: {typed:?}"),
+                    (Refused(names), Err(ConfigError::ExtractError(err))) => {
+                        assert!(err.to_string().contains(*names), "{name}: {err}");
+                    }
+                    (_, other) => panic!("{name}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A cascade built by value keeps its environment: a load in another
+    /// thread neither sees the variable this one was built with nor shares
+    /// its cascade.
+    #[test]
+    fn a_cascade_built_by_value_keeps_its_environment() {
+        let build = || load_typed_cascade::<App>(None, "BYVALUE", None).unwrap();
+        let set = std::thread::spawn(move || {
+            temp_env::with_var("BYVALUE__KAFKA__USERNAME", Some("this-thread"), build)
+        })
+        .join()
+        .unwrap();
+        let other = std::thread::spawn(build).join().unwrap();
+
+        assert_eq!(set.config.kafka.username, "this-thread");
+        assert_eq!(
+            set.cascade.get_string("kafka.username").as_deref(),
+            Some("this-thread")
+        );
+        assert_eq!(other.config.kafka.username, "", "the other load saw it");
+        assert_eq!(other.cascade.get_string("kafka.username"), None);
+    }
+
+    /// An all-digit Kafka SASL password reaches the field as set, where the
+    /// load failed on the integer figment parsed it into.
+    #[cfg(feature = "transport-kafka-config")]
+    #[test]
+    fn a_numeric_sasl_password_reaches_kafka_config() {
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        #[serde(default)]
+        struct WithKafka {
+            kafka: crate::transport::KafkaConfig,
+        }
+        impl ApplyFlatEnv for WithKafka {
+            fn apply_flat_env(&mut self, _prefix: &str) {}
+        }
+        impl Normalize for WithKafka {}
+
+        let (_dir, file) = file("kafka:\n  brokers: [a]\n");
+        temp_env::with_var("KAFKATEXT__KAFKA__SASL_PASSWORD", Some("0123"), || {
+            for path in [None, Some(file.as_str())] {
+                let app: WithKafka = load_typed(path, "KAFKATEXT").unwrap();
+                let password = app
+                    .kafka
+                    .sasl_password
+                    .as_ref()
+                    .map(SensitiveString::expose);
+                assert_eq!(password, Some("0123"), "with file {path:?}");
+            }
         });
     }
 
@@ -334,6 +665,21 @@ mod tests {
                 .with_writer(move || Sink(Arc::clone(&writer))),
         );
         (subscriber, buf)
+    }
+
+    /// A strict load refuses a misspelt nested key, naming it and the file,
+    /// and takes a top-level key no field takes. The default load takes both.
+    #[test]
+    fn a_strict_load_refuses_a_misspelt_nested_key() {
+        let (_dir, misspelt) = file("name: a\nkafka:\n  brokerz: [b]\n");
+        let error = load_typed_strict::<App>(&misspelt, "LOADTEST").unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("kafka.brokerz"), "{text}");
+        assert!(text.contains(&misspelt), "{text}");
+        assert!(load_typed::<App>(Some(&misspelt), "LOADTEST").is_ok());
+
+        let (_dir, runtime) = file("name: a\nmetrics:\n  port: 9090\n");
+        assert!(load_typed_strict::<App>(&runtime, "LOADTEST").is_ok());
     }
 
     /// With no subscriber the note is held, and `log_deferred` logs it once a

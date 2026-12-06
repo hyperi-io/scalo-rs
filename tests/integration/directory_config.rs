@@ -28,6 +28,18 @@ fn test_config(dir: &std::path::Path) -> DirectoryConfigStoreConfig {
     }
 }
 
+/// Polls `check` until it holds, failing after 5 s, so a loaded host can't race the 100 ms refresh.
+async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !check().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not seen within 5 s: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Write a YAML file into the given directory.
 /// Supports subdirectory table names (e.g. `loaders/my-service`).
 fn write_yaml(dir: &std::path::Path, name: &str, content: &str) {
@@ -429,11 +441,13 @@ async fn test_background_refresh_picks_up_changes() {
     // Modify the file on disk
     write_yaml(tmp.path(), "app", "version: 2\n");
 
-    // Wait for refresh to pick it up (interval is 100ms)
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
-    let value = store.get_key("app", "version").await.unwrap();
-    assert_eq!(value, serde_json::Value::Number(2.into()));
+    eventually("app version 2", async || {
+        store
+            .get_key("app", "version")
+            .await
+            .is_ok_and(|v| v == serde_json::Value::Number(2.into()))
+    })
+    .await;
 
     store.stop().await.unwrap();
 }
@@ -452,10 +466,13 @@ async fn test_background_refresh_detects_new_table() {
     // Add a new file on disk
     write_yaml(tmp.path(), "new-service", "enabled: true\n");
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
-    let tables = store.list_tables().await;
-    assert!(tables.contains(&"new-service".to_string()));
+    eventually("table new-service", async || {
+        store
+            .list_tables()
+            .await
+            .contains(&"new-service".to_string())
+    })
+    .await;
 
     store.stop().await.unwrap();
 }
@@ -475,9 +492,7 @@ async fn test_background_refresh_detects_removed_table() {
     // Remove the file
     std::fs::remove_file(tmp.path().join("temporary.yaml")).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
-    assert_eq!(store.list_tables().await, [] as [std::string::String; 0]);
+    eventually("no tables", async || store.list_tables().await.is_empty()).await;
 
     store.stop().await.unwrap();
 }
@@ -576,7 +591,7 @@ async fn test_yml_extension_supported() {
 async fn test_subdirectory_tables_loaded() {
     let tmp = tempfile::tempdir().unwrap();
     write_yaml(tmp.path(), "root-config", "name: root\n");
-    write_yaml(tmp.path(), "loaders/dfe-loader", "host: dfe\n");
+    write_yaml(tmp.path(), "loaders/event-loader", "host: event\n");
     write_yaml(tmp.path(), "loaders/csv-loader", "host: csv\n");
     write_yaml(tmp.path(), "sinks/kafka/primary", "brokers: b1\n");
 
@@ -589,7 +604,7 @@ async fn test_subdirectory_tables_loaded() {
         tables,
         vec![
             "loaders/csv-loader",
-            "loaders/dfe-loader",
+            "loaders/event-loader",
             "root-config",
             "sinks/kafka/primary",
         ]
@@ -601,30 +616,33 @@ async fn test_subdirectory_get() {
     let tmp = tempfile::tempdir().unwrap();
     write_yaml(
         tmp.path(),
-        "loaders/dfe-loader",
-        "host: dfe-host\nport: 9090\n",
+        "loaders/event-loader",
+        "host: event-host\nport: 9090\n",
     );
 
     let store = DirectoryConfigStore::new(test_config(tmp.path()))
         .await
         .unwrap();
 
-    let value = store.get_key("loaders/dfe-loader", "host").await.unwrap();
-    assert_eq!(value, serde_json::Value::String("dfe-host".to_string()));
+    let value = store.get_key("loaders/event-loader", "host").await.unwrap();
+    assert_eq!(value, serde_json::Value::String("event-host".to_string()));
 }
 
 #[tokio::test]
 async fn test_subdirectory_get_normalises_slashes() {
     let tmp = tempfile::tempdir().unwrap();
-    write_yaml(tmp.path(), "loaders/dfe-loader", "host: dfe-host\n");
+    write_yaml(tmp.path(), "loaders/event-loader", "host: event-host\n");
 
     let store = DirectoryConfigStore::new(test_config(tmp.path()))
         .await
         .unwrap();
 
     // Leading/trailing slashes should be stripped
-    let value = store.get_key("/loaders/dfe-loader/", "host").await.unwrap();
-    assert_eq!(value, serde_json::Value::String("dfe-host".to_string()));
+    let value = store
+        .get_key("/loaders/event-loader/", "host")
+        .await
+        .unwrap();
+    assert_eq!(value, serde_json::Value::String("event-host".to_string()));
 }
 
 #[tokio::test]
@@ -681,27 +699,31 @@ async fn test_subdirectory_set_deep_nesting() {
 #[tokio::test]
 async fn test_subdirectory_delete_key() {
     let tmp = tempfile::tempdir().unwrap();
-    write_yaml(tmp.path(), "loaders/dfe-loader", "host: dfe\nport: 9090\n");
+    write_yaml(
+        tmp.path(),
+        "loaders/event-loader",
+        "host: event\nport: 9090\n",
+    );
 
     let store = DirectoryConfigStore::new(test_config(tmp.path()))
         .await
         .unwrap();
 
     store
-        .delete_key("loaders/dfe-loader", "port", None)
+        .delete_key("loaders/event-loader", "port", None)
         .await
         .unwrap();
 
     // Key should be gone
-    let result = store.get_key("loaders/dfe-loader", "port").await;
+    let result = store.get_key("loaders/event-loader", "port").await;
     assert!(matches!(
         result.unwrap_err(),
         DirectoryConfigError::KeyNotFound { .. }
     ));
 
     // Other key remains
-    let host = store.get_key("loaders/dfe-loader", "host").await.unwrap();
-    assert_eq!(host, serde_json::Value::String("dfe".to_string()));
+    let host = store.get_key("loaders/event-loader", "host").await.unwrap();
+    assert_eq!(host, serde_json::Value::String("event".to_string()));
 }
 
 #[tokio::test]
@@ -771,7 +793,7 @@ async fn test_invalid_table_name_rejected() {
 #[tokio::test]
 async fn test_subdirectory_background_refresh() {
     let tmp = tempfile::tempdir().unwrap();
-    write_yaml(tmp.path(), "loaders/dfe", "version: 1\n");
+    write_yaml(tmp.path(), "loaders/event", "version: 1\n");
 
     let mut store = DirectoryConfigStore::new(test_config(tmp.path()))
         .await
@@ -779,12 +801,15 @@ async fn test_subdirectory_background_refresh() {
     store.start().await.unwrap();
 
     // Modify file on disk
-    write_yaml(tmp.path(), "loaders/dfe", "version: 2\n");
+    write_yaml(tmp.path(), "loaders/event", "version: 2\n");
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
-    let value = store.get_key("loaders/dfe", "version").await.unwrap();
-    assert_eq!(value, serde_json::Value::Number(2.into()));
+    eventually("loaders/event version 2", async || {
+        store
+            .get_key("loaders/event", "version")
+            .await
+            .is_ok_and(|v| v == serde_json::Value::Number(2.into()))
+    })
+    .await;
 
     store.stop().await.unwrap();
 }
@@ -803,10 +828,13 @@ async fn test_subdirectory_background_refresh_new_subdir() {
     // Add a new subdirectory and file
     write_yaml(tmp.path(), "sinks/kafka", "brokers: b1\n");
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
-
-    let tables = store.list_tables().await;
-    assert!(tables.contains(&"sinks/kafka".to_string()));
+    eventually("table sinks/kafka", async || {
+        store
+            .list_tables()
+            .await
+            .contains(&"sinks/kafka".to_string())
+    })
+    .await;
 
     store.stop().await.unwrap();
 }
@@ -1038,10 +1066,10 @@ mod git_tests {
 
         let result = store
             .set(
-                "loaders/dfe-loader",
+                "loaders/event-loader",
                 "host",
-                serde_json::Value::String("dfe-host".to_string()),
-                Some("add dfe-loader config"),
+                serde_json::Value::String("event-host".to_string()),
+                Some("add event-loader config"),
             )
             .await
             .unwrap();
@@ -1051,10 +1079,10 @@ mod git_tests {
 
         // Verify commit message
         let latest = repo.head().unwrap().peel_to_commit().unwrap();
-        assert_eq!(latest.message().unwrap(), "add dfe-loader config");
+        assert_eq!(latest.message().unwrap(), "add event-loader config");
 
         // Verify file exists on disk
-        assert!(tmp.path().join("loaders/dfe-loader.yaml").exists());
+        assert!(tmp.path().join("loaders/event-loader.yaml").exists());
     }
 
     #[tokio::test]

@@ -27,6 +27,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use metrics::{KeyName, SharedString, Unit};
 use serde::{Deserialize, Serialize};
 
 /// Describes a single registered metric for the manifest.
@@ -64,6 +65,66 @@ pub enum MetricType {
     Counter,
     Gauge,
     Histogram,
+}
+
+/// One metric for [`MetricRegistry::describe`], by its BARE name.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Series<'a> {
+    name: &'a str,
+    metric_type: MetricType,
+    description: &'a str,
+    unit: &'a str,
+    recorder_unit: Option<Unit>,
+    labels: &'a [&'a str],
+    buckets: Option<&'a [f64]>,
+}
+
+impl<'a> Series<'a> {
+    fn new(name: &'a str, metric_type: MetricType, description: &'a str) -> Self {
+        Self {
+            name,
+            metric_type,
+            description,
+            unit: "",
+            recorder_unit: None,
+            labels: &[],
+            buckets: None,
+        }
+    }
+
+    pub(crate) fn counter(name: &'a str, description: &'a str) -> Self {
+        Self::new(name, MetricType::Counter, description)
+    }
+
+    pub(crate) fn gauge(name: &'a str, description: &'a str) -> Self {
+        Self::new(name, MetricType::Gauge, description)
+    }
+
+    /// A histogram of seconds.
+    pub(crate) fn histogram(name: &'a str, description: &'a str) -> Self {
+        Self::new(name, MetricType::Histogram, description).unit(Unit::Seconds)
+    }
+
+    /// The label keys its emitters set.
+    pub(crate) fn labels(mut self, labels: &'a [&'a str]) -> Self {
+        self.labels = labels;
+        self
+    }
+
+    /// The unit, in the manifest and to the recorder, which makes it the OTLP
+    /// stream's unit.
+    pub(crate) fn unit(mut self, unit: Unit) -> Self {
+        self.unit = unit.as_str();
+        self.recorder_unit = Some(unit);
+        self
+    }
+
+    /// Histogram bucket bounds for the manifest. The recorder's buckets are
+    /// set when it is installed.
+    pub(crate) fn buckets(mut self, buckets: Option<&'a [f64]>) -> Self {
+        self.buckets = buckets;
+        self
+    }
 }
 
 /// JSON response for `GET /metrics/manifest`.
@@ -157,31 +218,47 @@ impl MetricRegistry {
     /// and the runtime describes its own metrics before the app does, so an app
     /// describing a platform metric again cannot strip its labels, group, use
     /// cases or dashboard hint.
-    pub(crate) fn push(&self, mut descriptor: MetricDescriptor) {
+    fn push(&self, mut descriptor: MetricDescriptor) {
         if let Ok(mut inner) = self.inner.write() {
             if !inner.namespace.is_empty() {
                 descriptor.name = format!("{}_{}", inner.namespace, descriptor.name);
             }
-            match inner
+            if let Some(held) = inner
                 .descriptors
                 .iter()
                 .find(|held| held.name == descriptor.name)
             {
-                #[cfg_attr(not(feature = "logger"), allow(unused_variables))]
-                Some(held) => {
-                    #[cfg(feature = "logger")]
-                    if held.metric_type != descriptor.metric_type
-                        || held.labels != descriptor.labels
-                        || held.group != descriptor.group
-                    {
-                        tracing::debug!(
-                            metric = %descriptor.name,
-                            "metric described again with a different type, labels or group, keeping the first"
-                        );
-                    }
-                }
-                None => inner.descriptors.push(descriptor),
+                note_redescribed(held, &descriptor);
+            } else {
+                note_exposed_collision(&inner.descriptors, &descriptor);
+                inner.descriptors.push(descriptor);
             }
+        }
+    }
+
+    /// Describe each series to the current recorder and push it into the
+    /// manifest under `group`.
+    pub(crate) fn describe(&self, group: &str, series: &[Series<'_>]) {
+        for s in series {
+            let name = KeyName::from(s.name.to_string());
+            let description = SharedString::from(s.description.to_string());
+            let unit = s.recorder_unit;
+            metrics::with_recorder(|recorder| match s.metric_type {
+                MetricType::Counter => recorder.describe_counter(name, unit, description),
+                MetricType::Gauge => recorder.describe_gauge(name, unit, description),
+                MetricType::Histogram => recorder.describe_histogram(name, unit, description),
+            });
+            self.push(MetricDescriptor {
+                name: s.name.to_string(),
+                metric_type: s.metric_type,
+                description: s.description.to_string(),
+                unit: s.unit.to_string(),
+                labels: s.labels.iter().map(|l| (*l).to_string()).collect(),
+                group: group.to_string(),
+                buckets: s.buckets.map(<[f64]>::to_vec),
+                use_cases: vec![],
+                dashboard_hint: None,
+            });
         }
     }
 
@@ -306,8 +383,70 @@ pub(crate) fn now_rfc3339() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
 }
 
+/// `name` as the Prometheus exposition writes it: every char outside
+/// `[a-zA-Z0-9_:]`, and a leading digit, becomes `_`.
+#[cfg(feature = "logger")]
+fn note_redescribed(held: &MetricDescriptor, descriptor: &MetricDescriptor) {
+    if held.metric_type != descriptor.metric_type
+        || held.labels != descriptor.labels
+        || held.group != descriptor.group
+    {
+        tracing::debug!(
+            metric = %descriptor.name,
+            "metric described again with a different type, labels or group, keeping the first"
+        );
+    }
+}
+
+#[cfg(not(feature = "logger"))]
+fn note_redescribed(_held: &MetricDescriptor, _descriptor: &MetricDescriptor) {}
+
+#[cfg(feature = "logger")]
+fn note_exposed_collision(held: &[MetricDescriptor], descriptor: &MetricDescriptor) {
+    let exposed = exposed_name(&descriptor.name);
+    if let Some(other) = held.iter().find(|h| exposed_name(&h.name) == exposed) {
+        tracing::warn!(
+            metric = %descriptor.name,
+            other = %other.name,
+            exposed = %exposed,
+            "two metric names expose as one Prometheus series; rename one"
+        );
+    }
+}
+
+#[cfg(not(feature = "logger"))]
+fn note_exposed_collision(_held: &[MetricDescriptor], _descriptor: &MetricDescriptor) {}
+
+#[cfg_attr(not(feature = "logger"), allow(dead_code))]
+fn exposed_name(name: &str) -> String {
+    name.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let ok =
+                c.is_ascii_alphabetic() || c == '_' || c == ':' || (i > 0 && c.is_ascii_digit());
+            if ok { c } else { '_' }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A dot, an accent or a leading digit exposes as `_`, so these names
+    /// share a Prometheus series with their underscore twins.
+    #[test]
+    fn exposed_name_follows_the_prometheus_rule() {
+        let cases = [
+            ("queue_depth", "queue_depth"),
+            ("queue.depth", "queue_depth"),
+            ("queue_d\u{e9}pth", "queue_d_pth"),
+            ("9lives", "_lives"),
+            ("ns:queue_depth2", "ns:queue_depth2"),
+        ];
+        for (name, exposed) in cases {
+            assert_eq!(exposed_name(name), exposed, "{name}");
+        }
+    }
     use super::*;
 
     #[test]

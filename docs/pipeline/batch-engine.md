@@ -94,6 +94,8 @@ lets it defer until a downstream write lands. The sub-block paths take
 `Auto` only. The optional ticker fires inside the loop's `biased`
 `select!`, after the shutdown arm.
 
+`process` runs in `block_in_place` on multi-thread runtimes, inline otherwise.
+
 A `recv` or sink failure that is `Backpressure` or `Timeout` is retried
 after a jittered backoff, 100 ms doubling to 2 s. The refused block is
 held, and nothing later is fetched or committed past it. Any other
@@ -190,7 +192,7 @@ batch_processing:
     - event_type
 ```
 
-`max_chunk_size` caps the records one pipeline receive takes, so `0` is refused at load with `ConfigError::InvalidValue`, and a service fails to start on it.
+`max_chunk_size` caps the records one pipeline receive takes, so `0` is refused at load with `ConfigError::InvalidValue`, and a service fails to start on it. A Kafka source also holds each receive to its `sizing.consumer.max_poll_records` (2000 on the default profile), so a `max_chunk_size` above that takes the poll cap.
 
 Inbound braking under memory pressure is the self-regulation governor's
 job (the inbound gate plus the AIMD byte-budget lever), not a per-chunk

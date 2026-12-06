@@ -219,6 +219,11 @@ impl SecretCache {
         }
     }
 
+    /// Drop `key` from the memory tier.
+    pub(crate) fn forget_in_memory(&mut self, key: &str) {
+        self.memory.remove(key);
+    }
+
     /// A handle on the disk tier for a caller to run off its lock.
     pub(crate) fn disk_tier(&self) -> Option<DiskTier> {
         self.disk.clone()
@@ -282,7 +287,8 @@ impl DiskTier {
     ///
     /// Detects encryption envelopes by their `"v":` JSON marker and
     /// decrypts via [`crypto::open`] when an encryption key is
-    /// configured. A plaintext entry is read only under the same
+    /// configured. A retired envelope version is a miss, logged at debug,
+    /// and the next fetch rewrites it. A plaintext entry is read only under the same
     /// `allow_plaintext_disk_cache` opt-in that lets one be written, and
     /// never once an `encryption_key` is set: either way it is skipped
     /// with a warning and the secret is fetched from its source, which
@@ -309,6 +315,14 @@ impl DiskTier {
             };
             match crypto::open(user_key.expose(), &raw, &crypto::aad_for(key)) {
                 Ok(plain) => plain,
+                Err(crypto::OpenError::Retired) => {
+                    debug!(
+                        file = %cache_file.display(),
+                        "cache file is a retired envelope version -- skipping; the next fetch \
+                         rewrites it",
+                    );
+                    return None;
+                }
                 Err(e) => {
                     tracing::warn!(
                         file = %cache_file.display(),
@@ -379,6 +393,16 @@ impl DiskTier {
         Ok(())
     }
 
+    /// Remove `key`'s cache file, if it has one.
+    pub(crate) fn remove(&self, key: &str) {
+        let cache_file = self.dir.join(key_to_filename(key));
+        if let Err(e) = std::fs::remove_file(&cache_file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(file = %cache_file.display(), error = %e, "Failed to remove cache file");
+        }
+    }
+
     /// A value from disk that is still fresh.
     pub(crate) fn load_fresh(&self, key: &str) -> Option<SecretValue> {
         let value = self
@@ -408,6 +432,7 @@ fn key_to_filename(key: &str) -> String {
 /// Ensure `dir` exists. Chmod to `mode` on Unix when `mode` is
 /// `Some`. `None` skips chmod -- used by operators on S3-FUSE,
 /// root-squashed NFS, or other mounts that reject chmod.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn ensure_dir_private(dir: &std::path::Path, mode: Option<u32>) -> SecretsResult<()> {
     std::fs::create_dir_all(dir).map_err(|e| {
         SecretsError::CacheError(format!(
@@ -428,31 +453,40 @@ fn ensure_dir_private(dir: &std::path::Path, mode: Option<u32>) -> SecretsResult
     Ok(())
 }
 
-/// Atomic-write `bytes` to `path`. Chmod to `mode` on Unix when
-/// `mode` is `Some`. Sets perms BEFORE rename so the file is never
-/// visible at the umask default even briefly.
+/// Atomic-write `bytes` to `path`. On Unix with `mode` set, the temp file is
+/// set to `mode` before any bytes are written, a temp file left by an earlier
+/// write included, so its contents are never readable beyond `mode`.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn write_private_file_atomic(
     path: &std::path::Path,
     bytes: &[u8],
     mode: Option<u32>,
 ) -> SecretsResult<()> {
+    use std::io::Write;
+
     let temp_path = path.with_extension("json.tmp");
-    std::fs::write(&temp_path, bytes).map_err(|e| {
-        SecretsError::CacheError(format!(
-            "failed to write cache temp {}: {e}",
-            temp_path.display()
-        ))
-    })?;
+    let failed = |what: &str, e: std::io::Error| {
+        SecretsError::CacheError(format!("failed to {what} {}: {e}", temp_path.display()))
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(m);
+    }
+    let mut file = options
+        .open(&temp_path)
+        .map_err(|e| failed("open cache temp", e))?;
     #[cfg(unix)]
     if let Some(m) = mode {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(m)).map_err(|e| {
-            SecretsError::CacheError(format!(
-                "failed to set cache file permissions on {}: {e}",
-                temp_path.display()
-            ))
-        })?;
+        file.set_permissions(std::fs::Permissions::from_mode(m))
+            .map_err(|e| failed("set cache file permissions on", e))?;
     }
+    file.write_all(bytes)
+        .map_err(|e| failed("write cache temp", e))?;
+    drop(file);
     std::fs::rename(&temp_path, path).map_err(|e| {
         SecretsError::CacheError(format!(
             "failed to rename cache temp into place {}: {e}",
@@ -850,6 +884,42 @@ mod tests {
         assert!(
             plaintext_left_for(&reader).is_none(),
             "an app with an encryption_key served a plaintext file"
+        );
+    }
+
+    /// A version 1 envelope, sealed under the right key, reads as a miss,
+    /// and the write after the refetch replaces it with version 2.
+    #[test]
+    fn a_version_1_envelope_is_a_miss_and_is_rewritten() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let config = CacheConfig {
+            enabled: true,
+            directory: Some(temp_dir.path().to_path_buf()),
+            encryption_key: Some(crate::SensitiveString::new("kat-key".to_string())),
+            allow_plaintext_disk_cache: false,
+            ..Default::default()
+        };
+        let file = temp_dir.path().join(key_to_filename("kat_slot"));
+        std::fs::write(
+            &file,
+            br#"{"v":1,"nonce":"e6lzvA4Se6gKh6aj","ct":"3YO8ohZ66vGVtcUY3Tv9tgEgzuCFLCA3le_fTcM"}"#,
+        )
+        .unwrap();
+
+        let mut cache = SecretCache::new(&config).unwrap();
+        assert!(cache.get("kat_slot").is_none());
+        cache
+            .set("kat_slot", &SecretValue::new(b"refetched".to_vec()))
+            .unwrap();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.starts_with(r#"{"v":2,"#), "{written}");
+        assert_eq!(
+            SecretCache::new(&config)
+                .unwrap()
+                .get("kat_slot")
+                .unwrap()
+                .as_bytes(),
+            b"refetched"
         );
     }
 }

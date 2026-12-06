@@ -11,6 +11,8 @@ The general rules are hyperi-ai's testing standard (`standards/universal/testing
 
 Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real broker, OpenBao or a docker build out of it, bar one main-cases test per service. Full adds those and the `#[ignore]` tests. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
 
+The test profile in `Cargo.toml` sets `debug = "line-tables-only"`: panic backtraces keep file and line, and debugger variables are not available in test binaries.
+
 Core holds:
 
 - the unit tests in `src/`, the smoke test and the integration tests that need no server
@@ -28,7 +30,7 @@ Full adds the rest of the real-broker tests (`kafka_send_batch`, `kafka_recv_run
 | Kafka | `apache/kafka` | 9092 PLAINTEXT |
 | OpenBao | `openbao/openbao` | 8200, dev mode, root token `root` |
 
-The Kafka pin is `transport::kafka::test_support::KAFKA_IMAGE`, the line the DFE stack deploys. The OpenBao pin lives in `tests/common/openbao.rs`.
+The Kafka pin is `transport::kafka::test_support::KAFKA_IMAGE`, the line the tests pin. The OpenBao pin lives in `tests/common/openbao.rs`.
 
 `deployment::test_support::shared_service` gives every test process in a run the same container per service, the way it does for every consumer of scalo's test support:
 

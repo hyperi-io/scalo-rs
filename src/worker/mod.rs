@@ -45,15 +45,15 @@ mod config;
 #[cfg(feature = "worker-batch")]
 pub mod engine;
 pub(crate) mod metrics;
-#[cfg(feature = "worker-batch")]
-pub mod ndjson;
 mod pool;
 pub(crate) mod scaler;
 mod stats;
 
 #[cfg(feature = "transport")]
 pub use accumulator::records_into_work_batch;
-pub use accumulator::{AccumulatorConfig, AccumulatorFull, BatchAccumulator, BatchDrainer};
+pub use accumulator::{
+    AccumulatorClosed, AccumulatorConfig, AccumulatorFull, BatchAccumulator, BatchDrainer,
+};
 pub use batch::{BatchPipeline, BatchProcessor};
 pub use config::WorkerPoolConfig;
 #[cfg(feature = "worker-batch")]

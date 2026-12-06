@@ -254,8 +254,7 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
             };
 
             // A trigger inside the debounce window waits for it to end rather
-            // than being dropped: a file trigger has already taken the new
-            // mtime, so it would not fire again.
+            // than being dropped, so no change is lost to it.
             let ready_at = last_reload + self.config.debounce;
             if Instant::now() < ready_at {
                 debug!("Debouncing config reload");
@@ -288,20 +287,23 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
                 }
             }
 
-            self.do_reload();
+            if self.do_reload() {
+                watch.applied();
+            }
             last_reload = Instant::now();
         }
     }
 
-    /// Attempt to reload config: load -> validate -> update shared.
-    fn do_reload(&self) {
+    /// Attempt to reload config: load -> validate -> update shared. Returns
+    /// whether the new config went live.
+    fn do_reload(&self) -> bool {
         match (self.reload_fn)() {
             Ok(new_config) => {
                 if let Err(e) = (self.validate_fn)(&new_config) {
                     error!(error = %e, "Config reload validation failed, keeping current config");
                     #[cfg(feature = "metrics")]
                     metrics::counter!("config_reloads_total", "result" => "error").increment(1);
-                    return;
+                    return false;
                 }
 
                 let old_version = self.shared.version();
@@ -321,11 +323,13 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
                     new_version = new_version,
                     "Configuration reloaded successfully"
                 );
+                true
             }
             Err(e) => {
                 warn!(error = %e, "Config reload failed, keeping current config");
                 #[cfg(feature = "metrics")]
                 metrics::counter!("config_reloads_total", "result" => "error").increment(1);
+                false
             }
         }
     }

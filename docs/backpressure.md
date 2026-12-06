@@ -35,6 +35,8 @@ paused the gate stays paused until pressure drops well below the pause
 threshold, not the instant it dips under it, or until the hold reaches
 `self_regulation.max_hold_secs` (default 30). Then every gate on the latch resumes once and stays open until a receive returns records, or 2 s pass, since a resumed Kafka consumer has to fetch before it returns anything. It pauses again after that if pressure is still at `pause_above` -- see [self-regulation.md](self-regulation.md).
 
+A Kafka rebalance follows the gate. A partition assigned while the gate holds is paused as it arrives, and one assigned after the gate opens fetches. librdkafka keeps a pause on a partition across a revoke and a later assign, so without this a partition lost during a hold and given back afterwards would never fetch again.
+
 ### The lossless caveat for the receiver
 
 Kafka and fetcher sources are pull-based: pausing the pull leaves the data at
@@ -118,7 +120,7 @@ flowchart LR
     class last decision
 ```
 
-*Figure 1. L4 Detail -- Streaming sub-blocks. The dotted arrow takes the next sub-block.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Streaming sub-blocks. The `no` branch loops back to lease the next sub-block.* Up: [L3 Components -- scalo](README.md).
 
 Each sub-block's ingress lease is released BEFORE the next is leased, so peak
 in-flight ingress memory is bounded to ONE sub-block (`~sub_block_bytes`), not
@@ -158,7 +160,7 @@ KEDA Kafka trigger reads from the broker to add replicas. Any other signal, such
 as `ScalingPressure`, needs a trigger the deployment adds
 ([pipeline/scaling.md](pipeline/scaling.md#how-keda-reads-it)).
 
-librdkafka learns a partition's log end only from a fetch reply, and fetches nothing it has paused, so on its own the lag it reports freezes the moment the gate pauses intake. While the gate holds, the Kafka transport asks the broker for the assignment's ends instead: one `ListOffsets` per leader, once per `statistics.interval.ms` and no more often than once a second. It does the same, gate or no gate, while the local queue is full: librdkafka stops fetching a partition holding `queued.min.messages`, or once the consumer's queue holds `queued.max.messages.kbytes`, until the app reads it down. `total_consumer_lag`, `total_position_lag` and the `rdkafka_topic_partition_consumer_lag` gauge keep rising with what producers write, on every partition the consumer holds (the gauge for up to 256 partitions per client). A partition with nothing committed counts from where the consumer reads, so a group that has never committed shows its backlog from its first assignment.
+librdkafka learns a partition's log end only from a fetch reply, and fetches nothing it has paused, so on its own the lag it reports freezes the moment the gate pauses intake. While the gate holds, the Kafka transport asks the broker for the assignment's ends instead: one `ListOffsets` per leader, once per `statistics.interval.ms` and no more often than once a second. It does the same, gate or no gate, while the local queue is full: librdkafka stops fetching a partition holding `queued.min.messages`, or once the consumer's queue holds `queued.max.messages.kbytes`, until the app reads it down. `total_consumer_lag`, `total_position_lag` and the `rdkafka_topic_partition_consumer_lag` gauge keep rising with what producers write, on every partition the consumer holds (the gauge for the lowest 256 partitions per client, by topic name then partition number). A partition with nothing committed counts from where the consumer reads, so a group that has never committed shows its backlog from its first assignment.
 
 The two levers compose:
 

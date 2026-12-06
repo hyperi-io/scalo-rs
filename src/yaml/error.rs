@@ -28,8 +28,6 @@ pub struct YamlError {
     /// 1-based column of the failure, when known.
     pub column: Option<u64>,
     message: String,
-    #[source]
-    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl YamlError {
@@ -41,7 +39,6 @@ impl YamlError {
             line: location.map(|at| at.line()),
             column: location.map(|at| at.column()).filter(|&column| column > 0),
             message: error.to_string(),
-            source: Some(Box::new(error)),
         }
     }
 
@@ -52,7 +49,6 @@ impl YamlError {
             line: None,
             column: None,
             message: error.to_string(),
-            source: Some(Box::new(error)),
         }
     }
 
@@ -63,21 +59,16 @@ impl YamlError {
             line: None,
             column: None,
             message: format!("{len} bytes is over the {max}-byte limit for this input"),
-            source: None,
         }
     }
 
     /// The value could not be serialised.
-    pub(super) fn emit(
-        origin: &str,
-        error: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
+    pub(super) fn emit(origin: &str, error: impl std::fmt::Display) -> Self {
         Self {
             origin: origin.to_string(),
             line: None,
             column: None,
             message: format!("cannot serialise the value: {error}"),
-            source: Some(Box::new(error)),
         }
     }
 
@@ -88,7 +79,6 @@ impl YamlError {
             line: None,
             column: None,
             message: "the YAML emitted for this value reads back as a different value".to_string(),
-            source: None,
         }
     }
 
@@ -142,7 +132,7 @@ impl YamlError {
 
 /// Whether line `index`, or any key it sits under, names a secret.
 fn under_sensitive_key(lines: &[&str], index: usize) -> bool {
-    if crate::sensitive::is_sensitive_name(lines[index]) {
+    if crate::sensitive::is_sensitive_name(key_of(lines[index].trim_start())) {
         return true;
     }
     let mut indent = indentation(lines[index]);

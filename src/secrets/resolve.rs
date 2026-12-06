@@ -160,8 +160,9 @@ fn one_off_source_name(spec: &str) -> String {
 
 /// Turn the cache off for a one-off lookup.
 ///
-/// The manager is discarded after the single read, so a cache entry can only be
-/// read back by a different spec or a different process.
+/// A `file:` manager is discarded after the single read, and a shared `vault:` or
+/// `aws:` manager reads through its provider each time, so a secret rotated at
+/// the source is never served from a cached copy.
 fn without_cache(config: &mut super::SecretsConfig) {
     config.cache = super::CacheConfig {
         enabled: false,
@@ -182,7 +183,7 @@ pub async fn resolve_optional(spec: Option<&str>) -> Result<Option<String>, Cred
 }
 
 fn resolve_env(var_name: &str) -> Result<String, CredentialError> {
-    std::env::var(var_name).map_err(|_| CredentialError::MissingEnvVar {
+    crate::env::var(var_name).ok_or_else(|| CredentialError::MissingEnvVar {
         name: var_name.to_string(),
     })
 }
@@ -231,7 +232,8 @@ async fn resolve_file(spec: &str, path: &str) -> Result<String, CredentialError>
         .as_str()
         .map_err(|e| failed(format!("file secret not valid UTF-8: {e}")))?;
     tracing::debug!(path = path, "resolved file credential");
-    Ok(text.to_string())
+    // A Windows editor saves a leading byte-order mark, which no credential holds.
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string())
 }
 
 /// The `SecretsConfig` a one-off `vault:` lookup runs against, with an OpenBao
@@ -280,25 +282,111 @@ fn secrets_config_for_lookup() -> Result<super::SecretsConfig, CredentialError> 
     ))
 }
 
+/// The shared manager that every one-off `vault:` lookup against one OpenBao
+/// connection uses, so its provider logs in once and later lookups reuse the
+/// client.
+///
+/// The key is a digest of the whole resolved connection, credential included,
+/// so a token file rewritten while the process runs resolves to a new key and
+/// a new manager rather than the old token.
+#[cfg(feature = "secrets-vault")]
+async fn shared_vault_manager(
+    config: super::SecretsConfig,
+) -> Result<std::sync::Arc<super::SecretsManager>, CredentialError> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+
+    use super::{SecretsConfig, SecretsManager};
+
+    static MANAGERS: OnceLock<tokio::sync::Mutex<HashMap<[u8; 32], Arc<SecretsManager>>>> =
+        OnceLock::new();
+
+    let Some(openbao) = config.openbao else {
+        unreachable!("invariant: secrets_config_for_lookup always sets the openbao section")
+    };
+    let key = connection_digest(&openbao);
+
+    // Held across the build, so concurrent first lookups build the manager once.
+    let mut managers = MANAGERS
+        .get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .await;
+    if let Some(manager) = managers.get(&key) {
+        return Ok(Arc::clone(manager));
+    }
+
+    let mut build = SecretsConfig {
+        openbao: Some(openbao),
+        ..SecretsConfig::default()
+    };
+    without_cache(&mut build);
+    let manager = Arc::new(SecretsManager::new(build).map_err(|e| {
+        CredentialError::Vault(format!("failed to initialise secrets manager: {e}"))
+    })?);
+    managers.insert(key, Arc::clone(&manager));
+    Ok(manager)
+}
+
+/// SHA-256 over every field of an OpenBao connection, each one NUL-terminated.
+#[cfg(feature = "secrets-vault")]
+fn connection_digest(openbao: &super::OpenBaoConfig) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    use super::OpenBaoAuth;
+
+    let mut hasher = Sha256::new();
+    let mut field = |value: &str| {
+        hasher.update(value.as_bytes());
+        hasher.update(b"\0");
+    };
+    field(&openbao.address);
+    field(openbao.namespace.as_deref().unwrap_or(""));
+    field(openbao.ca_cert.as_deref().unwrap_or(""));
+    field(if openbao.skip_verify { "1" } else { "0" });
+    field(&openbao.timeout_secs.to_string());
+    match &openbao.auth {
+        OpenBaoAuth::Token { token } => {
+            field("token");
+            field(token.expose());
+        }
+        OpenBaoAuth::AppRole {
+            role_id,
+            secret_id,
+            mount,
+        } => {
+            field("approle");
+            field(role_id);
+            field(secret_id.expose());
+            field(mount);
+        }
+        OpenBaoAuth::Kubernetes {
+            role,
+            token_path,
+            mount,
+        } => {
+            field("kubernetes");
+            field(role);
+            field(token_path);
+            field(mount);
+        }
+    }
+    hasher.finalize().into()
+}
+
 #[cfg(feature = "secrets-vault")]
 async fn resolve_vault(spec: &str, path: &str, key: &str) -> Result<String, CredentialError> {
-    use super::{SecretSource, SecretsManager};
+    use super::SecretSource;
 
     let name = one_off_source_name(spec);
-    let mut config = secrets_config_for_lookup()?;
-    config.sources.insert(
-        name.clone(),
-        SecretSource::OpenBao {
-            path: path.to_string(),
-            key: key.to_string(),
-        },
-    );
-
-    let secrets = SecretsManager::new(config).map_err(|e| {
-        CredentialError::Vault(format!("failed to initialise secrets manager: {e}"))
-    })?;
+    let secrets = shared_vault_manager(secrets_config_for_lookup()?).await?;
     let value = secrets
-        .get(&name)
+        .get_one_off(
+            &name,
+            &SecretSource::OpenBao {
+                path: path.to_string(),
+                key: key.to_string(),
+            },
+        )
         .await
         .map_err(|e| CredentialError::Vault(format!("lookup failed for {path}:{key}: {e}")))?;
     let text = value
@@ -341,32 +429,74 @@ fn secrets_config_for_aws_lookup() -> Result<super::SecretsConfig, CredentialErr
     Ok(config)
 }
 
+/// The shared manager that every one-off `aws:` lookup in the process uses.
+///
+/// Building a manager loads the SDK config, the expensive part of an `aws:`
+/// lookup, so each region and endpoint pair builds one manager and later
+/// lookups reuse it. `AwsProvider::new` reads nothing else from the config,
+/// and the SDK refreshes the credentials it found itself, so the pair is the
+/// whole key.
+#[cfg(feature = "secrets-aws")]
+async fn shared_aws_manager(
+    config: super::SecretsConfig,
+) -> Result<std::sync::Arc<super::SecretsManager>, CredentialError> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock};
+
+    use super::{SecretsConfig, SecretsManager};
+
+    type Managers =
+        tokio::sync::Mutex<HashMap<(Option<String>, Option<String>), Arc<SecretsManager>>>;
+    static MANAGERS: OnceLock<Managers> = OnceLock::new();
+
+    let Some(aws) = config.aws else {
+        unreachable!("invariant: secrets_config_for_aws_lookup always sets the aws section")
+    };
+    let key = (aws.region.clone(), aws.endpoint_url.clone());
+
+    // Held across the build, so concurrent first lookups build the manager once.
+    let mut managers = MANAGERS
+        .get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .await;
+    if let Some(manager) = managers.get(&key) {
+        return Ok(Arc::clone(manager));
+    }
+
+    let mut build = SecretsConfig {
+        aws: Some(aws),
+        ..SecretsConfig::default()
+    };
+    without_cache(&mut build);
+    // `AwsProvider::new` loads the SDK config with `Handle::block_on`, which
+    // panics on a thread that is driving tasks (`src/secrets/aws.rs`).
+    let manager = tokio::task::spawn_blocking(move || SecretsManager::new(build))
+        .await
+        .map_err(|e| CredentialError::Aws(format!("secrets manager task failed: {e}")))?
+        .map_err(|e| CredentialError::Aws(format!("failed to initialise secrets manager: {e}")))?;
+    let manager = Arc::new(manager);
+    managers.insert(key, Arc::clone(&manager));
+    Ok(manager)
+}
+
 #[cfg(feature = "secrets-aws")]
 async fn resolve_aws(
     spec: &str,
     secret_id: &str,
     key: Option<&str>,
 ) -> Result<String, CredentialError> {
-    use super::{SecretSource, SecretsManager};
+    use super::SecretSource;
 
     let name = one_off_source_name(spec);
-    let mut config = secrets_config_for_aws_lookup()?;
-    config.sources.insert(
-        name.clone(),
-        SecretSource::Aws {
-            secret_id: secret_id.to_string(),
-            key: key.map(str::to_string),
-        },
-    );
-
-    // `AwsProvider::new` loads the SDK config with `Handle::block_on`, which
-    // panics on a thread that is driving tasks (`src/secrets/aws.rs`).
-    let secrets = tokio::task::spawn_blocking(move || SecretsManager::new(config))
-        .await
-        .map_err(|e| CredentialError::Aws(format!("secrets manager task failed: {e}")))?
-        .map_err(|e| CredentialError::Aws(format!("failed to initialise secrets manager: {e}")))?;
+    let secrets = shared_aws_manager(secrets_config_for_aws_lookup()?).await?;
     let value = secrets
-        .get(&name)
+        .get_one_off(
+            &name,
+            &SecretSource::Aws {
+                secret_id: secret_id.to_string(),
+                key: key.map(str::to_string),
+            },
+        )
         .await
         .map_err(|e| CredentialError::Aws(format!("lookup failed for {secret_id}: {e}")))?;
     let text = value
@@ -489,14 +619,21 @@ mod tests {
         assert!(matches!(err, CredentialError::Vault(_)), "{err:?}");
     }
 
+    /// The file's contents, without a leading byte-order mark.
     #[tokio::test]
     async fn file_spec_reads_the_file_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
-        std::fs::write(&path, "mounted-secret").unwrap();
+        for written in ["mounted-secret", "\u{feff}mounted-secret"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("token");
+            std::fs::write(&path, written).unwrap();
 
-        let spec = format!("file:{}", path.display());
-        assert_eq!(resolve(&spec).await.unwrap(), "mounted-secret");
+            let spec = format!("file:{}", path.display());
+            assert_eq!(
+                resolve(&spec).await.unwrap(),
+                "mounted-secret",
+                "{written:?}"
+            );
+        }
     }
 
     /// A mounted Kubernetes Secret is rewritten in place when it rotates, so the
@@ -829,6 +966,125 @@ mod tests {
             err.contains("lookup failed"),
             "expected a failed lookup against the unreachable endpoint: {err}"
         );
+    }
+
+    /// Several one-off `aws:` lookups in one process build one AWS provider,
+    /// and each still reaches the SDK for its own spec.
+    #[tokio::test]
+    #[cfg(all(feature = "secrets-aws", feature = "config"))]
+    async fn aws_lookups_share_one_provider_client() {
+        use super::super::aws::CONSTRUCTIONS;
+
+        // A unique endpoint keeps the count to this test when tests share a process.
+        const ENDPOINT: &str = "http://127.0.0.1:9/one-provider-per-process";
+        let specs = ["aws:prod/a:bearer", "aws:prod/b:bearer", "aws:prod/c"];
+
+        let errors = temp_env::async_with_vars(
+            [
+                ("AWS_ENDPOINT_URL", Some(ENDPOINT)),
+                ("AWS_DEFAULT_REGION", Some("ap-southeast-2")),
+                ("AWS_ACCESS_KEY_ID", Some("not-a-real-key")),
+                ("AWS_SECRET_ACCESS_KEY", Some("not-a-real-secret")),
+            ],
+            async {
+                let mut errors = Vec::new();
+                for spec in specs {
+                    errors.push(resolve(spec).await.unwrap_err().to_string());
+                }
+                errors
+            },
+        )
+        .await;
+
+        for error in &errors {
+            assert!(error.contains("lookup failed"), "{error}");
+        }
+        let builds = CONSTRUCTIONS
+            .lock()
+            .iter()
+            .filter(|endpoint| endpoint.as_deref() == Some(ENDPOINT))
+            .count();
+        assert_eq!(builds, 1, "three aws specs must build one provider");
+    }
+
+    /// Several one-off `vault:` lookups against one connection build one Vault
+    /// client, and a changed token builds another rather than reusing the old.
+    #[tokio::test]
+    #[cfg(all(feature = "secrets-vault", feature = "config"))]
+    async fn vault_lookups_share_one_client_per_connection() {
+        use super::super::vault::CLIENT_BUILDS;
+
+        // A closed port of its own keeps the count to this test when tests share
+        // a process, and refuses every read.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let address = format!("http://127.0.0.1:{port}");
+        let home = tempfile::tempdir().unwrap();
+        let lookups = |token: &'static str, specs: &'static [&'static str]| {
+            temp_env::async_with_vars(
+                [
+                    ("VAULT_ADDR", Some(address.clone())),
+                    ("VAULT_TOKEN", Some(token.to_string())),
+                    ("OPENBAO_TOKEN", None),
+                    ("BAO_TOKEN", None),
+                    ("OPENBAO_ROOT_TOKEN", None),
+                    ("VAULT_ROLE_ID", None),
+                    ("VAULT_SECRET_ID", None),
+                    ("VAULT_K8S_ROLE", None),
+                    ("VAULT_TOKEN_FILE", None),
+                    ("HOME", home.path().to_str().map(str::to_string)),
+                ],
+                async move {
+                    for spec in specs {
+                        let error = resolve(spec).await.unwrap_err().to_string();
+                        assert!(error.contains("lookup failed"), "{error}");
+                    }
+                },
+            )
+        };
+        let builds = || {
+            CLIENT_BUILDS
+                .lock()
+                .iter()
+                .filter(|a| **a == address)
+                .count()
+        };
+
+        lookups("first", &["vault:kv/a:k", "vault:kv/b:k", "vault:kv/c:k"]).await;
+        assert_eq!(builds(), 1, "three vault specs must build one client");
+
+        lookups("second", &["vault:kv/a:k"]).await;
+        assert_eq!(builds(), 2, "a changed token must build its own client");
+    }
+
+    /// One manager serves several one-off specs, and each spec reads its own
+    /// file, so a value never follows the spec that read it last.
+    #[tokio::test]
+    async fn one_manager_resolves_each_one_off_spec_to_its_own_value() {
+        use super::super::{SecretSource, SecretsManager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SecretsManager::new(file_lookup_config()).unwrap();
+        for (file, value) in [
+            ("alpha", "value-a"),
+            ("beta", "value-b"),
+            ("gamma", "value-c"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::write(&path, value).unwrap();
+            let spec = format!("file:{}", path.display());
+            let source = SecretSource::File {
+                path: path.display().to_string(),
+            };
+            let got = manager
+                .get_one_off(&one_off_source_name(&spec), &source)
+                .await
+                .unwrap();
+            assert_eq!(got.as_str().unwrap(), value);
+        }
     }
 
     /// An unrecognised prefix stays a literal: passwords contain colons, and the

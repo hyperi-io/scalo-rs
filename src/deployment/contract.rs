@@ -197,6 +197,13 @@ pub struct DeploymentContract {
     #[serde(default, skip_serializing_if = "ResourcesContract::is_empty")]
     pub resources: ResourcesContract,
 
+    /// Memory the service held under the standard load, from a `bench-memory`
+    /// run. Only `generate-artefacts --memory-profile` sets it, and
+    /// `generate-artefacts` rejects a contract that sets it in code. Left out
+    /// of the serialised contract while `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<super::MemoryProfile>,
+
     /// The user, group and Linux capabilities the image runs with.
     #[serde(default)]
     pub security: SecurityContract,
@@ -223,10 +230,38 @@ pub struct DeploymentContract {
         schemars(inner(regex(pattern = r"^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$")))
     )]
     pub hot_paths: Vec<String>,
+
+    /// The file `OPENSSL_CONF` names in the image and the pod, where a Kafka
+    /// client writes its OpenSSL TLS floor (`docs/tls-profiles.md`). Empty
+    /// sets no `OPENSSL_CONF`, for an app with no Kafka client whose child
+    /// processes should read the distro's OpenSSL config. Left out of the
+    /// serialised contract at its default.
+    #[serde(
+        default = "default_openssl_conf",
+        skip_serializing_if = "is_default_openssl_conf"
+    )]
+    #[cfg_attr(
+        feature = "config-schema",
+        schemars(extend("default" = DEFAULT_OPENSSL_CONF))
+    )]
+    pub openssl_conf: String,
 }
 
 /// The metrics and health port a contract names when it sets none.
 pub const DEFAULT_METRICS_PORT: u16 = 9090;
+
+/// The file `OPENSSL_CONF` names when a contract sets none: under /tmp, which
+/// the image and the chart keep writable. OpenSSL ignores it until a Kafka
+/// TLS client writes it.
+pub const DEFAULT_OPENSSL_CONF: &str = "/tmp/scalo-openssl.cnf";
+
+fn default_openssl_conf() -> String {
+    DEFAULT_OPENSSL_CONF.to_string()
+}
+
+fn is_default_openssl_conf(path: &str) -> bool {
+    path == DEFAULT_OPENSSL_CONF
+}
 
 /// Every field at its documented default, so a consumer writes
 /// `..DeploymentContract::default()` and a field added later does not break
@@ -263,10 +298,12 @@ impl Default for DeploymentContract {
             writable_paths: Vec::new(),
             termination_grace_seconds: default_termination_grace_seconds(),
             resources: ResourcesContract::default(),
+            memory: None,
             security: SecurityContract::default(),
             singleton: false,
             service_account: ServiceAccount::default(),
             hot_paths: Vec::new(),
+            openssl_conf: default_openssl_conf(),
         }
     }
 }
@@ -297,11 +334,8 @@ impl ServiceAccount {
     }
 }
 
-/// Default grace: 5 s pre-stop pause, up to 20 s gRPC drain, then the final commit.
-const DEFAULT_TERMINATION_GRACE_SECONDS: u32 = 45;
-
 fn default_termination_grace_seconds() -> u32 {
-    DEFAULT_TERMINATION_GRACE_SECONDS
+    crate::env::DEFAULT_TERMINATION_GRACE_SECONDS
 }
 
 /// A directory the app writes at run time.
@@ -1072,6 +1106,8 @@ mod tests {
             singleton: false,
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
+            openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            memory: None,
         };
         let json = contract.to_json().unwrap();
         assert!(json.contains("test-app"));
@@ -1182,6 +1218,8 @@ mod tests {
             singleton: false,
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
+            openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            memory: None,
         };
         assert_eq!(contract.binary(), "my-app");
     }
@@ -1190,7 +1228,7 @@ mod tests {
     fn test_config_filename() {
         let contract = DeploymentContract {
             app_name: "test".into(),
-            config_mount_path: "/etc/dfe/loader.yaml".into(),
+            config_mount_path: "/etc/event-loader/loader.yaml".into(),
             metrics_port: 9090,
             health: HealthContract::default(),
             env_prefix: "T".into(),
@@ -1219,9 +1257,11 @@ mod tests {
             singleton: false,
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
+            openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            memory: None,
         };
         assert_eq!(contract.config_filename(), "loader.yaml");
-        assert_eq!(contract.config_dir(), "/etc/dfe");
+        assert_eq!(contract.config_dir(), "/etc/event-loader");
     }
 
     /// A contract with KEDA on and the given `default_config`.
@@ -1257,6 +1297,8 @@ mod tests {
             singleton: false,
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
+            openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            memory: None,
         }
     }
 
@@ -1490,7 +1532,7 @@ mod tests {
 
     #[test]
     fn test_port_condition_reads_as_a_sentence() {
-        let port = |p: PortContract| p.when.map(|w| w.to_string()).unwrap_or_default();
+        let port = |p: PortContract| p.when.map_or_default(|w| w.to_string());
         assert_eq!(
             port(PortContract::tcp("g", 1).when_enabled("config.grpc.enabled")),
             "config.grpc.enabled is true"

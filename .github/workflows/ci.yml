@@ -46,6 +46,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
   issues: write
   packages: write
   pull-requests: write
@@ -59,4 +60,41 @@ jobs:
       from-head: ${{ inputs.from-head || '' }}
       bump: ${{ inputs.bump || 'auto' }}
       test-tier: ${{ inputs.test-tier || 'core' }}
+      # A timed-out PR run keeps its log, which a lost runner drops (#548). PR runs are always core.
+      test-timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 360 }}
     secrets: inherit
+
+  # A change to behaviour scalo-py mirrors moves its shared corpus, or says why not.
+  parity-corpus:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.GH_RUNNER_DEFAULT || 'ubuntu-26.04' }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: python3 -I scripts/parity_corpus_check.py
+
+  # scalo-py vendors scalo's shared corpora and contract schema, so a release
+  # tells it to open the bump PR.
+  notify-scalo-py:
+    needs: ci
+    if: needs.ci.outputs.will-release == 'true'
+    runs-on: ${{ vars.GH_RUNNER_DEFAULT || 'ubuntu-26.04' }}
+    permissions: {}
+    steps:
+      - name: App token for scalo-py
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: hyperi-io
+          repositories: scalo-py
+      - name: Dispatch scalo-rs-release
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: v${{ needs.ci.outputs.next-version }}
+        run: gh api repos/hyperi-io/scalo-py/dispatches -f event_type=scalo-rs-release -f "client_payload[tag]=$TAG"

@@ -52,8 +52,13 @@
 mod acks;
 mod admin;
 mod classify;
+mod destinations;
+mod headers;
 mod metrics;
+mod openssl_floor;
 mod producer;
+#[cfg(all(test, feature = "transport-kafka-test-support", unix))]
+mod rebuild_tests;
 #[cfg(all(feature = "transport-kafka-test-support", unix))]
 pub mod test_support;
 pub mod topic_resolver;
@@ -63,8 +68,9 @@ pub use admin::{KafkaAdmin, TopicInfo};
 pub use metrics::{
     BrokerMetrics, KafkaMetrics, StatsContext, healthy_broker_count, total_consumer_lag,
 };
+pub use openssl_floor::set_openssl_conf;
 pub use producer::{KafkaProducer, ProducerMetrics, ProducerProfile};
-pub use topic_resolver::{TopicRefreshHandle, TopicResolver};
+pub use topic_resolver::{TopicFilters, TopicRefreshHandle, TopicResolver};
 use types::config;
 #[allow(deprecated)]
 pub use types::*;
@@ -75,12 +81,15 @@ use metrics::Rebalanced;
 use super::ack::{
     AckControl, AcknowledgementsConfig, AcknowledgingReceiver, DeadLetterReason, SinkConfirmation,
 };
+use super::core::Meter;
+use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender};
-use super::types::{Message, PayloadFormat, SendResult};
+use super::types::{BlockOutcome, Message, PayloadFormat, SendResult};
 use super::work_batch::{Record, WorkBatch};
 use crate::backoff::Backoff;
+use arc_swap::ArcSwap;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
@@ -137,16 +146,11 @@ const COMMIT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 /// [`tuning::MAX_DRAIN_MS`] bounds the time they take.
 const ERROR_DRAIN_MAX_POLLS: usize = 1_000;
 
-/// W3C traceparent headers for the active span, when propagation is built in.
-fn trace_headers() -> Option<OwnedHeaders> {
+/// The W3C traceparent of the active span, when propagation is built in.
+fn active_traceparent() -> Option<String> {
     #[cfg(feature = "transport-trace")]
     {
-        super::propagation::current_traceparent().map(|tp| {
-            OwnedHeaders::new().insert(rdkafka::message::Header {
-                key: super::propagation::TRACEPARENT_HEADER,
-                value: Some(tp.as_str()),
-            })
-        })
+        super::propagation::current_traceparent()
     }
     #[cfg(not(feature = "transport-trace"))]
     {
@@ -154,21 +158,25 @@ fn trace_headers() -> Option<OwnedHeaders> {
     }
 }
 
-/// Build one produce record for `destination`, carrying `headers` when set.
+/// Build one produce record for `destination`, carrying `headers` when set and
+/// `timestamp_ms` as the message timestamp. A time before the epoch is left
+/// unset, since a broker rejects a negative timestamp other than -1.
 fn produce_record<'a>(
     destination: &'a str,
     payload: &'a [u8],
     headers: Option<&OwnedHeaders>,
+    timestamp_ms: Option<i64>,
 ) -> FutureRecord<'a, str, [u8]> {
-    let record = FutureRecord::to(destination).payload(payload);
+    let mut record = FutureRecord::to(destination).payload(payload);
+    record.timestamp = timestamp_ms.filter(|ms| *ms >= 0);
     match headers {
         Some(h) => record.headers(h.clone()),
         None => record,
     }
 }
 
-/// Fold per-record results into the block's result: the first `Backpressured`
-/// or `Fatal` in record order, else `Ok`.
+/// Fold per-record results into the block's result: the first result in
+/// record order that is neither `Ok` nor `FilteredDlq`, else `Ok`.
 ///
 /// `Ok` (sent or dropped by a filter) and `FilteredDlq` are handled records, so
 /// they never fail the block. Any other result means at least one record is
@@ -176,18 +184,25 @@ fn produce_record<'a>(
 /// handled block with a `FilteredDlq` in it answers `FilteredDlq`, as the
 /// trait's `send_batch` does.
 fn block_result(results: Vec<SendResult>) -> SendResult {
-    let mut dead_lettered = false;
+    let mut outcome = BlockOutcome::default();
     for result in results {
-        match result {
-            SendResult::Ok => {}
-            SendResult::FilteredDlq => dead_lettered = true,
-            failed @ (SendResult::Backpressured | SendResult::Fatal(_)) => return failed,
+        if let Some(failed) = outcome.add(result) {
+            return failed;
         }
     }
-    if dead_lettered {
-        SendResult::FilteredDlq
+    outcome.finish()
+}
+
+/// What a send's `Ok` proves under the producer's `acks`, set by either name:
+/// nothing at `acks=0`, the broker's acknowledgement otherwise.
+fn producer_guarantee(producer_config: &ClientConfig) -> DeliveryGuarantee {
+    let acks = producer_config
+        .get("acks")
+        .or_else(|| producer_config.get("request.required.acks"));
+    if acks.is_some_and(|v| v.trim() == "0") {
+        DeliveryGuarantee::FireAndForget
     } else {
-        SendResult::Ok
+        DeliveryGuarantee::Acknowledged
     }
 }
 
@@ -267,7 +282,8 @@ impl Roles {
 ///
 /// Unhealthy until a broker has accepted every client role (a broker `UP` in
 /// its statistics, a delivered record or a received one), so a pod that cannot
-/// reach Kafka is not ready from the start. Then as [`TransportBase::is_healthy`].
+/// reach Kafka is not ready from the start. Then as [`TransportBase::is_healthy`],
+/// and degraded while some destination topics are missing and another delivers.
 /// A role with statistics off is not waited on, since no broker `UP` can prove
 /// it while idle.
 #[cfg(feature = "health")]
@@ -275,17 +291,20 @@ fn registry_status(
     healthy: &AtomicBool,
     roles: &Roles,
     topic_missing: &AtomicBool,
-    missing_destinations: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    destinations: &parking_lot::Mutex<destinations::Destinations>,
 ) -> crate::health::HealthStatus {
     let reached = roles.each().all(RoleAuth::reached);
-    if healthy.load(Ordering::Relaxed)
-        && reached
-        && !topic_missing.load(Ordering::Relaxed)
-        && missing_destinations.lock().is_empty()
+    let destinations = destinations.lock().health();
+    if !healthy.load(Ordering::Relaxed)
+        || !reached
+        || topic_missing.load(Ordering::Relaxed)
+        || destinations == destinations::DestinationHealth::AllMissing
     {
-        crate::health::HealthStatus::Healthy
-    } else {
         crate::health::HealthStatus::Unhealthy
+    } else if destinations == destinations::DestinationHealth::SomeMissing {
+        crate::health::HealthStatus::Degraded
+    } else {
+        crate::health::HealthStatus::Healthy
     }
 }
 
@@ -307,16 +326,23 @@ pub struct KafkaTransport {
     ///
     /// Shared with the optional [`KafkaGateActuator`] (`governor` feature), so
     /// a client replaced after a fatal error is the one the actuator pauses.
-    /// Every `Consumer` method used takes `&self`. The lock guards only the
-    /// swap, and each caller works on an `Arc` clone of the current client.
+    /// Every `Consumer` method used takes `&self`. A caller loads the slot
+    /// without a lock and works on an `Arc` clone of its client, which keeps
+    /// a client a rebuild replaces alive until that caller is done.
     /// `None` on a transport that only sends.
     consumer: Option<SharedConsumer>,
     /// The resolved config the consumer was built from, kept to rebuild it.
     /// Boxed: it is read only on a rebuild, and inline it makes the transport
     /// the oversized variant of every receiver enum that holds it.
     config: Box<KafkaConfig>,
-    /// Completed consumer rebuilds since a record last arrived.
+    /// Completed consumer rebuilds since a record last arrived, or since a
+    /// rebuild [`REBUILD_QUIET`] before the next.
     rebuilds: std::sync::atomic::AtomicU32,
+    /// When the last fatal rebuild completed.
+    last_rebuild: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// Set while a failed or repeated rebuild holds readiness down. A record
+    /// clears it, and so does [`REBUILD_QUIET`] without a fatal error.
+    rebuild_unready: AtomicBool,
     /// The earliest the next poll may run after a repeated rebuild. Waited out
     /// at the start of a receive, so a receive dropped mid-wait changes nothing.
     rebuild_not_before: parking_lot::Mutex<Option<std::time::Instant>>,
@@ -341,7 +367,8 @@ pub struct KafkaTransport {
     closed: AtomicBool,
     /// Shared healthy flag, read by the health registry closure. `close()`, a
     /// fenced member, a failed rebuild and a second rebuild with no record
-    /// between clear it. A record sets it again, except after `close()`.
+    /// between clear it. A record sets it again, except after `close()`, and
+    /// so does a rebuilt client that runs [`REBUILD_QUIET`] with no fatal error.
     healthy: Arc<AtomicBool>,
     /// Whether a broker refuses each client role's credentials or TLS setup,
     /// kept per role across its rebuilds. Any role refused fails readiness. A
@@ -359,9 +386,9 @@ pub struct KafkaTransport {
     /// Set while a subscribed topic is missing and the consumer holds no
     /// partition, which fails readiness: nothing can be consumed.
     topic_missing: Arc<AtomicBool>,
-    /// Destination topics a send found missing and no send has delivered to
-    /// since. Readiness fails while any is listed.
-    missing_destinations: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    /// Destination topics a send found missing, and those delivered to since.
+    /// Readiness fails only while every destination written to is missing.
+    destinations: Arc<parking_lot::Mutex<destinations::Destinations>>,
     /// Latches the missing-destination warn to the first of a run.
     destination_latch: classify::DegradedLatch,
     /// Topics we're subscribed to (for cache warming and Debug).
@@ -416,12 +443,17 @@ pub struct KafkaTransport {
     acks: acks::KafkaAcks,
     /// The producer's `message.max.bytes`, for screening records before a send.
     message_max_bytes: usize,
+    /// What a send's `Ok` proves under the producer's `acks`.
+    delivery: DeliveryGuarantee,
+    /// Most records one receive returns, whatever the caller asks for.
+    /// `sizing.consumer.max_poll_records`, or its profile's default.
+    poll_cap: usize,
 }
 
 /// The consumer client and the group protocol it joined with, replaced whole
 /// when a fatal error ends the client.
 struct ConsumerSlot {
-    client: Arc<BaseConsumer<StatsContext>>,
+    client: Arc<ConsumerClient>,
     protocol: ConsumerProtocol,
     /// Clients this transport built before this one, which keeps a lease from
     /// an earlier client from matching one of this client's.
@@ -431,8 +463,82 @@ struct ConsumerSlot {
     generation: u64,
 }
 
-/// The transport's consumer slot, shared with the gate actuator.
-type SharedConsumer = Arc<parking_lot::RwLock<ConsumerSlot>>;
+/// The transport's consumer slot, shared with the gate actuator. Read on every
+/// receive and swapped only by a rebuild.
+type SharedConsumer = Arc<ArcSwap<ConsumerSlot>>;
+
+/// A librdkafka consumer. One that is not the transport's current client, a
+/// replaced one or one never put in place, is closed on the blocking pool by
+/// whichever holder drops it last, because a close leaves the group and waits
+/// on the broker.
+struct ConsumerClient {
+    /// Taken only by `drop`.
+    consumer: Option<BaseConsumer<StatsContext>>,
+    /// Set while this is the transport's client, which closes where the
+    /// transport drops.
+    current: AtomicBool,
+}
+
+impl ConsumerClient {
+    fn new(consumer: BaseConsumer<StatsContext>) -> Self {
+        Self {
+            consumer: Some(consumer),
+            current: AtomicBool::new(false),
+        }
+    }
+
+    /// Mark this the transport's client.
+    fn mark_current(&self) {
+        self.current.store(true, Ordering::Release);
+    }
+
+    /// Mark this a client a rebuild replaced.
+    fn retire(&self) {
+        self.current.store(false, Ordering::Release);
+    }
+}
+
+impl std::ops::Deref for ConsumerClient {
+    type Target = BaseConsumer<StatsContext>;
+
+    fn deref(&self) -> &Self::Target {
+        self.consumer
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("invariant: only drop takes the consumer"))
+    }
+}
+
+impl Drop for ConsumerClient {
+    fn drop(&mut self) {
+        let Some(consumer) = self.consumer.take() else {
+            return;
+        };
+        if *self.current.get_mut() {
+            drop(consumer);
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(move || close_replaced(consumer))),
+            Err(_) => close_replaced(consumer),
+        }
+    }
+}
+
+/// Close a consumer the transport no longer uses, logging how long it took.
+fn close_replaced(consumer: BaseConsumer<StatsContext>) {
+    let started = std::time::Instant::now();
+    drop(consumer);
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "kafka: closed a replaced consumer"
+    );
+}
+
+/// How long a rebuilt consumer must run without a fatal error for the next one
+/// to start a new run, which keeps readiness and waits no backoff. Longer than
+/// librdkafka's 45 s default session timeout, so a client that fails at its
+/// first still counts as a repeat.
+const REBUILD_QUIET: Duration = Duration::from_secs(300);
 
 /// A producer client and the refusal generation it was built at.
 #[derive(Clone)]
@@ -547,8 +653,10 @@ async fn rebuild_producer(
 /// `GroupIdNotFound` is the refusal of a group still holding a classic member
 /// whose subscription carries assignor data, which the broker will not drop to
 /// convert the group. `Unknown` is what a KIP-848 member got from a group whose
-/// other member had just moved to classic. The rest are a broker that does not
-/// speak KIP-848.
+/// other member had just moved to classic, with librdkafka 2.15.1. librdkafka
+/// 2.16.0 gets `GroupIdNotFound` there from Kafka 4.3.1 and 4.4.0, so `Unknown`
+/// stays for clients that still answer with it. The rest are a broker that
+/// does not speak KIP-848.
 const PROTOCOL_MISMATCH_CODES: &[RDKafkaErrorCode] = &[
     RDKafkaErrorCode::GroupIdNotFound,
     RDKafkaErrorCode::Unknown,
@@ -582,7 +690,7 @@ fn action_after_fatal(current: ConsumerProtocol, code: RDKafkaErrorCode) -> Fata
 
 /// A poll job still running, with the client it polls.
 struct InFlightPoll {
-    client: Arc<BaseConsumer<StatsContext>>,
+    client: Arc<ConsumerClient>,
     job: tokio::task::JoinHandle<Polled>,
 }
 
@@ -602,13 +710,20 @@ fn settle_stale_poll(polled: Polled) -> Polled {
 
 /// Build the consumer's librdkafka config for one group protocol.
 ///
-/// Every documented layer runs first -- explicit fields, profile defaults, the
-/// sizing surface, then `librdkafka_overrides` -- and the protocol is applied
+/// Every documented layer runs first -- see
+/// [`KafkaConfig::resolved_consumer_settings`] -- and the protocol is applied
 /// LAST, because under `consumer` librdkafka refuses the client outright if a
 /// classic-only property was set by any of them.
 ///
 /// Only a transport with a `group` builds a consumer.
-fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> ClientConfig {
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`set_tls`] refuses the client.
+fn consumer_client_config(
+    config: &KafkaConfig,
+    protocol: ConsumerProtocol,
+) -> TransportResult<ClientConfig> {
     let mut client_config = ClientConfig::new();
 
     client_config.set("bootstrap.servers", config.brokers.join(","));
@@ -617,47 +732,8 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
     if let Some(ref id) = config.group_instance_id {
         client_config.set("group.instance.id", id);
     }
-    client_config.set("enable.auto.commit", config.enable_auto_commit.to_string());
-    client_config.set(
-        "auto.commit.interval.ms",
-        config.auto_commit_interval_ms.to_string(),
-    );
-    client_config.set("session.timeout.ms", config.session_timeout_ms.to_string());
-    client_config.set(
-        "heartbeat.interval.ms",
-        config.heartbeat_interval_ms.to_string(),
-    );
-    client_config.set(
-        "max.poll.interval.ms",
-        config.max_poll_interval_ms.to_string(),
-    );
-    client_config.set("fetch.min.bytes", config.fetch_min_bytes.to_string());
-    client_config.set("fetch.max.bytes", config.fetch_max_bytes.to_string());
-    client_config.set(
-        "max.partition.fetch.bytes",
-        config.max_partition_fetch_bytes.to_string(),
-    );
-    client_config.set("auto.offset.reset", &config.auto_offset_reset);
-    client_config.set(
-        "enable.partition.eof",
-        config.enable_partition_eof.to_string(),
-    );
-
-    // Profile defaults (overridable by librdkafka_overrides).
-    let rdkafka_config = config.build_librdkafka_config();
-    apply_layer(&mut client_config, &raw_layer(&rdkafka_config));
-
-    // Sizing surface:
-    //   profile defaults < named consumer knobs < sizing.consumer_librdkafka
-    let sizing = config.sizing.resolved_consumer_map();
-    apply_layer(&mut client_config, &raw_layer(&sizing));
-
-    // Re-apply librdkafka_overrides LAST so they remain the highest-priority
-    // layer the docs promise (config.rs precedence list). build_librdkafka_config
-    // above also applied them, but the sizing surface in between would
-    // otherwise clobber any fetch.* key an operator set via an override --
-    // silently reverting a deployment's tuning on upgrade.
-    apply_layer(&mut client_config, &raw_layer(&config.librdkafka_overrides));
+    let settings = config.resolved_consumer_settings();
+    apply_layer(&mut client_config, &raw_layer(&settings));
 
     // Security.
     client_config.set("security.protocol", &config.security_protocol);
@@ -674,19 +750,7 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
         client_config.set("sasl.password", password.expose());
     }
 
-    // TLS.
-    if let Some(ref ca) = config.ssl_ca_location {
-        client_config.set("ssl.ca.location", ca);
-    }
-    if let Some(ref cert) = config.ssl_certificate_location {
-        client_config.set("ssl.certificate.location", cert);
-    }
-    if let Some(ref key) = config.ssl_key_location {
-        client_config.set("ssl.key.location", key);
-    }
-    if config.ssl_skip_verify {
-        client_config.set("enable.ssl.certificate.verification", "false");
-    }
+    set_tls(&mut client_config, config)?;
 
     client_config.set("client.id", &config.client_id);
     // Fetch-from-follower (KIP-392): with a rack set, the consumer reads
@@ -704,7 +768,7 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
 
     apply_group_protocol(&mut client_config, protocol);
     set_default_ca(&mut client_config);
-    client_config
+    Ok(client_config)
 }
 
 /// Build the librdkafka config every scalo producer runs on: connection and
@@ -716,27 +780,37 @@ fn consumer_client_config(config: &KafkaConfig, protocol: ConsumerProtocol) -> C
 /// [`KafkaConfig::apply_provider`] and `validate` first, as scalo's own
 /// constructors do.
 ///
+/// # Errors
+///
+/// `TransportError::Config` when the protocol runs TLS and the process's
+/// OpenSSL TLS floor can't be honoured: scalo owns the file `OPENSSL_CONF`
+/// names but could not write it, or this config needs a higher `MinProtocol`
+/// or other TLS 1.3 suites than the file the process's first Kafka TLS
+/// client wrote.
+///
 /// # Examples
 ///
 /// ```
 /// use scalo::transport::kafka::{KafkaConfig, PRODUCER_HIGH_THROUGHPUT, producer_client_config};
 ///
+/// # fn main() -> Result<(), scalo::transport::TransportError> {
 /// // An override wins over the sizing surface under either librdkafka name.
 /// let config = KafkaConfig::default()
 ///     .with_override("linger.ms", "5")
 ///     .with_override("compression.codec", "lz4");
-/// let client = producer_client_config(&config, PRODUCER_HIGH_THROUGHPUT);
+/// let client = producer_client_config(&config, PRODUCER_HIGH_THROUGHPUT)?;
 ///
 /// assert_eq!(client.get("linger.ms"), Some("5"));
 /// assert_eq!(client.get("compression.codec"), Some("lz4"));
 /// assert_eq!(client.get("compression.type"), None);
 /// assert_eq!(client.get("socket.nagle.disable"), Some("true"));
+/// # Ok(())
+/// # }
 /// ```
-#[must_use]
 pub fn producer_client_config(
     config: &KafkaConfig,
     profile_defaults: &[(&str, &str)],
-) -> ClientConfig {
+) -> TransportResult<ClientConfig> {
     let mut client_config = ClientConfig::new();
     client_config.set("bootstrap.servers", config.brokers.join(","));
     client_config.set("client.id", &config.client_id);
@@ -750,18 +824,7 @@ pub fn producer_client_config(
     if let Some(ref password) = config.sasl_password {
         client_config.set("sasl.password", password.expose());
     }
-    if let Some(ref ca) = config.ssl_ca_location {
-        client_config.set("ssl.ca.location", ca);
-    }
-    if let Some(ref cert) = config.ssl_certificate_location {
-        client_config.set("ssl.certificate.location", cert);
-    }
-    if let Some(ref key) = config.ssl_key_location {
-        client_config.set("ssl.key.location", key);
-    }
-    if config.ssl_skip_verify {
-        client_config.set("enable.ssl.certificate.verification", "false");
-    }
+    set_tls(&mut client_config, config)?;
     // librdkafka's producer default is `true`. Set before the layers, so a raw override wins.
     client_config.set(
         "allow.auto.create.topics",
@@ -771,7 +834,103 @@ pub fn producer_client_config(
     let settings = config.resolved_producer_settings();
     apply_layer(&mut client_config, &raw_layer(&settings));
     set_default_ca(&mut client_config);
-    client_config
+    Ok(client_config)
+}
+
+/// Set librdkafka's TLS properties from the `tls` section of `config`, the
+/// profile's lists only when the protocol runs TLS.
+///
+/// # Errors
+///
+/// `TransportError::Config` when the protocol runs TLS and the OpenSSL TLS
+/// floor refuses the client: see `openssl_floor::apply`.
+pub(super) fn set_tls(
+    client_config: &mut ClientConfig,
+    config: &KafkaConfig,
+) -> TransportResult<()> {
+    use crate::tls_config::TrustChoice;
+
+    let tls = &config.tls;
+    match (tls.trust, tls.ca_paths.as_slice()) {
+        // The OS store, through set_default_ca, or Windows' own store.
+        (_, []) | (TrustChoice::Platform, _) => {}
+        (TrustChoice::Bundle, [one]) => {
+            client_config.set("ssl.ca.location", one.to_string_lossy());
+        }
+        (trust, files) => match ca_pem(trust == TrustChoice::Native, files) {
+            Ok(pem) => {
+                client_config.set("ssl.ca.pem", pem);
+            }
+            // librdkafka refuses the client naming the file it cannot read.
+            Err(unreadable) => {
+                client_config.set("ssl.ca.location", unreadable.to_string_lossy());
+            }
+        },
+    }
+    if let Some((cert, key)) = tls.identity_paths().ok().flatten() {
+        client_config.set("ssl.certificate.location", cert.to_string_lossy());
+        client_config.set("ssl.key.location", key.to_string_lossy());
+    }
+    let runs_tls = ["ssl", "sasl_ssl"]
+        .iter()
+        .any(|p| config.security_protocol.trim().eq_ignore_ascii_case(p));
+    if runs_tls {
+        // validate refuses a section that does not parse, so the app default stands in only here.
+        let profiles = crate::crypto::TlsProfiles::from_cascade()
+            .unwrap_or_else(|_| crate::crypto::TlsProfiles::app_default());
+        let tls12 = tls.profile.has_tls12() && profiles.options(tls.profile).allow_tls12;
+        openssl_floor::apply(tls.profile, tls12)?;
+        let lists = tls.profile.openssl_lists(tls12);
+        client_config.set("ssl.cipher.suites", cipher_suites(lists));
+        if lists.apply_groups_and_sigalgs {
+            client_config.set("ssl.curves.list", lists.groups);
+            client_config.set("ssl.sigalgs.list", lists.sigalgs);
+        }
+    }
+    Ok(())
+}
+
+/// librdkafka's `ssl.cipher.suites` for `lists`. With TLS 1.2 off the floor
+/// file refuses it, and standard's TLS 1.2 suites bound what a peer gets
+/// while the file is not written.
+fn cipher_suites(lists: crate::crypto::OpenSslLists) -> &'static str {
+    if lists.tls12_ciphers.is_empty() {
+        crate::crypto::CryptoProfile::Standard
+            .openssl_lists(true)
+            .tls12_ciphers
+    } else {
+        lists.tls12_ciphers
+    }
+}
+
+/// The CA files at `files`, after the OS root store when `with_os`, as one
+/// PEM string for `ssl.ca.pem`, which librdkafka reads every certificate of.
+///
+/// # Errors
+///
+/// The path of a file that cannot be read.
+fn ca_pem(with_os: bool, files: &[std::path::PathBuf]) -> Result<String, std::path::PathBuf> {
+    use base64::Engine as _;
+
+    let mut pem = String::new();
+    if with_os {
+        let native = rustls_native_certs::load_native_certs();
+        for cert in &native.certs {
+            let body = base64::engine::general_purpose::STANDARD.encode(cert.as_ref());
+            pem.push_str("-----BEGIN CERTIFICATE-----\n");
+            for line in body.as_bytes().chunks(64) {
+                pem.push_str(&String::from_utf8_lossy(line));
+                pem.push('\n');
+            }
+            pem.push_str("-----END CERTIFICATE-----\n");
+        }
+    }
+    for file in files {
+        let text = std::fs::read_to_string(file).map_err(|_| file.clone())?;
+        pem.push_str(&text);
+        pem.push('\n');
+    }
+    Ok(pem)
 }
 
 /// With TLS on and no CA named, trust what [`default_ca_location`] picks. A
@@ -839,9 +998,22 @@ fn checked_config(config: &KafkaConfig) -> TransportResult<KafkaConfig> {
     let mut checked = config.clone();
     checked.apply_provider().map_err(TransportError::Config)?;
     checked
-        .validate(crate::env::is_production())
+        .validate(is_production())
         .map_err(TransportError::Config)?;
     Ok(checked)
+}
+
+/// [`crate::env::is_production`]. In this crate's tests the read holds
+/// temp-env's lock, so a test's scoped `APP_ENV` never reaches another test.
+fn is_production() -> bool {
+    #[cfg(test)]
+    {
+        temp_env::with_vars([] as [(&str, Option<&str>); 0], crate::env::is_production)
+    }
+    #[cfg(not(test))]
+    {
+        crate::env::is_production()
+    }
 }
 
 /// Checks every client constructor runs against [`checked_config`]'s refusals.
@@ -869,10 +1041,15 @@ pub(crate) mod client_gate {
             (
                 KafkaConfig {
                     security_protocol: "ssl".to_string(),
-                    ssl_skip_verify: true,
+                    librdkafka_overrides: [(
+                        "enable.ssl.certificate.verification".to_string(),
+                        "false".to_string(),
+                    )]
+                    .into_iter()
+                    .collect(),
                     ..unreachable()
                 },
-                "ssl_skip_verify",
+                "disables TLS certificate verification",
             ),
             (unreachable(), "security_protocol='plaintext'"),
             // Only the provider preset makes this plaintext: `ssl` as written passes.
@@ -984,12 +1161,16 @@ pub(crate) mod client_gate {
 
 /// The `KafkaTransport` producer's config, with statistics on when no layer
 /// set an interval, since the transport's metrics read them.
-fn transport_producer_config(config: &KafkaConfig) -> ClientConfig {
-    let mut producer_config = producer_client_config(config, &[]);
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`producer_client_config`] refuses the client.
+fn transport_producer_config(config: &KafkaConfig) -> TransportResult<ClientConfig> {
+    let mut producer_config = producer_client_config(config, &[])?;
     if producer_config.get("statistics.interval.ms").is_none() {
         producer_config.set("statistics.interval.ms", "5000");
     }
-    producer_config
+    Ok(producer_config)
 }
 
 /// The value librdkafka itself resolves `key` to once it has taken `built`.
@@ -1035,11 +1216,14 @@ fn apply_group_protocol(client_config: &mut ClientConfig, protocol: ConsumerProt
 /// (governor feature) can share it for pause/resume without `unsafe`. Its
 /// context counts lag to the end `client_config`'s isolation level reads to,
 /// and labels its `consumer_` series with the group `client_config` joins.
+///
+/// `rd_kafka_new` starts the client's threads and reads its CA and
+/// credential files, so call this on the blocking pool.
 fn create_consumer(
     client_config: &ClientConfig,
     auth: &Arc<classify::AuthState>,
     generation: u64,
-) -> TransportResult<Arc<BaseConsumer<StatsContext>>> {
+) -> TransportResult<Arc<ConsumerClient>> {
     let context = StatsContext::new()
         .sharing(Arc::clone(auth), generation)
         .reading(metrics::Isolation::of(client_config))
@@ -1048,8 +1232,26 @@ fn create_consumer(
     let context = context.in_group(client_config.get("group.id"));
     client_config
         .create_with_context(context)
-        .map(Arc::new)
+        .map(|consumer| Arc::new(ConsumerClient::new(consumer)))
         .map_err(|e| client_build_error("consumer", &e))
+}
+
+/// [`create_consumer`] on the blocking pool, subscribed to `topics` when given.
+async fn create_consumer_off_runtime(
+    client_config: ClientConfig,
+    auth: Arc<classify::AuthState>,
+    generation: u64,
+    topics: Option<Vec<String>>,
+) -> TransportResult<Arc<ConsumerClient>> {
+    tokio::task::spawn_blocking(move || {
+        let client = create_consumer(&client_config, &auth, generation)?;
+        if let Some(topics) = topics {
+            subscribe_consumer(&client, &topics)?;
+        }
+        Ok(client)
+    })
+    .await
+    .map_err(|e| TransportError::Connection(format!("the consumer build task failed: {e}")))?
 }
 
 /// The transport error for a librdkafka `client` that would not build:
@@ -1068,9 +1270,23 @@ fn client_build_error(client: &str, error: &KafkaError) -> TransportError {
             "Failed to create {client}: a librdkafka key or value holds a NUL byte"
         )),
         KafkaError::ClientCreation(reason) if !is_thread_start_failure(reason) => {
-            TransportError::Config(format!("Failed to create {client}: {reason}"))
+            TransportError::Config(format!(
+                "Failed to create {client}: {reason}{}",
+                openssl_3_5_hint(reason)
+            ))
         }
         other => TransportError::Connection(format!("Failed to create {client}: {other}")),
+    }
+}
+
+/// The cause of a refused group or signature list, which only the cnsa2
+/// profiles set: librdkafka's OpenSSL predates the ML-KEM and ML-DSA names.
+/// Empty for any other failure.
+fn openssl_3_5_hint(reason: &str) -> &'static str {
+    if reason.contains("ssl.curves.list") || reason.contains("ssl.sigalgs.list") {
+        ": the cnsa2 profiles need librdkafka built on OpenSSL 3.5 or later"
+    } else {
+        ""
     }
 }
 
@@ -1287,6 +1503,13 @@ impl KafkaTransport {
             ));
         }
         let reads = role != Role::Send && !config.group.is_empty();
+        if reads && config.sizing.effective_poll_cap() == 0 {
+            return Err(TransportError::Config(
+                "kafka: sizing.consumer.max_poll_records must be at least 1, because a receive \
+                 always takes its first record, so a cap of 0 would act as 1"
+                    .into(),
+            ));
+        }
         if !reads && (!config.topics.is_empty() || config.auto_discover) {
             tracing::debug!(
                 topics = ?config.topics,
@@ -1298,13 +1521,16 @@ impl KafkaTransport {
         // rdkafka_* Prometheus metrics when a recorder is installed.
         // Consumer and producer each get their own context instance.
         let protocol = config.effective_consumer_protocol();
-        let consumer_config = reads.then(|| consumer_client_config(config, protocol));
-        let consumer_auth = consumer_config.as_ref().map(RoleAuth::new);
-        let consumer = consumer_config
-            .as_ref()
-            .zip(consumer_auth.as_ref())
-            .map(|(c, role)| create_consumer(c, &role.auth, 0))
+        let consumer_config = reads
+            .then(|| consumer_client_config(config, protocol))
             .transpose()?;
+        let consumer_auth = consumer_config.as_ref().map(RoleAuth::new);
+        let consumer = match consumer_config.as_ref().zip(consumer_auth.as_ref()) {
+            Some((c, role)) => {
+                Some(create_consumer_off_runtime(c.clone(), Arc::clone(&role.auth), 0, None).await?)
+            }
+            None => None,
+        };
 
         // Resolve effective topics:
         // - No consumer -> no subscription, whatever `topics` holds
@@ -1377,7 +1603,8 @@ impl KafkaTransport {
             topic_cache.insert(topic.clone(), Arc::from(topic.as_str()));
         }
 
-        let producer_config = transport_producer_config(config);
+        let producer_config = transport_producer_config(config)?;
+        let delivery = producer_guarantee(&producer_config);
         let message_max_bytes = producer_config
             .get("message.max.bytes")
             .and_then(|v| v.parse::<usize>().ok())
@@ -1422,8 +1649,9 @@ impl KafkaTransport {
 
         let healthy = Arc::new(AtomicBool::new(true));
         let topic_missing = Arc::new(AtomicBool::new(false));
-        let missing_destinations =
-            Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
+        let destinations = Arc::new(parking_lot::Mutex::new(
+            destinations::Destinations::default(),
+        ));
 
         let filter_engine = super::filter::TransportFilterEngine::new(
             &config.filters_in,
@@ -1436,9 +1664,9 @@ impl KafkaTransport {
             let h = Arc::clone(&healthy);
             let roles = auth.clone();
             let missing = Arc::clone(&topic_missing);
-            let destinations = Arc::clone(&missing_destinations);
+            let tracked = Arc::clone(&destinations);
             crate::health::HealthRegistry::register_scoped("transport:kafka", move || {
-                registry_status(&h, &roles, &missing, &destinations)
+                registry_status(&h, &roles, &missing, &tracked)
             })
         };
 
@@ -1466,7 +1694,8 @@ impl KafkaTransport {
             #[cfg(all(feature = "governor", feature = "health"))]
             _partition_limited_registration: partition_limited_registration,
             consumer: consumer.map(|client| {
-                Arc::new(parking_lot::RwLock::new(ConsumerSlot {
+                client.mark_current();
+                Arc::new(ArcSwap::from_pointee(ConsumerSlot {
                     client,
                     protocol,
                     epoch: 0,
@@ -1475,6 +1704,8 @@ impl KafkaTransport {
             }),
             config: Box::new(owned.clone()),
             rebuilds: std::sync::atomic::AtomicU32::new(0),
+            last_rebuild: parking_lot::Mutex::new(None),
+            rebuild_unready: AtomicBool::new(false),
             rebuild_not_before: parking_lot::Mutex::new(None),
             rebuild_latch: classify::DegradedLatch::default(),
             fenced_latch: classify::DegradedLatch::default(),
@@ -1489,7 +1720,7 @@ impl KafkaTransport {
             recv_state: classify::RecvState::default(),
             deferred_recv_error: parking_lot::Mutex::new(None),
             topic_missing,
-            missing_destinations,
+            destinations,
             destination_latch: classify::DegradedLatch::default(),
             subscribed_topics: parking_lot::RwLock::new(subscribed_topics),
             #[cfg(feature = "governor")]
@@ -1506,6 +1737,8 @@ impl KafkaTransport {
             asked_ends: AskedEnds::new(consumer_config.as_ref()),
             acks: acks::KafkaAcks::default(),
             message_max_bytes,
+            delivery,
+            poll_cap: config.sizing.effective_poll_cap(),
         })
     }
 
@@ -1580,14 +1813,14 @@ impl KafkaTransport {
     }
 
     /// The current consumer client, `None` on a transport that only sends.
-    fn client(&self) -> Option<Arc<BaseConsumer<StatsContext>>> {
+    fn client(&self) -> Option<Arc<ConsumerClient>> {
         self.consumer
             .as_ref()
-            .map(|slot| Arc::clone(&slot.read().client))
+            .map(|slot| Arc::clone(&slot.load().client))
     }
 
     /// The current consumer client, refused on a transport that only sends.
-    fn receiving_client(&self) -> TransportResult<Arc<BaseConsumer<StatsContext>>> {
+    fn receiving_client(&self) -> TransportResult<Arc<ConsumerClient>> {
         self.client().ok_or_else(|| {
             TransportError::Config(
                 "this kafka transport only sends: it was built without a consumer".into(),
@@ -1597,7 +1830,7 @@ impl KafkaTransport {
 
     /// The current consumer client, for a test that built one.
     #[cfg(test)]
-    fn consumer(&self) -> Arc<BaseConsumer<StatsContext>> {
+    fn consumer(&self) -> Arc<ConsumerClient> {
         self.client().expect("the transport has a consumer")
     }
 
@@ -1629,7 +1862,7 @@ impl KafkaTransport {
     pub fn group_protocol(&self) -> ConsumerProtocol {
         self.consumer.as_ref().map_or_else(
             || self.config.effective_consumer_protocol(),
-            |slot| slot.read().protocol,
+            |slot| slot.load().protocol,
         )
     }
 
@@ -1648,7 +1881,7 @@ impl KafkaTransport {
     /// out a record read before its partition's last revoke, so every record
     /// of a partition in a batch was read under the lease the partition has
     /// when the batch arrives. One call per partition per batch is enough:
-    /// each takes a read lock and copies the topic name.
+    /// each takes the assignment's read lock and copies the topic name.
     ///
     /// `None` for a record just received means this consumer no longer holds
     /// its partition, as after a consumer rebuild since the poll that read
@@ -1671,7 +1904,7 @@ impl KafkaTransport {
     /// ```
     #[must_use]
     pub fn lease(&self, topic: &str, partition: i32) -> Option<PartitionLease> {
-        let slot = self.consumer.as_ref()?.read();
+        let slot = self.consumer.as_ref()?.load();
         slot.client
             .context()
             .assignment(topic, partition)
@@ -1720,9 +1953,15 @@ impl KafkaTransport {
     /// Replace the consumer client with a new one joined under `protocol`,
     /// subscribed to the same topics.
     ///
-    /// The old client is closed on the blocking pool: closing leaves the
-    /// group, which waits on the broker.
-    fn rebuild_consumer(&self, protocol: ConsumerProtocol, reason: &str) -> TransportResult<()> {
+    /// The new client is built and subscribed on the blocking pool. A receive
+    /// dropped while it builds leaves the old client in place, and the next
+    /// receive builds again. A caller still using the old client keeps it
+    /// until it is done, and the last to let go closes it on the blocking pool.
+    async fn rebuild_consumer(
+        &self,
+        protocol: ConsumerProtocol,
+        reason: &str,
+    ) -> TransportResult<()> {
         if self.rebuild_latch.enter() {
             tracing::warn!(
                 brokers = %self.config.brokers.join(","),
@@ -1741,31 +1980,24 @@ impl KafkaTransport {
             ));
         };
         let generation = role.auth.generation();
-        let client = create_consumer(
-            &consumer_client_config(&self.config, protocol),
-            &role.auth,
+        let topics = self.subscribed_topics.read().clone();
+        let client = create_consumer_off_runtime(
+            consumer_client_config(&self.config, protocol)?,
+            Arc::clone(&role.auth),
             generation,
-        )?;
-        subscribe_consumer(&client, &self.subscribed_topics.read())?;
-        let old = {
-            let mut slot = shared.write();
-            let epoch = slot.epoch.saturating_add(1);
-            std::mem::replace(
-                &mut *slot,
-                ConsumerSlot {
-                    client,
-                    protocol,
-                    epoch,
-                    generation,
-                },
-            )
-        };
+            Some(topics),
+        )
+        .await?;
+        client.mark_current();
+        let old = shared.rcu(|slot| ConsumerSlot {
+            client: Arc::clone(&client),
+            protocol,
+            epoch: slot.epoch.saturating_add(1),
+            generation,
+        });
+        old.client.retire();
         self.deferred_recv_error.lock().take();
         count_consumer_rebuild(protocol);
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || drop(old))),
-            Err(_) => drop(old),
-        }
         Ok(())
     }
 
@@ -1775,16 +2007,17 @@ impl KafkaTransport {
     /// The consumer role's generation advances only while it is refused, so an
     /// older one holds a refused setup. A failed rebuild keeps the old client,
     /// and the next receive tries again.
-    fn rebuild_refused_consumer(&self) {
+    async fn rebuild_refused_consumer(&self) {
         let (Some(shared), Some(role)) = (&self.consumer, &self.auth.consumer) else {
             return;
         };
-        if shared.read().generation >= role.auth.generation() {
+        if shared.load().generation >= role.auth.generation() {
             return;
         }
         let protocol = self.group_protocol();
-        if let Err(e) =
-            self.rebuild_consumer(protocol, "a broker refused its credentials or TLS setup")
+        if let Err(e) = self
+            .rebuild_consumer(protocol, "a broker refused its credentials or TLS setup")
+            .await
         {
             tracing::debug!(error = %e, "kafka: the refused consumer was not rebuilt");
         }
@@ -1795,13 +2028,15 @@ impl KafkaTransport {
     ///
     /// The new client joins as classic when the fatal `code` is the broker
     /// refusing KIP-848, and with the protocol it had otherwise. A rebuild that
-    /// follows another with no record between fails readiness until a record
-    /// arrives, and spaces the next poll by a backoff. A fenced static member
-    /// is not rebuilt: the error is returned and readiness fails.
+    /// follows another with no record between, within [`REBUILD_QUIET`], fails
+    /// readiness, and spaces the next poll by a backoff. A record brings
+    /// readiness back, as does [`recover_if_quiet`](Self::recover_if_quiet).
+    /// A fenced static member is not rebuilt: the error is returned and
+    /// readiness fails.
     ///
-    /// Nothing here awaits, so a receive dropped around it cannot leave the
-    /// count and the client out of step.
-    fn replace_fatal_consumer(
+    /// The count moves only once the new client is in place, so a receive
+    /// dropped while it builds leaves the count and the client in step.
+    async fn replace_fatal_consumer(
         &self,
         code: RDKafkaErrorCode,
         detail: &str,
@@ -1824,21 +2059,58 @@ impl KafkaTransport {
             }
             FatalAction::Rebuild(protocol) => protocol,
         };
+        if self.rebuilt_quiet() {
+            self.rebuilds.store(0, Ordering::Relaxed);
+            self.rebuild_latch.clear();
+        }
         let reason = format!("librdkafka fatal error {code:?}: {detail}");
-        if let Err(e) = self.rebuild_consumer(protocol, &reason) {
+        if let Err(e) = self.rebuild_consumer(protocol, &reason).await {
+            self.rebuild_unready.store(true, Ordering::Relaxed);
             self.healthy.store(false, Ordering::Relaxed);
             return Err(e);
         }
+        *self.last_rebuild.lock() = Some(std::time::Instant::now());
         let rebuilds = self
             .rebuilds
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         if rebuilds > 1 {
+            self.rebuild_unready.store(true, Ordering::Relaxed);
             self.healthy.store(false, Ordering::Relaxed);
             *self.rebuild_not_before.lock() =
                 Some(std::time::Instant::now() + Backoff::TRANSIENT.delay(rebuilds - 1));
         }
         Ok(RecvBatch::from_messages(Vec::new()).into())
+    }
+
+    /// Whether the client the last fatal rebuild built has run
+    /// [`REBUILD_QUIET`] since.
+    fn rebuilt_quiet(&self) -> bool {
+        self.last_rebuild
+            .lock()
+            .is_some_and(|at| at.elapsed() >= REBUILD_QUIET)
+    }
+
+    /// On a client that is not fatal: once [`REBUILD_QUIET`] has passed since
+    /// the last fatal rebuild, start a new run and bring back the readiness a
+    /// failed or repeated rebuild took, so a quiet topic is not held down
+    /// until a record arrives.
+    fn recover_if_quiet(&self) {
+        let unready = self.rebuild_unready.load(Ordering::Relaxed);
+        if (self.rebuilds.load(Ordering::Relaxed) == 0 && !unready) || !self.rebuilt_quiet() {
+            return;
+        }
+        self.rebuilds.store(0, Ordering::Relaxed);
+        self.rebuild_latch.clear();
+        if self.rebuild_unready.swap(false, Ordering::Relaxed)
+            && !self.closed.load(Ordering::Relaxed)
+        {
+            self.healthy.store(true, Ordering::Relaxed);
+            tracing::info!(
+                quiet_secs = REBUILD_QUIET.as_secs(),
+                "kafka: the rebuilt consumer ran with no fatal error, so it is ready again"
+            );
+        }
     }
 
     /// Wait out the spacing a repeated rebuild set before the next poll.
@@ -1859,6 +2131,13 @@ impl KafkaTransport {
             *slot = None;
         }
         Ok(())
+    }
+
+    /// The destination topics a send found missing and no send has delivered
+    /// to since, sorted. Records for them come back `Backpressured`.
+    #[must_use]
+    pub fn missing_destinations(&self) -> Vec<String> {
+        self.destinations.lock().missing_topics()
     }
 
     /// Get the consumer's metrics snapshot.
@@ -1988,45 +2267,33 @@ impl KafkaTransport {
         interval: Duration,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(interval);
-            tick.tick().await; // consume the immediate first tick
-            loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    _ = tick.tick() => {
-                        // The diagnostic does synchronous broker round-trips
-                        // (fetch_metadata + fetch_group_list). Run them OFF the
-                        // async runtime worker so a slow broker cannot pin it.
-                        let this = Arc::clone(&self);
-                        match tokio::task::spawn_blocking(move || this.check_partition_limited()).await {
-                            Ok(Err(e)) => tracing::debug!(error = %e, "partition-limited diagnostic tick failed"),
-                            Err(e) => tracing::debug!(error = %e, "partition-limited diagnostic task join failed"),
-                            Ok(Ok(_)) => {}
-                        }
-                    }
-                }
-            }
-        });
+        crate::concurrency::PeriodicWorker::spawn(PartitionLimitedTick(self), interval, shutdown);
     }
 }
 
-/// Produce-path steps shared by `send` and `send_batch`, so both paths filter,
-/// classify and count a record the same way.
-impl KafkaTransport {
-    /// The settled result for a record the outbound filters keep off the wire,
-    /// or `None` when it passes.
-    fn outbound_disposition(&self, payload: &[u8]) -> Option<SendResult> {
-        if !self.filter_engine.has_outbound_filters() {
-            return None;
-        }
-        match self.filter_engine.apply_outbound(payload) {
-            super::filter::FilterDisposition::Pass => None,
-            super::filter::FilterDisposition::Drop => Some(SendResult::Ok),
-            super::filter::FilterDisposition::Dlq => Some(SendResult::FilteredDlq),
-        }
-    }
+/// [`KafkaTransport::spawn_partition_limited_tick`]'s task.
+#[cfg(feature = "governor")]
+struct PartitionLimitedTick(Arc<KafkaTransport>);
 
+#[cfg(feature = "governor")]
+impl crate::concurrency::PeriodicTask for PartitionLimitedTick {
+    async fn tick(&mut self) -> Result<(), crate::concurrency::TickError> {
+        // The diagnostic does synchronous broker round-trips
+        // (fetch_metadata + fetch_group_list). Run them OFF the
+        // async runtime worker so a slow broker cannot pin it.
+        let this = Arc::clone(&self.0);
+        match tokio::task::spawn_blocking(move || this.check_partition_limited()).await {
+            Ok(Err(e)) => tracing::debug!(error = %e, "partition-limited diagnostic tick failed"),
+            Err(e) => tracing::debug!(error = %e, "partition-limited diagnostic task join failed"),
+            Ok(Ok(_)) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Produce-path steps shared by `send` and `send_batch`, so both paths classify
+/// and count a record the same way.
+impl KafkaTransport {
     /// Offer one record to `producer`'s queue without waiting for delivery.
     ///
     /// A full queue is re-offered every [`QUEUE_FULL_RETRY`] for up to
@@ -2038,10 +2305,12 @@ impl KafkaTransport {
         destination: &str,
         payload: &[u8],
         headers: Option<&OwnedHeaders>,
+        timestamp_ms: Option<i64>,
     ) -> Result<DeliveryFuture, SendResult> {
         let mut queue_full_since: Option<std::time::Instant> = None;
         loop {
-            match producer.send_result(produce_record(destination, payload, headers)) {
+            match producer.send_result(produce_record(destination, payload, headers, timestamp_ms))
+            {
                 Ok(delivery) => return Ok(delivery),
                 Err((err, _)) => {
                     let queue_full =
@@ -2068,13 +2337,7 @@ impl KafkaTransport {
     ) -> SendResult {
         match report {
             Ok(_) => {
-                #[cfg(feature = "metrics")]
-                {
-                    ::metrics::counter!("transport_sent_total", "transport" => "kafka")
-                        .increment(1);
-                    ::metrics::counter!("transport_sent_bytes_total", "transport" => "kafka")
-                        .increment(bytes as u64);
-                }
+                Self::count_sent(1, bytes as u64);
                 if let Some(role) = &self.auth.producer {
                     role.auth.mark_proven_by(generation);
                 }
@@ -2101,18 +2364,12 @@ impl KafkaTransport {
                 | classify::SendFailure::Fatal
         ) && self.auth.producer_refused()
         {
-            #[cfg(feature = "metrics")]
-            ::metrics::counter!("transport_send_errors_total", "transport" => "kafka").increment(1);
+            Self::count_send_error();
             return SendResult::Backpressured;
         }
         match class {
             classify::SendFailure::QueueFull => {
-                #[cfg(feature = "metrics")]
-                ::metrics::counter!(
-                    "transport_backpressured_total",
-                    "transport" => "kafka"
-                )
-                .increment(1);
+                Self::count_backpressured();
                 SendResult::Backpressured
             }
             classify::SendFailure::TooLarge => {
@@ -2120,12 +2377,7 @@ impl KafkaTransport {
                     bytes,
                     detail: err.to_string(),
                 };
-                #[cfg(feature = "metrics")]
-                ::metrics::counter!(
-                    "transport_message_too_large_total",
-                    "transport" => "kafka"
-                )
-                .increment(1);
+                Self::count_too_large();
                 tracing::warn!(
                     destination,
                     error = %refused,
@@ -2135,12 +2387,7 @@ impl KafkaTransport {
                 SendResult::FilteredDlq
             }
             classify::SendFailure::Retryable => {
-                #[cfg(feature = "metrics")]
-                ::metrics::counter!(
-                    "transport_send_errors_total",
-                    "transport" => "kafka"
-                )
-                .increment(1);
+                Self::count_send_error();
                 if self.send_degraded.enter() {
                     tracing::warn!(
                         destination,
@@ -2157,9 +2404,7 @@ impl KafkaTransport {
                     "transport" => "kafka"
                 )
                 .increment(1);
-                self.missing_destinations
-                    .lock()
-                    .insert(destination.to_string());
+                self.destinations.lock().missing(destination);
                 if self.destination_latch.enter() {
                     tracing::warn!(
                         destination,
@@ -2171,22 +2416,19 @@ impl KafkaTransport {
                 SendResult::Backpressured
             }
             classify::SendFailure::Fatal => {
-                #[cfg(feature = "metrics")]
-                ::metrics::counter!(
-                    "transport_send_errors_total",
-                    "transport" => "kafka"
-                )
-                .increment(1);
+                Self::count_send_error();
                 SendResult::Fatal(TransportError::Send(err.to_string()))
             }
         }
     }
 
-    /// A delivery to `destination` proves the topic exists: readiness no
-    /// longer fails on it.
+    /// A delivery to `destination` proves the topic exists.
     fn destination_delivered(&self, destination: &str) {
-        let mut missing = self.missing_destinations.lock();
-        if missing.remove(destination) && missing.is_empty() && self.destination_latch.clear() {
+        let mut destinations = self.destinations.lock();
+        if destinations.delivered(destination)
+            && !destinations.any_missing()
+            && self.destination_latch.clear()
+        {
             tracing::info!(
                 destination,
                 "kafka: the missing destination topic is being written"
@@ -2216,7 +2458,7 @@ impl TransportBase for KafkaTransport {
         self.healthy.load(Ordering::Relaxed)
             && !self.auth.is_refused()
             && !self.topic_missing.load(Ordering::Relaxed)
-            && self.missing_destinations.lock().is_empty()
+            && self.destinations.lock().health() != destinations::DestinationHealth::AllMissing
     }
 
     async fn healthcheck(&self) -> TransportResult<()> {
@@ -2236,27 +2478,42 @@ impl TransportBase for KafkaTransport {
     }
 
     fn name(&self) -> &'static str {
-        "kafka"
+        Self::TRANSPORT
+    }
+
+    fn delivery_guarantee(&self) -> DeliveryGuarantee {
+        self.delivery
     }
 }
 
-impl TransportSender for KafkaTransport {
-    async fn send(&self, destination: &str, payload: bytes::Bytes) -> SendResult {
+impl Meter for KafkaTransport {
+    const TRANSPORT: &'static str = "kafka";
+}
+
+impl KafkaTransport {
+    /// Send one payload to `destination` with `record_headers` as its Kafka
+    /// headers, bounded as [`headers`] bounds them.
+    async fn send_with_headers(
+        &self,
+        destination: &str,
+        payload: &bytes::Bytes,
+        record_headers: &[(String, Vec<u8>)],
+    ) -> SendResult {
         if self.closed.load(Ordering::Relaxed) {
             return SendResult::Fatal(TransportError::Closed);
         }
-        if let Some(settled) = self.outbound_disposition(&payload) {
+        if let Some(settled) = self.filter_engine.outbound_one(payload) {
             return settled;
         }
         let Some(producer) = self.current_producer() else {
             return SendResult::Fatal(receive_only());
         };
 
-        let headers = trace_headers();
-        let record = produce_record(destination, &payload, headers.as_ref());
+        let traceparent = active_traceparent();
+        let headers = headers::for_send(record_headers, traceparent.as_deref());
+        let record = produce_record(destination, payload, headers.as_ref(), None);
 
-        #[cfg(feature = "metrics")]
-        let start = std::time::Instant::now();
+        let timer = Self::send_timer();
 
         let result = self.delivery_result(
             destination,
@@ -2268,15 +2525,23 @@ impl TransportSender for KafkaTransport {
             producer.generation,
         );
         let result = self.settle_on_replaced(result, producer.generation);
-
-        #[cfg(feature = "metrics")]
-        ::metrics::histogram!(
-            "transport_send_duration_seconds",
-            "transport" => "kafka"
-        )
-        .record(start.elapsed().as_secs_f64());
-
+        timer.record();
         result
+    }
+}
+
+impl TransportSender for KafkaTransport {
+    async fn send(&self, destination: &str, payload: bytes::Bytes) -> SendResult {
+        self.send_with_headers(destination, &payload, &[]).await
+    }
+
+    /// Sends the record's payload to its `key` with its headers as Kafka
+    /// headers. Like [`send`](TransportSender::send), it sets no message
+    /// timestamp.
+    async fn send_record(&self, record: &Record) -> SendResult {
+        let destination = record.key.as_deref().unwrap_or("");
+        self.send_with_headers(destination, &record.payload, &record.headers)
+            .await
     }
 
     /// Offer every record of the block to the producer, then await all the
@@ -2287,7 +2552,9 @@ impl TransportSender for KafkaTransport {
     /// record. Here the whole block is queued first, so librdkafka fills its
     /// MessageSets from it and the block costs roughly one linger window plus
     /// the broker round-trip. Records keep the default's routing: each goes to
-    /// its own `key` (empty when `None`), payload only, headers not sent.
+    /// its own `key` (empty when `None`), payload, headers and `timestamp_ms`
+    /// as the message timestamp. A record carries at most 64 headers and 64 KiB
+    /// of header names and values.
     ///
     /// ## Result -- never `Ok` unless every record is handled
     ///
@@ -2323,25 +2590,34 @@ impl TransportSender for KafkaTransport {
             return SendResult::Fatal(receive_only());
         };
 
-        let headers = trace_headers();
-        #[cfg(feature = "metrics")]
-        let start = std::time::Instant::now();
+        let traceparent = active_traceparent();
+        let block_headers = headers::for_send(&[], traceparent.as_deref());
+        let timer = Self::send_timer();
 
         let mut offered = Vec::with_capacity(records.len());
         for record in records {
             // A block of tens of thousands must not hold the runtime worker between awaits.
             tokio::task::coop::consume_budget().await;
-            if let Some(settled) = self.outbound_disposition(&record.payload) {
+            if let Some(settled) = self.filter_engine.outbound_one(&record.payload) {
                 offered.push(Offered::Settled(settled));
                 continue;
             }
             let destination = record.key.as_deref().unwrap_or("");
+            // A record with no headers of its own shares the block's trace header.
+            let own_headers;
+            let headers = if record.headers.is_empty() {
+                block_headers.as_ref()
+            } else {
+                own_headers = headers::for_send(&record.headers, traceparent.as_deref());
+                own_headers.as_ref()
+            };
             match self
                 .enqueue(
                     &producer.client,
                     destination,
                     &record.payload,
-                    headers.as_ref(),
+                    headers,
+                    record.metadata.timestamp_ms,
                 )
                 .await
             {
@@ -2378,12 +2654,7 @@ impl TransportSender for KafkaTransport {
                             "kafka delivery report lost: producer dropped".into(),
                         )),
                     };
-                    #[cfg(feature = "metrics")]
-                    ::metrics::histogram!(
-                        "transport_send_duration_seconds",
-                        "transport" => "kafka"
-                    )
-                    .record(start.elapsed().as_secs_f64());
+                    timer.record();
                     result
                 }
             };
@@ -2397,20 +2668,17 @@ impl TransportSender for KafkaTransport {
         SinkConfirmation::Remote
     }
 
-    /// A record over `message.max.bytes`, less the framing librdkafka adds,
-    /// or one an outbound `dlq` filter matches.
+    /// A record whose payload and headers are over `message.max.bytes`, less
+    /// the framing librdkafka adds, or one an outbound `dlq` filter matches.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         let limit = self.message_max_bytes.saturating_sub(RECORD_WIRE_OVERHEAD);
-        if record.payload.len() > limit {
-            return Some(DeadLetterReason::TooLarge {
-                bytes: record.payload.len(),
-                limit,
-            });
+        let bytes = record.payload.len() + headers::wire_len(&record.headers);
+        if bytes > limit {
+            return Some(DeadLetterReason::TooLarge { bytes, limit });
         }
-        match self.outbound_disposition(&record.payload) {
-            Some(SendResult::FilteredDlq) => Some(DeadLetterReason::OutboundFilter),
-            _ => None,
-        }
+        self.filter_engine
+            .outbound_dead_letter(&record.payload)
+            .then_some(DeadLetterReason::OutboundFilter)
     }
 }
 
@@ -2427,10 +2695,12 @@ impl TransportReceiver for KafkaTransport {
     ///
     /// This is optimized for high-throughput batch processing:
     /// - Uses zero-timeout polls to drain librdkafka's internal queue
-    /// - Returns up to `max` messages per call
+    /// - Returns up to `max` messages per call, and never more than the poll
+    ///   cap, `sizing.consumer.max_poll_records` (2000 on the default
+    ///   `throughput` profile)
     /// - Pre-populates topic cache to avoid allocations
     ///
-    /// For PB/day workloads, call with `max = 10_000` or higher.
+    /// A larger batch needs a larger poll cap: `max` above it changes nothing.
     ///
     /// ## Broker outages
     ///
@@ -2448,8 +2718,9 @@ impl TransportReceiver for KafkaTransport {
     ///
     /// A client librdkafka flags fatal is rebuilt on the same subscription and
     /// the call returns an empty batch. Readiness fails only after a second
-    /// rebuild with no record between, or when a rebuild fails, and a record
-    /// sets it again. A fenced static member (`group.instance.id` held by
+    /// rebuild within 5 minutes with no record between, or when a rebuild
+    /// fails. A record sets it again, and so does the first call after the
+    /// rebuilt client has run 5 minutes with no fatal error. A fenced static member (`group.instance.id` held by
     /// another consumer) is not rebuilt: the call returns
     /// [`TransportError::Recv`] and readiness fails.
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
@@ -2604,7 +2875,7 @@ impl KafkaTransport {
     /// Shared poll + recv-arena body for [`recv`](TransportReceiver::recv) and
     /// [`recv_limited`](TransportReceiver::recv_limited).
     ///
-    /// `max_msgs` bounds the poll by record count (as before). `max_bytes`, when
+    /// `max_msgs`, held to the poll cap, bounds the poll by record count. `max_bytes`, when
     /// `Some`, ADDITIONALLY stops the drain once the recv-arena has accumulated
     /// at least that many payload bytes -- with a FLOOR of one record so an
     /// oversized record is still returned (the loop never stalls). `None`
@@ -2628,13 +2899,15 @@ impl KafkaTransport {
         if self.closed.load(Ordering::Relaxed) {
             return Err(TransportError::Closed);
         }
+        let max_msgs = max_msgs.min(self.poll_cap);
 
         self.wait_rebuild_backoff().await?;
-        self.rebuild_refused_consumer();
+        self.rebuild_refused_consumer().await;
         let consumer = self.receiving_client()?;
         if let Some((code, detail)) = fatal_error(&consumer) {
-            return self.replace_fatal_consumer(code, &detail);
+            return self.replace_fatal_consumer(code, &detail).await;
         }
+        self.recover_if_quiet();
 
         if let Some(err) = self.deferred_recv_error.lock().take() {
             return Err(TransportError::Recv(err.to_string()));
@@ -2649,25 +2922,15 @@ impl KafkaTransport {
         #[cfg(feature = "governor")]
         if let Some(ref gate) = self.inbound_gate {
             let _ = gate.evaluate();
-            // Level-triggered re-pause while held. The edge actuator pauses the
-            // assignment captured at the rising edge and never re-pauses while
-            // latched. A cooperative rebalance during the hold (routine under
-            // KEDA churn) then assigns NEW partitions UNPAUSED and ingest
-            // silently reopens at full rate while pressure is still high,
-            // defeating the brake. Re-applying pause to the CURRENT assignment
-            // each recv while held is idempotent for already-paused partitions
-            // and catches the newly assigned ones. The falling-edge resume()
-            // resumes the current assignment, so nothing is stranded paused.
-            // Off the per-record path -- once per recv, only while held.
-            if gate.is_held()
-                && let Ok(tpl) = consumer.assignment()
-                && tpl.count() > 0
-            {
-                match consumer.pause(&tpl) {
-                    Ok(()) => consumer.context().set_paused(true),
-                    Err(e) => {
-                        tracing::debug!(error = %e, "kafka gate: re-pause under hold failed");
-                    }
+            // Level-triggered: a client rebuilt since the edge has its first
+            // assignment paused by `StatsContext::post_rebalance`.
+            if gate.is_held() {
+                consumer.context().set_paused(true);
+                if let Ok(tpl) = consumer.assignment()
+                    && tpl.count() > 0
+                    && let Err(e) = consumer.pause(&tpl)
+                {
+                    tracing::debug!(error = %e, "kafka gate: re-pause under hold failed");
                 }
             }
         }
@@ -2728,6 +2991,7 @@ impl KafkaTransport {
                 self.recv_state.record_success();
                 consumer.context().prove();
                 self.rebuilds.store(0, Ordering::Relaxed);
+                self.rebuild_unready.store(false, Ordering::Relaxed);
                 if self.rebuild_latch.clear() {
                     tracing::info!("kafka: the rebuilt consumer is reading");
                 }
@@ -2772,14 +3036,7 @@ impl KafkaTransport {
 
         // Transport-level ingress (raw wire receipt, post-filter). Batch-at-a-time,
         // distinct from the pipeline-level records_received_total (post-decode).
-        #[cfg(feature = "metrics")]
-        if !messages.is_empty() {
-            let bytes: usize = messages.iter().map(|m| m.payload.len()).sum();
-            ::metrics::counter!("transport_received_bytes_total", "transport" => "kafka")
-                .increment(bytes as u64);
-            ::metrics::counter!("transport_received_events_total", "transport" => "kafka")
-                .increment(messages.len() as u64);
-        }
+        Self::count_received_messages(&messages);
 
         // Once armed every offset handed out is held until released, so a
         // release out of order never commits past one still in flight.
@@ -2815,7 +3072,7 @@ impl KafkaTransport {
     /// since the last call took them.
     async fn poll_off_runtime(
         &self,
-        consumer: &Arc<BaseConsumer<StatsContext>>,
+        consumer: &Arc<ConsumerClient>,
         max_msgs: usize,
         max_bytes: Option<u64>,
     ) -> TransportResult<(Polled, Vec<(u64, Rebalanced)>)> {
@@ -2882,7 +3139,7 @@ impl KafkaTransport {
             classify::RecvFailure::Permanent | classify::RecvFailure::Unclassified => {
                 classify::record_permanent_recv_failure(&err, class);
                 if let Some((code, detail)) = fatal_error(consumer) {
-                    return self.replace_fatal_consumer(code, &detail);
+                    return self.replace_fatal_consumer(code, &detail).await;
                 }
                 return Err(TransportError::Recv(err.to_string()));
             }
@@ -2976,6 +3233,26 @@ fn arena_byte_limit_reached(arena_len: usize, span_count: usize, max_bytes: Opti
     }
 }
 
+/// The largest byte cap the recv-arena is sized to up front. A cap above it,
+/// such as `u64::MAX` for no limit, sizes the arena as `None` does.
+const ARENA_HINT_CEILING: u64 = 1 << 30;
+
+/// Bytes to reserve for the recv-arena before the first record is copied in.
+///
+/// A byte cap up to [`ARENA_HINT_CEILING`] sizes the up-front alloc to the cap
+/// (plus a one-record cushion), so the governed arena is right-sized. With no
+/// cap, or one above the ceiling, it is about 256 bytes per record (a typical
+/// JSON event). The arena grows as needed either way, and one up-front alloc
+/// beats many small ones.
+fn arena_hint(max_bytes: Option<u64>, span_cap: usize) -> usize {
+    match max_bytes {
+        Some(cap) if cap <= ARENA_HINT_CEILING => usize::try_from(cap)
+            .unwrap_or(usize::MAX)
+            .saturating_add(256),
+        _ => span_cap.saturating_mul(256),
+    }
+}
+
 /// One record's worth of OWNED metadata collected during a poll, plus the
 /// byte range of its payload inside the recv-arena.
 ///
@@ -2998,6 +3275,8 @@ struct Span {
     /// Ownership changes served before the poll that returned this record
     /// returned, which orders the record against a revoke in the same job.
     rebalances: u64,
+    /// The Kafka headers, owned, within the caps of [`headers`].
+    headers: Vec<(String, Vec<u8>)>,
 }
 
 /// Rebuild a batch of `Message`s from a frozen recv-arena and its spans.
@@ -3021,7 +3300,7 @@ fn build_batch_from_spans(arena: bytes::Bytes, spans: Vec<Span>) -> Vec<Message<
             token: span.token,
             timestamp_ms: span.timestamp_ms,
             format: span.format,
-            headers: Vec::new(),
+            headers: span.headers,
         })
         .collect()
 }
@@ -3109,7 +3388,7 @@ enum DrainStop {
 /// empty queue, and every drain after it ends within [`tuning::MAX_DRAIN_MS`]
 /// of the job's start.
 struct PollJob {
-    consumer: Arc<BaseConsumer<StatsContext>>,
+    consumer: Arc<ConsumerClient>,
     topic_cache: Arc<parking_lot::RwLock<HashMap<String, Arc<str>>>>,
     max_msgs: usize,
     max_bytes: Option<u64>,
@@ -3147,7 +3426,7 @@ impl PollJob {
         if let Some(headers) = msg.headers() {
             use rdkafka::message::Headers;
             for idx in 0..headers.count() {
-                if let Some(Ok(header)) = headers.try_get_as::<[u8]>(idx)
+                if let Ok(Some(header)) = headers::header_at(headers, idx)
                     && header.key == super::propagation::TRACEPARENT_HEADER
                 {
                     if let Some(value) = header.value
@@ -3162,17 +3441,7 @@ impl PollJob {
         }
 
         let mut spans: Vec<Span> = Vec::with_capacity(span_cap);
-        // Arena byte estimate: when a byte cap is set, size the up-front alloc
-        // to the cap (plus a one-record cushion) so the governed arena is right-
-        // sized. Otherwise ~256 bytes/record (typical JSON event). It grows as
-        // needed either way. One up-front alloc beats N small ones.
-        let arena_hint = match self.max_bytes {
-            Some(cap) => usize::try_from(cap)
-                .unwrap_or(usize::MAX)
-                .saturating_add(256),
-            None => span_cap.saturating_mul(256),
-        };
-        let mut arena: Vec<u8> = Vec::with_capacity(arena_hint);
+        let mut arena: Vec<u8> = Vec::with_capacity(arena_hint(self.max_bytes, span_cap));
 
         let topic: Arc<str> = get_or_insert_topic(&self.topic_cache, msg.topic());
         // SAFETY (lifetime, not unsafe): `msg.payload()` borrows librdkafka's
@@ -3190,6 +3459,7 @@ impl PollJob {
             format: PayloadFormat::Auto,
             range: start..end,
             rebalances: self.consumer.context().rebalances(),
+            headers: headers::from_message(msg.headers()),
         });
         drop(msg);
 
@@ -3235,6 +3505,7 @@ impl PollJob {
                         format: PayloadFormat::Auto,
                         range: start..end,
                         rebalances: self.consumer.context().rebalances(),
+                        headers: headers::from_message(msg.headers()),
                     });
                 }
                 Some(Err(e)) => match classify::classify_recv_failure(&e, ctx) {
@@ -3370,10 +3641,10 @@ struct KafkaGateActuator {
 
 #[cfg(feature = "governor")]
 impl KafkaGateActuator {
-    fn client(&self) -> Option<Arc<BaseConsumer<StatsContext>>> {
+    fn client(&self) -> Option<Arc<ConsumerClient>> {
         self.consumer
             .as_ref()
-            .map(|slot| Arc::clone(&slot.read().client))
+            .map(|slot| Arc::clone(&slot.load().client))
     }
 }
 
@@ -3458,7 +3729,7 @@ impl AskedEnds {
     /// Ask the broker for the assignment's ends on the blocking pool, when one
     /// is due. Called from every `recv`, which the run loop keeps making while
     /// the gate holds and while it works through a full local queue.
-    fn refresh(&self, consumer: &Arc<BaseConsumer<StatsContext>>) {
+    fn refresh(&self, consumer: &Arc<ConsumerClient>) {
         let Some(every) = self.every else {
             return;
         };
@@ -3621,6 +3892,23 @@ mod tests {
             .block_on(async { client_gate::config_refusal(KafkaTransport::new(config).await) })
     }
 
+    /// A record's time is the produce record's timestamp, except where a
+    /// broker would refuse it.
+    #[test]
+    fn a_produce_record_takes_the_record_time() {
+        // (case, timestamp_ms, produce record timestamp)
+        let cases: [(&str, Option<i64>, Option<i64>); 4] = [
+            ("set", Some(1_791_756_855_003), Some(1_791_756_855_003)),
+            ("the epoch", Some(0), Some(0)),
+            ("unset", None, None),
+            ("before the epoch", Some(-5), None),
+        ];
+        for (case, timestamp_ms, want) in cases {
+            let record = produce_record("topic", b"x", None, timestamp_ms);
+            assert_eq!(record.timestamp, want, "{case}");
+        }
+    }
+
     #[test]
     fn the_transport_refuses_what_every_client_constructor_refuses() {
         client_gate::assert_refuses_as_the_transport_does(transport_refusal);
@@ -3669,6 +3957,37 @@ mod tests {
                 "{name}: subscription"
             );
         }
+    }
+
+    /// A receive always takes its first record, so a poll cap of 0 would act as
+    /// 1. A transport that reads refuses it, and one that only sends has no
+    /// receive for it to cap and builds.
+    #[tokio::test]
+    async fn a_poll_cap_of_zero_fails_a_receiver_and_spares_a_sender() {
+        let mut config = KafkaConfig {
+            brokers: vec!["127.0.0.1:1".to_string()],
+            group: "consumer-a".to_string(),
+            topics: vec!["syslog_load".to_string()],
+            ..Default::default()
+        };
+        config.sizing.consumer.max_poll_records = Some(0);
+
+        for (name, built) in [
+            ("receiver", KafkaTransport::receiver(&config).await),
+            ("new with a group", KafkaTransport::new(&config).await),
+        ] {
+            assert!(
+                matches!(built, Err(TransportError::Config(ref m)) if m.contains("max_poll_records")),
+                "{name}: {:?}",
+                built.err()
+            );
+        }
+        let sender = KafkaTransport::sender(&config).await;
+        assert!(sender.is_ok(), "sender: {:?}", sender.err());
+
+        config.sizing.consumer.max_poll_records = Some(1);
+        let receiver = KafkaTransport::receiver(&config).await;
+        assert!(receiver.is_ok(), "a cap of 1: {:?}", receiver.err());
     }
 
     /// Each direction a transport was built without refuses its calls as a
@@ -3969,7 +4288,8 @@ mod tests {
     }
 
     /// Only a failure to start the client's threads stays `Connection`: those
-    /// are the `rd_kafka_new` failures a retry can outlast.
+    /// are the `rd_kafka_new` failures a retry can outlast. A refused group
+    /// list names OpenSSL 3.5.
     #[test]
     fn a_thread_start_failure_stays_a_connection_error() {
         for reason in [
@@ -3990,6 +4310,20 @@ mod tests {
         assert!(matches!(error, TransportError::Config(_)), "{error}");
         let error = client_build_error("consumer", &KafkaError::Global(RDKafkaErrorCode::Fail));
         assert!(matches!(error, TransportError::Connection(_)), "{error}");
+        let error = client_build_error(
+            "producer",
+            &KafkaError::ClientCreation(
+                "ssl.curves.list failed: error:0A080106:SSL routines::passed invalid argument: \
+                 group 'MLKEM1024' cannot be set"
+                    .into(),
+            ),
+        );
+        assert!(
+            error
+                .to_string()
+                .ends_with("need librdkafka built on OpenSSL 3.5 or later"),
+            "{error}"
+        );
     }
 
     /// With no refresh loop to recover, auto-discovery that cannot reach the
@@ -4035,7 +4369,9 @@ mod tests {
         ];
         for (name, config, interval) in &cases {
             assert_eq!(
-                transport_producer_config(config).get("statistics.interval.ms"),
+                transport_producer_config(config)
+                    .unwrap()
+                    .get("statistics.interval.ms"),
                 Some(*interval),
                 "{name}"
             );
@@ -4070,7 +4406,7 @@ mod tests {
             ..Default::default()
         };
         let lag_under = |config: &KafkaConfig| {
-            let built = consumer_client_config(config, ConsumerProtocol::Classic);
+            let built = consumer_client_config(config, ConsumerProtocol::Classic).unwrap();
             let consumer =
                 create_consumer(&built, &Arc::default(), 0).expect("a consumer builds broker-free");
             consumer.context().stats(stats.clone());
@@ -4301,7 +4637,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let built = consumer_client_config(&config, ConsumerProtocol::Consumer);
+        let built = consumer_client_config(&config, ConsumerProtocol::Consumer).unwrap();
         assert_eq!(built.get("group.protocol"), Some("consumer"));
         for key in CLASSIC_ONLY_CONSUMER_KEYS {
             assert_eq!(
@@ -4324,7 +4660,7 @@ mod tests {
             group: "loader".to_string(),
             ..Default::default()
         };
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("group.protocol"), Some("classic"));
         assert_eq!(
             built.get("session.timeout.ms"),
@@ -4390,8 +4726,9 @@ mod tests {
         let transport = broker_free("scalo-fenced", ConsumerProtocol::Classic).await;
         let before = transport.consumer();
         for _ in 0..2 {
-            let result =
-                transport.replace_fatal_consumer(RDKafkaErrorCode::FencedInstanceId, "fenced");
+            let result = transport
+                .replace_fatal_consumer(RDKafkaErrorCode::FencedInstanceId, "fenced")
+                .await;
             assert!(
                 matches!(&result, Err(TransportError::Recv(detail)) if detail.contains("fenced")),
                 "a fenced member returns the error, got {:?}",
@@ -4419,12 +4756,14 @@ mod tests {
             .await
             .expect("a consumer transport constructs broker-free");
         assert_eq!(transport.group_protocol(), ConsumerProtocol::Classic);
-        let built = consumer_client_config(&config, config.effective_consumer_protocol());
+        let built = consumer_client_config(&config, config.effective_consumer_protocol()).unwrap();
         assert_eq!(built.get("group.protocol"), Some("classic"));
     }
 
     /// A rebuilt consumer takes the new protocol and the same subscription.
-    /// Broker-free: port 1 on loopback refuses every connect.
+    /// A caller still holding the replaced client keeps it whole, as its only
+    /// owner, and its drop closes it on the blocking pool. Broker-free: port 1
+    /// on loopback refuses every connect.
     #[tokio::test]
     async fn a_rebuilt_consumer_keeps_its_subscription() {
         let transport = KafkaTransport::new(&KafkaConfig {
@@ -4437,21 +4776,38 @@ mod tests {
         .await
         .expect("a consumer transport constructs broker-free");
         assert_eq!(transport.group_protocol(), ConsumerProtocol::Consumer);
+        let held = transport.consumer();
 
         transport
             .rebuild_consumer(ConsumerProtocol::Classic, "test")
+            .await
             .expect("rebuild");
         assert_eq!(transport.group_protocol(), ConsumerProtocol::Classic);
-        let subscription = transport
-            .consumer()
-            .subscription()
-            .expect("librdkafka reports the subscription");
-        let topics: Vec<String> = subscription
-            .elements()
-            .iter()
-            .map(|e| e.topic().to_string())
-            .collect();
-        assert_eq!(topics, vec!["events".to_string()]);
+        let subscribed = |client: &ConsumerClient| -> Vec<String> {
+            client
+                .subscription()
+                .expect("librdkafka reports the subscription")
+                .elements()
+                .iter()
+                .map(|e| e.topic().to_string())
+                .collect()
+        };
+        assert_eq!(
+            subscribed(&transport.consumer()),
+            vec!["events".to_string()]
+        );
+        assert!(transport.consumer().current.load(Ordering::Acquire));
+
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "the slot let the old client go"
+        );
+        assert!(
+            !held.current.load(Ordering::Acquire),
+            "the old client is retired"
+        );
+        assert_eq!(subscribed(&held), vec!["events".to_string()]);
     }
 
     /// A refresh that lists none of the discovered topics leaves the consumer
@@ -4465,7 +4821,7 @@ mod tests {
             ..Default::default()
         };
         let consumer = create_consumer(
-            &consumer_client_config(&config, ConsumerProtocol::Classic),
+            &consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
             &Arc::default(),
             0,
         )
@@ -4497,36 +4853,72 @@ mod tests {
 
     /// One fatal rebuild keeps readiness. A second with no record between
     /// them fails it, so a consumer that keeps dying is not reported Ready,
-    /// and spaces the next poll.
+    /// and spaces the next poll. A second after [`REBUILD_QUIET`] starts a new
+    /// run, as a record would. Either way, a receive once the rebuilt client
+    /// has run [`REBUILD_QUIET`] finds it ready, with no record.
     #[tokio::test]
     async fn repeated_fatal_rebuilds_fail_readiness() {
-        let transport = broker_free("scalo-fatal-twice", ConsumerProtocol::Classic).await;
+        // (case, how long before the second fatal the first rebuild ran, ready after it)
+        let cases = [
+            ("back to back", Duration::ZERO, false),
+            ("after a quiet period", REBUILD_QUIET, true),
+        ];
+        for (case, gap, ready) in cases {
+            let transport = broker_free("scalo-fatal-twice", ConsumerProtocol::Classic).await;
+            let batch = transport
+                .replace_fatal_consumer(RDKafkaErrorCode::Fatal, "fatal")
+                .await
+                .expect("first rebuild");
+            assert_eq!(
+                batch.records,
+                [] as [crate::transport::work_batch::Record; 0]
+            );
+            assert!(
+                transport.is_healthy(),
+                "{case}: one rebuild is recovery, not failure"
+            );
+            assert!(transport.rebuild_not_before.lock().is_none());
 
-        let batch = transport
-            .replace_fatal_consumer(RDKafkaErrorCode::Fatal, "fatal")
-            .expect("first rebuild");
-        assert_eq!(
-            batch.records,
-            [] as [crate::transport::work_batch::Record; 0]
-        );
-        assert!(
-            transport.is_healthy(),
-            "one rebuild is recovery, not failure"
-        );
-        assert!(transport.rebuild_not_before.lock().is_none());
+            let rebuilt_at = std::time::Instant::now().checked_sub(gap);
+            *transport.last_rebuild.lock() = Some(rebuilt_at.expect("the clock reaches back"));
+            transport
+                .replace_fatal_consumer(RDKafkaErrorCode::Fatal, "fatal again")
+                .await
+                .expect("second rebuild");
+            assert_eq!(transport.is_healthy(), ready, "{case}: readiness");
+            assert_eq!(
+                transport.rebuilds.load(Ordering::Relaxed),
+                if ready { 1 } else { 2 },
+                "{case}: rebuilds in this run"
+            );
+            assert_eq!(
+                transport.rebuild_not_before.lock().is_some(),
+                !ready,
+                "{case}: only a repeat spaces the next poll"
+            );
 
-        transport
-            .replace_fatal_consumer(RDKafkaErrorCode::Fatal, "fatal again")
-            .expect("second rebuild");
-        assert!(
-            !transport.is_healthy(),
-            "a second rebuild with no record between fails readiness"
-        );
-        assert_eq!(transport.rebuilds.load(Ordering::Relaxed), 2);
-        assert!(
-            transport.rebuild_not_before.lock().is_some(),
-            "the next poll waits a backoff"
-        );
+            *transport.rebuild_not_before.lock() = None;
+            transport
+                .recv(10)
+                .await
+                .expect("a receive on the rebuilt client");
+            assert_eq!(
+                transport.is_healthy(),
+                ready,
+                "{case}: within the quiet period"
+            );
+            *transport.last_rebuild.lock() = std::time::Instant::now().checked_sub(REBUILD_QUIET);
+            transport
+                .recv(10)
+                .await
+                .expect("a receive on the rebuilt client");
+            assert!(transport.is_healthy(), "{case}: after the quiet period");
+            assert_eq!(
+                transport.rebuilds.load(Ordering::Relaxed),
+                0,
+                "{case}: a new run"
+            );
+        }
     }
 
     /// The backoff after a repeated rebuild is waited out at the start of the
@@ -4538,6 +4930,7 @@ mod tests {
         for _ in 0..2 {
             transport
                 .replace_fatal_consumer(RDKafkaErrorCode::Fatal, "fatal")
+                .await
                 .expect("rebuild");
         }
         let rebuilt = transport.consumer();
@@ -4575,7 +4968,7 @@ mod tests {
     /// dropped mid-poll leaves one.
     async fn leave_in_flight(
         transport: &KafkaTransport,
-        client: Arc<BaseConsumer<StatsContext>>,
+        client: Arc<ConsumerClient>,
         polled: Polled,
     ) {
         *transport.in_flight.lock().await = Some(InFlightPoll {
@@ -4594,6 +4987,7 @@ mod tests {
         let replaced = transport.consumer();
         transport
             .rebuild_consumer(ConsumerProtocol::Classic, "test")
+            .await
             .expect("rebuild");
         let fatal = || KafkaError::MessageConsumptionFatal(RDKafkaErrorCode::Fatal);
 
@@ -4625,6 +5019,7 @@ mod tests {
                     format: PayloadFormat::Auto,
                     range: 0..2,
                     rebalances: 0,
+                    headers: Vec::new(),
                 }],
                 stopped_by: Some(DrainStop::Permanent(
                     fatal(),
@@ -4655,7 +5050,7 @@ mod tests {
     /// The transport producer runs the sizing default, and librdkafka takes it.
     #[test]
     fn transport_producer_defaults_to_zstd_at_level_3() {
-        let built = transport_producer_config(&KafkaConfig::default());
+        let built = transport_producer_config(&KafkaConfig::default()).unwrap();
         assert_eq!(built.get("compression.type"), Some("zstd"));
         assert_eq!(built.get("compression.level"), Some("3"));
         assert_eq!(librdkafka_resolves(&built, "compression.codec"), "zstd");
@@ -4679,10 +5074,10 @@ mod tests {
         ];
         for (name, config, want) in cases {
             for (client, built) in [
-                ("transport", transport_producer_config(&config)),
+                ("transport", transport_producer_config(&config).unwrap()),
                 (
                     "KafkaProducer and the DLQ",
-                    producer_client_config(&config, PRODUCER_LOW_LATENCY),
+                    producer_client_config(&config, PRODUCER_LOW_LATENCY).unwrap(),
                 ),
             ] {
                 // Set, not left unset: rd_kafka_new turns an unset key on for a producer.
@@ -4698,9 +5093,9 @@ mod tests {
                 );
             }
         }
-        let consumer = consumer_client_config(&allowed, ConsumerProtocol::Classic);
+        let consumer = consumer_client_config(&allowed, ConsumerProtocol::Classic).unwrap();
         assert_eq!(consumer.get("allow.auto.create.topics"), None, "consumer");
-        let admin = admin::admin_client_config(&allowed);
+        let admin = admin::admin_client_config(&allowed).unwrap();
         assert_eq!(admin.get("allow.auto.create.topics"), None, "admin");
     }
 
@@ -4717,7 +5112,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("compression.type".to_string(), "lz4".to_string());
-        let built = transport_producer_config(&config);
+        let built = transport_producer_config(&config).unwrap();
         assert_eq!(built.get("compression.type"), Some("lz4"));
         assert_eq!(built.get("compression.level"), None);
         assert_eq!(librdkafka_resolves(&built, "compression.codec"), "lz4");
@@ -4737,9 +5132,236 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("request.required.acks".to_string(), "1".to_string());
-        let built = transport_producer_config(&config);
+        let built = transport_producer_config(&config).unwrap();
         assert_eq!(built.get("acks"), None);
         assert_eq!(librdkafka_resolves(&built, "request.required.acks"), "1");
+    }
+
+    /// `acks=0` by either name is fire-and-forget, any other setting the
+    /// broker's acknowledgement.
+    #[test]
+    fn the_guarantee_follows_the_producer_acks() {
+        // (case, key, value, guarantee)
+        let cases = [
+            ("default", None, "", DeliveryGuarantee::Acknowledged),
+            (
+                "acks 0",
+                Some("acks"),
+                "0",
+                DeliveryGuarantee::FireAndForget,
+            ),
+            (
+                "alias 0",
+                Some("request.required.acks"),
+                "0",
+                DeliveryGuarantee::FireAndForget,
+            ),
+            ("acks 1", Some("acks"), "1", DeliveryGuarantee::Acknowledged),
+            (
+                "acks all",
+                Some("acks"),
+                "all",
+                DeliveryGuarantee::Acknowledged,
+            ),
+            (
+                "acks -1",
+                Some("acks"),
+                "-1",
+                DeliveryGuarantee::Acknowledged,
+            ),
+        ];
+        for (case, key, value, guarantee) in cases {
+            let mut config = KafkaConfig::default();
+            config.sizing.producer.idempotence = Some(false);
+            if let Some(key) = key {
+                config
+                    .librdkafka_overrides
+                    .insert(key.to_string(), value.to_string());
+            }
+            let built = transport_producer_config(&config).unwrap();
+            assert_eq!(producer_guarantee(&built), guarantee, "{case}");
+        }
+    }
+
+    /// A sender with `acks=0` is refused under the default `delivery`, naming
+    /// the value that accepts it, and built under `delivery: none`.
+    #[tokio::test]
+    async fn the_factory_refuses_an_acks_zero_sender_unless_delivery_is_none() {
+        let mut kafka = KafkaConfig::for_testing("localhost:9092", "acks-zero", Vec::new());
+        kafka.sizing.producer.idempotence = Some(false);
+        kafka
+            .librdkafka_overrides
+            .insert("acks".to_string(), "0".to_string());
+        let mut config = crate::transport::TransportConfig {
+            transport_type: crate::transport::TransportType::Kafka,
+            kafka: Some(kafka),
+            ..Default::default()
+        };
+        let refused = crate::transport::AnySender::from_transport_config(&config).await;
+        assert!(
+            matches!(&refused, Err(TransportError::Config(m)) if m.contains("set delivery: none")),
+            "acks=0 under delivery: ack"
+        );
+        config.delivery = crate::transport::DeliveryRequirement::None;
+        let built = crate::transport::AnySender::from_transport_config(&config)
+            .await
+            .expect("delivery: none accepts fire-and-forget");
+        assert_eq!(built.delivery_guarantee(), DeliveryGuarantee::FireAndForget);
+    }
+
+    /// The `tls` section maps onto librdkafka's properties on every client:
+    /// CA files to `ssl.ca.location` or `ssl.ca.pem`, the identity to its
+    /// files, and the profile to OpenSSL's lists once the protocol runs TLS.
+    /// Keys librdkafka cannot honour fail validation.
+    #[test]
+    fn the_tls_section_maps_onto_librdkafka() {
+        use crate::crypto::{CryptoProfile, KeyShare};
+        use crate::tls_config::{ClientTlsConfig, TrustChoice};
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.pem");
+        let b = dir.path().join("b.pem");
+        std::fs::write(
+            &a,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let with = |tls: ClientTlsConfig| KafkaConfig {
+            security_protocol: "ssl".to_string(),
+            tls,
+            ..KafkaConfig::default()
+        };
+        let bundle = |files: Vec<std::path::PathBuf>| ClientTlsConfig {
+            trust: TrustChoice::Bundle,
+            ca_paths: files,
+            ..ClientTlsConfig::default()
+        };
+        // Every profile runs in this one process, so no floor file is written and none is refused.
+        let built = |config: &KafkaConfig| {
+            temp_env::with_var_unset("OPENSSL_CONF", || {
+                [
+                    consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
+                    producer_client_config(config, &[]).unwrap(),
+                    admin::admin_client_config(config).unwrap(),
+                ]
+            })
+        };
+
+        for client in built(&with(bundle(vec![a.clone(), b.clone()]))) {
+            let pem = client.get("ssl.ca.pem").unwrap_or_default();
+            assert!(pem.contains("AAAA") && pem.contains("BBBB"), "{pem}");
+            assert_eq!(client.get("ssl.ca.location"), None);
+            assert_eq!(
+                client.get("ssl.cipher.suites"),
+                Some("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384")
+            );
+            assert_eq!(
+                client.get("ssl.curves.list"),
+                None,
+                "standard leaves groups to OpenSSL"
+            );
+            assert_eq!(client.get("ssl.sigalgs.list"), None);
+        }
+        let native = with(ClientTlsConfig {
+            ca_paths: vec![a.clone()],
+            client_cert_path: Some(b.clone()),
+            client_key_path: Some(a.clone()),
+            profile: CryptoProfile::Cnsa2,
+            ..ClientTlsConfig::default()
+        });
+        for client in built(&native) {
+            let pem = client.get("ssl.ca.pem").unwrap_or_default();
+            assert!(pem.ends_with("-----END CERTIFICATE-----\n\n") && pem.contains("AAAA"));
+            assert_eq!(
+                client.get("ssl.certificate.location"),
+                Some(b.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                client.get("ssl.key.location"),
+                Some(a.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                client.get("ssl.curves.list"),
+                Some("MLKEM1024:SecP384r1MLKEM1024:secp384r1")
+            );
+            assert_eq!(
+                client.get("ssl.sigalgs.list"),
+                Some("ecdsa_secp384r1_sha384:mldsa87")
+            );
+        }
+        let strict = with(ClientTlsConfig {
+            profile: CryptoProfile::Cnsa2Strict,
+            ..bundle(vec![a.clone()])
+        });
+        for client in built(&strict) {
+            assert_eq!(client.get("ssl.curves.list"), Some("MLKEM1024"));
+            assert_eq!(client.get("ssl.sigalgs.list"), Some("mldsa87"));
+        }
+        let plain = KafkaConfig {
+            tls: bundle(vec![a.clone()]),
+            ..KafkaConfig::default()
+        };
+        for client in built(&plain) {
+            assert_eq!(
+                client.get("ssl.cipher.suites"),
+                None,
+                "plaintext takes no lists"
+            );
+        }
+
+        let refused: Vec<(&str, ClientTlsConfig, &str)> = vec![
+            (
+                "a pin",
+                ClientTlsConfig {
+                    pin_sha256: vec!["00".repeat(32).parse().unwrap()],
+                    ..ClientTlsConfig::default()
+                },
+                "pin_sha256 is not taken",
+            ),
+            (
+                "a server name",
+                ClientTlsConfig {
+                    server_name: Some("broker.example".to_string()),
+                    ..ClientTlsConfig::default()
+                },
+                "server_name is not taken",
+            ),
+            (
+                "a classical key share",
+                ClientTlsConfig {
+                    key_share: KeyShare::Classical,
+                    ..ClientTlsConfig::default()
+                },
+                "key_share classical is not taken",
+            ),
+            ("a bundle with no CA", bundle(Vec::new()), "needs a CA file"),
+            (
+                "half an identity",
+                ClientTlsConfig {
+                    client_cert_path: Some(a.clone()),
+                    ..ClientTlsConfig::default()
+                },
+                "needs both client_cert_path and client_key_path",
+            ),
+        ];
+        for (name, tls, want) in refused {
+            let error = with(tls).validate(false).unwrap_err();
+            assert!(error.contains(want), "{name}: {error}");
+        }
+        let platform = with(ClientTlsConfig {
+            trust: TrustChoice::Platform,
+            ..ClientTlsConfig::default()
+        });
+        assert_eq!(
+            platform.validate(false).is_ok(),
+            cfg!(windows),
+            "platform is the Windows store, Windows only"
+        );
     }
 
     // =========================================================================
@@ -4829,10 +5451,10 @@ mod tests {
                     let built = [
                         (
                             "consumer",
-                            consumer_client_config(config, ConsumerProtocol::Classic),
+                            consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
                         ),
-                        ("producer", producer_client_config(config, &[])),
-                        ("admin", admin::admin_client_config(config)),
+                        ("producer", producer_client_config(config, &[]).unwrap()),
+                        ("admin", admin::admin_client_config(config).unwrap()),
                     ];
                     for (client, built) in built {
                         assert_eq!(
@@ -4849,23 +5471,23 @@ mod tests {
     /// The default partition fetch reaches librdkafka as the 1 MiB memory bound.
     #[test]
     fn consumer_fetches_1_mib_per_partition_by_default() {
-        let built = consumer_client_config(&KafkaConfig::default(), ConsumerProtocol::Classic);
+        let built =
+            consumer_client_config(&KafkaConfig::default(), ConsumerProtocol::Classic).unwrap();
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
             PARTITION_FETCH_BYTES.to_string()
         );
     }
 
-    /// The explicit field and the sizing surface both set
-    /// `max.partition.fetch.bytes`, so an override by the other name wins only
-    /// once both are gone.
+    /// The sizing surface sets `max.partition.fetch.bytes`, so an override by
+    /// the other name wins only once that name is gone.
     #[test]
     fn consumer_takes_a_fetch_override_by_the_alias_name() {
         let mut config = KafkaConfig::default();
         config
             .librdkafka_overrides
             .insert("fetch.message.max.bytes".to_string(), "2097152".to_string());
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("max.partition.fetch.bytes"), None);
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
@@ -4882,7 +5504,7 @@ mod tests {
             .sizing
             .consumer_librdkafka
             .insert("fetch.message.max.bytes".to_string(), "4194304".to_string());
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("max.partition.fetch.bytes"), None);
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
@@ -4893,7 +5515,7 @@ mod tests {
             "max.partition.fetch.bytes".to_string(),
             "8388608".to_string(),
         );
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("fetch.message.max.bytes"), None);
         assert_eq!(
             librdkafka_resolves(&built, "fetch.message.max.bytes"),
@@ -4912,7 +5534,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("sasl.mechanisms".to_string(), "PLAIN".to_string());
-        let built = consumer_client_config(&config, ConsumerProtocol::Classic);
+        let built = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
         assert_eq!(built.get("sasl.mechanisms"), None);
         assert_eq!(
             librdkafka_resolves(&built, "sasl.mechanisms"),
@@ -4928,7 +5550,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("compression.codec".to_string(), "lz4".to_string());
-        let built = transport_producer_config(&config);
+        let built = transport_producer_config(&config).unwrap();
         assert_eq!(built.get("compression.type"), None);
         assert_eq!(librdkafka_resolves(&built, "compression.codec"), "lz4");
     }
@@ -5006,12 +5628,7 @@ mod tests {
     /// What `t`'s `transport:kafka` health check reports.
     #[cfg(feature = "health")]
     fn readiness(t: &KafkaTransport) -> crate::health::HealthStatus {
-        registry_status(
-            &t.healthy,
-            &t.auth,
-            &t.topic_missing,
-            &t.missing_destinations,
-        )
+        registry_status(&t.healthy, &t.auth, &t.topic_missing, &t.destinations)
     }
 
     /// A refused client sees every record time out, queue up or go with a
@@ -5112,15 +5729,23 @@ mod tests {
         transport.auth.producer_auth().mark_proven();
         assert_eq!(status(&transport), crate::health::HealthStatus::Healthy);
 
-        transport
-            .missing_destinations
-            .lock()
-            .insert("absent".to_string());
+        transport.destinations.lock().delivered("present");
+        transport.destinations.lock().missing("absent");
+        assert_eq!(
+            status(&transport),
+            crate::health::HealthStatus::Degraded,
+            "one missing topic beside a delivering one degrades the pod, leaving it ready"
+        );
+        assert!(transport.is_healthy(), "the other topic still delivers");
+        assert_eq!(transport.missing_destinations(), ["absent"]);
+
+        transport.destinations.lock().missing("present");
         assert_eq!(
             status(&transport),
             crate::health::HealthStatus::Unhealthy,
-            "a reached broker does not mask a later fault"
+            "a reached broker does not mask every topic going missing"
         );
+        assert!(!transport.is_healthy());
     }
 
     /// While a broker refuses the client, the watch replaces the producer and
@@ -5147,7 +5772,7 @@ mod tests {
             .consumer
             .as_ref()
             .expect("a consumer")
-            .read()
+            .load()
             .epoch;
 
         for role in [
@@ -5160,8 +5785,14 @@ mod tests {
             );
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        // The generation advances before the rebuilt producer is swapped in.
+        let swapped = || {
+            transport.current_producer().expect("a producer").generation
+                == transport.auth.producer_auth().generation()
+        };
         while transport.auth.producer_auth().generation() == 0
             || transport.auth.consumer_auth().generation() == 0
+            || !swapped()
         {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -5178,7 +5809,7 @@ mod tests {
         assert_ne!(rebuilt, first, "the producer was replaced");
 
         transport.recv(10).await.expect("a refused receive runs on");
-        let slot = transport.consumer.as_ref().expect("a consumer").read();
+        let slot = transport.consumer.as_ref().expect("a consumer").load();
         assert_eq!(slot.generation, transport.auth.consumer_auth().generation());
         assert!(slot.epoch > epoch, "the consumer was replaced");
         drop(slot);
@@ -5221,7 +5852,12 @@ mod tests {
         );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while roles().iter().any(|role| role.generation() == 0) {
+        // The generation advances before the rebuilt producer is swapped in.
+        let swapped = || {
+            transport.current_producer().expect("a producer").generation
+                == transport.auth.producer_auth().generation()
+        };
+        while roles().iter().any(|role| role.generation() == 0) || !swapped() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "no rebuild after the grace and one backoff"
@@ -5245,7 +5881,7 @@ mod tests {
                 .consumer
                 .as_ref()
                 .expect("a consumer")
-                .read()
+                .load()
                 .generation,
             transport.auth.consumer_auth().generation(),
             "the consumer was rebuilt"
@@ -5315,7 +5951,13 @@ mod tests {
 
             refused_ctx_error();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while refused.generation() == 0 {
+            // The generation advances before the rebuilt producer is swapped in.
+            let swapped = || {
+                refused_role != "producer"
+                    || transport.current_producer().expect("a producer").generation
+                        == refused.generation()
+            };
+            while refused.generation() == 0 || !swapped() {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "{refused_role}: not rebuilt while the other role kept succeeding"
@@ -5352,7 +5994,7 @@ mod tests {
                         .consumer
                         .as_ref()
                         .expect("a consumer")
-                        .read()
+                        .load()
                         .generation,
                     refused.generation(),
                     "the consumer was rebuilt"
@@ -5387,7 +6029,7 @@ mod tests {
             let generation = role.advance_generation();
             rebuild_producer(
                 transport.producer.as_ref().expect("a producer slot"),
-                &transport_producer_config(&transport.config),
+                &transport_producer_config(&transport.config).unwrap(),
                 role,
                 generation,
             )
@@ -5436,10 +6078,11 @@ mod tests {
         );
     }
 
-    /// A missing destination backpressures and fails readiness until a send
-    /// to that same topic is delivered. A delivery elsewhere does not clear it.
+    /// A missing destination backpressures and fails readiness while nothing
+    /// else delivers. A delivery elsewhere restores readiness and leaves the
+    /// topic listed, and only a delivery to that topic clears it.
     #[tokio::test]
-    async fn a_missing_destination_fails_readiness_until_it_is_written() {
+    async fn a_missing_destination_is_listed_until_it_is_written() {
         let transport = KafkaTransport::sender(&unreachable_config())
             .await
             .expect("a sender constructs broker-free");
@@ -5467,12 +6110,18 @@ mod tests {
             "a missing destination fails readiness"
         );
         assert!(delivered("other").is_ok());
-        assert!(
-            !transport.is_healthy(),
+        assert!(transport.is_healthy(), "another topic delivers");
+        assert_eq!(
+            transport.missing_destinations(),
+            ["absent"],
             "another topic's delivery leaves it missing"
         );
         assert!(delivered("absent").is_ok());
-        assert!(transport.is_healthy(), "a delivery to it clears it");
+        assert_eq!(
+            transport.missing_destinations(),
+            Vec::<String>::new(),
+            "a delivery to it clears it"
+        );
     }
 
     #[test]
@@ -5622,7 +6271,6 @@ mod tests {
     #[test]
     fn test_kafka_config_defaults() {
         let config = KafkaConfig::default();
-        assert_eq!(config.fetch_max_bytes, 52_428_800); // 50MB
         assert!(!config.enable_auto_commit); // Manual commit
     }
 
@@ -5687,9 +6335,25 @@ mod tests {
                 format: PayloadFormat::Auto,
                 range: start..end,
                 rebalances: 0,
+                headers: Vec::new(),
             });
         }
         (bytes::Bytes::from(arena), spans)
+    }
+
+    /// A span's headers reach its message, each message its own.
+    #[test]
+    fn build_batch_gives_each_message_its_own_headers() {
+        let (arena, mut spans) = arena_with(&[b"a", b"b", b"c"]);
+        spans[0].headers = vec![("tenant".to_string(), b"t1".to_vec())];
+        spans[2].headers = vec![
+            ("bin".to_string(), vec![0xff, 0x00]),
+            ("tenant".to_string(), Vec::new()),
+        ];
+        let want: Vec<Vec<(String, Vec<u8>)>> = spans.iter().map(|s| s.headers.clone()).collect();
+        let msgs = build_batch_from_spans(arena, spans);
+        let got: Vec<_> = msgs.into_iter().map(|m| m.headers).collect();
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -5804,6 +6468,24 @@ mod tests {
             !arena_byte_limit_reached(512, 2, Some(1024)),
             "arena_len < cap -> keep draining toward the budget"
         );
+    }
+
+    /// The arena is sized to a byte cap up to the ceiling, and to the record
+    /// estimate with no cap or one above it. `u64::MAX` means no limit, and
+    /// once asked for `usize::MAX` bytes and panicked the poll task.
+    #[test]
+    fn the_arena_hint_follows_the_cap_and_saturates_above_the_ceiling() {
+        let cases: [(&str, Option<u64>, usize); 6] = [
+            ("no cap", None, 2_560),
+            ("a small cap", Some(1024), 1_280),
+            ("the governed maximum", Some(128 << 20), (128 << 20) + 256),
+            ("the ceiling", Some(ARENA_HINT_CEILING), (1 << 30) + 256),
+            ("above the ceiling", Some(ARENA_HINT_CEILING + 1), 2_560),
+            ("u64::MAX", Some(u64::MAX), 2_560),
+        ];
+        for (name, cap, want) in cases {
+            assert_eq!(arena_hint(cap, 10), want, "{name}");
+        }
     }
 
     // --- Highest-offset-per-partition commit list -------------------------
@@ -6086,6 +6768,7 @@ mod tests {
             format: PayloadFormat::Auto,
             range: 0..0,
             rebalances: transport.consumer().context().rebalances(),
+            headers: Vec::new(),
         }
     }
 
@@ -6270,6 +6953,7 @@ mod tests {
 
         transport
             .rebuild_consumer(ConsumerProtocol::Classic, "test rebuild")
+            .await
             .expect("broker-free rebuild");
         assert_eq!(
             transport.lease("events", 0),

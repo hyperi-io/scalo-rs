@@ -12,6 +12,8 @@
 //! in the container image. The Dockerfile generator uses this to emit APT repo
 //! setup and `apt-get install` commands automatically.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Runtime native dependencies for a container image.
@@ -101,6 +103,15 @@ pub struct AptRepoContract {
 
     /// APT packages to install from this specific repo.
     pub packages: Vec<String>,
+
+    /// Environment set for the `apt-get install` of this repo's packages only.
+    ///
+    /// Emitted as a prefix on that one command, never as an image `ENV`, so the
+    /// value does not reach the running container. For a package whose
+    /// preinst refuses to run until a licence is accepted, e.g.
+    /// `ACCEPT_EULA=Y`. Values are single-quoted in the Dockerfile.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub install_env: BTreeMap<String, String>,
 }
 
 /// A distro release we can generate runtime package names for.
@@ -123,8 +134,10 @@ pub struct AptRepoContract {
 // break every downstream exhaustive match.
 #[non_exhaustive]
 pub enum BaseDistro {
-    /// Debian 13 "trixie" -- the org default.
+    /// Ubuntu 26.04 "resolute" -- the org default.
     #[default]
+    Resolute,
+    /// Debian 13 "trixie".
     Trixie,
     /// Debian 12 "bookworm".
     Bookworm,
@@ -141,6 +154,7 @@ impl BaseDistro {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Resolute => "resolute",
             Self::Trixie => "trixie",
             Self::Bookworm => "bookworm",
             Self::Noble => "noble",
@@ -153,6 +167,7 @@ impl BaseDistro {
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "resolute" | "ubuntu26.04" | "ubuntu-26.04" => Some(Self::Resolute),
             "trixie" | "debian13" | "debian-13" => Some(Self::Trixie),
             "bookworm" | "debian12" | "debian-12" => Some(Self::Bookworm),
             "noble" | "ubuntu24.04" | "ubuntu-24.04" => Some(Self::Noble),
@@ -204,6 +219,7 @@ impl BaseDistro {
     /// Match a single tag component against a release codename.
     fn from_codename(part: &str) -> Option<Self> {
         match part {
+            "resolute" => Some(Self::Resolute),
             "trixie" => Some(Self::Trixie),
             "bookworm" => Some(Self::Bookworm),
             "noble" => Some(Self::Noble),
@@ -226,6 +242,7 @@ impl BaseDistro {
             },
             // Ubuntu versions ARE `major.minor` -- do not truncate these.
             "ubuntu" => match part {
+                "26.04" => Some(Self::Resolute),
                 "24.04" => Some(Self::Noble),
                 "22.04" => Some(Self::Jammy),
                 "20.04" => Some(Self::Focal),
@@ -238,12 +255,12 @@ impl BaseDistro {
     /// The libgit2 runtime package (`directory-config-git`).
     ///
     /// The library version is baked into the package name and there is no
-    /// virtual provider, so this has to track each release: trixie 1.9,
-    /// bookworm 1.5, noble 1.7, jammy 1.1, focal 0.28.
+    /// virtual provider, so this has to track each release: resolute 1.9,
+    /// trixie 1.9, bookworm 1.5, noble 1.7, jammy 1.1, focal 0.28.
     #[must_use]
     pub const fn libgit2_package(self) -> &'static str {
         match self {
-            Self::Trixie => "libgit2-1.9",
+            Self::Resolute | Self::Trixie => "libgit2-1.9",
             Self::Bookworm => "libgit2-1.5",
             Self::Noble => "libgit2-1.7",
             Self::Jammy => "libgit2-1.1",
@@ -275,11 +292,11 @@ impl NativeDepsContract {
     /// use scalo::deployment::{BaseDistro, NativeDepsContract};
     ///
     /// let deps = NativeDepsContract::for_features(
-    ///     &["transport-kafka", "spool", "tiered-sink", "secrets"],
+    ///     &["transport-kafka", "spool", "directory-config-git"],
     ///     BaseDistro::Trixie,
     /// );
-    /// assert!(!deps.apt_packages.is_empty());
-    /// assert!(!deps.apt_repos.is_empty());
+    /// assert_eq!(deps.apt_packages.len(), 1);
+    /// assert!(deps.apt_repos.is_empty());
     /// ```
     #[must_use]
     pub fn for_features(features: &[&str], distro: BaseDistro) -> Self {
@@ -309,11 +326,11 @@ impl NativeDepsContract {
     /// use scalo::deployment::NativeDepsContract;
     ///
     /// let deps = NativeDepsContract::for_scalo_features(
-    ///     &["transport-kafka", "spool", "tiered-sink", "secrets"],
+    ///     &["transport-kafka", "spool", "directory-config-git"],
     ///     "debian:trixie-slim",
     /// );
-    /// assert!(!deps.apt_packages.is_empty());
-    /// assert!(!deps.apt_repos.is_empty());
+    /// assert_eq!(deps.apt_packages.len(), 1);
+    /// assert!(deps.apt_repos.is_empty());
     /// assert!(deps.unresolved_base_image.is_none());
     /// ```
     #[must_use]
@@ -573,7 +590,7 @@ mod tests {
         // A curated org base tagged with a bare number tells us nothing -- and
         // registry.rs anticipates exactly such an image.
         assert_eq!(
-            BaseDistro::from_base_image("ghcr.io/hyperi-io/dfe-base:13"),
+            BaseDistro::from_base_image("registry.example.com/team/base:13"),
             None
         );
         assert_eq!(BaseDistro::from_base_image("postgres:13"), None);
@@ -701,6 +718,7 @@ mod tests {
     fn distro_package_names_are_release_specific() {
         // Soname-versioned packages do not alias, so a wrong release is a hard
         // build failure rather than a silent downgrade.
+        assert_eq!(BaseDistro::Resolute.libgit2_package(), "libgit2-1.9");
         assert_eq!(BaseDistro::Trixie.libgit2_package(), "libgit2-1.9");
         assert_eq!(BaseDistro::Bookworm.libgit2_package(), "libgit2-1.5");
         assert_eq!(BaseDistro::Noble.libgit2_package(), "libgit2-1.7");

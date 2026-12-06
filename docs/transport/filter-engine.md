@@ -5,7 +5,7 @@ the way out of every transport -- Kafka, gRPC, Memory, File, Pipe,
 HTTP -- before they reach app code. It's embedded in every
 backend, a no-op check when no rules are configured, and tiered so the
 common case (field-presence or equality on a top-level field) runs
-without invoking the CEL engine at all.
+without invoking the [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) engine at all.
 
 ---
 
@@ -34,18 +34,18 @@ Each rule is classified once at config load, and the two CEL tiers start only wh
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Filter tiers
-    accDescr: At config load each filter rule is classified. Field presence and absence, equality, inequality, prefix, suffix and contains tests run in tier 1 with SIMD field operations. Compound, numeric and size expressions run in tier 2 as compiled CEL, behind the allow_cel_filters gate. Regex, iteration and time functions run in tier 3 as complex CEL, behind the allow_complex_filters gate.
+    accDescr: At config load each filter rule is classified. An expression grippo lowers runs in tier 1 over the raw bytes. One it refuses runs in tier 2 as compiled CEL, behind the allow_cel_filters gate. One with a regex, iteration or time call is tier 3, behind the allow_complex_filters gate, and runs lowered when grippo lowers its regex, else as complex CEL.
 
     classify{"Classify<br/>the rule"}
-    tier_1["Tier 1<br/>SIMD field ops"]
+    tier_1["Tier 1<br/>grippo-lowered"]
     tier_2["Tier 2<br/>compiled CEL"]
     tier_3["Tier 3<br/>complex CEL"]
     gate_2["allow_cel<br/>_filters gate"]
     gate_3["allow_complex<br/>_filters gate"]
 
-    classify -->|field tests| tier_1
-    classify -->|compound| tier_2
-    classify -->|regex, iteration| tier_3
+    classify -->|lowers| tier_1
+    classify -->|refused| tier_2
+    classify -->|restricted call| tier_3
     tier_2 -.-> gate_2
     tier_3 -.-> gate_3
 
@@ -54,25 +54,23 @@ flowchart LR
     class classify decision
 ```
 
-*Figure 1. L4 Detail -- Filter tiers. A dotted arrow is the gate a tier needs, under `transport.filter_tiers`.* Up: [Transport](README.md).
+*Figure 1. L4 Detail -- Filter tiers. Each tier's arrow to a gate is the gate that tier needs, under `transport.filter_tiers`.* Up: [Transport](README.md).
 
 | Tier | Operations | Config gate |
 | ------ | ------------ | ------------- |
-| **1** | `has(field)`, `!has(field)`, `field == "literal"`, `field != "literal"`, `field.startsWith(...)`, `field.endsWith(...)`, `field.contains(...)` -- `field` may be a dotted path such as `a.b` | Always on |
-| **2** | Compound CEL (`&&`, `\|\|`), numeric comparison, multi-field access, `size()` | `transport.filter_tiers.allow_cel_filters_in` / `_out` |
+| **1** | Whatever grippo lowers: `has()`, `==`, `!=`, `<` and the other comparisons against a literal, `startsWith`, `endsWith`, `contains`, `in` and `&&` / `\|\|` / `!` trees of them, on dotted paths such as `a.b` | Always on |
+| **2** | What grippo refuses: `size()`, `int()`, a comparison between two fields, a ternary | `transport.filter_tiers.allow_cel_filters_in` / `_out` |
 | **3** | `matches()` (regex), `exists()`, `filter()`, `map()`, `all()`, `exists_one()` (or `existsOne()`), `timestamp()`, `duration()` | `transport.filter_tiers.allow_complex_filters_in` / `_out` (implies tier-2) |
 
 Each tier costs more than the one before. `benches/filter_benchmark.rs` measures them.
 
-Tier 1 uses `sonic-rs::get_from_slice` for field extraction plus
-single-segment field-name lookups via pre-compiled
-`memchr::memmem::Finder`. It never invokes the CEL interpreter.
+Tier 1 runs grippo's lowered program over the raw JSON bytes, with no CEL interpreter. Its answer is cel's: `!=` on a missing field is an error, which `cel_on_error` decides, `has(name)` on a root field reads as presence, and `has(a.b)` with `a` absent reads false.
 
 Tier 2 compiles the CEL expression once at startup, then evaluates
 against fields extracted via SIMD.
 
 Tier 3 enables CEL's regex / iteration / time profile (which adds
-expensive operations and DoS surface -- hence the separate gate).
+expensive operations and DoS surface -- hence the separate gate). A Tier 3 rule grippo lowers with its regex, a `matches()` alone, runs lowered.
 
 Tier 2 and Tier 3 need the `expression` Cargo feature. Without it, a rule that classifies above Tier 1 fails at startup.
 
@@ -80,19 +78,11 @@ Tier 2 and Tier 3 need the `expression` Cargo feature. Without it, a rule that c
 
 ## Classification (no AST walking)
 
-`classify()` decides what tier an expression sits in by **text-pattern
-matching**, not AST analysis. `LazyLock` regex patterns for each
-tier-1 operation are tried in order of expected frequency
-(`has`, `!has`, `==`, `!=`, `startsWith`, `endsWith`, `contains`). If
-none match, scan for restricted function names -- match means tier 3.
-Otherwise tier 2.
+`classify()` asks grippo to lower the expression, with no regex. One it lowers is tier 1. Otherwise a scan for restricted function names decides: a match means tier 3, else tier 2.
 
 The scan reads literals, comments and backtick-quoted names with the same lexer as the expression profile, so a restricted call it finds is one the profile rejects, and a name inside a literal or comment is neither a call nor a field.
 
-This is conservative on purpose: only expressions that match a
-tier-1 pattern whole execute outside the CEL engine. Anything subtle drops
-to tier 2 or 3 where the actual CEL interpreter validates the
-expression.
+Only an expression grippo lowers whole runs outside the CEL engine. grippo names the first form it refuses, and that expression drops to tier 2 or 3, where the CEL interpreter validates it.
 
 See [src/transport/filter/classify.rs](../../src/transport/filter/classify.rs).
 
@@ -105,6 +95,15 @@ See [src/transport/filter/classify.rs](../../src/transport/filter/classify.rs).
   passes.
 - `drop` action silently discards. Every match, `drop` or `dlq`, counts
   in the `transport_filtered_total` counter, labelled `direction` and `action`.
+  A record a sender's `dead_letter_reason` screens and the send then filters
+  counts once: the screen counts only the `dlq` match it takes out. Its
+  filters are still evaluated twice when the sender has a `dlq` rule, once by
+  the screen and once by the send, a known cost of screening.
+- Every rule run against a record counts in
+  `transport_filter_evaluations_total`, labelled `direction` and `tier`
+  (`1`, `2`, `3`). A record counts each rule up to its first match, and a
+  screened record counts its rules twice, as above. A MsgPack record runs no
+  rules and counts none.
 - `dlq` action produces a `FilteredDlqEntry` returned **inline** in
   `recv()`'s `WorkBatch.dlq_entries` (alongside the passing
   `WorkBatch.records`) -- the transport does **not** route to a DLQ
@@ -174,7 +173,9 @@ misconfigured drop/dlq rule never runs as an empty filter engine that
 lets every message through. `PipeTransport::new` rejects traffic
 instead -- see [Where it's embedded](#where-its-embedded).
 
-`transport.filter_tiers.budget` bounds Tier 2/3 cost: `max_ast_nodes` (default 200) and `max_iteration_depth` (default 2) are checked at startup, and `max_payload_bytes` (default 1 MiB) at evaluation. A payload over `max_payload_bytes` skips the CEL rule, which then does not match, and counts in `transport_filter_cel_payload_skip_total` (with the `metrics` feature).
+`transport.filter_tiers.budget` bounds Tier 2/3 cost: `max_ast_nodes` (default 200) and `max_iteration_depth` (default 2) are checked at startup, and `max_payload_bytes` (default 1 MiB) at evaluation. A payload over `max_payload_bytes` skips the CEL rule and counts in `transport_filter_cel_payload_skip_total` (with the `metrics` feature). A payload the rule can't evaluate (a field missing, a type mismatch, a result that isn't a bool) counts in `transport_filter_cel_eval_errors_total`. A screened record counts each once, at the send, or at the screen when a `dlq` rule takes it out.
+
+`transport.filter_tiers.cel_on_error` sets what a skipped or unevaluable payload does, in every tier. `pass`, the default, lets it through as if the rule didn't match. `match` takes the rule's action, so an allow-list written as a negated drop, such as `!(severity == "high")` with `action: drop`, never passes a record it couldn't judge, MsgPack included, and a `dlq` rule dead-letters it.
 
 ### `expression.*` -- the app-wide CEL function profile
 
@@ -248,6 +249,15 @@ for entry in batch.dlq_entries {
     dlq_sender.send(entry).await?;
 }
 
+// A sender's answer for one payload: None sends it, Some(SendResult::Ok)
+// for a `drop` match, Some(SendResult::FilteredDlq) for a `dlq` match:
+if let Some(settled) = engine.outbound_one(&payload) {
+    return settled;
+}
+
+// A block: the records to send, borrowed, and the answer once they are sent:
+let (to_send, handled) = engine.partition_outbound(&records, |r| &r.payload);
+
 // Cheap fast-paths:
 if !engine.has_inbound_filters() {
     /* short-circuit, skip evaluation */
@@ -278,6 +288,8 @@ its own config section's `filters_in` / `filters_out` plus the
 | File | [src/transport/file.rs](../../src/transport/file.rs) |
 | Pipe | [src/transport/pipe.rs](../../src/transport/pipe.rs) |
 | HTTP | [src/transport/http.rs](../../src/transport/http.rs) |
+| Syslog | [src/transport/syslog/mod.rs](../../src/transport/syslog/mod.rs) |
+| OTLP (outbound only) | [src/transport/otlp/mod.rs](../../src/transport/otlp/mod.rs) |
 
 `PipeTransport::new` returns the transport rather than a `Result`, so a rule that fails to compile cannot fail its constructor. The pipe starts unhealthy instead: `send` returns `SendResult::Fatal` and `recv` returns `TransportError::Config`, both carrying the compile error, until it is rebuilt with valid rules. `AnySender` and `AnyReceiver` fail construction on the same rule, as for every other backend.
 
@@ -290,7 +302,7 @@ per-message overhead beyond the inlined `has_*_filters` check.
 
 The engine targets JSON. When `apply_*` sees a payload that looks
 like MsgPack (heuristic detection of MsgPack signature bytes), it
-short-circuits to `Pass`. The first bypass in each direction logs a
+short-circuits to `Pass`, unless `cel_on_error` is `match`: the first rule's action is taken instead. The first bypass in each direction logs a
 warning, and every bypass counts in
 `transport_filter_msgpack_bypass_total{direction}` (with the `metrics`
 feature).
@@ -308,8 +320,7 @@ converts it to JSON upstream.
 | ------ | ------- |
 | String comparison is not constant-time | A timing attack on a high-entropy field value is possible, at low risk |
 | Expressions are logged as written | Each rule's text is logged at INFO at startup, so treat expressions as non-secret |
-| `field == "value"` has no pre-quoted bytes fast path | `has` and `!has` use a pre-compiled `memmem::Finder`, and equality extracts the field and compares strings |
-| MsgPack payloads pass unfiltered | A one-shot warning per direction and `transport_filter_msgpack_bypass_total` make the bypass visible |
+| MsgPack payloads pass unfiltered | A one-shot warning per direction and `transport_filter_msgpack_bypass_total` make the bypass visible. Under `cel_on_error: match` the first rule takes its action on them |
 | Tier 2/3 CEL has no time budget | `transport.filter_tiers.budget` caps AST size and iteration depth at startup and payload size at evaluation. `program.execute(&ctx)` runs with no time cap, so a costly filter within those caps can hold the ingest thread. A time cap needs support in the upstream `cel` crate |
 
 A pipeline that mixes JSON and MsgPack should read the MsgPack row.

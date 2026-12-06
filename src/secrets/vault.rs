@@ -66,7 +66,9 @@ pub enum OpenBaoAuth {
         token: SensitiveString,
     },
 
-    /// AppRole authentication.
+    /// AppRole authentication. Written `approle`, Vault's own name, and read
+    /// from `app_role` too.
+    #[serde(rename = "approle", alias = "app_role")]
     AppRole {
         /// Role ID. An identifier (like a username), not a credential.
         role_id: String,
@@ -275,9 +277,17 @@ impl OpenBaoConfig {
     }
 }
 
+/// The address of each Vault client `OpenBaoProvider` builds, so a test can
+/// count them.
+#[cfg(test)]
+pub(crate) static CLIENT_BUILDS: parking_lot::Mutex<Vec<String>> =
+    parking_lot::Mutex::new(Vec::new());
+
 /// OpenBao/Vault secret provider.
 pub struct OpenBaoProvider {
     config: OpenBaoConfig,
+    /// The authenticated client every read reuses, built at the first read.
+    client: tokio::sync::Mutex<Option<std::sync::Arc<VaultClient>>>,
 }
 
 impl OpenBaoProvider {
@@ -295,19 +305,47 @@ impl OpenBaoProvider {
             .map_err(SecretsError::ConfigError)?;
         Ok(Self {
             config: config.clone(),
+            client: tokio::sync::Mutex::new(None),
         })
     }
 
-    /// Get an authenticated Vault client.
+    /// The authenticated client, built and logged in at the first call.
     ///
-    /// Creates a new client for each request since `VaultClient` is not Clone.
-    /// The underlying HTTP client uses connection pooling so this is efficient.
-    async fn get_client(&self) -> SecretsResult<VaultClient> {
-        self.create_client().await
+    /// The lock is held across the build, so concurrent first reads log in once.
+    async fn get_client(&self) -> SecretsResult<std::sync::Arc<VaultClient>> {
+        let mut cached = self.client.lock().await;
+        if let Some(client) = cached.as_ref() {
+            return Ok(std::sync::Arc::clone(client));
+        }
+        let client = std::sync::Arc::new(self.create_client().await?);
+        *cached = Some(std::sync::Arc::clone(&client));
+        Ok(client)
+    }
+
+    /// Drop `failed` from the cache so the next read logs in again. A client
+    /// another read has already rebuilt stays.
+    async fn forget_client(&self, failed: &std::sync::Arc<VaultClient>) {
+        let mut cached = self.client.lock().await;
+        if cached
+            .as_ref()
+            .is_some_and(|client| std::sync::Arc::ptr_eq(client, failed))
+        {
+            *cached = None;
+        }
+    }
+
+    /// Whether a refused read is worth a fresh login: a token from an AppRole
+    /// or Kubernetes login expires, a configured token is the same next time.
+    fn relogin_can_help(&self) -> bool {
+        !matches!(self.config.auth, OpenBaoAuth::Token { .. })
     }
 
     /// Create and authenticate a new Vault client.
     async fn create_client(&self) -> SecretsResult<VaultClient> {
+        #[cfg(test)]
+        {
+            CLIENT_BUILDS.lock().push(self.config.address.clone());
+        }
         let mut settings = VaultClientSettingsBuilder::default();
         settings.address(&self.config.address);
 
@@ -411,29 +449,19 @@ impl OpenBaoProvider {
     ///
     /// Returns an error if the secret cannot be fetched.
     pub async fn get(&self, path: &str, key: &str) -> SecretsResult<SecretValue> {
-        let client = self.get_client().await?;
-
         // "<mount>/<path>", with an optional KV v2 "data" segment after the
         // mount. A path with no "/" reads from the "secret" mount.
         let (mount, secret_path) = Self::parse_path(path)?;
 
-        let endpoint = ReadSecretRequest::builder()
-            .mount(mount)
-            .path(secret_path)
-            .build()
-            .map_err(|e| SecretsError::ConfigError(format!("invalid vault path '{path}': {e}")))?;
-
-        // One KV v2 read returns the data and its version metadata together.
-        let response = vaultrs::api::exec_with_result(&client, endpoint)
-            .await
-            .map_err(|e| {
-                // Check for auth errors (token expired)
-                if e.to_string().contains("403") || e.to_string().contains("permission denied") {
-                    SecretsError::AuthError("Vault token expired or invalid".into())
-                } else {
-                    SecretsError::ProviderError(format!("failed to read secret {path}: {e}"))
-                }
-            })?;
+        let client = self.get_client().await?;
+        let response = match Self::read(&client, &mount, &secret_path, path).await {
+            Err(SecretsError::AuthError(_)) if self.relogin_can_help() => {
+                self.forget_client(&client).await;
+                let client = self.get_client().await?;
+                Self::read(&client, &mount, &secret_path, path).await?
+            }
+            result => result?,
+        };
         let secret: std::collections::HashMap<String, String> =
             serde_json::from_value(response.data).map_err(|e| {
                 SecretsError::ProviderError(format!("failed to read secret {path}: {e}"))
@@ -454,6 +482,35 @@ impl OpenBaoProvider {
             value.as_bytes().to_vec(),
             metadata,
         ))
+    }
+
+    /// One KV v2 read, which returns the data and its version metadata together.
+    async fn read(
+        client: &VaultClient,
+        mount: &str,
+        secret_path: &str,
+        path: &str,
+    ) -> SecretsResult<vaultrs::api::kv2::responses::ReadSecretResponse> {
+        let endpoint = ReadSecretRequest::builder()
+            .mount(mount)
+            .path(secret_path)
+            .build()
+            .map_err(|e| SecretsError::ConfigError(format!("invalid vault path '{path}': {e}")))?;
+        let error = match vaultrs::api::exec_with_result(client, endpoint).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        let status = api_status(&error);
+        // A 403 is a policy denial only if the token can still read itself.
+        let lookup_self = if status == Some(403) {
+            match vaultrs::token::lookup_self(client).await {
+                Ok(_) => Some(200),
+                Err(lookup) => api_status(&lookup),
+            }
+        } else {
+            None
+        };
+        Err(openbao_read_error(status, lookup_self, path, &error))
     }
 
     /// Parse a Vault path into its mount and the secret path under that mount.
@@ -484,6 +541,34 @@ impl OpenBaoProvider {
     }
 }
 
+/// The HTTP status OpenBao answered with, or `None` when no answer came back.
+fn api_status(error: &vaultrs::error::ClientError) -> Option<u16> {
+    match error {
+        vaultrs::error::ClientError::APIError { code, .. } => Some(*code),
+        _ => None,
+    }
+}
+
+/// What a failed read means. `status` is the read's HTTP status and
+/// `lookup_self` the token lookup's after a 403. A 404, or a 403 to a token
+/// that can read itself, is authoritative. A 401, or a 403 the lookup can't
+/// pass, is a bad token. Anything else is a provider failure.
+pub(crate) fn openbao_read_error(
+    status: Option<u16>,
+    lookup_self: Option<u16>,
+    path: &str,
+    detail: &dyn std::fmt::Display,
+) -> SecretsError {
+    match (status, lookup_self) {
+        (Some(404), _) => SecretsError::NotFound(format!("secret '{path}' not found")),
+        (Some(403), Some(200)) => {
+            SecretsError::Forbidden(format!("token policy denies secret '{path}'"))
+        }
+        (Some(401 | 403), _) => SecretsError::AuthError("Vault token expired or invalid".into()),
+        _ => SecretsError::ProviderError(format!("failed to read secret {path}: {detail}")),
+    }
+}
+
 impl SecretProvider for OpenBaoProvider {
     async fn get(&self, path: &str, key: Option<&str>) -> SecretsResult<SecretValue> {
         let key = key.ok_or_else(|| {
@@ -496,7 +581,7 @@ impl SecretProvider for OpenBaoProvider {
         let client = self.get_client().await?;
 
         // Check sys/health endpoint
-        vaultrs::sys::health(&client)
+        vaultrs::sys::health(&*client)
             .await
             .map_err(|e| SecretsError::ProviderError(format!("Vault health check failed: {e}")))?;
 
@@ -511,6 +596,25 @@ impl SecretProvider for OpenBaoProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each OpenBao row of the shared table forgets or serves stale as scalo-py does.
+    #[test]
+    fn read_errors_follow_the_shared_stale_table() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/secrets_stale_parity.json"
+        ))
+        .expect("table parses");
+        let rows = table["openbao"].as_array().expect("openbao rows");
+        assert_ne!(rows.len(), 0, "the table has rows");
+        let status =
+            |value: &serde_json::Value| value.as_u64().and_then(|code| u16::try_from(code).ok());
+        for row in rows {
+            let error =
+                openbao_read_error(status(&row["read"]), status(&row["lookup_self"]), "p", &"e");
+            let forget = row["outcome"] == "forget";
+            assert_eq!(error.is_authoritative(), forget, "{row}: {error}");
+        }
+    }
 
     /// A server that takes the connection and never answers fails the lookup
     /// within `timeout_secs`, rather than hanging the service's startup.
@@ -530,6 +634,158 @@ mod tests {
         )
         .await;
         assert!(matches!(got, Ok(Err(_))), "the lookup hung or succeeded");
+    }
+
+    /// A fake OpenBao: an AppRole login that issues `token-<n>` and counts
+    /// itself, a KV v2 read that answers 403 to any token but the newest, and
+    /// a token lookup that accepts only `policy-denied`.
+    async fn fake_openbao() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Json;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+
+        let logins = Arc::new(AtomicUsize::new(0));
+        let login_count = Arc::clone(&logins);
+        let read_count = Arc::clone(&logins);
+        let app = axum::Router::new()
+            .route(
+                "/v1/auth/approle/login",
+                post(move || {
+                    let n = login_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move {
+                        Json(json!({
+                            "request_id": "", "lease_id": "", "lease_duration": 0,
+                            "renewable": false, "data": null, "wrap_info": null,
+                            "warnings": null,
+                            "auth": {
+                                "client_token": format!("token-{n}"), "accessor": "",
+                                "policies": [], "token_policies": [], "metadata": null,
+                                "lease_duration": 60, "renewable": false, "entity_id": "",
+                                "token_type": "service", "orphan": true
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/kv/data/app",
+                get(move |headers: HeaderMap| {
+                    let newest = format!("token-{}", read_count.load(Ordering::SeqCst));
+                    async move {
+                        let token = headers.get("X-Vault-Token").and_then(|v| v.to_str().ok());
+                        if token != Some(newest.as_str()) {
+                            let denied = json!({"errors": ["permission denied"]});
+                            return (StatusCode::FORBIDDEN, Json(denied));
+                        }
+                        let body: Value = json!({
+                            "request_id": "", "lease_id": "", "lease_duration": 0,
+                            "renewable": false, "wrap_info": null, "warnings": null,
+                            "auth": null,
+                            "data": {
+                                "data": {"password": "hunter2"},
+                                "metadata": {
+                                    "created_time": "", "deletion_time": "",
+                                    "custom_metadata": null, "destroyed": false, "version": 3
+                                }
+                            }
+                        });
+                        (StatusCode::OK, Json(body))
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/token/lookup-self",
+                get(|headers: HeaderMap| async move {
+                    let token = headers.get("X-Vault-Token").and_then(|v| v.to_str().ok());
+                    if token != Some("policy-denied") {
+                        let denied = json!({"errors": ["permission denied"]});
+                        return (StatusCode::FORBIDDEN, Json(denied));
+                    }
+                    let body: Value = json!({
+                        "request_id": "", "lease_id": "", "lease_duration": 0,
+                        "renewable": false, "wrap_info": null, "warnings": null, "auth": null,
+                        "data": {
+                            "accessor": "", "creation_time": 0, "creation_ttl": 0,
+                            "display_name": "", "entity_id": "", "expire_time": null,
+                            "explicit_max_ttl": 0, "id": "policy-denied",
+                            "identity_policies": null, "issue_time": null, "meta": null,
+                            "num_uses": 0, "orphan": true, "path": "", "policies": [],
+                            "renewable": false, "role": null, "ttl": 0
+                        }
+                    });
+                    (StatusCode::OK, Json(body))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (address, logins)
+    }
+
+    /// Reads reuse one logged-in client, and a read refused once its token is
+    /// superseded logs in again and succeeds.
+    #[tokio::test]
+    async fn reads_reuse_one_login_and_log_in_again_when_refused() {
+        use std::sync::atomic::Ordering;
+
+        let (address, logins) = fake_openbao().await;
+        let provider =
+            OpenBaoProvider::new(&OpenBaoConfig::with_approle(&address, "role", "secret")).unwrap();
+
+        for _ in 0..3 {
+            let value = provider.get("kv/app", "password").await.unwrap();
+            assert_eq!(value.as_str().unwrap(), "hunter2");
+        }
+        assert_eq!(logins.load(Ordering::SeqCst), 1, "three reads, one login");
+
+        // Another login supersedes the provider's token, so its next read is refused.
+        logins.fetch_add(1, Ordering::SeqCst);
+        let value = provider.get("kv/app", "password").await.unwrap();
+        assert_eq!(value.as_str().unwrap(), "hunter2");
+        assert_eq!(
+            logins.load(Ordering::SeqCst),
+            3,
+            "the refused read logged in again"
+        );
+
+        let builds = CLIENT_BUILDS
+            .lock()
+            .iter()
+            .filter(|a| **a == address)
+            .count();
+        assert_eq!(builds, 2, "one client per login");
+    }
+
+    /// A configured token is the same on a second try, so a refused read
+    /// fails without building another client.
+    #[tokio::test]
+    async fn a_refused_configured_token_is_not_retried() {
+        let (address, _) = fake_openbao().await;
+        let provider = OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "stale")).unwrap();
+
+        let err = provider.get("kv/app", "password").await.unwrap_err();
+        assert!(matches!(err, SecretsError::AuthError(_)), "{err}");
+        let builds = CLIENT_BUILDS
+            .lock()
+            .iter()
+            .filter(|a| **a == address)
+            .count();
+        assert_eq!(builds, 1);
+    }
+
+    /// A 403 to a token that can still read itself is the path's policy.
+    #[tokio::test]
+    async fn a_403_to_a_live_token_is_a_policy_denial() {
+        let (address, _) = fake_openbao().await;
+        let provider =
+            OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "policy-denied")).unwrap();
+
+        let err = provider.get("kv/app", "password").await.unwrap_err();
+        assert!(matches!(err, SecretsError::Forbidden(_)), "{err}");
     }
 
     /// The token `from_env` resolved, with every other source of one cleared and
@@ -655,9 +911,9 @@ mod tests {
 
     #[test]
     fn parse_path_keeps_a_multi_segment_path_under_its_mount() {
-        let (mount, path) = OpenBaoProvider::parse_path("kv/dfe-test/runzero").unwrap();
+        let (mount, path) = OpenBaoProvider::parse_path("kv/app-test/runzero").unwrap();
         assert_eq!(mount, "kv");
-        assert_eq!(path, "dfe-test/runzero");
+        assert_eq!(path, "app-test/runzero");
     }
 
     /// Only a whole `data` segment is the KV v2 prefix, so a path segment that
@@ -717,8 +973,13 @@ mod tests {
             mount: "approle".into(),
         };
         let json = serde_json::to_string(&auth).unwrap();
-        assert!(json.contains("\"method\":\"app_role\""));
+        assert!(json.contains("\"method\":\"approle\""));
         assert!(json.contains("role_id"));
+        for method in ["approle", "app_role"] {
+            let text = format!(r#"{{"method":"{method}","role_id":"r","secret_id":"s"}}"#);
+            let read: OpenBaoAuth = serde_json::from_str(&text).unwrap();
+            assert!(matches!(read, OpenBaoAuth::AppRole { .. }), "{method}");
+        }
     }
 
     #[test]

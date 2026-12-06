@@ -20,12 +20,13 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use reqwest::Method;
 use reqwest::header::HeaderName;
 use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use super::error::{AuthError, endpoint_name};
 use crate::http_client::{HttpClient, HttpClientConfig, Unsigned};
@@ -39,12 +40,12 @@ const DEFAULT_EXPIRES_IN_FALLBACK: Duration = Duration::from_secs(3600);
 const DEFAULT_RENEW_MARGIN: Duration = Duration::from_secs(60);
 
 /// How long a credential that needs no exchange is held for.
-const STATIC_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const STATIC_LIFETIME: Duration = Duration::from_hours(8760);
 
 /// Longest lifetime taken from a token response. A provider that advertises
 /// more than a month has either made a mistake or been tampered with, and an
 /// `expires_in` near `u64::MAX` overflows the arithmetic outright.
-const MAX_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const MAX_CREDENTIAL_LIFETIME: Duration = Duration::from_hours(720);
 
 /// Longest refusal detail kept in an error, so a provider that answers with a
 /// page cannot fill the log with it.
@@ -953,22 +954,29 @@ async fn post_form(
     json_body(response, url).await
 }
 
+/// The most a token endpoint's response is read to. A real one, a JWT with
+/// its claims, runs to tens of KiB.
+const MAX_TOKEN_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// The response body as JSON, or the refusal named.
 async fn json_body(response: reqwest::Response, url: &str) -> Result<Value, AuthError> {
     let endpoint = endpoint_name(url);
     let status = response.status();
+    let body = crate::response_body::read_capped(response, MAX_TOKEN_RESPONSE_BYTES).await;
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let body = body.unwrap_or_default();
         return Err(AuthError::Refused {
             url: endpoint,
             status: status.as_u16(),
-            detail: refusal_detail(&body),
+            detail: refusal_detail(&String::from_utf8_lossy(&body)),
         });
     }
-    response.json().await.map_err(|e| AuthError::Malformed {
-        url: endpoint,
-        reason: e.without_url().to_string(),
-    })
+    let malformed = |reason: String| AuthError::Malformed {
+        url: endpoint.clone(),
+        reason,
+    };
+    let body = body.map_err(|e| malformed(e.to_string()))?;
+    serde_json::from_slice(&body).map_err(|e| malformed(e.to_string()))
 }
 
 /// What a refusal is allowed to carry: the error fields RFC 6749 s5.2 names,
@@ -1081,6 +1089,18 @@ mod tests {
             "a margin over the lifetime cannot make every request an exchange"
         );
         assert!(credential.renew_at <= now + Duration::from_secs(15));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_credential_comes_due_on_the_paused_clock() {
+        let credential = Credential::new(
+            SensitiveString::from("a"),
+            Instant::now() + Duration::from_secs(60),
+        );
+        assert!(!credential.is_due());
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(credential.is_due());
     }
 
     #[test]

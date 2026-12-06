@@ -1,6 +1,6 @@
 # Project:   scalo
 # File:      Cargo.toml
-# Purpose:   Self-regulating runtime for data-plane services
+# Purpose:   Rust services from config file to container image
 # Language:  TOML
 #
 # License:   Apache-2.0
@@ -11,8 +11,8 @@ name = "scalo"
 # Placeholder: hyperi-ci stamps the release version here before it publishes and commits only VERSION back.
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
-description = "The runtime layer for Rust data-plane services: config, logging, metrics, health, backpressure and transports."
+rust-version = "1.100"
+description = "scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports."
 license = "Apache-2.0"
 repository = "https://github.com/hyperi-io/scalo-rs"
 documentation = "https://docs.rs/scalo"
@@ -30,14 +30,14 @@ features = [
     "metrics-core", "metrics-process", "metrics", "service-metrics",
     "otel", "otel-metrics", "otel-tracing",
     "runtime", "shutdown", "health",
-    "concurrency", "strmatch", "memory", "scaling",
+    "concurrency", "strmatch", "parse", "memory", "scaling",
     "io", "spool", "tiered-sink",
     "worker-pool", "worker-batch", "worker", "worker-msgpack",
-    "cli", "cli-service",
+    "cli", "cli-service", "bench-memory",
     "http", "http-server",
     "transport", "transport-trace",
     "transport-memory", "transport-grpc", "transport-file",
-    "transport-pipe", "transport-http", "transport-kafka-config",
+    "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-kafka-config", "transport-proxy",
     "directory-config",
     "secrets", "secrets-vault",
     "dlq", "dlq-http",
@@ -56,23 +56,57 @@ default = ["config", "logger"]
 health = []
 shutdown = ["tokio", "tokio-util", "tracing"]
 runtime = ["dirs"]
-config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing"]
+config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
 
-yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json"]
-logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle"]
+yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json", "dep:grippo", "grippo/scrub"]
+logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:grippo", "grippo/tracing", "grippo/scrub-json", "grippo/json-keys", "grippo/record"]
+# Phone numbers masked by value in log lines too. Building it needs `protoc`.
+logger-phone = ["logger", "grippo/scrub-phone"]
 
 # docs/api/concurrency.md
 concurrency = ["tokio", "tokio-util", "tracing", "metrics-core"]
-strmatch = ["regex", "regex-automata", "regex-syntax", "aho-corasick", "memchr", "tracing", "metrics-core"]
+# grippo's matcher and parse driver, re-exported: docs/pipeline/strmatch.md, docs/pipeline/parse.md
+strmatch = ["dep:grippo", "grippo/strmatch"]
+# grippo's JSON nesting-depth scan behind parse_guard.
+json-depth = ["dep:grippo", "grippo/json-depth"]
+parse = ["strmatch", "grippo/parse", "serde_json"]
+# grippo's stock parsers, which `parse::register_stock` puts in PARSERS.
+parse-stock = ["parse", "grippo/parse-cef", "grippo/parse-cri", "grippo/parse-gelf", "grippo/parse-kv", "grippo/parse-leef", "grippo/parse-ndjson", "grippo/parse-syslog", "grippo/parse-xml"]
+# The whole grippo crate as `scalo::grippo`, so an app pins scalo alone. Each
+# `grippo-<name>` turns on grippo's feature of that name: docs/pipeline/grippo.md.
+grippo = ["dep:grippo"]
+grippo-json-paths = ["grippo", "grippo/json-paths"]
+grippo-json-keys = ["grippo", "grippo/json-keys"]
+grippo-record = ["grippo", "grippo/record"]
+grippo-expr = ["grippo", "grippo/expr"]
+grippo-time = ["grippo", "grippo/time"]
+grippo-time-tz = ["grippo", "grippo/time-tz"]
+grippo-convert = ["grippo", "grippo/convert"]
+grippo-uri = ["grippo", "grippo/uri"]
+grippo-domain = ["grippo", "grippo/domain"]
+grippo-ua = ["grippo", "grippo/ua"]
+grippo-xml = ["grippo", "grippo/xml"]
+grippo-parse-grok = ["grippo", "grippo/parse-grok"]
+grippo-framing = ["grippo", "grippo/framing"]
+grippo-strmatch-backtracking = ["grippo", "grippo/strmatch-backtracking"]
+grippo-parse-backtracking = ["grippo", "grippo/parse-backtracking"]
+grippo-parse-syslog = ["grippo", "grippo/parse-syslog"]
+grippo-parse-kv = ["grippo", "grippo/parse-kv"]
+grippo-parse-csv = ["grippo", "grippo/parse-csv"]
+grippo-scrub = ["grippo", "grippo/scrub"]
+grippo-scrub-json = ["grippo", "grippo/scrub-json"]
+grippo-decode-text = ["grippo", "grippo/decode-text"]
 
 # Tiers, and why `metrics` pulls the OTLP exporters: docs/core-pillars/metrics.md#feature-tiers.
 metrics-core = ["dep:metrics", "tracing"]
-metrics-process = ["metrics-core", "sysinfo"]
-metrics = ["metrics-process", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing"]
+metrics-process = ["metrics-core", "sysinfo", "dep:windows"]
+metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing", "grippo?/metrics"]
 
 # `metrics` enables `otel-metrics`, never the reverse: the other direction is a cargo feature cycle.
-otel = ["dep:opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing", "tracing-opentelemetry", "serde_json"]
-otel-metrics = ["otel", "metrics-process", "metrics-util", "metrics-exporter-opentelemetry", "opentelemetry_sdk/rt-tokio", "tokio", "dashmap"]
+# `opentelemetry-http` and the rest after it carry an export to an `https://` collector on
+# scalo's client TLS, which also needs `tls`. All are in the graph through opentelemetry-otlp.
+otel = ["dep:opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "dep:opentelemetry-resource-detectors", "tracing", "tracing-opentelemetry", "serde_json", "dep:opentelemetry-http", "dep:tonic", "tonic/channel", "tonic/codegen", "dep:hyper-util", "dep:http", "tokio"]
+otel-metrics = ["otel", "metrics-process", "concurrency", "metrics-util", "metrics-exporter-opentelemetry", "opentelemetry_sdk/rt-tokio", "tokio", "dashmap"]
 otel-tracing = ["otel", "opentelemetry_sdk/rt-tokio", "tokio", "tracing-subscriber"]
 
 service-metrics = ["metrics"]
@@ -81,8 +115,8 @@ service-metrics = ["metrics"]
 directory-config = ["yaml", "serde_json/preserve_order", "tokio", "tracing"]
 directory-config-git = ["directory-config", "git2"]
 
-# `base64` encodes Basic auth for the signer, and `bytes` holds the body across retries.
-http = ["reqwest", "serde_json", "dep:backon", "tokio", "base64", "bytes"]
+# `base64` encodes Basic auth for the signer, `bytes` holds the body across retries, and `tls` builds the client TLS from a profile.
+http = ["reqwest", "serde_json", "dep:backon", "tokio", "base64", "bytes", "tls"]
 
 # reqwest gates its `query` and `form` encoders, so this feature alone pays for them. docs/api/auth.md
 auth = [
@@ -95,13 +129,19 @@ auth = [
     "reqwest/form",
 ]
 http-server = ["axum", "tower", "tower-http", "tokio", "tracing"]
-spool = ["yaque", "zstd", "dep:crc32c", "chrono", "tokio"]
-tiered-sink = ["transport", "yaque", "zstd", "lz4_flex", "snap", "tokio", "tokio-util", "libc", "tracing", "dep:crc32c", "chrono"]
+
+# The zstd, LZ4 and gzip engines behind scalo::compression, and tonic's gzip and zstd: docs/compression.md
+compression = ["zstd", "lz4_flex", "dep:flate2", "tonic?/gzip", "tonic?/zstd"]
+compression-snappy = ["compression", "snap"]
+
+spool = ["compression", "concurrency", "parking_lot", "dep:futures-util", "dep:semver", "dep:crc32c", "dep:jiff", "tokio", "tracing", "dep:windows", "windows/Win32_Storage_FileSystem"]
+tiered-sink = ["transport", "concurrency", "compression", "dep:windows", "windows/Win32_Storage_FileSystem", "parking_lot", "dep:futures-util", "dep:semver", "tokio", "tokio-util", "libc", "tracing", "dep:crc32c", "dep:jiff"]
 
 # docs/pipeline/sink-stack.md
 sink-stack = ["transport", "tower", "dep:backon", "governor", "tokio", "tracing"]
 
-memory = ["sysinfo", "tracing"]
+# `libc` and `windows` read the process's resident memory on macOS and Windows. docs/runtime/memory.md
+memory = ["sysinfo", "tracing", "libc", "dep:windows"]
 
 # `gcra` is the `governor` crate, renamed so it does not clash with this feature. docs/self-regulation.md
 governor = ["memory", "tokio", "parking_lot", "dep:gcra"]
@@ -109,8 +149,8 @@ governor = ["memory", "tokio", "parking_lot", "dep:gcra"]
 scaling = ["parking_lot", "tracing"]
 
 # docs/feature-flags.md#worker-pool
-worker-pool = ["rayon", "config", "metrics", "tokio", "tokio-util", "sysinfo", "parking_lot", "tracing"]
-worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "dep:wide"]
+worker-pool = ["rayon", "config", "metrics", "concurrency", "tokio", "tokio-util", "sysinfo", "parking_lot", "tracing"]
+worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "json-depth"]
 worker = ["worker-batch"]
 
 worker-msgpack = ["worker", "rmpv"]
@@ -122,20 +162,22 @@ cli-service = ["cli", "health", "metrics", "memory", "scaling", "shutdown", "gov
 # Folded into cli-service: docs/core-pillars/lifecycle.md
 lifecycle = ["config", "tokio", "tracing"]
 top = ["cli-service", "ratatui"]
+# `bench-memory` and `ServiceApp::bench_pipeline`: docs/deployment/contract.md#memory
+bench-memory = ["cli-service", "deployment", "transport-memory"]
 
-io = ["file-rotate", "parking_lot", "chrono", "tracing", "tokio"]
+io = ["parking_lot", "dep:jiff", "compression", "tracing", "tokio"]
 
-# `wide` compiles parse_guard, which caps the depth of an original filed under `_json`.
-dlq = ["io", "concurrency", "base64", "serde_json", "serde_json/raw_value", "tokio", "tokio-util", "tracing", "dep:wide"]
+# `json-depth` compiles parse_guard, which caps the depth of an original filed under `_json`.
+dlq = ["io", "concurrency", "base64", "serde_json", "serde_json/raw_value", "tokio", "tokio-util", "tracing", "json-depth"]
 dlq-kafka = ["dlq", "transport-kafka"]
-dlq-http = ["dlq", "reqwest"]
+dlq-http = ["dlq", "reqwest", "tls"]
 
 output-file = ["io", "serde_json", "tracing"]
 
-expression = ["dep:cel", "serde_json"]
+expression = ["dep:cel", "serde_json", "dep:grippo", "grippo/expr"]
 
 # docs/pipeline/rules.md
-rules = ["expression", "strmatch", "sonic-rs", "memchr", "serde_json", "dep:wide", "tracing"]
+rules = ["expression", "strmatch", "sonic-rs", "memchr", "serde_json", "json-depth", "grippo/json-paths", "grippo/expr", "grippo/parse", "tracing"]
 
 deployment = ["yaml", "serde_json"]
 # Needs a Docker daemon at test time.
@@ -145,34 +187,43 @@ deployment-smoke = ["deployment"]
 deployment-test-support = ["deployment", "dotenvy", "dep:tempfile"]
 
 # Needs a Docker daemon. CI's Test job builds every feature, so it runs them.
-testcontainers = ["transport-kafka-test-support"]
+testcontainers = ["transport-kafka-test-support", "transport-proxy-test-support"]
 
 # docs/reflectable-config-shape.md
-config-schema = ["dep:schemars", "serde_json", "deployment"]
+config-schema = ["dep:schemars", "serde_json", "deployment", "grippo?/schemars"]
 
-version-check = ["reqwest", "tokio", "serde_json", "tracing", "chrono", "dirs", "uuid"]
+version-check = ["reqwest", "tokio", "serde_json", "tracing", "dep:jiff", "dirs", "dep:uuid", "tls"]
 
 # `reqwest/query` sits here, not on `http`, so only this feature pays for `serde_urlencoded`.
-geoip-download = ["http", "reqwest/query", "dep:flate2", "dep:tar", "tokio", "chrono", "tracing"]
+geoip-download = ["http", "reqwest/query", "dep:flate2", "dep:tar", "tokio", "dep:jiff", "tracing"]
 
 config-reload = ["config", "parking_lot", "tokio", "tracing"]
 
-transport = ["tokio", "serde_json", "rmpv", "chrono", "regex", "memchr", "sonic-rs", "parking_lot", "tracing", "metrics-core", "bytes", "dep:wide"]
+transport = ["tokio", "serde_json", "rmpv", "memchr", "sonic-rs", "parking_lot", "tracing", "metrics-core", "bytes", "json-depth", "grippo/expr"]
 transport-trace = ["transport", "dep:opentelemetry"]
 transport-memory = ["transport"]
 # Kafka config and token types with no librdkafka.
-transport-kafka-config = ["transport"]
-transport-kafka = ["transport-kafka-config", "rdkafka", "regex", "tokio-util"]
+transport-kafka-config = ["transport", "base64"]
+# `rustls-native-certs` reads the OS store into ssl.ca.pem for `trust: native` beside CA files. `arc-swap` holds the consumer a rebuild replaces.
+transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap"]
 # Kafka fixtures for consumer test suites. Needs a Docker daemon at test time.
 transport-kafka-test-support = ["transport-kafka", "deployment-test-support", "dep:tempfile", "tokio/process"]
 # Shaped senders and delivery approaches for tests and benches: src/transport/test_support/mod.rs
 transport-test-support = ["transport", "memory", "tokio", "dep:futures-util"]
-transport-grpc = ["transport", "dep:tonic", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tonic-prost-build", "dep:prost-build", "dep:tokio-stream", "dep:hyper-util"]
+transport-grpc = ["transport", "transport-proxy", "dep:tonic", "tonic/default", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tonic-prost-build", "dep:prost-build", "dep:tokio-stream", "dep:hyper-util", "tls", "tonic/gzip"]
 transport-grpc-vector-compat = ["transport-grpc"]
 transport-file = ["transport", "io"]
 transport-pipe = ["transport"]
-transport-http = ["transport", "http"]
-transport-all = ["transport-memory", "transport-kafka", "transport-grpc", "transport-file", "transport-pipe", "transport-http"]
+transport-http = ["transport", "transport-proxy", "http", "tls", "compression"]
+# RFC 5424 and 3164 over TCP, TLS, UDP and RELP: docs/transport/syslog.md
+transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:ipnet", "dep:ipnet-trie", "dep:quinn-udp"]
+# OTLP log records and metrics over gRPC or HTTP/protobuf, with no protoc to build: docs/transport/otlp.md
+transport-otlp = ["transport", "transport-proxy", "tls", "reqwest", "bytes", "tokio", "dep:tonic", "tonic/default", "dep:hyper-util", "dep:prost", "dep:tonic-types", "dep:opentelemetry-proto", "dep:opentelemetry", "opentelemetry_sdk", "dep:opentelemetry-resource-detectors", "dep:flate2", "tonic/gzip"]
+# One egress proxy setting for the stream transports: src/transport/proxy.rs
+transport-proxy = ["transport", "tokio", "dep:http", "dep:hyper-util", "hyper-util/client-proxy", "dep:system-configuration", "dep:windows", "windows/Win32_Networking_WinHttp"]
+# A real Squid for proxy tests. Needs a Docker daemon at test time.
+transport-proxy-test-support = ["transport-proxy", "deployment-test-support", "dep:uuid"]
+transport-all = ["transport-memory", "transport-kafka", "transport-grpc", "transport-file", "transport-pipe", "transport-http", "transport-syslog", "transport-otlp"]
 
 secrets = ["tokio", "tokio-util", "serde_json", "parking_lot", "base64", "dirs", "tracing", "dep:aes-gcm", "dep:hkdf", "dep:sha2"]
 secrets-vault = ["secrets", "vaultrs"]
@@ -180,12 +231,19 @@ secrets-aws = ["secrets", "aws-config", "aws-sdk-secretsmanager"]
 secrets-all = ["secrets-vault", "secrets-aws"]
 
 # docs/api/tls.md
-tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types", "dep:webpki-roots", "dep:tokio-rustls", "dep:arc-swap", "tokio", "tracing"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:arc-swap", "dep:sha2", "base64", "tokio", "tracing"]
+
+# The wasmtime host runtime. Off by default and out of `full`: it adds the compiler to the build.
+wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:sha2", "dep:sigstore-verify", "dep:arc-swap", "metrics-core", "tokio", "tracing"]
+# Test guests written as WAT. Never in a shipping build, so production never parses text.
+wasm-test-support = ["wasm", "dep:wat"]
+# Pulls a plugin from an OCI registry. Off by default and out of `full`: nothing calls the pull unless the app does.
+wasm-oci = ["wasm", "dep:oci-client", "dep:futures-util"]
 
 # Can leak secrets: not in `full`, off in every shipping build.
 dangerous-diagnostics = []
 
-full = ["config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "tls", "geoip-download", "auth"]
+full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "parse", "parse-stock", "grippo-json-paths", "grippo-json-keys", "grippo-record", "grippo-expr", "grippo-time", "grippo-time-tz", "grippo-convert", "grippo-uri", "grippo-domain", "grippo-ua", "grippo-xml", "grippo-parse-grok", "grippo-framing", "grippo-strmatch-backtracking", "grippo-parse-backtracking", "grippo-parse-syslog", "grippo-scrub", "grippo-scrub-json", "grippo-decode-text", "tls", "geoip-download", "auth"]
 
 [dependencies]
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
@@ -194,14 +252,14 @@ thiserror = ">=2.0.21, <3"
 
 dirs = { version = ">=7.0.0, <8", optional = true }
 
-uuid = { version = ">=1.29.2, <2", features = ["v4", "v5"], optional = true }
+uuid = { version = ">=1.29.3, <2", features = ["v4", "v5"], optional = true }
 
 # figment's `yaml` feature is off: it parses through unsafe-libyaml, so YAML reaches the cascade through src/config/yaml_file.rs.
 figment = { version = ">=0.10.19, <0.11", features = ["toml", "json", "env"], optional = true }
 dotenvy = { version = ">=0.15.7, <0.16", optional = true }
 
-# Floor 2.1: it rejects a null list, map or struct, as the `scalo::yaml` docs say.
-serde-saphyr = { version = ">=2.1.0, <3", optional = true }
+# Never below 2.1: it rejects a null list, map or struct, as the `scalo::yaml` docs say.
+serde-saphyr = { version = ">=2.2.0, <3", optional = true }
 serde_ignored = { version = ">=0.1.14, <0.2", optional = true }
 
 dashmap = { version = ">=6.2.1, <7", optional = true }
@@ -212,20 +270,28 @@ schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std
 
 git2 = { version = ">=0.21.0, <0.22", optional = true }
 
-cel = { version = ">=0.14.5, <0.15", features = ["json"], optional = true }
+cel = { version = ">=0.16.1, <0.17", features = ["json"], optional = true }
 
-clap = { version = ">=4.6.7, <5", features = ["derive", "env"], optional = true }
+clap = { version = ">=4.6.10, <5", features = ["derive", "env"], optional = true }
 
 tracing = { version = ">=0.1.44, <0.2", optional = true }
 tracing-subscriber = { version = ">=0.3.23, <0.4", features = ["json", "env-filter", "fmt", "time"], optional = true }
 owo-colors = { version = ">=4.4.0, <5", optional = true }
 tracing-throttle = { version = ">=0.4.4, <0.5", default-features = false, optional = true }
 
-# The otel crates do not interoperate across a minor, so these five move together, and
+# The otel crates do not interoperate across a minor, so these eight move together, and
 # metrics-exporter-opentelemetry changes SDK line in patch releases, hence its patch ceiling.
 opentelemetry = { version = ">=0.33.1, <0.34", optional = true }
 opentelemetry_sdk = { version = ">=0.33.1, <0.34", features = ["rt-tokio"], optional = true }
 opentelemetry-otlp = { version = ">=0.33.1, <0.34", features = ["grpc-tonic", "http-proto", "metrics", "logs"], optional = true }
+# The hyper client an HTTPS exporter sends with. Its `hyper` feature leaves opentelemetry-otlp's
+# own client choice alone, which keys on opentelemetry-otlp's features.
+opentelemetry-http = { version = ">=0.33.1, <0.34", default-features = false, features = ["hyper"], optional = true }
+# The OTLP messages, the LogsService and MetricsService clients, and the SDK-to-OTLP metric
+# conversion transport-otlp sends with, already pulled by opentelemetry-otlp.
+opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false, features = ["gen-tonic", "logs", "metrics"], optional = true }
+# host.name, host.id and host.arch on every OTLP resource.
+opentelemetry-resource-detectors = { version = ">=0.13.1, <0.14", optional = true }
 tracing-opentelemetry = { version = ">=0.34.0, <0.35", optional = true }
 
 metrics = { version = ">=0.24.6, <0.25", optional = true }
@@ -234,24 +300,32 @@ metrics-exporter-prometheus = { version = ">=0.18.3, <0.19", default-features = 
 crossbeam-epoch = { version = ">=0.9.21, <0.10", optional = true }
 metrics-util = { version = ">=0.20.4, <0.21", optional = true }
 metrics-exporter-opentelemetry = { version = ">=0.2.2, <0.2.3", optional = true }
-sysinfo = { version = ">=0.40.1, <0.41", optional = true }
+sysinfo = { version = ">=0.40.4, <0.41", optional = true }
 
 tokio = { version = ">=1.54.1, <2", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "fs", "io-std", "io-util"], optional = true }
 tokio-util = { version = ">=0.7.20, <0.8", optional = true }
+# TCP keepalive and UDP SO_RCVBUF for the syslog listeners. Already in the graph through tokio.
+socket2 = { version = ">=0.6.5, <0.7", optional = true }
+# recvmmsg batching for the syslog UDP listener, one read per datagram where the OS has no batch call.
+quinn-udp = { version = ">=0.6.3, <0.7", default-features = false, optional = true }
+# The syslog listeners' IP filter: CIDRs in a prefix trie.
+ipnet = { version = ">=2.12.2, <3", optional = true }
+ipnet-trie = { version = ">=0.3.1, <0.4", optional = true }
 
 # `default-features = false` drops native-tls and OpenSSL, and `rustls-tls` keeps HTTPS.
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["json", "rustls"], optional = true }
 backon = { version = ">=1.6.0, <2", optional = true }
 
 # Holds the cached `auth` credential: a hit is one atomic load and never parks.
-arc-swap = { version = ">=1.9.4, <2", optional = true }
+arc-swap = { version = ">=1.9.5, <2", optional = true }
 
 # An explicit aws-lc-rs provider: the graph has both aws-lc-rs and ring, so there is no single process
 # default. `default-features = false` keeps ring out. Never below 0.23.45: RUSTSEC-2026-0285.
 rustls = { version = ">=0.23.46, <0.24", default-features = false, features = ["aws_lc_rs", "tls12", "logging", "std"], optional = true }
 rustls-native-certs = { version = ">=0.8.5, <0.9", optional = true }
-rustls-pki-types = { version = ">=1.15.1, <2", features = ["std"], optional = true }
-webpki-roots = { version = ">=1.0.11, <2", optional = true }
+# The OS verifier behind `TrustChoice::Platform`, already in the graph through reqwest.
+rustls-platform-verifier = { version = ">=0.7.1, <0.8", optional = true }
+rustls-pki-types = { version = ">=1.16.0, <2", features = ["std"], optional = true }
 # The provider comes from the rustls entry above.
 tokio-rustls = { version = ">=0.26.6, <0.27", default-features = false, features = ["logging", "tls12"], optional = true }
 
@@ -259,50 +333,50 @@ axum = { version = ">=0.8.9, <0.9", optional = true }
 tower = { version = ">=0.5.3, <0.6", features = ["limit", "timeout", "load-shed", "retry", "util"], optional = true }
 tower-http = { version = ">=0.7.1, <0.8", features = ["timeout", "trace", "limit"], optional = true }
 
-chrono = { version = ">=0.4.45, <0.5", optional = true }
+jiff = { version = ">=1.0.3, <2", optional = true }
 
 # The one MsgPack decode the parse path uses, with no serde_json bridge.
 rmpv = { version = ">=1.3.1, <2", optional = true }
 
 # tonic-prost is used by the code build.rs generates, which cargo-machete does not see.
-# `tls-aws-lc` matches crate::tls's explicit provider.
-tonic = { version = ">=0.14.9, <0.15", features = ["gzip", "tls-aws-lc", "tls-native-roots"], optional = true }
+# No tonic TLS feature: gRPC clients run crate::tls over each stream (src/tonic_tls.rs).
+# Default features off, so `otel` takes the channel alone: the transports name `tonic/default`.
+tonic = { version = ">=0.14.9, <0.15", default-features = false, optional = true }
 tonic-prost = { version = ">=0.14.9, <0.15", optional = true }
-prost = { version = ">=0.14.4, <0.15", optional = true }
-prost-types = { version = ">=0.14.4, <0.15", optional = true }
+# RetryInfo from a gRPC status, for transport-otlp. Released with tonic.
+tonic-types = { version = ">=0.14.9, <0.15", optional = true }
+prost = { version = ">=0.14.6, <0.15", optional = true }
+prost-types = { version = ">=0.14.6, <0.15", optional = true }
 # A three-component floor: `net` does not exist before 0.1.1.
 tokio-stream = { version = ">=0.1.19, <0.2", features = ["net"], optional = true }
 # Endpoint::connect_with_connector_lazy takes it, so the connect timeout covers the TLS handshake.
 hyper-util = { version = ">=0.1.21, <0.2", features = ["client-legacy", "tokio"], optional = true }
+# The `Uri` the proxy matcher and tonic's connector take. Already in the graph through hyper.
+http = { version = ">=1.5.0, <2", optional = true }
 
 ratatui = { version = ">=0.30.2, <0.32", optional = true }
-
-file-rotate = { version = ">=0.8.0, <0.9", optional = true }
 
 libc = { version = ">=0.2.191, <0.3", optional = true }
 
 flate2 = { version = ">=1.1.11, <2", optional = true }
 tar = { version = ">=0.4.46, <0.5", optional = true }
 
-# `recovery` clears locks a killed process left.
-yaque = { version = ">=0.6.6, <0.7", optional = true, features = ["recovery"] }
-zstd = { version = ">=0.14.3, <0.15", optional = true }
+# Checks the format version stamped in a spool directory.
+semver = { version = ">=1.0.28, <2", optional = true }
+zstd = { version = ">=0.14.5, <0.15", optional = true }
 crc32c = { version = ">=0.6.9, <0.7", optional = true }
 
 # Never below 0.12.1: RUSTSEC-2026-0041.
-lz4_flex = { version = ">=0.14.0, <0.15", optional = true }
+lz4_flex = { version = ">=0.14.2, <0.15", optional = true }
 snap = { version = ">=1.1.2, <2", optional = true }
 
-sonic-rs = { version = ">=0.5.10, <1", optional = true }
+sonic-rs = { version = ">=0.5.12, <1", optional = true }
 
-# The unsafe lives in wide/safe_arch, since this crate denies unsafe_code.
-wide = { version = ">=1.7.1, <2", optional = true }
 
-regex = { version = ">=1.13.1, <2", optional = true }
-regex-automata = { version = ">=0.4.18, <0.5", optional = true }
-regex-syntax = { version = ">=0.8.11, <0.9", optional = true }
-aho-corasick = { version = ">=1.1.5, <2", optional = true }
 memchr = { version = ">=2.8.3, <3", optional = true }
+
+# The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
+grippo = { version = ">=0.3.1, <0.4", default-features = false, optional = true }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 tempfile = { version = ">=3.27.0, <4", optional = true }
@@ -316,33 +390,59 @@ base64 = { version = ">=0.23.1, <0.24", optional = true }
 # src/secrets/crypto.rs holds an envelope sealed by the 0.10 line, so an upgrade that cannot open the disk caches fails its tests.
 aes-gcm = { version = ">=0.11.1, <0.12", optional = true }
 hkdf = { version = ">=0.13.0, <0.14", optional = true }
-sha2 = { version = ">=0.11.1, <0.12", optional = true }
+sha2 = { version = ">=0.11.2, <0.12", optional = true }
 
-# FuturesUnordered for the per-record delivery approach. Already in the graph through tonic and tower.
+# FuturesUnordered for the per-record delivery approach, and AtomicWaker for src/yaque's wake.
+# Already in the graph through tonic and tower.
 futures-util = { version = ">=0.3.34, <0.4", default-features = false, features = ["std"], optional = true }
 
 # Never below 1.11.1: RUSTSEC-2026-0007.
-bytes = { version = ">=1.12.1, <2", optional = true }
+bytes = { version = ">=1.12.2, <2", optional = true }
 
-vaultrs = { version = ">=0.8, <0.9", optional = true }
+vaultrs = { version = ">=0.8.0, <0.9", optional = true }
 
 # Default features off: the aws-sdk `rustls` feature pulls rustls 0.21 (RUSTSEC-2026-0098, -0099, -0104),
 # and `default-https-client` takes rustls 0.23.
-aws-config = { version = ">=1.13.0, <2", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"], optional = true }
-# Floor 1.117: the first release to need aws-smithy-json 0.63.1.
-aws-sdk-secretsmanager = { version = ">=1.125.0, <2", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-config = { version = ">=1.13.4, <2", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"], optional = true }
+# Never below 1.117: the first release to need aws-smithy-json 0.63.1.
+aws-sdk-secretsmanager = { version = ">=1.130.0, <2", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+
+# Held to the 48 LTS line, moved LTS to LTS. No `cache`: a disk cache of compiled code is a .cwasm.
+wasmtime = { version = ">=48.0.10, <49", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "pooling-allocator", "parallel-compilation", "addr2line"], optional = true }
+# `p2` turns on `wasmtime/async`, which the sync linker compiles in and never calls.
+wasmtime-wasi = { version = ">=48.0.10, <49", default-features = false, features = ["p2"], optional = true }
+# Verify-only Sigstore, pinned exactly: a 0.x minor every few weeks, each read before it is taken.
+# No `rustls` or `tuf`, so verification never reaches the network. aws-lc-rs is rustls's provider here too.
+sigstore-verify = { version = "=0.17.0", default-features = false, features = ["aws-lc-rs"], optional = true }
+# The OCI client behind `wasm-oci`. Its `rustls-tls` is reqwest's aws-lc-rs provider, the one `http` takes, so no ring arrives.
+oci-client = { version = ">=0.18.0, <0.19", default-features = false, features = ["rustls-tls"], optional = true }
+# WAT to .wasm for test guests.
+wat = { version = ">=1.263.0, <2", optional = true }
 
 # One `rdkafka` per target: `dynamic-linking` and `cmake-build` must never both reach rdkafka-sys.
 # docs/deployment/native-deps.md
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-rdkafka = { version = ">=0.39.0, <0.40", default-features = false, features = ["dynamic-linking", "tokio"], optional = true }
+rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["dynamic-linking", "tokio"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rdkafka = { version = ">=0.39.0, <0.40", default-features = false, features = ["cmake-build", "ssl-vendored", "zstd", "libz", "tokio"], optional = true }
+rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["cmake-build", "ssl-vendored", "zstd", "libz", "tokio"], optional = true }
+# Reads MDM managed preferences for the managed config layer.
+plist = { version = ">=1.10.4, <2", default-features = false, optional = true }
+# Reads the system proxy for `proxy: system`. Held to the 0.7 line hyper-util's
+# `client-proxy-system` takes, so a consumer's macOS build compiles one copy.
+system-configuration = { version = ">=0.7.0, <0.8", optional = true }
+
+# Reads Group Policy for the managed config layer.
+[target.'cfg(windows)'.dependencies]
+windows-registry = { version = ">=0.100.0, <0.101", optional = true }
+# The process working set for the memory guard, and the machine WinHTTP proxy for
+# `proxy: system`. Held to the 0.62 line sysinfo builds with these features, so
+# `memory` compiles one copy.
+windows = { version = ">=0.62.2, <0.63", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"], optional = true }
 
 [build-dependencies]
 tonic-prost-build = { version = ">=0.14.9, <0.15", optional = true }
-prost-build = { version = ">=0.14.4, <0.15", optional = true }
+prost-build = { version = ">=0.14.6, <0.15", optional = true }
 
 [dev-dependencies]
 # `testing` carries InMemoryMetricExporter, which proves what the OTel recorder exports.
@@ -356,22 +456,24 @@ pretty_assertions = ">=1.4.1, <2"
 # async test that needs a scoped variable has no other route.
 temp-env = { version = ">=0.3.6, <0.4", features = ["async_closure"] }
 async-trait = ">=0.1.92, <0.2"
+# Reads the `log` facade's max level in the logger tests. Already in the graph through tracing-log.
+log = ">=0.4.35, <0.5"
 git2 = ">=0.21.0, <0.22"
-rcgen = ">=0.14.10, <0.15"
+# `aws_lc_rs` generates the ML-DSA-87 keys of the cnsa2-strict test PKI. aws-lc-rs is already in the graph through rustls.
+rcgen = { version = ">=0.14.10, <0.15", features = ["aws_lc_rs"] }
 # Builds msgpack test fixtures. The library decodes with rmpv.
 rmp-serde = ">=1.3.1, <2"
 proptest = ">=1.12.0, <2"
 # The real-broker tests need a Docker daemon.
-testcontainers = ">=0.27.0, <0.28"
-testcontainers-modules = { version = ">=0.15.0, <0.16", features = ["kafka"] }
+testcontainers = ">=0.28.0, <0.29"
 # Must match the optional `http` reqwest exactly: two reqwest builds in one graph is E0464 on the lib test target.
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["json", "rustls"] }
 # Same declaration as the optional `http-server` dependency, for the reason above.
 axum = ">=0.8.9, <0.9"
 # Mergeable latency quantiles for the delivery_path bench. Already in the graph through metrics-util.
-sketches-ddsketch = ">=0.3.2, <0.4"
+sketches-ddsketch = ">=0.4.2, <0.5"
 # Local refs only, so no HTTP resolver.
-jsonschema = { version = ">=0.61.0, <0.62", default-features = false }
+jsonschema = { version = ">=0.63.1, <0.64", default-features = false }
 
 # Pins the delivery_path bench to a CPU set. Already in the graph through tempfile.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
@@ -382,10 +484,6 @@ unsafe_code = "deny"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-
-# Suggests Duration::from_hours/from_mins/from_days -- all Rust 1.99+ APIs, above
-# our MSRV, so the suggestion is unsatisfiable. Allowed crate-wide.
-duration_suboptimal_units = "allow"
 
 # Allows for test/bench/example code (these don't inherit lib.rs attributes)
 doc_markdown = "allow"                    # Don't require backticks in doc comments
@@ -398,6 +496,10 @@ items_after_statements = "allow"          # Test helper structs defined where ne
 inefficient_to_string = "allow"           # Clarity over micro-optimization in tests
 unwrap_used = "allow"                     # Allowed in tests for cleaner assertions
 
+[profile.test]
+# Line tables keep file and line in panic backtraces without the full debuginfo the test link holds in memory.
+debug = "line-tables-only"
+
 [[bench]]
 name = "config_benchmark"
 harness = false
@@ -407,6 +509,16 @@ required-features = ["config"]
 name = "logger_benchmark"
 harness = false
 required-features = ["logger"]
+
+[[bench]]
+name = "masking_benchmark"
+harness = false
+required-features = ["logger"]
+
+[[bench]]
+name = "topic_resolver_benchmark"
+harness = false
+required-features = ["transport-kafka"]
 
 [[bench]]
 name = "engine_benchmark"
@@ -458,6 +570,17 @@ path = "benches/delivery_path/main.rs"
 harness = false
 required-features = ["transport-test-support"]
 
+[[bench]]
+name = "tiered_spill"
+path = "benches/tiered_spill/main.rs"
+harness = false
+required-features = ["tiered-sink", "metrics"]
+
+[[bench]]
+name = "tls_profiles"
+harness = false
+required-features = ["tls"]
+
 # Memory backpressure operational-test harness (not a product binary).
 # Driven under a cgroup --memory limit by scripts/operational-mem-test.sh.
 [[example]]
@@ -469,6 +592,15 @@ required-features = ["memory", "logger"]
 [[example]]
 name = "cpu_loadgen"
 required-features = ["worker"]
+
+# UDP syslog flood sender and a counting listener, to compare listeners' receive rate.
+[[example]]
+name = "syslog_udp_sender"
+required-features = ["transport-syslog"]
+
+[[example]]
+name = "syslog_udp_listener"
+required-features = ["transport-syslog"]
 
 # Demo examples gate on the library modules they exercise, so a partial
 # `--features` build skips them instead of erroring (CI runs `features: all`).

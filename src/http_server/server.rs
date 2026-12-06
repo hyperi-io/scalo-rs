@@ -36,6 +36,10 @@ pub struct HttpServer {
     ready: Arc<AtomicBool>,
     #[cfg(feature = "tls")]
     tls: Option<ServerTls>,
+    /// The server's health check, removed once the server and its serve
+    /// future are gone.
+    #[cfg(feature = "health")]
+    health: crate::health::HealthRegistration,
 }
 
 impl HttpServer {
@@ -45,22 +49,24 @@ impl HttpServer {
         let ready = Arc::new(AtomicBool::new(true));
 
         #[cfg(feature = "health")]
-        {
+        let health = {
             let r = Arc::clone(&ready);
-            crate::health::HealthRegistry::register("http_server", move || {
+            crate::health::HealthRegistry::register_scoped("http_server", move || {
                 if r.load(Ordering::Relaxed) {
                     crate::health::HealthStatus::Healthy
                 } else {
                     crate::health::HealthStatus::Unhealthy
                 }
-            });
-        }
+            })
+        };
 
         Self {
             config,
             ready,
             #[cfg(feature = "tls")]
             tls: None,
+            #[cfg(feature = "health")]
+            health,
         }
     }
 
@@ -70,10 +76,9 @@ impl HttpServer {
         Self::new(HttpServerConfig::new(address))
     }
 
-    /// Terminate TLS with `tls`, for a certificate from a secret, client
-    /// certificates, or one `ServerTls` shared with other listeners. Load it
-    /// with [`ServerTlsOptions::http`] so clients can negotiate HTTP/2.
-    /// `tls_cert_path` / `tls_key_path` must then be unset.
+    /// Terminate TLS with `tls`, for one `ServerTls` shared with other
+    /// listeners. Load it with [`ServerTlsOptions::http`] so clients can
+    /// negotiate HTTP/2. The config's `tls` section must then be unset.
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn with_tls(mut self, tls: ServerTls) -> Self {
@@ -178,10 +183,10 @@ impl HttpServer {
     /// the first request.
     async fn prepare(self, listener: TcpListener, app: Router) -> Result<Prepared> {
         #[cfg(feature = "tls")]
-        let tls = match (self.tls.clone(), self.config.tls_files()) {
+        let tls = match (self.tls.clone(), self.config.tls.clone()) {
             (Some(_), Some(_)) => {
                 return Err(HttpServerError::TlsConfig(
-                    "TLS is set both by with_tls and by tls_cert_path / tls_key_path".to_string(),
+                    "TLS is set both by with_tls and by the tls section".to_string(),
                 ));
             }
             (Some(tls), None) => Some(tls),
@@ -199,6 +204,8 @@ impl HttpServer {
             shutdown_timeout: self.config.shutdown_timeout(),
             #[cfg(feature = "tls")]
             tls,
+            #[cfg(feature = "health")]
+            health: self.health,
         })
     }
 
@@ -261,6 +268,8 @@ struct Prepared {
     shutdown_timeout: Duration,
     #[cfg(feature = "tls")]
     tls: Option<ServerTls>,
+    #[cfg(feature = "health")]
+    health: crate::health::HealthRegistration,
 }
 
 impl Prepared {
@@ -268,6 +277,8 @@ impl Prepared {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        #[cfg(feature = "health")]
+        let _health = self.health;
         #[cfg(feature = "logger")]
         if let Ok(address) = self.listener.local_addr() {
             #[cfg(feature = "tls")]
@@ -381,8 +392,11 @@ impl std::future::Future for ServerFuture {
 
 /// Liveness endpoint handler.
 async fn health_live() -> impl IntoResponse {
-    (StatusCode::OK, "OK")
+    (StatusCode::OK, [JSON], crate::probe::ALIVE)
 }
+
+/// The content type of every probe body.
+const JSON: (axum::http::HeaderName, &str) = (axum::http::header::CONTENT_TYPE, "application/json");
 
 /// Readiness endpoint handler.
 ///
@@ -398,9 +412,13 @@ async fn health_ready(ready: Arc<AtomicBool>) -> impl IntoResponse {
     let registry_ready = true;
 
     if locally_ready && registry_ready {
-        (StatusCode::OK, "OK")
+        (StatusCode::OK, [JSON], crate::probe::READY)
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "NOT READY")
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [JSON],
+            crate::probe::NOT_READY,
+        )
     }
 }
 
@@ -458,7 +476,25 @@ async fn shutdown_signal() {
             .await;
     };
 
-    #[cfg(not(unix))]
+    // A console close or a system shutdown, which Windows gives the process
+    // only a few seconds to act on.
+    #[cfg(windows)]
+    let terminate = async {
+        match (
+            signal::windows::ctrl_close(),
+            signal::windows::ctrl_shutdown(),
+        ) {
+            (Ok(mut close), Ok(mut shutdown)) => {
+                tokio::select! {
+                    _ = close.recv() => {},
+                    _ = shutdown.recv() => {},
+                }
+            }
+            _ => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(any(unix, windows)))]
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
@@ -524,6 +560,29 @@ mod tests {
         let response = app.oneshot(post_ingest(64 * 1024)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "health")]
+    #[tokio::test]
+    async fn the_health_check_lasts_as_long_as_the_server() {
+        let server = HttpServer::bind("127.0.0.1:0");
+        let id = server.health.id();
+        let (handle, serving) = server
+            .serve_with_handle(Router::new())
+            .await
+            .expect("bound");
+        assert!(crate::health::HealthRegistry::is_registered(id));
+        handle.shutdown();
+        serving.await.expect("a clean shutdown");
+        assert!(
+            !crate::health::HealthRegistry::is_registered(id),
+            "a stopped server still counts against readiness"
+        );
+
+        let dropped = HttpServer::bind("127.0.0.1:0");
+        let id = dropped.health.id();
+        drop(dropped);
+        assert!(!crate::health::HealthRegistry::is_registered(id));
     }
 
     #[tokio::test]
@@ -709,9 +768,57 @@ mod tests {
             write(&cert, &leaf.cert_pem);
             write(&key, &leaf.key_pem);
             HttpServerConfig {
-                tls_cert_path: Some(cert.display().to_string()),
-                tls_key_path: Some(key.display().to_string()),
+                tls: Some(ServerTlsConfig {
+                    reload_interval_secs: 0,
+                    ..ServerTlsConfig::from_files(cert, key)
+                }),
                 ..HttpServerConfig::new("127.0.0.1:0")
+            }
+        }
+
+        /// The section's profile reaches the handshake: a standard client meets
+        /// a cnsa2 server on ML-KEM-1024, where a standard server agrees X25519MLKEM768.
+        #[tokio::test]
+        async fn the_tls_section_profile_reaches_the_handshake() {
+            let ca = TestCa::new("http profile ca");
+            for (profile, group) in [
+                (
+                    crate::crypto::CryptoProfile::Standard,
+                    rustls::NamedGroup::X25519MLKEM768,
+                ),
+                (
+                    crate::crypto::CryptoProfile::Cnsa2,
+                    rustls::NamedGroup::MLKEM1024,
+                ),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let mut config = tls_config(&dir, &ca);
+                if let Some(tls) = config.tls.as_mut() {
+                    tls.profile = profile;
+                }
+                let server = HttpServer::new(config);
+                let listener = server.bind_listener().await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let prepared = server.prepare(listener, Router::new()).await.unwrap();
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let running = tokio::spawn(prepared.run(async move {
+                    let _ = stopped.await;
+                }));
+                let stream = connect(&connector(&ca.pem(), None, &[b"http/1.1"]), addr)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    stream
+                        .get_ref()
+                        .1
+                        .negotiated_key_exchange_group()
+                        .map(|g| g.name()),
+                    Some(group),
+                    "{profile}"
+                );
+                drop(stream);
+                stop.send(()).unwrap();
+                running.await.unwrap().unwrap();
             }
         }
 
@@ -765,13 +872,8 @@ mod tests {
             let ca = TestCa::new("both ca");
             let dir = tempfile::TempDir::new().unwrap();
             let config = tls_config(&dir, &ca);
-            let files = config.tls_files().unwrap();
-            let tls = ServerTls::load(&ServerTlsConfig {
-                reload_interval_secs: 0,
-                ..files
-            })
-            .await
-            .unwrap();
+            let section = config.tls.clone().unwrap();
+            let tls = ServerTls::load(&section).await.unwrap();
             let result = HttpServer::new(config)
                 .with_tls(tls)
                 .serve_with_handle(Router::new())

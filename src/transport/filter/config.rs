@@ -55,18 +55,18 @@ pub enum FilterAction {
 /// Performance tier for filter expressions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTier {
-    /// SIMD field extraction + string comparison. ~50-100ns/msg. Always enabled.
+    /// An expression grippo lowers, read from the raw bytes. Always enabled.
     Tier1,
-    /// Pre-compiled CEL with extracted fields. ~500ns-1us/msg. Requires opt-in.
+    /// Pre-compiled CEL with extracted fields. Requires opt-in.
     Tier2,
-    /// Complex CEL with restricted functions (regex, iteration). ~5-50us/msg. Requires opt-in.
+    /// Complex CEL with restricted functions (regex, iteration). Requires opt-in.
     Tier3,
 }
 
 impl std::fmt::Display for FilterTier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Tier1 => write!(f, "Tier 1 (SIMD)"),
+            Self::Tier1 => write!(f, "Tier 1 (lowered)"),
             Self::Tier2 => write!(f, "Tier 2 (CEL)"),
             Self::Tier3 => write!(f, "Tier 3 (complex CEL)"),
         }
@@ -119,6 +119,28 @@ pub struct TransportFilterTierConfig {
     /// Static + runtime budget for Tier 2/3 evaluation.
     #[serde(default)]
     pub budget: FilterBudget,
+
+    /// What a CEL rule does with a payload it can't evaluate: a field missing,
+    /// a type mismatch, a result that isn't a bool, or a payload over the
+    /// budget's size cap. `match` takes the action for a MsgPack payload too,
+    /// which the filters can't read. Default `pass`. Either way an over-cap
+    /// payload counts in `transport_filter_cel_payload_skip_total`, an
+    /// evaluation error in `transport_filter_cel_eval_errors_total` and a
+    /// MsgPack payload in `transport_filter_msgpack_bypass_total`.
+    #[serde(default)]
+    pub cel_on_error: CelOnError,
+}
+
+/// A CEL rule's answer for a payload it can't evaluate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CelOnError {
+    /// Let the payload through, as if the rule didn't match.
+    #[default]
+    Pass,
+    /// Take the rule's action, as if it matched. An allow-list written as a
+    /// negated `drop` then never passes a record it couldn't judge.
+    Match,
 }
 
 impl TransportFilterTierConfig {
@@ -231,7 +253,7 @@ mod tests {
 
     #[test]
     fn filter_tier_display() {
-        assert_eq!(FilterTier::Tier1.to_string(), "Tier 1 (SIMD)");
+        assert_eq!(FilterTier::Tier1.to_string(), "Tier 1 (lowered)");
         assert_eq!(FilterTier::Tier2.to_string(), "Tier 2 (CEL)");
         assert_eq!(FilterTier::Tier3.to_string(), "Tier 3 (complex CEL)");
     }

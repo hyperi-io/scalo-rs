@@ -39,21 +39,18 @@ fn test_kafka_profile_default_is_production() {
 fn test_kafka_profile_production() {
     let config = KafkaConfig::production();
     assert_eq!(config.profile, KafkaProfile::Production);
-    assert!(!config.ssl_skip_verify);
 }
 
 #[test]
 fn test_kafka_profile_devtest() {
     let config = KafkaConfig::devtest();
     assert_eq!(config.profile, KafkaProfile::DevTest);
-    assert!(config.ssl_skip_verify); // Auto-enabled for devtest
 }
 
 #[test]
 fn test_kafka_profile_with_profile() {
     let config = KafkaConfig::default().with_profile(KafkaProfile::DevTest);
     assert_eq!(config.profile, KafkaProfile::DevTest);
-    assert!(config.ssl_skip_verify);
 }
 
 #[test]
@@ -156,7 +153,6 @@ fn test_kafka_config_defaults() {
     assert_eq!(config.client_id, "scalo");
     assert!(!config.enable_auto_commit);
     assert_eq!(config.auto_offset_reset, "earliest");
-    assert_eq!(config.fetch_max_bytes, 52_428_800); // 50MB
     assert_eq!(config.session_timeout_ms, 45000);
     assert_eq!(config.heartbeat_interval_ms, 3000);
     assert_eq!(config.max_poll_interval_ms, 300_000);
@@ -202,7 +198,11 @@ fn test_kafka_config_with_tls() {
     let config = KafkaConfig::default().with_tls(Some("/path/to/ca.crt"));
 
     assert_eq!(config.security_protocol, "ssl");
-    assert_eq!(config.ssl_ca_location, Some("/path/to/ca.crt".to_string()));
+    assert_eq!(config.tls.trust, scalo::tls_config::TrustChoice::Bundle);
+    assert_eq!(
+        config.tls.ca_paths,
+        [std::path::PathBuf::from("/path/to/ca.crt")]
+    );
 }
 
 #[test]
@@ -219,35 +219,13 @@ fn test_kafka_config_with_client_cert() {
     let config = KafkaConfig::default().with_client_cert("/path/cert.pem", "/path/key.pem");
 
     assert_eq!(
-        config.ssl_certificate_location,
-        Some("/path/cert.pem".to_string())
+        config.tls.client_cert_path,
+        Some(std::path::PathBuf::from("/path/cert.pem"))
     );
-    assert_eq!(config.ssl_key_location, Some("/path/key.pem".to_string()));
-}
-
-#[test]
-fn test_kafka_config_with_ssl_skip_verify() {
-    let config = KafkaConfig::default().with_ssl_skip_verify();
-
-    assert!(config.ssl_skip_verify);
-}
-
-#[test]
-fn test_kafka_config_with_ssl_insecure() {
-    let config = KafkaConfig::default().with_ssl_insecure();
-
-    assert_eq!(config.security_protocol, "ssl");
-    assert!(config.ssl_skip_verify);
-}
-
-#[test]
-fn test_kafka_config_with_ssl_insecure_upgrades_sasl() {
-    let config = KafkaConfig::default()
-        .with_scram("PLAIN", "user", crate::common::test_password())
-        .with_ssl_insecure();
-
-    assert_eq!(config.security_protocol, "sasl_ssl");
-    assert!(config.ssl_skip_verify);
+    assert_eq!(
+        config.tls.client_key_path,
+        Some(std::path::PathBuf::from("/path/key.pem"))
+    );
 }
 
 #[test]
@@ -430,7 +408,6 @@ fn test_kafka_config_from_env() {
                 config.sasl_password.as_ref().map(|p| p.expose()),
                 Some(crate::common::test_password())
             );
-            assert!(config.ssl_skip_verify);
             assert_eq!(config.topics, vec!["topic1", "topic2", "topic3"]);
         },
     );
@@ -459,7 +436,6 @@ fn test_kafka_config_from_env_with_profile() {
             let config = KafkaConfig::from_env("TESTAPP2");
 
             assert_eq!(config.profile, KafkaProfile::DevTest);
-            assert!(config.ssl_skip_verify); // Auto-enabled for devtest
             assert_eq!(config.brokers, vec!["kafka:9092"]);
         },
     );
@@ -833,17 +809,28 @@ mod broker {
     /// Write `{"seq":N}` to `topic` for each N in `seqs`, and wait for every
     /// delivery.
     pub(super) async fn produce(bootstrap: &str, topic: &str, seqs: Range<usize>) {
+        produce_into(bootstrap, topic, None, seqs).await;
+    }
+
+    /// As [`produce`], into `partition` when one is given.
+    pub(super) async fn produce_into(
+        bootstrap: &str,
+        topic: &str,
+        partition: Option<i32>,
+        seqs: Range<usize>,
+    ) {
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", bootstrap)
             .create()
             .expect("raw producer");
         for seq in seqs {
             let payload = format!("{{\"seq\":{seq}}}");
+            let mut record = FutureRecord::<(), str>::to(topic).payload(&payload);
+            if let Some(partition) = partition {
+                record = record.partition(partition);
+            }
             producer
-                .send(
-                    FutureRecord::<(), str>::to(topic).payload(&payload),
-                    Duration::from_secs(10),
-                )
+                .send(record, Duration::from_secs(10))
                 .await
                 .unwrap_or_else(|(e, _)| panic!("deliver record {seq}: {e}"));
         }
@@ -892,6 +879,159 @@ mod broker {
         })
         .await
         .expect("offset task")
+    }
+}
+
+/// `recv_limited` with no byte limit, against a real broker in a container.
+#[cfg(feature = "testcontainers")]
+mod unbounded_receive {
+    use std::time::{Duration, Instant};
+
+    use scalo::transport::{RecvLimits, TransportReceiver};
+
+    use super::broker::{consumer, create_topic, produce, start_kafka};
+
+    /// `max_bytes: u64::MAX` means no limit, so a receive returns the records
+    /// instead of failing. The arena once reserved `usize::MAX` bytes for it
+    /// and the poll task panicked with "capacity overflow".
+    #[tokio::test]
+    async fn a_receive_with_no_byte_limit_returns_its_records() {
+        let Some((_node, bootstrap)) = start_kafka().await else {
+            return;
+        };
+        let topic = "unbounded-receive";
+        create_topic(&bootstrap, topic).await;
+        produce(&bootstrap, topic, 0..5).await;
+        let transport = consumer(&bootstrap, topic, "unbounded-receive-group").await;
+
+        let mut received = 0;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while received < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "read {received} of 5 records within 120 s"
+            );
+            let batch = transport
+                .recv_limited(RecvLimits {
+                    max_records: 100,
+                    max_bytes: u64::MAX,
+                })
+                .await
+                .expect("a receive with no byte limit");
+            received += batch.records.len();
+        }
+        assert_eq!(received, 5);
+    }
+}
+
+/// `sizing.consumer.max_poll_records` against a real broker in a container.
+#[cfg(feature = "testcontainers")]
+mod poll_cap {
+    use std::time::{Duration, Instant};
+
+    use scalo::transport::kafka::KafkaTransport;
+    use scalo::transport::{RecvLimits, TransportReceiver};
+
+    use super::broker::{consumer_config, create_topic, produce, start_kafka};
+
+    /// The cap under test, well under what the callers ask for.
+    const CAP: usize = 7;
+
+    /// Records written to each test topic, several caps' worth.
+    const RECORDS: usize = 40;
+
+    /// A byte bound no record batch here reaches, so only the record cap acts.
+    const BYTES: u64 = 64 * 1024 * 1024;
+
+    /// One receive, asking for `ask` records: the `seq` of each record it
+    /// returned. `bounded` goes through `recv_limited`.
+    async fn take(transport: &KafkaTransport, ask: usize, bounded: bool) -> Vec<usize> {
+        let batch = if bounded {
+            transport
+                .recv_limited(RecvLimits {
+                    max_records: ask,
+                    max_bytes: BYTES,
+                })
+                .await
+        } else {
+            transport.recv(ask).await
+        }
+        .expect("receive");
+        batch
+            .records
+            .iter()
+            .map(|record| {
+                let text = std::str::from_utf8(&record.payload).expect("UTF-8 payload");
+                let digits = text
+                    .strip_prefix("{\"seq\":")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .expect("a record written by produce");
+                digits.parse::<usize>().expect("seq is a number")
+            })
+            .collect()
+    }
+
+    /// Receive every record on `topic`, asking for `ask` per call, then three
+    /// calls more for a replay. Returns the size of each non-empty batch and
+    /// the `seq` of every record read.
+    async fn drain(
+        bootstrap: &str,
+        topic: &str,
+        ask: usize,
+        bounded: bool,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let group = format!("{topic}-group");
+        let mut config = consumer_config(bootstrap, topic, &group);
+        config.sizing.consumer.max_poll_records = Some(CAP);
+        let transport = KafkaTransport::new(&config).await.expect("kafka consumer");
+
+        let mut sizes = Vec::new();
+        let mut seqs = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while seqs.len() < RECORDS {
+            assert!(
+                Instant::now() < deadline,
+                "read {sizes:?} of {RECORDS} records within 120 s"
+            );
+            let batch = take(&transport, ask, bounded).await;
+            if !batch.is_empty() {
+                sizes.push(batch.len());
+                seqs.extend(batch);
+            }
+        }
+        for _ in 0..3 {
+            let replay = take(&transport, ask, bounded).await;
+            if !replay.is_empty() {
+                sizes.push(replay.len());
+                seqs.extend(replay);
+            }
+        }
+        (sizes, seqs)
+    }
+
+    /// One receive returns at most the cap, however many records wait and
+    /// however many the caller asks for, and the records all arrive.
+    #[tokio::test]
+    async fn a_receive_returns_no_more_than_the_poll_cap() {
+        let Some((_node, bootstrap)) = start_kafka().await else {
+            return;
+        };
+        for (topic, bounded) in [("poll-cap-recv", false), ("poll-cap-recv-limited", true)] {
+            create_topic(&bootstrap, topic).await;
+            produce(&bootstrap, topic, 0..RECORDS).await;
+
+            let (sizes, mut seqs) = drain(&bootstrap, topic, 10_000, bounded).await;
+            assert!(
+                sizes.iter().all(|&n| n <= CAP),
+                "{topic}: a batch was over the cap of {CAP}: {sizes:?}"
+            );
+            seqs.sort_unstable();
+            assert_eq!(
+                seqs,
+                (0..RECORDS).collect::<Vec<_>>(),
+                "{topic}: every record once, in {sizes:?}"
+            );
+        }
     }
 }
 
@@ -1329,7 +1469,7 @@ mod group_protocol {
     /// A classic-protocol, cooperative-sticky member of a group, polled on its
     /// own thread until it leaves -- the member a consumer that fell back to
     /// classic leaves behind in a roll.
-    struct ClassicMember {
+    pub(super) struct ClassicMember {
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
@@ -1337,7 +1477,7 @@ mod group_protocol {
     impl ClassicMember {
         /// Join `group` on `topic`, polling on a thread of its own, and return
         /// once the member holds a partition, or at once when `wait` is false.
-        async fn join(bootstrap: &str, topic: &str, group: &str, wait: bool) -> Self {
+        pub(super) async fn join(bootstrap: &str, topic: &str, group: &str, wait: bool) -> Self {
             let consumer: BaseConsumer = ClientConfig::new()
                 .set("bootstrap.servers", bootstrap)
                 .set("group.id", group)
@@ -1382,7 +1522,7 @@ mod group_protocol {
         }
 
         /// Leave the group and wait until the member has closed.
-        async fn leave(mut self) {
+        pub(super) async fn leave(mut self) {
             self.stop.store(true, Ordering::Relaxed);
             if let Some(thread) = self.thread.take() {
                 tokio::task::spawn_blocking(move || thread.join())
@@ -1683,8 +1823,10 @@ mod group_protocol {
 
     /// A send to a topic that does not exist yet backpressures: the caller
     /// keeps the record, readiness is false, and once the topic is created the
-    /// same record is delivered and the transport is ready again. The client
-    /// asks for no auto-creation, as against a broker that refuses it.
+    /// same record is delivered and the transport is ready again. A sender
+    /// that another topic delivers for stays ready, listing the missing one.
+    /// The client asks for no auto-creation, as against a broker that refuses
+    /// it.
     #[tokio::test]
     async fn a_sender_backpressures_until_its_topic_is_created() {
         use scalo::transport::{SendResult, TransportSender};
@@ -1709,6 +1851,16 @@ mod group_protocol {
         );
         assert!(!sender.is_healthy(), "not ready while the topic is missing");
 
+        let present = "present-sent-topic";
+        create_topic(&bootstrap, present).await;
+        let mixed = KafkaTransport::sender(&config).await.expect("kafka sender");
+        let delivered = mixed.send(present, record()).await;
+        assert!(matches!(delivered, SendResult::Ok), "{delivered:?}");
+        let refused = mixed.send(topic, record()).await;
+        assert!(matches!(refused, SendResult::Backpressured), "{refused:?}");
+        assert!(mixed.is_healthy(), "another topic delivers, so still ready");
+        assert_eq!(mixed.missing_destinations(), [topic]);
+
         create_topic(&bootstrap, topic).await;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -1725,6 +1877,97 @@ mod group_protocol {
             }
         }
         assert!(sender.is_healthy(), "delivered, so ready again");
+        while !matches!(mixed.send(topic, record()).await, SendResult::Ok) {
+            assert!(
+                Instant::now() < deadline,
+                "the mixed sender never delivered"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(mixed.missing_destinations(), Vec::<String>::new());
+    }
+}
+
+/// The inbound gate across a rebalance. librdkafka keeps an application pause
+/// on a partition across a revoke and a later assign, so a partition lost
+/// while the gate holds, and given back after it releases, must fetch again.
+#[cfg(all(feature = "testcontainers", feature = "governor"))]
+mod gate_rebalance {
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+
+    use scalo::transport::TransportReceiver;
+    use scalo::transport::kafka::{ConsumerProtocol, KafkaConfig, KafkaTransport};
+
+    use super::broker::{consumer_config, create_topic_with_partitions, produce_into, start_kafka};
+    use super::group_protocol::ClassicMember;
+
+    const PARTITIONS: i32 = 2;
+    const RECORDS: usize = 20;
+
+    /// The partitions of `topic` the member holds a lease on.
+    fn leased(member: &KafkaTransport, topic: &str) -> BTreeSet<i32> {
+        (0..PARTITIONS)
+            .filter(|partition| member.lease(topic, *partition).is_some())
+            .collect()
+    }
+
+    /// Receive until the member holds `count` partitions of `topic`, failing
+    /// after 60 s. Returns what it holds.
+    async fn receive_until_holding(
+        member: &KafkaTransport,
+        topic: &str,
+        count: usize,
+    ) -> BTreeSet<i32> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            member.recv(100).await.expect("recv");
+            let holding = leased(member, topic);
+            if holding.len() == count {
+                return holding;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "held {holding:?} of {topic} after 60 s, wanted {count} partitions"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partition_lost_during_a_hold_reads_again_once_given_back() {
+        let Some((_node, bootstrap)) = start_kafka().await else {
+            return;
+        };
+        let (topic, group) = ("gate-rebalance", "gate-rebalance-group");
+        create_topic_with_partitions(&bootstrap, topic, PARTITIONS).await;
+        let config = KafkaConfig {
+            consumer_protocol: ConsumerProtocol::Classic,
+            ..consumer_config(&bootstrap, topic, group)
+        }
+        .with_override("partition.assignment.strategy", "cooperative-sticky");
+        let member = KafkaTransport::new(&config).await.expect("consumer");
+        receive_until_holding(&member, topic, 2).await;
+
+        member.gate_actuator().pause();
+        let second = ClassicMember::join(&bootstrap, topic, group, false).await;
+        let kept = receive_until_holding(&member, topic, 1).await;
+        member.gate_actuator().resume();
+        second.leave().await;
+        receive_until_holding(&member, topic, 2).await;
+
+        let lost = (0..PARTITIONS)
+            .find(|partition| !kept.contains(partition))
+            .expect("one partition was lost");
+        produce_into(&bootstrap, topic, Some(lost), 0..RECORDS).await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut read = 0;
+        while read < RECORDS {
+            assert!(
+                Instant::now() < deadline,
+                "read {read} of {RECORDS} records from partition {lost} within 60 s"
+            );
+            read += member.recv(100).await.expect("recv").records.len();
+        }
     }
 }
 
@@ -2611,6 +2854,64 @@ mod deleted_topic {
             committed_total(&bootstrap, GROUP, NEXT).await,
             i64::try_from(RECORDS).expect("RECORDS fits i64"),
             "the new topic's offsets are committed"
+        );
+        transport.close().await.expect("close");
+    }
+
+    /// How long receives run with the subscribed topic gone.
+    const GONE_FOR: Duration = Duration::from_secs(30);
+
+    /// A topic named in the subscription, deleted under a live consumer and
+    /// created again: no receive fails while it is gone, and the consumer reads
+    /// what is written to it once it is back.
+    #[tokio::test]
+    async fn a_named_topic_deleted_and_recreated_never_fails_a_receive() {
+        let Some((_node, bootstrap)) = start_kafka().await else {
+            return;
+        };
+        let topic = "deleted-named";
+        create_topic_with_partitions(&bootstrap, topic, PARTITIONS).await;
+        produce(&bootstrap, topic, 0..RECORDS).await;
+
+        let config = KafkaConfig {
+            brokers: vec![bootstrap.clone()],
+            group: "deleted-named-group".to_string(),
+            topics: vec![topic.to_string()],
+            ..Default::default()
+        }
+        .with_override("topic.metadata.refresh.interval.ms", "5000");
+        let transport = KafkaTransport::receiver(&config)
+            .await
+            .expect("kafka consumer");
+        let first = read(&transport, topic, RECORDS, CONSUMED_WITHIN).await;
+        assert_eq!(
+            first.len(),
+            RECORDS,
+            "the topic is read before it is deleted"
+        );
+
+        let admin = KafkaAdmin::new(&KafkaConfig {
+            brokers: vec![bootstrap.clone()],
+            group: String::new(),
+            ..Default::default()
+        })
+        .expect("kafka admin");
+        admin.delete_topics(&[topic]).await.expect("delete topic");
+        let gone_until = Instant::now() + GONE_FOR;
+        while Instant::now() < gone_until {
+            if let Err(e) = transport.recv(100).await {
+                panic!("a receive failed with the subscribed topic deleted: {e}");
+            }
+        }
+
+        create_topic_with_partitions(&bootstrap, topic, PARTITIONS).await;
+        produce(&bootstrap, topic, 0..RECORDS).await;
+        let again = read(&transport, topic, RECORDS, CONSUMED_WITHIN).await;
+        assert_eq!(
+            again.len(),
+            RECORDS,
+            "read {} of {RECORDS} records from the recreated topic",
+            again.len()
         );
         transport.close().await.expect("close");
     }

@@ -111,6 +111,16 @@ pub trait ServiceApp: Sized {
     /// config. The default does nothing.
     fn on_config_loaded(&self, _config: &Self::Config) {}
 
+    /// The Group Policy or MDM store an administrator manages this service
+    /// through. [`run_app`] merges it into the cascade after the config files
+    /// and before env vars, and `load_config` reads it into `Self::Config` with
+    /// [`load_typed_managed`](crate::config::load_typed_managed). The default
+    /// is `None`, so nothing is read.
+    #[cfg(feature = "config")]
+    fn managed_source(&self) -> Option<crate::config::ManagedSource> {
+        None
+    }
+
     /// Does this configuration give the service work to do?
     ///
     /// The app's EMPTINESS PREDICATE, and nothing else: `load_config` still
@@ -189,6 +199,26 @@ pub trait ServiceApp: Sized {
         None
     }
 
+    /// The service's own pipeline for `bench-memory`, reading from
+    /// `bench.source` and sending to `bench.sink` until `runtime.shutdown` is
+    /// cancelled.
+    ///
+    /// `bench-memory` builds the runtime as `run` does, feeds the source the
+    /// standard load, samples the process's memory over the window, then
+    /// cancels the shutdown token and waits for the future. Build the same
+    /// stages `run_service` builds, with these two transports in place of the
+    /// configured ones. The default is `None`, and `bench-memory` then exits
+    /// non-zero.
+    #[cfg(feature = "bench-memory")]
+    fn bench_pipeline(
+        &self,
+        _config: Self::Config,
+        _runtime: super::ServiceRuntime,
+        _bench: super::BenchPipeline,
+    ) -> Option<impl std::future::Future<Output = Result<(), CliError>> + Send> {
+        None::<std::future::Ready<Result<(), CliError>>>
+    }
+
     /// Default version-check configuration for this service.
     ///
     /// The runtime overlays the `version_check` config cascade on this, so
@@ -204,22 +234,35 @@ pub trait ServiceApp: Sized {
 /// Drive the standard data-plane service lifecycle.
 ///
 /// Every command but `version` first sets up scalo's config cascade from
-/// `--config` and [`env_prefix`](ServiceApp::env_prefix), so each cascade
-/// reader (`version_check`, `scaling`, `logger` and the rest) sees the app's
-/// config however `load_config` reads it. A cascade the app set up already is
-/// kept.
+/// the file `--config` names, else the one `{PREFIX}_CONFIG` names
+/// ([`CommonArgs::config_path`]), with the prefix
+/// [`env_prefix`](ServiceApp::env_prefix). So each cascade reader
+/// (`version_check`, `scaling`, `logger` and the rest) sees the app's config
+/// however `load_config` reads it, and `load_config` is given the same path.
+/// A cascade the app set up already is kept.
 ///
 /// Handles subcommand dispatch:
 /// - `run` (default): load config -> init logger -> run service
 /// - `version`: print version info and exit
 /// - `config-check`: load config, validate, print summary
 ///
+/// The logger is flushed before it returns, on success or error.
+///
 /// # Errors
 ///
 /// Returns `CliError` if any lifecycle step fails.
 pub async fn run_app<A: ServiceApp>(app: A) -> Result<(), CliError> {
+    let result = run_command(app).await;
+    #[cfg(feature = "logger")]
+    crate::logger::flush();
+    result
+}
+
+/// [`run_app`] short of the closing logger flush.
+async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
     let command = app.command().cloned().unwrap_or(StandardCommand::Run);
     let args = app.common_args();
+    let config_file = args.config_path(app.env_prefix());
     if !matches!(command, StandardCommand::Version) {
         setup_cascade(&app)?;
     }
@@ -235,7 +278,7 @@ pub async fn run_app<A: ServiceApp>(app: A) -> Result<(), CliError> {
             // Same order as `run`: the level this command REPORTS is resolved
             // partly from config, so a logger built first would report the
             // default rather than what the cascade actually yields.
-            let config_path = args.config.as_deref();
+            let config_path = config_file.as_deref();
             let loaded = app.load_config(config_path);
             #[cfg(feature = "logger")]
             init_logger(args)?;
@@ -312,42 +355,24 @@ pub async fn run_app<A: ServiceApp>(app: A) -> Result<(), CliError> {
             }
         }
 
+        StandardCommand::BenchMemory(ref bench_args) => {
+            #[cfg(feature = "bench-memory")]
+            {
+                let result = super::bench::run(&app, bench_args, config_file.as_deref()).await;
+                crate::shutdown::flush_telemetry();
+                result
+            }
+            #[cfg(not(feature = "bench-memory"))]
+            {
+                let _ = bench_args;
+                output::print_error("bench-memory feature not enabled -- no bench available");
+                Err(CliError::Service("bench-memory feature not enabled".into()))
+            }
+        }
+
         StandardCommand::Run => {
-            let version_info = app.version_info();
-            let config_path = args.config.as_deref();
-
-            // Config loads before the logger: logger setup composes the OTLP
-            // span exporter, whose settings live in the cascade. `load_typed`
-            // holds its lines until logger setup emits them. Anything else the
-            // cascade logs while it loads has no subscriber and is lost.
-            let loaded = app.load_config(config_path);
-            #[cfg(feature = "logger")]
-            init_logger_for_service(args, app.name(), &version_info.version)?;
-            let config = loaded?;
-
-            tracing::info!(
-                service = app.name(),
-                version = version_info.version,
-                config = config_path.unwrap_or("(defaults)"),
-                "starting service"
-            );
-
-            tracing::debug!(?config, "configuration loaded");
-            app.on_config_loaded(&config);
-
-            // Build ServiceRuntime -- all common infrastructure for free
-            let runtime = super::ServiceRuntime::build(
-                app.name(),
-                app.env_prefix(),
-                &args.effective_metrics_addr(),
-                &version_info.version,
-                build_commit(&version_info),
-                #[cfg(feature = "scaling")]
-                app.scaling_components(&config),
-                #[cfg(feature = "version-check")]
-                app.version_check_defaults(),
-            )
-            .await?;
+            let config_path = config_file.as_deref();
+            let (config, runtime) = start_service(&app, config_path).await?;
 
             // Idle until configured. Evaluated HERE -- after the runtime, so
             // /livez and /readyz are already serving -- and not before, or an
@@ -360,12 +385,7 @@ pub async fn run_app<A: ServiceApp>(app: A) -> Result<(), CliError> {
             #[cfg(not(feature = "lifecycle"))]
             let result = hand_over(&app, config, runtime).await;
 
-            // Flush what is queued before the process goes away. Both calls
-            // are bounded and safe when nothing was ever wired up.
-            #[cfg(feature = "otel-metrics")]
-            crate::metrics::shutdown_otel_export();
-            #[cfg(feature = "otel-tracing")]
-            crate::otel_tracing::shutdown();
+            crate::shutdown::flush_telemetry();
 
             result
         }
@@ -376,6 +396,59 @@ pub async fn run_app<A: ServiceApp>(app: A) -> Result<(), CliError> {
             crate::top::run_top(&top_config).map_err(|e| CliError::Service(e.to_string()))
         }
     }
+}
+
+/// The termination grace the app's deployment contract gives its pod, which
+/// sets the default drain deadline, else the contract default.
+fn termination_grace<A: ServiceApp>(app: &A) -> std::time::Duration {
+    #[cfg(feature = "deployment")]
+    if let Some(contract) = app.deployment_contract() {
+        return std::time::Duration::from_secs(u64::from(contract.termination_grace_seconds));
+    }
+    #[cfg(not(feature = "deployment"))]
+    let _ = app;
+    crate::shutdown::default_termination_grace()
+}
+
+/// Load the config, start the logger, and build the runtime the way `run`
+/// does before it hands over to the app.
+pub(super) async fn start_service<A: ServiceApp>(
+    app: &A,
+    config_path: Option<&str>,
+) -> Result<(A::Config, super::ServiceRuntime), CliError> {
+    let args = app.common_args();
+    let version_info = app.version_info();
+
+    // Config loads first because the logger's OTLP span exporter reads the cascade.
+    let loaded = app.load_config(config_path);
+    #[cfg(feature = "logger")]
+    init_logger_for_service(args, app.name(), &version_info.version)?;
+    let config = loaded?;
+
+    tracing::info!(
+        service = app.name(),
+        version = version_info.version,
+        config = config_path.unwrap_or("(defaults)"),
+        "starting service"
+    );
+
+    tracing::debug!(?config, "configuration loaded");
+    app.on_config_loaded(&config);
+
+    let runtime = super::ServiceRuntime::build(
+        app.name(),
+        app.env_prefix(),
+        &args.effective_metrics_addr(),
+        &version_info.version,
+        build_commit(&version_info),
+        termination_grace(app),
+        #[cfg(feature = "scaling")]
+        app.scaling_components(&config),
+        #[cfg(feature = "version-check")]
+        app.version_check_defaults(),
+    )
+    .await?;
+    Ok((config, runtime))
 }
 
 /// Hand control to the app: install its readiness check, then let `/readyz`
@@ -466,10 +539,11 @@ fn init_logger_for_service(
     Ok(())
 }
 
-/// Set up the config cascade from `--config` and the app's env prefix.
+/// Set up the config cascade from the app's config file and env prefix.
 #[cfg(feature = "config")]
 fn setup_cascade<A: ServiceApp>(app: &A) -> Result<(), CliError> {
-    let options = app.common_args().to_config_options(app.env_prefix());
+    let mut options = app.common_args().to_config_options(app.env_prefix());
+    options.managed = app.managed_source();
     match crate::config::setup(options) {
         Ok(()) | Err(crate::config::ConfigError::AlreadyInitialised) => {}
         Err(e) => return Err(CliError::Config(e.to_string())),
@@ -500,7 +574,8 @@ const fn setup_cascade<A: ServiceApp>(_app: &A) -> Result<(), CliError> {
 /// Best-effort: a load that fails is reported on stderr, so stdout stays pure
 /// output, and the artefacts take the defaults.
 fn load_config_for_artefacts<A: ServiceApp>(app: &A) {
-    if let Err(e) = app.load_config(app.common_args().config.as_deref()) {
+    let config_file = app.common_args().config_path(app.env_prefix());
+    if let Err(e) = app.load_config(config_file.as_deref()) {
         output::print_warn(&format!(
             "config did not load, so the artefacts take the defaults rather than the config \
              cascade: {e}"
@@ -562,7 +637,10 @@ fn build_metrics_manifest<A: ServiceApp>(
 /// Pretty JSON ending in one newline, the form every artefact scalo writes
 /// takes, so `metrics-manifest` on stdout and the file `generate-artefacts`
 /// writes are the same bytes.
-fn artefact_json<T: serde::Serialize>(value: &T, what: &str) -> Result<String, CliError> {
+pub(super) fn artefact_json<T: serde::Serialize>(
+    value: &T,
+    what: &str,
+) -> Result<String, CliError> {
     serde_json::to_string_pretty(value)
         .map(ending_in_newline)
         .map_err(|e| CliError::Service(format!("{what} JSON failed: {e}")))
@@ -597,6 +675,44 @@ fn refuse_undeclared_listeners(
     )))
 }
 
+/// The app's contract with the `memory` block read from `profile_path`.
+///
+/// The profile file is the only source of the block, so a contract that sets
+/// `memory` itself is rejected, and so is a profile with no contract to go in.
+#[cfg(feature = "deployment")]
+fn with_memory_profile(
+    contract: Option<crate::deployment::DeploymentContract>,
+    profile_path: Option<&str>,
+) -> Result<Option<crate::deployment::DeploymentContract>, CliError> {
+    let Some(mut contract) = contract else {
+        return match profile_path {
+            Some(path) => Err(CliError::InvalidArgument(format!(
+                "--memory-profile {path}: the app builds no deployment contract to carry it"
+            ))),
+            None => Ok(None),
+        };
+    };
+    if contract.memory.is_some() {
+        return Err(CliError::Service(format!(
+            "{app}: the contract sets `memory` in code, so no artefacts were written -- the \
+             figures come only from a `bench-memory` profile passed as --memory-profile",
+            app = contract.app_name,
+        )));
+    }
+    if let Some(path) = profile_path {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| CliError::InvalidArgument(format!("--memory-profile {path}: {e}")))?;
+        let profile: crate::deployment::MemoryProfile =
+            serde_json::from_str(&text).map_err(|e| {
+                CliError::InvalidArgument(format!(
+                    "--memory-profile {path}: not a bench-memory profile: {e}"
+                ))
+            })?;
+        contract.memory = Some(profile);
+    }
+    Ok(Some(contract))
+}
+
 /// Generate all CI artefacts for this service.
 ///
 /// Loads the app's config once, best-effort, before the contract is built, so
@@ -614,7 +730,14 @@ fn generate_artefacts<A: ServiceApp>(
     load_config_for_artefacts(app);
 
     #[cfg(feature = "deployment")]
-    let deployment_contract = app.deployment_contract();
+    let deployment_contract =
+        with_memory_profile(app.deployment_contract(), args.memory_profile.as_deref())?;
+    #[cfg(not(feature = "deployment"))]
+    if let Some(path) = &args.memory_profile {
+        return Err(CliError::InvalidArgument(format!(
+            "--memory-profile {path}: the deployment feature is off, so there is no contract to carry it"
+        )));
+    }
     #[cfg(feature = "deployment")]
     if let Some(contract) = &deployment_contract {
         contract.validate().map_err(|e| {
@@ -769,13 +892,14 @@ mod tests {
         assert!(matches!(cmd, StandardCommand::Run));
     }
 
-    /// A service whose `load_config` reports the cascade's `probe` key, as
-    /// an app reading its config straight from `--config` would see it.
+    /// A service whose `load_config` reports the path it is given and the
+    /// cascade's `probe` key, as an app reading its config from the cascade
+    /// would see it.
     #[cfg(feature = "config")]
     struct CascadeApp {
         common: CommonArgs,
         command: StandardCommand,
-        seen: Arc<std::sync::Mutex<Vec<Option<i64>>>>,
+        seen: Arc<std::sync::Mutex<Vec<(Option<String>, Option<i64>)>>>,
     }
 
     #[cfg(feature = "config")]
@@ -797,11 +921,11 @@ mod tests {
         fn command(&self) -> Option<&StandardCommand> {
             Some(&self.command)
         }
-        fn load_config(&self, _path: Option<&str>) -> Result<(), CliError> {
-            self.seen
-                .lock()
-                .expect("lock")
-                .push(crate::config::try_get().and_then(|c| c.get_int("probe")));
+        fn load_config(&self, path: Option<&str>) -> Result<(), CliError> {
+            self.seen.lock().expect("lock").push((
+                path.map(String::from),
+                crate::config::try_get().and_then(|c| c.get_int("probe")),
+            ));
             Ok(())
         }
         fn run_service(
@@ -854,8 +978,47 @@ mod tests {
             .expect("config-check");
         assert_eq!(
             *seen.lock().expect("lock"),
-            [Some(7)],
+            [(Some(file.to_string_lossy().into_owned()), Some(7))],
             "load_config ran once and saw the cascade from --config, not the .env"
+        );
+    }
+
+    /// Without `--config`, `run_app` reads the file `{PREFIX}_CONFIG` names
+    /// into the cascade and hands `load_config` its path, and a `.env` in the
+    /// working directory does not reach it.
+    #[cfg(feature = "config")]
+    #[tokio::test]
+    async fn run_app_sets_up_the_cascade_from_the_file_its_env_var_names() {
+        if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() != Ok("process-per-test") {
+            eprintln!(
+                "skipped: sets up the process-global config cascade, changes the working \
+                 directory and sets an env var, so it runs only under cargo nextest's \
+                 process-per-test mode"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("app.yaml");
+        std::fs::write(&file, "probe: 5\n").expect("write config");
+        std::fs::write(dir.path().join(".env"), "CASCADE_APP_PROBE=9\n").expect("write .env");
+        std::env::set_current_dir(dir.path()).expect("chdir");
+        let named = file.to_string_lossy().into_owned();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        temp_env::async_with_vars(
+            [("CASCADE_APP_CONFIG", Some(named.as_str()))],
+            run_app(CascadeApp {
+                common: common(),
+                command: StandardCommand::ConfigCheck,
+                seen: Arc::clone(&seen),
+            }),
+        )
+        .await
+        .expect("config-check");
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            [(Some(named), Some(5))],
+            "the cascade and load_config both read the file CASCADE_APP_CONFIG names"
         );
     }
 
@@ -1120,16 +1283,85 @@ mod tests {
                 singleton: false,
                 service_account: crate::deployment::ServiceAccount::Own,
                 hot_paths: vec![],
+                openssl_conf: crate::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+                memory: None,
             },
         }
     }
 
     #[cfg(feature = "deployment")]
     fn generate_into(app: &ContractApp, dir: &std::path::Path) -> Result<(), CliError> {
+        generate_with_profile(app, dir, None)
+    }
+
+    #[cfg(feature = "deployment")]
+    fn generate_with_profile<A: ServiceApp>(
+        app: &A,
+        dir: &std::path::Path,
+        memory_profile: Option<&std::path::Path>,
+    ) -> Result<(), CliError> {
+        let utf8 = |path: &std::path::Path| path.to_str().expect("a UTF-8 tempdir").to_owned();
         let args = crate::cli::commands::GenerateArtefactsArgs {
-            output_dir: dir.to_str().expect("a UTF-8 tempdir").to_owned(),
+            output_dir: utf8(dir),
+            memory_profile: memory_profile.map(utf8),
         };
         generate_artefacts(app, &args)
+    }
+
+    /// A bench profile lands in the contract as `memory`. A file that is not
+    /// one, a profile that does not add up, a contract that sets `memory` in
+    /// code, and an app with no contract are each rejected before anything is
+    /// written.
+    #[cfg(feature = "deployment")]
+    #[test]
+    fn generate_artefacts_takes_memory_only_from_a_bench_profile() {
+        let push = crate::deployment::PortContract::tcp("push", 50051)
+            .when_equals("config.transport", "grpc")
+            .bound_from("grpc.listen");
+        let profile = serde_json::json!({
+            "min_bytes": 100, "avg_bytes": 200, "max_bytes": 300,
+            "load": { "records_per_second": 5000, "record_bytes": 1024, "sources": 1 },
+            "warmup_seconds": 30, "window_seconds": 120, "samples": 120,
+            "reading": "proc-status",
+        });
+        let mut falling = profile.clone();
+        falling["max_bytes"] = 150.into();
+        let cases = [
+            (profile.to_string(), false, None),
+            (falling.to_string(), false, Some("memory.avg_bytes")),
+            ("{}".to_string(), false, Some("not a bench-memory profile")),
+            (profile.to_string(), true, Some("sets `memory` in code")),
+        ];
+        for (text, set_in_code, refusal) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (out, file) = (dir.path().join("out"), dir.path().join("profile.json"));
+            std::fs::write(&file, &text).unwrap();
+            let mut app = push_gated_app(vec![push.clone()]);
+            if set_in_code {
+                app.contract.memory = Some(serde_json::from_value(profile.clone()).unwrap());
+            }
+            let result = generate_with_profile(&app, &out, Some(&file));
+            if let Some(part) = refusal {
+                let err = result.expect_err(part);
+                assert!(
+                    err.to_string().contains(part),
+                    "{part:?} missing from: {err}"
+                );
+                assert!(!out.exists(), "{part}: written before the refusal");
+            } else {
+                result.expect("a bench profile passes");
+                let json = std::fs::read_to_string(out.join("deployment-contract.json")).unwrap();
+                let written: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(written["memory"], profile);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profile.json");
+        std::fs::write(&file, profile.to_string()).unwrap();
+        let err = generate_with_profile(&BareApp { common: common() }, dir.path(), Some(&file))
+            .expect_err("no contract to carry the profile");
+        assert!(err.to_string().contains("no deployment contract"), "{err}");
     }
 
     #[cfg(feature = "deployment")]
@@ -1220,13 +1452,13 @@ mod tests {
             let (status, body) = get(&addr, "/readyz").await;
             assert_eq!(
                 (status, body.as_str()),
-                (503, r#"{"status":"not_ready"}"#),
+                (503, "{\"status\":\"not_ready\"}\n"),
                 "the app's own check is in place before run_service starts"
             );
 
             self.listeners_bound.store(true, Ordering::Release);
             let (status, body) = get(&addr, "/readyz").await;
-            assert_eq!((status, body.as_str()), (200, r#"{"status":"ready"}"#));
+            assert_eq!((status, body.as_str()), (200, "{\"status\":\"ready\"}\n"));
 
             runtime.shutdown.cancel();
             Ok(())

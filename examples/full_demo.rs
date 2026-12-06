@@ -123,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enable_process_metrics: true,
         enable_container_metrics: environment.is_container(),
         update_interval: Duration::from_secs(15),
+        idle_timeout: None,
         #[cfg(feature = "otel-metrics")]
         otel: scalo::OtelMetricsConfig::default(),
     };
@@ -185,6 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Graceful shutdown
     manager.stop_server().await?;
     tracing::info!("Metrics server stopped");
+    logger::flush();
 
     println!("\n=== Demo Complete ===");
     Ok(())

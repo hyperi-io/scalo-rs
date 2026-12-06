@@ -335,6 +335,10 @@ impl TransportBase for PullSource {
     fn name(&self) -> &'static str {
         "conformance-pull"
     }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
 }
 
 impl TransportReceiver for PullSource {
@@ -450,7 +454,7 @@ impl CommitToken for PushToken {}
 struct HeldRequest {
     remaining: usize,
     worst: DeliveryStatus,
-    deadline: Instant,
+    deadline: tokio::time::Instant,
     answer: oneshot::Sender<bool>,
 }
 
@@ -519,7 +523,7 @@ impl PushSource {
                 HeldRequest {
                     remaining: payloads.len(),
                     worst: DeliveryStatus::Delivered,
-                    deadline: Instant::now() + self.hold,
+                    deadline: tokio::time::Instant::now() + self.hold,
                     answer,
                 },
             );
@@ -575,6 +579,10 @@ impl TransportBase for PushSource {
     fn name(&self) -> &'static str {
         "conformance-push"
     }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
 }
 
 impl TransportReceiver for PushSource {
@@ -607,7 +615,7 @@ impl TransportReceiver for PushSource {
         Ok(())
     }
 
-    fn hold_deadline(&self, tokens: &[PushToken]) -> Option<Instant> {
+    fn hold_deadline(&self, tokens: &[PushToken]) -> Option<tokio::time::Instant> {
         let held = lock(&self.held);
         tokens
             .iter()
@@ -841,6 +849,10 @@ impl TransportBase for FaultSink {
 
     fn name(&self) -> &'static str {
         "conformance-sink"
+    }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
     }
 }
 

@@ -131,8 +131,8 @@ impl FieldSource for Hiding {
         self.record.lookup(path)
     }
 
-    fn cel_value(&self, name: &str) -> Option<cel::Value> {
-        self.record.cel_value(name)
+    fn json(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        self.record.json()
     }
 
     fn unassigned_target(&self, path: &FieldPath) -> Lookup<'_> {
@@ -140,14 +140,6 @@ impl FieldSource for Hiding {
             Lookup::Missing
         } else {
             self.record.lookup(path)
-        }
-    }
-
-    fn unassigned_target_cel(&self, name: &str) -> Option<cel::Value> {
-        if self.hidden.contains(&name) {
-            None
-        } else {
-            self.record.cel_value(name)
         }
     }
 }
@@ -646,4 +638,67 @@ fn outcome_iteration_follows_target_order() {
         Some("_org_id")
     );
     assert_eq!(set.target("nope"), None);
+}
+
+/// A run of `equals` rows answered through its index picks the same row as
+/// the same rows tested one by one, over raw bytes and a parsed value. A
+/// number-shaped literal matches the number as `serde_json` prints it, and a
+/// string only as written.
+#[test]
+fn an_indexed_equals_run_agrees_with_row_by_row() {
+    // (row id, literal, action)
+    let rows = [
+        ("a", "web", SetAction::value("web")),
+        ("b", "1.50", SetAction::value("one-and-a-half")),
+        ("c", "100", SetAction::value("hundred")),
+        ("d", "db", SetAction::from("absent")),
+        ("e", "db", SetAction::value("db")),
+        ("f", "true", SetAction::value("yes")),
+        ("g", "1e2", SetAction::value("exp")),
+        ("h", "-0", SetAction::value("neg-zero")),
+    ];
+    let build = |wrap: bool| {
+        let mut config = RuleSetConfig::new("t", ["_source"]);
+        for (id, literal, action) in &rows {
+            let test = MatchConfig::equals("f", *literal);
+            let test = if wrap {
+                MatchConfig::all(vec![test])
+            } else {
+                test
+            };
+            config = config.rule(RuleConfig::new(*id, "_source", action.clone()).matching(test));
+        }
+        compile(&config)
+    };
+    let (indexed, by_row) = (build(false), build(true));
+    assert_eq!(indexed.targets[0].runs.len(), 1);
+    assert!(by_row.targets[0].runs.is_empty());
+    let source = indexed.target("_source").unwrap();
+    // (record, the row id that wins)
+    let cases = [
+        (r#"{"f":"web"}"#, Some("a")),
+        (r#"{"f":1.50}"#, Some("b")),
+        (r#"{"f":1.5}"#, Some("b")),
+        (r#"{"f":"1.5"}"#, None),
+        (r#"{"f":"1.50"}"#, Some("b")),
+        (r#"{"f":100}"#, Some("c")),
+        (r#"{"f":1e2}"#, Some("g")),
+        (r#"{"f":"db"}"#, Some("e")),
+        (r#"{"f":true}"#, Some("f")),
+        (r#"{"f":-0}"#, Some("h")),
+        (r#"{"f":{"x":1}}"#, None),
+        (r#"{"g":"web"}"#, None),
+    ];
+    for (text, winner) in cases {
+        let payload = JsonPayload::new(text.as_bytes()).unwrap();
+        let value = json(text);
+        for set in [&indexed, &by_row] {
+            let from_bytes = set.evaluate(&payload);
+            let from_value = set.evaluate(&value);
+            for outcome in [&from_bytes, &from_value] {
+                let got = outcome.get(source).and_then(|a| a.rule()).map(|r| r.id());
+                assert_eq!(got, winner, "{text}");
+            }
+        }
+    }
 }

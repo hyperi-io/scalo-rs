@@ -15,8 +15,18 @@ use std::time::Duration;
 
 use super::convert::json_to_event_wrapper;
 use super::proto::vector;
+use crate::compression::{Accepts, Codec, Compression};
+use crate::tls::ClientTlsConfig;
 use crate::transport::error::{TransportError, TransportResult};
-use crate::transport::grpc::{GrpcConfig, lazy_channel};
+use crate::transport::grpc::GrpcConfig;
+use crate::transport::tonic_channel::{self, lazy_channel};
+
+/// The codecs a push to a Vector source takes: none, gzip, and zstd with the
+/// `compression` feature. tonic applies them and fixes the level.
+pub const VECTOR_ACCEPTS: Accepts =
+    Accepts::new("vector_compat.compression", tonic_channel::TONIC_CODECS)
+        .without_level()
+        .external();
 
 /// Client that sends events to a Vector source via gRPC.
 ///
@@ -34,8 +44,16 @@ use crate::transport::grpc::{GrpcConfig, lazy_channel};
 /// sent an HTTP/2 PING and closed if the PING goes unanswered for 30 s more,
 /// so a send to a peer that stops answering ends with an error and the next
 /// dials afresh.
+///
+/// Plaintext by default. [`connect_lazy_tls`](Self::connect_lazy_tls) connects
+/// over TLS with the trust and client identity the caller gives it. Pushes are
+/// gzipped, which Vector's source reads, unless
+/// [`with_compression`](Self::with_compression) says otherwise.
 pub struct VectorCompatClient {
     client: vector::vector_client::VectorClient<tonic::transport::Channel>,
+
+    /// Codec each push is sent with.
+    compression: Compression,
 
     /// Dial and health-check limit (milliseconds, 0 = none).
     send_timeout_ms: u64,
@@ -62,27 +80,80 @@ impl VectorCompatClient {
     ///
     /// # Errors
     ///
-    /// Returns error if the endpoint URI is invalid.
+    /// Returns error if the endpoint URI is invalid, or `https://`, which
+    /// [`connect_lazy_tls`](Self::connect_lazy_tls) dials.
     pub fn connect_lazy_within(endpoint: &str, send_timeout_ms: u64) -> TransportResult<Self> {
+        Self::connect_lazy_inner(endpoint, send_timeout_ms, None)
+    }
+
+    /// [`connect_lazy_within`](Self::connect_lazy_within) over TLS, with the
+    /// profile, trust, server name, client identity and key pins in `tls`,
+    /// the section every transport reads.
+    ///
+    /// The endpoint must be `https://`. Every file `tls` names is read here, so
+    /// a missing or wrong one fails the call and not the first RPC. A server
+    /// whose certificate does not verify, or that asks for a client certificate
+    /// `tls` lacks, fails each send with the handshake error.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` when the endpoint is invalid or not `https://`,
+    /// `tls` trusts no root, a certificate has no key or a key no certificate,
+    /// or a file cannot be read or is not the PEM it should be.
+    pub fn connect_lazy_tls(
+        endpoint: &str,
+        send_timeout_ms: u64,
+        tls: &ClientTlsConfig,
+    ) -> TransportResult<Self> {
+        super::tls::require_https(endpoint)?;
+        let tls = super::tls::channel_tls(endpoint, tls)?;
+        Self::connect_lazy_inner(endpoint, send_timeout_ms, Some(tls))
+    }
+
+    fn connect_lazy_inner(
+        endpoint: &str,
+        send_timeout_ms: u64,
+        tls: Option<tonic_channel::ChannelTls>,
+    ) -> TransportResult<Self> {
         // Bound the response decode size. `usize::MAX` contradicts the never-OOM
         // doctrine -- even a (trusted) Vector server response should not be able
         // to drive an unbounded allocation. 64 MiB is far above any real ack
         // response and matches the generous end of the transport size envelope.
         const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
-        let ep = tonic::transport::Channel::from_shared(endpoint.to_string())
-            .map_err(|e| TransportError::Config(format!("invalid Vector endpoint: {e}")))?;
-        let channel = lazy_channel(ep, send_timeout_ms);
+        let ep = tonic_channel::endpoint(endpoint, None, tls.is_some())
+            .map_err(|e| TransportError::Config(format!("Vector endpoint: {e}")))?;
+        let channel = lazy_channel(
+            ep,
+            send_timeout_ms,
+            crate::transport::ProxyDialer::direct(),
+            tls,
+        );
 
-        let client = vector::vector_client::VectorClient::new(channel)
-            .max_decoding_message_size(MAX_DECODE_BYTES)
-            .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+        let mut client = vector::vector_client::VectorClient::new(channel)
+            .max_decoding_message_size(MAX_DECODE_BYTES);
+        for &accepted in tonic_channel::ACCEPTED_ENCODINGS {
+            client = client.accept_compressed(accepted);
+        }
 
         Ok(Self {
             client,
+            compression: Compression::new(Codec::Gzip),
             send_timeout_ms,
         })
+    }
+
+    /// Send each push with `compression`: `none`, `gzip` (the default) or
+    /// `zstd`, with no level. The source must read the codec.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` for a codec or level [`VECTOR_ACCEPTS`] refuses.
+    pub fn with_compression(mut self, compression: Compression) -> TransportResult<Self> {
+        self.compression = VECTOR_ACCEPTS
+            .check(compression)
+            .map_err(|e| TransportError::Config(e.to_string()))?;
+        Ok(self)
     }
 
     /// Send JSON values as Vector log events.
@@ -117,8 +188,11 @@ impl VectorCompatClient {
         values: &[serde_json::Value],
     ) -> Result<(), tonic::Status> {
         let events: Vec<_> = values.iter().map(json_to_event_wrapper).collect();
-        self.client
-            .clone()
+        let mut client = self.client.clone();
+        if let Some(encoding) = tonic_channel::encoding(self.compression.codec) {
+            client = client.send_compressed(encoding);
+        }
+        client
             .push_events(vector::PushEventsRequest { events })
             .await?;
         Ok(())
@@ -194,6 +268,23 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// The client takes none, gzip, or zstd with `compression`, with no level,
+    /// and refuses the rest.
+    #[tokio::test]
+    async fn with_compression_takes_only_what_tonic_sends() {
+        let client = || VectorCompatClient::connect_lazy("http://127.0.0.1:1").unwrap();
+        assert_eq!(client().compression, Compression::new(Codec::Gzip));
+        for (compression, ok) in [
+            (Compression::NONE, true),
+            (Compression::new(Codec::Zstd), cfg!(feature = "compression")),
+            (Compression::new(Codec::Lz4), false),
+            (Compression::new(Codec::Gzip).with_level(6), false),
+        ] {
+            let built = client().with_compression(compression);
+            assert_eq!(built.is_ok(), ok, "{compression}");
+        }
+    }
+
     /// A listener that completes TCP but never speaks, holding every connection,
     /// and the number of connections it has accepted.
     async fn silent_listener() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
@@ -226,7 +317,8 @@ mod tests {
         socket
             .bind("127.0.0.1:0".parse().expect("addr"))
             .expect("bind");
-        // Backlog 0 holds one completed connection. The filler takes that slot.
+        // On Linux, backlog 0 holds one completed connection and the filler
+        // takes it. macOS reads 0 as somaxconn and resets a SYN to a full queue.
         let listener = socket.listen(0).expect("listen");
         let addr = listener.local_addr().expect("addr");
         let filler = tokio::net::TcpStream::connect(addr)
@@ -478,39 +570,34 @@ mod tests {
     /// tonic gives it.
     #[tokio::test]
     async fn a_push_that_never_reached_a_source_is_not_a_refusal() {
-        let (addr, _accepts) = silent_listener().await;
-        let client = VectorCompatClient::connect_lazy_within(&format!("https://{addr}"), 5_000)
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = VectorCompatClient::connect_lazy_within(&format!("http://{closed}"), 5_000)
             .expect("client");
         let status = tokio::time::timeout(
             Duration::from_secs(2),
             client.send_events_status(&[serde_json::json!({ "seq": 1 })]),
         )
         .await
-        .expect("the TLS refusal is immediate")
-        .expect_err("no TLS on this client");
+        .expect("the refused connect is immediate")
+        .expect_err("nothing listens");
         assert!(
             !VectorCompatClient::is_permanent_rejection(&status),
             "{status:?}"
         );
     }
 
-    /// The client carries no TLS, so tonic refuses an `https` endpoint once the
-    /// TCP connect completes, before any RPC is sent: the send fails at once.
+    /// A client with no TLS refuses an `https` endpoint when it is built,
+    /// before anything is dialled.
     #[tokio::test]
     async fn an_https_endpoint_is_refused() {
-        let (addr, _accepts) = silent_listener().await;
-        let client = VectorCompatClient::connect_lazy_within(&format!("https://{addr}"), 5_000)
-            .expect("client");
-
-        let sent = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.send_events(&[serde_json::json!({ "seq": 1 })]),
-        )
-        .await;
-
+        let built = VectorCompatClient::connect_lazy_within("https://127.0.0.1:9", 5_000);
         assert!(
-            matches!(sent, Ok(Err(TransportError::Send(_)))),
-            "got {sent:?}"
+            matches!(&built, Err(TransportError::Config(m)) if m.contains("needs TLS")),
+            "got {:?}",
+            built.err()
         );
     }
 
@@ -523,6 +610,10 @@ mod tests {
     /// running would next reach the server at 3 s, well past the 500 ms the
     /// fresh dial is given.
     #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS resets a SYN to a full accept queue, so no connect stalls"
+    )]
     async fn each_send_after_a_stalled_connect_dials_afresh() {
         let (addr, release, accepts) = stalled_connect_listener().await;
         let client = Arc::new(

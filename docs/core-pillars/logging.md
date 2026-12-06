@@ -4,12 +4,16 @@
 
 The subscriber wraps stderr in a `MaskingWriter` that redacts sensitive field
 values at the write boundary -- both `password=secret123` and
-`"password":"secret123"` come out `[REDACTED]`. Masking is on by default. Disable
+`"password":"secret123"` come out `[CREDENTIAL_FIELD_REDACTED]`. Masking is on by default. Disable
 it explicitly if you must. JSON lines are enriched with `service` /
 `version` (from `SERVICE_NAME` / `SERVICE_VERSION` or `ServiceApp`) and K8s context
 (`pod_name`, `namespace`, `node_name`) from
 [`env::runtime_context`](../../src/env.rs). Those K8s fields are absent on bare
-metal.
+metal. They are set on the line's bytes after its own members, which keep their order and spelling, and so does every value masking leaves alone.
+
+scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Control chars, C1 controls and U+2028/U+2029 are written as `\uXXXX` escapes, so no reader splits a line on them, and other text stays raw UTF-8. Both are tested against [`tests/fixtures/json_log_line_parity.json`](../../tests/fixtures/json_log_line_parity.json).
+
+One writer thread writes every line to stderr. A logging thread formats and masks its line, hands it to a queue of 16,384 lines and carries on, so a stalled stderr pipe never blocks it. When the queue is full the line is dropped and counted: `log_lines_dropped_total` with `metrics` on, and a WARN line naming the count at most every 10 seconds once the writer catches up. At process exit and before a panic message the logger waits up to 1 second for the queue to empty. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
 
 ---
 
@@ -45,6 +49,23 @@ setup(LoggerOptions {
 
 When config is loaded, `setup_default()` reads `logger.format` and `setup()` reads `logger.color` from the cascade.
 
+`logger::level_handle()` returns the handle on the running level once either has run, so a config reload or an admin endpoint can change it without a restart. `set` takes the names `LOG_LEVEL` takes and refuses anything else with the level unchanged. The `rdkafka=warn` floor and the `RUST_LOG` directives read at setup stay layered over it.
+
+```rust
+if let Some(level) = scalo::logger::level_handle() {
+    level.set("debug")?;               // level.current() is now Level::DEBUG
+}
+```
+
+`logger::setup_with_layers(opts, layers)` is `setup(opts)` with extra `tracing-subscriber` layers. The level, the `rdkafka=warn` floor and `RUST_LOG` filter only the printed output and the span export, so an extra layer sees every event at every level and `level_handle()` never changes it. Throttling and masking stay on the printed output: wrap an extra layer's writer in `MaskingWriter::new` to redact.
+
+```rust
+let warnings = event_log_layer.with_filter(LevelFilter::WARN);
+scalo::logger::setup_with_layers(LoggerOptions::default(), vec![warnings.boxed()])?;
+```
+
+Give each layer its own filter, as above. An unfiltered one makes every `tracing` call in the process build its event. With any extra layer, each call up to the most verbose level a layer wants runs every filter, because a cached callsite verdict drops the next event after an `enabled!` query ([tokio-rs/tracing#2519](https://github.com/tokio-rs/tracing/issues/2519)). `setup(opts)` keeps one level filter on the whole subscriber, which that bug can't reach.
+
 ---
 
 ## Format and colour
@@ -79,11 +100,11 @@ So text piped to a file or another process has no ANSI escapes unless one of the
 
 ## Sensitive-field masking
 
-Applied at the write boundary, so it is the catch-all regardless of how a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`: a name does when one of the [`default_sensitive_fields()`](../../src/logger/credential.rs) sits anywhere in it, case-insensitively. The name is read word by word, so separators and camelCase do not hide a field: `db_password`, `PGPASSWORD`, `x-api-key`, `api.key` and `secretAccessKey` all match. The rule over-masks, and that is accepted: `token_count`, `tokenizer`, `mapping` (on `pin`), `author` (on `auth`) and `email_count` are masked too.
+Applied at the write boundary, so it is the catch-all regardless of how a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`, grippo's `scrub::field` rule: a name does when its last words spell one of the `default_sensitive_fields()`, case-insensitively. The name is read word by word, so separators and camelCase do not hide a field: `db_password`, `x-api-key`, `api.key` and `secretAccessKey` all match. A term of six letters or more also ends a last word part-way, as in `PGPASSWORD`. A term earlier in the name does not count, so `token_count`, `tokenizer`, `mapping`, `author`, `bypass` and `session_count` stay in clear. Letters in any script count, case-folded, and a lookalike letter reads as the one it imitates, so `ПАРОЛЬ` matches `пароль` and `pаssword`, with a Cyrillic `а`, matches `password`. A field with no letter or digit can match no name: `setup` refuses it with `LoggerError::SensitiveField`, and `MaskingLayer` and `mask_sensitive_string` skip it with one warning.
 
 The default list covers passwords, tokens, API keys, secrets, keys a qualifying word makes a credential (`signing_key`, `tls_key`, `ssh_key` and the rest, where `routing_key` is not one), auth and session values, certificates, connection strings, and personal data (`ssn`, `tfn`, `medicare`, `credit_card`, `card_number`, `cvv`, `pin`, `email`, `phone`). scalo-py's logger uses the same list and the same rule, and both are checked against one corpus, `tests/fixtures/credential_masking_parity.json`.
 
-JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Every string, the message included, is then masked as text, as below.
+JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Every string, the message included, is then masked by gitleaks' secret rules and as text, as below.
 
 Extend rather than replace:
 
@@ -108,19 +129,19 @@ Text-mode lines, and every string in a JSON line, are masked for:
 - the scheme and credentials after an authorization key, or after any credential key whose value opens with an authentication scheme. See [Authorization and schemes](#authorization-and-schemes).
 - the value after `key: value` and `key=value` whose key names a credential. A quoted value runs to its closing quote, past escaped quotes. One that no unescaped quote closes, such as `"abc\"`, runs to its next quote instead, so honouring escapes never masks less than ignoring them. One with no closing quote at all is masked to the end of its line, or, for a double-quoted value after `:`, which may cross lines, to the end of the text short of a line break that ends it. A `Name(...)` value such as `Some("...")` goes whole: the name is letters, digits and `_`, parentheses nest, and a quoted string inside may hold `)`, span lines, and close at its next quote when no unescaped one follows. One that does not close within 4096 bytes is masked to the end of the text, short of a line break that ends it. An unquoted value runs on across digit groups, so `TFN: 123 456 782` goes whole. For `key::value` and Rust paths, see [Double-colon keys](#double-colon-keys).
 
-All of it writes `[REDACTED]` in place. A coloured text line holding a credential is written without its colour, since its escapes split `name=value` apart.
+All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line holding a credential is written without its colour, since its escapes split `name=value` apart.
 
 | Input | Output |
 | --- | --- |
-| `password=secret123` | `password=[REDACTED]` |
-| `{"clientSecret": "secret123"}` | `{"clientSecret": "[REDACTED]"}` |
-| `x-api-key: secret123` | `x-api-key: [REDACTED]` |
-| `Authorization: SSWS secret123` | `Authorization: [REDACTED]` |
-| `postgres://svc:p@ss/w@db/app` | `postgres://svc:[REDACTED]@db/app` |
-| `token_count=5` | `token_count=[REDACTED]` (over-masked) |
+| `password=secret123` | `password=[CREDENTIAL_FIELD_REDACTED]` |
+| `{"clientSecret": "secret123"}` | `{"clientSecret": "[CREDENTIAL_FIELD_REDACTED]"}` |
+| `x-api-key: secret123` | `x-api-key: [CREDENTIAL_FIELD_REDACTED]` |
+| `Authorization: SSWS secret123` | `Authorization: [CREDENTIAL_FIELD_REDACTED]` |
+| `postgres://svc:p@ss/w@db/app` | `postgres://svc:[CREDENTIAL_FIELD_REDACTED]@db/app` |
+| `token_count=5` | unchanged |
 | `partition_key=order_id` | unchanged |
 
-Beyond URL passwords and bearer tokens, masking reads names, not values. An email address, literal or percent-encoded (`sentinel.user%40example.com` in a URL), or an opaque provider user id such as Okta's `00u1sentinel2abc3`, is written as-is unless the name carrying it holds a field: `email=...` masks, an address inside a sentence does not. scalo-py's logger redacts email addresses by value. scalo-rs has no value scrubber.
+Beyond URL passwords and bearer tokens, masking reads names, not values. gitleaks' secret rules also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs, Australian ABN, ACN, Medicare and TFN numbers, and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
 
 ---
 
@@ -134,7 +155,7 @@ After any other credential key, a value whose first word is an authentication sc
 
 ## Double-colon keys
 
-A key may be joined to its value by `::`, so `password::abc` becomes `password::[REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. In text, a path whose first segment names a credential loses the rest: `aws_sdk_secretsmanager::client` becomes `aws_sdk_secretsmanager::[REDACTED]`. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
+A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. In text, a path whose first segment names a credential loses the rest: `aws_sdk_secretsmanager::client` becomes `aws_sdk_secretsmanager::[CREDENTIAL_FIELD_REDACTED]`. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
 
 A Hiera-style key such as `profile::db::password: x` is left in clear, while scalo-py masks it, because in text it reads exactly like a log target and scalo-rs cannot tell the two apart.
 
@@ -187,8 +208,11 @@ collapse into one.
 | --- | --- |
 | `logger::setup_default()` | Env-driven install -- `ServiceApp` calls this |
 | `logger::setup(opts)` | Explicit install |
+| `logger::setup_with_layers(opts, layers)` | `setup` with extra `Box<dyn Layer<Registry> + Send + Sync>` layers, each seeing every level. See [Setup](#setup) |
 | `LoggerOptions` | `level`, `format`, `add_source`, `enable_masking`, `sensitive_fields`, `span_events`, `throttle`, `service_name`, `service_version` |
 | `LogFormat::{Json, Text, Auto}` | Format. `Auto` resolves on `setup` |
+| `logger::flush()` | Wait up to 1 second for queued lines to reach stderr. Runs at exit and on panic by itself |
+| `logger::level_handle() -> Option<LevelHandle>` | `set(level)` and `current()` on the running level of the printed output and the span export |
 | `LoggerSettings` | `level`, `format`, `color` under the `logger` config key, read by `LoggerSettings::from_cascade()` |
 | `ThrottleConfig` | `enabled`, `burst`, `rate`, `max_signatures`, `excluded_fields` |
 | `logger::default_sensitive_fields() -> Vec<String>` | Baseline mask list -- extend, don't replace |
@@ -221,4 +245,4 @@ denies unsafe code (`#![deny(unsafe_code)]`).
 - [tracing.md](tracing.md) -- spans and `#[instrument]` feed OTel
 - [../auto-wiring.md](../auto-wiring.md) -- singleton install pattern
 - [../feature-flags.md](../feature-flags.md) -- `logger`
-- Source: [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs), [`src/logger/masking.rs`](../../src/logger/masking.rs), [`src/logger/credential.rs`](../../src/logger/credential.rs)
+- Source: [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs), [`src/logger/masking.rs`](../../src/logger/masking.rs), grippo's [`scrub`](https://docs.rs/grippo/latest/grippo/scrub/) module

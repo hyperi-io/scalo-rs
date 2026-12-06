@@ -21,30 +21,61 @@ quality:
     feature_matrix:
       warnings: blocking
     feature_matrix_tests: blocking
+    # An all-features doc warning, such as a broken intra-doc link, fails the stage.
+    rustdoc: blocking
   # Jobs of .github/workflows/scalo-service.yml, repeated so a local check predicts them.
   local_gates:
     - name: scalo-service chart tests
       command: ["charts/scalo-service/tests/run.sh"]
     - name: contract schema breaking-change check
       command: ["scripts/schema-breaking-check.sh"]
+    # The parity-corpus job of ci.yml: a shared-behaviour change moves its corpus.
+    - name: parity corpus check
+      command: ["scripts/parity_corpus_check.py"]
   ignore:
     # Not a vulnerability: the advisory marks chrono unmaintained, and deny.toml ignores it for the same reason.
     - tool: osv-scanner
       id: RUSTSEC-2026-0543
-      reason: "chrono is unmaintained, not vulnerable, and no patched release exists. The spool, tiered-sink, io, version-check, geoip-download and transport features use it directly, and cel and file-rotate depend on it too. Drop when the dependency graph no longer has chrono."
+      reason: "chrono is unmaintained, not vulnerable, and no patched release exists. cel depends on it. Drop when the dependency graph no longer has chrono."
     # renovate.json is JSON, which has no comment syntax for a line-level nosemgrep.
     - tool: semgrep
       id: package_managers.renovate.renovate-missing-minimum-release-age.renovate-missing-minimum-release-age
       reason: "renovate.json gives rdkafka and rdkafka-sys minimumReleaseAge 0 days on purpose: docs/deployment/native-deps.md records that they take each release with no cooldown. Every other packageRule sets 7 days."
+    # Pre-GA, an API change consumers migrate in lockstep ships as a patch, listed in docs/migrations.md.
+    - tool: cargo-semver-checks
+      id: "2.14.41"
+      reason: "DecodeLimits gains max_records, the syslog receiver and sender gain config fields, and the file DLQ and output take max_age_days as an Option. Consumers move in lockstep per docs/migrations.md ## 2.14.41."
+    - tool: cargo-semver-checks
+      id: "2.14.54"
+      reason: "Matching, masking and filters move onto grippo: FieldSource takes json() for its cel methods, Lookup gains Number, TopicFilters replaces passes_filters, and the filter classifier and CompiledFilter lose their tier-1 variants. Consumers move in lockstep per docs/migrations/2.14.54.md."
+    - tool: cargo-semver-checks
+      id: "2.14.67"
+      reason: "The TLS profile set is replaced (standard, cnsa2, cnsa2-strict), GrpcConfig gains allow_insecure_transport, and the OTLP metric and tracing configs gain tls. Consumers move in lockstep per docs/migrations/2.14.67.md."
+    - tool: cargo-semver-checks
+      id: "2.14.68"
+      reason: "scalo moves to grippo 0.3 and cel 0.16: expression::build_context returns cel 0.16's Context, and scalo::grippo re-exports grippo 0.3's API. Consumers move in lockstep per docs/migrations/2.14.68.md."
+    - tool: cargo-semver-checks
+      id: "2.14.69"
+      reason: "transport::kafka::producer_client_config returns TransportResult<ClientConfig>, so the Kafka OpenSSL TLS floor can refuse a client. Consumers move in lockstep per docs/migrations/2.14.69.md."
 test:
   enabled: true
   coverage: false
+  # Logs memory and stalls during the test command, so a lost runner leaves evidence (#548).
+  memory_watch:
+    enabled: true
   rust:
     # Process-per-test isolation.
     nextest: true
     # Every feature, `testcontainers` included, so the real-broker tests run on
     # the Test job's Docker-capable runner.
     features: all
+    # Windows and macOS lint every feature but Kafka's librdkafka and testcontainers' Docker.
+    windows:
+      features: &off_linux "auth,bench-memory,cli,cli-service,compression,compression-snappy,concurrency,config,config-reload,config-schema,dangerous-diagnostics,deployment,deployment-smoke,deployment-test-support,directory-config,directory-config-git,dlq,dlq-http,expression,geoip-download,governor,grippo,grippo-convert,grippo-domain,grippo-expr,grippo-framing,grippo-parse-backtracking,grippo-parse-syslog,grippo-strmatch-backtracking,grippo-json-keys,grippo-json-paths,grippo-parse-grok,grippo-record,grippo-scrub,grippo-scrub-json,grippo-decode-text,grippo-time,grippo-time-tz,grippo-ua,grippo-uri,grippo-xml,health,http,http-server,io,lifecycle,logger,logger-phone,memory,metrics,metrics-core,metrics-process,otel,otel-metrics,otel-tracing,output-file,parse,parse-stock,rules,runtime,scaling,secrets,secrets-all,secrets-aws,secrets-vault,service-metrics,shutdown,sink-stack,spool,strmatch,tiered-sink,tls,top,transport,transport-file,transport-grpc,transport-grpc-vector-compat,transport-http,transport-kafka-config,transport-memory,transport-otlp,transport-pipe,transport-proxy,transport-proxy-test-support,transport-syslog,transport-test-support,transport-trace,version-check,worker,worker-batch,worker-msgpack,worker-pool,yaml"
+      mode: clippy
+    macos:
+      features: *off_linux
+      mode: clippy
   # A release runs the full tier: every real-broker and OpenBao test and the
   # docker builds. tests/TESTING.md says which tests are which.
   full:
@@ -55,7 +86,17 @@ build:
   - native
   rust:
     features: all
-    targets: []
+    targets:
+      - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
+      - x86_64-pc-windows-msvc
+      - aarch64-apple-darwin
+    windows:
+      features: *off_linux
+    macos:
+      features: *off_linux
+    # The test compile's link stalled a free runner on memory at 3 cargo jobs (#548).
+    free_memory_per_job_gib: 6
 release:
   enabled: true
   # Named by exact directory: a glob skips library charts.

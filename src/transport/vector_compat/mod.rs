@@ -33,7 +33,10 @@ pub mod convert;
 pub mod proto;
 pub mod sink;
 pub mod source;
+mod tls;
+#[cfg(test)]
+mod tls_live;
 
 pub use convert::{event_wrapper_to_json, json_to_event_wrapper};
-pub use sink::VectorCompatClient;
+pub use sink::{VECTOR_ACCEPTS, VectorCompatClient};
 pub use source::VectorCompatService;

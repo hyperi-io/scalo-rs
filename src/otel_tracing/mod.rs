@@ -73,8 +73,10 @@ pub enum OtelTracingProtocol {
 /// OpenTelemetry tracing configuration.
 ///
 /// Resolves env-var overrides at build time:
-/// - `OTEL_EXPORTER_OTLP_ENDPOINT` overrides `endpoint`
-/// - `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` | `http/protobuf` | `http`) overrides `protocol`
+/// - `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, else `OTEL_EXPORTER_OTLP_ENDPOINT`, overrides `endpoint`
+/// - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, else `OTEL_EXPORTER_OTLP_PROTOCOL`
+///   (`grpc` | `http/protobuf` | `http/json` | `http`), overrides `protocol`. Any
+///   other value keeps the configured protocol.
 /// - `OTEL_SERVICE_NAME` overrides `service_name`
 /// - `OTEL_TRACES_SAMPLER_ARG` overrides `sample_ratio`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,8 +87,9 @@ pub struct OtelTracingConfig {
     /// Set `false`, or blank the [`endpoint`](Self::endpoint), to export
     /// nothing. Either way the `tracing` logger is untouched.
     pub enabled: bool,
-    /// OTLP endpoint, `http://localhost:4317` by default. Left at that default,
-    /// it resolves to `http://localhost:4318` when the protocol is HTTP.
+    /// OTLP endpoint, `http://localhost` by default. An `http://` endpoint
+    /// naming no port takes 4317 under gRPC and 4318 under HTTP. A named port,
+    /// or `https://` naming none (443), is used as given.
     pub endpoint: String,
     /// Wire protocol.
     pub protocol: OtelTracingProtocol,
@@ -111,13 +114,27 @@ pub struct OtelTracingConfig {
     pub batch_max_export_batch_size: usize,
     /// Per-export deadline (milliseconds).
     pub export_timeout_ms: u64,
+    /// Client TLS for an `https://` endpoint, the section every scalo client
+    /// reads. An `https://` endpoint with none takes the defaults, and one
+    /// beside an `http://` endpoint fails the exporter's build. `server_name`
+    /// is taken under `Grpc` only.
+    #[cfg(feature = "tls")]
+    pub tls: Option<crate::tls::ClientTlsConfig>,
+    /// Needs scalo's `tls` feature: without it a `tls` section fails the load,
+    /// and an `https://` endpoint fails the exporter's build.
+    #[cfg(not(feature = "tls"))]
+    #[serde(
+        skip_serializing,
+        deserialize_with = "crate::otel_tls::tls_needs_feature"
+    )]
+    pub tls: Option<std::convert::Infallible>,
 }
 
 impl Default for OtelTracingConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            endpoint: crate::otel_backoff::DEFAULT_GRPC_ENDPOINT.into(),
+            endpoint: crate::otel_endpoint::DEFAULT_ENDPOINT.into(),
             protocol: OtelTracingProtocol::Grpc,
             service_name: String::new(),
             sample_ratio: 0.05,
@@ -125,6 +142,7 @@ impl Default for OtelTracingConfig {
             batch_max_queue_size: 2_048,
             batch_max_export_batch_size: 512,
             export_timeout_ms: 10_000,
+            tls: None,
         }
     }
 }
@@ -170,23 +188,19 @@ pub enum OtelTracingError {
 
 fn resolve(config: &OtelTracingConfig) -> OtelTracingConfig {
     let mut resolved = config.clone();
-    if let Ok(v) = std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL") {
-        resolved.protocol = match v.as_str() {
-            "http/protobuf" | "http" => OtelTracingProtocol::Http,
-            _ => OtelTracingProtocol::Grpc,
-        };
+    match crate::otel_endpoint::env_protocol_is_http("TRACES") {
+        Some(true) => resolved.protocol = OtelTracingProtocol::Http,
+        Some(false) => resolved.protocol = OtelTracingProtocol::Grpc,
+        None => {}
     }
-    // Resolved after the protocol, as the default endpoint depends on it.
-    resolved.endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .unwrap_or_else(|_| {
-            crate::otel_backoff::endpoint_for_protocol(
-                &config.endpoint,
-                resolved.protocol == OtelTracingProtocol::Http,
-            )
-            .to_string()
-        })
-        .trim()
-        .to_string();
+    // Resolved after the protocol, as the port an endpoint takes depends on it.
+    let endpoint = crate::otel_endpoint::signal_env("TRACES", "ENDPOINT")
+        .unwrap_or_else(|| config.endpoint.clone());
+    resolved.endpoint = crate::otel_endpoint::endpoint_for_protocol(
+        &endpoint,
+        resolved.protocol == OtelTracingProtocol::Http,
+    )
+    .into_owned();
     if let Ok(v) = std::env::var("OTEL_SERVICE_NAME") {
         resolved.service_name = v;
     }
@@ -200,25 +214,39 @@ fn resolve(config: &OtelTracingConfig) -> OtelTracingConfig {
     resolved
 }
 
+/// The OTLP span exporter for `config`'s protocol and endpoint, on scalo's
+/// client TLS for an `https://` endpoint.
 fn build_span_exporter(
     config: &OtelTracingConfig,
 ) -> Result<opentelemetry_otlp::SpanExporter, OtelTracingError> {
     let timeout = std::time::Duration::from_millis(config.export_timeout_ms);
+    let tls_failed = |message: String| OtelTracingError::ExporterBuild {
+        protocol: config.protocol,
+        source: opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(message),
+    };
     let result = match config.protocol {
-        OtelTracingProtocol::Grpc => opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(&config.endpoint)
-            .with_timeout(timeout)
-            .build(),
-        // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
-        OtelTracingProtocol::Http => opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_endpoint(crate::otel_backoff::append_signal_path(
-                &config.endpoint,
-                "v1/traces",
-            ))
-            .with_timeout(timeout)
-            .build(),
+        OtelTracingProtocol::Grpc => {
+            let builder = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(&config.endpoint)
+                .with_timeout(timeout);
+            crate::otel_tls::on_tonic(builder, &config.endpoint, config.tls.as_ref(), timeout)
+                .map_err(tls_failed)?
+                .build()
+        }
+        OtelTracingProtocol::Http => {
+            // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
+            let builder = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(crate::otel_endpoint::append_signal_path(
+                    &config.endpoint,
+                    "v1/traces",
+                ))
+                .with_timeout(timeout);
+            crate::otel_tls::on_http(builder, &config.endpoint, config.tls.as_ref(), timeout)
+                .map_err(tls_failed)?
+                .build()
+        }
     };
     result.map_err(|source| OtelTracingError::ExporterBuild {
         protocol: config.protocol,
@@ -328,7 +356,7 @@ const SELF_TELEMETRY_TARGETS: [&str; 8] = [
 ///
 /// Matches a target exactly or as a module prefix (`hyper::client::...`),
 /// never a bare `starts_with`, which would also swallow an app's own
-/// `hyperion` target.
+/// `hyperspace` target.
 fn is_self_telemetry(target: &str) -> bool {
     SELF_TELEMETRY_TARGETS.iter().any(|crate_name| {
         target
@@ -518,12 +546,12 @@ mod tests {
     fn app_targets_that_merely_share_a_prefix_are_still_exported() {
         // A bare `starts_with` would swallow all of these.
         for target in [
-            "hyperion",
-            "hyperi_thing::worker",
+            "hyperspace",
+            "other_app::worker",
             "towerbridge",
             "h2o",
             "reqwest_middleware_of_ours",
-            "dfe_receiver::ingest",
+            "event_receiver::ingest",
         ] {
             assert!(
                 !is_self_telemetry(target),
@@ -613,6 +641,109 @@ mod tests {
                 assert_eq!(resolve(&cfg).endpoint, "http://collector:4317");
             },
         );
+    }
+
+    /// The traces variables beat the shared ones, `http/json` is HTTP, and a
+    /// protocol the exporter can't name keeps the configured one.
+    #[test]
+    fn per_signal_env_wins_and_unknown_protocol_keeps_config() {
+        let http_config = OtelTracingConfig {
+            protocol: OtelTracingProtocol::Http,
+            ..OtelTracingConfig::default()
+        };
+        for (shared, signal, protocol, signal_protocol, want_endpoint, want_protocol) in [
+            (
+                Some("http://shared:4317"),
+                Some("http://traces:4318/v1/traces"),
+                None,
+                None,
+                "http://traces:4318/v1/traces",
+                OtelTracingProtocol::Http,
+            ),
+            (
+                None,
+                None,
+                Some("grpc"),
+                Some("http/json"),
+                "http://localhost:4318",
+                OtelTracingProtocol::Http,
+            ),
+            (
+                None,
+                None,
+                Some("bogus"),
+                None,
+                "http://localhost:4318",
+                OtelTracingProtocol::Http,
+            ),
+            (
+                None,
+                None,
+                Some("grpc"),
+                None,
+                "http://localhost:4317",
+                OtelTracingProtocol::Grpc,
+            ),
+        ] {
+            temp_env::with_vars(
+                [
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", shared),
+                    ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", signal),
+                    ("OTEL_EXPORTER_OTLP_PROTOCOL", protocol),
+                    ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", signal_protocol),
+                ],
+                || {
+                    let r = resolve(&http_config);
+                    assert_eq!(r.endpoint, want_endpoint, "{protocol:?} {signal:?}");
+                    assert_eq!(
+                        r.protocol, want_protocol,
+                        "{protocol:?} {signal_protocol:?}"
+                    );
+                },
+            );
+        }
+    }
+
+    /// A span export to an `https://` collector reaches it under each protocol
+    /// when the collector's CA is trusted, and fails with nothing reaching it
+    /// when another CA is.
+    #[cfg(feature = "transport-otlp")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spans_reach_a_tls_collector_on_its_ca_alone() {
+        use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
+
+        let collector = crate::otel_tls::test_collector::TlsCollector::start().await;
+        for protocol in [OtelTracingProtocol::Grpc, OtelTracingProtocol::Http] {
+            for trusted in [true, false] {
+                let before = collector.arrived();
+                let config = OtelTracingConfig {
+                    endpoint: collector.endpoint(protocol == OtelTracingProtocol::Http),
+                    protocol,
+                    export_timeout_ms: 2_000,
+                    tls: Some(collector.tls(trusted)),
+                    ..OtelTracingConfig::default()
+                };
+                let exporter = build_span_exporter(&config).expect("the exporter builds");
+                let provider = SdkTracerProvider::builder()
+                    .with_span_processor(
+                        opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter).build(),
+                    )
+                    .build();
+                provider.tracer("tls").start("tls_probe").end();
+                // The processor exports from its own thread, as in service, so the flush waits off the runtime.
+                let flushed = tokio::task::spawn_blocking(move || {
+                    let flushed = provider.force_flush();
+                    drop(provider);
+                    flushed
+                })
+                .await
+                .expect("the flush thread");
+                let reached = collector.arrived() - before;
+                let case = format!("{protocol:?}, trusted {trusted}");
+                assert_eq!(flushed.is_ok(), trusted, "{case}: {flushed:?}");
+                assert_eq!(reached > 0, trusted, "{case}: {reached} exports arrived");
+            }
+        }
     }
 
     #[test]

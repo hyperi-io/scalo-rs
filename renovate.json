@@ -61,10 +61,10 @@
       "minimumReleaseAge": "7 days"
     },
     {
-      "description": "testcontainers-modules 0.15.0 requires testcontainers ^0.27, so testcontainers 0.28 does not resolve. Lift this once a testcontainers-modules release requires testcontainers 0.28, and move both in one pull request.",
+      "description": "system-configuration stays on the 0.7 line hyper-util's client-proxy-system takes, so a macOS build compiles one copy. Lift it when a hyper-util release requires 0.8.",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["testcontainers"],
-      "allowedVersions": "<0.28",
+      "matchPackageNames": ["system-configuration"],
+      "allowedVersions": "<0.8",
       "minimumReleaseAge": "7 days"
     },
     {
@@ -72,6 +72,13 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["cel"],
       "allowedVersions": "<0.15",
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "description": "wasmtime moves LTS to LTS: every major divisible by 12 is supported for 24 months, the rest for two. Lift the cap to <61 when 60.0.0 ships.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["wasmtime", "wasmtime-wasi"],
+      "allowedVersions": "<49",
       "minimumReleaseAge": "7 days"
     },
     {

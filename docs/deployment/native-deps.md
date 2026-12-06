@@ -50,7 +50,7 @@ as a `BaseDistro` directly, and `for_scalo_features()` resolves it, in order:
 1. `deployment.base_distro` in the config cascade, if set and recognised.
 2. The env var `DEPLOYMENT__BASE_DISTRO` - the same key's ENV-layer spelling.
 3. The base image tag, if it positively names a release.
-4. Otherwise the default (`trixie`), recorded in
+4. Otherwise the default (`resolute`), recorded in
    `unresolved_base_image` so the generated Dockerfile has a warning.
 
 Step 2 sets the release where no config file does. `generate-artefacts` loads
@@ -75,7 +75,7 @@ number counts only on the `debian` and `ubuntu` images themselves, because
 `postgres:13-bookworm` is postgres 13 on bookworm, not Debian 13. A
 digest-pinned or rolling tag (`ghcr.io/org/base@sha256:...`, `:stable`), or a
 version tag on some other image (`ghcr.io/org/base:13`), names no release and
-reaches step 4. The default base, `debian:trixie-slim@sha256:...`, keeps its
+reaches step 4. The default base, `ubuntu:26.04@sha256:...`, keeps its
 tag beside the digest, so it resolves at step 3. Pinning a digest is what the
 container standard asks for, so with a digest-only reference state the release
 alongside it:
@@ -131,6 +131,8 @@ deps.apt_repos.push(AptRepoContract {
     packages: vec!["example-runtime".into()],
 });
 ```
+
+A repo's `install_env` sets environment for the `apt-get install` of that repo's packages only, as a prefix on that one command and never as an image `ENV`. A package that refuses to install until a licence is accepted takes `install_env: {"ACCEPT_EULA": "Y"}`, and the generator gives that repo its own install line, `&& ACCEPT_EULA='Y' apt-get install -y --no-install-recommends <packages>`.
 
 The build asserts the key's OpenPGP fingerprint before it dearmors the key into the keyring, so a compromised mirror cannot substitute its own key. A rotated key fails the build: re-derive the fingerprint rather than dropping the check. Pinning makes trust-on-first-use a one-time event. It does not prove the key was legitimate to begin with.
 
@@ -262,7 +264,7 @@ drift-detection pattern.
 | `BaseDistro` | The distro release the package names target |
 | `base_distro_from_cascade()` / `resolve_base_distro(base)` | Cascade reader / full resolution |
 | `DEFAULT_BASE_DISTRO` | The assumed release when nothing answers (`trixie`) |
-| `AptRepoContract` | One custom APT repo (`key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages`) |
+| `AptRepoContract` | One custom APT repo (`key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages`, `install_env`) |
 
 ---
 

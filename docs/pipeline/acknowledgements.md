@@ -1,6 +1,6 @@
 # Acknowledgements
 
-A source's acknowledgement is what it is told once its records are safe: a Kafka offset commit, a gRPC answer. The `BatchEngine` pipeline builder releases it only once every piece built from a block is delivered, dead-lettered with the DLQ's confirmation, or dropped by policy. A failed piece withholds it, so the record is delivered again: duplicates are possible, loss is not.
+A source's acknowledgement is what it is told once its records are safe: a Kafka offset commit, a gRPC or HTTP answer. The `BatchEngine` pipeline builder releases it only once every piece built from a block is delivered, dead-lettered with the DLQ's confirmation, or dropped by policy. A failed piece withholds it, so the record is delivered again: duplicates are possible, loss is not.
 
 ```rust
 engine
@@ -24,7 +24,7 @@ Once every piece has reported, the loop calls `TransportReceiver::release` once 
 | Merged status | Source |
 | --------------- | -------- |
 | `Delivered`, `Dropped`, `Rejected` (dead-lettered, and the DLQ confirmed it) | Released: Kafka commits, a held push is answered OK |
-| `Errored` | Withheld. Kafka does not commit, so the block is read again after a restart, and the loop stops. A push source answers `UNAVAILABLE`, its sender retries, and the loop goes on |
+| `Errored` | Withheld. Kafka does not commit, so the block is read again after a restart, and the loop stops. A push source answers `UNAVAILABLE` (gRPC) or 503 (HTTP), its sender retries, and the loop goes on |
 
 A push source gives each block a hold deadline (`TransportReceiver::hold_deadline`). A block the sink is still refusing 100 ms before it is released `Errored`, so the sender is answered before its own deadline and retries, and the loop moves to the next block. A pull source has no deadline and keeps the hold-and-retry of the other run loops.
 
@@ -40,9 +40,9 @@ kafka:
     enabled: true   # the default
 ```
 
-The key sits beside the transport's own section: `AnyReceiver::from_config(key)` reads `<key>.kafka.acknowledgements` or `<key>.grpc.acknowledgements`, and a transport built from an explicit config takes it with `KafkaTransport::with_acknowledgements` or `GrpcTransport::builder(..).acknowledgements(..)`. Only those two sources hold their acknowledgement ([below](#which-sources-hold-it)). Under a memory, pipe, file or HTTP source the key has no effect, and the factory logs one WARN per backend saying so.
+The key sits beside the transport's own section: `AnyReceiver::from_config(key)` reads `<key>.kafka.acknowledgements`, `<key>.grpc.acknowledgements`, `<key>.http.acknowledgements` or `<key>.file.acknowledgements`, and a transport built from an explicit config takes it with `KafkaTransport::with_acknowledgements`, `GrpcTransport::builder(..).acknowledgements(..)`, `HttpTransport::builder(..).acknowledgements(..)` or `FileTransport::with_acknowledgements`. Only those four sources hold their acknowledgement ([below](#which-sources-hold-it)), and HTTP and file only when their section is present: without one they are off. Under a memory, pipe or syslog source the key has no effect, and the factory logs one WARN per backend saying so.
 
-- On: the loop arms the source (`AckControl::arm`) before the first `recv`. Kafka then commits each partition only up to its lowest offset not yet released, whatever order releases arrive in, and an `Errored` offset holds the commit below it. A push source answers its sender only on release, once armed. Before that it answers at enqueue, so a push that arrives between the server starting and the loop's `arm` is acknowledged with nothing to deliver it. Build a push source armed instead: `GrpcTransport::builder(..).armed(true)`, or `AnyReceiver::from_config_armed(key)` and `from_config_with_governor_armed(key, governor)`. The loop's own `arm` then changes nothing.
+- On: the loop arms the source (`AckControl::arm`) before the first `recv`. Kafka then commits each partition only up to its lowest offset not yet released, whatever order releases arrive in, and an `Errored` offset holds the commit below it. A push source answers its sender only on release, once armed. Before that it answers at enqueue, so a push that arrives between the server starting and the loop's `arm` is acknowledged with nothing to deliver it. Build a push source armed instead: `GrpcTransport::builder(..).armed(true)`, `HttpTransport::builder(..).armed(true)`, or `AnyReceiver::from_config_armed(key)` and `from_config_with_governor_armed(key, governor)`. The loop's own `arm` then changes nothing.
 - Off: the source is released at receipt, before the block is processed. A crash or a failed delivery loses what was released.
 - A source with no acknowledgement: released after the pieces, as the other run loops commit.
 
@@ -54,11 +54,12 @@ The key sits beside the transport's own section: `AnyReceiver::from_config(key)`
 | --- | --- | --- |
 | Kafka | Yes: the offset commit | Applied |
 | gRPC | Yes: the answer to a push | Applied |
-| HTTP | No. The server answers 200 once a request is queued, so a crash loses what it answered but had not delivered | No effect, one WARN |
-| File, as a source | No. It saves the highest read position released: a restart reads again what was not released, but a block released `Errored` is skipped once a later block is delivered | No effect, one WARN |
+| HTTP | Yes, when the section is present: the answer to a POST, 200 once every record of its body is released, 503 otherwise ([backends.md](../transport/backends.md#http)) | Applied. Absent, off |
+| File, as a source | Yes, when the section is present: the saved read position, moved only past lines delivered, in file order, and following a rotation on Unix ([backends.md](../transport/backends.md#file)) | Applied. Absent, the highest position released is saved |
 | Pipe, memory | No: there is no acknowledgement to hold | No effect, one WARN |
+| Syslog | No: no syslog protocol it listens on answers the sender | No effect, one WARN |
 
-A pipeline over an HTTP or file source reports `best_effort` / `source_cannot_ack`. An HTTP endpoint that must answer only once its records are delivered is an app's own listener over `Tickets` ([below](#a-hand-rolled-loop)).
+A pipeline over a file source with no section reports `best_effort` / `source_cannot_ack`. An app's own HTTP listener that must answer only once its records are delivered uses `Tickets` ([below](#a-hand-rolled-loop)).
 
 ---
 
@@ -66,7 +67,7 @@ A pipeline over an HTTP or file source reports `best_effort` / `source_cannot_ac
 
 With `BatchEngine::with_dlq(Arc<Dlq>)`, a block's dead letters -- inbound filter matches, entries `process` adds, and records the sink would refuse -- are one piece, written with `Dlq::write_confirmed`. It reports `Rejected` once a DLQ backend holds them, so the source is never released for a dead letter the DLQ does not hold. A write that fails is retried with backoff (`pipeline_retries_total{stage="dlq"}`) while the block stays held, until it lands, the hold deadline comes, or the retry window after shutdown closes. It reports `Errored` at once only when the DLQ's drain has exited. The answer covers this block's own write, so a refusal of another writer's entries never reaches it ([dlq.md](dlq.md#queue-admission-semantics)).
 
-An entry no DLQ backend can ever hold -- over a Kafka-only DLQ's `message.max.bytes` as written -- is left out of the write (`Dlq::refusal`), dropped, and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`, and its piece reports `Dropped`. No retry could land it, and holding it would pin a Kafka partition's commit for good. A disabled DLQ reports `Dropped` and counts each in `pipeline_dead_letters_dropped_total{reason}`, where `reason` is `dead_letter` for one an inbound filter or `process` produced, `rejected` for one the sink handed back.
+An entry no DLQ backend can ever hold -- over a Kafka-only DLQ's `message.max.bytes` as written -- is left out of the write (`Dlq::refusal`), dropped, and counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`, and its piece reports `Dropped`. No retry could land it, and holding it would pin a Kafka partition's commit for good. One its broker refuses for size after the write is dropped and counted the same way (`DlqError::Refused`). A disabled DLQ reports `Dropped` and counts each in `pipeline_dead_letters_dropped_total{reason}`, where `reason` is `dead_letter` for one an inbound filter or `process` produced, `rejected` for one the sink handed back.
 
 A sender names the records it would dead-letter rather than send (`TransportSender::dead_letter_reason`): Kafka names a record over `message.max.bytes` less 128 bytes of framing, gRPC one over `max_message_size` on its own, and every in-tree sender an outbound `dlq` filter match. The sender answers such a record `FilteredDlq` without writing it anywhere, and a gRPC block leaves it out and answers `FilteredDlq` for the block, so `.sender(&sender)` has the loop take them out of the block before the sink is called. Without a DLQ they go through `FilterDlqPolicy::Route` when one is set. Otherwise they are dropped, counted in `pipeline_dead_letters_dropped_total{reason}`, and the block releases `Dropped`, never `Delivered`.
 
@@ -98,7 +99,7 @@ At start the loop sets `pipeline_delivery_guarantee{guarantee, reason}` to 1:
 | `at_least_once_local` | `sink_confirms_locally` | The sink confirms a durable local write |
 | `best_effort` | `sink_cannot_confirm` | The sink's `Ok` proves nothing more, including a pipeline with neither `.sender(&sender)` nor `.sink_confirms(..)`. `.sink_confirms(..)` declares a custom sink that does |
 | `best_effort` | `acks_disabled` | `acknowledgements.enabled: false` |
-| `best_effort` | `source_cannot_ack` | Pipe, memory, file or HTTP source |
+| `best_effort` | `source_cannot_ack` | Pipe, memory or syslog source, or a file source with no section |
 | `best_effort` | `unarmed` | A push source with acknowledgements on, run by a loop that does not arm it, so it answers at enqueue |
 
 A write to a sink that cannot confirm still counts as delivered: the metric reports the weaker guarantee rather than refusing to run. The other run loops set only the `unarmed` row.
@@ -133,6 +134,16 @@ An app's own listener, such as an HTTP endpoint that must answer only once its r
 - `admit(bytes, deadline)` before queuing a request, refused past the held-byte ceiling unless nothing is held
 - `ticket.piece()` for each destination send
 - `ticket.outcome().await` for the answer
+
+A `TieredSink` takes a piece with `send_acked(&record, piece)` or `send_batch_acked(&records, piece)`, and reports it once the records are safe: `Delivered` at once on the hot path, and for a spill once a sync covers its entry on disk or the drain delivers it. A full spool or disk, a failed sync and a quarantine report `Errored`, so the source holds and delivers again. One piece covers a batch however many entries it spills into. [tiered-sink.md](tiered-sink.md#durable-acknowledgements) has the full table.
+
+```rust
+let ack = SourceAck::new(&receiver, batch.commit_tokens);
+tiered.send_batch_acked(&batch.records, ack.piece()).await?;
+ack.release().await?; // commits once the spill is synced
+```
+
+The release waits up to `sync_interval_ms` (500 ms) plus the flush. Declare the sink with `.sink_confirms(tiered.confirms_delivery())`, which reports `at_least_once_local`. An `Err` reports `Errored`, a `DeadLetter` included, so screen with `inner().dead_letter_reason` first.
 
 ---
 

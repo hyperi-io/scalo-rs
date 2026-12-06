@@ -66,6 +66,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// librdkafka's own `batch.size`, for a config that leaves it unset: the end of the cascade.
+#[cfg(feature = "dlq-kafka")]
+const LIBRDKAFKA_BATCH_SIZE: usize = 1_000_000;
+
 /// Producer profile for different use cases.
 ///
 /// A profile sets only what the sizing surface leaves alone. Batch size,
@@ -107,7 +111,11 @@ impl ProducerProfile {
 }
 
 /// The librdkafka config `KafkaProducer::new` builds a producer from.
-fn client_config(config: &KafkaConfig, profile: ProducerProfile) -> ClientConfig {
+///
+/// # Errors
+///
+/// `TransportError::Config` when [`super::producer_client_config`] refuses the client.
+fn client_config(config: &KafkaConfig, profile: ProducerProfile) -> TransportResult<ClientConfig> {
     super::producer_client_config(config, profile.settings())
 }
 
@@ -141,6 +149,9 @@ pub struct KafkaProducer {
     /// The effective `message.max.bytes`, which only the Kafka DLQ reads.
     #[cfg(feature = "dlq-kafka")]
     message_max_bytes: usize,
+    /// The effective `batch.size`, which only the Kafka DLQ reads.
+    #[cfg(feature = "dlq-kafka")]
+    batch_size: usize,
     // Metrics
     messages_sent: AtomicU64,
     bytes_sent: AtomicU64,
@@ -199,6 +210,8 @@ pub(crate) struct UndeliveredMessage {
     pub(crate) payload: Vec<u8>,
     /// No ack came in time: the message expired or was purged, rather than refused.
     pub(crate) timed_out: bool,
+    /// The broker refused the batch that carried it for its size.
+    pub(crate) too_large: bool,
 }
 
 #[cfg(feature = "dlq-kafka")]
@@ -217,6 +230,7 @@ impl Undelivered {
         let message = UndeliveredMessage {
             payload: msg.payload().unwrap_or_default().to_vec(),
             timed_out,
+            too_large: classify_send_failure(err) == SendFailure::TooLarge,
         };
         self.0
             .lock()
@@ -273,12 +287,17 @@ impl KafkaProducer {
         profile: ProducerProfile,
         context: ProducerContext,
     ) -> TransportResult<Self> {
-        let client_config = client_config(&super::checked_config(config)?, profile);
+        let client_config = client_config(&super::checked_config(config)?, profile)?;
         #[cfg(feature = "dlq-kafka")]
         let message_max_bytes = client_config
             .get("message.max.bytes")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(super::LIBRDKAFKA_MESSAGE_MAX_BYTES);
+        #[cfg(feature = "dlq-kafka")]
+        let batch_size = client_config
+            .get("batch.size")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(LIBRDKAFKA_BATCH_SIZE);
         let delivery = Arc::clone(&context.state);
         #[cfg(feature = "dlq-kafka")]
         let undelivered = context.undelivered.clone();
@@ -295,6 +314,8 @@ impl KafkaProducer {
             enqueue_degraded: DegradedLatch::default(),
             #[cfg(feature = "dlq-kafka")]
             message_max_bytes,
+            #[cfg(feature = "dlq-kafka")]
+            batch_size,
             messages_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -316,6 +337,13 @@ impl KafkaProducer {
     pub(crate) fn payload_ceiling(&self) -> usize {
         self.message_max_bytes
             .saturating_sub(super::RECORD_WIRE_OVERHEAD)
+    }
+
+    /// The effective `batch.size`. librdkafka adds nothing to a batch once its
+    /// first message passes it, so a payload larger than this travels alone.
+    #[cfg(feature = "dlq-kafka")]
+    pub(crate) fn batch_ceiling(&self) -> usize {
+        self.batch_size
     }
 
     /// Create a high-throughput producer (convenience method).
@@ -624,7 +652,7 @@ mod tests {
     #[test]
     fn every_profile_defaults_to_zstd_at_level_3() {
         for profile in PROFILES {
-            let built = client_config(&KafkaConfig::default(), profile);
+            let built = client_config(&KafkaConfig::default(), profile).unwrap();
             assert_eq!(built.get("compression.type"), Some("zstd"), "{profile}");
             assert_eq!(built.get("compression.level"), Some("3"), "{profile}");
             assert_eq!(
@@ -649,7 +677,7 @@ mod tests {
             .librdkafka_overrides
             .insert("compression.type".to_string(), "lz4".to_string());
         for profile in PROFILES {
-            let built = client_config(&config, profile);
+            let built = client_config(&config, profile).unwrap();
             assert_eq!(built.get("compression.type"), Some("lz4"), "{profile}");
             assert_eq!(built.get("compression.level"), None, "{profile}");
             assert_eq!(
@@ -670,7 +698,7 @@ mod tests {
             .librdkafka_overrides
             .insert("request.required.acks".to_string(), "0".to_string());
         for profile in PROFILES {
-            let built = client_config(&config, profile);
+            let built = client_config(&config, profile).unwrap();
             assert_eq!(built.get("acks"), None, "{profile}");
             assert_eq!(
                 super::super::librdkafka_resolves(&built, "request.required.acks"),
@@ -688,7 +716,7 @@ mod tests {
         config
             .librdkafka_overrides
             .insert("linger.ms".to_string(), "250".to_string());
-        let built = client_config(&config, ProducerProfile::HighThroughput);
+        let built = client_config(&config, ProducerProfile::HighThroughput).unwrap();
         assert_eq!(built.get("linger.ms"), Some("250"));
     }
 
@@ -831,11 +859,19 @@ mod tests {
             return;
         }
         let exe = std::env::current_exe().expect("test binary path");
-        let output = std::process::Command::new(exe)
-            .args([name, "--exact"])
-            .env(CHILD, "1")
-            .output()
-            .expect("run the test in a process of its own");
+        // Spawned under temp-env's lock, so the child never inherits another test's scoped `APP_ENV`.
+        let child = temp_env::with_vars([] as [(&str, Option<&str>); 0], || {
+            std::process::Command::new(exe)
+                .args([name, "--exact"])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("run the test in a process of its own")
+        });
+        let output = child
+            .wait_with_output()
+            .expect("the test's own process ran");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("test result: ok. 1 passed"),

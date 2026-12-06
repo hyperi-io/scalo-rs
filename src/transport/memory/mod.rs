@@ -107,11 +107,23 @@ impl MemoryTransport {
     /// fails to compile, so a misconfigured filter fails construction rather
     /// than letting every message through.
     pub fn new(config: &MemoryConfig) -> super::error::TransportResult<Self> {
+        Self::with_tiers(
+            config,
+            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+        )
+    }
+
+    /// A memory transport whose filters compile against `tiers` rather than
+    /// the cascade's gates.
+    pub(crate) fn with_tiers(
+        config: &MemoryConfig,
+        tiers: &crate::transport::filter::TransportFilterTierConfig,
+    ) -> super::error::TransportResult<Self> {
         let (sender, receiver) = mpsc::channel(config.buffer_size);
         let filter_engine = super::filter::TransportFilterEngine::new(
             &config.filters_in,
             &config.filters_out,
-            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+            tiers,
         )?;
         Ok(Self {
             sender,
@@ -147,7 +159,7 @@ impl MemoryTransport {
         }
 
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let timestamp_ms = crate::clock::epoch_millis();
 
         let msg = InternalMessage {
             key: key.map(Arc::from),
@@ -184,7 +196,7 @@ impl MemorySender<'_> {
     /// Returns error if the channel is full or closed.
     pub async fn send(&self, key: Option<&str>, payload: Vec<u8>) -> TransportResult<()> {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let timestamp_ms = crate::clock::epoch_millis();
 
         let msg = InternalMessage {
             key: key.map(Arc::from),
@@ -217,6 +229,10 @@ impl TransportBase for MemoryTransport {
 
     fn name(&self) -> &'static str {
         "memory"
+    }
+
+    fn delivery_guarantee(&self) -> super::DeliveryGuarantee {
+        super::DeliveryGuarantee::Acknowledged
     }
 }
 
@@ -254,17 +270,12 @@ impl MemoryTransport {
             return SendResult::Fatal(TransportError::Closed);
         }
 
-        // Outbound filter check
-        if self.filter_engine.has_outbound_filters() {
-            match self.filter_engine.apply_outbound(&payload) {
-                super::filter::FilterDisposition::Pass => {}
-                super::filter::FilterDisposition::Drop => return SendResult::Ok,
-                super::filter::FilterDisposition::Dlq => return SendResult::FilteredDlq,
-            }
+        if let Some(settled) = self.filter_engine.outbound_one(&payload) {
+            return settled;
         }
 
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let timestamp_ms = chrono::Utc::now().timestamp_millis();
+        let timestamp_ms = crate::clock::epoch_millis();
 
         let msg = InternalMessage {
             key: Some(Arc::from(destination)),

@@ -8,15 +8,18 @@
 
 //! Background drain task for spooled messages.
 
+use crate::spool_codec::{Decoders, QueueCell, StoreMetrics, Unreadable, written_ms};
+use crate::tiered_sink::acks::Acks;
+use crate::tiered_sink::tiered::Spill;
 use crate::tiered_sink::{CircuitBreaker, DrainStrategy};
-use crate::transport::{Record, SendResult, TransportSender};
+use crate::transport::{DeliveryStatus, Record, SendResult, TransportSender};
+use crate::yaque::{self, QueueState, Receiver, Taken};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use yaque::Receiver;
 
 /// Drainer state and rate tracking.
 pub struct Drainer {
@@ -125,40 +128,34 @@ enum DrainResult {
     /// it did not name. The batch is still spooled, and the next passes send
     /// its entries one at a time.
     Isolate(usize),
-    /// Sink is unavailable / backpressured
+    /// Sink is unavailable, backpressured, or did not answer by `send_timeout`.
+    /// The entry is still on disk, uncommitted, and is offered again on the
+    /// next pass.
     SinkUnavailable,
-    /// The send outlived `send_timeout`. The entry is still on disk,
-    /// uncommitted, and is offered again on the next pass.
-    SendTimedOut,
     /// The DLQ did not confirm the batch's dead letters. The batch is still
     /// spooled, and is offered again on the next pass.
     DeadLetterUnwritten,
     /// This many records the sink would not take were written to the DLQ, or
     /// dropped and counted when there is none, and committed.
     DeadLettered(usize),
-    /// Decompression error
-    DecompressError(String),
-    /// The spooled bytes could not be decoded back into a record (corrupt /
-    /// incompatible frame). Dropped (committed) so it cannot block the queue.
-    DecodeError(String),
+    /// An entry failed its CRC: its stored bytes are damaged. Counted and
+    /// dropped (committed) so it cannot block the queue.
+    Corrupt,
+    /// The entry at the head of the spool names a codec this build lacks, or
+    /// does not decompress or decode under its own. Nothing is committed, and
+    /// the drain holds until a build that reads it opens the spill.
+    Held(String),
+    /// A header failed its parity check, so no later entry can be found. The
+    /// spill is quarantined and a fresh one opened.
+    Damaged(String),
     /// Queue is empty
     Empty,
-    /// I/O error
-    IoError,
-    /// `guard.commit()` failed after the sink/codec returned a result
-    /// that would normally consume the entry. The entry is STILL on
-    /// disk. Counters were NOT decremented. StrictFifo must stay
-    /// gated until the next drain iteration retries.
-    CommitFailed(String),
+    /// The read failed. Nothing was taken, and the next pass tries again.
+    IoError(String),
 }
 
 /// Feed one drain outcome back into the rate controller and the breaker.
-async fn settle(
-    result: DrainResult,
-    drainer: &mut Drainer,
-    circuit: &CircuitBreaker,
-    send_timeout: Duration,
-) {
+async fn settle(result: DrainResult, drainer: &mut Drainer, circuit: &CircuitBreaker) {
     match result {
         DrainResult::Success(records) => {
             for _ in 0..records {
@@ -187,16 +184,6 @@ async fn settle(
             #[cfg(feature = "tracing")]
             tracing::debug!("Sink unavailable during drain, circuit may open");
         }
-        DrainResult::SendTimedOut => {
-            // Counts toward the breaker as the hot path's timeout does.
-            drainer.record_failure();
-            circuit.record_failure().await;
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                send_timeout = ?send_timeout,
-                "Sink send timed out during drain; record stays spooled, will retry"
-            );
-        }
         DrainResult::DeadLettered(records) => {
             #[cfg(feature = "tracing")]
             tracing::debug!(
@@ -213,42 +200,42 @@ async fn settle(
                 "The DLQ did not confirm a drained batch's dead letters; it stays spooled"
             );
         }
-        DrainResult::DecompressError(e) => {
-            #[cfg(feature = "tracing")]
-            tracing::error!(error = %e, "Failed to decompress spooled message, dropping");
-        }
-        DrainResult::DecodeError(e) => {
-            #[cfg(feature = "tracing")]
-            tracing::error!(error = %e, "Failed to decode spooled record, dropping");
-        }
-        DrainResult::Empty | DrainResult::IoError => {
-            // Nothing to do, just continue
-        }
-        DrainResult::CommitFailed(e) => {
-            // Counters intact. Entry still on disk. Treat as
-            // failure so StrictFifo stays gated until retry.
+        DrainResult::Held(_) => {
+            // The loop logs the hold once, and the entry stays spooled.
             drainer.record_failure();
-            #[cfg(feature = "tracing")]
-            tracing::error!(error = %e, "yaque commit failed; counters preserved, will retry");
         }
+        DrainResult::Damaged(e) => {
+            #[cfg(feature = "tracing")]
+            tracing::error!(error = %e, "A spilled entry's header is damaged; quarantining the spill");
+            #[cfg(not(feature = "tracing"))]
+            let _ = e;
+        }
+        DrainResult::Corrupt | DrainResult::Empty | DrainResult::IoError(_) => {}
     }
 }
 
-/// Take one entry of `bytes` off the spool counters, stopping at
-/// zero: a count already short of what is on disk must not wrap to
-/// `u64::MAX`, which keeps StrictFifo's hot path shut and refuses every spill.
-pub(crate) fn release(count: &AtomicU64, total: &AtomicU64, bytes: u64) {
-    release_many(count, total, 1, bytes);
-}
-
-/// [`release`] for `entries` committed together, holding `bytes` between them.
-fn release_many(count: &AtomicU64, total: &AtomicU64, entries: u64, bytes: u64) {
+/// Take `records` holding `bytes` off the spool counters, stopping at zero: a
+/// count already short of what is on disk must not wrap to `u64::MAX`, which
+/// keeps StrictFifo's hot path shut and refuses every spill.
+pub(crate) fn release_many(count: &AtomicU64, total: &AtomicU64, records: u64, bytes: u64) {
     let _ = count.try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |n| {
-        Some(n.saturating_sub(entries))
+        Some(n.saturating_sub(records))
     });
     let _ = total.try_update(AtomicOrdering::Relaxed, AtomicOrdering::Relaxed, |n| {
         Some(n.saturating_sub(bytes))
     });
+    refresh_gauges(count, total);
+}
+
+/// Sets the spool's record and byte gauges from its counters.
+fn refresh_gauges(count: &AtomicU64, total: &AtomicU64) {
+    #[cfg(feature = "metrics")]
+    {
+        ::metrics::gauge!("spool_messages").set(count.load(AtomicOrdering::Relaxed) as f64);
+        ::metrics::gauge!("spool_bytes").set(total.load(AtomicOrdering::Relaxed) as f64);
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = (count, total);
 }
 
 /// The `service` field of the dead letters the tiered sink writes.
@@ -262,6 +249,20 @@ pub(crate) struct Undeliverable {
     pub(crate) label: &'static str,
     /// The DLQ entry's reason.
     pub(crate) reason: String,
+}
+
+/// What [`DeadLetters::write`] does with an entry the DLQ answers
+/// `DlqError::Refused` for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnRefusal {
+    /// Drop and count it: the sink will never take it, and no DLQ backend can.
+    Drop,
+    /// Leave the write unconfirmed, so the caller keeps a record the sink can still take.
+    #[cfg_attr(
+        not(feature = "dlq"),
+        allow(dead_code, reason = "only `when_full: dlq` keeps a refused record")
+    )]
+    Keep,
 }
 
 /// Where the tiered sink writes the records it cannot deliver: the DLQ set
@@ -283,6 +284,18 @@ impl DeadLetters {
         self.dlq.read().clone()
     }
 
+    /// What a written dead letter reports for its source: `Rejected` when an
+    /// enabled DLQ holds it, `Dropped` when there is none and it was dropped.
+    pub(crate) fn status(&self) -> DeliveryStatus {
+        #[cfg(feature = "dlq")]
+        if self.dlq().is_some_and(|dlq| dlq.is_enabled()) {
+            return DeliveryStatus::Rejected;
+        }
+        #[cfg(not(feature = "dlq"))]
+        let _ = self;
+        DeliveryStatus::Dropped
+    }
+
     /// Whether writing `dead` would store it: a DLQ is set, enabled, and has a
     /// backend that can hold it. [`write`](Self::write) drops it otherwise.
     #[cfg(feature = "dlq")]
@@ -293,14 +306,21 @@ impl DeadLetters {
 
     /// Write `dead` to the DLQ and wait up to `wait` for it to confirm, or
     /// drop and count them when there is no DLQ. `false` when the DLQ did not
-    /// confirm, so the caller keeps the records.
-    pub(crate) async fn write(&self, dead: Vec<Undeliverable>, wait: Duration) -> bool {
+    /// confirm, so the caller keeps the records. A `DlqError::Refused` answer
+    /// confirms the write under [`OnRefusal::Drop`], dropping and counting the
+    /// entries it names, and leaves it unconfirmed under [`OnRefusal::Keep`].
+    pub(crate) async fn write(
+        &self,
+        dead: Vec<Undeliverable>,
+        wait: Duration,
+        on_refusal: OnRefusal,
+    ) -> bool {
         #[cfg(feature = "dlq")]
         if let Some(dlq) = self.dlq() {
-            return write_to(&dlq, dead, wait).await;
+            return write_to(&dlq, dead, wait, on_refusal).await;
         }
         #[cfg(not(feature = "dlq"))]
-        let _ = wait;
+        let _ = (wait, on_refusal);
         for Undeliverable {
             record,
             label,
@@ -337,7 +357,12 @@ fn dlq_entry(dlq: &crate::dlq::Dlq, dead: &Undeliverable) -> crate::dlq::DlqEntr
 
 /// The DLQ half of [`DeadLetters::write`].
 #[cfg(feature = "dlq")]
-async fn write_to(dlq: &crate::dlq::Dlq, dead: Vec<Undeliverable>, wait: Duration) -> bool {
+async fn write_to(
+    dlq: &crate::dlq::Dlq,
+    dead: Vec<Undeliverable>,
+    wait: Duration,
+    on_refusal: OnRefusal,
+) -> bool {
     let mut labels = Vec::with_capacity(dead.len());
     let mut entries = Vec::with_capacity(dead.len());
     for d in dead {
@@ -359,11 +384,35 @@ async fn write_to(dlq: &crate::dlq::Dlq, dead: Vec<Undeliverable>, wait: Duratio
     if entries.is_empty() {
         return true;
     }
-    match timeout(wait, dlq.write_confirmed(entries)).await {
+    // `Refused` names entries by the bytes written, so keep those to match against.
+    let written = match on_refusal {
+        OnRefusal::Drop => entries.clone(),
+        OnRefusal::Keep => Vec::new(),
+    };
+    match tokio::time::timeout(wait, dlq.write_confirmed(entries)).await {
         Ok(Ok(())) => {
             for label in labels {
                 count_dead_letter(label, "dlq");
             }
+            true
+        }
+        Ok(Err(crate::dlq::DlqError::Refused(refused))) if on_refusal == OnRefusal::Drop => {
+            let mut dropped = 0_usize;
+            for (label, entry) in labels.into_iter().zip(&written) {
+                if refused.contains(entry) {
+                    count_dead_letter(label, "dropped");
+                    dropped += 1;
+                } else {
+                    count_dead_letter(label, "dlq");
+                }
+            }
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                dropped,
+                "The DLQ's broker refused a dead letter for its size; it is dropped"
+            );
+            #[cfg(not(feature = "tracing"))]
+            let _ = dropped;
             true
         }
         Ok(Err(e)) => {
@@ -400,182 +449,493 @@ pub(crate) struct DrainBatch {
     pub(crate) max_bytes: u64,
 }
 
-/// How many leading entries of `sizes` fit `max_bytes`, never fewer than one.
-fn fitting(sizes: &[u64], max_bytes: u64) -> usize {
-    let mut total = 0_u64;
-    let fit = sizes
-        .iter()
-        .take_while(|&&size| {
-            total = total.saturating_add(size);
-            total <= max_bytes
-        })
-        .count();
-    fit.max(1)
-}
-
-/// One spooled entry, decoded for the sink, or why it could not be.
-enum Entry {
-    Record(Record),
-    Unreadable(DrainResult),
-}
-
-/// Unframe, decompress and decode one spooled entry.
-fn decode_entry(raw: Vec<u8>, crc: bool, codec: crate::tiered_sink::CompressionCodec) -> Entry {
-    // Verify+strip the CRC header (when enabled), then decompress. Either
-    // failing means the spilled bytes are unreadable, so the entry is dropped,
-    // never replayed downstream.
-    let data = match crate::spool_codec::unframe(crc, raw)
-        .map_err(|c| c.0)
-        .and_then(|c| codec.decompress(&c).map_err(|e| e.to_string()))
-    {
-        Ok(data) => data,
-        Err(e) => return Entry::Unreadable(DrainResult::DecompressError(e)),
+/// Unframe one spooled entry, decompress it into `scratch` under its own
+/// codec, and decode its records: each framed by a 4-byte little-endian
+/// length, or one bare record in an entry of the format before. Over
+/// `previous_cap` decoded bytes, an entry of the format before is damaged.
+fn decode_entry(
+    raw: &[u8],
+    decoders: &mut Decoders,
+    scratch: &mut Vec<u8>,
+    previous_cap: usize,
+) -> Result<Vec<Record>, Unreadable> {
+    let entry = crate::spool_codec::unframe(raw).map_err(Unreadable::Damaged)?;
+    decoders.decode_into(&entry, scratch, previous_cap)?;
+    let unreadable = |e: crate::transport::RecordCodecError| Unreadable::Codec(e.to_string());
+    let Some(counted) = entry.counted else {
+        return Ok(vec![Record::decode(scratch).map_err(unreadable)?]);
     };
-    match Record::decode(&data) {
-        Ok(record) => Entry::Record(record),
-        Err(e) => Entry::Unreadable(DrainResult::DecodeError(e.to_string())),
+    let mut records = Vec::with_capacity(usize::try_from(counted.records).unwrap_or(0).min(4096));
+    let mut rest = scratch.as_slice();
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let len = usize::try_from(u32::from_le_bytes(*len)).unwrap_or(usize::MAX);
+        let Some((record, after)) = after.split_at_checked(len) else {
+            return Err(Unreadable::Codec(format!(
+                "a record of {len} bytes runs past its entry's end"
+            )));
+        };
+        records.push(Record::decode(record).map_err(unreadable)?);
+        rest = after;
+    }
+    if !rest.is_empty() || records.len() != usize::try_from(counted.records).unwrap_or(0) {
+        return Err(Unreadable::Codec(format!(
+            "the entry holds {} records and {} stray bytes, not the {} its prefix names",
+            records.len(),
+            rest.len(),
+            counted.records
+        )));
+    }
+    Ok(records)
+}
+
+/// Frames `encoded` records as one entry's body: each record's 4-byte
+/// little-endian length, then the record.
+pub(crate) fn frame(encoded: &[u8], body: &mut Vec<u8>) {
+    body.extend_from_slice(
+        &u32::try_from(encoded.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(encoded);
+}
+
+/// The spill the drain reads from, and what it touches when the queue changes.
+pub(crate) struct DrainQueue {
+    pub(crate) spill: Arc<Mutex<Spill>>,
+    /// `None` while a quarantine swaps in a fresh queue, or after it failed.
+    pub(crate) receiver: Arc<parking_lot::Mutex<Option<Receiver>>>,
+    pub(crate) cell: QueueCell,
+    pub(crate) path: PathBuf,
+    pub(crate) options: yaque::Options,
+    pub(crate) metrics: Arc<StoreMetrics>,
+    #[cfg(feature = "memory")]
+    pub(crate) memory: Arc<std::sync::OnceLock<Arc<crate::memory::MemoryGuard>>>,
+    /// Pieces waiting on spilled entries: a commit reports those it passes.
+    pub(crate) acks: Arc<Acks>,
+    /// The most an entry of the format before may decode to.
+    pub(crate) previous_cap: usize,
+}
+
+/// The spool's entry and byte counters, shared with the sink.
+pub(crate) struct Counters {
+    pub(crate) count: Arc<AtomicU64>,
+    pub(crate) bytes: Arc<AtomicU64>,
+    /// Wakes the sends a full spool blocks once a pass frees room.
+    pub(crate) progress: Arc<tokio::sync::Notify>,
+    /// When the entry at the spool's front was written, 0 for none.
+    pub(crate) oldest_ms: Arc<AtomicU64>,
+}
+
+impl Counters {
+    /// Sets the front's write time after a pass, 0 when the pass left none.
+    /// A spill that lands while the pass looked counts from now.
+    fn front(&self, written_ms: u64) {
+        self.oldest_ms.store(written_ms, AtomicOrdering::Release);
+        if written_ms == 0 && self.count.load(AtomicOrdering::Acquire) > 0 {
+            let _ = self.oldest_ms.compare_exchange(
+                0,
+                crate::spool_codec::now_ms(),
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+            );
+        }
     }
 }
 
-/// Take up to `cap` entries within `batch.max_bytes`, send the readable ones in
-/// one `send_batch` under `send_timeout`, and commit every entry only when the
-/// sink takes them. Any other answer rolls the whole batch back.
+/// The drain's health, shared with the sink's health check.
+pub(crate) struct Flags {
+    /// Set while the drain holds at an entry its codec cannot read.
+    pub(crate) held: Arc<AtomicBool>,
+    /// Set while the spool counts records the drain does not find.
+    pub(crate) stalled: Arc<AtomicBool>,
+}
+
+impl DrainQueue {
+    fn guard(&self) -> Option<Arc<yaque::MemoryGuard>> {
+        #[cfg(feature = "memory")]
+        return self.memory.get().cloned();
+        #[cfg(not(feature = "memory"))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    /// Reads up to `cap` entries within `max_bytes` on the blocking pool.
+    async fn read(&self, cap: usize, max_bytes: u64) -> std::io::Result<Taken> {
+        let receiver = Arc::clone(&self.receiver);
+        let guard = self.guard();
+        let (taken, reserved) = tokio::task::spawn_blocking(move || {
+            let mut receiver = receiver.lock();
+            let Some(receiver) = receiver.as_mut() else {
+                return Ok((Taken::default(), 0));
+            };
+            let taken = receiver.read(cap, max_bytes, guard.as_deref())?;
+            Ok::<_, std::io::Error>((taken, receiver.reserved_bytes()))
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        self.metrics.reserved(reserved, taken.held_back);
+        Ok(taken)
+    }
+
+    /// Commits the `settled` entries, the first of those read, and returns the
+    /// rest, on the blocking pool: a commit can delete segments and save the
+    /// position. Reports the pieces waiting on the settled entries with each
+    /// entry's status. Returns when the entry left at the front was written,
+    /// 0 for none.
+    async fn commit(&self, settled: &[(QueueState, DeliveryStatus)]) -> u64 {
+        let entries = settled.len();
+        let receiver = Arc::clone(&self.receiver);
+        let guard = self.guard();
+        let committed = tokio::task::spawn_blocking(move || {
+            receiver.lock().as_mut().map(|receiver| {
+                let kept = receiver.taken().get(entries).map(|raw| written_ms(raw));
+                receiver.commit(entries, guard.as_deref());
+                let front = kept.unwrap_or_else(|| front_written_ms(receiver));
+                (receiver.disk_bytes(), front)
+            })
+        })
+        .await;
+        self.metrics.reserved(0, false);
+        match committed {
+            Ok(Some((disk, front))) => {
+                self.acks.report_drained(settled);
+                self.metrics.disk(disk);
+                front
+            }
+            _ => 0,
+        }
+    }
+
+    /// Ends a drained segment so its file goes, once the spool is empty.
+    async fn release_drained(&self) {
+        let Some(position) = self.receiver.lock().as_ref().map(Receiver::position) else {
+            return;
+        };
+        let spill = Arc::clone(&self.spill);
+        let receiver = Arc::clone(&self.receiver);
+        let released = tokio::task::spawn_blocking(move || {
+            let released = match spill.blocking_lock().sender.as_mut() {
+                Some(sender) => sender.release_drained(position)?,
+                None => false,
+            };
+            match receiver.lock().as_mut() {
+                Some(receiver) if released => {
+                    receiver.sweep()?;
+                    Ok(Some(receiver.disk_bytes()))
+                }
+                _ => Ok(None),
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|released: std::io::Result<Option<u64>>| released);
+        match released {
+            Ok(Some(disk)) => self.metrics.disk(disk),
+            Ok(None) => {}
+            Err(e) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(error = %e, "cannot release the spill's drained segment");
+                let _ = e;
+            }
+        }
+    }
+
+    /// Moves a spill whose header is damaged aside and opens a fresh one in
+    /// its place. Every record from the damaged header on is set aside with it.
+    async fn quarantine(&self, reason: String, counters: &Counters) {
+        let spill = Arc::clone(&self.spill);
+        let receiver = Arc::clone(&self.receiver);
+        let cell = Arc::clone(&self.cell);
+        let path = self.path.clone();
+        let options = self.options;
+        let acks = Arc::clone(&self.acks);
+        let reopened = tokio::task::spawn_blocking(move || {
+            let mut spill = spill.blocking_lock();
+            let mut receiver = receiver.lock();
+            // The halves hold the queue's locks, so they close before the fresh queue opens.
+            spill.sender = None;
+            *receiver = None;
+            *cell.lock() = None;
+            let quarantined = crate::spool_codec::quarantine_damaged(&path, &reason, options);
+            // Their entries went aside with the queue, so their sources deliver again.
+            acks.fail_all();
+            let (sender, fresh) = quarantined.map_err(|e| e.to_string())?;
+            *cell.lock() = Some(sender.shared());
+            spill.sender = Some(sender);
+            *receiver = Some(fresh);
+            Ok::<_, String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|reopened| reopened);
+        counters.count.store(0, AtomicOrdering::Relaxed);
+        counters.bytes.store(0, AtomicOrdering::Relaxed);
+        counters.oldest_ms.store(0, AtomicOrdering::Release);
+        refresh_gauges(&counters.count, &counters.bytes);
+        if let Err(e) = reopened {
+            #[cfg(feature = "tracing")]
+            tracing::error!(error = %e, "cannot reopen the spill after quarantining it; spills fail until a restart");
+            let _ = e;
+        }
+    }
+}
+
+/// Take up to `cap` records' worth of entries within `batch.max_bytes`, send
+/// the readable records in one `send_batch` under `send_timeout`, and commit
+/// every entry only when the sink takes them. Any other answer returns the
+/// whole batch to the queue. With a `cursor`, take the head entry and send
+/// only its next record, committing the entry after its last.
 #[allow(clippy::too_many_arguments)]
 async fn drain_once<S: TransportSender>(
     sink: &S,
-    receiver: &mut Receiver,
+    queue: &DrainQueue,
     cap: usize,
     batch: DrainBatch,
-    codec: crate::tiered_sink::CompressionCodec,
-    crc: bool,
+    decoders: &mut Decoders,
+    scratch: &mut Vec<u8>,
     send_timeout: Duration,
-    spool_count: &AtomicU64,
-    spool_bytes: &AtomicU64,
+    counters: &Counters,
     dead_letters: &DeadLetters,
-) -> Vec<DrainResult> {
-    let first = match receiver.try_recv_batch_up_to(cap) {
-        Ok(guard) => guard,
-        Err(yaque::TryRecvError::QueueEmpty) => return vec![DrainResult::Empty],
-        Err(yaque::TryRecvError::Io(e)) => {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(error = %e, "I/O error reading from spool");
-            #[cfg(not(feature = "tracing"))]
-            let _ = e;
-            return vec![DrainResult::IoError];
+    cursor: Option<&mut Cursor>,
+) -> (Vec<DrainResult>, usize) {
+    let taken = match queue.read(cap, batch.max_bytes).await {
+        Ok(taken) if taken.entries == 0 => return (vec![DrainResult::Empty], 0),
+        Ok(taken) => taken.entries,
+        Err(e) if crate::spool_codec::is_damaged_header(&e) => {
+            return (vec![DrainResult::Damaged(e.to_string())], 0);
         }
+        Err(e) => return (vec![DrainResult::IoError(e.to_string())], 0),
     };
-    let sizes: Vec<u64> = first.iter().map(|e| e.len() as u64).collect();
-    let take = fitting(&sizes, batch.max_bytes);
-    let stored: u64 = sizes.iter().take(take).sum();
-    // yaque commits a guard whole, so a batch over the byte cap is rolled
-    // back (on drop) and only what fits is taken again.
-    let guard = if take == first.len() {
-        first
-    } else {
-        drop(first);
-        match receiver.try_recv_batch_up_to(take) {
-            Ok(guard) => guard,
-            Err(yaque::TryRecvError::QueueEmpty) => return vec![DrainResult::Empty],
-            Err(yaque::TryRecvError::Io(_)) => return vec![DrainResult::IoError],
+    let (outcome, settled) = deliver(
+        sink,
+        queue,
+        taken,
+        decoders,
+        scratch,
+        send_timeout,
+        counters,
+        dead_letters,
+        cursor,
+    )
+    .await;
+    counters.front(queue.commit(&settled).await);
+    (outcome, settled.len())
+}
+
+/// Where the drain is in the head entry while it sends records one at a
+/// time: the records already settled, and the worst outcome among them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cursor {
+    at: usize,
+    worst: DeliveryStatus,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            worst: DeliveryStatus::Delivered,
         }
-    };
-    let taken = guard.len();
-    let mut records = Vec::with_capacity(taken);
+    }
+}
+
+/// Decode, send and dead-letter the `taken` entries the receiver holds.
+/// Returns the outcome and the entries to commit, each with where it ends and
+/// its status for the pieces waiting on it, the rest going back to the queue.
+/// With a `cursor`, only the head entry's next record goes, and the entry
+/// commits once the cursor passes its last.
+#[allow(clippy::too_many_arguments)]
+async fn deliver<S: TransportSender>(
+    sink: &S,
+    queue: &DrainQueue,
+    taken: usize,
+    decoders: &mut Decoders,
+    scratch: &mut Vec<u8>,
+    send_timeout: Duration,
+    counters: &Counters,
+    dead_letters: &DeadLetters,
+    cursor: Option<&mut Cursor>,
+) -> (Vec<DrainResult>, Vec<(QueueState, DeliveryStatus)>) {
+    // Each record read, with the index of the entry it came from.
+    let mut read_back: Vec<(Record, usize)> = Vec::with_capacity(taken);
     let mut unreadable = Vec::new();
+    let mut wrong_codec = None;
+    // Each entry's end and status, worst of its records.
+    let mut settled: Vec<(QueueState, DeliveryStatus)> = Vec::with_capacity(taken);
+    // What the entries take on disk, each 4-byte header included, and the
+    // records they count for in the spool.
+    let (mut stored, mut held) = (0_u64, 0_u64);
+    let mut head_records = 0;
+    {
+        let receiver = queue.receiver.lock();
+        let Some(receiver) = receiver.as_ref() else {
+            return (vec![DrainResult::Empty], Vec::new());
+        };
+        for (index, (raw, end)) in receiver.taken().iter().zip(receiver.ends()).enumerate() {
+            let status = match decode_entry(raw, decoders, scratch, queue.previous_cap) {
+                Ok(records) => {
+                    if index == 0 {
+                        head_records = records.len();
+                    }
+                    read_back.extend(records.into_iter().map(|record| (record, index)));
+                    DeliveryStatus::Delivered
+                }
+                // Dropped as damaged: its source delivers it again.
+                Err(Unreadable::Damaged(e)) => {
+                    queue.metrics.damaged(&e);
+                    unreadable.push(DrainResult::Corrupt);
+                    DeliveryStatus::Errored
+                }
+                Err(Unreadable::Codec(e)) => {
+                    wrong_codec = Some((index, e));
+                    break;
+                }
+            };
+            settled.push((*end, status));
+            stored += 4 + raw.len() as u64;
+            held += crate::spool_codec::shape(raw).records;
+        }
+    }
+    // Only the entries before one the codec cannot read are taken. The rest
+    // stay spooled in order.
+    let take = match wrong_codec {
+        None => taken,
+        Some((0, error)) => return (vec![DrainResult::Held(error)], Vec::new()),
+        Some((index, _)) => index,
+    };
+    if let Some(cursor) = cursor.as_deref() {
+        read_back = read_back.into_iter().skip(cursor.at).take(1).collect();
+    }
+    let mut records = Vec::with_capacity(read_back.len());
+    let mut owners = Vec::with_capacity(read_back.len());
     let mut dead = Vec::new();
-    for raw in guard.iter() {
-        match decode_entry(raw.clone(), crc, codec) {
-            Entry::Record(record) => match sink.dead_letter_reason(&record) {
-                None => records.push(record),
-                Some(reason) => dead.push(Undeliverable {
+    let mut dead_owners = Vec::new();
+    for (record, owner) in read_back {
+        match sink.dead_letter_reason(&record) {
+            None => {
+                records.push(record);
+                owners.push(owner);
+            }
+            Some(reason) => {
+                dead.push(Undeliverable {
                     label: reason.as_str(),
                     reason: reason.to_string(),
                     record,
-                }),
-            },
-            Entry::Unreadable(why) => unreadable.push(why),
+                });
+                dead_owners.push(owner);
+            }
         }
     }
 
     let sent = if records.is_empty() {
         None
     } else {
-        Some(timeout(send_timeout, sink.send_batch(&records)).await)
+        let deadline = tokio::time::Instant::now() + send_timeout;
+        Some(sink.send_batch_by(&records, deadline).await)
     };
     let delivered = match sent {
         // Only unreadable entries and dead letters: nothing to send.
         None => 0,
-        Some(Ok(SendResult::Ok)) => records.len(),
-        // Backpressure, a timeout (the batch may or may not have reached the
-        // sink) and a closed or misconfigured sink keep the whole batch spooled
-        // (at-least-once).
-        Some(Ok(SendResult::Backpressured)) => return vec![DrainResult::SinkUnavailable],
-        Some(Err(_elapsed)) => return vec![DrainResult::SendTimedOut],
-        Some(Ok(SendResult::Fatal(e))) if e.is_fatal() => {
-            return vec![DrainResult::SinkUnavailable];
+        Some(SendResult::Ok) => records.len(),
+        // Backpressure, a named wait, an elapsed deadline (the batch may or
+        // may not have reached the sink) and a closed or misconfigured sink
+        // keep the whole batch spooled (at-least-once).
+        Some(SendResult::Backpressured | SendResult::RetryAfter(_)) => {
+            return (vec![DrainResult::SinkUnavailable], Vec::new());
+        }
+        Some(SendResult::Fatal(e)) if e.is_fatal() => {
+            return (vec![DrainResult::SinkUnavailable], Vec::new());
         }
         // A refusal or dead letter in a batch cannot say which record: keep
         // them all and send them one at a time until that one is past.
-        Some(Ok(SendResult::Fatal(_) | SendResult::FilteredDlq)) if records.len() > 1 => {
-            return vec![DrainResult::Isolate(taken)];
+        Some(SendResult::Fatal(_) | SendResult::Reject(_) | SendResult::FilteredDlq)
+            if records.len() > 1 =>
+        {
+            return (vec![DrainResult::Isolate(take)], Vec::new());
         }
         // On its own, the refused record is its own fault: dead-letter it.
-        Some(Ok(SendResult::Fatal(e))) => {
+        Some(SendResult::Fatal(e) | SendResult::Reject(e)) => {
             dead.extend(records.drain(..).map(|record| Undeliverable {
                 label: crate::transport::DEAD_LETTER_REJECTED,
                 reason: e.to_string(),
                 record,
             }));
+            dead_owners.append(&mut owners);
             0
         }
-        Some(Ok(SendResult::FilteredDlq)) => {
+        Some(SendResult::FilteredDlq) => {
             dead.extend(records.drain(..).map(|record| Undeliverable {
                 label: crate::transport::DEAD_LETTER_REJECTED,
                 reason: crate::transport::DeadLetterReason::Rejected.to_string(),
                 record,
             }));
+            dead_owners.append(&mut owners);
             0
         }
     };
     let dead_lettered = dead.len();
-    if dead_lettered > 0 && !dead_letters.write(dead, send_timeout).await {
-        return vec![DrainResult::DeadLetterUnwritten];
+    if dead_lettered > 0
+        && !dead_letters
+            .write(dead, send_timeout, OnRefusal::Drop)
+            .await
+    {
+        return (vec![DrainResult::DeadLetterUnwritten], Vec::new());
     }
-    match guard.commit() {
-        Ok(()) => {
-            release_many(spool_count, spool_bytes, taken as u64, stored);
-            let mut results = unreadable;
-            if dead_lettered > 0 {
-                results.push(DrainResult::DeadLettered(dead_lettered));
-            }
-            if delivered > 0 {
-                results.push(DrainResult::Success(delivered));
-            }
-            results
+    let dead_status = dead_letters.status();
+    for owner in dead_owners {
+        if let Some((_, status)) = settled.get_mut(owner) {
+            *status = (*status).max(dead_status);
         }
-        Err(e) => vec![DrainResult::CommitFailed(e.to_string())],
     }
+    let mut results = unreadable;
+    if dead_lettered > 0 {
+        results.push(DrainResult::DeadLettered(dead_lettered));
+    }
+    if delivered > 0 {
+        results.push(DrainResult::Success(delivered));
+    }
+    settled.truncate(take);
+    // A record of the head entry is settled. The entry commits after its
+    // last, with the worst outcome among its records.
+    if let Some(cursor) = cursor {
+        if let Some((_, status)) = settled.first_mut() {
+            cursor.worst = cursor.worst.max(*status);
+            *status = cursor.worst;
+        }
+        cursor.at += 1;
+        if cursor.at < head_records {
+            return (results, Vec::new());
+        }
+        *cursor = Cursor::default();
+    }
+    release_many(&counters.count, &counters.bytes, held, stored);
+    (results, settled)
 }
+
+/// Passes in a row that find nothing while the spool counts records, before
+/// the drain reports itself stalled.
+const STALLED_AFTER_PASSES: u32 = 50;
 
 /// Drain loop. Runs until shutdown signalled.
 ///
 /// Each pass takes up to `batch` entries, at most one second's worth at the
-/// strategy's current rate, and sends them in one `send_batch`.
+/// strategy's current rate, and sends them in one `send_batch`. Reads and
+/// commits run on the blocking pool, and no lock is held across the send.
 ///
 /// `send_timeout`: bounds each downstream send, the hot path's limit, so a hung
-/// sink cannot pin the spool lock, the StrictFifo gate or `shutdown()`.
+/// sink cannot pin the StrictFifo gate or `shutdown()`.
 ///
 /// `fifo_gate`: `Some` in StrictFifo, acquired per delivery cycle
 /// to serialise with senders. `None` in Interleaved (lock-free).
 #[allow(clippy::too_many_arguments)]
 pub async fn drain_loop<S: TransportSender + 'static>(
+    queue: DrainQueue,
     sink: Arc<S>,
-    spool_receiver: Arc<Mutex<Receiver>>,
-    spool_count: Arc<AtomicU64>,
-    spool_bytes: Arc<AtomicU64>,
+    counters: Counters,
     circuit: Arc<CircuitBreaker>,
-    codec: crate::tiered_sink::CompressionCodec,
-    crc: bool,
+    flags: Flags,
     strategy: DrainStrategy,
     interval: Duration,
     send_timeout: Duration,
@@ -585,8 +945,15 @@ pub async fn drain_loop<S: TransportSender + 'static>(
     dead_letters: DeadLetters,
 ) {
     let mut drainer = Drainer::new(strategy);
-    // Entries still to send one at a time after a refused batch.
+    let mut decoders = Decoders::default();
+    // Entries still to send a record at a time after a refused batch, and the
+    // records of the head one already settled.
     let mut isolate = 0_usize;
+    let mut cursor = Cursor::default();
+    // Decompressed entries land here, reused across passes.
+    let mut scratch = Vec::new();
+    let mut read_failing = false;
+    let mut empty_passes = 0_u32;
 
     #[cfg(feature = "shutdown")]
     let global_shutdown = crate::shutdown::token();
@@ -618,6 +985,9 @@ pub async fn drain_loop<S: TransportSender + 'static>(
             () = tokio::time::sleep(pause) => {}
         }
         pause = interval;
+        queue
+            .metrics
+            .oldest(counters.oldest_ms.load(AtomicOrdering::Acquire));
 
         // Gate the drain through the breaker. When half-open this claims the
         // single recovery-probe permit, so the drainer alone probes the
@@ -633,54 +1003,153 @@ pub async fn drain_loop<S: TransportSender + 'static>(
         };
 
         // A second's worth at the current rate, so a rate-limited drain stays smooth.
-        let cap = if isolate > 0 {
-            isolate -= 1;
+        let isolating = isolate > 0;
+        let cap = if isolating {
             1
         } else {
             per_pass(batch.max_records, drainer.current_rate())
         };
-        // RecvGuard borrows the Receiver, so take, send and commit under its lock.
-        let results = {
-            let mut receiver = spool_receiver.lock().await;
-            drain_once(
-                sink.as_ref(),
-                &mut receiver,
-                cap,
-                batch,
-                codec,
-                crc,
-                send_timeout,
-                &spool_count,
-                &spool_bytes,
-                &dead_letters,
-            )
-            .await
-        };
+        let (results, committed) = drain_once(
+            sink.as_ref(),
+            &queue,
+            cap,
+            batch,
+            &mut decoders,
+            &mut scratch,
+            send_timeout,
+            &counters,
+            &dead_letters,
+            isolating.then_some(&mut cursor),
+        )
+        .await;
+        if isolating && committed > 0 {
+            isolate -= 1;
+        }
 
         let mut took = 0_usize;
+        let mut progressed = false;
         for result in results {
-            match result {
+            note_hold(&result, &flags.held);
+            note_read_error(&result, &mut read_failing);
+            match &result {
                 DrainResult::Success(records) => {
                     took += records;
                     pause = Duration::ZERO;
+                    progressed = true;
                 }
-                DrainResult::DeadLettered(_)
-                | DrainResult::DecompressError(_)
-                | DrainResult::DecodeError(_) => pause = Duration::ZERO,
-                DrainResult::Isolate(entries) => {
-                    isolate = entries;
+                DrainResult::DeadLettered(_) | DrainResult::Corrupt => {
                     pause = Duration::ZERO;
+                    progressed = true;
+                }
+                DrainResult::Isolate(entries) => {
+                    isolate = *entries;
+                    cursor = Cursor::default();
+                    pause = Duration::ZERO;
+                }
+                DrainResult::Damaged(reason) => {
+                    queue.quarantine(reason.clone(), &counters).await;
+                    isolate = 0;
+                    cursor = Cursor::default();
+                    progressed = true;
+                }
+                DrainResult::Empty => {
+                    if counters.count.load(AtomicOrdering::Relaxed) > 0 {
+                        empty_passes = empty_passes.saturating_add(1);
+                    } else {
+                        empty_passes = 0;
+                    }
                 }
                 _ => {}
             }
-            settle(result, &mut drainer, &circuit, send_timeout).await;
+            settle(result, &mut drainer, &circuit).await;
         }
+        if progressed {
+            empty_passes = 0;
+            if counters.count.load(AtomicOrdering::Relaxed) == 0 {
+                queue.release_drained().await;
+            }
+            counters.progress.notify_waiters();
+        }
+        note_stall(empty_passes >= STALLED_AFTER_PASSES, &flags.stalled);
 
         // The strategy's delay is per record, so a batch waits for each one.
         pause += drainer
             .delay()
             .saturating_mul(u32::try_from(took.max(1)).unwrap_or(u32::MAX));
     }
+}
+
+/// Count a pass's read error, logging only when reads start or stop failing.
+fn note_read_error(result: &DrainResult, failing: &mut bool) {
+    let now_failing = match result {
+        DrainResult::IoError(_) => true,
+        DrainResult::Empty | DrainResult::SinkUnavailable => return,
+        _ => false,
+    };
+    if let DrainResult::IoError(_) = result {
+        #[cfg(feature = "metrics")]
+        ::metrics::counter!("tiered_sink_drain_read_errors_total").increment(1);
+    }
+    if *failing == now_failing {
+        return;
+    }
+    *failing = now_failing;
+    #[cfg(feature = "tracing")]
+    if let DrainResult::IoError(error) = result {
+        tracing::warn!(error = %error, "the drain cannot read the spill; retrying each pass");
+    } else {
+        tracing::info!("the drain reads the spill again");
+    }
+}
+
+/// Set or clear `stalled`, logging and gauging only the change.
+fn note_stall(stalled: bool, flag: &AtomicBool) {
+    if flag.swap(stalled, AtomicOrdering::Relaxed) == stalled {
+        return;
+    }
+    #[cfg(feature = "metrics")]
+    ::metrics::gauge!("tiered_sink_drain_stalled").set(if stalled { 1.0 } else { 0.0 });
+    #[cfg(feature = "tracing")]
+    if stalled {
+        tracing::warn!("the spool counts records the drain does not find; it may be stalled");
+    } else {
+        tracing::info!("the drain is taking records again");
+    }
+}
+
+/// Set or clear `held` from a pass's result, logging and counting only the
+/// change, so a hold is reported once however many passes it lasts.
+fn note_hold(result: &DrainResult, held: &AtomicBool) {
+    let holding = match result {
+        DrainResult::Held(_) => true,
+        DrainResult::Empty | DrainResult::IoError(_) | DrainResult::SinkUnavailable => return,
+        _ => false,
+    };
+    if held.swap(holding, AtomicOrdering::Relaxed) == holding {
+        return;
+    }
+    #[cfg(feature = "metrics")]
+    ::metrics::gauge!("tiered_sink_drain_held").set(if holding { 1.0 } else { 0.0 });
+    #[cfg(feature = "tracing")]
+    if let DrainResult::Held(error) = result {
+        tracing::error!(
+            error = %error,
+            "The spill's next entry does not read, so the drain holds and keeps it. Open the spill with a build that reads its codec"
+        );
+    } else {
+        tracing::info!("The spill's next entry reads again, so the drain resumes");
+    }
+}
+
+/// When the next entry in `receiver` was written, read and returned to the
+/// queue, 0 for none.
+pub(crate) fn front_written_ms(receiver: &mut Receiver) -> u64 {
+    let front = match receiver.read(1, u64::MAX, None) {
+        Ok(taken) if taken.entries > 0 => receiver.taken().first().map_or(0, |raw| written_ms(raw)),
+        _ => 0,
+    };
+    receiver.commit(0, None);
+    front
 }
 
 /// Records one pass takes: `max_records`, held to a second's worth at `rate`

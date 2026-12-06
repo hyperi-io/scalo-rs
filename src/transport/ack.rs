@@ -22,8 +22,8 @@
 //! - [`AckControl`] -- the run-time view a caller queries through
 //!   [`TransportReceiver::ack_control`]:
 //!   enabled, arm, held.
-//! - [`AcknowledgingReceiver`] -- the type-level capability. Kafka and gRPC
-//!   implement it. HTTP and file do not yet, and pipe and memory cannot.
+//! - [`AcknowledgingReceiver`] -- the type-level capability. Kafka, gRPC,
+//!   HTTP and file implement it. Pipe and memory cannot.
 //! - [`SourceAck`] -- the release API for a hand-rolled receive loop.
 //! - [`Tickets`] -- admission and outcome for an app's own listeners.
 //! - [`SinkConfirmation`] and [`EffectiveGuarantee`] -- what a sink confirms,
@@ -36,9 +36,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use super::error::TransportResult;
 use super::finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
@@ -47,6 +48,10 @@ use super::traits::{FromCascade, TransportReceiver};
 /// Time left before a hold deadline at which a waiting release gives up, so
 /// the source still answers its sender before the sender's own deadline.
 pub const HOLD_RELEASE_MARGIN: Duration = Duration::from_millis(100);
+
+/// The held-byte ceiling of a push source when no memory guard sizes it.
+#[cfg(any(feature = "transport-grpc", feature = "transport-http"))]
+pub(crate) const DEFAULT_MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Config
@@ -172,11 +177,73 @@ pub trait AckControl: Send + Sync {
 /// A receive transport that can hold its source acknowledgement until every
 /// piece built from a record is delivered.
 ///
-/// Kafka and gRPC implement it. HTTP and file do not yet. Pipe and memory
+/// Kafka, gRPC, HTTP and file implement it. Pipe and memory
 /// cannot: they have no acknowledgement to hold.
 pub trait AcknowledgingReceiver: TransportReceiver {
     /// The `acknowledgements` config this source was built with.
     fn acknowledgements(&self) -> AcknowledgementsConfig;
+}
+
+/// What one source holds unreleased, as it last published it, so the shutdown
+/// path can report what a drain leaves behind. Counted until it drops.
+#[derive(Debug)]
+pub(crate) struct HeldSlot(Arc<HeldCounts>);
+
+#[derive(Debug, Default)]
+struct HeldCounts {
+    records: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// The counts of every source, a dropped one's pruned as each slot is added.
+static HELD_SLOTS: std::sync::Mutex<Vec<std::sync::Weak<HeldCounts>>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl Default for HeldSlot {
+    fn default() -> Self {
+        let counts = Arc::new(HeldCounts::default());
+        let mut slots = HELD_SLOTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.retain(|slot| slot.strong_count() > 0);
+        slots.push(Arc::downgrade(&counts));
+        Self(counts)
+    }
+}
+
+impl HeldSlot {
+    /// Publish what the source labelled `transport` holds: to this slot, and
+    /// to the held gauges unless the thread is unwinding, when a recorder that
+    /// panics would abort the process.
+    pub(crate) fn publish(&self, transport: &'static str, records: u64, bytes: u64) {
+        self.0.records.store(records, Ordering::Relaxed);
+        self.0.bytes.store(bytes, Ordering::Relaxed);
+        #[cfg(feature = "metrics")]
+        if !std::thread::panicking() {
+            metrics::gauge!("transport_ack_held", "transport" => transport).set(records as f64);
+            metrics::gauge!("transport_ack_held_bytes", "transport" => transport).set(bytes as f64);
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = transport;
+    }
+}
+
+/// The records and bytes every live source holds unreleased.
+#[cfg(feature = "shutdown")]
+pub(crate) fn held_by_sources() -> HeldAcks {
+    let slots = HELD_SLOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (count, bytes) = slots.iter().filter_map(std::sync::Weak::upgrade).fold(
+        (0_u64, 0_u64),
+        |(count, bytes), slot| {
+            (
+                count.saturating_add(slot.records.load(Ordering::Relaxed)),
+                bytes.saturating_add(slot.bytes.load(Ordering::Relaxed)),
+            )
+        },
+    );
+    HeldAcks::new(count, bytes, None, None)
 }
 
 /// What a sink's `Ok` proves about delivery.
@@ -307,8 +374,8 @@ pub enum GuaranteeReason {
     SinkConfirmsLocally,
     /// The source has `acknowledgements.enabled: false`.
     AcksDisabled,
-    /// The source does not hold its acknowledgement: pipe and memory have none,
-    /// and HTTP and file do not hold theirs yet.
+    /// The source does not hold its acknowledgement: pipe, memory and syslog
+    /// have none, and a file source has no `acknowledgements` section.
     SourceCannotAck,
     /// The sink's `Ok` proves nothing beyond the call returning.
     SinkCannotConfirm,
@@ -427,12 +494,10 @@ pub(crate) fn merged_channel() -> (
 
 /// When a wait on a unit with hold deadline `deadline` gives up:
 /// [`HOLD_RELEASE_MARGIN`] before it.
-pub(crate) fn give_up_at(deadline: Instant) -> tokio::time::Instant {
-    tokio::time::Instant::from_std(
-        deadline
-            .checked_sub(HOLD_RELEASE_MARGIN)
-            .unwrap_or(deadline),
-    )
+pub(crate) fn give_up_at(deadline: Instant) -> Instant {
+    deadline
+        .checked_sub(HOLD_RELEASE_MARGIN)
+        .unwrap_or(deadline)
 }
 
 /// Release `tokens` `Errored` from a `Drop`, for a unit abandoned before its
@@ -661,28 +726,99 @@ impl TicketOutcome {
     }
 }
 
+/// Bytes a listener holds for unanswered requests, bounded by a ceiling and
+/// leased on the memory guard while held.
+pub(crate) struct HeldBytes {
+    held: Arc<AtomicU64>,
+    max: u64,
+    #[cfg(feature = "memory")]
+    guard: Option<Arc<crate::memory::MemoryGuard>>,
+}
+
+impl HeldBytes {
+    pub(crate) fn new(max: u64) -> Self {
+        Self {
+            held: Arc::new(AtomicU64::new(0)),
+            max,
+            #[cfg(feature = "memory")]
+            guard: None,
+        }
+    }
+
+    /// Lease held bytes on `guard` too.
+    #[cfg(feature = "memory")]
+    pub(crate) fn set_guard(&mut self, guard: Option<Arc<crate::memory::MemoryGuard>>) {
+        self.guard = guard;
+    }
+
+    /// Take `bytes` unless that passes the ceiling while something is held, so
+    /// a request over the ceiling on its own is never refused forever.
+    pub(crate) fn reserve(&self, bytes: u64) -> bool {
+        let max = self.max;
+        let taken = self
+            .held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held == 0 || held.saturating_add(bytes) <= max).then(|| held.saturating_add(bytes))
+            })
+            .is_ok();
+        #[cfg(feature = "memory")]
+        if taken && let Some(guard) = &self.guard {
+            guard.add_bytes(bytes);
+        }
+        taken
+    }
+
+    /// Give `bytes` back to the ceiling and the guard: atomics only, so it
+    /// cannot panic.
+    pub(crate) fn release(&self, bytes: u64) {
+        let _ = self
+            .held
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                Some(held.saturating_sub(bytes))
+            });
+        #[cfg(feature = "memory")]
+        if let Some(guard) = &self.guard {
+            guard.release(bytes);
+        }
+    }
+
+    pub(crate) fn held(&self) -> u64 {
+        self.held.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// The counter itself, for a pressure source reading it.
+    #[cfg(all(
+        feature = "governor",
+        any(
+            feature = "transport-grpc",
+            all(feature = "transport-http", feature = "http-server")
+        )
+    ))]
+    pub(crate) fn counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.held)
+    }
+}
+
 struct TicketsInner {
     transport: &'static str,
-    max_held_bytes: u64,
-    held_bytes: AtomicU64,
+    held_bytes: HeldBytes,
     closed: AtomicBool,
     next_id: AtomicU64,
     /// Admission instant and deadline of every live ticket, for [`Tickets::held`].
     live: parking_lot::Mutex<HashMap<u64, (Instant, Instant)>>,
-    #[cfg(feature = "memory")]
-    memory_guard: Option<Arc<crate::memory::MemoryGuard>>,
+    held_slot: HeldSlot,
 }
 
 impl TicketsInner {
+    /// Publish what is held. A ticket drops while unwinding, which the slot
+    /// allows for.
     fn publish_held(&self, count: usize) {
-        #[cfg(feature = "metrics")]
-        {
-            metrics::gauge!("transport_ack_held", "transport" => self.transport).set(count as f64);
-            metrics::gauge!("transport_ack_held_bytes", "transport" => self.transport)
-                .set(self.held_bytes.load(Ordering::Relaxed) as f64);
-        }
-        #[cfg(not(feature = "metrics"))]
-        let _ = (self, count);
+        self.held_slot
+            .publish(self.transport, count as u64, self.held_bytes.held());
     }
 }
 
@@ -709,13 +845,11 @@ impl Tickets {
         Self {
             inner: Arc::new(TicketsInner {
                 transport,
-                max_held_bytes,
-                held_bytes: AtomicU64::new(0),
+                held_bytes: HeldBytes::new(max_held_bytes),
                 closed: AtomicBool::new(false),
                 next_id: AtomicU64::new(0),
                 live: parking_lot::Mutex::new(HashMap::new()),
-                #[cfg(feature = "memory")]
-                memory_guard: None,
+                held_slot: HeldSlot::default(),
             }),
         }
     }
@@ -726,7 +860,7 @@ impl Tickets {
     #[must_use]
     pub fn with_memory_guard(mut self, guard: Arc<crate::memory::MemoryGuard>) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.memory_guard = Some(guard);
+            inner.held_bytes.set_guard(Some(guard));
         } else {
             tracing::warn!(
                 transport = self.inner.transport,
@@ -747,15 +881,7 @@ impl Tickets {
         let refused = if inner.closed.load(Ordering::Acquire) {
             Some(Refused::Closed)
         } else {
-            let max = inner.max_held_bytes;
-            inner
-                .held_bytes
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                    (held == 0 || held.saturating_add(bytes) <= max)
-                        .then(|| held.saturating_add(bytes))
-                })
-                .err()
-                .map(|_| Refused::Ceiling)
+            (!inner.held_bytes.reserve(bytes)).then_some(Refused::Ceiling)
         };
         if let Some(reason) = refused {
             #[cfg(feature = "metrics")]
@@ -768,10 +894,6 @@ impl Tickets {
             return Err(reason);
         }
 
-        #[cfg(feature = "memory")]
-        if let Some(guard) = &inner.memory_guard {
-            guard.add_bytes(bytes);
-        }
         let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
         let admitted = Instant::now();
         let count = {
@@ -808,7 +930,7 @@ impl Tickets {
         let earliest = live.values().map(|(_, deadline)| *deadline).min();
         HeldAcks {
             count: live.len() as u64,
-            bytes: self.inner.held_bytes.load(Ordering::Relaxed),
+            bytes: self.inner.held_bytes.held(),
             oldest_age: oldest.map(|t| now.saturating_duration_since(t)),
             earliest_deadline: earliest,
         }
@@ -819,7 +941,7 @@ impl std::fmt::Debug for Tickets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tickets")
             .field("transport", &self.inner.transport)
-            .field("max_held_bytes", &self.inner.max_held_bytes)
+            .field("max_held_bytes", &self.inner.held_bytes.max())
             .field("held", &self.held())
             .finish_non_exhaustive()
     }
@@ -869,8 +991,7 @@ impl Ticket {
         let Some(merged) = self.merged.take() else {
             return TicketOutcome::Errored;
         };
-        let deadline = tokio::time::Instant::from_std(self.deadline);
-        let outcome = match tokio::time::timeout_at(deadline, merged).await {
+        let outcome = match tokio::time::timeout_at(self.deadline, merged).await {
             Ok(Ok(status)) => TicketOutcome::from_status(status),
             Ok(Err(_)) => TicketOutcome::Errored,
             Err(_elapsed) => TicketOutcome::Expired,
@@ -897,11 +1018,7 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let inner = &self.inner;
-        inner.held_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-        #[cfg(feature = "memory")]
-        if let Some(guard) = &inner.memory_guard {
-            guard.release(self.bytes);
-        }
+        inner.held_bytes.release(self.bytes);
         let count = {
             let mut live = inner.live.lock();
             live.remove(&self.id);
@@ -1044,6 +1161,26 @@ mod tests {
             .expect("admitted");
         let _never = ticket.piece();
         assert_eq!(ticket.outcome().await, TicketOutcome::Expired);
+    }
+
+    /// A recorder that panicked while a ticket drops during an unwind would
+    /// abort the process: nothing records then.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_ticket_dropped_during_an_unwind_records_no_metric() {
+        let tickets = Tickets::new("test", 1024);
+        let ticket = tickets
+            .admit(10, Instant::now() + Duration::from_secs(5))
+            .expect("admitted");
+        let _local = ::metrics::set_default_local_recorder(
+            &crate::metrics::test_recorder::PanickingRecorder::ALL,
+        );
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = ticket;
+            panic!("the request's handler panicked");
+        }));
+        assert!(caught.is_err(), "the first panic is caught, not aborted on");
+        assert_eq!(tickets.held().bytes, 0, "the drop still returned its bytes");
     }
 
     #[test]

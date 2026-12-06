@@ -39,10 +39,13 @@ tuning mistake. Each governs a different hop.
   `send` pays one `linger.ms` window per record.
 
 The poll-safety cap (`max_poll_records`) is a fourth, count-based limit. It
-is NOT a librdkafka property -- there is no broker knob for it. Nothing in
-scalo applies it: `KafkaSizingConfig::effective_poll_cap()` returns it, and an
-app that wants the cap passes that as `recv`'s `max`. The `BatchEngine` run
-loops pass their own `max_chunk_size`.
+is NOT a librdkafka property -- there is no broker knob for it.
+`KafkaTransport` reads `KafkaSizingConfig::effective_poll_cap()` when it is
+built and holds every `recv` and `recv_limited` to it, so a `max` or a
+`max_chunk_size` above the cap returns the cap. A batch larger than the
+profile's cap needs `sizing.consumer.max_poll_records` raised. A receiving
+transport refuses a cap of 0 when it is built, because a receive always takes
+its first record.
 
 ---
 
@@ -79,7 +82,7 @@ kafka:
     consumer:
       fetch_min_bytes: 2097152      # 2 MiB, overrides the profile default
     producer:
-      compression_type: lz4         # the default is zstd at level 3
+      compression: {codec: lz4}     # the default is zstd at level 3
     consumer_librdkafka:
       fetch.wait.max.ms: "75"       # raw override -- wins over the knobs
     producer_librdkafka:
@@ -149,11 +152,10 @@ Every profile produces with `zstd` at `compression.level` 3. The profiles differ
 
 Change it per stage:
 
-- Codec -- `kafka.sizing.producer.compression_type` (`lz4`, `gzip`, `snappy` or `none`). Another codec runs at librdkafka's own default level for it.
-- zstd level -- `compression.level` in `kafka.sizing.producer_librdkafka`. librdkafka takes -1 to 12.
-- Either, over everything -- `kafka.librdkafka_overrides`, applied after the whole sizing surface.
+- Codec and level -- `kafka.sizing.producer.compression`, the shape every scalo surface reads ([compression.md](compression.md)): `{codec: zstd, level: 6}`. Codec `none`, `gzip`, `snappy`, `lz4` or `zstd`. An unset level is the codec's default, zstd 3 or gzip 6, and lz4, snappy and none set none.
+- Raw -- `compression.type` and `compression.level` in `kafka.sizing.producer_librdkafka`, or in `kafka.librdkafka_overrides`, applied after the whole sizing surface. Both stay strings.
 
-The level follows the codec. scalo sets 3 only while the resolved codec is zstd and no raw map names a level, because librdkafka reads the level against whichever codec is set, and lz4 switches to its slow high-compression mode from 3.
+The level follows the codec. A raw map that names a codec and no level gets that codec's default level, or keeps the named level when it names the same codec, because librdkafka reads the level against whichever codec is set, and lz4 switches to its slow high-compression mode from 3. A level a raw map names is kept whatever the codec. `KafkaConfig::validate` refuses a named codec or level librdkafka cannot run.
 
 Every image that runs a scalo producer or consumer needs a librdkafka built with zstd. Without it the producer fails at creation on this default, and a consumer cannot read the batches. The consumer decompresses whatever codec the producer used, so no consumer setting changes.
 
@@ -195,7 +197,7 @@ ways:
 - A refusal. The broker rejects the member with a FATAL error:
   `GROUP_ID_NOT_FOUND` from a group whose classic cooperative-sticky member has
   been through a rebalance, `UNKNOWN` from one whose other member has just moved
-  to classic, or `UNSUPPORTED_VERSION`, `_UNSUPPORTED_FEATURE` or
+  to classic (librdkafka 2.15.1, where 2.16.0 gets `GROUP_ID_NOT_FOUND`), or `UNSUPPORTED_VERSION`, `_UNSUPPORTED_FEATURE` or
   `UNSUPPORTED_ASSIGNOR` from a broker without KIP-848. The next `recv`
   rebuilds the consumer as `classic`, with a warning naming the brokers and the
   reason, and carries on.
@@ -205,14 +207,9 @@ still parsed and has no effect. A transport with no consumer joins no group.
 
 ### A fatal client is rebuilt, unless it was fenced
 
-librdkafka marks a client fatal when it can never be used again, and every
-poll after that fails. The next `recv` replaces it with a new client subscribed
-to the same topics and returns an empty batch: `classic` after a refusal above,
-the same protocol after any other fatal. A rebuild that follows another with no
-record between them fails `/readyz` until a record arrives, and the poll after
-it waits a backoff (100 ms doubling to 2 s). The first rebuild of a run logs a
-warning and the first record after it logs the recovery.
-`transport_consumer_rebuilds_total{protocol}` counts every one.
+librdkafka marks a client fatal when it can never be used again, and every poll after that fails. The next `recv` replaces it with a new client subscribed to the same topics and returns an empty batch: `classic` after a refusal above, the same protocol after any other fatal. A rebuild that follows another within 5 minutes with no record between them fails `/readyz`, and the poll after it waits a backoff (100 ms doubling to 2 s). `/readyz` comes back when a record arrives, or once the rebuilt client has run 5 minutes with no fatal error, so a quiet topic is not held down. A rebuild 5 minutes or more after the last starts a new run, as a record does. The first rebuild of a run logs a warning and the first record after it logs the recovery. `transport_consumer_rebuilds_total{protocol}` counts every one.
+
+The new client is built on the blocking pool, and the replaced one is closed there once nothing still uses it. A rebuild while the inbound gate holds pauses the new client's first assignment as it arrives.
 
 A fenced static member (`FENCED_INSTANCE_ID`: another consumer holds its
 `group.instance.id`) is not rebuilt, because the new client would fence that
@@ -325,7 +322,7 @@ chance pick the winner. The table is `LIBRDKAFKA_ALIASES` in
 `src/transport/kafka/config.rs`. `enable.auto.commit` is not in it: set on a
 client it is a global property, and `auto.commit.enable` a separate topic one.
 
-The producer is built from a SEPARATE `ClientConfig`, not the consumer's: consumer-only keys (`group.id`, `session.timeout.ms`, fetch sizes) would make librdkafka ignore the producer sizing surface otherwise. Both producer paths, `KafkaTransport` and the standalone `KafkaProducer`, build it the same way: connection and security, the `KafkaProducer` profile's few keys, the producer sizing map, then `kafka.librdkafka_overrides`, with the alias replacement above at each layer. That builder is public as `transport::kafka::producer_client_config(&config, profile_defaults)`, for an app that owns its producer context: it passes its own profile keys as `profile_defaults`, and an operator's override still wins over them. On the consumer half `kafka.librdkafka_overrides` is applied after the sizing surface too.
+The producer is built from a SEPARATE `ClientConfig`, not the consumer's: consumer-only keys (`group.id`, `session.timeout.ms`, fetch sizes) would make librdkafka ignore the producer sizing surface otherwise. Both producer paths, `KafkaTransport` and the standalone `KafkaProducer`, build it the same way: connection and security, the `KafkaProducer` profile's few keys, the producer sizing map, then `kafka.librdkafka_overrides`, with the alias replacement above at each layer. That builder is public as `transport::kafka::producer_client_config(&config, profile_defaults)`, for an app that owns its producer context: it passes its own profile keys as `profile_defaults`, and an operator's override still wins over them. It returns a `TransportResult`, `TransportError::Config` when the OpenSSL TLS floor refuses a TLS client ([tls-profiles.md](tls-profiles.md#fips-and-kafka)). The consumer is built in the same order: connection and group, the `KafkaProfile` keys, the explicit consumer fields (`enable_auto_commit`, `session_timeout_ms` and the rest), the consumer sizing map, then `kafka.librdkafka_overrides`. A field set to the profile's value changes nothing, and `enable_auto_commit: true` turns auto-commit on over both profiles' `false`. The three fetch sizes are set under `sizing.consumer` only.
 
 ---
 

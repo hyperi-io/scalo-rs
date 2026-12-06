@@ -8,7 +8,7 @@
 
 //! Production HTTP client with automatic retries and timeouts.
 //!
-//! Wraps [`reqwest`] with exponential backoff (the `backon` crate) for
+//! Wraps [`reqwest`] in `backon`'s retry loop on the [`Backoff`] schedule for
 //! transient failures (5xx, 429, 408, connect/timeout errors). Permanent
 //! errors (other 4xx) return immediately.
 //!
@@ -67,6 +67,8 @@
 //!   max_retry_interval_ms: 30000
 //!   retry_non_idempotent: false
 //!   user_agent: "my-app/1.0"
+//!   tls:
+//!     profile: standard
 //! ```
 
 pub mod config;
@@ -77,8 +79,10 @@ pub use signer::{RequestSigner, SignError, Unsigned};
 
 use std::time::Duration;
 
-use backon::{ExponentialBuilder, Retryable};
+use backon::Retryable;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+
+use crate::backoff::{Backoff, Delays};
 
 /// HTTP client build error.
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +94,11 @@ pub enum HttpClientError {
     /// The `http_client` config section does not parse.
     #[error(transparent)]
     Config(#[from] crate::cascade::CascadeError),
+
+    /// The `tls` section names a file that can't be read, trusts nothing, sets
+    /// `server_name` or has refused profile settings.
+    #[error("HTTP client TLS: {0}")]
+    Tls(String),
 }
 
 /// Error from an HTTP request.
@@ -167,42 +176,18 @@ impl HttpError {
         let Self::Status(resp) = self else {
             return None;
         };
-        let secs: u64 = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)?
-            .to_str()
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        Some(Duration::from_secs(secs))
+        crate::backoff::parse_retry_after(
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)?
+                .to_str()
+                .ok()?,
+        )
     }
 }
 
 /// Status codes worth retrying: throttling + transient server failures.
 fn is_retryable_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
-}
-
-/// How long to wait before the next attempt: the delay the downstream
-/// advertised if it sent one, else the exponential candidate.
-///
-/// The advertised delay is capped at `max`, the configured retry ceiling. A
-/// throttled downstream can advertise hours (`Retry-After: 86400` is legal), and
-/// taking that whole parks the request inside the retry loop for a day.
-///
-/// No candidate means the retry budget is spent, and that answer stands
-/// whatever the downstream advertises: a delay is how long to wait before an
-/// attempt the schedule has already granted, not a grant of another one.
-fn retry_delay(
-    advertised: Option<Duration>,
-    candidate: Option<Duration>,
-    max: Duration,
-) -> Option<Duration> {
-    match (advertised, candidate) {
-        (Some(delay), Some(_)) => Some(delay.min(max)),
-        (_, candidate) => candidate,
-    }
 }
 
 /// The metric label for a method, as a static string: a label must outlive the
@@ -254,8 +239,10 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns [`HttpClientError::BuildError`] if the underlying reqwest
-    /// client cannot be constructed (typically TLS backend init failure).
+    /// [`HttpClientError::Tls`] when the `tls` section can't be built, and
+    /// [`HttpClientError::BuildError`] when reqwest refuses the client. An
+    /// empty OS root store is not an error: every `https://` call then fails
+    /// as untrusted, and `http://` calls work.
     pub fn new(config: HttpClientConfig) -> Result<Self, HttpClientError> {
         Self::with_redirect_policy(config, reqwest::redirect::Policy::default())
     }
@@ -269,8 +256,10 @@ impl HttpClient {
     ///
     /// # Errors
     ///
-    /// Returns [`HttpClientError::BuildError`] if the underlying reqwest
-    /// client cannot be constructed (typically TLS backend init failure).
+    /// [`HttpClientError::Tls`] when the `tls` section can't be built, and
+    /// [`HttpClientError::BuildError`] when reqwest refuses the client. An
+    /// empty OS root store is not an error: every `https://` call then fails
+    /// as untrusted, and `http://` calls work.
     pub fn with_redirect_policy(
         config: HttpClientConfig,
         redirects: reqwest::redirect::Policy,
@@ -283,6 +272,21 @@ impl HttpClient {
         if let Some(ref ua) = config.user_agent {
             builder = builder.user_agent(ua.clone());
         }
+        if config.tls.server_name.is_some() {
+            return Err(HttpClientError::Tls(
+                "tls.server_name is not taken: the URL's host is the name checked".to_string(),
+            ));
+        }
+        // The client also serves http:// calls, so an empty OS store refuses
+        // https:// at the handshake rather than failing here.
+        let tls = config
+            .tls
+            .client_tls()
+            .and_then(|tls| {
+                crate::tls::build_client_tls_with(&tls, crate::tls::NoRoots::RefuseEveryServer)
+            })
+            .map_err(|e| HttpClientError::Tls(e.to_string()))?;
+        builder = builder.use_preconfigured_tls((*tls).clone());
 
         Ok(Self {
             inner: builder.build()?,
@@ -300,14 +304,15 @@ impl HttpClient {
         Self::new(HttpClientConfig::from_cascade()?)
     }
 
-    /// Exponential backoff schedule from config (jittered to avoid sync'd
-    /// retry storms across many clients hitting the same downstream).
-    fn backoff(&self) -> ExponentialBuilder {
-        ExponentialBuilder::new()
-            .with_min_delay(Duration::from_millis(self.config.min_retry_interval_ms))
-            .with_max_delay(Duration::from_millis(self.config.max_retry_interval_ms))
-            .with_max_times(self.config.max_retries as usize)
-            .with_jitter()
+    /// The `max_retries` waits from config, jittered so clients retrying one
+    /// downstream do not arrive in step.
+    fn backoff(&self) -> std::iter::Take<Delays> {
+        Backoff::new(
+            Duration::from_millis(self.config.min_retry_interval_ms),
+            Duration::from_millis(self.config.max_retry_interval_ms),
+        )
+        .delays()
+        .take(self.config.max_retries as usize)
     }
 
     /// Send a request (built fresh per attempt by `make`), retrying transient
@@ -359,7 +364,7 @@ impl HttpClient {
                 .retry(self.backoff())
                 .when(move |e: &HttpError| e.is_retryable(replayable))
                 .adjust(move |e: &HttpError, candidate| {
-                    retry_delay(e.retry_after(), candidate, max_delay)
+                    crate::backoff::hinted_delay(e.retry_after(), candidate, max_delay)
                 })
                 .sleep(tokio::time::sleep)
                 .notify(|_e: &HttpError, _dur: Duration| Self::record_retry(method))
@@ -630,59 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_capped_at_the_configured_maximum() {
-        let max = Duration::from_millis(30_000);
-        assert_eq!(
-            retry_delay(
-                Some(Duration::from_secs(86_400)),
-                Some(Duration::from_millis(5)),
-                max
-            ),
-            Some(max),
-            "an advertised day must not park the request for a day"
-        );
-    }
-
-    #[test]
-    fn a_retry_after_under_the_cap_is_taken_whole() {
-        assert_eq!(
-            retry_delay(
-                Some(Duration::from_secs(2)),
-                Some(Duration::from_millis(5)),
-                Duration::from_millis(30_000)
-            ),
-            Some(Duration::from_secs(2)),
-            "the downstream's own pacing wins over the exponential candidate"
-        );
-    }
-
-    #[test]
-    fn an_advertised_delay_cannot_outlive_the_retry_budget() {
-        assert_eq!(
-            retry_delay(
-                Some(Duration::from_secs(1)),
-                None,
-                Duration::from_millis(20)
-            ),
-            None,
-            "no candidate means the budget is spent, whatever the downstream advertises"
-        );
-    }
-
-    #[test]
-    fn without_a_retry_after_the_exponential_candidate_stands() {
-        assert_eq!(
-            retry_delay(
-                None,
-                Some(Duration::from_millis(5)),
-                Duration::from_millis(30_000)
-            ),
-            Some(Duration::from_millis(5))
-        );
-        assert_eq!(retry_delay(None, None, Duration::from_millis(1)), None);
-    }
-
-    #[test]
     fn only_replayable_methods_are_idempotent() {
         for method in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
             assert!(is_idempotent(&method), "{method}");
@@ -702,12 +654,113 @@ mod tests {
         );
     }
 
+    /// The client's TLS comes from its `tls` section and profile: a TLS
+    /// 1.2-only server is refused on the default standard profile and reached
+    /// once the app default sets allow_tls12, and a `server_name` is refused at
+    /// build.
+    #[tokio::test]
+    async fn the_tls_section_and_profile_reach_the_handshake() {
+        use crate::tls::test_pki::{TestCa, tls12_https_server};
+        use crate::tls::{ClientTlsConfig, CryptoProfile, TrustChoice};
+
+        let ca = TestCa::new("http client ca");
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = dir.path().join("ca.pem");
+        tokio::fs::write(&ca_file, ca.pem()).await.unwrap();
+        let url = format!(
+            "https://localhost:{}/",
+            tls12_https_server(&ca).await.port()
+        );
+        let client = |profile| {
+            HttpClient::new(HttpClientConfig {
+                max_retries: 0,
+                tls: ClientTlsConfig {
+                    profile,
+                    trust: TrustChoice::Bundle,
+                    ca_paths: vec![ca_file.clone()],
+                    ..ClientTlsConfig::default()
+                },
+                ..HttpClientConfig::default()
+            })
+            .unwrap()
+        };
+
+        let refused = client(CryptoProfile::Standard).get(&url).await;
+        assert!(refused.is_err(), "standard reached a TLS 1.2-only server");
+        crate::tls::TlsProfiles::set_app_default(
+            crate::tls::TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
+        )
+        .unwrap();
+        let reached = client(CryptoProfile::Standard).get(&url).await.unwrap();
+        assert_eq!(reached.status(), StatusCode::OK);
+
+        let named = HttpClient::new(HttpClientConfig {
+            tls: ClientTlsConfig {
+                server_name: Some("other.example".to_string()),
+                ..ClientTlsConfig::default()
+            },
+            ..HttpClientConfig::default()
+        });
+        assert!(
+            matches!(&named, Err(HttpClientError::Tls(m)) if m.contains("server_name")),
+            "{:?}",
+            named.err()
+        );
+    }
+
+    /// An empty OS root store still builds the client, and an https:// call
+    /// is then refused as untrusted. `SSL_CERT_FILE` replaces the OS store.
+    #[tokio::test]
+    async fn an_empty_os_store_builds_and_refuses_https() {
+        use crate::tls::test_pki::{TestCa, tls12_https_server};
+        use crate::tls::{ClientTlsConfig, CryptoProfile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        // The server below answers TLS 1.2 only.
+        crate::tls::TlsProfiles::set_app_default(
+            crate::tls::TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
+        )
+        .unwrap();
+        let client = temp_env::with_vars(
+            [
+                ("SSL_CERT_FILE", Some(empty.as_os_str())),
+                ("SSL_CERT_DIR", None),
+            ],
+            || {
+                HttpClient::new(HttpClientConfig {
+                    max_retries: 0,
+                    tls: ClientTlsConfig {
+                        profile: CryptoProfile::Standard,
+                        ..ClientTlsConfig::default()
+                    },
+                    ..HttpClientConfig::default()
+                })
+            },
+        )
+        .expect("built with no roots");
+
+        let ca = TestCa::new("unknown ca");
+        let url = format!(
+            "https://localhost:{}/",
+            tls12_https_server(&ca).await.port()
+        );
+        let refused = client.get(&url).await.expect_err("an untrusted server");
+        assert!(
+            format!("{refused:?}").contains("UnknownIssuer"),
+            "{refused:?}"
+        );
+    }
+
     #[tokio::test]
     async fn build_client_from_default_config() {
         let client = HttpClient::new(HttpClientConfig::default()).unwrap();
         assert_eq!(client.config().max_retries, 3);
-        // The backoff honours config bounds.
-        let _ = client.backoff();
+        // One wait per retry, none past the ceiling.
+        let waits: Vec<Duration> = client.backoff().collect();
+        assert_eq!(waits.len(), 3);
+        assert!(waits.iter().all(|wait| *wait <= Duration::from_secs(30)));
     }
 
     #[test]

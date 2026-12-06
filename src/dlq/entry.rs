@@ -15,6 +15,7 @@ use serde::de::{Error as _, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
+use crate::framing::{Framing, Ndjson};
 use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
 
 /// Deepest original filed under `_json`: the entry wraps it one level deeper, which a loader's parse still holds.
@@ -28,7 +29,7 @@ const JSON_WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 /// This envelope is backend-agnostic -- it carries the original payload
 /// plus metadata about why and where the failure occurred.
 ///
-/// It is written as a DFE event. A payload that is one whole JSON object, nested no deeper than 63 levels, goes under `_json` as itself, with its `_org_id`, `_source`, `_timestamp_received` and `_tags` copied beside it. Any other payload goes under `_raw`: valid UTF-8 as text unless escaping would make it longer than base64, binary or truncated bytes as base64 with `_raw_encoding: "base64"`. A deeper object keeps its header and adds `_raw_reason: "depth"`.
+/// It is written as an event with a common header. A payload that is one whole JSON object, nested no deeper than 63 levels, goes under `_json` as itself, with its `_org_id`, `_source`, `_timestamp_received` and `_tags` copied beside it. Any other payload goes under `_raw`: valid UTF-8 as text unless escaping would make it longer than base64, binary or truncated bytes as base64 with `_raw_encoding: "base64"`. A deeper object keeps its header and adds `_raw_reason: "depth"`.
 #[derive(Debug, Clone)]
 pub struct DlqEntry {
     /// When the failure occurred (epoch milliseconds).
@@ -78,7 +79,7 @@ pub struct DlqSource {
     pub offset: Option<i64>,
 }
 
-/// The DFE common-header fields an entry copies from its original event, as written there.
+/// The common-header fields an entry copies from its original event, as written there.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct Header {
     #[serde(default, rename = "_org_id")]
@@ -224,10 +225,23 @@ impl Header {
 }
 
 impl DlqEntry {
+    /// `entries` as NDJSON, each entry's JSON on its own line: what the file
+    /// and HTTP backends write.
+    pub(crate) fn ndjson(entries: &[Self]) -> serde_json::Result<Vec<u8>> {
+        let mut lines = Vec::with_capacity(entries.len() * 256);
+        let mut json = Vec::new();
+        for entry in entries {
+            json.clear();
+            serde_json::to_writer(&mut json, entry)?;
+            let _ = Ndjson.encode(&[&json], &mut lines);
+        }
+        Ok(lines)
+    }
+
     /// Create a new DLQ entry with the current timestamp.
     pub fn new(service: impl Into<String>, reason: impl Into<String>, payload: Vec<u8>) -> Self {
         Self {
-            timestamp: chrono::Utc::now().timestamp_millis(),
+            timestamp: crate::clock::epoch_millis(),
             service: service.into(),
             reason: reason.into(),
             attempts: 0,

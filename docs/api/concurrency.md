@@ -97,6 +97,12 @@ for telemetry) and `Block` (`try_push` is rejected unconditionally,
 forcing callers to use `push_blocking`/`flush`, so pick this when the
 sink must never silently drop, e.g. billing).
 
+`BackgroundSinkConfig::max_bytes` (default `None`) caps the bytes one drain call
+receives. It counts each item by `SinkDrain::byte_size`, which defaults to 0, so
+a drain that sets `max_bytes` overrides `byte_size` too. An item that would take
+a batch past the cap goes into the next batch, and an item over the cap on its
+own goes out alone.
+
 `push_blocking()` waits for capacity (use sparingly, since the point of this
 primitive is `try_push` returning immediately). In `Block` mode it is
 the only push path -- `try_push` always returns `Err(Overflow)`.
@@ -132,6 +138,10 @@ let worker = PeriodicWorker::spawn(
 // On shutdown:
 worker.join().await?;
 ```
+
+The first tick fires one interval after `spawn`, so a fleet that starts
+together doesn't hit a dependency at once. `spawn_immediate` ticks at
+spawn as well, for a gauge or pool size that is read from startup.
 
 The shutdown token argument is mandatory -- periodic workers always
 take the global cancellation token so they drain cleanly on SIGTERM.
@@ -199,11 +209,13 @@ join.join().await?;
 | `.try_push(msg)` | Hot-path push, returns immediately |
 | `.push_blocking(msg)` | Await capacity |
 | `.flush()` | Wait until every message queued before the call is written, then run `flush_durable`. `Err(SinkError::Drain)` with the first failure since the previous flush -- a size, tick, shutdown or barrier batch write, or `flush_durable`. Reported once: the next flush starts clean |
+| `SinkDrain::byte_size(&item)` | Bytes an item counts for against `max_bytes`. Default 0, so `max_bytes` never splits a batch |
 | `.dropped() -> u64` | Count of dropped messages (overflow) |
 | `.pending() -> usize` | Current queue depth |
 | `BackgroundSinkHandle::join()` | Await the actor task exit (single-owner) |
 | `PeriodicTask` trait | Implement `tick()` |
-| `PeriodicWorker::spawn(task, interval, shutdown)` | Drive the schedule, returning `PeriodicWorker` |
+| `PeriodicWorker::spawn(task, interval, shutdown)` | Drive the schedule, first tick one interval in, returning `PeriodicWorker` |
+| `PeriodicWorker::spawn_immediate(task, interval, shutdown)` | As `spawn`, first tick at once |
 | `PeriodicWorker::join()` | Await worker exit |
 | `Actor` trait | Implement `handle(&mut self, Command)` |
 | `ActorHandle::spawn(actor, config, shutdown)` | Spawn an actor, returning `(ActorHandle, ActorJoinHandle)` |

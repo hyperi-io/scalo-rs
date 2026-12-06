@@ -49,35 +49,36 @@ mod tests {
             codename: String::new(),
             key_fingerprint: VENDOR_FINGERPRINT.into(),
             packages: vec!["vendor-runtime".into()],
+            install_env: std::collections::BTreeMap::default(),
         });
         deps
     }
 
     fn test_contract() -> DeploymentContract {
         DeploymentContract {
-            app_name: "dfe-loader".into(),
-            binary_name: "dfe-loader".into(),
+            app_name: "event-loader".into(),
+            binary_name: "event-loader".into(),
             description: "High-performance Kafka to ClickHouse data loader".into(),
             metrics_port: 9090,
             health: super::super::HealthContract::default(),
-            env_prefix: "DFE_LOADER".into(),
+            env_prefix: "EVENT_LOADER".into(),
             metric_prefix: "loader".into(),
-            config_mount_path: "/etc/dfe/loader.yaml".into(),
-            image_registry: "ghcr.io/hyperi-io".into(),
+            config_mount_path: "/etc/event-loader/loader.yaml".into(),
+            image_registry: "registry.example.com/team".into(),
             extra_ports: vec![],
             unbound_listen_paths: vec![],
-            entrypoint_args: vec!["--config".into(), "/etc/dfe/loader.yaml".into()],
+            entrypoint_args: vec!["--config".into(), "/etc/event-loader/loader.yaml".into()],
             secrets: vec![
                 SecretGroupContract {
                     group_name: "kafka".into(),
                     env_vars: vec![
                         SecretEnvContract {
-                            env_var: "DFE_LOADER__KAFKA__USERNAME".into(),
+                            env_var: "EVENT_LOADER__KAFKA__USERNAME".into(),
                             key_name: "username".into(),
                             secret_key: "kafka-username".into(),
                         },
                         SecretEnvContract {
-                            env_var: "DFE_LOADER__KAFKA__PASSWORD".into(),
+                            env_var: "EVENT_LOADER__KAFKA__PASSWORD".into(),
                             key_name: "password".into(),
                             secret_key: "kafka-password".into(),
                         },
@@ -87,7 +88,7 @@ mod tests {
                 SecretGroupContract {
                     group_name: "clickhouse".into(),
                     env_vars: vec![SecretEnvContract {
-                        env_var: "DFE_LOADER__CLICKHOUSE__PASSWORD".into(),
+                        env_var: "EVENT_LOADER__CLICKHOUSE__PASSWORD".into(),
                         key_name: "password".into(),
                         secret_key: "clickhouse-password".into(),
                     }],
@@ -111,6 +112,8 @@ mod tests {
             singleton: false,
             service_account: crate::deployment::ServiceAccount::Own,
             hot_paths: vec![],
+            openssl_conf: crate::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+            memory: None,
         }
     }
 
@@ -120,12 +123,12 @@ mod tests {
         let dockerfile = generate_dockerfile(&contract, None).unwrap();
 
         assert!(dockerfile.contains("FROM ubuntu:24.04"));
-        assert!(dockerfile.contains("COPY dfe-loader /usr/local/bin/dfe-loader"));
+        assert!(dockerfile.contains("COPY event-loader /usr/local/bin/event-loader"));
         assert!(dockerfile.contains("EXPOSE 9090"));
         assert!(dockerfile.contains("/dev/tcp/localhost/9090"));
         assert!(dockerfile.contains("GET /livez HTTP/1.0"));
-        assert!(dockerfile.contains("ENTRYPOINT [\"dfe-loader\"]"));
-        assert!(dockerfile.contains("CMD [\"--config\", \"/etc/dfe/loader.yaml\"]"));
+        assert!(dockerfile.contains("ENTRYPOINT [\"event-loader\"]"));
+        assert!(dockerfile.contains("CMD [\"--config\", \"/etc/event-loader/loader.yaml\"]"));
     }
 
     /// A production image has no HTTP client, so the compose healthcheck runs
@@ -155,7 +158,7 @@ mod tests {
 
     /// The header lines every generated Dockerfile starts with, before the
     /// licence and copyright.
-    const HEADER_TOP: &str = "# Project:   dfe-loader\n\
+    const HEADER_TOP: &str = "# Project:   event-loader\n\
                               # File:      Dockerfile\n\
                               # Purpose:   production container image\n\
                               #\n";
@@ -562,20 +565,20 @@ mod tests {
         let contract = test_contract();
         let compose = generate_compose_fragment(&contract).unwrap();
 
-        assert!(compose.contains("dfe-loader:"));
-        assert!(compose.contains("ghcr.io/hyperi-io/dfe-loader"));
+        assert!(compose.contains("event-loader:"));
+        assert!(compose.contains("registry.example.com/team/event-loader"));
         assert!(compose.contains("kafka:"));
         assert!(compose.contains("clickhouse:"));
         assert!(compose.contains("condition: service_healthy"));
         assert!(compose.contains("\"9090:9090\""));
-        assert!(compose.contains("loader.yaml:/etc/dfe/loader.yaml:ro"));
+        assert!(compose.contains("loader.yaml:/etc/event-loader/loader.yaml:ro"));
         assert!(compose.contains("deploy:"));
         assert!(compose.contains("resources:"));
         assert!(compose.contains("limits:"));
         // Defaulted, but overridable from the environment -- nobody should have
         // to hand-edit an AUTOGENERATED file to give a local run more headroom.
-        assert!(compose.contains("cpus: \"${DFE_LOADER_CPU_LIMIT:-2}\""));
-        assert!(compose.contains("memory: ${DFE_LOADER_MEM_LIMIT:-1G}"));
+        assert!(compose.contains("cpus: \"${EVENT_LOADER_CPU_LIMIT:-2}\""));
+        assert!(compose.contains("memory: ${EVENT_LOADER_MEM_LIMIT:-1G}"));
     }
 
     /// Compose's `command` replaces the image's CMD and is appended to its
@@ -590,7 +593,7 @@ mod tests {
         );
         let compose = generate_compose_fragment(&contract).unwrap();
         assert!(
-            compose.contains("    command: [\"--config\", \"/etc/dfe/loader.yaml\"]\n"),
+            compose.contains("    command: [\"--config\", \"/etc/event-loader/loader.yaml\"]\n"),
             "{compose}"
         );
     }
@@ -606,6 +609,36 @@ mod tests {
         ] {
             assert!(image.contains("useradd --create-home --uid 1000 appuser\n"));
             assert!(image.contains("\nUSER 1000\n"), "{image}");
+        }
+    }
+
+    /// An image names the Kafka TLS floor file in the env of its first
+    /// process, so no app sets it before its runtime starts. An empty
+    /// `openssl_conf` leaves `OPENSSL_CONF` unset.
+    #[test]
+    fn an_image_names_the_kafka_tls_floor_file_unless_opted_out() {
+        let mut contract = test_contract();
+        for (openssl_conf, line) in [
+            (
+                super::super::DEFAULT_OPENSSL_CONF,
+                Some("\nENV OPENSSL_CONF=/tmp/scalo-openssl.cnf\n"),
+            ),
+            (
+                "/var/run/app/openssl.cnf",
+                Some("\nENV OPENSSL_CONF=/var/run/app/openssl.cnf\n"),
+            ),
+            ("", None),
+        ] {
+            contract.openssl_conf = openssl_conf.to_string();
+            for image in [
+                generate_dockerfile(&contract, None).unwrap(),
+                generate_runtime_stage(&contract).unwrap(),
+            ] {
+                match line {
+                    Some(line) => assert!(image.contains(line), "{image}"),
+                    None => assert!(!image.contains("OPENSSL_CONF"), "{image}"),
+                }
+            }
         }
     }
 
@@ -665,12 +698,12 @@ mod tests {
     fn appuser_gets_a_workdir_and_owns_every_writable_path() {
         let mut contract = test_contract();
         contract.writable_paths = vec![
-            crate::deployment::WritablePath::new("spool", "/var/spool/dfe/archiver"),
+            crate::deployment::WritablePath::new("spool", "/var/spool/events/archiver"),
             crate::deployment::WritablePath::new("archive", "/var/data/it's here")
                 .persistent("5Gi"),
         ];
-        let mkdir = "RUN mkdir -p '/var/spool/dfe/archiver' '/var/data/it'\\''s here' \
-                     && chown 1000:1000 '/var/spool/dfe/archiver' '/var/data/it'\\''s here'";
+        let mkdir = "RUN mkdir -p '/var/spool/events/archiver' '/var/data/it'\\''s here' \
+                     && chown 1000:1000 '/var/spool/events/archiver' '/var/data/it'\\''s here'";
         for (name, text) in [
             ("dockerfile", generate_dockerfile(&contract, None).unwrap()),
             ("runtime stage", generate_runtime_stage(&contract).unwrap()),
@@ -716,7 +749,7 @@ mod tests {
             c.file.path = path.into();
             c
         };
-        let fleet = "/var/spool/dfe/dlq";
+        let fleet = "/var/spool/events/dlq";
         // (case, existing writable paths, dlq config, the paths after)
         let cases: [(&str, Vec<WritablePath>, DlqConfig, Vec<&str>); 8] = [
             (
@@ -763,9 +796,9 @@ mod tests {
             ),
             (
                 "already under a writable path",
-                vec![WritablePath::new("spool", "/var/spool/dfe")],
+                vec![WritablePath::new("spool", "/var/spool/events")],
                 dlq(true, true, DlqMode::Cascade, fleet),
-                vec!["/var/spool/dfe"],
+                vec!["/var/spool/events"],
             ),
         ];
         for (case, existing, config, want) in cases {
@@ -786,8 +819,7 @@ mod tests {
                 serde_json::from_str(&contract.to_json().unwrap()).unwrap();
             let rendered: Vec<&str> = json["writable_paths"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|w| w["path"].as_str()).collect())
-                .unwrap_or_default();
+                .map_or_default(|a| a.iter().filter_map(|w| w["path"].as_str()).collect());
             assert_eq!(rendered, want, "{case}: the chart's contract JSON");
             for (name, text) in [
                 ("dockerfile", generate_dockerfile(&contract, None).unwrap()),
@@ -801,6 +833,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `install_env` reaches the install of its own repo's packages only: not
+    /// the base install, not another repo's, and never an image `ENV`. Without
+    /// it the repo's packages share the single runtime install, as before.
+    #[test]
+    fn install_env_scopes_to_its_repos_packages() {
+        let install = "    && apt-get update && apt-get install -y --no-install-recommends \\\n       \
+                       vendor-runtime libgit2-1.9 \\\n";
+        let mut plain = test_contract();
+        plain.native_deps = deps_with_repo("debian:trixie-slim");
+        let text = generate_dockerfile(&plain, None).unwrap();
+        assert!(text.contains(install), "{text}");
+        assert!(!text.contains("ACCEPT_EULA"), "{text}");
+
+        let mut gated = plain.clone();
+        gated.native_deps.apt_repos[0]
+            .install_env
+            .insert("ACCEPT_EULA".into(), "Y".into());
+        gated.native_deps.apt_repos[0]
+            .install_env
+            .insert("NOTE".into(), "it's".into());
+        let text = generate_dockerfile(&gated, None).unwrap();
+        let expected = "    && apt-get update && apt-get install -y --no-install-recommends \\\n       \
+                        libgit2-1.9 \\\n    \
+                        && ACCEPT_EULA='Y' NOTE='it'\\''s' apt-get install -y --no-install-recommends \\\n       \
+                        vendor-runtime \\\n";
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            !text.lines().any(|l| l.starts_with("ENV ACCEPT_EULA")),
+            "{text}"
+        );
     }
 
     /// A production image keeps its repo's packages and drops every tool it
@@ -867,7 +931,9 @@ mod tests {
             }
             assert_eq!(
                 lines_after(&runtime, "# hadolint ignore=DL3022"),
-                ["COPY --from=builder /app/target/release/dfe-loader /usr/local/bin/dfe-loader"],
+                [
+                    "COPY --from=builder /app/target/release/event-loader /usr/local/bin/event-loader"
+                ],
                 "{runtime}"
             );
             assert!(!dockerfile.contains("DL3022"), "{dockerfile}");

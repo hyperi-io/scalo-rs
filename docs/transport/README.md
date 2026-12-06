@@ -2,7 +2,7 @@
 
 The transport layer is the boundary between an app and any
 message-shaped backend -- Kafka, gRPC, Memory, File, Pipe,
-HTTP. Apps depend on the traits, and the concrete backend is selected
+HTTP, Syslog, OTLP. Apps depend on the traits, and the concrete backend is selected
 at runtime from config. Embedded filter engine, embedded metrics,
 embedded propagation -- see [filter-engine.md](filter-engine.md) and
 [backends.md](backends.md).
@@ -17,18 +17,20 @@ Four traits stack: sender and receiver each extend `TransportBase`, and `Transpo
 classDiagram
     direction LR
     accTitle: L4 Detail -- Transport traits
-    accDescr: TransportSender and TransportReceiver each extend TransportBase, which carries close, is_healthy, name and healthcheck. Transport extends both through a blanket impl.
+    accDescr: TransportSender and TransportReceiver each extend TransportBase, which carries close, is_healthy, name, healthcheck and delivery_guarantee. Transport extends both through a blanket impl.
     class TransportBase {
         <<trait>>
         +close()
         +is_healthy()
         +name()
         +healthcheck()
+        +delivery_guarantee()
     }
     class TransportSender {
         <<trait>>
         +send(destination, payload)
         +send_batch(records)
+        +send_batch_by(records, deadline)
     }
     class TransportReceiver {
         <<trait>>
@@ -58,7 +60,7 @@ classDiagram
 and `commit`. Native async-fn-in-trait is not object-safe -- the
 opaque return type means `Box<dyn TransportSender>` won't compile.
 
-The fix is **enum dispatch**, not `dyn`.
+The fix is **enum dispatch**, not `dyn`. A sender the app writes itself goes behind `DynTransportSender`, the boxed-future form every `TransportSender` gets through a blanket impl, as `AnySender::Custom` ([custom.md](custom.md)).
 
 ---
 
@@ -126,9 +128,9 @@ provenance.
 | HTTP | No-op -- the server answered when the record was queued |
 | Pipe | No-op -- stdin cannot be read again |
 
-**Releasing**: `release(&tokens, status)` is `commit` with the merged delivery status of every piece built from the tokens' records. `Delivered`, `Dropped` and `Rejected` release the source, and `Errored` withholds it so the records are delivered again. The default commits when the status allows it. A source that can hold its acknowledgement exposes `ack_control()` (`AckControl`: `enabled`, `arm`, `held`) and names a `hold_deadline` where a sender waits on it. Kafka armed commits each partition only up to its lowest offset not yet released, so releases may arrive in any order. The `BatchEngine` pipeline builder drives all of this ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md)), and a hand-rolled loop uses `SourceAck`. Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka and gRPC are ack-capable. HTTP and file sources are not, and pipe and memory have nothing to hold, so under those four the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
+**Releasing**: `release(&tokens, status)` is `commit` with the merged delivery status of every piece built from the tokens' records. `Delivered`, `Dropped` and `Rejected` release the source, and `Errored` withholds it so the records are delivered again. The default commits when the status allows it. A source that can hold its acknowledgement exposes `ack_control()` (`AckControl`: `enabled`, `arm`, `held`) and names a `hold_deadline` where a sender waits on it. Kafka armed commits each partition only up to its lowest offset not yet released, so releases may arrive in any order. The `BatchEngine` pipeline builder drives all of this ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md)), and a hand-rolled loop uses `SourceAck`. Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka, gRPC, HTTP and file are ack-capable, HTTP and file only with the section present. Pipe, memory and syslog have nothing to hold, so under those three the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
 
-**Closing a receiver**: after `close()`, `recv` returns the records the source had acknowledged to their senders, then `TransportError::Closed`. A receiving service therefore shuts down with `close()`, then `recv` until `Closed`, then its final flush, and the `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine.md](../pipeline/batch-engine.md#shutdown)). The HTTP server, the memory transport, and a gRPC server that is unarmed or has acknowledgements off hold acknowledged records until `recv` takes them. An armed gRPC server has acknowledged nothing it still queues: `recv` returns those records too, and each push is answered once its records are released, or `Unavailable` at the drain deadline ([backends.md](backends.md#grpc)). Kafka and file report `Closed` at once and re-deliver what was not committed. Pipe acknowledges nothing, and reports `Closed` at once too.
+**Closing a receiver**: after `close()`, `recv` returns the records the source had acknowledged to their senders, then `TransportError::Closed`. A receiving service therefore shuts down with `close()`, then `recv` until `Closed`, then its final flush, and the `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine.md](../pipeline/batch-engine.md#shutdown)). The memory transport, and a gRPC or HTTP server that is unarmed or has acknowledgements off, hold acknowledged records until `recv` takes them. An armed gRPC or HTTP server has acknowledged nothing it still queues: `recv` returns those records too, and each push is answered once its records are released, or refused for a retry at the drain deadline (gRPC) or `max_hold_ms` (HTTP) ([backends.md](backends.md#grpc)). Kafka and file report `Closed` at once and re-deliver what was not committed. Pipe acknowledges nothing, and reports `Closed` at once too.
 
 ---
 
@@ -212,9 +214,12 @@ routes per record, and a sink stage sends 1:1. See [routing.md](routing.md).
 | `RoutedSender::from_route_configs(routes, default).await` | Per-key routing factory |
 | `WorkBatch<Token>` / `Record` | What `recv` returns: records + source acks + inline DLQ entries |
 | `Message<Token>` | Payload + key + token + timestamp + format |
-| `SendResult` | `Ok` / `Backpressured` / `Fatal(err)` / `FilteredDlq` |
-| `TransportConfig` | Top-level config struct read by the factory |
-| `TransportType` | Enum: `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http` |
+| `SendResult` | `Ok` / `Backpressured` / `RetryAfter(wait)` / `Reject(err)` / `FilteredDlq` / `Fatal(err)`, compared in [custom.md](custom.md#what-a-send-answers) |
+| `TransportSender::send_batch_by(&records, deadline)` | A block answered by a `tokio::time::Instant`, `Backpressured` once it passes |
+| `TransportBase::delivery_guarantee()` | `Acknowledged` / `Written` / `FireAndForget`, required of every transport |
+| `TransportConfig` | Top-level config struct read by the factory. `delivery: ack \| flush \| none` (default `ack`) refuses a sender below it |
+| `TransportType` | Enum: `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http`, `Syslog`, `Otlp`, `Custom(name)` |
+| `register_sender(name, constructor)` / `AnySender::Custom` / `DynTransportSender` | An app's own sender, built from config by type name ([custom.md](custom.md)) |
 
 Source: [../../src/transport/](../../src/transport/) -- particularly
 [mod.rs](../../src/transport/mod.rs),
@@ -226,9 +231,14 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 
 ## Related
 
-- [backends.md](backends.md) -- six concrete backends, config and deps
-- [filter-engine.md](filter-engine.md) -- tiered CEL filtering
+- [backends.md](backends.md) -- seven concrete backends, config and deps
+- [syslog.md](syslog.md) -- syslog sent over TCP, TLS, UDP and RELP, received over TCP, TLS and UDP
+- [grpc.md](grpc.md) -- gRPC `send_batch` blocks joined into one call
+- [http.md](http.md) -- HTTP sending: credentials, framing, failover, proxy, status answers
+- [otlp.md](otlp.md) -- OTLP log records to a collector, send only
+- [filter-engine.md](filter-engine.md) -- tiered [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filtering
 - [routing.md](routing.md) -- `RoutedSender` for originators
+- [custom.md](custom.md) -- writing a custom sender, the delivery guarantee
 - [../auto-wiring.md](../auto-wiring.md) -- factory in the pillar model
 - [../integration.md](../integration.md) -- ServiceApp wiring recipe
 - [../feature-flags.md](../feature-flags.md) -- per-backend features

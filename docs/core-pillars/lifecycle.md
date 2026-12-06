@@ -70,7 +70,7 @@ flowchart LR
     class state decision
 ```
 
-*Figure 1. L4 Detail -- Idle gate. The dotted arrows are the wake, which re-reads the config before asking again.* Up: [Core pillars](README.md).
+*Figure 1. L4 Detail -- Idle gate. A config change wakes the park, and the reload re-reads the config before the gate asks again.* Up: [Core pillars](README.md).
 
 ---
 
@@ -88,8 +88,8 @@ Ready is deliberate: a deploy's readiness gate fails any pod that is not
 `n/n Ready`, so an idle app that reported not-ready would fail the deploy it was
 meant to survive.
 
-The gate parks on [`ConfigWatch`](config.md) -- the same file-mtime poll and
-SIGHUP the reloader uses -- re-reads through the app's `load_config`, and
+The gate parks on [`ConfigWatch`](config.md) -- the same file poll and
+SIGHUP (Unix only) the reloader uses -- re-reads through the app's `load_config`, and
 re-evaluates the predicate. A load that fails while idle is logged and the
 previous config kept. Shutdown while idle exits 0 rather than starting work on
 the way out.

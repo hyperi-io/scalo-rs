@@ -30,7 +30,9 @@
 //!
 //! None of these traits is object safe: every async method returns
 //! `impl Future`, so `Box<dyn TransportSender>` does not compile. Runtime
-//! selection uses enum dispatch instead.
+//! selection uses enum dispatch instead, and a sender the app writes itself
+//! goes behind [`DynTransportSender`], the boxed-future form every
+//! `TransportSender` gets through a blanket impl, as [`AnySender::Custom`].
 //!
 //! - **Output stages** (DLQ, forwarding, archiving): [`AnySender`] when config
 //!   picks the backend, or a generic `S: TransportSender`
@@ -51,6 +53,9 @@
 //! | **File** | Yes | Yes | Debugging, audit trails, replay |
 //! | **Pipe** | Yes | Yes | Unix pipelines, sidecar pattern |
 //! | **HTTP** | Yes | Yes | Webhook delivery, REST ingest |
+//! | **Syslog** | Yes | No | RFC 5424 and 3164 over TCP, TLS, UDP and RELP |
+//! | **OTLP** | Yes | No | Log records to an OpenTelemetry collector |
+//! | **Custom** | Yes | No | A sender the app registers with [`register_sender`] |
 //!
 //! ## Example
 //!
@@ -64,13 +69,31 @@
 
 pub mod ack;
 pub mod codec;
+#[cfg(any(
+    feature = "transport-file",
+    feature = "transport-pipe",
+    feature = "transport-http",
+    feature = "transport-grpc",
+    feature = "transport-kafka",
+    feature = "transport-syslog",
+    feature = "transport-otlp"
+))]
+mod core;
+mod custom;
+mod delivery;
 mod detect;
 mod error;
 pub mod factory;
 pub mod filter;
 pub mod finalizer;
 pub mod hold;
+#[cfg(any(
+    feature = "transport-grpc",
+    all(feature = "transport-http", feature = "http-server")
+))]
+pub(crate) mod pending;
 pub mod propagation;
+mod resolver;
 mod traits;
 mod types;
 mod work_batch;
@@ -109,27 +132,49 @@ pub mod file;
 #[cfg(feature = "transport-http")]
 pub mod http;
 
+#[cfg(feature = "transport-proxy")]
+pub mod proxy;
+
+#[cfg(feature = "transport-syslog")]
+pub mod syslog;
+
+#[cfg(feature = "transport-otlp")]
+pub mod otlp;
+
+#[cfg(feature = "transport-otlp")]
+mod connect_to;
+
+#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
+mod tonic_channel;
+
 pub mod routed;
 
 #[cfg(feature = "transport-test-support")]
 pub mod test_support;
 
 // Re-exports -- traits and factory
+pub use crate::framing::FramingError;
 pub use ack::{
     AckControl, AckKind, AcknowledgementsConfig, AcknowledgingReceiver, DEAD_LETTER_REJECTED,
     DeadLetter, DeadLetterReason, HeldAcks, SinkConfirmation, SourceAck, screen,
 };
 pub use codec::{CodecError, FieldRef, ParsedPayload, parse};
+pub use custom::{
+    BoxSendFuture, CustomSenderConfig, DynTransportSender, SenderConstructor, register_sender,
+    registered_senders,
+};
+pub use delivery::{DeliveryGuarantee, DeliveryRequirement};
 pub use error::{TransportError, TransportResult};
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
+pub use resolver::ConnectResolver;
 pub use routed::RoutedSender;
 pub use traits::{
     CommitToken, FromCascade, HealthcheckConfig, RecvBatch, RecvLimits, Transport, TransportBase,
     TransportReceiver, TransportSender, boot_healthcheck,
 };
 pub use types::{Message, SendResult, TransportConfig, TransportType};
-pub use work_batch::{FramingError, Record, RecordCodecError, RecordMeta, WorkBatch};
+pub use work_batch::{Record, RecordCodecError, RecordMeta, TIME_UNIX_NANO_HEADER, WorkBatch};
 
 #[cfg(feature = "transport-kafka")]
 pub use kafka::KafkaTransport;
@@ -145,6 +190,9 @@ pub use vector_compat::{VectorCompatClient, VectorCompatService};
 #[cfg(feature = "transport-memory")]
 pub use memory::{MemoryConfig, MemoryToken, MemoryTransport};
 
+#[cfg(feature = "transport-proxy")]
+pub use proxy::{ProxyConfig, ProxyDialer, ProxyError, ProxyRefused};
+
 #[cfg(feature = "transport-pipe")]
 pub use pipe::{PipeToken, PipeTransport, PipeTransportConfig};
 
@@ -152,4 +200,12 @@ pub use pipe::{PipeToken, PipeTransport, PipeTransportConfig};
 pub use file::{FileToken, FileTransport, FileTransportConfig};
 
 #[cfg(feature = "transport-http")]
-pub use http::{HttpToken, HttpTransport, HttpTransportConfig};
+pub use http::{
+    HttpAuth, HttpEndpoint, HttpToken, HttpTransport, HttpTransportBuilder, HttpTransportConfig,
+};
+
+#[cfg(feature = "transport-syslog")]
+pub use syslog::{SyslogConfig, SyslogTransport, SyslogTransportBuilder};
+
+#[cfg(feature = "transport-otlp")]
+pub use otlp::{OTLP_ACCEPTS, OtlpConfig, OtlpMetricExporter, OtlpProtocol, OtlpTransport};

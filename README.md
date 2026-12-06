@@ -7,14 +7,18 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](https://www.apache.org/licenses/LICENSE-2.0)
 <!-- BADGES:END -->
 
-The runtime layer for Rust data-plane services: config, logging, metrics, health, backpressure and transports.
+scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
 
 It all comes wired together, secrets included. In a DFE deployment every Rust service is built on it, so they all read config, log, report and shed load the same way.
+
+![scalo for Rust showing structured logs, layered config, built-in metrics, deployment artefacts from code and redacted secrets](https://hyperi.io/wp-content/uploads/capture/scalo-rs.b55a712a.gif)
+
+More at <https://hyperi.io/open-source/scalo-rs/>.
 
 ## What it gives you
 
 - A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
-- Structured logs, JSON in a container and readable text at a terminal, with passwords, tokens, keys and named personal-data fields written as `[REDACTED]`.
+- Structured logs, JSON in a container and readable text at a terminal, with passwords, tokens, keys, gitleaks-detected secrets and named personal-data fields written as a redaction token such as `[CREDENTIAL_FIELD_REDACTED]`.
 - Prometheus and OpenTelemetry metrics, with `/livez` and `/readyz` on the same listener as `/metrics`.
 - A cgroup-aware memory guard, so a service stops taking work before the kernel OOM-kills it.
 - Kafka, gRPC, HTTP, file, pipe and in-memory transports behind one sender and receiver interface.

@@ -17,6 +17,10 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
+use cel::common::value::{CowVal, Val};
+use grippo::number::{Number, NumberReading};
+use grippo::record::{Json, Miss, Record, Typed};
+
 use super::MAX_TARGETS;
 use super::compile::{Action, Condition, FieldId, Matcher, RuleSet, Test};
 use super::field::{FieldSource, Lookup};
@@ -350,21 +354,36 @@ impl RuleSet {
                 target: t,
                 record,
             };
-            for index in target.rules.clone() {
-                let rule = &self.rules[index];
-                if !pass.holds(&rule.condition, &slots, &mut cache) {
-                    continue;
-                }
-                if let Some(value) = pass.resolve(&rule.action, &slots, &mut cache) {
-                    slots[t] = Some(Assignment {
-                        value,
-                        rule: Some(RuleRef {
-                            index,
-                            id: &rule.id,
-                        }),
-                    });
+            let mut runs = target.runs.iter().peekable();
+            let mut index = target.rules.start;
+            while index < target.rules.end {
+                // Candidate rows as offsets from `base`, then the next row to try.
+                let (candidates, base, next): (&[usize], usize, usize) =
+                    if let Some(run) = runs.next_if(|run| run.rules.start == index) {
+                        let found = pass.read(run.field, &slots, &mut cache);
+                        (run.rows(&found), run.rules.start, run.rules.end)
+                    } else if pass.holds(&self.rules[index].condition, &slots, &mut cache) {
+                        (&[0], index, index + 1)
+                    } else {
+                        (&[], index, index + 1)
+                    };
+                let assigned = candidates.iter().find_map(|&offset| {
+                    let row = base + offset;
+                    let rule = &self.rules[row];
+                    pass.resolve(&rule.action, &slots, &mut cache)
+                        .map(|value| Assignment {
+                            value,
+                            rule: Some(RuleRef {
+                                index: row,
+                                id: &rule.id,
+                            }),
+                        })
+                });
+                if assigned.is_some() {
+                    slots[t] = assigned;
                     break;
                 }
+                index = next;
             }
         }
         let clamp = clamp.and_then(|clamp| self.clamp(record, clamp, &mut slots));
@@ -488,6 +507,7 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
         match condition {
             Condition::Always => true,
             Condition::Native(matcher) => self.matches(matcher, slots, cache),
+            Condition::Lowered(program) => self.lowered_holds(program, slots),
             Condition::Cel(program) => self.cel_holds(program, slots),
         }
     }
@@ -510,11 +530,54 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
         }
     }
 
+    /// Each other target whose field is one root key, with the value a
+    /// condition reads for it: its new value, else what
+    /// [`FieldSource::unassigned_target`] gives.
+    fn other_targets<'s>(
+        &self,
+        slots: &'s [Option<Assignment<'a>>],
+    ) -> [Option<(&'a str, Lookup<'s>)>; MAX_TARGETS]
+    where
+        'a: 's,
+    {
+        let mut found = [const { None }; MAX_TARGETS];
+        for (i, target) in self.set.targets.iter().enumerate() {
+            if i == self.target || target.field.segments().len() != 1 {
+                continue;
+            }
+            let value = slots[i].as_ref().map_or_else(
+                || self.record.unassigned_target(&target.field),
+                |assigned| Lookup::Text(Cow::Borrowed(&assigned.value)),
+            );
+            found[i] = Some((target.field.as_str(), value));
+        }
+        found
+    }
+
+    fn lowered_holds(
+        &self,
+        program: &grippo::expr::Program,
+        slots: &[Option<Assignment<'a>>],
+    ) -> bool {
+        let Some(json) = self.record.json() else {
+            return false;
+        };
+        let targets = self.other_targets(slots);
+        program.matches_record(Overlay {
+            json: Json::new(&json),
+            targets: &targets,
+        })
+    }
+
     fn cel_holds(&self, program: &cel::Program, slots: &[Option<Assignment<'a>>]) -> bool {
         let Some(env) = &self.set.cel_env else {
             return false;
         };
-        let resolver = Resolver { pass: self, slots };
+        let resolver = Resolver {
+            pass: self,
+            slots,
+            json: self.record.json(),
+        };
         let mut context = cel::Context::with_env(Arc::clone(env));
         context.set_variable_resolver(&resolver);
         matches!(program.execute(&context), Ok(cel::Value::Bool(true)))
@@ -544,10 +607,29 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
 struct Resolver<'p, 'a, R: ?Sized> {
     pass: &'p Pass<'a, R>,
     slots: &'p [Option<Assignment<'a>>],
+    json: Option<Cow<'a, [u8]>>,
+}
+
+impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
+    /// The record's top-level field `name` as a CEL value.
+    fn root(&self, name: &str) -> Option<cel::Value> {
+        let lazy = sonic_rs::get_from_slice(self.json.as_deref()?, [name]).ok()?;
+        let value: serde_json::Value = sonic_rs::from_str(lazy.as_raw_str()).ok()?;
+        Some(crate::expression::evaluator::json_to_cel(&value))
+    }
 }
 
 impl<R: FieldSource + ?Sized> cel::context::VariableResolver for Resolver<'_, '_, R> {
-    fn resolve(&self, name: &str) -> Option<cel::Value> {
+    fn resolve<'b>(&'b self, name: &str) -> Option<CowVal<'b, 'b>> {
+        let value: Box<dyn Val> = self.value(name)?.try_into().ok()?;
+        Some(CowVal::Owned(value))
+    }
+}
+
+impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
+    /// The value a CEL condition reads for `name`: another target's, else the
+    /// record's top-level field.
+    fn value(&self, name: &str) -> Option<cel::Value> {
         let other = self
             .pass
             .set
@@ -556,28 +638,131 @@ impl<R: FieldSource + ?Sized> cel::context::VariableResolver for Resolver<'_, '_
             .position(|t| t.field.as_str() == name)
             .filter(|&i| i != self.pass.target);
         let Some(other) = other else {
-            return self.pass.record.cel_value(name);
+            return self.root(name);
         };
-        match &self.slots[other] {
-            Some(assigned) => Some(cel::Value::String(Arc::new(assigned.value.to_string()))),
-            None => self.pass.record.unassigned_target_cel(name),
+        if let Some(assigned) = &self.slots[other] {
+            return Some(cel::Value::String(Arc::new(assigned.value.to_string())));
+        }
+        let field = &self.pass.set.targets[other].field;
+        match self.pass.record.unassigned_target(field) {
+            Lookup::Text(text) => Some(cel::Value::String(Arc::new(text.into_owned()))),
+            Lookup::Number(text) => Some(match typed_number(&text) {
+                Typed::Int(n) => cel::Value::Int(n),
+                Typed::Uint(n) => cel::Value::UInt(n),
+                Typed::Double(n) => cel::Value::Float(n),
+                _ => cel::Value::String(Arc::new(text.into_owned())),
+            }),
+            Lookup::Null => Some(cel::Value::Null),
+            Lookup::Composite => self.root(name),
+            Lookup::Missing => None,
+        }
+    }
+}
+
+/// A number's text typed as a cel context built from JSON types it: an int
+/// when it fits `i64`, then a uint, then a double.
+fn typed_number(text: &str) -> Typed<'static> {
+    text.parse::<i64>()
+        .map(Typed::Int)
+        .or_else(|_| text.parse::<u64>().map(Typed::Uint))
+        .or_else(|_| text.parse::<f64>().map(Typed::Double))
+        .unwrap_or(Typed::Null)
+}
+
+/// A number's text typed without rounding: an int when it fits `i64`, then a
+/// uint, then a double, else the text as written.
+fn typed_number_exact(text: &str) -> Typed<'_> {
+    match NumberReading::Exact.read(text) {
+        Some(Number::Int(n)) => Typed::Int(n),
+        Some(Number::UInt(n)) => Typed::Uint(n),
+        Some(Number::Float(n)) => Typed::Double(n),
+        _ => Typed::Str(Cow::Borrowed(text)),
+    }
+}
+
+/// The record's JSON as a lowered `when` reads it, with each other target's
+/// field holding the value [`Pass::other_targets`] gives it.
+#[derive(Clone, Copy)]
+struct Overlay<'r> {
+    json: Json<'r>,
+    targets: &'r [Option<(&'r str, Lookup<'r>)>],
+}
+
+/// Where a value an [`Overlay`] found sits.
+#[derive(Clone, Copy)]
+enum At<'r> {
+    Json(&'r str),
+    Target(&'r Lookup<'r>),
+}
+
+impl<'r> Overlay<'r> {
+    fn target(self, root: &str) -> Option<&'r Lookup<'r>> {
+        self.targets
+            .iter()
+            .flatten()
+            .find(|(field, _)| *field == root)
+            .map(|(_, value)| value)
+    }
+}
+
+impl<'r> Record<'r> for Overlay<'r> {
+    type At = At<'r>;
+
+    fn find<K: AsRef<str>>(self, path: &[K]) -> Result<At<'r>, Miss> {
+        let target = path.first().and_then(|root| self.target(root.as_ref()));
+        match target {
+            None | Some(Lookup::Composite) => self.json.find(path).map(At::Json),
+            Some(Lookup::Missing) => Err(Miss::MissingRoot),
+            Some(value) if path.len() == 1 => Ok(At::Target(value)),
+            Some(_) => Err(Miss::WrongParentType),
+        }
+    }
+
+    fn find_below<K: AsRef<str>>(self, at: At<'r>, path: &[K]) -> Result<At<'r>, Miss> {
+        match at {
+            At::Json(raw) => self.json.find_below(raw, path).map(At::Json),
+            At::Target(_) if path.is_empty() => Ok(at),
+            At::Target(_) => Err(Miss::WrongParentType),
+        }
+    }
+
+    fn typed(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+        match at {
+            At::Json(raw) => self.json.typed(raw),
+            At::Target(Lookup::Text(text)) => Ok(Typed::Str(Cow::Borrowed(text))),
+            At::Target(Lookup::Number(text)) => Ok(typed_number(text)),
+            At::Target(_) => Ok(Typed::Null),
+        }
+    }
+
+    fn typed_exact(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+        match at {
+            At::Json(raw) => self.json.typed_exact(raw),
+            At::Target(Lookup::Number(text)) => Ok(typed_number_exact(text)),
+            At::Target(_) => self.typed(at),
+        }
+    }
+
+    fn text(self, at: At<'r>) -> Result<Cow<'r, str>, Miss> {
+        match at {
+            At::Json(raw) => self.json.text(raw),
+            At::Target(value) => Ok(Cow::Borrowed(value.text().unwrap_or("null"))),
         }
     }
 }
 
 fn test_holds(check: &Test, found: &Lookup<'_>) -> bool {
-    if let Test::Exists = check {
-        return match found {
-            Lookup::Text(text) => !text.is_empty(),
-            Lookup::Composite => true,
-            Lookup::Missing | Lookup::Null => false,
-        };
+    match (check, found) {
+        (Test::Exists, Lookup::Composite) => return true,
+        (Test::Equals { number, .. }, Lookup::Number(text)) => return **text == **number,
+        _ => {}
     }
-    let Lookup::Text(text) = found else {
+    let Some(text) = found.text() else {
         return false;
     };
     match check {
-        Test::Equals(value) => text.as_ref() == value.as_ref(),
+        Test::Exists => !text.is_empty(),
+        Test::Equals { text: value, .. } => text == value.as_ref(),
         Test::StartsWith(value) => text.starts_with(value.as_ref()),
         Test::EndsWith(value) => text.ends_with(value.as_ref()),
         Test::Contains(finder) => finder.find(text.as_bytes()).is_some(),
@@ -593,6 +778,5 @@ fn test_holds(check: &Test, found: &Lookup<'_>) -> bool {
             (*min..=*max).contains(&len)
         }
         Test::Regex(matcher) => matcher.is_match(text.as_bytes()),
-        Test::Exists => unreachable!("invariant: exists returned above"),
     }
 }

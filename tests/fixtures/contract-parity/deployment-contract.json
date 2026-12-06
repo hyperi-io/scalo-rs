@@ -251,6 +251,10 @@
           "description": "Broker list.",
           "example": [
             "broker:9092"
+          ],
+          "schema_path": "source.brokers",
+          "suggested_values": [
+            "localhost:9092"
           ]
         },
         {
@@ -333,5 +337,6 @@
   "hot_paths": [
     "rules",
     "routing.source_rules"
-  ]
+  ],
+  "openssl_conf": ""
 }

@@ -1,9 +1,6 @@
 # HTTP client
 
-`HttpClient` is the wrapping `reqwest::Client` you should use for every
-outbound HTTP call from a service. It wires exponential backoff with
-jitter (the `backon` crate) around every request, owns a connection
-pool, emits the request metrics, and reads its config from the cascade.
+`HttpClient` is the wrapping `reqwest::Client` you should use for every outbound HTTP call from a service. It retries every request through `backon`'s retry loop on the `scalo::backoff` schedule, owns a connection pool, emits the request metrics, and reads its config from the cascade.
 
 Use this rather than rolling a `reqwest::Client` per call site -- the
 retry policy, the `Retry-After` handling and the metrics all come with
@@ -34,9 +31,7 @@ transfer, say).
 
 ## What the retry loop gives you
 
-- Retry with exponential backoff and jitter, on the transient set
-  only: 408, 429, 500, 502, 503, 504, plus connect and timeout failures.
-  Any other 4xx returns immediately.
+- Retry on the transient set only: 408, 429, 500, 502, 503, 504, plus connect and timeout failures. Any other 4xx returns immediately. The first wait is `min_retry_interval_ms`, doubled on each retry with +/-20% jitter, and no wait passes `max_retry_interval_ms`.
 - Idempotent methods only by default. GET, HEAD, PUT, DELETE and
   OPTIONS are replayable, and POST and PATCH need
   `retry_non_idempotent: true`, which is for endpoints that dedupe. A
@@ -124,10 +119,14 @@ http_client:
   max_retry_interval_ms: 30000
   retry_non_idempotent: false
   user_agent: "my-app/1.0"
+  tls:
+    profile: standard
 ```
 
 `max_retries: 0` disables retries. `user_agent` unset leaves reqwest's
 own default.
+
+`tls` is the client section every scalo TLS client reads ([tls.md](tls.md), [../tls-profiles.md](../tls-profiles.md)), minus `server_name`: the URL's host is the name checked. The client builds it when created, so it needs a root store, or `trust: bundle` with CA files.
 
 Redirects are not in the config: they are a property of what the client
 is for, so they are set where it is built.

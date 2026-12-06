@@ -113,7 +113,7 @@
     "base_image": {
       "description": "Base container image for the runtime stage.",
       "type": "string",
-      "default": "debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad"
+      "default": "ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
     },
     "native_deps": {
       "description": "Runtime native dependencies for the container image.\n\nUse [`NativeDepsContract::for_scalo_features`] to auto-populate from\nscalo feature flags. The Dockerfile generator emits the correct\nAPT repo setup and package installation commands.",
@@ -176,6 +176,17 @@
       "description": "The app's own CPU and memory requests and limits. Empty values leave\nthe chart's defaults in place. Deployment values override both.",
       "$ref": "#/$defs/ResourcesContract"
     },
+    "memory": {
+      "description": "Memory the service held under the standard load, from a `bench-memory`\nrun. Only `generate-artefacts --memory-profile` sets it, and\n`generate-artefacts` rejects a contract that sets it in code. Left out\nof the serialised contract while `None`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MemoryProfile"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "security": {
       "description": "The user, group and Linux capabilities the image runs with.",
       "$ref": "#/$defs/SecurityContract",
@@ -203,6 +214,11 @@
         "type": "string",
         "pattern": "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*$"
       }
+    },
+    "openssl_conf": {
+      "description": "The file `OPENSSL_CONF` names in the image and the pod, where a Kafka\nclient writes its OpenSSL TLS floor (`docs/tls-profiles.md`). Empty\nsets no `OPENSSL_CONF`, for an app with no Kafka client whose child\nprocesses should read the distro's OpenSSL config. Left out of the\nserialised contract at its default.",
+      "type": "string",
+      "default": "/tmp/scalo-openssl.cnf"
     }
   },
   "required": [
@@ -590,6 +606,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "install_env": {
+          "description": "Environment set for the `apt-get install` of this repo's packages only.\n\nEmitted as a prefix on that one command, never as an image `ENV`, so the\nvalue does not reach the running container. For a package whose\npreinst refuses to run until a licence is accepted, e.g.\n`ACCEPT_EULA=Y`. Values are single-quoted in the Dockerfile.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -603,7 +626,12 @@
       "description": "A distro release we can generate runtime package names for.\n\nRuntime package names are release-specific: soname-versioned packages bake\nthe library version into the package name (`libgit2-1.9` vs `libgit2-1.7`)\nand do not alias, so installing the wrong one fails the build outright.\n\nThis is an explicit contract value, NOT something inferred from the base\nimage on every use. [`from_base_image`](Self::from_base_image) is a\nbest-effort convenience for the recognisable cases only: a digest-pinned\nreference (`debian@sha256:...`) carries no codename at all, and a rolling\nalias (`debian:stable-slim`) means a different release every couple of\nyears. Both return `None` so the caller falls back to a stated default\ninstead of silently borrowing another distro's package names.",
       "oneOf": [
         {
-          "description": "Debian 13 \"trixie\" -- the org default.",
+          "description": "Ubuntu 26.04 \"resolute\" -- the org default.",
+          "type": "string",
+          "const": "resolute"
+        },
+        {
+          "description": "Debian 13 \"trixie\".",
           "type": "string",
           "const": "trixie"
         },
@@ -782,6 +810,20 @@
         },
         "example": {
           "description": "Example value. Omitted when absent."
+        },
+        "schema_path": {
+          "description": "Dotted path of the config option this field describes, in the app's\nconfig schema (`store.protocol`). The drift check resolves it, and a\nfield with `enum_values` needs one. Omitted when absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "suggested_values": {
+          "description": "Values a UI offers for an open field, which still takes any value. A\nclosed set is `enum_values` instead. Omitted when empty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -916,6 +958,125 @@
           "type": "string"
         }
       }
+    },
+    "MemoryProfile": {
+      "description": "Memory a service held over one `bench-memory` run, and the load it ran under.\n\nA chart can take its memory request from `avg_bytes` and its limit from\n`max_bytes` plus headroom, below the contract's `resources` and the\ndeployment's values. The contract's `validate()` rejects a profile with a\nzero figure, or whose min, average and max bytes do not rise in that order.",
+      "type": "object",
+      "properties": {
+        "min_bytes": {
+          "description": "Lowest sample over the window, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "avg_bytes": {
+          "description": "Mean of the samples, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "max_bytes": {
+          "description": "Highest sample, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "load": {
+          "description": "The load offered while the samples were taken.",
+          "$ref": "#/$defs/BenchLoad"
+        },
+        "warmup_seconds": {
+          "description": "Seconds the load ran before the first sample.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "window_seconds": {
+          "description": "Seconds the samples span.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "samples": {
+          "description": "How many samples the figures come from.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        },
+        "reading": {
+          "description": "What each sample read.",
+          "$ref": "#/$defs/MemoryReading"
+        }
+      },
+      "required": [
+        "min_bytes",
+        "avg_bytes",
+        "max_bytes",
+        "load",
+        "warmup_seconds",
+        "window_seconds",
+        "samples",
+        "reading"
+      ]
+    },
+    "BenchLoad": {
+      "description": "The synthetic load `bench-memory` offers the pipeline.",
+      "type": "object",
+      "properties": {
+        "records_per_second": {
+          "description": "JSON records a second offered to the pipeline's source, across all\nproducers.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "record_bytes": {
+          "description": "Bytes in each record.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "sources": {
+          "description": "Producers feeding the source at once, each offering an even share of\nthe rate.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "records_per_second",
+        "record_bytes",
+        "sources"
+      ]
+    },
+    "MemoryReading": {
+      "description": "What a memory sample reads, the source the memory guard reads by default.\n\nSerialised in kebab case: `cgroup-v2`, `proc-status` and so on.",
+      "oneOf": [
+        {
+          "description": "The cgroup v2 working set, `memory.current` less `inactive_file`, which\nis what kubelet evicts on. It covers every process in the cgroup.",
+          "type": "string",
+          "const": "cgroup-v2"
+        },
+        {
+          "description": "The cgroup v1 working set, `memory.usage_in_bytes` less\n`total_inactive_file`.",
+          "type": "string",
+          "const": "cgroup-v1"
+        },
+        {
+          "description": "This process's `VmRSS` from `/proc/self/status`, on a Linux host with\nno cgroup memory controller of its own.",
+          "type": "string",
+          "const": "proc-status"
+        },
+        {
+          "description": "This process's working set on Windows.",
+          "type": "string",
+          "const": "working-set"
+        },
+        {
+          "description": "This process's resident size on macOS.",
+          "type": "string",
+          "const": "task-info"
+        }
+      ]
     },
     "SecurityContract": {
       "description": "The identity and privileges the container runs with.\n\nThe defaults match the image the Dockerfile generator writes: uid and gid\n1000, a read-only root filesystem and no added capability.",

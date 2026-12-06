@@ -4,6 +4,341 @@ API and behaviour changes that need a consumer adjustment, indexed by the
 scalo release where each first ships. Read the sections between your current
 release and the target before bumping.
 
+From 2.14.41 each release has its own file in [migrations/](migrations/): [2.14.41](migrations/2.14.41.md), [2.14.42](migrations/2.14.42.md), [2.14.43](migrations/2.14.43.md), [2.14.45](migrations/2.14.45.md), [2.14.46](migrations/2.14.46.md), [2.14.47](migrations/2.14.47.md), [2.14.48](migrations/2.14.48.md), [2.14.49](migrations/2.14.49.md), [2.14.53](migrations/2.14.53.md), [2.14.54](migrations/2.14.54.md), [2.14.56](migrations/2.14.56.md), [2.14.57](migrations/2.14.57.md), [2.14.58](migrations/2.14.58.md), [2.14.59](migrations/2.14.59.md), [2.14.62](migrations/2.14.62.md), [2.14.64](migrations/2.14.64.md), [2.14.67](migrations/2.14.67.md), [2.14.68](migrations/2.14.68.md), [2.14.69](migrations/2.14.69.md).
+
+---
+
+## 2.14.40: syslog receiver and metric units
+
+### Twelve byte and time metrics report their unit over OTLP (BEHAVIOUR CHANGE)
+
+`spool_*_bytes`, `spool_*_bytes_total`, `transport_ack_held_bytes`, `spool_codec_microseconds_total`, `spool_disk_full_wait_milliseconds_total`, `spool_oldest_age_seconds` and `pipeline_stall_seconds_total` carried their unit in the manifest only, so OTLP exported them with unit `1`. They now export `By`, `s`, `ms` or `us`. Metric names and the Prometheus scrape are unchanged. `spool_oldest_age_seconds` is described only in a build with `tiered-sink`, the one store that sets it.
+
+**Consumer adjustment** -- a query or alert that filters OTLP data on unit `1` for these metrics reads the new unit.
+
+### `OctetCounting` carries a carriage-return choice, and a stream record is `Bytes` (API CHANGE)
+
+`framing::OctetCounting` is a struct with a private field, built by `OctetCounting::default()` (strip the `\r`s before an LF line's `\n`, as before) or `OctetCounting::new(CarriageReturns::Keep)`. `framing::Frame::Record` holds `bytes::Bytes`, a slice of the buffer it arrived in, where it held a `Vec<u8>`. `StreamDecoder` and `Frame` need the `bytes` feature, which every transport feature pulls.
+
+**Consumer adjustment** -- write `OctetCounting::default()` where `OctetCounting` was a value. A match on `Frame::Record(v)` that needs a `Vec<u8>` calls `v.to_vec()`, and one that converted it with `Bytes::from(v)` drops the conversion.
+
+### `type: syslog` builds a receiver, and `SyslogConfig` has a `listen` field (API and BEHAVIOUR CHANGE)
+
+`SyslogConfig` has a public `listen: Option<SyslogListenConfig>` field. `AnyReceiver` and `AnyToken` have a `Syslog` variant. `AnyReceiver::from_transport_config` with `TransportType::Syslog` builds a `SyslogReceiver` from `syslog.listen`, where it returned a "sends only" `Config` error, and returns a `Config` error naming `syslog.listen` when the section is missing.
+
+**Consumer adjustment** -- a `SyslogConfig` struct literal ends in `..SyslogConfig::default()`. A `match` on `AnyReceiver` adds a `Syslog` arm or a wildcard. A caller that relied on the "sends only" error to refuse a syslog source checks for a `listen` section instead.
+
+## 2.14.40: TLS, Kafka floor and spool
+
+### One TLS section on named profiles (API, CONFIG and BEHAVIOUR CHANGE)
+
+Every TLS client reads one `tls:` section (`ClientTlsConfig`) and every server `ServerTlsConfig`, each with a `profile`, `strong` by default and TLS 1.3 only. `tls.profiles.<name>.allow_tls12` turns TLS 1.2 on per profile ([tls-profiles.md](tls-profiles.md)). Each old key below fails the load with an error naming its new key, and an unknown key inside a `tls` section fails it too.
+
+| Old key | New key |
+| --- | --- |
+| `transport.http.tls_{ca_path, trust, client_cert_path, client_key_path, pin_sha256}` | `transport.http.tls.{ca_paths, trust, client_cert_path, client_key_path, pin_sha256}` |
+| `grpc.tls_enabled` | gone: `https://` runs TLS |
+| `grpc.tls_ca_path` | `grpc.tls.ca_paths` plus `trust: bundle` |
+| `grpc.tls_domain` | `grpc.tls.server_name` |
+| `grpc.tls_client_{cert,key}_path` | `grpc.tls.client_{cert,key}_path` |
+| `transport.{otlp,syslog}.tls.ca_path` | `.tls.ca_paths` |
+| Vector compat `tls.{native_roots, exclusive, extra_roots, domain, client_cert, client_key}` | `tls.{trust, trust: bundle, ca_paths, server_name, client_cert_path, client_key_path}` |
+| Kafka `ssl_ca_location` | `tls.ca_paths` plus `trust: bundle` |
+| Kafka `ssl_{certificate,key}_location` | `tls.client_{cert,key}_path` |
+| server `tls.ca_file` | `tls.ca_files` |
+| `http_server.tls_{cert,key}_path` | `http_server.tls`, a server section |
+
+- HTTP with no `tls_*` key used reqwest's verifier, and now takes the section's defaults. `HttpClient` (`http_client.tls`), the HTTP DLQ (`http.tls` in the DLQ section) and the version check build through the same path. An empty OS store with no CA file fails no `HttpClient`: its `https://` calls fail as untrusted. An HTTP sink or DLQ with only `http://` endpoints builds no TLS.
+- gRPC, OTLP-gRPC and Vector compat run scalo's rustls over each stream, take every trust choice and pins, and need ALPN `h2`. scalo enables no tonic TLS feature.
+- `tls_handshakes_total{key_exchange}` reads `post_quantum` for `hybrid`. `tls_tls12_handshakes_total{role, profile}` is new.
+- `CryptoProfile::{Prod, HighSec, DevTest}` become `Strong`, `Cnsa2` and nothing, beside `Commercial`. `PqcMode` and `TlsFloor` are gone. `profile: fips` fails at load.
+- `build_client_tls(&tls)` takes the profile from `ClientTls`. `TlsTrust`, `TlsConfigSource`, `build_client_config(_with)`, `build_root_store`, `add_pem_file_certs`, `TlsParts`, `tls_parts`, `ServerTlsOptions::with_profile`, `HttpServerConfig::tls_files`, `SyslogTlsConfig` and `VectorCompatTls` are gone. The sections live in `scalo::tls_config`.
+
+**Consumer adjustment** -- move each key. A service with a TLS 1.2-only peer sets `allow_tls12` on its profile, or names `commercial`. One that relied on scalo enabling tonic's TLS features enables them itself.
+
+### Kafka's TLS floor goes through OPENSSL_CONF (BEHAVIOUR CHANGE)
+
+librdkafka has no version property, and `ssl.cipher.suites` reaches TLS 1.2 only. Before its first TLS client scalo writes the profile's `MinProtocol` and TLS 1.3 `Ciphersuites` into the file `OPENSSL_CONF` names, if missing or scalo's, and OpenSSL reads it once per process, so all Kafka clients share one floor. It is OpenSSL's system default, so every OpenSSL user in the process takes it too. Generated Dockerfiles and the `scalo-service` chart set `OPENSSL_CONF=/tmp/scalo-openssl.cnf`. Unset, a warning names what OpenSSL takes beyond the profile.
+
+**Consumer adjustment** -- regenerate the Dockerfile or bump the chart, with the contract's `openssl_conf` empty for an app with no Kafka client. Otherwise set `OPENSSL_CONF` in the deployment.
+
+### A spool held by a live owner is refused with its own variant
+
+`Spool::open` returns `SpoolError::Locked { path, pid }` and `TieredSink::new` returns `TieredSinkError::SpoolLocked { path, pid }` where both returned `Open` / `SpoolOpen` before. `pid` is the one the lock file names, `None` where it can't be read. The message still says "locked by a live owner".
+
+**Consumer adjustment** -- a `match` on either enum adds the arm. A caller that matched the message text to wait out an old owner matches the variant instead.
+
+## 2.14.38
+
+### The spool and the tiered sink sync on a timer, hold OS locks, and cap the disk (BEHAVIOUR CHANGE)
+
+Both stores sync to disk every `sync_interval_ms` (500 ms), flushing the open segment, the directory when a segment was created since, and the read position, so a power loss loses at most about one interval of records. A segment holds 16 MiB (`segment_bytes`) before the next one starts, where it held 4 MiB. Each half of a queue holds an OS lock on `send.lock` or `recv.lock`, which the OS drops with a dead process, so the files stay after a clean stop and `spool_stale_locks_cleared_total` is gone. A full disk returns `SpoolError::DiskFull` from `Spool::push`, and applies `when_full` in `TieredSink::send`.
+
+Under `when_full: block` a `send` the full spool refuses waits up to `when_full_wait_ms` (1000 ms) for a drain pass to free room before it returns `SpoolFull`.
+
+`TieredSink`'s `max_spool_bytes` caps the spill's files on disk: each record counts with its 4-byte header, and one segment of delivered records is held back, the segment shrinking to a quarter of the cap. `spool_bytes` counts the headers too, and the drain now sets it and `spool_messages`. On Windows `disk_aware` reads `GetDiskFreeSpaceExW`. `Spool` gains `pop_front_into`, `close` and `with_memory_guard`, and `TieredSink` `with_memory_guard`. The `spool` feature pulls `compression` and `concurrency`, and neither feature pulls `notify`.
+
+**Consumer adjustment** -- a `match` on `SpoolError` adds a `DiskFull` arm. A service that sized `max_spool_bytes` by records raises it by one segment, or sets `segment_bytes` lower. `sync_interval_ms: 0` turns the timed sync off, and `when_full_wait_ms: 0` keeps a blocked `send` returning at once. An alert on `spool_stale_locks_cleared_total` goes.
+
+### Spool format 0.7 (BEHAVIOUR CHANGE)
+
+Each record now opens with its codec, a CRC32C and its write time, and `crc` defaults to true. A record that fails its CRC is dropped and counted in `spool_damaged_entries_total{store}`, and under `on_corruption: fail` the `Spool` pop also returns `Corrupted` once. `trigger="crc_mismatch"` is gone. A codec change drains what was already spilled. `TieredSink::spool_state()` and `spool_oldest_age_seconds` report the oldest record's age.
+
+**Consumer adjustment** -- drain each spool before the upgrade. A drained 0.6 directory is cleared and stamped 0.7 at open. One still holding records is refused under either `on_corruption`, naming how many, until it is drained by the earlier release or removed.
+
+### `SinkStackConfig::backoff()` returns `scalo::backoff::Backoff`, and retries wait +/-20% (API and BEHAVIOUR CHANGE)
+
+`SinkStackConfig::backoff()` returns `scalo::backoff::Backoff` in place of `backon::ExponentialBuilder`. `Backoff::delays()` yields its waits as an endless iterator, which `backon` takes as a schedule, and `SinkStack` and `HttpClient` run `backon`'s retry loop on it.
+
+Each wait was the doubled base plus up to the same again, 1.5x on average, and could pass the ceiling. It is now the doubled base +/-20%, and never passes `max_backoff_ms` or `max_retry_interval_ms`. A `min_backoff_ms` above `max_backoff_ms` waits the ceiling from the first retry.
+
+**Consumer adjustment** -- replace `.backoff().without_max_times().build()` with `.backoff().delays()`, `.with_max_times(n)` with `.delays().take(n)` and `.build().nth(k)` with `.delay(k + 1)`, then drop a direct `backon` dependency kept only to step the schedule. A service that wants its old average wait raises `min_backoff_ms` and `max_backoff_ms`, or `min_retry_interval_ms` and `max_retry_interval_ms`, by half.
+
+## 2.14.37
+
+### A syslog sender fails readiness when closed or refused (BEHAVIOUR CHANGE)
+
+`SyslogTransport` registers a `transport:syslog` health entry, as the HTTP, OTLP and gRPC senders do. It is unhealthy once the sender is closed, and while the egress proxy refuses its CONNECT, until a send goes through. Dropping the sender removes the entry. Before, `/readyz` never saw a syslog sender, and only `is_healthy()` reported either state.
+
+**Consumer adjustment** -- a service whose syslog output may sit behind a refusing proxy no longer reports ready while it does. A service that closes a syslog sender and keeps it alive drops it instead, or `/readyz` stays unready.
+
+### gRPC zstd needs the `compression` feature (BEHAVIOUR CHANGE)
+
+`transport-grpc` turns on tonic's gzip only, so a gRPC build links the zstd C library only with `compression`. Without it, `transport.grpc.compression: {codec: zstd}` and `VectorCompatClient::with_compression` with zstd fail validation naming `none, gzip`, and gRPC servers, gRPC clients and the OTLP gRPC client read gzip alone.
+
+**Consumer adjustment** -- a service that sends or receives gRPC zstd enables `compression` beside `transport-grpc`.
+
+### `kafka_config`'s producer profiles name no batching or codec key (BEHAVIOUR CHANGE)
+
+The Kafka profile constants are defined once, in `kafka_config`, and `transport::kafka` re-exports them under its names: `PRODUCTION_PROFILE` is `CONSUMER_PRODUCTION`, `DEVTEST_PROFILE` is `CONSUMER_DEVTEST`, `LOW_LATENCY_CONSUMER_DEFAULTS` is `CONSUMER_LOW_LATENCY` and `PRODUCER_HIGH_THROUGHPUT` is `PRODUCER_PRODUCTION`. Nothing under `transport::kafka` changes value. Three `kafka_config` producer profiles drop the keys the sizing surface owns:
+
+| Profile | Dropped |
+| --- | --- |
+| `PRODUCER_PRODUCTION` | `linger.ms=100`, `compression.type=zstd` |
+| `PRODUCER_EXACTLY_ONCE` | `linger.ms=20`, `compression.type=zstd` |
+| `PRODUCER_LOW_LATENCY` | `linger.ms=0`, `compression.type=lz4` |
+
+A scalo producer never ran these: every producer path lays the sizing surface over the profile, and the `throughput` default lingers 20 ms with zstd at level 3.
+
+**Consumer adjustment** -- code that hands one of these maps to a client scalo doesn't build, such as a generated Vector config, now gets librdkafka's own `linger.ms` and codec, or its own. To produce as a scalo producer does, lay `KafkaSizingConfig::default().resolved_producer_map()` (`transport-kafka-config`) over the profile, or set the two keys itself.
+
+### A Kafka consumer's explicit fields win over its profile (BEHAVIOUR CHANGE)
+
+The consumer laid the `KafkaProfile` keys over `KafkaConfig`'s explicit consumer fields, so `enable_auto_commit: true` lost to both profiles' `enable.auto.commit=false` and never took effect. The profile now goes first and the fields over it, as `build_librdkafka_config` documents. The defaults are unchanged: both profiles and the field say `false`.
+
+**Consumer adjustment** -- a consumer with `enable_auto_commit: true` now auto-commits. Drop the field where the code commits by hand.
+
+### `KafkaConfig` loses its three fetch-size fields (API CHANGE)
+
+`KafkaConfig.fetch_min_bytes`, `fetch_max_bytes` and `max_partition_fetch_bytes` are gone. The consumer sizing map set all three after them, so none ever reached librdkafka. The config loader logs a YAML key that still names one and skips it.
+
+**Consumer adjustment** -- set `kafka.sizing.consumer.fetch_min_bytes`, `kafka.sizing.consumer.fetch_max_bytes` or `kafka.sizing.consumer.max_partition_fetch_bytes`, and drop the old field from struct literals.
+
+## 2.14.36
+
+### Every compression setting is one `{codec, level}` key, `scalo::compression` (API and BEHAVIOUR CHANGE)
+
+`scalo::compression::{Codec, Compression, Accepts}` is the one compression setting, read as `{codec: zstd, level: 3}` everywhere, with the codec's default level when `level` is unset (zstd 3, gzip 6). Each surface refuses a codec or level it does not take when it is built. The `compression` feature holds the zstd, LZ4 and gzip engines (`Compressor`, `Encoder`, `Decoder`) and tonic's gzip and zstd, and `compression-snappy` adds snappy. See [compression.md](compression.md). The old keys are gone, with no alias:
+
+| Surface | Was | Is |
+| --- | --- | --- |
+| Tiered sink | `compression: {zstd: {level: 1}}`, `CompressionCodec`, default zstd 1 | `compression: {codec: zstd}`, `Compression`, default zstd 3. snappy needs `compression-snappy` |
+| DLQ file, file output, `FileWriterConfig` | `compress_rotated: true` | `compress_rotated: {codec: gzip}`, the default. `zstd` writes `.zst` |
+| File transport | `compress_rotated: false` | `compress_rotated: {codec: none}`, the default |
+| HTTP send | `gzip: true`, level 1 | `compression: {codec: gzip}`, level 6, or `zstd` |
+| OTLP | `compression: gzip`, `OtlpCompression` | `compression: {codec: gzip}`, no level. `OtlpCompression` is gone |
+| gRPC | `compression: true` (gzip), `with_compression()` | `compression: {codec: gzip}` or `zstd`, no level, `with_compression(Compression)` |
+| Kafka producer | `sizing.producer.compression_type: lz4` | `sizing.producer.compression: {codec: lz4}`. A gzip producer now sets `compression.level` 6, librdkafka's own default |
+
+Behaviour that changes with no config:
+
+- A tiered sink spills at zstd level 3, where it was 1. Records spilled at level 1 still drain.
+- A gRPC server reads zstd as well as gzip, and every gRPC and OTLP client accepts both in answers.
+- The HTTP receive side decodes a gzip or zstd `Content-Encoding` before queueing, to at most `max_body_bytes` (413 past it, 400 for bytes that do not decode), reserving `max_body_bytes` more in-flight bytes while it decodes. Any other coding is 415, where the body was queued undecoded.
+- A tiered sink's drain no longer drops an entry that does not decompress or decode under its codec. It holds with that entry on disk, sets `tiered_sink_drain_held`, fails readiness and resumes when the sink reopens under the codec that wrote it. A CRC failure is still dropped.
+- `VectorCompatClient` still pushes gzip, and `with_compression` sets another codec.
+- A file writer refuses `compress_rotated` set to `lz4` or `snappy` at open, and retention counts `.zst` files as rotated.
+- `tiered-sink` no longer pulls `snap`, and `tonic` is built with `zstd` as well as `gzip`.
+
+**Consumer adjustment** -- rewrite each key in the table, in YAML, env (`..._COMPRESSION__CODEC=gzip`) and struct literals (`Compression::new(Codec::Gzip)`, `Compression::NONE`). A tiered sink set to `snappy` enables `compression-snappy`. Drain a tiered sink's spill cache before changing its codec: entries carry no codec tag.
+
+## 2.14.35
+
+### A refused proxy CONNECT holds the records (BEHAVIOUR CHANGE)
+
+A proxy that refused the CONNECT, as a 403 for a port it doesn't allow or a 407 for credentials it wants, was `Reject` on the gRPC, HTTP, OTLP and syslog transports, so a caller dead-lettered every record. It is `Backpressured` and the caller keeps the records and retries them, as for a Kafka client the broker refuses. The first refusal of a run is logged with the proxy's status and the target port, and each one adds to `transport_proxy_refused_total{transport}`. `is_healthy()` and the `transport:grpc`, `transport:http` and `transport:otlp` health checks report not-ready until a send goes through. `transport::proxy::rejected` is gone, and `transport::proxy::Refusals` replaces it. See [transport/http.md](transport/http.md#proxy-redirects-and-logs).
+
+**Consumer adjustment** -- code that matched `Reject` to spot a proxy refusal matches `Backpressured` and alerts on `transport_proxy_refused_total`. A caller of `proxy::rejected` calls `Refusals::hold`. A pod behind a proxy that refuses its target fails readiness until the proxy policy or the `proxy` setting is fixed.
+
+### `OtlpConfig.headers` and `OtelMetricsConfig.headers` hold `SensitiveString` values (API CHANGE)
+
+`OtlpConfig.headers` is a `BTreeMap<String, SensitiveString>`, where it was `BTreeMap<String, String>`, and `OtelMetricsConfig.headers` is a `HashMap<String, SensitiveString>`, where it was `HashMap<String, String>`. `Debug` and logs show each value redacted. The YAML and env shape is unchanged. `KafkaConfig` and `KafkaSizingConfig` redact credential values in every raw librdkafka map (`librdkafka_overrides`, `extra_config`, `sizing.producer_librdkafka`, `sizing.consumer_librdkafka`) in `Debug`. A credential key contains `password` or `secret`, or is `ssl.key.pem`, `sasl.oauthbearer.config` or a `sasl.oauthbearer.assertion.private.key` `pem` or `passphrase`.
+
+**Consumer adjustment** -- a struct literal builds each value with `.into()` (`From<&str>` and `From<String>` exist). Code that reads a value calls `.expose()`.
+
+## 2.14.34
+
+### The HTTP transport holds a batch every endpoint refuses at TLS (BEHAVIOUR CHANGE)
+
+A TLS handshake that fails (an untrusted or misnamed certificate, a key off the pin, a client certificate the endpoint turns away) was `Backpressured`, so the batch was resent for ever. When every endpoint fails that way it is `Fatal(Config)` naming each endpoint and the rustls error. A refused, reset or timed-out connection on any endpoint still makes it a retry. See [transport/http.md](transport/http.md#answers-failover-and-the-deadline).
+
+**Consumer adjustment** -- none in code. A sink whose drain retried a bad certificate now holds the records until the TLS config is fixed.
+
+### The HTTP sender gains credentials, framing, gzip, failover and a proxy, and refuses redirects (API and BEHAVIOUR CHANGE)
+
+`HttpTransportConfig` gains `failover`, `auth`, `headers`, `user_agent`, `framing`, `gzip`, `success_status`, `proxy` and `follow_redirects`, all off or empty by default, with `HttpAuth` and `HttpEndpoint`. It also gains `max_retry_after_ms`, default 60000. `proxy` takes the shared `ProxyConfig`. See [transport/http.md](transport/http.md). Four defaults change what goes on the wire:
+
+- A 3xx is no longer followed. It is `Fatal(Config)`. Set `follow_redirects: true` for same-origin redirects.
+- `HTTP_PROXY` and `HTTPS_PROXY` are no longer read. Set `proxy: system` to use them.
+- 400 and 422 are `Reject`, and 413 `Reject(MessageTooLarge)`, where they were `Fatal`. Any other 4xx outside 401, 403, 404, 405, 407, 410 and 421 is `Fatal(Config)`, held, where it was `Fatal(Send)`, dead-lettered. A busy answer with `Retry-After` is `RetryAfter`.
+- An `endpoint` that isn't an `http` or `https` URL fails `HttpTransport::new`, where it failed each send.
+
+**Consumer adjustment** -- a struct literal of `HttpTransportConfig` adds the fields or `..Default::default()`. A sender that relied on a redirect or an environment proxy sets `follow_redirects` or `proxy: system`.
+
+### Syslog transport, `TransportType::Syslog` (API CHANGE)
+
+The `transport-syslog` feature sends records to a syslog receiver as RFC 5424 or RFC 3164 messages over TCP, TLS, UDP or RELP, as `type: syslog`. `scalo::tls::ClientTlsConfig` is the `trust`, `ca_path`, `client_cert_path` and `client_key_path` section a transport reads its client TLS from. See [transport/syslog.md](transport/syslog.md). `transport-all`, and so `full`, pulls it.
+
+**Consumer adjustment** -- exhaustive matches on `TransportType` and `AnySender` add the `Syslog` arm. A literal `TransportConfig` adds `syslog`. `syslog` joins the built-in type names, so a custom sender registered under it is refused: register it under another name.
+
+### File writers rotate by size, sync on request, set file modes and cut a partial last line (API and BEHAVIOUR CHANGE)
+
+`io::NdjsonWriter` no longer uses `file-rotate`, and `chrono` leaves the `io` feature. The DLQ file backend, the file output and now the file transport write through it. `FileWriterConfig`, `FileDlqConfig` and `FileOutputConfig` gain a flattened `write: FileWriteOptions`, so its keys sit beside `rotation`: `max_bytes` (rotate before a write that would pass it), `max_files` (rotated files kept), `durable` (sync each write, and the folder after a create or rotation, off by default), `file_mode` and `dir_mode` (unset by default, so the umask decides as before). `RotationPeriod` gains `Never`. `FileTransportConfig` gains `rotation` (default `never`), `max_age_days` (default none), `compress_rotated` (default off) and the same `write` keys. See [transport/backends.md](transport/backends.md#file).
+
+Behaviour that changes with no config:
+
+- Files the file transport creates are `0600` and its folders `0700` on Unix, where the umask decided before. The DLQ file backend and the file output keep the umask modes. Existing files and folders keep their modes.
+- Opening a file whose last line has no newline cuts that line off before appending, with a warn log and `file_writer_cut_bytes_total{writer}`.
+- A write that fails is cut back off the file, so no half line stays for the retry to follow.
+- A write is refused while another file sits at the writer's path, not only while the path is empty.
+- The file transport writes a `send_batch` block in one write, creates missing folders, and with `append: false` empties the file at the first send, where it wrote over the start of it.
+- `NdjsonWriter::flush` syncs to disk when `durable` is set and does nothing otherwise.
+- Rotated file names keep the local `YYYYMMDDTHHMMSS` suffix and the six-newest-uncompressed gzip rule, so retention picks up files an older release rotated.
+
+**Consumer adjustment** -- a struct literal of `FileWriterConfig`, `FileDlqConfig` or `FileOutputConfig` adds `write` or `..Default::default()`, and an exhaustive match on `RotationPeriod` adds `Never`. A process reading the file transport's output as another user sets `file_mode: "0640"` and `dir_mode: "0750"` (or wider) on that transport, or loses read access to new files.
+
+### Client TLS pins the server's public key, `TlsError::InvalidPin` (API CHANGE)
+
+`ClientTls` gains `pin_sha256` and `with_pin(SpkiPin)`, and the HTTP transport `tls_pin_sha256`: SHA-256 pins on the server's public key, checked once its chain verifies. Empty, the default, changes nothing. A malformed pin fails the load with the new `TlsError::InvalidPin`. See [api/tls.md](api/tls.md#client-trust).
+
+**Consumer adjustment** -- an exhaustive match on `TlsError` adds `InvalidPin`.
+
+### `MemoryGuard` reads the process's resident memory on Windows and macOS (BEHAVIOUR CHANGE)
+
+`UsageSource::detect()` falls back to `WorkingSet` on Windows and `TaskInfo` on macOS before `Reservations`, so a guard there trips on the process's real usage instead of only the bytes callers reserved. `UsageSource` is `#[non_exhaustive]`. See [memory.md](runtime/memory.md#usage-detection).
+
+**Consumer adjustment** -- an exhaustive match on `UsageSource` adds a wildcard arm. An explicit `limit_bytes` on Windows or macOS is now compared against the whole process's resident memory, so size it as a process ceiling, not a lease budget.
+
+### `scalo::framing` holds every batch framing, and `worker::ndjson` is gone (API CHANGE)
+
+The `Framing` trait, its built-ins and `StreamDecoder` are what the file and pipe transports, the file output and the DLQ's file and HTTP backends now frame with, byte for byte as before. `FramingError` moves to `scalo::framing`, still re-exported as `scalo::transport::FramingError`, with new variants and messages. See [transport/framing.md](transport/framing.md).
+
+**Consumer adjustment** -- `scalo::worker::ndjson::split_lines(payload)` becomes `Ndjson.decode(payload, &DecodeLimits::UNBOUNDED)?.records`, which also trims spaces around each line and skips lines of only whitespace. `count_lines(payload)` becomes the `len()` of those records. An exhaustive `match` on `FramingError` cannot exist, as it is `#[non_exhaustive]`.
+
+### The file transport's `max_line_bytes` no longer counts the newline (BEHAVIOUR CHANGE)
+
+A line of exactly `max_line_bytes` before its `\n` is now a record, where it was a dead letter. Carriage returns before the `\n` still count.
+
+**Consumer adjustment** -- none.
+
+### A file or pipe sender from the factory needs `delivery: flush` (BEHAVIOUR CHANGE)
+
+`TransportConfig.delivery`, default `ack`, is the weakest guarantee a factory-built sender may have. File and pipe write and flush with no acknowledgement, so they are refused under the default, naming the key: `set transport.output.delivery: flush to accept that`. Kafka with `acks=0` needs `delivery: none`. See [transport/custom.md](transport/custom.md#delivery-guarantee).
+
+**Consumer adjustment** -- add `delivery: flush` to a file or pipe output, `delivery: none` to an `acks: 0` Kafka output.
+
+### `SendResult::Reject` and `RetryAfter`, a required `delivery_guarantee`, custom senders (API CHANGE)
+
+`Reject` is a permanent refusal, never retried. `RetryAfter(wait)` retries after the destination's wait. `TransportBase::delivery_guarantee` has no default. `register_sender` builds an app's own sender by type name as `AnySender::Custom`, and `TransportType` gains `Custom(String)`, losing `Copy`.
+
+**Consumer adjustment** -- exhaustive matches on `SendResult`, `AnySender` and `TransportType` add the new arms. Each own `TransportBase` impl adds `delivery_guarantee`. A literal `TransportConfig` adds `delivery` and `custom`.
+
+### OTLP logs transport, `TransportType::Otlp` (API CHANGE)
+
+The `transport-otlp` feature sends records to an OpenTelemetry collector as OTLP log records over gRPC or HTTP/protobuf, as `type: otlp`. See [transport/otlp.md](transport/otlp.md). `transport-all`, and so `full`, pulls it.
+
+**Consumer adjustment** -- exhaustive matches on `TransportType` and `AnySender` add the `Otlp` arm. A literal `TransportConfig` adds `otlp`. `otlp` joins the built-in type names, so a custom sender registered under it is refused: register it under another name.
+
+### An env var's text reaches a field that refuses its parsed value (BEHAVIOUR CHANGE)
+
+`APP__KAFKA__SASL_PASSWORD=0123` failed the load, because the env layer parsed it as the integer 123 and a `String` or `SensitiveString` field refuses that. Such a field now gets the text as set, trimmed. Numbers and bools still parse into numeric and bool fields. `Config::get_string` on such a key returns the text where it returned `None`.
+
+**Consumer adjustment** -- none. A value quoted to keep it text (`APP_X="0123"`) still reads as `0123`.
+
+### `config::load_typed_cascade` and `config::Loaded` (additive)
+
+`load_typed_cascade(path, prefix, managed)` loads an app's struct as `load_typed` does and returns its cascade by value, leaving the global alone. A test can build a cascade per case where the global kept the first test's environment.
+
+**Consumer adjustment** -- none.
+
+### `ConfigOptions::managed`, `load_typed_managed` and `ServiceApp::managed_source` (additive)
+
+An app can name a Group Policy key and an MDM preference domain in a `ManagedSource`, and the cascade then reads them as a layer after every config file and before env vars. A key that looks like a secret fails the load. See [managed-config.md](core-pillars/managed-config.md).
+
+**Consumer adjustment** -- none. A `ConfigOptions` built without `..Default::default()` adds `managed: None`.
+
+### gRPC `send_batch` joins small blocks into one call (BEHAVIOUR CHANGE)
+
+A block under `coalesce.max_batch_bytes` (64 KiB), encoded, now waits for one of `coalesce.in_flight` (4) call slots and goes out in one `RouteBatch` with the blocks queued behind it, within `max_message_size`. Its caller gets that call's result, so a failed call fails every block in it. `send_timeout_ms` bounds the wait for a slot, and then the call, so a joined `send_batch` can take up to about twice `send_timeout_ms`. See [grpc.md](transport/grpc.md).
+
+**Consumer adjustment** -- none. `<key>.grpc.coalesce.enabled: false` sends each `send_batch` as its own call, the request it sent before. A receiver whose `max_message_size` is below the sender's refuses a joined call that each block alone would fit, and each block then goes again on its own, so set the two limits alike to save those requests.
+
+## 2.14.33
+
+### `run_app` reads the file `{PREFIX}_CONFIG` names (BEHAVIOUR CHANGE)
+
+Without `--config`, a file named only by `{PREFIX}_CONFIG` reached an app's sections but not scalo's cascade. `run_app` now reads it into the cascade and passes its path to `load_config`. `--config` wins.
+
+**Consumer adjustment** -- an app resolving `{PREFIX}_CONFIG` itself can drop that. Set, it stops `.env` and the standard locations being read.
+
+### A Kafka-only DLQ answers a broker size refusal as `DlqError::Refused` (API CHANGE)
+
+A topic `max.message.bytes` below the producer's failed `write_confirmed` as `Kafka`, so the pipeline held its block for good. It now answers `Refused(RefusedEntries)`, and the pipeline drops and counts the entries it names. See [dlq.md](pipeline/dlq.md#the-kafka-barrier).
+
+**Consumer adjustment** -- an exhaustive `match` on `DlqError` adds `Refused`, and a `write_confirmed` caller releases the entries `refused.contains` names.
+
+### A spool replays from its first segment when its receive position is lost (BEHAVIOUR CHANGE)
+
+yaque saves the receive position by truncating `recv-metadata` and then writing it. A process killed between the two left the file empty, the queue would not open, and `on_corruption: quarantine` moved every spooled record aside. `Spool::open` and `TieredSink::new` now see a position that is short, or names a segment that is gone or an offset past its end, and replay from the first segment with a warn. Records consumed from that segment before the kill come again, and none is lost.
+
+**Consumer adjustment** -- none. A consumer of a spool or a tiered sink already handles a record twice.
+
+### `Spool::sync` and `SpoolConfig::sync_on_push` (additive)
+
+`Spool::sync().await` syncs every record pushed so far to disk, and `sync_on_push: true` does it before each push returns. yaque never syncs, so before this a pushed record survived the process being killed and not the host losing power.
+
+**Consumer adjustment** -- call `sync` after a batch of pushes, or set `sync_on_push`, where a power loss must not lose an acknowledged record. A literal `SpoolConfig { .. }` with no `..Default::default()` adds `sync_on_push: false`.
+
+### A named config file is the only config file read (BEHAVIOUR CHANGE)
+
+`ConfigOptions` has a new field, `search_standard_paths`, default true, which turns off the search of the working directory, `./config/`, `/config/` and `~/.config/<app_name>/`. `CommonArgs::to_config_options`, `config::load_typed` and `flat_env::load_config` set it false when a file is named, as they do `load_dotenv`, so a service started with `--config` no longer merges a `settings.yaml`, `defaults.yaml` or `settings.{env}.yaml` found in those places under its file. Under `run_app` the first cascade set up wins, so this holds for every service that names its file.
+
+**Consumer adjustment** -- none for a deployed service whose files sit only at the path it names. A local run that relied on a `settings.yaml` beside a named file moves those keys into the file. A literal `ConfigOptions { .. }` with no `..Default::default()` adds `search_standard_paths: true` to keep its behaviour.
+
+### `TieredSink::sync` and `TieredSinkConfig::sync_on_spill` (additive)
+
+`TieredSink::sync().await` syncs every record spilled so far to disk, and `sync_on_spill: true` does it before a spilling `send` returns. Before this a spill survived the process being killed and not the host losing power.
+
+**Consumer adjustment** -- call `sync` after a batch of sends, or set `sync_on_spill`, where a power loss must not lose an accepted record. A literal `TieredSinkConfig { .. }` with no `..Default::default()` adds `sync_on_spill: false`.
+
+### A spool or spill queue yaque would panic on is an open failure (BEHAVIOUR CHANGE)
+
+yaque panics on a `version/contents` that is not a version or names another release than 0.6, and on a `.q` file that is not a segment number. `Spool::open` and `TieredSink::new` now read those files first. Under `on_corruption: quarantine` the queue moves into a `corrupt-*` subdirectory and a fresh one opens, and under `fail` the open returns an error naming the file.
+
+**Consumer adjustment** -- none. A service that died on such a queue now starts on a fresh one, and its records are in the `corrupt-*` directory. The `spool` and `tiered-sink` features pull `semver`.
+
+### `VectorCompatClient::connect_lazy_tls` and `VectorCompatTls` (additive)
+
+`VectorCompatClient` could only dial `http://`, so a service could ship to a Vector source on loopback and nowhere else. `connect_lazy_tls(endpoint, send_timeout_ms, &VectorCompatTls)` connects over TLS with the OS root store, extra PEM roots, an only-these-roots switch and an optional client certificate and key. Every file is read when the client is built.
+
+**Consumer adjustment** -- none. `connect_lazy` and `connect_lazy_within` are unchanged and stay plaintext.
+
+### `sizing.consumer.max_poll_records` caps every Kafka receive (BEHAVIOUR CHANGE)
+
+The cap was read by nothing, so a Kafka receive took whatever `recv(max)` or `batch_processing.max_chunk_size` asked for. `KafkaTransport` now holds `recv` and `recv_limited` to it: 2000 on `throughput`, 1000 on `balanced`, 500 on `low_latency`, or the value you set. A receiving transport refuses a cap of 0 when it is built, because a receive always takes its first record.
+
+**Consumer adjustment** -- an app that asks for more than the cap in one receive, through `recv(max)` or through `max_chunk_size` with `self_regulation.enabled: false`, now gets the cap. Raise `sizing.consumer.max_poll_records` to keep the larger batch.
+
 ---
 
 ## 2.14.32
@@ -368,7 +703,7 @@ When librdkafka refuses a key, a value or a combination of them, `KafkaTransport
 
 ### `rules` feature: ordered first-match rules (additive)
 
-New `scalo::rules`: a rule set that, per target field in order, takes the first row that matches and resolves a value. Native tests or CEL Fast conditions, literal, copy and bounded-lookup values, a per-call clamp to an allowed set, per-row hit counters (`rules_hits_total`, `rules_clamped_total`), and a reloader that keeps the last good set when a new one does not compile. See [pipeline/rules.md](pipeline/rules.md).
+New `scalo::rules`: a rule set that, per target field in order, takes the first row that matches and resolves a value. Native tests or [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) Fast conditions, literal, copy and bounded-lookup values, a per-call clamp to an allowed set, per-row hit counters (`rules_hits_total`, `rules_clamped_total`), and a reloader that keeps the last good set when a new one does not compile. See [pipeline/rules.md](pipeline/rules.md).
 
 **Consumer adjustment** -- none.
 

@@ -53,8 +53,7 @@ pub fn generate_dockerfile(
     // Contract Identity Annotation Scheme v1 -- three LABEL lines.
     // Silent on None, so consumers not yet passing an identity keep working.
     let identity_block = identity
-        .map(|id| format!("\n{labels}", labels = id.as_dockerfile_labels(namespace)))
-        .unwrap_or_default();
+        .map_or_default(|id| format!("\n{labels}", labels = id.as_dockerfile_labels(namespace)));
 
     Ok(format!(
         r#"# Project:   {app_name}
@@ -203,9 +202,22 @@ pub(super) fn liveness_check(contract: &DeploymentContract) -> String {
     )
 }
 
+/// The ENV naming the contract's `openssl_conf`, the file a Kafka client
+/// writes its OpenSSL TLS floor into, and nothing when it is empty.
+fn openssl_conf(contract: &DeploymentContract) -> String {
+    if contract.openssl_conf.is_empty() {
+        return String::new();
+    }
+    format!(
+        "# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-profiles.md).\n\
+         ENV OPENSSL_CONF={}\n",
+        contract.openssl_conf
+    )
+}
+
 /// The instructions both generators end on: the non-root user and the
-/// directories it writes, the exposed ports, the Docker healthcheck and the
-/// entrypoint.
+/// directories it writes, `OPENSSL_CONF`, the exposed ports, the Docker
+/// healthcheck and the entrypoint.
 fn image_tail(contract: &DeploymentContract) -> String {
     let binary = contract.binary();
     let cmd = if contract.entrypoint_args.is_empty() {
@@ -225,7 +237,7 @@ RUN if id ubuntu >/dev/null 2>&1; then userdel -r ubuntu; fi && useradd --create
 {writable_dirs}WORKDIR /home/appuser
 # Numeric, so Kubernetes runAsNonRoot can verify it without reading /etc/passwd.
 USER 1000
-
+{openssl_conf}
 EXPOSE {expose_ports}
 
 # bash builtins only, so the image needs no HTTP client. A status other than 200 exits 1.
@@ -235,6 +247,7 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 ENTRYPOINT ["{binary}"]{cmd}
 "#,
         writable_dirs = writable_dirs(contract),
+        openssl_conf = openssl_conf(contract),
         expose_ports = expose_ports(contract),
         liveness_check = liveness_check(contract),
     )
@@ -316,6 +329,11 @@ const DEV_TOOLS: &[&str] = &[
     "jq",
 ];
 
+/// Single-quote a value for `sh`, escaping embedded single quotes.
+fn shell_quote(v: &str) -> String {
+    format!("'{}'", v.replace('\'', "'\\''"))
+}
+
 /// Build the apt-get RUN block from native deps contract and image profile.
 ///
 /// When custom APT repos are needed (e.g., Confluent for librdkafka), emits
@@ -360,7 +378,7 @@ fn build_apt_block(
 
     // Collect all runtime packages (repo-specific + default)
     let mut runtime_pkgs: Vec<&str> = Vec::new();
-    for repo in &deps.apt_repos {
+    for repo in deps.apt_repos.iter().filter(|r| r.install_env.is_empty()) {
         for pkg in &repo.packages {
             runtime_pkgs.push(pkg);
         }
@@ -384,7 +402,7 @@ fn build_apt_block(
             "# WARNING: could not derive the distro release from base image '{base_image}'.\n\
              # Assumed {release}. State it explicitly with either\n\
              # `deployment.base_distro` in the config cascade, or the env var\n\
-             # DEPLOYMENT__BASE_DISTRO=trixie|bookworm|noble|jammy|focal.\n",
+             # DEPLOYMENT__BASE_DISTRO=resolute|trixie|bookworm|noble|jammy|focal.\n",
         ));
     }
     if let Some(base_image) = &deps.contradicted_base_image {
@@ -445,8 +463,27 @@ fn build_apt_block(
     }
 
     // Second apt-get update + install runtime packages
-    out.push_str("    && apt-get update && apt-get install -y --no-install-recommends \\\n");
-    out.push_str(&format!("       {} \\\n", runtime_pkgs.join(" ")));
+    out.push_str("    && apt-get update");
+    if runtime_pkgs.is_empty() {
+        out.push_str(" \\\n");
+    } else {
+        out.push_str(" && apt-get install -y --no-install-recommends \\\n");
+        out.push_str(&format!("       {} \\\n", runtime_pkgs.join(" ")));
+    }
+    // A repo that declares install-time environment gets its own install, so
+    // the variables apply to its packages and no others.
+    for repo in deps.apt_repos.iter().filter(|r| !r.install_env.is_empty()) {
+        let env = repo
+            .install_env
+            .iter()
+            .map(|(k, v)| format!("{k}={}", shell_quote(v)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push_str(&format!(
+            "    && {env} apt-get install -y --no-install-recommends \\\n       {} \\\n",
+            repo.packages.join(" ")
+        ));
+    }
     if !is_dev && !fetch_tools.is_empty() {
         out.push_str(&format!(
             "    && apt-get purge -y --auto-remove {} \\\n",

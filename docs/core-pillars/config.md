@@ -2,8 +2,9 @@
 
 Call `config::setup` once at startup, and every module then reads one typed view of
 the whole cascade through the same API. A `ServiceApp` doesn't call it:
-`run_app` sets the cascade up from `--config` and `env_prefix()` before
-`load_config`, for every command but `version`.
+`run_app` sets the cascade up from `env_prefix()` and the file `--config`
+names, else the one `{PREFIX}_CONFIG` names, before `load_config`, for every
+command but `version`. `load_config` is given that file's path.
 
 The cascade is **7 layers** -- one typed view assembled from CLI args, env vars,
 `.env`, the YAML files, and hard-coded defaults.
@@ -15,9 +16,10 @@ The cascade is **7 layers** -- one typed view assembled from CLI args, env vars,
 | # | Source | Notes |
 | --- | -------- | ------- |
 | 1 | CLI args | `Config::merge_cli(args)` after `Config::new` |
-| 2 | Environment variables | Prefix from `ConfigOptions::env_prefix`, double-underscore for nesting (`DFE_LOADER__KAFKA__BROKERS`) |
+| 2 | Environment variables | Prefix from `ConfigOptions::env_prefix`, double-underscore for nesting (`DFE_LOADER__KAFKA__BROKERS`). An empty prefix reads no env var and logs a warning, so `PATH`, `HOME` and the rest never reach config. A value is parsed: `8080` is a number, `true` a bool, `[a, b]` a list. A field that refuses the parsed value gets the text as set, trimmed, so `0123` reaches a `String` field as `0123` and a `u16` as 123 |
 | 3 | `.env` file | `./.env` (plus `~/.env` beneath it with `load_home_dotenv`), loaded by `dotenvy` into env vars -- same precedence as layer 2. Parent directories are not searched. Not read at all when a file is named: `--config`, or a path given to `load_typed` or `flat_env::load_config` |
-| 4 | `settings.{env}.yaml` | `{env}` from `APP_ENV` / `ENVIRONMENT` / `ENV` (default `development`) |
+| - | Managed policy | Opt-in: Group Policy on Windows, MDM managed preferences on macOS, when `ConfigOptions::managed` or `load_typed_managed` names the store. See [managed-config.md](managed-config.md) |
+| 4 | `settings.{env}.yaml` | `{env}` from `APP_ENV` / `ENVIRONMENT` / `ENV`, else the `app_env` key the other layers give, else `ConfigOptions::app_env` (default `development`) |
 | 5 | `settings.yaml` | Team defaults, committed |
 | 6 | `defaults.yaml` | Fallback baseline |
 | 7 | Hard-coded defaults | `log_level=info`, `log_format=auto` |
@@ -32,9 +34,11 @@ Each YAML layer reads every location below that holds the file and merges them i
 <config_paths dir>/<name>.yaml        <config_paths dir>/<name>.yml
 ```
 
+The first four locations are the standard ones, and `ConfigOptions::search_standard_paths` (default true) turns them all off, so only `config_paths` is read. `CommonArgs::to_config_options`, `config::load_typed` and `flat_env::load_config` turn it off, and `.env` with it, when a file is named: the named file is the whole config, and nothing in the working directory, `/config/` or a user's home reaches a service that names it. A service that must never read those, as a privileged one must not, names its file, and nothing sets the global cascade up before it does: the first cascade set up wins, so one built earlier with the search on keeps reading the standard locations. `run_app` sets it up first, from `--config` or `{PREFIX}_CONFIG`, and the flag wins when both are set.
+
 A `ConfigOptions::config_paths` entry that is a directory is searched like the locations above. An entry that is a file, which is what `--config` passes, joins the `settings` layer only and merges after every other `settings.yaml`, so it outranks those and `defaults.yaml`. `settings.{env}.yaml` and env vars still outrank it. An entry that does not exist, or a file that cannot be read or parsed, fails `config::setup` with `ConfigError::LoadError`, so `--config` with a typo stops the service at start.
 
-`<app_name>` resolves from `ConfigOptions::app_name`, then `APP_NAME`, with no other fallback. No name -> the home-config path is skipped.
+`<app_name>` resolves from `ConfigOptions::app_name`, then `APP_NAME`, with no other fallback. No name -> the home-config path is skipped. With `search_standard_paths` off it is never searched.
 
 ---
 
@@ -57,6 +61,8 @@ Every YAML file the cascade reads, every file `load_typed` reads, and every tabl
 A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line with a secret-looking value masked, for a person at a terminal.
 
 `scalo::yaml::from_str_reporting` returns the keys the target type did not take and lints: indentation that is not a multiple of two, and plain leading-zero or `_`-separated numbers.
+
+An env var's text is typed by its own rule, shared with scalo-py: `true`, `false`, integers, dotted decimals, `[a, b]` lists and `{a=b}` tables are typed, and `True`, `yes`, `1e3`, `0x1F`, `inf` and dates stay text. [env_typing_parity.json](../../tests/fixtures/env_typing_parity.json) is the full table, and both suites run it.
 
 ---
 
@@ -86,13 +92,15 @@ let kafka: KafkaConfig = config::get().unmarshal_key("kafka")?;  // one section
 
 ### An app's whole config
 
-`config::load_typed(path, prefix)` is the loader a `ServiceApp::load_config` calls. With `--config <file>` it parses that file into the app's struct and logs every key the struct does not take: a misspelt nested key at WARN, a top-level key at INFO, since it may be a runtime section. With no file it reads the cascade. Either way it then merges `{PREFIX}_` env vars with `__` nesting (empty values count as unset), applies the flat spellings through `ApplyFlatEnv`, and runs `Normalize`. It sets up the global cascade with the file as its settings layer, so runtime sections (`metrics`, `version_check`) resolve from the same file.
+`config::load_typed(path, prefix)` is the loader a `ServiceApp::load_config` calls. With `--config <file>` it parses that file into the app's struct and logs every key the struct does not take: a misspelt nested key at WARN, a top-level key at INFO, since it may be a runtime section. With no file it reads the cascade. Either way it then merges `{PREFIX}_` env vars with `__` nesting (empty values count as unset), applies the flat spellings through `ApplyFlatEnv`, and runs `Normalize`. It sets up the global cascade with the file as its settings layer and no standard locations, so runtime sections (`metrics`, `version_check`) resolve from the same file and nothing else on disk.
 
 ```rust
 fn load_config(&self, path: Option<&str>) -> Result<LoaderConfig, CliError> {
     scalo::config::load_typed(path, self.env_prefix()).map_err(CliError::from)
 }
 ```
+
+`config::load_typed_cascade(path, prefix, managed)` does the same and returns `Loaded { config, cascade }`, the cascade by value, instead of setting up the global one. `load_typed` and `load_typed_managed` build theirs through it.
 
 The config type derives `Serialize` as well as `Deserialize`, because the env merge round-trips it. A `#[serde(skip)]` field comes back at its default, so set it after the call.
 
@@ -186,7 +194,7 @@ flat (K8s) and nested (double-underscore) forms. `config::load_typed` and
 
 ## Hot-reload
 
-`ConfigReloader<T>` watches the config file (and/or SIGHUP / periodic timer),
+`ConfigReloader<T>` watches the config file (and/or SIGHUP, Unix only / periodic timer),
 rebuilds the typed view on change, and publishes it through `SharedConfig<T>`.
 The reloader is built with a reload closure, then started:
 
@@ -200,6 +208,8 @@ let current = shared.get();            // clone; or shared.read() for a guard
 ```
 
 Reloads are at least `debounce` (500 ms) apart. A trigger inside that window reloads once it ends, so a file edited just after a reload is still applied.
+
+The poll reloads on any change to the file's resolved target, device, inode, length or mtime, so a k8s ConfigMap swap to an older file reloads too. A reload that fails keeps the last good config live and retries the same change, first after twice the poll interval, doubling to a minute, until one succeeds.
 
 `with_registry_update(key)` makes the reloader call `registry::update(key)` after a
 successful reload, firing any `registry::on_change(key, cb)` subscribers:
@@ -242,6 +252,7 @@ inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs)
 | `Config::unmarshal_key::<T>(key)` | Deserialise one section |
 | `Config::unmarshal_key_registered::<T>(key)` | Same, plus registers the section |
 | `config::load_typed(path, prefix)` | An app's config struct: the named file or the cascade, then nested env, flat env and `Normalize` |
+| `config::load_typed_cascade(path, prefix, managed)` | The same, returning the struct and its cascade as `Loaded<T>` without setting up the global |
 | `config::log_deferred()` | Log what `load_typed` noted before a subscriber existed (`logger::setup` calls it) |
 | `config::flat_env::ApplyFlatEnv` | K8s flat-env bridge trait |
 | `config::flat_env::load_config(path, prefix)` | Cascade with `path` as the settings layer, then flat env and `Normalize` |
@@ -252,6 +263,7 @@ inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs)
 | `scalo::SensitiveString` | Redacted-on-serialise wrapper, `.expose()` to read |
 | `ConfigReloader::new(...).start() -> JoinHandle<()>` | Hot-reload driver (builder-style) |
 | `SharedConfig<T>::get()` / `read()` | Reader for the reloader's current value, behind a `parking_lot` read lock |
+| `SharedConfig<T>::snapshot()` | The version and a clone of the config, read under one lock, so the pair never straddles a reload |
 
 ---
 
@@ -263,6 +275,7 @@ Build a `Config` directly to avoid touching the global:
 let cfg = Config::new(ConfigOptions {
     env_prefix: "TEST".into(),
     config_paths: vec!["tests/fixtures/config".into()],
+    search_standard_paths: false,
     load_dotenv: false,
     ..Default::default()
 })?;
@@ -270,6 +283,8 @@ let cfg = Config::new(ConfigOptions {
 
 For tests mutating env vars, use the `temp-env` crate -- `std::env::set_var` is
 `unsafe` in edition 2024 and this crate denies unsafe code (`#![deny(unsafe_code)]`).
+
+The global cascade keeps the environment of the first test in a process to set it up, so under plain `cargo test` a later test reads an earlier one's variables. A test of an app's loader calls `load_typed_cascade` and reads its sections from the returned `cascade`, which holds only the environment it was built in.
 
 ---
 

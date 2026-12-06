@@ -8,8 +8,8 @@
 
 //! TieredSink configuration.
 
+use crate::compression::{Accepts, Codec, Compression};
 use crate::spool_codec::CorruptionPolicy;
-use crate::tiered_sink::CompressionCodec;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,9 +30,16 @@ pub struct TieredSinkConfig {
     #[serde(default = "default_send_timeout_ms")]
     pub send_timeout_ms: u64,
 
-    /// Compression codec for spooled messages.
-    #[serde(default)]
-    pub compression: CompressionCodec,
+    /// Codec for spilled records: `none`, `zstd`, `lz4`, or `snappy` with the
+    /// `compression-snappy` feature. Default zstd at level 3. Each record names
+    /// the codec it was written with, so a change applies to new records and
+    /// the ones already spilled still drain.
+    #[serde(default = "default_compression")]
+    #[cfg_attr(
+        feature = "config-schema",
+        schemars(schema_with = "compression_schema")
+    )]
+    pub compression: Compression,
 
     /// Strategy for draining spooled messages back to primary.
     #[serde(default)]
@@ -42,8 +49,7 @@ pub struct TieredSinkConfig {
     #[serde(default)]
     pub ordering: OrderingMode,
 
-    /// Maximum spool size in bytes, as stored. A spill past it is handled by
-    /// [`when_full`](Self::when_full).
+    /// Most bytes the spool's files take on disk, one segment of read records included. A spill past it is handled by [`when_full`](Self::when_full).
     #[serde(default)]
     pub max_spool_bytes: Option<u64>,
 
@@ -55,6 +61,13 @@ pub struct TieredSinkConfig {
     /// Default `Block` (lossless backpressure -- preserves current behaviour).
     #[serde(default)]
     pub when_full: WhenFull,
+
+    /// Milliseconds a `send` the full spool blocks waits for the drain to make
+    /// room before it returns `SpoolFull`. 0 returns at once. Default 1000.
+    /// Room comes back a segment at a time, so set it above the time the
+    /// drain takes to deliver one [`segment_bytes`](Self::segment_bytes).
+    #[serde(default = "default_when_full_wait_ms")]
+    pub when_full_wait_ms: u64,
 
     /// Circuit breaker: failures before opening circuit.
     #[serde(default = "default_circuit_failure_threshold")]
@@ -80,32 +93,99 @@ pub struct TieredSinkConfig {
     #[serde(default = "default_drain_batch_max_bytes")]
     pub drain_batch_max_bytes: u64,
 
+    /// Most records one spilled entry holds. Spills waiting on the spill
+    /// lock, from one `send_batch` or concurrent sends, are written as one
+    /// entry up to this. Default 500, held to `drain_batch_max_records`.
+    #[serde(default = "default_spill_batch_max_records")]
+    pub spill_batch_max_records: usize,
+
+    /// Most encoded bytes, before compression, one spilled entry holds.
+    /// Default 256 KiB, held to `drain_batch_max_bytes`. Larger entries
+    /// compress small records better, for more memory per write, a larger
+    /// loss when one fails its CRC, and more to replay after a kill.
+    #[serde(default = "default_spill_batch_max_bytes")]
+    pub spill_batch_max_bytes: u64,
+
+    /// Milliseconds the spill lock's holder waits for more spills before it
+    /// writes. Default 0: a spill waits for nothing it does not have to, and
+    /// each `send` waits out its linger.
+    #[serde(default)]
+    pub spill_batch_linger_ms: u64,
+
     /// Disk-aware capacity management. When configured, a background poller
     /// checks available disk space and stops spooling if the filesystem
     /// exceeds the configured usage threshold.
     #[serde(default)]
     pub disk_aware: Option<DiskAwareConfig>,
 
-    /// Prepend a CRC32C checksum to each spilled record and verify it on drain.
-    /// Detects torn writes / bit-rot that the queue's length-only header cannot
-    /// (a flipped payload byte would otherwise replay silently-wrong). A drained
-    /// record that fails the check is dropped and logged at error level, never
-    /// sent. No metric counts it.
-    /// Default false (on-disk format unchanged unless enabled).
-    #[serde(default)]
+    /// Write a CRC32C over each spilled record's codec tag, write time and body,
+    /// and check it on drain. A record that fails it is dropped, logged and
+    /// counted in `spool_damaged_entries_total`, never sent. Default true. Off,
+    /// the field is still written, as zeros, and only the length is checked.
+    #[serde(default = "default_true")]
     pub crc: bool,
 
     /// What to do when the spill cache cannot be opened (corrupt segments /
     /// metadata). Default [`CorruptionPolicy::Quarantine`]: move the corrupt
     /// queue's files into a timestamped `corrupt-*` subdirectory of
     /// `spool_path` and start fresh, so a poisoned spill cache can never block
-    /// startup. A cache another live sink holds is refused, never quarantined.
+    /// startup. A cache another live sink holds, or one written in another
+    /// spool format, is refused, never quarantined.
     #[serde(default)]
     pub on_corruption: CorruptionPolicy,
+
+    /// Sync the spill cache to disk before `send` returns for a spilled record,
+    /// so a record `send` accepted survives the host losing power as well as the
+    /// process being killed. Default false: a spill is then flushed to the
+    /// operating system, which survives a kill, and
+    /// [`TieredSink::sync`](crate::tiered_sink::TieredSink::sync) makes a
+    /// batch of spills durable with one sync. Costs one disk sync per spilled
+    /// record, about a millisecond on network storage, on the path that runs
+    /// when the sink is down.
+    #[serde(default)]
+    pub sync_on_spill: bool,
+
+    /// Milliseconds between timed syncs of the spill to disk. 0 turns them
+    /// off. Default 500. Each sync releases the acknowledged spills it
+    /// covers, so this is also the longest a spilled piece waits, plus the
+    /// flush. With 0 and `sync_on_spill` false, `send_acked` reports Errored.
+    #[serde(default = "default_sync_interval_ms")]
+    pub sync_interval_ms: u64,
+
+    /// Bytes a segment file holds before the next record starts a new one. Default 16 MiB.
+    #[serde(default = "default_segment_bytes")]
+    pub segment_bytes: u64,
+
+    /// The drain's read-ahead buffer in bytes. Default 64 KiB.
+    #[serde(default = "default_read_buffer_bytes")]
+    pub read_buffer_bytes: usize,
+}
+
+/// The codecs a spill takes.
+pub(crate) const ACCEPTS: Accepts = Accepts::new(
+    "tiered_sink.compression",
+    &[Codec::None, Codec::Zstd, Codec::Lz4, Codec::Snappy],
+);
+
+fn default_compression() -> Compression {
+    Compression::new(Codec::Zstd)
+}
+
+#[cfg(feature = "config-schema")]
+fn compression_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    ACCEPTS.schema()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_send_timeout_ms() -> u64 {
     1000 // 1 second
+}
+
+fn default_when_full_wait_ms() -> u64 {
+    1000
 }
 
 fn default_circuit_failure_threshold() -> u32 {
@@ -128,6 +208,26 @@ fn default_drain_batch_max_bytes() -> u64 {
     4 * 1024 * 1024
 }
 
+fn default_spill_batch_max_records() -> usize {
+    500
+}
+
+fn default_spill_batch_max_bytes() -> u64 {
+    256 * 1024
+}
+
+fn default_sync_interval_ms() -> u64 {
+    crate::spool_codec::DEFAULT_SYNC_INTERVAL_MS
+}
+
+fn default_segment_bytes() -> u64 {
+    crate::spool_codec::DEFAULT_SEGMENT_BYTES
+}
+
+fn default_read_buffer_bytes() -> usize {
+    crate::spool_codec::DEFAULT_READ_BUFFER_BYTES
+}
+
 impl TieredSinkConfig {
     /// Create a new config with the given spool path.
     #[must_use]
@@ -135,20 +235,28 @@ impl TieredSinkConfig {
         Self {
             spool_path: spool_path.into(),
             send_timeout_ms: default_send_timeout_ms(),
-            compression: CompressionCodec::default(),
+            compression: default_compression(),
             drain_strategy: DrainStrategy::default(),
             ordering: OrderingMode::default(),
             max_spool_bytes: None,
             max_spool_items: None,
             when_full: WhenFull::default(),
+            when_full_wait_ms: default_when_full_wait_ms(),
             circuit_failure_threshold: default_circuit_failure_threshold(),
             circuit_reset_timeout_ms: default_circuit_reset_timeout_ms(),
             drain_interval_ms: default_drain_interval_ms(),
             drain_batch_max_records: default_drain_batch_max_records(),
             drain_batch_max_bytes: default_drain_batch_max_bytes(),
+            spill_batch_max_records: default_spill_batch_max_records(),
+            spill_batch_max_bytes: default_spill_batch_max_bytes(),
+            spill_batch_linger_ms: 0,
             disk_aware: None,
-            crc: false,
+            crc: true,
             on_corruption: CorruptionPolicy::Quarantine,
+            sync_on_spill: false,
+            sync_interval_ms: default_sync_interval_ms(),
+            segment_bytes: default_segment_bytes(),
+            read_buffer_bytes: default_read_buffer_bytes(),
         }
     }
 
@@ -180,10 +288,10 @@ impl TieredSinkConfig {
         self
     }
 
-    /// Set compression codec.
+    /// Set the spill codec.
     #[must_use]
-    pub fn compression(mut self, codec: CompressionCodec) -> Self {
-        self.compression = codec;
+    pub fn compression(mut self, compression: Compression) -> Self {
+        self.compression = compression;
         self
     }
 
@@ -208,10 +316,26 @@ impl TieredSinkConfig {
         self
     }
 
+    /// Sync to disk before a spilled record is accepted (see
+    /// [`sync_on_spill`](Self::sync_on_spill)).
+    #[must_use]
+    pub fn sync_on_spill(mut self, enabled: bool) -> Self {
+        self.sync_on_spill = enabled;
+        self
+    }
+
     /// Set the spool-full overflow policy.
     #[must_use]
     pub fn when_full(mut self, policy: WhenFull) -> Self {
         self.when_full = policy;
+        self
+    }
+
+    /// Set how long a blocked `send` waits for room (see
+    /// [`when_full_wait_ms`](Self::when_full_wait_ms)).
+    #[must_use]
+    pub fn when_full_wait(mut self, wait: Duration) -> Self {
+        self.when_full_wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
@@ -304,7 +428,7 @@ pub struct DiskAwareConfig {
     #[serde(default = "default_max_usage_percent")]
     pub max_usage_percent: f64,
 
-    /// How often to check disk usage, in seconds.
+    /// How often to check disk usage, in seconds. 0 reads as 1.
     /// Default: 5 seconds.
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
@@ -400,8 +524,9 @@ impl DrainStrategy {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WhenFull {
-    /// Backpressure: the spool write fails so the caller slows the inbound
-    /// source. Lossless. Default (matches pre-2.10 behaviour).
+    /// Backpressure: `send` waits up to `when_full_wait_ms` for the drain to
+    /// make room, then fails so the caller slows the inbound source. Lossless.
+    /// Default.
     #[default]
     Block,
     /// Write the overflowing record to the DLQ set with `TieredSink::with_dlq`,
@@ -424,8 +549,9 @@ pub enum OrderingMode {
     #[default]
     Interleaved,
 
-    /// Drain spool completely before new messages use hot path.
-    /// Guarantees strict FIFO ordering but blocks new traffic during drain.
+    /// Drain spool completely before new messages use hot path, so every
+    /// spooled record reaches the sink before any record sent after it.
+    /// New records spool behind the backlog while it drains.
     StrictFifo,
 }
 
@@ -476,15 +602,33 @@ mod tests {
         }
     }
 
+    /// `compression` reads the shared shape, and the sink refuses gzip.
+    #[test]
+    fn compression_reads_the_shared_shape() {
+        let read = |compression: serde_json::Value| {
+            let mut doc = serde_json::json!({"spool_path": "/var/spool/test"});
+            if !compression.is_null() {
+                doc["compression"] = compression;
+            }
+            serde_json::from_value::<TieredSinkConfig>(doc).map(|c| c.compression)
+        };
+        assert_eq!(
+            read(serde_json::Value::Null).unwrap(),
+            Compression::new(Codec::Zstd)
+        );
+        let lz4 = read(serde_json::json!({"codec": "lz4"})).unwrap();
+        assert_eq!(ACCEPTS.check(lz4), Ok(Compression::new(Codec::Lz4)));
+        let gzip = read(serde_json::json!({"codec": "gzip"})).unwrap();
+        assert!(ACCEPTS.check(gzip).is_err());
+        assert!(read(serde_json::json!({"zstd": {"level": 1}})).is_err());
+    }
+
     #[test]
     fn test_default_config() {
         let config = TieredSinkConfig::new("/tmp/test.queue");
         assert_eq!(config.send_timeout_ms, 1000);
-        assert_eq!(config.compression, CompressionCodec::default());
-        assert!(matches!(
-            config.compression,
-            CompressionCodec::Zstd { level: 1 }
-        ));
+        assert_eq!(config.compression, Compression::new(Codec::Zstd));
+        assert_eq!(config.compression.effective_level(), Some(3));
         assert!(matches!(
             config.drain_strategy,
             DrainStrategy::Adaptive { .. }
@@ -498,13 +642,13 @@ mod tests {
     fn test_builder_pattern() {
         let config = TieredSinkConfig::new("/tmp/test.queue")
             .send_timeout(Duration::from_secs(5))
-            .compression(CompressionCodec::Snappy)
+            .compression(Compression::new(Codec::Lz4))
             .drain_strategy(DrainStrategy::Greedy)
             .ordering(OrderingMode::StrictFifo)
             .max_spool_bytes(1024 * 1024 * 100);
 
         assert_eq!(config.send_timeout_ms, 5000);
-        assert_eq!(config.compression, CompressionCodec::Snappy);
+        assert_eq!(config.compression, Compression::new(Codec::Lz4));
         assert!(matches!(config.drain_strategy, DrainStrategy::Greedy));
         assert_eq!(config.ordering, OrderingMode::StrictFifo);
         assert_eq!(config.max_spool_bytes, Some(100 * 1024 * 1024));

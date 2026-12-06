@@ -8,12 +8,11 @@
 
 //! # scalo
 //!
-//! Opinionated-for-scale integrated runtime of config, logging, secrets, cli and more for data plane and infrastructure services.
+//! scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
 //!
 //! Opinionated, drop-in, working out of the box. The patterns from blog posts, watercooler chats and beers with your Google mates as actual library -- not a framework you assemble from twenty crates and 8 weeks of munging.
 //!
-//! scalo is the embedded, self-regulating runtime for data-plane services:
-//! opinionated about correctness (backpressure, memory safety and the probe
+//! scalo is opinionated about correctness (backpressure, memory safety and the probe
 //! trinity on by default), unopinionated about your domain -- no web framework,
 //! no ORM, no enforced transport. Built as the foundation for PB/hr data
 //! services.
@@ -23,6 +22,7 @@
 //! **control plane** (orchestration, APIs, integration), sharing the same
 //! config cascade, logging, metrics and resilience conventions.
 //!
+// The docs links name the repository, where the docs are published.
 //! Full reference docs live under [`docs/`](https://github.com/hyperi-io/scalo-rs/tree/main/docs).
 //! Start at [`docs/README.md`](https://github.com/hyperi-io/scalo-rs/blob/main/docs/README.md)
 //! for the entry-point index.
@@ -85,9 +85,7 @@
 #![allow(clippy::missing_errors_doc)] // MVP does not require exhaustive docs
 #![allow(clippy::double_must_use)] // Return types already marked must_use
 #![allow(clippy::unused_async)] // Async for future compatibility
-#![allow(unknown_lints)] // the next line's lint is newer than the MSRV toolchain
 #![allow(clippy::unused_async_trait_impl)] // trait contracts stay async fn
-#![allow(clippy::duration_suboptimal_units)] // from_hours/from_mins need Rust 1.99 > MSRV
 #![allow(clippy::redundant_closure_for_method_calls)] // Clearer with explicit closure
 #![allow(clippy::result_large_err)] // figment::Error is large by design
 #![allow(clippy::needless_pass_by_value)]
@@ -97,6 +95,7 @@
 #![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
 // Core modules (always available)
+pub mod cpu_floor;
 pub mod crypto;
 pub mod env;
 pub mod kafka_config;
@@ -122,18 +121,27 @@ pub mod sensitive;
 )]
 pub mod parse_guard;
 
-// CEL lexer shared by the expression profile and the transport filter classifier.
-#[cfg(any(feature = "expression", feature = "transport"))]
-pub(crate) mod cel_lexer;
+// Retry backoff with jitter and Retry-After hints, std only.
+pub mod backoff;
 
-// Retry backoff, compiled only with a feature that retries.
 #[cfg(any(
-    feature = "otel-metrics",
-    feature = "otel-tracing",
-    feature = "transport-kafka",
-    all(feature = "worker-batch", feature = "transport")
+    feature = "dlq",
+    feature = "transport-memory",
+    feature = "transport-pipe",
+    feature = "transport-file",
+    feature = "transport-syslog",
+    all(feature = "transport-http", feature = "http-server")
 ))]
-pub(crate) mod backoff;
+pub(crate) mod clock;
+
+// Constructors registered by config type name.
+pub mod registry;
+
+// Many encoded records in one unit, and back: NDJSON, JSON arrays, RFC 6587.
+pub mod framing;
+
+// One codec setting for every surface. The engines need `compression`.
+pub mod compression;
 
 #[cfg(feature = "runtime")]
 #[cfg_attr(docsrs, doc(cfg(feature = "runtime")))]
@@ -170,11 +178,42 @@ pub mod logger;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "metrics", feature = "otel-metrics"))))]
 pub mod metrics;
 
+#[cfg(any(
+    feature = "metrics",
+    all(feature = "http-server", feature = "tls"),
+    feature = "transport-grpc"
+))]
+mod accept;
+
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 mod otel_backoff;
 
-#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+#[cfg(any(
+    feature = "otel-metrics",
+    feature = "otel-tracing",
+    feature = "transport-otlp"
+))]
+mod otel_endpoint;
+
+#[cfg(any(
+    feature = "otel-metrics",
+    feature = "otel-tracing",
+    feature = "transport-otlp"
+))]
 mod otel_resource;
+
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+mod otel_tls;
+
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    all(
+        feature = "tls",
+        any(feature = "otel-metrics", feature = "otel-tracing")
+    )
+))]
+mod tonic_tls;
 
 #[cfg(feature = "otel-tracing")]
 #[cfg_attr(docsrs, doc(cfg(feature = "otel-tracing")))]
@@ -188,6 +227,9 @@ pub mod transport;
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 pub mod http_client;
 
+#[cfg(any(feature = "auth", feature = "transport-otlp"))]
+mod response_body;
+
 #[cfg(feature = "auth")]
 #[cfg_attr(docsrs, doc(cfg(feature = "auth")))]
 pub mod auth;
@@ -196,10 +238,17 @@ pub mod auth;
 #[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub mod http_server;
 
+#[cfg(any(feature = "metrics", feature = "otel-metrics", feature = "http-server"))]
+mod probe;
+
 // Shared on-disk spool helpers (CRC framing + corrupt-cache quarantine) used by
 // both the standalone Spool and the TieredSink cold path.
 #[cfg(any(feature = "spool", feature = "tiered-sink"))]
 pub(crate) mod spool_codec;
+
+// The disk queue under both, copied in from yaque 0.6.6 (Apache-2.0, see NOTICE).
+#[cfg(any(feature = "spool", feature = "tiered-sink"))]
+mod yaque;
 
 #[cfg(feature = "spool")]
 #[cfg_attr(docsrs, doc(cfg(feature = "spool")))]
@@ -228,6 +277,21 @@ pub mod memory;
 #[cfg(feature = "tls")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tls")))]
 pub mod tls;
+
+#[cfg(any(
+    feature = "tls",
+    feature = "http-server",
+    feature = "transport-kafka-config"
+))]
+#[cfg_attr(
+    docsrs,
+    doc(cfg(any(
+        feature = "tls",
+        feature = "http-server",
+        feature = "transport-kafka-config"
+    )))
+)]
+pub mod tls_config;
 
 #[cfg(feature = "scaling")]
 #[cfg_attr(docsrs, doc(cfg(feature = "scaling")))]
@@ -268,6 +332,10 @@ pub mod output;
 #[cfg_attr(docsrs, doc(cfg(feature = "expression")))]
 pub mod expression;
 
+#[cfg(feature = "wasm")]
+#[cfg_attr(docsrs, doc(cfg(feature = "wasm")))]
+pub mod wasm;
+
 #[cfg(feature = "rules")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rules")))]
 pub mod rules;
@@ -286,7 +354,17 @@ pub mod concurrency;
 
 #[cfg(feature = "strmatch")]
 #[cfg_attr(docsrs, doc(cfg(feature = "strmatch")))]
-pub mod strmatch;
+pub use grippo::strmatch;
+
+/// The grippo crate scalo builds on, so an app reaches it through its scalo
+/// pin. Each `grippo-<name>` feature turns on grippo's feature of that name.
+#[cfg(feature = "grippo")]
+#[cfg_attr(docsrs, doc(cfg(feature = "grippo")))]
+pub use grippo;
+
+#[cfg(feature = "parse")]
+#[cfg_attr(docsrs, doc(cfg(feature = "parse")))]
+pub mod parse;
 
 #[cfg(feature = "geoip-download")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoip-download")))]
@@ -356,8 +434,8 @@ pub use spool::{Spool, SpoolConfig, SpoolError};
 #[cfg(feature = "tiered-sink")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tiered-sink")))]
 pub use tiered_sink::{
-    CircuitBreaker, CircuitState, CompressionCodec, DrainStrategy, OrderingMode, TieredSink,
-    TieredSinkConfig, TieredSinkError,
+    CircuitBreaker, CircuitState, DrainStrategy, OrderingMode, TieredSink, TieredSinkConfig,
+    TieredSinkError,
 };
 
 #[cfg(feature = "secrets")]
@@ -408,9 +486,9 @@ pub use governor::{
     doc(cfg(any(feature = "worker-pool", feature = "worker-batch", feature = "worker")))
 )]
 pub use worker::{
-    AccumulatorConfig, AccumulatorFull, AdaptiveWorkerPool, BatchAccumulator, BatchDrainer,
-    BatchPipeline, BatchProcessor, PipelineStats, PipelineStatsSnapshot, ScalingDecision,
-    ScalingInput, WorkerPoolConfig,
+    AccumulatorClosed, AccumulatorConfig, AccumulatorFull, AdaptiveWorkerPool, BatchAccumulator,
+    BatchDrainer, BatchPipeline, BatchProcessor, PipelineStats, PipelineStatsSnapshot,
+    ScalingDecision, ScalingInput, WorkerPoolConfig,
 };
 
 #[cfg(feature = "cli")]
@@ -505,6 +583,9 @@ pub fn init(env_prefix: &str) -> Result<(), Box<dyn std::error::Error + Send + S
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod source_census;
 
 #[cfg(test)]
 mod runner {

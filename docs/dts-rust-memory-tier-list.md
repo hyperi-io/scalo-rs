@@ -100,7 +100,7 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Memory structures on the hot path. Dotted arrows are reads and updates of shared state.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Memory structures on the hot path. The ArcSwap config and the atomic counters are shared state the worker pool reads and updates.* Up: [L3 Components -- scalo](README.md).
 
 All of it sits on the jemalloc global allocator -- that's the one structure that
 touches every box.
@@ -441,7 +441,7 @@ flowchart LR
 
 - `OnceLock` / `LazyLock` -- `[sync]` -- init shared immutable state once,
   read with no lock after. In std now.
-  - *When to use:* set-once immutable state -- a compiled regex/CEL, a static
+  - *When to use:* set-once immutable state -- a compiled regex/[CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md), a static
     table, an HTTP client.
   - *Situational:* `LazyLock` for lazy-on-first-touch, `OnceLock` when you own
     the init point. Drop `once_cell`. Needs to reload at runtime? Wrong tool --

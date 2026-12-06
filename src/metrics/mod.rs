@@ -12,6 +12,10 @@
 //! - **`otel-metrics` only:** OTLP push to OTel-compatible backends
 //! - **Both:** Fanout recorder sends to both Prometheus AND OTel
 //!
+//! OTLP push runs with or without the `/metrics` server, through its own
+//! exporter or, with `transport-otlp`, through an `OtlpTransport`
+//! (`MetricsManager::with_otlp_transport`, `metrics.otel.via_transport`).
+//!
 //! Counter/Gauge/Histogram types, automatic process + cgroup container metrics,
 //! built-in HTTP server, liveness/readiness probes, optional scaling-pressure and
 //! memory-guard endpoints, custom routes via `start_server_with_routes` on
@@ -73,12 +77,15 @@
 //! mgr.start_server_with_routes("0.0.0.0:9090", custom).await.unwrap();
 //! ```
 
+mod catalogue;
 mod container;
 pub mod labels;
 pub mod manifest;
 #[cfg(any(feature = "metrics", feature = "otel-metrics"))]
 mod prefix;
 mod process;
+#[cfg(feature = "metrics")]
+mod reresolve;
 pub mod service;
 
 pub use labels::{AuthFailureReason, FlushTrigger, TransportKind, ValidationFailureReason};
@@ -95,11 +102,14 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 
-use metrics::{Counter, Gauge, Histogram, Unit};
+use metrics::{Counter, Gauge, Histogram};
 use thiserror::Error;
 #[cfg(feature = "metrics")]
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use crate::concurrency::{PeriodicTask, PeriodicWorker, TickError};
 
 /// Readiness check callback type.
 pub type ReadinessFn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -109,6 +119,8 @@ pub type ReadinessFn = Arc<dyn Fn() -> bool + Send + Sync>;
     allow(dead_code, reason = "only the metrics listener answers /readyz")
 )]
 mod readiness;
+#[cfg(all(test, feature = "metrics", feature = "transport"))]
+pub(crate) mod test_recorder;
 use readiness::ReadinessSlot;
 #[cfg(test)]
 use readiness::ReadyAnswer;
@@ -137,6 +149,7 @@ pub use container::ContainerMetrics;
 pub use service::ServiceMetrics;
 #[cfg(feature = "service-metrics")]
 pub mod groups;
+pub(crate) use manifest::Series;
 pub use manifest::{ManifestResponse, MetricDescriptor, MetricRegistry, MetricType};
 pub use process::ProcessMetrics;
 
@@ -191,6 +204,10 @@ pub struct MetricsConfig {
     pub enable_container_metrics: bool,
     /// Update interval for auto-collected metrics.
     pub update_interval: Duration,
+    /// How long a counter or histogram may go without an update before it
+    /// leaves the Prometheus render. `None` keeps every series. Gauges never
+    /// expire, because many are set once at startup.
+    pub idle_timeout: Option<Duration>,
     /// OTel-specific configuration (only used when `otel-metrics` feature is enabled).
     #[cfg(feature = "otel-metrics")]
     pub otel: OtelMetricsConfig,
@@ -224,6 +241,7 @@ impl Default for MetricsConfig {
             enable_process_metrics: true,
             enable_container_metrics: true,
             update_interval: Duration::from_secs(15),
+            idle_timeout: None,
             #[cfg(feature = "otel-metrics")]
             otel: OtelMetricsConfig::default(),
         }
@@ -262,6 +280,17 @@ pub struct MetricsSettings {
     #[cfg(feature = "otel-metrics")]
     #[serde(default)]
     pub otel: OtelMetricsConfig,
+
+    /// Seconds between refreshes of the process and container gauges, under
+    /// `metrics.update_interval_secs`. Unset, 15. 0 does not parse.
+    #[serde(default)]
+    pub update_interval_secs: Option<std::num::NonZeroU64>,
+
+    /// Seconds a counter or histogram may go without an update before it
+    /// leaves `/metrics`, under `metrics.idle_timeout_secs`. Unset, series
+    /// never expire. 0 does not parse.
+    #[serde(default)]
+    pub idle_timeout_secs: Option<std::num::NonZeroU64>,
 }
 
 impl MetricsSettings {
@@ -298,11 +327,20 @@ impl MetricsSettings {
             otel
         };
 
+        let defaults = MetricsConfig::default();
         MetricsConfig {
             namespace: self.namespace,
+            update_interval: self
+                .update_interval_secs
+                .map_or(defaults.update_interval, |secs| {
+                    Duration::from_secs(secs.get())
+                }),
+            idle_timeout: self
+                .idle_timeout_secs
+                .map(|secs| Duration::from_secs(secs.get())),
             #[cfg(feature = "otel-metrics")]
             otel,
-            ..MetricsConfig::default()
+            ..defaults
         }
     }
 }
@@ -325,20 +363,118 @@ pub fn shutdown_otel_export() {
     }
 }
 
+/// The Prometheus handle of the recorder a manager installed globally. A
+/// recorder installs once per process, so a later manager renders this one,
+/// which every metric reaches, rather than an empty registry of its own.
+#[cfg(feature = "metrics")]
+static INSTALLED_PROM: std::sync::OnceLock<PrometheusHandle> = std::sync::OnceLock::new();
+
+/// The namespace and idle timeout of the first manager to install.
+#[cfg(feature = "metrics")]
+static INSTALLED_SHAPE: std::sync::OnceLock<(String, Option<Duration>)> =
+    std::sync::OnceLock::new();
+
+/// Whether `config` asks for another namespace or idle timeout than the
+/// installed recorder has.
+#[cfg(feature = "metrics")]
+fn unlike_installed(
+    installed: Option<&(String, Option<Duration>)>,
+    config: &MetricsConfig,
+) -> bool {
+    installed.is_some_and(|(namespace, idle)| {
+        *namespace != config.namespace || *idle != config.idle_timeout
+    })
+}
+
+/// Warn once when a later manager asks for settings the installed recorder
+/// doesn't have.
+#[cfg(feature = "metrics")]
+fn warn_if_unlike_installed(config: &MetricsConfig) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if unlike_installed(INSTALLED_SHAPE.get(), config)
+        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        tracing::warn!(
+            namespace = %config.namespace,
+            "a second metrics manager renders the first one's recorder, whose namespace or \
+             idle_timeout differs: its own settings and OTLP push are not used"
+        );
+    }
+}
+
+/// Install `recorder` globally and return the handle a manager renders: its
+/// own `handle` when the install took, the installed one when an earlier
+/// manager's did.
+#[cfg(feature = "metrics")]
+fn install_global<R>(recorder: R, handle: PrometheusHandle) -> PrometheusHandle
+where
+    R: metrics::Recorder + Sync + 'static,
+{
+    if metrics::set_global_recorder(recorder).is_ok() {
+        // Only the first install succeeds, so this set does too.
+        let _ = INSTALLED_PROM.set(handle.clone());
+        return handle;
+    }
+    if let Some(installed) = INSTALLED_PROM.get() {
+        tracing::debug!("global metrics recorder already installed; rendering the installed one");
+        return installed.clone();
+    }
+    tracing::warn!(
+        "a global metrics recorder from outside scalo is installed, so this manager's render() is empty"
+    );
+    handle
+}
+
+/// Install `recorder` under `namespace`'s prefix, or bare for an empty one.
+#[cfg(feature = "metrics")]
+fn install_prefixed<R>(namespace: &str, recorder: R, handle: PrometheusHandle) -> PrometheusHandle
+where
+    R: metrics::Recorder + Sync + 'static,
+{
+    if namespace.is_empty() {
+        install_global(recorder, handle)
+    } else {
+        install_global(
+            prefix::PrefixRecorder::new(namespace.to_string(), recorder),
+            handle,
+        )
+    }
+}
+
 /// Scrape-only install, used when OTLP is switched off or its exporter cannot
 /// be built. Losing the push path must never cost the `/metrics` endpoint.
 #[cfg(all(feature = "metrics", feature = "otel-metrics"))]
-fn install_prom_only(namespace: &str, recorder: metrics_exporter_prometheus::PrometheusRecorder) {
-    if namespace.is_empty() {
-        if let Err(e) = metrics::set_global_recorder(recorder) {
-            tracing::warn!(error = %e, "global metrics recorder already installed; keeping existing");
-        }
-    } else {
-        let prefixed = prefix::PrefixRecorder::new(namespace.to_string(), recorder);
-        if let Err(e) = metrics::set_global_recorder(prefixed) {
-            tracing::warn!(error = %e, "global metrics recorder already installed; keeping existing");
-        }
-    }
+fn install_prom_only(
+    namespace: &str,
+    recorder: PromRecorder,
+    handle: PrometheusHandle,
+) -> PrometheusHandle {
+    install_prefixed(namespace, recorder, handle)
+}
+
+/// The Prometheus recorder to install as scrape backend.
+#[cfg(feature = "metrics")]
+type PromRecorder = reresolve::ReResolveRecorder<metrics_exporter_prometheus::PrometheusRecorder>;
+
+/// A Prometheus recorder that drops counters and histograms idle past
+/// `idle_timeout` from the render, and its handle. Gauges are exempt: build
+/// info and config values are set once at startup and never touched again.
+/// With a timeout, counter and histogram handles look their series up on
+/// each write, so a handle held across an expiry brings its series back.
+#[cfg(feature = "metrics")]
+fn prometheus_recorder(idle_timeout: Option<Duration>) -> (PromRecorder, PrometheusHandle) {
+    use metrics_util::MetricKindMask;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .idle_timeout(
+            MetricKindMask::COUNTER | MetricKindMask::HISTOGRAM,
+            idle_timeout,
+        )
+        .build_recorder();
+    let handle = recorder.handle();
+    (
+        reresolve::ReResolveRecorder::new(recorder, idle_timeout.is_some()),
+        handle,
+    )
 }
 
 /// Intermediate struct to pass recorder setup results across cfg boundaries.
@@ -351,30 +487,36 @@ struct RecorderSetup {
 
 /// Install the metrics recorder(s) for the enabled features. When both
 /// `metrics` and `otel-metrics` are on, composes both into one global
-/// recorder via `metrics-util` `FanoutBuilder`.
+/// recorder via `metrics-util` `FanoutBuilder`. OTLP push goes through
+/// `transport` when one is given.
 #[allow(unused_variables)]
-fn install_recorders(config: &MetricsConfig) -> RecorderSetup {
+fn install_recorders(
+    config: &MetricsConfig,
+    #[cfg(feature = "transport-otlp")] transport: Option<Arc<crate::transport::OtlpTransport>>,
+) -> RecorderSetup {
+    // A recorder installs once per process, so a later manager renders it and
+    // builds no OTLP push or meter provider of its own.
+    #[cfg(feature = "metrics")]
+    if let Some(installed) = INSTALLED_PROM.get() {
+        warn_if_unlike_installed(config);
+        return RecorderSetup {
+            prom_handle: Some(installed.clone()),
+            #[cfg(feature = "otel-metrics")]
+            otel_provider: None,
+        };
+    }
+    #[cfg(feature = "metrics")]
+    let _ = INSTALLED_SHAPE.set((config.namespace.clone(), config.idle_timeout));
     // --- Prometheus only (no OTel) ---
     #[cfg(all(feature = "metrics", not(feature = "otel-metrics")))]
     {
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        // Take the handle from the inner Prometheus recorder BEFORE wrapping:
-        // it shares the registry, so it renders the (prefixed) names too.
-        let handle = recorder.handle();
+        // The handle shares the inner Prometheus registry, so it renders the
+        // (prefixed) names too.
+        let (recorder, handle) = prometheus_recorder(config.idle_timeout);
         // Namespace prefixing happens in ONE place -- the prefix layer on the
         // global recorder. Empty namespace -> install bare.
-        if config.namespace.is_empty() {
-            if let Err(e) = metrics::set_global_recorder(recorder) {
-                tracing::warn!(error = %e, "global metrics recorder already installed; keeping existing");
-            }
-        } else {
-            let prefixed = prefix::PrefixRecorder::new(config.namespace.clone(), recorder);
-            if let Err(e) = metrics::set_global_recorder(prefixed) {
-                tracing::warn!(error = %e, "global metrics recorder already installed; keeping existing");
-            }
-        }
         RecorderSetup {
-            prom_handle: Some(handle),
+            prom_handle: Some(install_prefixed(&config.namespace, recorder, handle)),
         }
     }
 
@@ -395,7 +537,12 @@ fn install_recorders(config: &MetricsConfig) -> RecorderSetup {
         // namespace so scope identity is preserved. Instrument-name prefixing
         // is done uniformly by the prefix layer below, so there is no
         // double-prefix on instrument names.
-        match otel::build_otel_recorder(&config.namespace, &config.otel) {
+        match otel::build_otel_recorder(
+            &config.namespace,
+            &config.otel,
+            #[cfg(feature = "transport-otlp")]
+            transport,
+        ) {
             Ok((otel_recorder, provider)) => {
                 opentelemetry::global::set_meter_provider(provider.clone());
                 let _ = OTEL_METER_PROVIDER.set(provider.clone());
@@ -427,17 +574,19 @@ fn install_recorders(config: &MetricsConfig) -> RecorderSetup {
     #[cfg(all(feature = "metrics", feature = "otel-metrics"))]
     {
         // Build Prometheus recorder (without installing globally)
-        let prom_recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let prom_handle = prom_recorder.handle();
+        let (prom_recorder, prom_handle) = prometheus_recorder(config.idle_timeout);
 
         if !config.otel.is_active() {
             tracing::info!(
                 reason = otel_types::inactive_reason(&config.otel),
                 "OTLP metric push disabled; serving Prometheus scrape only"
             );
-            install_prom_only(&config.namespace, prom_recorder);
             return RecorderSetup {
-                prom_handle: Some(prom_handle),
+                prom_handle: Some(install_prom_only(
+                    &config.namespace,
+                    prom_recorder,
+                    prom_handle,
+                )),
                 otel_provider: None,
             };
         }
@@ -445,7 +594,12 @@ fn install_recorders(config: &MetricsConfig) -> RecorderSetup {
         // Build OTel recorder. Scope name = real namespace (see OTel-only path);
         // instrument-name prefixing is done once by the prefix layer that wraps
         // the composed recorder, so there is no double-prefix.
-        match otel::build_otel_recorder(&config.namespace, &config.otel) {
+        match otel::build_otel_recorder(
+            &config.namespace,
+            &config.otel,
+            #[cfg(feature = "transport-otlp")]
+            transport,
+        ) {
             Ok((otel_recorder, provider)) => {
                 opentelemetry::global::set_meter_provider(provider.clone());
                 let _ = OTEL_METER_PROVIDER.set(provider.clone());
@@ -458,28 +612,20 @@ fn install_recorders(config: &MetricsConfig) -> RecorderSetup {
                     .add_recorder(otel_recorder)
                     .build();
 
-                if config.namespace.is_empty() {
-                    if let Err(e) = metrics::set_global_recorder(fanout) {
-                        tracing::warn!(error = %e, "global metrics recorder already installed; keeping existing");
-                    }
-                } else {
-                    let prefixed = prefix::PrefixRecorder::new(config.namespace.clone(), fanout);
-                    if let Err(e) = metrics::set_global_recorder(prefixed) {
-                        tracing::warn!(error = %e, "global metrics recorder already installed; keeping existing");
-                    }
-                }
-
                 RecorderSetup {
-                    prom_handle: Some(prom_handle),
+                    prom_handle: Some(install_prefixed(&config.namespace, fanout, prom_handle)),
                     otel_provider: Some(provider),
                 }
             }
             Err(e) => {
                 // Fallback: just Prometheus if OTel fails
                 tracing::warn!(error = %e, "Failed to build OTel recorder, falling back to Prometheus only");
-                install_prom_only(&config.namespace, prom_recorder);
                 RecorderSetup {
-                    prom_handle: Some(prom_handle),
+                    prom_handle: Some(install_prom_only(
+                        &config.namespace,
+                        prom_recorder,
+                        prom_handle,
+                    )),
                     otel_provider: None,
                 }
             }
@@ -503,6 +649,9 @@ pub struct MetricsManager {
     memory_guard: MemoryGuardSlot,
     #[cfg(feature = "otel-metrics")]
     otel_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    /// Stops the process and container gauge refresh when dropped. It runs
+    /// while OTLP push or the server does, whichever started it.
+    gauge_refresh: Option<DropGuard>,
 }
 
 impl MetricsManager {
@@ -548,6 +697,7 @@ impl MetricsManager {
             memory_guard: MemoryGuardSlot::default(),
             #[cfg(feature = "otel-metrics")]
             otel_provider: None,
+            gauge_refresh: None,
         }
     }
 
@@ -557,10 +707,41 @@ impl MetricsManager {
     /// - `metrics` only: Prometheus recorder
     /// - `otel-metrics` only: OTel recorder (OTLP push)
     /// - Both: Fanout recorder (Prometheus scrape + OTel OTLP push)
+    ///
+    /// With OTLP push on, the process and container gauges refresh every
+    /// `update_interval` from here on, with no server needed.
     #[must_use]
     pub fn with_config(config: MetricsConfig) -> Self {
-        let setup = install_recorders(&config);
+        let setup = install_recorders(
+            &config,
+            #[cfg(feature = "transport-otlp")]
+            None,
+        );
+        Self::assemble(config, setup)
+    }
 
+    /// Create a metrics manager that pushes OTLP metrics through `transport`,
+    /// on its connection, TLS, proxy and headers, instead of
+    /// `config.otel.endpoint`, `protocol` and `headers`.
+    ///
+    /// Sets `config.otel.via_transport`. Push still follows
+    /// `config.otel.enabled`, needs a Tokio runtime, and runs with no
+    /// `/metrics` server, refreshing the process and container gauges itself.
+    /// The transport's logs are unaffected.
+    #[cfg(all(feature = "otel-metrics", feature = "transport-otlp"))]
+    #[must_use]
+    pub fn with_otlp_transport(
+        mut config: MetricsConfig,
+        transport: Arc<crate::transport::OtlpTransport>,
+    ) -> Self {
+        config.otel.via_transport = true;
+        let setup = install_recorders(&config, Some(transport));
+        Self::assemble(config, setup)
+    }
+
+    /// The manager around the installed recorders, its gauge refresh started
+    /// when OTLP push runs.
+    fn assemble(config: MetricsConfig, setup: RecorderSetup) -> Self {
         let process_metrics = if config.enable_process_metrics {
             Some(ProcessMetrics::new(&config.namespace))
         } else {
@@ -575,7 +756,7 @@ impl MetricsManager {
 
         let registry = MetricRegistry::new(&config.namespace);
 
-        Self {
+        let mut manager = Self {
             #[cfg(feature = "metrics")]
             handle: setup.prom_handle,
             registry,
@@ -590,7 +771,49 @@ impl MetricsManager {
             memory_guard: MemoryGuardSlot::default(),
             #[cfg(feature = "otel-metrics")]
             otel_provider: setup.otel_provider,
+            gauge_refresh: None,
+        };
+        catalogue::describe_library(&manager.registry);
+        if manager.exporting() {
+            manager.start_gauge_refresh();
         }
+        manager
+    }
+
+    /// Whether this manager's OTLP push is running.
+    fn exporting(&self) -> bool {
+        #[cfg(feature = "otel-metrics")]
+        let exporting = self.otel_provider.is_some();
+        #[cfg(not(feature = "otel-metrics"))]
+        let exporting = false;
+        exporting
+    }
+
+    /// Refresh the process and container gauges every `update_interval`, the
+    /// first at once, unless it already runs, there is nothing to refresh or
+    /// no Tokio runtime to run it on.
+    fn start_gauge_refresh(&mut self) {
+        let nothing_to_refresh = self.process_metrics.is_none() && self.container_metrics.is_none();
+        if self.gauge_refresh.is_some()
+            || nothing_to_refresh
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        // A zero period panics the timer.
+        if self.config.update_interval.is_zero() {
+            tracing::warn!(
+                "metrics update_interval is 0; the process and container gauges are not refreshed"
+            );
+            return;
+        }
+        let stop = CancellationToken::new();
+        let gauges = GaugeRefresh {
+            process_metrics: self.process_metrics.clone(),
+            container_metrics: self.container_metrics.clone(),
+        };
+        PeriodicWorker::spawn_immediate(gauges, self.config.update_interval, stop.clone());
+        self.gauge_refresh = Some(stop.drop_guard());
     }
 
     /// Create a counter metric.
@@ -599,24 +822,7 @@ impl MetricsManager {
     /// with empty labels and `group = "custom"`.
     #[must_use]
     pub fn counter(&self, name: &str, description: &str) -> Counter {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_counter!(key.clone(), desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Counter,
-            description: desc,
-            unit: String::new(),
-            labels: vec![],
-            group: "custom".into(),
-            buckets: None,
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::counter!(key)
+        self.counter_with_labels(name, description, &[], "custom")
     }
 
     /// Create a counter with label keys and group metadata for the manifest.
@@ -632,24 +838,11 @@ impl MetricsManager {
         labels: &[&str],
         group: &str,
     ) -> Counter {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_counter!(key.clone(), desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Counter,
-            description: desc,
-            unit: String::new(),
-            labels: labels.iter().map(|s| (*s).to_string()).collect(),
-            group: group.into(),
-            buckets: None,
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::counter!(key)
+        // The BARE name throughout: the prefix layer on the global recorder
+        // and the registry each apply the namespace once, so they match.
+        let series = Series::counter(name, description).labels(labels);
+        self.registry.describe(group, &[series]);
+        metrics::counter!(name.to_string())
     }
 
     /// Create a gauge metric.
@@ -658,24 +851,7 @@ impl MetricsManager {
     /// with empty labels and `group = "custom"`.
     #[must_use]
     pub fn gauge(&self, name: &str, description: &str) -> Gauge {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_gauge!(key.clone(), desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Gauge,
-            description: desc,
-            unit: String::new(),
-            labels: vec![],
-            group: "custom".into(),
-            buckets: None,
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::gauge!(key)
+        self.gauge_with_labels(name, description, &[], "custom")
     }
 
     /// Create a gauge with label keys and group metadata for the manifest.
@@ -687,24 +863,9 @@ impl MetricsManager {
         labels: &[&str],
         group: &str,
     ) -> Gauge {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_gauge!(key.clone(), desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Gauge,
-            description: desc,
-            unit: String::new(),
-            labels: labels.iter().map(|s| (*s).to_string()).collect(),
-            group: group.into(),
-            buckets: None,
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::gauge!(key)
+        let series = Series::gauge(name, description).labels(labels);
+        self.registry.describe(group, &[series]);
+        metrics::gauge!(name.to_string())
     }
 
     /// Create a histogram metric with default buckets.
@@ -713,24 +874,7 @@ impl MetricsManager {
     /// with empty labels and `group = "custom"`.
     #[must_use]
     pub fn histogram(&self, name: &str, description: &str) -> Histogram {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_histogram!(key.clone(), Unit::Seconds, desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Histogram,
-            description: desc,
-            unit: "seconds".into(),
-            labels: vec![],
-            group: "custom".into(),
-            buckets: None,
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::histogram!(key)
+        self.histogram_with_labels(name, description, &[], "custom", None)
     }
 
     /// Create a histogram with label keys, group, and optional buckets for the manifest.
@@ -743,24 +887,11 @@ impl MetricsManager {
         group: &str,
         buckets: Option<&[f64]>,
     ) -> Histogram {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_histogram!(key.clone(), Unit::Seconds, desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Histogram,
-            description: desc,
-            unit: "seconds".into(),
-            labels: labels.iter().map(|s| (*s).to_string()).collect(),
-            group: group.into(),
-            buckets: buckets.map(|b| b.to_vec()),
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::histogram!(key)
+        let series = Series::histogram(name, description)
+            .labels(labels)
+            .buckets(buckets);
+        self.registry.describe(group, &[series]);
+        metrics::histogram!(name.to_string())
     }
 
     /// Create a histogram metric with custom buckets.
@@ -775,24 +906,7 @@ impl MetricsManager {
         description: &str,
         buckets: &[f64],
     ) -> Histogram {
-        // Emit + describe + register the BARE name. Namespacing is applied
-        // once by the prefix layer on the global recorder. The registry applies
-        // it to the manifest. So the manifest and the emitted names match.
-        let key = name.to_string();
-        let desc = description.to_string();
-        metrics::describe_histogram!(key.clone(), Unit::Seconds, desc.clone());
-        self.registry.push(MetricDescriptor {
-            name: key.clone(),
-            metric_type: MetricType::Histogram,
-            description: desc,
-            unit: "seconds".into(),
-            labels: vec![],
-            group: "custom".into(),
-            buckets: Some(buckets.to_vec()),
-            use_cases: vec![],
-            dashboard_hint: None,
-        });
-        metrics::histogram!(key)
+        self.histogram_with_labels(name, description, &[], "custom", Some(buckets))
     }
 
     /// Get the Prometheus metrics output.
@@ -955,9 +1069,7 @@ impl MetricsManager {
                 )
             })?
             .clone();
-        let update_interval = self.config.update_interval;
-        let process_metrics = self.process_metrics.clone();
-        let container_metrics = self.container_metrics.clone();
+        self.start_gauge_refresh();
         let readiness_fn = self.readiness_fn.clone();
         #[cfg(feature = "scaling")]
         let scaling_pressure = self.scaling_pressure.clone();
@@ -970,9 +1082,6 @@ impl MetricsManager {
                 handle,
                 registry,
                 shutdown_rx,
-                update_interval,
-                process_metrics,
-                container_metrics,
                 readiness_fn,
                 #[cfg(feature = "scaling")]
                 scaling_pressure,
@@ -1030,23 +1139,12 @@ impl MetricsManager {
                 )
             })?
             .clone();
-        let update_interval = self.config.update_interval;
-        let process_metrics = self.process_metrics.clone();
-        let container_metrics = self.container_metrics.clone();
+        self.start_gauge_refresh();
 
         let app = self.build_router(handle.clone(), extra_routes);
 
         tokio::spawn(async move {
-            run_axum_server(
-                listener,
-                app,
-                handle,
-                shutdown_rx,
-                update_interval,
-                process_metrics,
-                container_metrics,
-            )
-            .await;
+            run_axum_server(listener, app, handle, shutdown_rx).await;
         });
 
         Ok(())
@@ -1087,7 +1185,7 @@ impl MetricsManager {
                 axum::routing::get(|| async {
                     (
                         [(axum::http::header::CONTENT_TYPE, "application/json")],
-                        r#"{"status":"alive"}"#,
+                        crate::probe::ALIVE,
                     )
                 }),
             )
@@ -1129,7 +1227,7 @@ impl MetricsManager {
         app.merge(extra_routes)
     }
 
-    /// Stop the metrics server.
+    /// Stop the metrics server, and the gauge refresh unless OTLP push runs.
     ///
     /// # Errors
     ///
@@ -1137,13 +1235,17 @@ impl MetricsManager {
     pub async fn stop_server(&mut self) -> Result<(), MetricsError> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+            if !self.exporting() {
+                self.gauge_refresh = None;
+            }
             Ok(())
         } else {
             Err(MetricsError::NotRunning)
         }
     }
 
-    /// Gracefully shut down the OTel provider (flushes pending exports).
+    /// Gracefully shut down the OTel provider (flushes pending exports), and
+    /// the gauge refresh unless the server runs.
     ///
     /// Call this before application exit to ensure all metrics are exported.
     #[cfg(feature = "otel-metrics")]
@@ -1152,6 +1254,9 @@ impl MetricsManager {
             && let Err(e) = provider.shutdown()
         {
             tracing::warn!(error = %e, "OTel provider shutdown error");
+        }
+        if self.shutdown_tx.is_none() {
+            self.gauge_refresh = None;
         }
     }
 
@@ -1204,20 +1309,15 @@ impl MetricsManager {
 
 /// Run the metrics HTTP server.
 #[cfg(feature = "metrics")]
-#[allow(clippy::too_many_arguments)]
 async fn run_server(
     listener: TcpListener,
     handle: PrometheusHandle,
     registry: MetricRegistry,
     mut shutdown_rx: oneshot::Receiver<()>,
-    update_interval: Duration,
-    process_metrics: Option<ProcessMetrics>,
-    container_metrics: Option<ContainerMetrics>,
     readiness_fn: ReadinessSlot,
     #[cfg(feature = "scaling")] scaling_pressure: ScalingPressureSlot,
 ) {
-    let mut update_interval = tokio::time::interval(update_interval);
-    let mut upkeep = upkeep_interval();
+    let _upkeep = spawn_upkeep(handle.clone());
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     // Owned, so connections still open at shutdown are aborted with the loop.
     let mut tasks = tokio::task::JoinSet::new();
@@ -1228,40 +1328,36 @@ async fn run_server(
                 break;
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            _ = upkeep.tick() => run_upkeep(&handle),
-            _ = update_interval.tick() => {
-                if let Some(ref pm) = process_metrics {
-                    pm.update();
-                }
-                if let Some(ref cm) = container_metrics {
-                    cm.update();
-                }
-            }
             result = listener.accept() => {
-                if let Ok((stream, _)) = result {
-                    // Over the cap the connection is closed unanswered.
-                    let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
-                        metrics::counter!("metrics_server_connections_refused_total").increment(1);
+                let stream = match result {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        crate::accept::pause_after_error("metrics", &e).await;
                         continue;
-                    };
-                    let handle = handle.clone();
-                    let registry = registry.clone();
-                    let readiness_fn = readiness_fn.clone();
-                    #[cfg(feature = "scaling")]
-                    let scaling_pressure = scaling_pressure.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        handle_connection(
-                            stream,
-                            handle,
-                            registry,
-                            readiness_fn,
-                            #[cfg(feature = "scaling")]
-                            scaling_pressure,
-                        )
-                        .await;
-                    });
-                }
+                    }
+                };
+                // Over the cap the connection is closed unanswered.
+                let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                    metrics::counter!("metrics_server_connections_refused_total").increment(1);
+                    continue;
+                };
+                let handle = handle.clone();
+                let registry = registry.clone();
+                let readiness_fn = readiness_fn.clone();
+                #[cfg(feature = "scaling")]
+                let scaling_pressure = scaling_pressure.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    handle_connection(
+                        stream,
+                        handle,
+                        registry,
+                        readiness_fn,
+                        #[cfg(feature = "scaling")]
+                        scaling_pressure,
+                    )
+                    .await;
+                });
             }
         }
     }
@@ -1273,24 +1369,60 @@ async fn run_server(
 #[cfg(feature = "metrics")]
 const PROMETHEUS_UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
-/// A ticker for [`PROMETHEUS_UPKEEP_INTERVAL`] that does not burst after a stall.
+/// Run the histogram [`Upkeep`] every [`PROMETHEUS_UPKEEP_INTERVAL`], the
+/// first at once, until the returned guard drops.
 #[cfg(feature = "metrics")]
-fn upkeep_interval() -> tokio::time::Interval {
-    let mut upkeep = tokio::time::interval(PROMETHEUS_UPKEEP_INTERVAL);
-    upkeep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    upkeep
+fn spawn_upkeep(handle: PrometheusHandle) -> DropGuard {
+    let stop = CancellationToken::new();
+    PeriodicWorker::spawn_immediate(Upkeep(handle), PROMETHEUS_UPKEEP_INTERVAL, stop.clone());
+    stop.drop_guard()
 }
 
-/// Drain recorded histogram samples into their series and free the drained
+/// Sets the process and container gauges from the host on each tick.
+struct GaugeRefresh {
+    process_metrics: Option<ProcessMetrics>,
+    container_metrics: Option<ContainerMetrics>,
+}
+
+impl PeriodicTask for GaugeRefresh {
+    async fn tick(&mut self) -> Result<(), TickError> {
+        // The sysinfo refresh and cgroup reads are blocking file I/O, so on a
+        // multi-thread runtime the worker's other tasks move to another thread.
+        let refresh = || {
+            if let Some(pm) = &self.process_metrics {
+                pm.update();
+            }
+            if let Some(cm) = &self.container_metrics {
+                cm.update();
+            }
+        };
+        let multi_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        if multi_thread {
+            tokio::task::block_in_place(refresh);
+        } else {
+            refresh();
+        }
+        Ok(())
+    }
+}
+
+/// Drains recorded histogram samples into their series and frees the drained
 /// blocks.
 ///
 /// The recorder hands drained blocks to crossbeam's epoch collector, which
 /// frees them only after enough later pins. An idle service pins too rarely
 /// for that, so the flush runs the collector here.
 #[cfg(feature = "metrics")]
-fn run_upkeep(handle: &PrometheusHandle) {
-    handle.run_upkeep();
-    crossbeam_epoch::pin().flush();
+struct Upkeep(PrometheusHandle);
+
+#[cfg(feature = "metrics")]
+impl PeriodicTask for Upkeep {
+    async fn tick(&mut self) -> Result<(), TickError> {
+        self.0.run_upkeep();
+        crossbeam_epoch::pin().flush();
+        Ok(())
+    }
 }
 
 /// Longest request line we will read before giving up.
@@ -1376,7 +1508,7 @@ async fn handle_connection(
         (
             "200 OK",
             Some("application/json"),
-            r#"{"status":"alive"}"#.to_string(),
+            crate::probe::ALIVE.to_string(),
         )
     } else if request_line.starts_with("GET /readyz") {
         let (ready, body) = readiness_fn.answer().wire();
@@ -1501,31 +1633,8 @@ async fn run_axum_server(
     app: axum::Router,
     handle: PrometheusHandle,
     shutdown_rx: oneshot::Receiver<()>,
-    update_interval: Duration,
-    process_metrics: Option<ProcessMetrics>,
-    container_metrics: Option<ContainerMetrics>,
 ) {
-    let mut interval = tokio::time::interval(update_interval);
-    let mut upkeep = upkeep_interval();
-
-    // Spawn the metrics update loop
-    let (update_stop_tx, mut update_stop_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = &mut update_stop_rx => break,
-                _ = upkeep.tick() => run_upkeep(&handle),
-                _ = interval.tick() => {
-                    if let Some(ref pm) = process_metrics {
-                        pm.update();
-                    }
-                    if let Some(ref cm) = container_metrics {
-                        cm.update();
-                    }
-                }
-            }
-        }
-    });
+    let _upkeep = spawn_upkeep(handle);
 
     // Run axum server with graceful shutdown
     axum::serve(listener, app)
@@ -1534,8 +1643,6 @@ async fn run_axum_server(
         })
         .await
         .unwrap_or_else(|e| tracing::error!(error = %e, "Metrics axum server error"));
-
-    let _ = update_stop_tx.send(());
 }
 
 /// Standard latency histogram buckets.
@@ -1582,9 +1689,6 @@ mod tests {
             manager.handle.clone().expect("recorder handle"),
             manager.registry(),
             shutdown_rx,
-            Duration::from_secs(60),
-            None,
-            None,
             manager.readiness_fn.clone(),
             #[cfg(feature = "scaling")]
             manager.scaling_pressure.clone(),
@@ -1607,6 +1711,49 @@ mod tests {
         drop(idle);
     }
     use super::*;
+
+    /// A recorder installs once per process, and a second manager renders the
+    /// installed one instead of an empty registry.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_second_manager_in_one_process_renders_what_the_process_records() {
+        let first = MetricsManager::with_config(MetricsConfig::offline(""));
+        let second = MetricsManager::with_config(MetricsConfig::offline(""));
+        ::metrics::counter!("second_manager_probe_total").increment(1);
+        for (name, manager) in [("first", &first), ("second", &second)] {
+            let rendered = manager.render();
+            assert!(
+                rendered.contains("second_manager_probe_total"),
+                "{name} rendered: {rendered:?}"
+            );
+        }
+    }
+
+    /// A later manager's settings are unlike the installed ones when its
+    /// namespace or idle timeout differs, and never when nothing is installed.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_second_manager_is_unlike_the_installed_one_only_when_its_settings_differ() {
+        let installed = (String::from("app"), None);
+        let config = |namespace: &str, idle: Option<Duration>| MetricsConfig {
+            idle_timeout: idle,
+            ..MetricsConfig::offline(namespace)
+        };
+        let cases = [
+            ("same", Some(&installed), config("app", None), false),
+            ("namespace", Some(&installed), config("other", None), true),
+            (
+                "idle",
+                Some(&installed),
+                config("app", Some(Duration::from_secs(5))),
+                true,
+            ),
+            ("nothing installed", None, config("other", None), false),
+        ];
+        for (case, installed, config, want) in cases {
+            assert_eq!(unlike_installed(installed, &config), want, "{case}");
+        }
+    }
 
     #[test]
     fn readiness_set_after_the_server_started_is_honoured() {
@@ -1633,14 +1780,22 @@ mod tests {
     }
 
     /// A Prometheus handle without installing a global recorder.
-    #[cfg(all(feature = "metrics", feature = "http-server"))]
+    #[cfg(all(
+        feature = "metrics",
+        feature = "http-server",
+        any(feature = "scaling", feature = "memory")
+    ))]
     fn test_prometheus_handle() -> PrometheusHandle {
         metrics_exporter_prometheus::PrometheusBuilder::new()
             .build_recorder()
             .handle()
     }
 
-    #[cfg(all(feature = "metrics", feature = "http-server"))]
+    #[cfg(all(
+        feature = "metrics",
+        feature = "http-server",
+        any(feature = "scaling", feature = "memory")
+    ))]
     async fn probe(app: &axum::Router, path: &str) -> axum::http::StatusCode {
         use tower::ServiceExt;
 
@@ -1741,6 +1896,90 @@ mod tests {
         // Empty object -> bare (serde default).
         let bare: MetricsSettings = serde_json::from_str("{}").expect("valid empty");
         assert_eq!(bare.namespace, "");
+
+        // The refresh interval: 15 s unset, the value given, and 0 refused.
+        let bare = bare.into_config("app");
+        assert_eq!(bare.update_interval, Duration::from_secs(15));
+        let every_five: MetricsSettings =
+            serde_json::from_str(r#"{"update_interval_secs":5}"#).expect("valid interval");
+        assert_eq!(
+            every_five.into_config("app").update_interval,
+            Duration::from_secs(5)
+        );
+        assert!(serde_json::from_str::<MetricsSettings>(r#"{"update_interval_secs":0}"#).is_err());
+
+        // The idle timeout: off unset, the value given, and 0 refused.
+        assert_eq!(bare.idle_timeout, None);
+        let idle: MetricsSettings =
+            serde_json::from_str(r#"{"idle_timeout_secs":300}"#).expect("valid timeout");
+        assert_eq!(
+            idle.into_config("app").idle_timeout,
+            Some(Duration::from_secs(300))
+        );
+        assert!(serde_json::from_str::<MetricsSettings>(r#"{"idle_timeout_secs":0}"#).is_err());
+    }
+
+    /// Render after `idle` with the given timeout: what a once-touched
+    /// counter, histogram and gauge leave behind, plus a counter re-emitted
+    /// by name and a counter and histogram written through handles held
+    /// across the expiry, as the metric groups hold them.
+    #[cfg(feature = "metrics")]
+    fn render_after_idle(timeout: Option<Duration>, idle: Duration) -> String {
+        let (recorder, handle) = prometheus_recorder(timeout);
+        let (held, held_latency) = metrics::with_local_recorder(&recorder, || {
+            metrics::gauge!("idle_startup_info").set(1.0);
+            metrics::counter!("idle_renamed_total").increment(1);
+            metrics::counter!("idle_reemitted_total").increment(1);
+            metrics::histogram!("idle_latency_seconds").record(0.1);
+            (
+                metrics::counter!("idle_held_total", "kind" => "error"),
+                metrics::histogram!("idle_held_seconds"),
+            )
+        });
+        held.increment(1);
+        held_latency.record(0.1);
+        // The first render starts each series' idle clock.
+        handle.render();
+        std::thread::sleep(idle);
+        handle.render();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::counter!("idle_reemitted_total").increment(1);
+        });
+        held.increment(1);
+        held_latency.record(0.2);
+        handle.render()
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn idle_timeout_drops_idle_counters_and_histograms_and_keeps_gauges() {
+        let short = Some(Duration::from_millis(50));
+        let wait = Duration::from_millis(200);
+        // (timeout, series, present after the idle wait)
+        let cases = [
+            (None, "idle_startup_info", true),
+            (None, "idle_renamed_total", true),
+            (None, "idle_latency_seconds", true),
+            (None, "idle_held_total{kind=\"error\"} 2", true),
+            (None, "idle_held_seconds_count 2", true),
+            (short, "idle_startup_info 1", true),
+            (short, "idle_renamed_total", false),
+            (short, "idle_latency_seconds", false),
+            (short, "idle_reemitted_total 1", true),
+            // A handle held across the expiry brings its series back from zero.
+            (short, "idle_held_total{kind=\"error\"} 1", true),
+            (short, "idle_held_seconds_count 1", true),
+        ];
+        let off = render_after_idle(None, wait);
+        let on = render_after_idle(short, wait);
+        for (timeout, series, present) in cases {
+            let render = if timeout.is_some() { &on } else { &off };
+            assert_eq!(
+                render.contains(series),
+                present,
+                "{series} with timeout {timeout:?}:\n{render}"
+            );
+        }
     }
 
     #[test]

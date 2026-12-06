@@ -42,7 +42,7 @@ Two modules sit inside another rather than calling it: `transport::filter` lives
 | `metrics` | `metrics` or `otel-metrics` (`metrics-core` and `metrics-process` are the parts they pull in) | Lock-free counters/gauges/histograms, Prometheus exporter, `/metrics` + `/metrics/manifest`, OTLP metrics push |
 | `otel_tracing` | `otel`, `otel-tracing`, and `metrics`, which pulls `otel-metrics` and `otel-tracing` | OTLP exporter, OTel SDK bridge for `tracing` spans |
 | `health` | `health` | `HealthRegistry`, which `/readyz` consults |
-| `shutdown` | `shutdown` | `CancellationToken`, SIGTERM/SIGINT, K8s pre-stop delay |
+| `shutdown` | `shutdown` | `CancellationToken`, SIGTERM/SIGINT (Windows console close and shutdown), K8s pre-stop delay |
 
 Pillars are singletons. Modules in higher layers call into them via macros
 (`tracing::info!`, `metrics::counter!`) or global getters
@@ -58,17 +58,19 @@ Pillars are singletons. Modules in higher layers call into them via macros
 | `scaling` | `scaling` | `ScalingPressure` - KEDA external-scaler signal (0.0-100.0) |
 | `governor` | `governor` | `UnifiedPressure` self-regulation gate - latches a hard memory signal with weighted soft signals under hysteresis, driving inbound backpressure |
 | `concurrency` | `concurrency` | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` - fire-and-forget, timer, command-queue primitives |
-| `strmatch` | `strmatch` | 4-tier string matcher: `Byte`, `Literal`, `LiteralSet`, `Regex` |
-| `expression` | `expression` | CEL evaluator (used by transport filters) |
+| `strmatch` | `strmatch` | grippo's string matcher, re-exported: `Byte`, `Literal`, `LiteralSet`, `Regex` |
+| `parse` | `parse` | grippo's layered parse driver, re-exported, with `ParseConfig` from the cascade and `PARSERS` by name |
+| `expression` | `expression` | [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) evaluator (used by transport filters) |
 
 ### L3 - Transport and I/O
 
 | Module | Feature | Purpose |
 | -------- | --------- | --------- |
 | `transport` | `transport`, `transport-{kafka,grpc,memory,file,pipe,http}` | Trait architecture (`TransportBase`, `TransportSender`, `TransportReceiver`, `Transport`), `AnySender` enum dispatch, factory |
-| `transport::filter` | `transport` (the two CEL tiers need `expression`) | 3-tier engine (SIMD field ops / compiled CEL / complex CEL) embedded in every backend |
+| `transport::filter` | `transport` (the two CEL tiers need `expression`) | 3-tier engine (grippo-lowered over raw bytes / compiled CEL / complex CEL) embedded in every backend |
 | `http_server` | `http-server` | axum-based server serving `/livez`, `/readyz`, `/health/detailed` and `/config`. `/metrics` and `/metrics/manifest` are on the `MetricsManager` listener |
-| `http_client` | `http` | `reqwest`, with retry and backoff from `backon` |
+| `compression` | always (types), `compression` and `compression-snappy` (engines) | `Codec`, `Compression` and `Accepts`, the one `compression` key every surface reads, and the zstd, LZ4, gzip and snappy engines ([compression.md](compression.md)) |
+| `http_client` | `http` | `reqwest`, retried by `backon` on the `scalo::backoff` schedule |
 | `secrets` | `secrets`, `secrets-vault`, `secrets-aws` | `SecretsManager` over the `SecretProvider` trait, with file, OpenBao/Vault and AWS Secrets Manager providers |
 | `directory_config` | `directory-config`, `directory-config-git` | YAML directory store with optional `git2` |
 | `output` | `output-file` | NDJSON file output sink |
@@ -77,7 +79,7 @@ Pillars are singletons. Modules in higher layers call into them via macros
 
 | Module | Feature | Purpose |
 | -------- | --------- | --------- |
-| `spool` | `spool` | Disk-backed async FIFO queue (`yaque` + `zstd`), with an opt-in per-record CRC32C check (`crc`, off by default) |
+| `spool` | `spool` | Disk-backed async FIFO queue (`src/yaque`, derived from yaque 0.6.6, + `compression`), with a per-record codec tag, write time and CRC32C check (`crc`, on by default) |
 | `tiered_sink` | `tiered-sink` | Transport + spool + circuit breaker + background drain |
 | `sink_stack` | `sink-stack` | Outbound control stack - composes timeout, load-shed, concurrency-limit, retry/backoff and rate-limit around a transport sender (tower `ServiceBuilder`), and preserves at-least-once |
 | `worker::pool` | `worker-pool` | `AdaptiveWorkerPool` (rayon + tokio), pressure-based scaling |
@@ -123,7 +125,7 @@ A handful of dependencies aren't visible from layer naming alone:
 
 - `worker-batch` depends on `worker-pool` (the engine sits on top of the
   pool), which in turn depends on `metrics` and `config`.
-- `tiered-sink` does not enable `spool`. It runs a separate `yaque` queue through the crate-private `spool_codec` it shares with `spool`, plus an L3 transport.
+- `tiered-sink` does not enable `spool`. It runs a separate queue from `src/yaque` through the crate-private `spool_codec` it shares with `spool`, plus an L3 transport.
 - `dlq` needs `concurrency` (L2) for the `BackgroundSink` actor that
   drains queued entries.
 - `transport-trace` is the *only* transport feature that pulls in OpenTelemetry, and it takes the `opentelemetry` API crate, not the SDK. Apps that send/receive without distributed tracing avoid that dep entirely.

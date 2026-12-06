@@ -598,6 +598,10 @@ impl crate::transport::TransportBase for OrderedReceiver {
     fn name(&self) -> &'static str {
         "ordered-test"
     }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
 }
 
 impl TransportReceiver for OrderedReceiver {
@@ -1266,6 +1270,10 @@ impl crate::transport::TransportBase for CountingReceiver {
     }
     fn name(&self) -> &'static str {
         self.inner.name()
+    }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
     }
 }
 
@@ -2088,6 +2096,10 @@ impl crate::transport::TransportBase for ByteAwareSource {
     fn name(&self) -> &'static str {
         "byte-aware-source"
     }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
 }
 
 impl TransportReceiver for ByteAwareSource {
@@ -2868,6 +2880,10 @@ impl crate::transport::TransportBase for OrderedReceiverBad {
     fn name(&self) -> &'static str {
         "ordered-bad-test"
     }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
 }
 
 impl TransportReceiver for OrderedReceiverBad {
@@ -2989,6 +3005,10 @@ impl crate::transport::TransportBase for AckedQueueSource {
     }
     fn name(&self) -> &'static str {
         "acked-queue-test"
+    }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
     }
 }
 
@@ -3506,6 +3526,10 @@ async fn the_drain_gives_up_on_a_source_that_never_reports_closed() {
         fn name(&self) -> &'static str {
             "never-closes-test"
         }
+
+        fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+            crate::transport::DeliveryGuarantee::Acknowledged
+        }
     }
 
     impl TransportReceiver for NeverCloses {
@@ -3589,7 +3613,7 @@ struct HeldSource {
     releases: Arc<parking_lot::Mutex<Vec<Release>>>,
     commits: Arc<parking_lot::Mutex<Vec<u64>>>,
     hold_for: Option<Duration>,
-    received: parking_lot::Mutex<std::collections::HashMap<u64, std::time::Instant>>,
+    received: parking_lot::Mutex<std::collections::HashMap<u64, tokio::time::Instant>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -3641,6 +3665,10 @@ impl crate::transport::TransportBase for HeldSource {
     fn name(&self) -> &'static str {
         "held-test"
     }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
 }
 
 impl TransportReceiver for HeldSource {
@@ -3655,7 +3683,7 @@ impl TransportReceiver for HeldSource {
             std::future::pending::<()>().await;
             unreachable!("pending never resolves");
         };
-        let now = tokio::time::Instant::now().into_std();
+        let now = tokio::time::Instant::now();
         let mut received = self.received.lock();
         let records = seqs
             .iter()
@@ -3704,7 +3732,7 @@ impl TransportReceiver for HeldSource {
         Ok(())
     }
 
-    fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<std::time::Instant> {
+    fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<tokio::time::Instant> {
         let hold = self.hold_for?;
         let received = self.received.lock();
         tokens
@@ -4039,6 +4067,16 @@ async fn a_panic_in_process_or_the_sink_releases_the_block_errored() {
             "a panic in {stage} released the block Errored"
         );
     }
+}
+
+/// On a multi-thread worker `process` runs through `block_in_place`, and a
+/// panic there still releases the block `Errored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_panic_in_process_on_a_worker_releases_the_block_errored() {
+    assert_eq!(
+        released_after_a_panic(true).await,
+        vec![(vec![0, 1], DeliveryStatus::Errored)],
+    );
 }
 
 /// The guarantee a pull pipeline publishes when its sink declares `declared`
@@ -4563,6 +4601,76 @@ async fn effective_guarantee_reports_at_least_once_for_kafka_to_grpc() {
     );
 }
 
+/// A record an outbound `drop` filter matches counts once in
+/// `transport_filtered_total`, though the pipeline screens the block through
+/// the sender before the sink sends it. The `dlq` rule makes the screen read
+/// the filters, as it does for a sender that has one.
+#[cfg(feature = "metrics")]
+#[tokio::test(flavor = "current_thread")]
+async fn an_outbound_filtered_record_counts_once() {
+    use crate::transport::TransportSender as _;
+    use crate::transport::filter::{FilterAction, FilterRule};
+
+    let capture = Arc::new(GaugeCapture::default());
+    let _recorder = metrics::set_default_local_recorder(&*capture);
+    let rule = |expression: &str, action| FilterRule {
+        expression: expression.into(),
+        action,
+    };
+    let sender = MemoryTransport::new(&MemoryConfig {
+        filters_out: vec![
+            rule("has(noise)", FilterAction::Drop),
+            rule("has(poison)", FilterAction::Dlq),
+        ],
+        ..Default::default()
+    })
+    .expect("memory transport with valid filters must construct");
+    let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1]]);
+    let shutdown = CancellationToken::new();
+    let stop = shutdown.clone();
+
+    default_engine()
+        .pipeline(&source)
+        .shutdown(shutdown.clone())
+        .sender(&sender)
+        .run(
+            |batch| {
+                Ok(batch.map_records(|records| {
+                    records
+                        .into_iter()
+                        .map(|mut record| {
+                            if record.payload.as_ref() == br#"{"seq":1}"# {
+                                record.payload = Bytes::from_static(br#"{"seq":1,"noise":true}"#);
+                            }
+                            record
+                        })
+                        .collect()
+                }))
+            },
+            |out: &WorkBatch<_>| {
+                let records = out.records.clone();
+                stop.cancel();
+                let sender = &sender;
+                async move {
+                    let sent = sender.send_batch(&records).await;
+                    assert!(sent.is_ok(), "{sent:?}");
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect("clean shutdown");
+
+    let filtered = |action| {
+        capture.counter(
+            "transport_filtered_total",
+            &[("direction", "out"), ("action", action)],
+        )
+    };
+    assert_eq!(filtered("drop"), 1, "screened, then sent: one drop");
+    assert_eq!(filtered("dlq"), 0);
+}
+
 /// The producer ceiling of [`small_ceiling_kafka_sender`].
 #[cfg(feature = "transport-kafka")]
 const SMALL_CEILING: usize = 2_000_000;
@@ -4832,8 +4940,9 @@ fn file_dlq(dir: &std::path::Path, shutdown: &CancellationToken) -> Arc<crate::d
             enabled: true,
             path: dir.to_path_buf(),
             rotation: crate::dlq::RotationPeriod::Daily,
-            max_age_days: 1,
-            compress_rotated: false,
+            max_age_days: Some(1),
+            compress_rotated: crate::compression::Compression::NONE,
+            ..crate::dlq::FileDlqConfig::default()
         },
         mode: crate::dlq::DlqMode::FileOnly,
         queue_capacity: 64,
@@ -5251,4 +5360,217 @@ async fn an_oversize_record_reaches_the_dlq_never_delivered() {
     );
     assert_eq!(dlq_lines(dir.path()).await, 1);
     dlq_shutdown.cancel();
+}
+
+// ---- A slow process leaves the runtime worker -----------------------------
+
+/// How long the slow `process` below spins on each block.
+const SLOW_PROCESS: Duration = Duration::from_millis(50);
+
+/// The interval of the heartbeat beside it, a fifth of [`SLOW_PROCESS`].
+const HEARTBEAT: Duration = Duration::from_millis(10);
+
+/// One-record blocks the source hands out.
+const SLOW_BLOCKS: usize = 6;
+
+/// The run loop a heartbeat test drives.
+#[derive(Debug, Clone, Copy)]
+enum SlowLoop {
+    Pipeline,
+    Workbatch,
+    Streaming,
+}
+
+/// What a heartbeat on the same runtime should do while `process` spins.
+#[derive(Debug, Clone, Copy)]
+enum Beat {
+    TicksDuringProcess,
+    WaitsOnProcess,
+}
+
+/// What a heartbeat on the same runtime did while a run loop's `process` spun.
+struct Heartbeat {
+    ticks_during_process: usize,
+    longest_gap: Duration,
+    commits: Vec<u64>,
+}
+
+/// Spin the calling thread for `spin`, as a CPU-bound transform does.
+fn spin_for(spin: Duration) {
+    let until = std::time::Instant::now() + spin;
+    while std::time::Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
+/// Run `run_loop` in a spawned task over [`SLOW_BLOCKS`] blocks with a
+/// `process` that spins for [`SLOW_PROCESS`], beside a heartbeat task.
+async fn heartbeat_under_slow_process(run_loop: SlowLoop) -> Heartbeat {
+    use crate::transport::memory::MemoryToken;
+
+    let ticks = Arc::new(parking_lot::Mutex::new(Vec::<std::time::Instant>::new()));
+    let spins = Arc::new(parking_lot::Mutex::new(Vec::<(
+        std::time::Instant,
+        std::time::Instant,
+    )>::new()));
+    let stop = CancellationToken::new();
+    let heartbeat = tokio::spawn({
+        let (ticks, stop) = (Arc::clone(&ticks), stop.clone());
+        async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    () = tokio::time::sleep(HEARTBEAT) => {
+                        ticks.lock().push(std::time::Instant::now());
+                    }
+                }
+            }
+        }
+    });
+    tokio::time::sleep(HEARTBEAT * 3).await;
+
+    let source = Arc::new(HeldSource::new(
+        AckKind::Pull,
+        (0_u64..).take(SLOW_BLOCKS).map(|seq| vec![seq]).collect(),
+    ));
+    let run = tokio::spawn({
+        let (source, spins) = (Arc::clone(&source), Arc::clone(&spins));
+        async move {
+            let shutdown = CancellationToken::new();
+            let sink_calls = AtomicUsize::new(0);
+            let process = move |batch: WorkBatch<MemoryToken>| -> Result<_, EngineError> {
+                let started = std::time::Instant::now();
+                spin_for(SLOW_PROCESS);
+                spins.lock().push((started, std::time::Instant::now()));
+                Ok(batch)
+            };
+            let sink = |_out: &WorkBatch<MemoryToken>| {
+                if sink_calls.fetch_add(1, Ordering::AcqRel) + 1 == SLOW_BLOCKS {
+                    shutdown.cancel();
+                }
+                std::future::ready(Ok::<(), EngineError>(()))
+            };
+            let engine = default_engine();
+            match run_loop {
+                SlowLoop::Pipeline => {
+                    engine
+                        .pipeline(&*source)
+                        .shutdown(shutdown.clone())
+                        .sink_confirms(SinkConfirmation::Remote)
+                        .run(process, sink)
+                        .await
+                }
+                SlowLoop::Workbatch => {
+                    engine
+                        .run_workbatch(
+                            &*source,
+                            shutdown.clone(),
+                            process,
+                            sink,
+                            CommitMode::Auto,
+                            no_ticker(),
+                        )
+                        .await
+                }
+                SlowLoop::Streaming => {
+                    engine
+                        .run_workbatch_streaming(
+                            &*source,
+                            shutdown.clone(),
+                            process,
+                            sink,
+                            CommitMode::Auto,
+                            1,
+                            no_ticker(),
+                        )
+                        .await
+                }
+            }
+        }
+    });
+    run.await
+        .expect("the run loop task")
+        .expect("a clean shutdown");
+    tokio::time::sleep(HEARTBEAT * 3).await;
+    stop.cancel();
+    heartbeat.await.expect("the heartbeat task");
+
+    let ticks = ticks.lock().clone();
+    let ticks_during_process: usize = spins
+        .lock()
+        .iter()
+        .map(|&(started, ended)| {
+            ticks
+                .iter()
+                .filter(|&&tick| (started..ended).contains(&tick))
+                .count()
+        })
+        .sum();
+    let longest_gap: Duration = ticks
+        .windows(2)
+        .map(|pair| pair[1].saturating_duration_since(pair[0]))
+        .max()
+        .unwrap_or_default();
+    let commits: Vec<u64> = source.commits.lock().clone();
+    Heartbeat {
+        ticks_during_process,
+        longest_gap,
+        commits,
+    }
+}
+
+/// On a multi-thread runtime a run loop's slow `process` leaves the worker to
+/// its other tasks, so a heartbeat beside it ticks while `process` runs. A
+/// current-thread runtime runs `process` inline: the heartbeat waits, and the
+/// run still completes. Every block commits in order either way. An inline
+/// `process` admits no tick at all, so one tick proves the offload, whatever
+/// a loaded host does to the interval.
+#[test]
+fn a_slow_process_leaves_the_worker_to_its_other_tasks() {
+    let one_worker = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a multi-thread runtime")
+    };
+    let current_thread = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime")
+    };
+    let in_order: Vec<u64> = (0_u64..).take(SLOW_BLOCKS).collect();
+    for run_loop in [SlowLoop::Pipeline, SlowLoop::Workbatch, SlowLoop::Streaming] {
+        for (flavor, runtime, beat) in [
+            (
+                "one-worker multi-thread",
+                one_worker(),
+                Beat::TicksDuringProcess,
+            ),
+            ("current-thread", current_thread(), Beat::WaitsOnProcess),
+        ] {
+            let heartbeat = runtime.block_on(heartbeat_under_slow_process(run_loop));
+            let seen = format!(
+                "{run_loop:?} on {flavor}: {} heartbeat ticks during \
+                 {SLOW_BLOCKS} {SLOW_PROCESS:?} process calls at a {HEARTBEAT:?} \
+                 interval, longest gap {:?}",
+                heartbeat.ticks_during_process, heartbeat.longest_gap
+            );
+            assert_eq!(
+                heartbeat.commits, in_order,
+                "{seen}: every block commits, in order"
+            );
+            match beat {
+                Beat::TicksDuringProcess => assert!(
+                    heartbeat.ticks_during_process > 0,
+                    "{seen}: the heartbeat ticks while process runs"
+                ),
+                Beat::WaitsOnProcess => assert_eq!(
+                    heartbeat.ticks_during_process, 0,
+                    "{seen}: an inline process holds the only thread"
+                ),
+            }
+        }
+    }
 }

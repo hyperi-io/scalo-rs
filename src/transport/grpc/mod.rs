@@ -63,27 +63,33 @@
 //! ```
 
 pub mod batch;
+mod coalesce;
 pub mod config;
-pub(crate) mod pending;
+pub(crate) use super::pending;
 pub mod proto;
+pub(crate) mod queue_bytes;
+mod tls_incoming;
 pub mod token;
 
 pub use super::hold::{HoldLadder, HoldLadderError, Rung, hold_budget};
-pub use config::GrpcConfig;
+pub use config::{CoalesceConfig, GRPC_ACCEPTS, GrpcConfig};
 pub use token::GrpcToken;
 
 use super::ack::{
     AckControl, AcknowledgementsConfig, AcknowledgingReceiver, DeadLetterReason, SinkConfirmation,
 };
+use super::core::{Lifecycle, Meter};
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
+use super::proxy::Refusals;
+use super::tonic_channel::ChannelTls;
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender};
 use super::types::{Message, PayloadFormat, SendResult};
 use super::work_batch::{Record, WorkBatch};
 use pending::{Held, Outcome, PendingRegistry};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tonic::{Request, Response, Status};
@@ -153,16 +159,14 @@ impl OversizeSlot {
 
 /// The answer to a push the receive queue has no room for: `ResourceExhausted`,
 /// which a sender retries.
-fn receiver_full() -> Status {
-    #[cfg(feature = "metrics")]
-    metrics::counter!("transport_backpressured_total", "transport" => "grpc").increment(1);
+pub(crate) fn receiver_full() -> Status {
+    GrpcTransport::count_backpressured();
     Status::resource_exhausted("receiver buffer full")
 }
 
 /// The answer to a push after `close()`: `Unavailable`, which a sender retries.
 pub(crate) fn receiver_closed() -> Status {
-    #[cfg(feature = "metrics")]
-    metrics::counter!("transport_refused_total", "transport" => "grpc").increment(1);
+    GrpcTransport::count_refused();
     Status::unavailable("receiver closed")
 }
 
@@ -304,50 +308,29 @@ pub(crate) fn answer<T>(outcome: Outcome, response: T) -> Result<Response<T>, St
     }
 }
 
-/// Count records the receive server queued for `recv`.
-#[cfg(feature = "metrics")]
-pub(crate) fn count_received(records: u64, bytes: usize) {
-    metrics::counter!("transport_received_bytes_total", "transport" => "grpc")
-        .increment(bytes as u64);
-    metrics::counter!("transport_received_events_total", "transport" => "grpc").increment(records);
+/// The server TLS for `listen_tls`, or `None` for a plaintext listener.
+///
+/// The client refuses a server that does not agree to h2 over ALPN, so the
+/// listener always offers it.
+async fn load_listen_tls(config: &GrpcConfig) -> TransportResult<Option<crate::tls::ServerTls>> {
+    let Some(section) = &config.listen_tls else {
+        return Ok(None);
+    };
+    let options = crate::tls::ServerTlsOptions {
+        alpn_protocols: vec![b"h2".to_vec()],
+        profiles: None,
+    };
+    crate::tls::ServerTls::load_with(section, options)
+        .await
+        .map(Some)
+        .map_err(|e| TransportError::Config(format!("gRPC listen_tls: {e}")))
 }
 
-/// A lazily dialled channel to `ep`, as both gRPC clients build it.
-///
-/// A dial whose DNS lookup, TCP connect or TLS handshake is unfinished at nine
-/// tenths of `send_timeout_ms` is abandoned. A connection that has read nothing
-/// for `send_timeout_ms` is sent an HTTP/2 PING and closed if the PING goes
-/// unanswered for as long again, so a peer that stays connected but stops
-/// answering is dropped and the next call dials afresh. `0` leaves the dial
-/// unbounded and PINGs at the default send limit.
-pub(crate) fn lazy_channel(
-    mut ep: tonic::transport::Endpoint,
-    send_timeout_ms: u64,
-) -> tonic::transport::Channel {
-    // A dial left running when its send gives up hands its failure to the
-    // next send, so the dial ends at nine tenths of the limit.
-    if send_timeout_ms > 0 {
-        ep = ep.connect_timeout(Duration::from_millis(send_timeout_ms) * 9 / 10);
-    }
-
-    let keep_alive = Duration::from_millis(if send_timeout_ms > 0 {
-        send_timeout_ms
-    } else {
-        config::DEFAULT_SEND_TIMEOUT_MS
-    });
-    ep = ep
-        .http2_keep_alive_interval(keep_alive)
-        .keep_alive_timeout(keep_alive)
-        .keep_alive_while_idle(true);
-
-    // Given the connector, tonic abandons a dial whose DNS, TCP connect or TLS
-    // handshake outruns the connect timeout, where connect_lazy() bounds the
-    // TCP connect alone and the next send queues behind it.
-    let mut tcp = hyper_util::client::legacy::connect::HttpConnector::new();
-    // tonic's own settings: an https URI passes through to its TLS layer.
-    tcp.enforce_http(false);
-    tcp.set_nodelay(true);
-    ep.connect_with_connector_lazy(tcp)
+/// The connections the receive server accepts, each with TCP_NODELAY on as the
+/// client sets it, so a small HTTP/2 frame is not held back waiting for a
+/// delayed ACK.
+fn accepting(listener: tokio::net::TcpListener) -> tonic::transport::server::TcpIncoming {
+    tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true))
 }
 
 /// gRPC transport for inter-service communication.
@@ -355,17 +338,22 @@ pub(crate) fn lazy_channel(
 /// Implements both `TransportSender` and `TransportReceiver`, so it also
 /// satisfies the unified `Transport` trait via blanket impl.
 pub struct GrpcTransport {
-    /// Removes this component from the health registry when it drops.
-    #[cfg(feature = "health")]
-    _health_registration: crate::health::HealthRegistration,
-    /// Client for sending (None if server-only mode).
-    client: Option<proto::transport_client::TransportClient<tonic::transport::Channel>>,
+    /// Client for sending and its send deadline (None if server-only mode).
+    wire: Option<Wire>,
+
+    /// The stage joining small `send_batch` blocks (None if server-only mode
+    /// or `coalesce.enabled` is false). Boxed, so the transport stays close in
+    /// size to the other `AnySender` variants.
+    coalesce: Option<Box<coalesce::Coalescer>>,
 
     /// Receiver channel (None if client-only mode).
     receiver: Option<tokio::sync::Mutex<mpsc::Receiver<Message<GrpcToken>>>>,
 
     /// A `RouteBatch` too large for the receiver channel, waiting for `recv`.
     oversize: Arc<OversizeSlot>,
+
+    /// Payload bytes queued for `recv`, against `max_queued_bytes`.
+    queue_bytes: Arc<queue_bytes::QueueBytes>,
 
     /// Responses held until their records are released (None if client-only
     /// mode).
@@ -385,11 +373,8 @@ pub struct GrpcTransport {
     /// `JoinHandle` only detaches the task, leaving the listener bound.
     server_task: parking_lot::Mutex<Option<ServerTask>>,
 
-    /// Whether the transport is closed.
-    closed: AtomicBool,
-
-    /// Shared healthy flag -- read by health registry closure, written by close().
-    healthy: Arc<AtomicBool>,
+    /// Closed, or the send side's proxy refused: either fails readiness.
+    lifecycle: Lifecycle,
 
     /// Receive timeout (milliseconds).
     recv_timeout_ms: u64,
@@ -406,58 +391,72 @@ pub struct GrpcTransport {
 
     /// In-flight send count (for metrics).
     #[cfg(feature = "metrics")]
-    inflight: AtomicU64,
+    inflight: Arc<AtomicU64>,
 
     /// Transport-level message filter engine.
     filter_engine: super::filter::TransportFilterEngine,
 }
 
-/// Build a tonic `ClientTlsConfig` from the unified TLS fields on `GrpcConfig`.
-///
-/// tonic owns its TLS stack (like librdkafka), so map `TlsTrust` onto
-/// `ClientTlsConfig`: private-CA PEM (else OS native roots), optional SNI
-/// override, optional mTLS client identity.
+/// What each `RouteBatch` request is sent with: the client and the send
+/// deadline.
+#[derive(Clone)]
+struct Wire {
+    clients: Clients,
+    /// The TLS settings of an `https://` endpoint, which names a handshake
+    /// failure. `None` in plain text.
+    settings: Option<crate::tls::ProfileSettings>,
+    send_timeout_ms: u64,
+    /// Whether the proxy is refusing CONNECT, shared with the transport's readiness.
+    refusals: Refusals,
+    /// In-flight send count (for metrics), shared with the transport's `send`.
+    #[cfg(feature = "metrics")]
+    inflight: Arc<AtomicU64>,
+}
+
+/// The answer to `RouteBatch` requests: the result, and the status code of
+/// the request that failed, if one did.
+struct Answer {
+    result: SendResult,
+    code: Option<tonic::Code>,
+}
+
+/// One RPC counted in flight until dropped, so an RPC dropped mid-call, as
+/// at a deadline or on close, is counted out too.
+#[cfg(feature = "metrics")]
+struct InFlight<'a>(&'a AtomicU64);
+
+#[cfg(feature = "metrics")]
+impl<'a> InFlight<'a> {
+    fn enter(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+#[cfg(feature = "metrics")]
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+        metrics::gauge!("transport_inflight", "transport" => "grpc")
+            .set(self.0.load(Ordering::Relaxed) as f64);
+    }
+}
+
+/// The channel TLS for `endpoint` and its settings: the `tls` section, or the
+/// defaults when there is none, for `https://`, and `None` for `http://`.
 fn build_grpc_client_tls(
     config: &GrpcConfig,
-) -> TransportResult<tonic::transport::ClientTlsConfig> {
-    use tonic::transport::{Certificate, ClientTlsConfig, Identity};
-
-    let mut tls = ClientTlsConfig::new();
-
-    if let Some(ref ca) = config.tls_ca_path {
-        let pem = std::fs::read(ca)
-            .map_err(|e| TransportError::Config(format!("gRPC TLS: cannot read ca {ca}: {e}")))?;
-        tls = tls.ca_certificate(Certificate::from_pem(pem));
-    } else {
-        // No private CA -> trust the OS native roots.
-        tls = tls.with_native_roots();
-    }
-
-    if let Some(ref domain) = config.tls_domain {
-        tls = tls.domain_name(domain.clone());
-    }
-
-    // mTLS identity -- both cert and key, or neither.
-    match (&config.tls_client_cert_path, &config.tls_client_key_path) {
-        (Some(cert), Some(key)) => {
-            let cert_pem = std::fs::read(cert).map_err(|e| {
-                TransportError::Config(format!("gRPC TLS: cannot read client cert {cert}: {e}"))
-            })?;
-            let key_pem = std::fs::read(key).map_err(|e| {
-                TransportError::Config(format!("gRPC TLS: cannot read client key {key}: {e}"))
-            })?;
-            tls = tls.identity(Identity::from_pem(cert_pem, key_pem));
-        }
-        (None, None) => {}
-        _ => {
-            return Err(TransportError::Config(
-                "gRPC TLS: mTLS requires BOTH tls_client_cert_path and tls_client_key_path"
-                    .to_string(),
-            ));
-        }
-    }
-
-    Ok(tls)
+    endpoint: &str,
+) -> TransportResult<Option<(ChannelTls, crate::tls::ProfileSettings)>> {
+    let fail = |e: &dyn std::fmt::Display| TransportError::Config(format!("gRPC {e}"));
+    let Some(tls) = crate::tls::ClientTlsConfig::for_endpoint(config.tls.as_ref(), endpoint)
+        .map_err(|e| fail(&e))?
+    else {
+        return Ok(None);
+    };
+    let settings = tls.profile_settings().map_err(|e| fail(&e))?;
+    let channel = ChannelTls::for_origin(&tls, endpoint).map_err(|e| fail(&e))?;
+    Ok(Some((channel, settings)))
 }
 
 /// Builds a [`GrpcTransport`] with the settings [`GrpcConfig`] does not
@@ -489,6 +488,7 @@ pub struct GrpcTransportBuilder<'a> {
     max_held_bytes: Option<u64>,
     max_hold: Duration,
     drain_deadline: Duration,
+    resolver: Option<Arc<dyn super::ConnectResolver>>,
 }
 
 impl std::fmt::Debug for GrpcTransportBuilder<'_> {
@@ -500,6 +500,7 @@ impl std::fmt::Debug for GrpcTransportBuilder<'_> {
             .field("max_held_bytes", &self.max_held_bytes)
             .field("max_hold", &self.max_hold)
             .field("drain_deadline", &self.drain_deadline)
+            .field("resolver", &self.resolver.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -568,12 +569,21 @@ impl GrpcTransportBuilder<'_> {
         self
     }
 
+    /// Dial the endpoint where `resolver` says. Each call then goes out on a
+    /// connection of its own, closed after, so a changed answer takes the
+    /// next call, and a `proxy` other than `none` fails
+    /// [`start`](Self::start). See [`ConnectResolver`](super::ConnectResolver).
+    pub fn resolver(mut self, resolver: Arc<dyn super::ConnectResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
     /// Bind the receive server and build the client, as configured.
     ///
     /// # Errors
     ///
     /// Returns error if the listen address is invalid or the server fails to
-    /// start.
+    /// start, or a resolver is set beside a proxy.
     pub async fn start(self) -> TransportResult<GrpcTransport> {
         GrpcTransport::new_inner(self).await
     }
@@ -593,7 +603,9 @@ impl GrpcTransportBuilder<'_> {
             armed: self.armed,
             // A quarter of the memory guard's limit, else a fixed default.
             max_held_bytes: self.max_held_bytes.unwrap_or_else(|| {
-                guard_limit.map_or(pending::DEFAULT_MAX_HELD_BYTES, |limit| (limit / 4).max(1))
+                guard_limit.map_or(super::ack::DEFAULT_MAX_HELD_BYTES, |limit| {
+                    (limit / 4).max(1)
+                })
             }),
             max_hold: self.max_hold,
             label: "grpc",
@@ -603,36 +615,111 @@ impl GrpcTransportBuilder<'_> {
     }
 }
 
-/// The lazily connected client for `endpoint`, with the configured TLS,
-/// deadlines and compression.
+/// A receive server builder with `config`'s stream, connection and keepalive
+/// limits. A zero leaves that limit off.
+fn server_builder(config: &GrpcConfig) -> tonic::transport::Server {
+    let millis = |ms: u64| (ms > 0).then(|| Duration::from_millis(ms));
+    let mut builder = tonic::transport::Server::builder()
+        .max_concurrent_streams(
+            (config.max_concurrent_streams > 0).then_some(config.max_concurrent_streams),
+        )
+        .http2_keepalive_interval(millis(config.http2_keepalive_interval_ms))
+        .http2_keepalive_timeout(millis(config.http2_keepalive_timeout_ms));
+    if config.max_requests_per_connection > 0 {
+        builder = builder.concurrency_limit_per_connection(config.max_requests_per_connection);
+    }
+    if let Some(timeout) = millis(config.request_timeout_ms) {
+        builder = builder.timeout(timeout);
+    }
+    builder
+}
+
+/// The native service, reading and answering in every encoding this build
+/// compiles, within `max_message_size` both ways.
+fn native_server(
+    service: TransportServiceImpl,
+    max_message_size: usize,
+) -> proto::transport_server::TransportServer<TransportServiceImpl> {
+    let mut server = proto::transport_server::TransportServer::new(service)
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size);
+    for &encoding in super::tonic_channel::ACCEPTED_ENCODINGS {
+        server = server.accept_compressed(encoding).send_compressed(encoding);
+    }
+    server
+}
+
+type Client = proto::transport_client::TransportClient<tonic::transport::Channel>;
+
+/// The client each RPC goes out on.
+#[derive(Clone)]
+enum Clients {
+    /// One lazily dialled channel for the transport's life.
+    Kept(Client),
+    /// A channel per RPC, dialled where a caller's resolver says at the time
+    /// and closed once the RPC is dropped.
+    Fresh(Arc<dyn Fn() -> Client + Send + Sync>),
+}
+
+impl Clients {
+    fn get(&self) -> Client {
+        match self {
+            Self::Kept(client) => client.clone(),
+            Self::Fresh(dial) => dial(),
+        }
+    }
+}
+
+/// The lazily connected clients for `endpoint`, with the configured TLS,
+/// deadlines and compression, dialled where `resolver` says when one is
+/// given, and the TLS settings when it is `https://`.
 fn build_client(
     config: &GrpcConfig,
     endpoint: &str,
-) -> TransportResult<proto::transport_client::TransportClient<tonic::transport::Channel>> {
-    let mut ep = tonic::transport::Channel::from_shared(endpoint.to_string())
-        .map_err(|e| TransportError::Config(format!("invalid endpoint: {e}")))?;
-
-    // Client TLS. tonic owns its TLS stack, so we map the unified
-    // vocabulary onto ClientTlsConfig (private CA, mTLS identity, SNI).
-    if config.tls_enabled {
-        ep = ep
-            .tls_config(build_grpc_client_tls(config)?)
-            .map_err(|e| TransportError::Config(format!("gRPC TLS config: {e}")))?;
-    }
-
-    let channel = lazy_channel(ep, config.send_timeout_ms);
-
+    resolver: Option<Arc<dyn super::ConnectResolver>>,
+) -> TransportResult<(Clients, Option<crate::tls::ProfileSettings>)> {
+    let tls = build_grpc_client_tls(config, endpoint)?;
+    let ep = super::tonic_channel::endpoint(endpoint, None, tls.is_some())
+        .map_err(TransportError::Config)?;
+    let (tls, settings) = tls.unzip();
+    let (max_message_size, send_timeout_ms) = (config.max_message_size, config.send_timeout_ms);
+    let encoding = super::tonic_channel::encoding(config.compression.codec);
     // No encoding limit: tonic's refusal arrives as a stream reset that
     // reads as an outage, so send and send_batch check the size instead.
-    let mut client = proto::transport_client::TransportClient::new(channel)
-        .max_decoding_message_size(config.max_message_size);
+    let client = move |channel: tonic::transport::Channel| {
+        let mut client = Client::new(channel).max_decoding_message_size(max_message_size);
+        for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
+            client = client.accept_compressed(accepted);
+        }
+        match encoding {
+            Some(encoding) => client.send_compressed(encoding),
+            None => client,
+        }
+    };
 
-    if config.compression {
-        client = client
-            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
-            .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
-    }
-    Ok(client)
+    let clients = match resolver {
+        None => Clients::Kept(client(super::tonic_channel::lazy_channel(
+            ep,
+            send_timeout_ms,
+            config.proxy.dialer()?,
+            tls,
+        ))),
+        // A kept channel would outlive a moved answer.
+        Some(resolver) => {
+            super::resolver::refuse_proxy(&config.proxy, "gRPC")?;
+            let dial = super::resolver::ResolvedDial::new(resolver, endpoint)
+                .map_err(TransportError::Config)?;
+            Clients::Fresh(Arc::new(move || {
+                client(super::tonic_channel::resolved_channel(
+                    ep.clone(),
+                    send_timeout_ms,
+                    dial.clone(),
+                    tls.clone(),
+                ))
+            }))
+        }
+    };
+    Ok((clients, settings))
 }
 
 impl GrpcTransport {
@@ -664,6 +751,7 @@ impl GrpcTransport {
             max_held_bytes: None,
             max_hold: pending::DEFAULT_MAX_HOLD,
             drain_deadline: DEFAULT_DRAIN_DEADLINE,
+            resolver: None,
         }
     }
 
@@ -696,6 +784,8 @@ impl GrpcTransport {
 
     async fn new_inner(options: GrpcTransportBuilder<'_>) -> TransportResult<Self> {
         let config = options.config;
+        config.check_compression()?;
+        config.check_listen(crate::env::is_production())?;
         let pending = options.hold_registry();
         #[cfg(feature = "governor")]
         let pressure = options.pressure;
@@ -705,19 +795,27 @@ impl GrpcTransport {
         let mut local_addr = None;
         let sequence = Arc::new(AtomicU64::new(0));
         let oversize = Arc::new(OversizeSlot::default());
+        let queue_bytes = Arc::new(queue_bytes::QueueBytes::new(config.max_queued_bytes));
 
         // Set up client (lazy connection -- doesn't fail until first RPC)
-        let client = config
+        let wire = config
             .endpoint
             .as_ref()
-            .map(|e| build_client(config, e))
-            .transpose()?;
+            .map(|e| build_client(config, e, options.resolver.clone()))
+            .transpose()?
+            .map(|client| Wire::new(client, config.send_timeout_ms));
+        #[cfg(feature = "metrics")]
+        let inflight = wire
+            .as_ref()
+            .map_or_else(Arc::default, |w| Arc::clone(&w.inflight));
+        let coalesce = coalescer(wire.as_ref(), config)?;
 
         // Set up server
         if let Some(listen) = &config.listen {
             let addr: std::net::SocketAddr = listen
                 .parse()
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
+            let listen_tls = load_listen_tls(config).await?;
 
             let (tx, rx) = mpsc::channel(config.recv_buffer_size);
             let (sd_tx, sd_rx) = oneshot::channel();
@@ -737,19 +835,16 @@ impl GrpcTransport {
                 sender: tx.clone(),
                 sequence: sequence.clone(),
                 oversize: Arc::clone(&oversize),
+                queue_bytes: Arc::clone(&queue_bytes),
                 pending: pending.clone(),
                 #[cfg(feature = "governor")]
                 pressure: pressure.clone(),
             };
 
-            let transport_server = proto::transport_server::TransportServer::new(transport_svc)
-                .max_decoding_message_size(config.max_message_size)
-                .max_encoding_message_size(config.max_message_size)
-                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-                .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+            let transport_server = native_server(transport_svc, config.max_message_size);
 
             // Build server with optional Vector compat
-            let mut builder = tonic::transport::Server::builder();
+            let mut builder = server_builder(config);
 
             #[cfg(feature = "transport-grpc-vector-compat")]
             let router = if config.vector_compat {
@@ -757,14 +852,17 @@ impl GrpcTransport {
                     tx,
                     sequence.clone(),
                     pending.clone(),
-                );
-                let vector_server =
+                )
+                .with_queue_bytes(Arc::clone(&queue_bytes));
+                let mut vector_server =
                     super::vector_compat::proto::vector::vector_server::VectorServer::new(
                         vector_svc,
                     )
                     .max_decoding_message_size(config.max_message_size)
-                    .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
                     .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+                for &encoding in super::tonic_channel::ACCEPTED_ENCODINGS {
+                    vector_server = vector_server.accept_compressed(encoding);
+                }
 
                 // Hand the governor to the Vector-compat pushes, which shed on it
                 // as the native handlers do.
@@ -802,15 +900,18 @@ impl GrpcTransport {
             local_addr = Some(listener.local_addr().map_err(|e| {
                 TransportError::Config(format!("cannot read the address bound for {addr}: {e}"))
             })?);
-            let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-
-            let handle = tokio::spawn(async move {
-                router
-                    .serve_with_incoming_shutdown(incoming, async {
-                        sd_rx.await.ok();
-                    })
-                    .await
-            });
+            let shutdown = async move {
+                sd_rx.await.ok();
+            };
+            let handle = match listen_tls {
+                Some(tls) => tokio::spawn(router.serve_with_incoming_shutdown(
+                    tls_incoming::TlsIncoming::new(listener, tls),
+                    shutdown,
+                )),
+                None => {
+                    tokio::spawn(router.serve_with_incoming_shutdown(accepting(listener), shutdown))
+                }
+            };
 
             receiver = Some(tokio::sync::Mutex::new(rx));
             shutdown_tx = Some(sd_tx);
@@ -822,45 +923,35 @@ impl GrpcTransport {
             let _ = pressure;
         }
 
-        let healthy = Arc::new(AtomicBool::new(true));
-
         let filter_engine = super::filter::TransportFilterEngine::new(
             &config.filters_in,
             &config.filters_out,
             &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
         )?;
 
-        #[cfg(feature = "health")]
-        let health_registration = {
-            let h = Arc::clone(&healthy);
-            crate::health::HealthRegistry::register_scoped("transport:grpc", move || {
-                if h.load(Ordering::Relaxed) {
-                    crate::health::HealthStatus::Healthy
-                } else {
-                    crate::health::HealthStatus::Unhealthy
-                }
-            })
+        let lifecycle = {
+            let refusals = wire.as_ref().map(|w| w.refusals.clone());
+            Lifecycle::new::<Self>(move || !refusals.as_ref().is_some_and(Refusals::is_refused))
         };
 
         Ok(Self {
-            #[cfg(feature = "health")]
-            _health_registration: health_registration,
-            client,
+            wire,
+            coalesce,
             receiver,
             oversize,
+            queue_bytes,
             pending,
             acknowledgements: options.acknowledgements,
             drain_deadline: options.drain_deadline,
             shutdown_tx: parking_lot::Mutex::new(shutdown_tx),
             server_task: parking_lot::Mutex::new(server_handle),
-            closed: AtomicBool::new(false),
-            healthy,
+            lifecycle,
             recv_timeout_ms: config.recv_timeout_ms,
             send_timeout_ms: config.send_timeout_ms,
             max_message_size: config.max_message_size,
             local_addr,
             #[cfg(feature = "metrics")]
-            inflight: AtomicU64::new(0),
+            inflight,
             filter_engine,
         })
     }
@@ -888,28 +979,6 @@ impl GrpcTransport {
         self.local_addr
     }
 
-    /// Run one RPC under `send_timeout_ms`, end to end.
-    ///
-    /// The `grpc-timeout` header only starts counting once the request is on a
-    /// connection, so DNS, the TCP connect and the TLS handshake are bounded
-    /// here. Running out reads as `DeadlineExceeded`, which is backpressure.
-    async fn within_send_timeout<T>(
-        &self,
-        rpc: impl Future<Output = Result<T, Status>>,
-    ) -> Result<T, Status> {
-        if self.send_timeout_ms == 0 {
-            return rpc.await;
-        }
-        tokio::time::timeout(Duration::from_millis(self.send_timeout_ms), rpc)
-            .await
-            .unwrap_or_else(|_elapsed| {
-                Err(Status::deadline_exceeded(format!(
-                    "no answer within send_timeout_ms ({} ms)",
-                    self.send_timeout_ms
-                )))
-            })
-    }
-
     /// Stop the receive server without waiting on its clients.
     ///
     /// The graceful signal has every open connection finish its in-flight RPCs
@@ -931,6 +1000,27 @@ impl GrpcTransport {
             Err(e) => tracing::warn!(error = %e, "gRPC: server task panicked"),
         }
     }
+}
+
+/// Run one RPC under `send_timeout_ms`, end to end.
+///
+/// The `grpc-timeout` header only starts counting once the request is on a
+/// connection, so DNS, the TCP connect and the TLS handshake are bounded
+/// here. Running out reads as `DeadlineExceeded`, which is backpressure.
+async fn within_send_timeout<T>(
+    send_timeout_ms: u64,
+    rpc: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    if send_timeout_ms == 0 {
+        return rpc.await;
+    }
+    tokio::time::timeout(Duration::from_millis(send_timeout_ms), rpc)
+        .await
+        .unwrap_or_else(|_elapsed| {
+            Err(Status::deadline_exceeded(format!(
+                "no answer within send_timeout_ms ({send_timeout_ms} ms)"
+            )))
+        })
 }
 
 /// Build the `Push` body for one record, metadata included, so its encoded
@@ -969,8 +1059,7 @@ fn too_large_result(
     limit: usize,
     detail: &str,
 ) -> SendResult {
-    #[cfg(feature = "metrics")]
-    metrics::counter!("transport_message_too_large_total", "transport" => "grpc").increment(1);
+    GrpcTransport::count_too_large();
     tracing::warn!(
         destination,
         encoded_len,
@@ -1016,52 +1105,73 @@ fn redelivery_reason(status: &tonic::Status) -> Option<&'static str> {
 }
 
 /// The send result for a failed RPC: backpressure while the server is down or
-/// busy, so the caller retries rather than drops.
-fn failed_rpc_result(status: &tonic::Status) -> SendResult {
+/// busy or the proxy refused the tunnel, so the caller retries rather than drops,
+/// and `Fatal(Config)` when the TLS handshake failed on `settings`, which no
+/// retry fixes.
+fn failed_rpc_result(
+    status: &tonic::Status,
+    refusals: &Refusals,
+    settings: Option<crate::tls::ProfileSettings>,
+) -> SendResult {
+    if let Some(refused) = crate::transport::proxy::refusal(status) {
+        return refusals.hold(refused, "grpc");
+    }
+    let tls = match settings {
+        Some(settings) => crate::tls::describe_failure(status, settings),
+        None => crate::tls::rustls_error(status).map(ToString::to_string),
+    };
+    if let Some(tls) = tls {
+        GrpcTransport::count_send_error();
+        tracing::error!(error = %tls, "gRPC: TLS with the server failed");
+        return SendResult::Fatal(TransportError::Config(format!(
+            "gRPC: TLS with the server failed: {tls}"
+        )));
+    }
     if downstream_unavailable(status) {
+        GrpcTransport::count_backpressured();
         #[cfg(feature = "metrics")]
-        {
-            metrics::counter!("transport_backpressured_total", "transport" => "grpc").increment(1);
-            if let Some(reason) = redelivery_reason(status) {
-                metrics::counter!(
-                    "transport_redelivered_total",
-                    "transport" => "grpc",
-                    "reason" => reason
-                )
-                .increment(1);
-            }
+        if let Some(reason) = redelivery_reason(status) {
+            metrics::counter!(
+                "transport_redelivered_total",
+                "transport" => "grpc",
+                "reason" => reason
+            )
+            .increment(1);
         }
         SendResult::Backpressured
     } else {
-        #[cfg(feature = "metrics")]
-        metrics::counter!("transport_send_errors_total", "transport" => "grpc").increment(1);
+        GrpcTransport::count_send_error();
         SendResult::Fatal(TransportError::Send(status.message().to_string()))
     }
 }
 
+impl Meter for GrpcTransport {
+    const TRANSPORT: &'static str = "grpc";
+}
+
 impl TransportSender for GrpcTransport {
     async fn send(&self, destination: &str, payload: bytes::Bytes) -> SendResult {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.lifecycle.is_closed() {
             return SendResult::Fatal(TransportError::Closed);
         }
 
-        // Outbound filter check
-        if self.filter_engine.has_outbound_filters() {
-            match self.filter_engine.apply_outbound(&payload) {
-                super::filter::FilterDisposition::Pass => {}
-                super::filter::FilterDisposition::Drop => return SendResult::Ok,
-                super::filter::FilterDisposition::Dlq => return SendResult::FilteredDlq,
-            }
+        if let Some(settled) = self.filter_engine.outbound_one(&payload) {
+            return settled;
         }
 
-        let Some(client) = &self.client else {
+        let Some(Wire {
+            clients,
+            refusals,
+            settings,
+            ..
+        }) = &self.wire
+        else {
             return SendResult::Fatal(TransportError::Config(
                 "no endpoint configured for sending".into(),
             ));
         };
 
         // Capture wire size before `payload` moves into the request.
-        #[cfg(feature = "metrics")]
         let payload_len = payload.len();
 
         // Checked uncompressed, as the receiver decompresses to this limit and
@@ -1084,22 +1194,16 @@ impl TransportSender for GrpcTransport {
             request.set_timeout(Duration::from_millis(self.send_timeout_ms));
         }
 
-        #[cfg(feature = "metrics")]
-        let start = std::time::Instant::now();
+        let timer = Self::send_timer();
 
         #[cfg(feature = "metrics")]
-        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let in_flight = InFlight::enter(&self.inflight);
 
-        // tonic clients are cheaply cloneable (shared channel)
-        let mut client = client.clone();
-        let result = match self.within_send_timeout(client.push(request)).await {
+        let mut client = clients.get();
+        let result = match within_send_timeout(self.send_timeout_ms, client.push(request)).await {
             Ok(_) => {
-                #[cfg(feature = "metrics")]
-                {
-                    metrics::counter!("transport_sent_total", "transport" => "grpc").increment(1);
-                    metrics::counter!("transport_sent_bytes_total", "transport" => "grpc")
-                        .increment(payload_len as u64);
-                }
+                refusals.clear("grpc");
+                Self::count_sent(1, payload_len as u64);
                 SendResult::Ok
             }
             // The receiver's limit can be below ours, and gzip can grow an
@@ -1110,20 +1214,12 @@ impl TransportSender for GrpcTransport {
                 self.max_message_size,
                 status.message(),
             ),
-            Err(status) => failed_rpc_result(&status),
+            Err(status) => failed_rpc_result(&status, refusals, *settings),
         };
 
         #[cfg(feature = "metrics")]
-        {
-            self.inflight.fetch_sub(1, Ordering::Relaxed);
-            metrics::gauge!("transport_inflight", "transport" => "grpc")
-                .set(self.inflight.load(Ordering::Relaxed) as f64);
-            metrics::histogram!(
-                "transport_send_duration_seconds",
-                "transport" => "grpc"
-            )
-            .record(start.elapsed().as_secs_f64());
-        }
+        drop(in_flight);
+        timer.record();
 
         result
     }
@@ -1138,6 +1234,28 @@ impl TransportSender for GrpcTransport {
     /// Commit tokens and inline-DLQ entries are NOT sent -- the SENDER's local
     /// concern. Pass the records (e.g. `&workbatch.records`). The caller fires
     /// its commit tokens locally after this returns `Ok`.
+    ///
+    /// ## Joined calls
+    ///
+    /// With `coalesce.enabled` (the default), a block under the least of
+    /// `coalesce.max_batch_bytes` and `max_message_size`, encoded, waits for one
+    /// of `coalesce.in_flight` call slots and goes out in one `RouteBatch` with
+    /// the blocks queued behind it, within the same cap. The result is that
+    /// call's, given once the call returns: a call that fails for now fails
+    /// every block in it, and each caller sends again. When the receiver
+    /// refuses a call of several blocks for good, or answers it
+    /// `ResourceExhausted`, as one with a lower limit does, each block goes
+    /// again on its own through the same slots and gets its own answer. A
+    /// block the stage has no room for waits for room. `send_timeout_ms` from
+    /// the start of `send_batch` bounds the wait for room and a slot, a
+    /// resend's included: a block no call has taken by then is withdrawn
+    /// unsent, and the result is `Backpressured`. A block in a call gets that
+    /// call's answer, which `send_timeout_ms` bounds per request, so a joined
+    /// `send_batch` can take up to about twice `send_timeout_ms`. Once the
+    /// transport closes, the result is `Backpressured`. A block whose caller is
+    /// dropped before the stage takes it is not sent. A block at the cap or
+    /// over it, or any block with joining off, goes on its own with
+    /// `send_timeout_ms` per request, as before.
     ///
     /// ## Atomic (all-or-nothing) acceptance
     ///
@@ -1168,55 +1286,30 @@ impl TransportSender for GrpcTransport {
     /// Returns a [`SendResult`]. `Backpressured` maps the same transient gRPC
     /// codes as [`send`](TransportSender::send).
     async fn send_batch(&self, records: &[Record]) -> SendResult {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.lifecycle.is_closed() {
             return SendResult::Fatal(TransportError::Closed);
         }
 
-        let Some(client) = &self.client else {
+        let Some(wire) = &self.wire else {
             return SendResult::Fatal(TransportError::Config(
                 "no endpoint configured for sending".into(),
             ));
         };
 
-        // Apply outbound filters BEFORE the wire: a record matched by a `drop`
-        // or `dlq` filter must NOT be transmitted. This path once bypassed the
-        // filter entirely -- a record told to drop sailed through.
-        let mut filtered_to_dlq = false;
-        let to_send: Vec<Record> = if self.filter_engine.has_outbound_filters() {
-            let mut keep = Vec::with_capacity(records.len());
-            for r in records {
-                match self.filter_engine.apply_outbound(&r.payload) {
-                    super::filter::FilterDisposition::Pass => keep.push(r.clone()),
-                    super::filter::FilterDisposition::Drop => {}
-                    super::filter::FilterDisposition::Dlq => filtered_to_dlq = true,
-                }
-            }
-            keep
-        } else {
-            records.to_vec()
-        };
-        let handled = if filtered_to_dlq {
-            SendResult::FilteredDlq
-        } else {
-            SendResult::Ok
-        };
-
+        let (to_send, handled) = self.outbound(records);
         if to_send.is_empty() {
             return handled;
         }
 
-        // A block over the ceiling goes as several requests in order, so none
-        // is one the receiver's decoder refuses.
-        let (batches, left_out) = batches_within(to_send, self.max_message_size);
-        if batches.is_empty() {
-            count_left_out(left_out);
-            return SendResult::FilteredDlq;
-        }
-        for batch in batches {
-            let result = self.send_route_batch(client, batch).await;
-            if !result.is_ok() {
-                return result;
-            }
+        let (result, left_out) = if let Some(stage) = &self.coalesce {
+            self.send_joined(stage, wire, records, to_send).await
+        } else {
+            // A block over the ceiling goes as several requests in order.
+            let (batches, left_out) = batches_within(to_send, self.max_message_size);
+            (wire.send_bodies(batches).await, left_out)
+        };
+        if !result.is_ok() {
+            return result;
         }
         // Counted once the block is sent, so a retried block counts its drops once.
         count_left_out(left_out);
@@ -1237,70 +1330,140 @@ impl TransportSender for GrpcTransport {
     /// `RouteBatch`, or one an outbound `dlq` filter matches.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         // Measured as `send_batch` measures it: encoded, as a field of a batch.
-        let framed =
-            prost::encoding::message::encoded_len(1, &batch::record_to_proto(record.clone()));
+        let framed = as_field(record).len;
         if framed > self.max_message_size {
             return Some(DeadLetterReason::TooLarge {
                 bytes: framed,
                 limit: self.max_message_size,
             });
         }
-        if self.filter_engine.has_outbound_filters()
-            && matches!(
-                self.filter_engine.apply_outbound(&record.payload),
-                super::filter::FilterDisposition::Dlq
-            )
-        {
-            return Some(DeadLetterReason::OutboundFilter);
-        }
-        None
+        self.filter_engine
+            .outbound_dead_letter(&record.payload)
+            .then_some(DeadLetterReason::OutboundFilter)
     }
 }
 
-/// Split `records` into `Batch` bodies that each encode within `limit`, in
-/// order, and count the records left out.
-///
-/// A record over the limit on its own is left out, as `send` leaves it out:
-/// the same bytes are refused on every retry.
-fn batches_within(records: Vec<Record>, limit: usize) -> (Vec<proto::Batch>, u64) {
+/// A record as a field of a `Batch` body, and the bytes it adds to the body.
+struct Framed {
+    record: proto::Record,
+    len: usize,
+}
+
+/// `record` as a field of a `Batch` body.
+fn as_field(record: &Record) -> Framed {
+    let record = batch::record_ref_to_proto(record);
+    // The record as a field of `Batch`: its tag, its length prefix, then the
+    // record itself, so the parts sum to the body's encoded length.
+    let len = prost::encoding::message::encoded_len(1, &record);
+    Framed { record, len }
+}
+
+/// `record`'s encoded length as a field of a `Batch` body, or `None`, warned
+/// and counted, when it is over `limit` on its own: the same bytes are refused
+/// on every retry.
+fn sized(record: &Record, limit: usize) -> Option<usize> {
+    let len = batch::record_field_len(record);
+    if len > limit {
+        GrpcTransport::count_too_large();
+        tracing::warn!(
+            destination = record.key.as_deref().unwrap_or(""),
+            encoded_len = len,
+            limit,
+            "gRPC send_batch: a record over max_message_size on its own is left out of the \
+             block; the block's other records are sent and this one is dropped. Screen the \
+             block with dead_letter_reason to dead-letter it instead"
+        );
+        return None;
+    }
+    Some(len)
+}
+
+/// `record` as a field of a `Batch` body, or `None` as [`sized`] says.
+fn frame(record: &Record, limit: usize) -> Option<Framed> {
+    sized(record, limit).map(|len| Framed {
+        record: batch::record_ref_to_proto(record),
+        len,
+    })
+}
+
+/// `records` framed for `limit` again, for a block framed once before: a record
+/// over it was warned of and counted then, so it is left out quietly.
+fn reframed(records: Vec<&Record>, limit: usize) -> Vec<Framed> {
+    records
+        .into_iter()
+        .map(as_field)
+        .filter(|framed| framed.len <= limit)
+        .collect()
+}
+
+/// `records` framed for `limit`, in order, counting the ones left out in
+/// `left_out`.
+fn frames<'a>(
+    records: Vec<&'a Record>,
+    limit: usize,
+    left_out: &'a mut u64,
+) -> impl Iterator<Item = Framed> + 'a {
+    records.into_iter().filter_map(move |record| {
+        let framed = frame(record, limit);
+        *left_out += u64::from(framed.is_none());
+        framed
+    })
+}
+
+/// Cut `records` into `Batch` bodies that each encode within `limit`, in
+/// order.
+fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: usize) -> Vec<proto::Batch> {
     let mut batches = Vec::new();
     let mut current = Vec::new();
     let mut current_len = 0;
-    let mut left_out = 0_u64;
-    for record in records {
-        let destination = record.key.clone();
-        let record = batch::record_to_proto(record);
-        // The record as a field of `Batch`: its tag, its length prefix, then
-        // the record itself, so the parts sum to the body's encoded length.
-        let framed = prost::encoding::message::encoded_len(1, &record);
-        if framed > limit {
-            #[cfg(feature = "metrics")]
-            metrics::counter!("transport_message_too_large_total", "transport" => "grpc")
-                .increment(1);
-            tracing::warn!(
-                destination = destination.as_deref().unwrap_or(""),
-                encoded_len = framed,
-                limit,
-                "gRPC send_batch: a record over max_message_size on its own is left out of the \
-                 block; the block's other records are sent and this one is dropped. Screen the \
-                 block with dead_letter_reason to dead-letter it instead"
-            );
-            left_out += 1;
-            continue;
-        }
-        if current_len + framed > limit {
+    for Framed { record, len } in records {
+        if current_len + len > limit {
             batches.push(proto::Batch {
                 records: std::mem::take(&mut current),
             });
             current_len = 0;
         }
-        current_len += framed;
+        current_len += len;
         current.push(record);
     }
     if !current.is_empty() {
         batches.push(proto::Batch { records: current });
     }
+    batches
+}
+
+/// Split `records` into `Batch` bodies that each encode within `limit`, in
+/// order, and count the records left out.
+fn batches_within(records: Vec<&Record>, limit: usize) -> (Vec<proto::Batch>, u64) {
+    let mut left_out = 0_u64;
+    let batches = bodies_within(frames(records, limit, &mut left_out), limit);
     (batches, left_out)
+}
+
+/// `records` within `limit` with their encoded lengths, in order, and the
+/// count left out.
+fn sized_within(records: Vec<&Record>, limit: usize) -> (Vec<(&Record, usize)>, u64) {
+    let mut left_out = 0_u64;
+    let sized = records
+        .into_iter()
+        .filter_map(|record| {
+            let len = sized(record, limit);
+            left_out += u64::from(len.is_none());
+            Some((record, len?))
+        })
+        .collect();
+    (sized, left_out)
+}
+
+/// `sized` records framed, their lengths taken as counted.
+fn framed_from(sized: &[(&Record, usize)]) -> Vec<Framed> {
+    sized
+        .iter()
+        .map(|&(record, len)| Framed {
+            record: batch::record_ref_to_proto(record),
+            len,
+        })
+        .collect()
 }
 
 /// Count records `send_batch` left out of a block: they were dropped, not
@@ -1319,12 +1482,98 @@ fn count_left_out(left_out: u64) {
 }
 
 impl GrpcTransport {
-    /// Send one `Batch` body as a `RouteBatch` RPC under `send_timeout_ms`.
-    async fn send_route_batch(
+    /// The records of `records` the outbound filters let through, and the
+    /// answer for a block that sends them all: `FilteredDlq` when a `dlq`
+    /// filter matched one, else `Ok`. A record matched by a `drop` or `dlq`
+    /// filter is never transmitted.
+    fn outbound<'a>(&self, records: &'a [Record]) -> (Vec<&'a Record>, SendResult) {
+        self.filter_engine
+            .partition_outbound(records, |r| &r.payload)
+    }
+
+    /// Send `to_send`, the outbound records of `records`, in a call joined with
+    /// the blocks queued beside it, taken by a call within `send_timeout_ms`
+    /// from here, or on its own when it is too large to join. Returns the
+    /// result and the records left out for size.
+    async fn send_joined(
         &self,
-        client: &proto::transport_client::TransportClient<tonic::transport::Channel>,
-        proto_batch: proto::Batch,
-    ) -> SendResult {
+        stage: &coalesce::Coalescer,
+        wire: &Wire,
+        records: &[Record],
+        to_send: Vec<&Record>,
+    ) -> (SendResult, u64) {
+        // Records over the ceiling on their own are left out here, so a joined
+        // call carries only records within max_message_size.
+        let (sized, left_out) = sized_within(to_send, self.max_message_size);
+        let framed: usize = sized.iter().map(|&(_, len)| len).sum();
+        let result = if stage.joins(framed) {
+            let deadline = coalesce::Deadline::after(wire.send_timeout_ms);
+            // Runs only for a resend after a refused joined call, so no copy of
+            // the block is kept.
+            let again = || reframed(self.outbound(records).0, self.max_message_size);
+            stage
+                .send(framed, || framed_from(&sized), deadline, again)
+                .await
+        } else {
+            // A block over the ceiling goes as several requests in order.
+            wire.send_bodies(bodies_within(framed_from(&sized), self.max_message_size))
+                .await
+        };
+        (result, left_out)
+    }
+}
+
+/// The stage joining `wire`'s small blocks, when `coalesce.enabled`.
+fn coalescer(
+    wire: Option<&Wire>,
+    config: &GrpcConfig,
+) -> TransportResult<Option<Box<coalesce::Coalescer>>> {
+    match wire {
+        Some(wire) if config.coalesce.enabled => {
+            coalesce::Coalescer::spawn(wire.clone(), &config.coalesce, config.max_message_size)
+                .map(|stage| Some(Box::new(stage)))
+        }
+        _ => Ok(None),
+    }
+}
+
+impl Wire {
+    fn new(
+        (clients, settings): (Clients, Option<crate::tls::ProfileSettings>),
+        send_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            clients,
+            settings,
+            send_timeout_ms,
+            refusals: Refusals::default(),
+            #[cfg(feature = "metrics")]
+            inflight: Arc::default(),
+        }
+    }
+
+    /// Send `bodies` in order, one `RouteBatch` RPC each, stopping at the first
+    /// that is not `Ok`.
+    async fn send_bodies(&self, bodies: Vec<proto::Batch>) -> SendResult {
+        self.answer_to(bodies).await.result
+    }
+
+    /// As `send_bodies`, with the status code of the RPC that failed.
+    async fn answer_to(&self, bodies: Vec<proto::Batch>) -> Answer {
+        for body in bodies {
+            let answer = self.route_batch(body).await;
+            if !answer.result.is_ok() {
+                return answer;
+            }
+        }
+        Answer {
+            result: SendResult::Ok,
+            code: None,
+        }
+    }
+
+    /// Send one `Batch` body as a `RouteBatch` RPC under `send_timeout_ms`.
+    async fn route_batch(&self, proto_batch: proto::Batch) -> Answer {
         let sent_count = proto_batch.records.len();
         #[cfg(feature = "metrics")]
         let payload_bytes: usize = proto_batch.records.iter().map(|r| r.payload.len()).sum();
@@ -1345,13 +1594,14 @@ impl GrpcTransport {
             request.set_timeout(Duration::from_millis(self.send_timeout_ms));
         }
 
+        let timer = GrpcTransport::send_timer();
         #[cfg(feature = "metrics")]
-        let start = std::time::Instant::now();
-        #[cfg(feature = "metrics")]
-        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let in_flight = InFlight::enter(&self.inflight);
 
-        let mut client = client.clone();
-        let result = match self.within_send_timeout(client.route_batch(request)).await {
+        let mut client = self.clients.get();
+        let rpc = client.route_batch(request);
+        let mut code = None;
+        let result = match within_send_timeout(self.send_timeout_ms, rpc).await {
             Ok(response) => {
                 // Server is all-or-nothing, but the proto permits partial
                 // acceptance. Treating ANY Ok as full success would fire every
@@ -1360,12 +1610,7 @@ impl GrpcTransport {
                 // (at-least-once).
                 let accepted = response.into_inner().accepted;
                 if accepted < sent_count as u64 {
-                    #[cfg(feature = "metrics")]
-                    metrics::counter!(
-                        "transport_backpressured_total",
-                        "transport" => "grpc"
-                    )
-                    .increment(1);
+                    GrpcTransport::count_backpressured();
                     tracing::warn!(
                         accepted,
                         sent = sent_count,
@@ -1373,6 +1618,7 @@ impl GrpcTransport {
                     );
                     SendResult::Backpressured
                 } else {
+                    self.refusals.clear("grpc");
                     #[cfg(feature = "metrics")]
                     {
                         metrics::counter!(
@@ -1387,20 +1633,17 @@ impl GrpcTransport {
                     SendResult::Ok
                 }
             }
-            Err(status) => failed_rpc_result(&status),
+            Err(status) => {
+                code = Some(status.code());
+                failed_rpc_result(&status, &self.refusals, self.settings)
+            }
         };
 
         #[cfg(feature = "metrics")]
-        {
-            self.inflight.fetch_sub(1, Ordering::Relaxed);
-            metrics::histogram!(
-                "transport_send_duration_seconds",
-                "transport" => "grpc"
-            )
-            .record(start.elapsed().as_secs_f64());
-        }
+        drop(in_flight);
+        timer.record();
 
-        result
+        Answer { result, code }
     }
 }
 
@@ -1416,9 +1659,14 @@ impl TransportBase for GrpcTransport {
     /// in-flight RPCs on their own, and the listener is free when this
     /// returns. Waits for a `recv` in progress (at most `recv_timeout_ms`).
     /// Idempotent.
+    ///
+    /// On the send side, the joined calls in flight are stopped, and every
+    /// `send_batch` still waiting on one is answered `Backpressured`.
     async fn close(&self) -> TransportResult<()> {
-        let first = !self.closed.swap(true, Ordering::AcqRel);
-        self.healthy.store(false, Ordering::Relaxed);
+        let first = self.lifecycle.close();
+        if let Some(stage) = &self.coalesce {
+            stage.close();
+        }
 
         // The slot first: once recv sees the channel closed, nothing more can
         // land in the slot.
@@ -1443,7 +1691,7 @@ impl TransportBase for GrpcTransport {
     }
 
     fn is_healthy(&self) -> bool {
-        let healthy = self.healthy.load(Ordering::Relaxed);
+        let healthy = self.lifecycle.is_healthy();
         #[cfg(feature = "metrics")]
         metrics::gauge!("transport_healthy", "transport" => "grpc").set(if healthy {
             1.0
@@ -1454,7 +1702,11 @@ impl TransportBase for GrpcTransport {
     }
 
     fn name(&self) -> &'static str {
-        "grpc"
+        Self::TRANSPORT
+    }
+
+    fn delivery_guarantee(&self) -> super::DeliveryGuarantee {
+        super::DeliveryGuarantee::Acknowledged
     }
 }
 
@@ -1476,7 +1728,7 @@ impl TransportReceiver for GrpcTransport {
     /// leaves every record still queued for the next one.
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
         let Some(receiver) = &self.receiver else {
-            if self.closed.load(Ordering::Relaxed) {
+            if self.lifecycle.is_closed() {
                 return Err(TransportError::Closed);
             }
             return Err(TransportError::Config(
@@ -1529,6 +1781,9 @@ impl TransportReceiver for GrpcTransport {
             }
         }
 
+        self.queue_bytes
+            .release(messages.iter().map(|m| m.payload.len() as u64).sum());
+
         // Apply inbound filters via the shared partition helper. DLQ entries
         // are returned in the RecvBatch for the caller to route onward.
         let batch = self.filter_engine.partition_batch(
@@ -1578,7 +1833,7 @@ impl TransportReceiver for GrpcTransport {
 
     /// The earliest instant by which a held request among `tokens` must be
     /// answered: its hold budget from admission.
-    fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<std::time::Instant> {
+    fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<tokio::time::Instant> {
         self.pending
             .as_ref()?
             .deadline(tokens.iter().map(|t| t.seq))
@@ -1613,6 +1868,8 @@ struct TransportServiceImpl {
     sequence: Arc<AtomicU64>,
     /// Where a `RouteBatch` too large for `sender` waits for `recv`.
     oversize: Arc<OversizeSlot>,
+    /// Payload bytes queued for `recv`.
+    queue_bytes: Arc<queue_bytes::QueueBytes>,
     /// Responses held until their records are released.
     pending: Option<Arc<PendingRegistry>>,
     /// Optional pressure governor (`governor` feature). `None` -> handlers
@@ -1688,7 +1945,6 @@ impl proto::transport_server::Transport for TransportServiceImpl {
         let key = req.metadata.get("topic").map(|s| Arc::from(s.as_str()));
 
         // Capture wire size before `req.payload` moves into the message.
-        #[cfg(feature = "metrics")]
         let payload_len = req.payload.len();
 
         // `req.payload` is prost `Bytes` (`.bytes(".")`) -- zero-copy decode,
@@ -1702,11 +1958,14 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             headers: Vec::new(),
         };
 
+        if !self.queue_bytes.admit(payload_len as u64) {
+            return Err(self.refused(receiver_full()));
+        }
         match self.sender.try_send(msg) {
             Ok(()) => {
+                GrpcTransport::count_received(1, payload_len as u64);
                 #[cfg(feature = "metrics")]
                 {
-                    count_received(1, payload_len);
                     metrics::gauge!("transport_queue_size", "transport" => "grpc").set(
                         self.sender
                             .max_capacity()
@@ -1714,8 +1973,12 @@ impl proto::transport_server::Transport for TransportServiceImpl {
                     );
                 }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => return Err(self.refused(receiver_full())),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queue_bytes.release(payload_len as u64);
+                return Err(self.refused(receiver_full()));
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.queue_bytes.release(payload_len as u64);
                 return Err(self.refused(receiver_closed()));
             }
         }
@@ -1782,12 +2045,17 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             .zip(base..)
             .map(|(record, seq)| Self::message(record, seq));
 
+        if !self.queue_bytes.admit(batch_bytes as u64) {
+            return Err(self.refused(receiver_full()));
+        }
+        let refused = |status| {
+            self.queue_bytes.release(batch_bytes as u64);
+            self.refused(status)
+        };
         // A batch the channel can never hold at once waits whole in its own
         // slot, admitted in one step or refused, like one that fits.
         if count > self.sender.max_capacity() {
-            self.oversize
-                .admit(messages.collect())
-                .map_err(|status| self.refused(status))?;
+            self.oversize.admit(messages.collect()).map_err(refused)?;
         } else {
             // ATOMICITY: reserve channel capacity for the WHOLE batch via
             // `try_reserve_many` BEFORE enqueuing ANY record. Cannot fit ->
@@ -1797,10 +2065,10 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             let permits = match self.sender.try_reserve_many(count) {
                 Ok(permits) => permits,
                 Err(mpsc::error::TrySendError::Full(())) => {
-                    return Err(self.refused(receiver_full()));
+                    return Err(refused(receiver_full()));
                 }
                 Err(mpsc::error::TrySendError::Closed(())) => {
-                    return Err(self.refused(receiver_closed()));
+                    return Err(refused(receiver_closed()));
                 }
             };
 
@@ -1810,8 +2078,7 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             }
         }
 
-        #[cfg(feature = "metrics")]
-        count_received(accepted, batch_bytes);
+        GrpcTransport::count_received(accepted, batch_bytes as u64);
 
         let response = proto::BatchAck { accepted };
         match held {
@@ -1921,6 +2188,30 @@ pub(crate) mod test_peers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compression::{Codec, Compression};
+
+    #[tokio::test]
+    async fn the_receive_server_sets_tcp_nodelay_on_an_accepted_connection() {
+        use tokio_stream::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        let mut incoming = accepting(listener);
+        let _client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to the listener");
+        let accepted = incoming
+            .next()
+            .await
+            .expect("a connection is accepted")
+            .expect("the accept succeeds");
+        assert!(
+            accepted.nodelay().expect("read TCP_NODELAY"),
+            "Nagle is on for an accepted connection"
+        );
+    }
 
     #[test]
     fn grpc_token_display() {
@@ -1940,37 +2231,83 @@ mod tests {
         assert_eq!(config.recv_timeout_ms, 100);
         assert_eq!(config.send_timeout_ms, 30_000);
         assert_eq!(config.max_message_size, 16 * 1024 * 1024);
-        assert!(!config.compression);
-        assert!(!config.tls_enabled);
-        assert!(config.tls_ca_path.is_none());
+        assert!(config.compression.is_none());
+        assert!(config.tls.is_none());
+        assert!(config.listen_tls.is_none());
+        assert_eq!(
+            config.coalesce,
+            CoalesceConfig {
+                enabled: true,
+                max_batch_bytes: 65_536,
+                in_flight: 4,
+            }
+        );
     }
 
+    /// The endpoint's scheme decides TLS: `https://` takes the section or the
+    /// defaults, `http://` none, and a section beside `http://`, half an
+    /// identity or a missing CA file fail the build.
     #[test]
-    fn grpc_client_tls_builds_with_private_ca_and_rejects_half_mtls() {
-        use std::io::Write;
-        let cert = rcgen::generate_simple_self_signed(vec!["grpc.test".to_string()]).unwrap();
-        let mut ca = tempfile::NamedTempFile::new().unwrap();
-        ca.write_all(cert.cert.pem().as_bytes()).unwrap();
-        ca.flush().unwrap();
+    fn grpc_client_tls_follows_the_scheme_and_refuses_mistakes() {
+        use crate::tls::{ClientTlsConfig, TrustChoice};
 
-        // Private CA + SNI -> builds.
-        let cfg = GrpcConfig {
-            endpoint: Some("https://peer:6000".to_string()),
-            tls_enabled: true,
-            tls_ca_path: Some(ca.path().to_string_lossy().into_owned()),
-            tls_domain: Some("grpc.test".to_string()),
-            ..Default::default()
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, crate::tls::test_pki::TestCa::new("grpc ca").pem()).unwrap();
+        let section = |cert: Option<&std::path::Path>, ca: &std::path::Path| ClientTlsConfig {
+            trust: TrustChoice::Bundle,
+            ca_paths: vec![ca.to_path_buf()],
+            client_cert_path: cert.map(std::path::Path::to_path_buf),
+            server_name: Some("grpc.test".to_string()),
+            ..ClientTlsConfig::default()
         };
-        assert!(build_grpc_client_tls(&cfg).is_ok());
-
-        // Half-configured mTLS (cert without key) -> error.
-        let cfg = GrpcConfig {
-            tls_enabled: true,
-            tls_client_cert_path: Some(ca.path().to_string_lossy().into_owned()),
-            tls_client_key_path: None,
-            ..Default::default()
+        let build = |endpoint: &str, tls: Option<ClientTlsConfig>| {
+            let config = GrpcConfig {
+                tls,
+                ..GrpcConfig::client(endpoint)
+            };
+            build_grpc_client_tls(&config, endpoint)
+                .map(|tls| tls.is_some())
+                .map_err(|e| e.to_string())
         };
-        assert!(build_grpc_client_tls(&cfg).is_err());
+        let cases: Vec<(&str, Result<bool, String>, Result<bool, &str>)> = vec![
+            ("plain text", build("http://peer:6000", None), Ok(false)),
+            (
+                "https with no section",
+                build("https://peer:6000", None),
+                Ok(true),
+            ),
+            (
+                "https with a private CA and a server name",
+                build("https://peer:6000", Some(section(None, &ca))),
+                Ok(true),
+            ),
+            (
+                "a section beside http",
+                build("http://peer:6000", Some(section(None, &ca))),
+                Err("needs an https:// endpoint"),
+            ),
+            (
+                "a certificate without its key",
+                build("https://peer:6000", Some(section(Some(&ca), &ca))),
+                Err("needs both client_cert_path and client_key_path"),
+            ),
+            (
+                "a missing CA file",
+                build(
+                    "https://peer:6000",
+                    Some(section(None, &dir.path().join("gone.pem"))),
+                ),
+                Err("gone.pem"),
+            ),
+        ];
+        for (name, got, want) in cases {
+            match (got, want) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want, "{name}"),
+                (Err(got), Err(want)) => assert!(got.contains(want), "{name}: {got}"),
+                (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
+            }
+        }
     }
 
     #[test]
@@ -1987,15 +2324,40 @@ mod tests {
         assert_eq!(config.endpoint.as_deref(), Some("http://loader:6000"));
     }
 
+    /// The warning for the record left out names its destination.
     #[tokio::test]
     async fn send_batch_leaves_out_a_record_over_the_limit_on_its_own() {
+        // Current-thread runtime: the send runs on this thread and logs here.
+        #[cfg(feature = "logger")]
+        let (logs, _logging) = {
+            use tracing_subscriber::layer::SubscriberExt;
+            struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+            impl std::io::Write for Sink {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.lock().unwrap().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = Arc::clone(&logs);
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || Sink(Arc::clone(&writer))),
+            );
+            (logs, tracing::subscriber::set_default(subscriber))
+        };
+
         // The same bytes are refused on every retry, so the record is left
         // out before any connection, as `send` refuses it, so no server runs.
         let config = GrpcConfig::client("http://127.0.0.1:1").with_max_message_size(64);
         let transport = GrpcTransport::new(&config).await.unwrap();
         let rec = Record {
             payload: bytes::Bytes::from(vec![b'x'; 256]),
-            key: None,
+            key: Some(Arc::from("events.land")),
             headers: Vec::new(),
             metadata: crate::transport::work_batch::RecordMeta {
                 timestamp_ms: None,
@@ -2007,6 +2369,16 @@ mod tests {
             result.is_filtered_dlq(),
             "the only record, over the limit: got {result:?}"
         );
+
+        #[cfg(feature = "logger")]
+        {
+            let out = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+            assert!(
+                out.lines()
+                    .any(|line| line.contains("left out") && line.contains("events.land")),
+                "no warning names the destination:\n{out}"
+            );
+        }
     }
 
     /// The record left out counts as too large and as a dropped dead letter.
@@ -2042,10 +2414,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grpc_config_with_compression() {
-        let config = GrpcConfig::server("0.0.0.0:6000").with_compression();
-        assert!(config.compression);
+    /// A server with no codec set reads a gzip client, and a zstd one with
+    /// `compression`. A codec or a level the build does not take fails it.
+    #[tokio::test]
+    async fn each_codec_reaches_a_plain_server_and_others_are_refused() {
+        let (server, endpoint) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let zstd = cfg!(feature = "compression").then_some(Codec::Zstd);
+        for codec in std::iter::once(Codec::Gzip).chain(zstd) {
+            let client = GrpcTransport::new(
+                &GrpcConfig::client(&endpoint).with_compression(Compression::new(codec)),
+            )
+            .await
+            .unwrap();
+            let sent = client.send("events", filled(4096)).await;
+            assert!(sent.is_ok(), "{codec}: {sent:?}");
+            let got = server.recv(10).await.unwrap().records;
+            assert_eq!(got.len(), 1, "{codec}");
+            assert_eq!(got[0].payload.len(), 4096, "{codec}");
+            client.close().await.unwrap();
+        }
+        server.close().await.unwrap();
+
+        let no_zstd = (!cfg!(feature = "compression")).then_some(Compression::new(Codec::Zstd));
+        for refused in [
+            Compression::new(Codec::Lz4),
+            Compression::new(Codec::Zstd).with_level(3),
+        ]
+        .into_iter()
+        .chain(no_zstd)
+        {
+            let built = GrpcTransport::new(
+                &GrpcConfig::client("http://127.0.0.1:1").with_compression(refused),
+            )
+            .await;
+            assert!(
+                matches!(built, Err(TransportError::Config(_))),
+                "{refused}: {:?}",
+                built.err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -2054,7 +2461,7 @@ mod tests {
         let config = GrpcConfig::client("http://localhost:16000");
         let transport = GrpcTransport::new(&config).await.unwrap();
 
-        assert!(transport.client.is_some());
+        assert!(transport.wire.is_some());
         assert!(transport.receiver.is_none());
         assert!(transport.is_healthy());
         assert_eq!(transport.name(), "grpc");
@@ -2121,7 +2528,7 @@ mod tests {
         let config = GrpcConfig::server("127.0.0.1:0");
         let transport = GrpcTransport::new(&config).await.unwrap();
 
-        assert!(transport.client.is_none());
+        assert!(transport.wire.is_none());
         assert!(transport.receiver.is_some());
         assert!(transport.is_healthy());
 
@@ -2190,6 +2597,7 @@ mod tests {
     /// status tonic raised for the client's own connection is an outage.
     #[test]
     fn only_transient_codes_and_connection_failures_are_backpressure() {
+        let refusals = Refusals::default();
         for status in [
             tonic::Status::unavailable("down"),
             tonic::Status::resource_exhausted("full"),
@@ -2201,7 +2609,7 @@ mod tests {
             ))),
         ] {
             assert!(
-                failed_rpc_result(&status).is_backpressured(),
+                failed_rpc_result(&status, &refusals, None).is_backpressured(),
                 "{status:?} should be retried"
             );
         }
@@ -2212,7 +2620,7 @@ mod tests {
             tonic::Status::internal("server bug"),
         ] {
             assert!(
-                failed_rpc_result(&status).is_fatal(),
+                failed_rpc_result(&status, &refusals, None).is_fatal(),
                 "{status:?} is the server's answer and should stay fatal"
             );
         }
@@ -2424,6 +2832,302 @@ mod tests {
         (server, format!("http://{addr}"))
     }
 
+    /// A send goes through a real Squid's CONNECT tunnel, plain or with TLS
+    /// inside it, with the proxy's credentials where it asks for them. The
+    /// target name resolves only inside Squid, so a record that arrives went
+    /// through it.
+    #[cfg(all(feature = "transport-proxy-test-support", unix))]
+    #[tokio::test]
+    async fn sends_go_through_a_connect_proxy() {
+        use crate::sensitive::SensitiveString;
+        use crate::transport::ProxyConfig;
+        use crate::transport::proxy::squid::{Squid, TARGET_HOST, USER};
+        use crate::transport::proxy::test_front::{plain_front, tls_front};
+
+        let Some(squid) = Squid::shared().await else {
+            return;
+        };
+        let (server, _) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let listening = server.local_addr().unwrap();
+        let plain = format!(
+            "http://{TARGET_HOST}:{}",
+            plain_front(listening).await.port()
+        );
+        let (front, ca) = tls_front(listening, &[b"h2"]).await;
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        tokio::fs::write(ca_file.path(), &ca).await.unwrap();
+        let tls = format!("https://{TARGET_HOST}:{}", front.port());
+        // (proxy URL, TLS inside the tunnel)
+        let rows = [
+            (squid.open(), false),
+            (squid.open(), true),
+            (squid.auth_with(USER, squid.password()), true),
+        ];
+        for (proxy, over_tls) in &rows {
+            let mut config = GrpcConfig::client(if *over_tls { &tls } else { &plain });
+            config.proxy = ProxyConfig::Url(SensitiveString::new(proxy.as_str()));
+            config.send_timeout_ms = 10_000;
+            if *over_tls {
+                config.tls = Some(crate::tls::ClientTlsConfig {
+                    trust: crate::tls::TrustChoice::Bundle,
+                    ca_paths: vec![ca_file.path().to_path_buf()],
+                    ..crate::tls::ClientTlsConfig::default()
+                });
+            }
+            let client = GrpcTransport::new(&config).await.unwrap();
+            let result = client.send("events", filled(8)).await;
+            assert!(result.is_ok(), "tls={over_tls}: got {result:?}");
+        }
+        assert_eq!(server.recv(10).await.unwrap().records.len(), rows.len());
+    }
+
+    /// A server certificate the client does not trust holds the batch as
+    /// `Fatal(Config)` naming the failure, never a retry.
+    #[cfg(any(
+        feature = "transport-http",
+        all(feature = "transport-proxy-test-support", unix)
+    ))]
+    #[tokio::test]
+    async fn an_untrusted_server_certificate_holds_the_batch() {
+        use crate::transport::proxy::test_front::tls_front;
+
+        let (server, _) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let (front, _ca) = tls_front(server.local_addr().unwrap(), &[b"h2"]).await;
+        let mut config = GrpcConfig::client(&format!("https://localhost:{}", front.port()));
+        config.send_timeout_ms = 5_000;
+        let client = GrpcTransport::new(&config).await.unwrap();
+        let result = client.send("events", filled(8)).await;
+        let SendResult::Fatal(TransportError::Config(text)) = &result else {
+            panic!("got {result:?}");
+        };
+        assert!(text.contains("does not chain to a trusted CA"), "{text}");
+    }
+
+    /// The `tls` section reaches the handshake: a cnsa2 client against a
+    /// standard server agrees ML-KEM-1024, where the default standard client
+    /// would agree X25519MLKEM768.
+    #[tokio::test]
+    async fn the_tls_section_reaches_the_handshake() {
+        use crate::tls::test_pki::{Agreed, Front, TestCa, server_tls};
+
+        let (server, _) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let ca = TestCa::new("grpc handshake ca");
+        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[b"h2"]).await;
+        let front = Front::start(tls, server.local_addr().unwrap()).await;
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), ca.pem()).unwrap();
+        let mut config = GrpcConfig::client(&format!("https://localhost:{}", front.addr.port()));
+        config.tls = Some(crate::tls::ClientTlsConfig {
+            profile: crate::crypto::CryptoProfile::Cnsa2,
+            trust: crate::tls::TrustChoice::Bundle,
+            ca_paths: vec![ca_file.path().to_path_buf()],
+            ..crate::tls::ClientTlsConfig::default()
+        });
+        let client = GrpcTransport::new(&config).await.unwrap();
+        let result = client.send("events", filled(8)).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            front.agreed(),
+            [Agreed::tls13(
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::NamedGroup::MLKEM1024
+            )]
+        );
+    }
+
+    /// `listen_tls` serves TLS from config. A client trusting the server's CA
+    /// is served, and one trusting another CA is refused at its handshake.
+    /// Under `client_auth: required` a client presenting a certificate from the
+    /// CA is served, and one presenting none is turned away.
+    #[tokio::test]
+    async fn the_push_listener_serves_tls_from_config() {
+        use crate::tls::test_pki::TestCa;
+        use crate::tls::{ClientAuth, ClientTlsConfig, ServerTlsConfig, TrustChoice};
+
+        enum Outcome {
+            Delivered,
+            Refused(&'static str),
+            Backpressured,
+        }
+
+        let ca = TestCa::new("push listener ca");
+        let other = TestCa::new("push listener other ca");
+        let leaf = ca.server("push");
+        let client_leaf = ca.client("push client");
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, pem: &str| -> std::path::PathBuf {
+            let path = dir.path().join(name);
+            std::fs::write(&path, pem).unwrap();
+            path
+        };
+        let cert = write("cert.pem", &leaf.cert_pem);
+        let key = write("key.pem", &leaf.key_pem);
+        let ca_file = write("ca.pem", &ca.pem());
+        let other_file = write("other.pem", &other.pem());
+        let client_cert = write("client.pem", &client_leaf.cert_pem);
+        let client_key = write("client.key", &client_leaf.key_pem);
+
+        let rows = [
+            (
+                "trusted CA",
+                ClientAuth::None,
+                &ca_file,
+                false,
+                Outcome::Delivered,
+            ),
+            (
+                "another CA",
+                ClientAuth::None,
+                &other_file,
+                false,
+                Outcome::Refused("does not chain to a trusted CA"),
+            ),
+            (
+                "required, client certificate",
+                ClientAuth::Required,
+                &ca_file,
+                true,
+                Outcome::Delivered,
+            ),
+            (
+                "required, no client certificate",
+                ClientAuth::Required,
+                &ca_file,
+                false,
+                Outcome::Backpressured,
+            ),
+        ];
+        for (name, client_auth, trust, identity, want) in rows {
+            let server_tls = ServerTlsConfig {
+                client_auth,
+                ca_files: match client_auth {
+                    ClientAuth::None => Vec::new(),
+                    _ => vec![ca_file.clone()],
+                },
+                reload_interval_secs: 0,
+                ..ServerTlsConfig::from_files(cert.clone(), key.clone())
+            };
+            let server = GrpcTransport::new(&GrpcConfig {
+                listen_tls: Some(server_tls),
+                ..GrpcConfig::server("127.0.0.1:0")
+            })
+            .await
+            .unwrap();
+            let port = server.local_addr().unwrap().port();
+
+            let mut config = GrpcConfig::client(&format!("https://localhost:{port}"));
+            config.send_timeout_ms = 5_000;
+            config.tls = Some(ClientTlsConfig {
+                trust: TrustChoice::Bundle,
+                ca_paths: vec![trust.clone()],
+                client_cert_path: identity.then(|| client_cert.clone()),
+                client_key_path: identity.then(|| client_key.clone()),
+                ..ClientTlsConfig::default()
+            });
+            let client = GrpcTransport::new(&config).await.unwrap();
+            let result = client.send("events", filled(8)).await;
+            match want {
+                Outcome::Delivered => {
+                    assert!(result.is_ok(), "{name}: {result:?}");
+                    assert_eq!(server.recv(10).await.unwrap().records.len(), 1, "{name}");
+                }
+                Outcome::Refused(text) => {
+                    let SendResult::Fatal(TransportError::Config(got)) = &result else {
+                        panic!("{name}: {result:?}");
+                    };
+                    assert!(got.contains(text), "{name}: {got}");
+                }
+                Outcome::Backpressured => {
+                    assert!(
+                        matches!(result, SendResult::Backpressured),
+                        "{name}: {result:?}"
+                    );
+                }
+            }
+            client.close().await.unwrap();
+            server.close().await.unwrap();
+        }
+    }
+
+    /// The build refuses `listen_tls` with no `listen` anywhere, and a
+    /// plaintext listener off loopback in production unless
+    /// `allow_insecure_transport` opts in.
+    #[test]
+    fn listen_tls_needs_listen_and_production_refuses_plaintext() {
+        let tls = Some(crate::tls::ServerTlsConfig::from_files("/c.pem", "/k.pem"));
+        let client = GrpcConfig::client("http://peer:6000");
+        let plaintext = GrpcConfig::server("0.0.0.0:6000");
+        let opted_in = GrpcConfig {
+            allow_insecure_transport: true,
+            ..GrpcConfig::server("0.0.0.0:6000")
+        };
+        let secured = GrpcConfig {
+            listen_tls: tls.clone(),
+            ..GrpcConfig::server("0.0.0.0:6000")
+        };
+        let orphan = GrpcConfig {
+            listen_tls: tls,
+            ..GrpcConfig::client("http://peer:6000")
+        };
+
+        let unencrypted = Some("receives data unencrypted");
+        for (name, config, production, refused) in [
+            ("client only, dev", &client, false, None),
+            ("client only, production", &client, true, None),
+            ("plaintext, dev", &plaintext, false, None),
+            ("plaintext, production", &plaintext, true, unencrypted),
+            ("plaintext opted in, production", &opted_in, true, None),
+            ("TLS, production", &secured, true, None),
+            (
+                "listen_tls alone, dev",
+                &orphan,
+                false,
+                Some("listen_tls needs listen"),
+            ),
+        ] {
+            let got = config.check_listen(production).err().map(|e| e.to_string());
+            match refused {
+                None => assert_eq!(got, None, "{name}"),
+                Some(reason) => assert!(got.is_some_and(|e| e.contains(reason)), "{name}"),
+            }
+        }
+
+        for (listen, loopback) in [
+            ("127.0.0.1:6101", true),
+            ("127.0.0.2:6000", true),
+            ("[::1]:6000", true),
+            ("localhost:6000", true),
+            ("LocalHost:6000", true),
+            ("0.0.0.0:6000", false),
+            ("[::]:6000", false),
+            (":6000", false),
+            ("10.0.0.5:6000", false),
+            ("localhost.example:6000", false),
+        ] {
+            let refused = GrpcConfig::server(listen).check_listen(true).is_err();
+            assert_eq!(refused, !loopback, "{listen} in production");
+        }
+    }
+
+    /// A production build of a plaintext listener fails before it binds,
+    /// naming the fix, and one on loopback binds.
+    #[tokio::test]
+    async fn a_production_plaintext_listener_fails_the_build_off_loopback() {
+        let (refused, loopback) = temp_env::async_with_vars(
+            [("APP_ENV", Some("production"))],
+            Box::pin(async {
+                (
+                    GrpcTransport::new(&GrpcConfig::server("0.0.0.0:0")).await,
+                    GrpcTransport::new(&GrpcConfig::server("127.0.0.1:0")).await,
+                )
+            }),
+        )
+        .await;
+        let error = refused.err().map_or_default(|e| e.to_string());
+        assert!(error.contains("set listen_tls"), "{error}");
+        assert!(loopback.is_ok(), "a loopback listener binds in production");
+    }
+
     /// Record headers, the dedup key among them, reach `recv` from a
     /// `RouteBatch` that fits the receive queue and from one held whole
     /// because it outnumbers `recv_buffer_size`.
@@ -2501,6 +3205,41 @@ mod tests {
         server.close().await.unwrap();
     }
 
+    /// A push past `max_queued_bytes` is refused as busy while the queue is
+    /// full, a push into an empty queue lands even over the budget, and a
+    /// receive frees the room again.
+    #[tokio::test]
+    async fn a_push_past_the_queued_byte_budget_waits_for_a_receive() {
+        let (server, endpoint) = receiver(GrpcConfig {
+            max_queued_bytes: 100,
+            ..GrpcConfig::server("127.0.0.1:0")
+        })
+        .await;
+        let client = GrpcTransport::new(&GrpcConfig::client(&endpoint))
+            .await
+            .unwrap();
+
+        let first = client.send("events", filled(80)).await;
+        assert!(first.is_ok(), "within the budget: {first:?}");
+        let refused = client.send("events", filled(80)).await;
+        assert!(refused.is_backpressured(), "past the budget: {refused:?}");
+
+        assert_eq!(server.recv(10).await.unwrap().records.len(), 1);
+        let over = client.send("events", filled(150)).await;
+        assert!(
+            over.is_ok(),
+            "an empty queue takes one over the budget: {over:?}"
+        );
+        let refused = client.send("events", filled(1)).await;
+        assert!(refused.is_backpressured(), "{refused:?}");
+        assert_eq!(server.recv(10).await.unwrap().records.len(), 1);
+        let again = client.send("events", filled(80)).await;
+        assert!(again.is_ok(), "drained, so room again: {again:?}");
+
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
     /// Compressed, an over-limit record is small on the wire and the receiver
     /// refuses it while decompressing, with ResourceExhausted, which reads as
     /// busy.
@@ -2509,13 +3248,13 @@ mod tests {
         let (server, endpoint) = receiver(
             GrpcConfig::server("127.0.0.1:0")
                 .with_max_message_size(LIMIT)
-                .with_compression(),
+                .with_compression(Compression::new(Codec::Gzip)),
         )
         .await;
         let client = GrpcTransport::new(
             &GrpcConfig::client(&endpoint)
                 .with_max_message_size(LIMIT)
-                .with_compression(),
+                .with_compression(Compression::new(Codec::Gzip)),
         )
         .await
         .unwrap();
@@ -2566,13 +3305,13 @@ mod tests {
         let (server, endpoint) = receiver(
             GrpcConfig::server("127.0.0.1:0")
                 .with_max_message_size(LIMIT)
-                .with_compression(),
+                .with_compression(Compression::new(Codec::Gzip)),
         )
         .await;
         let client = GrpcTransport::new(
             &GrpcConfig::client(&endpoint)
                 .with_max_message_size(LIMIT)
-                .with_compression(),
+                .with_compression(Compression::new(Codec::Gzip)),
         )
         .await
         .unwrap();
@@ -2601,13 +3340,13 @@ mod tests {
         let (server, endpoint) = receiver(
             GrpcConfig::server("127.0.0.1:0")
                 .with_max_message_size(LIMIT)
-                .with_compression(),
+                .with_compression(Compression::new(Codec::Gzip)),
         )
         .await;
         let client = GrpcTransport::new(
             &GrpcConfig::client(&endpoint)
                 .with_max_message_size(LIMIT)
-                .with_compression(),
+                .with_compression(Compression::new(Codec::Gzip)),
         )
         .await
         .unwrap();
@@ -2753,7 +3492,7 @@ mod tests {
         let records: Vec<Record> = (0..40).map(|_| json_record(b"0123456789abcdef")).collect();
         let whole = prost::Message::encoded_len(&batch::records_to_proto(records.clone()));
         let limit = whole / 3;
-        let (batches, left_out) = batches_within(records, limit);
+        let (batches, left_out) = batches_within(records.iter().collect(), limit);
         assert_eq!(left_out, 0);
         assert!(batches.len() >= 3, "{} batches", batches.len());
         let total: usize = batches.iter().map(|b| b.records.len()).sum();

@@ -29,26 +29,27 @@
 //! sender.send("events.land", payload).await;
 //! ```
 
+use std::sync::Arc;
+
 use super::ack::{AckControl, DeadLetterReason, SinkConfirmation};
+use super::custom::DynTransportSender;
+use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::traits::{CommitToken, TransportBase, TransportReceiver, TransportSender};
-use super::types::SendResult;
-#[cfg(any(
-    feature = "transport-kafka",
-    feature = "transport-grpc",
-    feature = "transport-memory",
-    feature = "transport-pipe",
-    feature = "transport-file",
-    feature = "transport-http"
-))]
-use super::types::TransportType;
+use super::types::{SendResult, TransportType};
 use super::work_batch::{Record, WorkBatch};
 
 /// Type-erased transport sender, created by the factory from config.
 ///
-/// Enum dispatch, not trait objects: `TransportSender` has `impl Future`
-/// returns which prevent `dyn` dispatch.
+/// Enum dispatch for the built-in backends: `TransportSender` has
+/// `impl Future` returns, which prevent `dyn` dispatch. A sender the app
+/// writes itself is [`Custom`](Self::Custom), behind the boxed-future
+/// [`DynTransportSender`].
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a backend is held inline so a send makes no extra pointer hop; only Custom is small"
+)]
 pub enum AnySender {
     #[cfg(feature = "transport-kafka")]
     Kafka(super::kafka::KafkaTransport),
@@ -67,245 +68,134 @@ pub enum AnySender {
 
     #[cfg(feature = "transport-http")]
     Http(super::http::HttpTransport),
+
+    #[cfg(feature = "transport-syslog")]
+    Syslog(super::syslog::SyslogTransport),
+    #[cfg(feature = "transport-otlp")]
+    Otlp(super::otlp::OtlpTransport),
+
+    /// A sender the app wrote, built by a constructor registered with
+    /// [`register_sender`](super::register_sender) or wrapped with
+    /// [`AnySender::custom`].
+    Custom(Arc<dyn DynTransportSender>),
+}
+
+/// Run `$body` with `$t` bound to the active backend, or `$custom` for a
+/// custom sender.
+macro_rules! each_sender {
+    ($sender:expr, $t:ident => $body:expr, $c:ident => $custom:expr) => {
+        match $sender {
+            #[cfg(feature = "transport-kafka")]
+            AnySender::Kafka($t) => $body,
+            #[cfg(feature = "transport-grpc")]
+            AnySender::Grpc($t) => $body,
+            #[cfg(feature = "transport-memory")]
+            AnySender::Memory($t) => $body,
+            #[cfg(feature = "transport-pipe")]
+            AnySender::Pipe($t) => $body,
+            #[cfg(feature = "transport-file")]
+            AnySender::File($t) => $body,
+            #[cfg(feature = "transport-http")]
+            AnySender::Http($t) => $body,
+            #[cfg(feature = "transport-syslog")]
+            AnySender::Syslog($t) => $body,
+            #[cfg(feature = "transport-otlp")]
+            AnySender::Otlp($t) => $body,
+            AnySender::Custom($c) => $custom,
+        }
+    };
 }
 
 impl TransportBase for AnySender {
     async fn close(&self) -> TransportResult<()> {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.close().await,
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.close().await,
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.close().await,
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.close().await,
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.close().await,
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.close().await,
-            #[allow(unreachable_patterns)]
-            _ => Err(TransportError::Config(
-                "no transport variant enabled".into(),
-            )),
-        }
+        each_sender!(self, t => t.close().await, c => c.dyn_close().await)
     }
 
     fn is_healthy(&self) -> bool {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.is_healthy(),
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.is_healthy(),
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.is_healthy(),
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.is_healthy(),
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.is_healthy(),
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.is_healthy(),
-            #[allow(unreachable_patterns)]
-            _ => false,
-        }
+        each_sender!(self, t => t.is_healthy(), c => c.dyn_is_healthy())
     }
 
     fn name(&self) -> &'static str {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.name(),
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.name(),
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.name(),
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.name(),
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.name(),
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.name(),
-            #[allow(unreachable_patterns)]
-            _ => "none",
-        }
+        each_sender!(self, t => t.name(), c => c.dyn_name())
     }
 
     async fn healthcheck(&self) -> TransportResult<()> {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.healthcheck().await,
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.healthcheck().await,
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.healthcheck().await,
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.healthcheck().await,
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.healthcheck().await,
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.healthcheck().await,
-            #[allow(unreachable_patterns)]
-            _ => Err(TransportError::Config(
-                "no transport variant enabled".into(),
-            )),
-        }
+        each_sender!(self, t => t.healthcheck().await, c => c.dyn_healthcheck().await)
+    }
+
+    fn delivery_guarantee(&self) -> DeliveryGuarantee {
+        each_sender!(self, t => t.delivery_guarantee(), c => c.dyn_delivery_guarantee())
     }
 }
 
 impl TransportSender for AnySender {
-    #[cfg_attr(
-        not(any(
-            feature = "transport-kafka",
-            feature = "transport-grpc",
-            feature = "transport-memory",
-            feature = "transport-pipe",
-            feature = "transport-file",
-            feature = "transport-http"
-        )),
-        allow(unused_variables)
-    )]
     async fn send(&self, destination: &str, payload: bytes::Bytes) -> SendResult {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.send(destination, payload).await,
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.send(destination, payload).await,
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.send(destination, payload).await,
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.send(destination, payload).await,
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.send(destination, payload).await,
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.send(destination, payload).await,
-            #[allow(unreachable_patterns)]
-            _ => SendResult::Fatal(TransportError::Config(
-                "no transport variant enabled".into(),
-            )),
-        }
+        each_sender!(
+            self,
+            t => t.send(destination, payload).await,
+            c => c.dyn_send(destination, payload).await
+        )
     }
 
     /// Forward [`send_record`](TransportSender::send_record) to the active
     /// backend, so one that carries headers keeps them.
-    #[cfg_attr(
-        not(any(
-            feature = "transport-kafka",
-            feature = "transport-grpc",
-            feature = "transport-memory",
-            feature = "transport-pipe",
-            feature = "transport-file",
-            feature = "transport-http"
-        )),
-        allow(unused_variables)
-    )]
     async fn send_record(&self, record: &Record) -> SendResult {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.send_record(record).await,
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.send_record(record).await,
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.send_record(record).await,
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.send_record(record).await,
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.send_record(record).await,
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.send_record(record).await,
-            #[allow(unreachable_patterns)]
-            _ => SendResult::Fatal(TransportError::Config(
-                "no transport variant enabled".into(),
-            )),
-        }
+        each_sender!(
+            self,
+            t => t.send_record(record).await,
+            c => c.dyn_send_record(record).await
+        )
     }
 
     /// Forward [`send_batch`](TransportSender::send_batch) to the active
-    /// backend. gRPC uses its native single-RPC `RouteBatch` override and Kafka
-    /// queues the whole block before awaiting any delivery report. Every other
-    /// backend uses the trait's per-record default (see the at-least-once
+    /// backend. gRPC uses its native single-RPC `RouteBatch` override, OTLP
+    /// sends the block as one export request, and Kafka queues the whole block
+    /// before awaiting any delivery report. HTTP posts each run of records with
+    /// the same key as one body, framed as configured. Every other backend
+    /// uses the trait's per-record default (see the at-least-once
     /// partial-send caveat on the trait method).
-    #[cfg_attr(
-        not(any(
-            feature = "transport-kafka",
-            feature = "transport-grpc",
-            feature = "transport-memory",
-            feature = "transport-pipe",
-            feature = "transport-file",
-            feature = "transport-http"
-        )),
-        allow(unused_variables)
-    )]
     async fn send_batch(&self, records: &[Record]) -> SendResult {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.send_batch(records).await,
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.send_batch(records).await,
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.send_batch(records).await,
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.send_batch(records).await,
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.send_batch(records).await,
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.send_batch(records).await,
-            #[allow(unreachable_patterns)]
-            _ => SendResult::Fatal(TransportError::Config(
-                "no transport variant enabled".into(),
-            )),
-        }
+        each_sender!(
+            self,
+            t => t.send_batch(records).await,
+            c => c.dyn_send_batch(records).await
+        )
+    }
+
+    /// Forward [`send_batch_by`](TransportSender::send_batch_by), so a backend
+    /// that hands the deadline to its own client keeps doing so.
+    async fn send_batch_by(
+        &self,
+        records: &[Record],
+        deadline: tokio::time::Instant,
+    ) -> SendResult {
+        each_sender!(
+            self,
+            t => t.send_batch_by(records, deadline).await,
+            c => c.dyn_send_batch_by(records, deadline).await
+        )
     }
 
     fn confirms_delivery(&self) -> SinkConfirmation {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.confirms_delivery(),
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.confirms_delivery(),
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.confirms_delivery(),
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.confirms_delivery(),
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.confirms_delivery(),
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.confirms_delivery(),
-            #[allow(unreachable_patterns)]
-            _ => SinkConfirmation::None,
-        }
+        each_sender!(self, t => t.confirms_delivery(), c => c.dyn_confirms_delivery())
     }
 
-    #[cfg_attr(
-        not(any(
-            feature = "transport-kafka",
-            feature = "transport-grpc",
-            feature = "transport-memory",
-            feature = "transport-pipe",
-            feature = "transport-file",
-            feature = "transport-http"
-        )),
-        allow(unused_variables)
-    )]
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
-        match self {
-            #[cfg(feature = "transport-kafka")]
-            Self::Kafka(t) => t.dead_letter_reason(record),
-            #[cfg(feature = "transport-grpc")]
-            Self::Grpc(t) => t.dead_letter_reason(record),
-            #[cfg(feature = "transport-memory")]
-            Self::Memory(t) => t.dead_letter_reason(record),
-            #[cfg(feature = "transport-pipe")]
-            Self::Pipe(t) => t.dead_letter_reason(record),
-            #[cfg(feature = "transport-file")]
-            Self::File(t) => t.dead_letter_reason(record),
-            #[cfg(feature = "transport-http")]
-            Self::Http(t) => t.dead_letter_reason(record),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
+        each_sender!(
+            self,
+            t => t.dead_letter_reason(record),
+            c => c.dyn_dead_letter_reason(record)
+        )
     }
 }
 
 impl AnySender {
+    /// Wrap a sender the app built itself, so it goes where an `AnySender` goes.
+    #[must_use]
+    pub fn custom<S: TransportSender + 'static>(sender: S) -> Self {
+        Self::Custom(Arc::new(sender))
+    }
+
     /// Create a sender from config cascade.
     ///
     /// Reads the transport config from the given key in the config
@@ -324,22 +214,66 @@ impl AnySender {
     /// ```rust,ignore
     /// let sender = AnySender::from_config("transport.output").await?;
     /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`from_transport_config`](Self::from_transport_config), with the
+    /// `delivery` refusal naming `<key>.delivery`.
     pub async fn from_config(key: &str) -> TransportResult<Self> {
         #[cfg(feature = "config")]
         let config = read_transport_config(key)?;
 
         #[cfg(not(feature = "config"))]
-        let config = {
-            let _ = key;
-            super::TransportConfig::default()
-        };
+        let config = super::TransportConfig::default();
 
-        Self::from_transport_config(&config).await
+        Self::build(&config, Some(key)).await
     }
 
     /// Create a sender from an explicit `TransportConfig`.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Config`] when the backend's section is missing, the
+    /// type is neither built in nor registered, or the sender's
+    /// [`DeliveryGuarantee`] is below the config's `delivery`. The backend's
+    /// own construction errors otherwise.
     pub async fn from_transport_config(config: &super::TransportConfig) -> TransportResult<Self> {
-        match config.transport_type {
+        Self::build(config, None).await
+    }
+
+    /// Build the sender `config` names, then refuse it when its guarantee is
+    /// below `config.delivery`. `key` is where the config was read from.
+    async fn build(config: &super::TransportConfig, key: Option<&str>) -> TransportResult<Self> {
+        let sender = Self::construct(config).await?;
+        let guarantee = sender.delivery_guarantee();
+        if let Err(refused) = config.delivery.check(sender.name(), guarantee, key) {
+            tracing::error!(
+                transport = sender.name(),
+                key = key.unwrap_or(""),
+                guarantee = %guarantee,
+                delivery = %config.delivery,
+                error = %refused,
+                "transport refused: its delivery guarantee is below the configured delivery"
+            );
+            if let Err(e) = sender.close().await {
+                tracing::warn!(transport = sender.name(), error = %e, "refused transport did not close cleanly");
+            }
+            return Err(refused);
+        }
+        tracing::info!(
+            transport = sender.name(),
+            key = key.unwrap_or(""),
+            guarantee = %guarantee,
+            delivery = %config.delivery,
+            custom = matches!(sender, Self::Custom(_)),
+            "transport sender built"
+        );
+        Ok(sender)
+    }
+
+    /// The backend `config.transport_type` names, unchecked.
+    async fn construct(config: &super::TransportConfig) -> TransportResult<Self> {
+        match &config.transport_type {
             #[cfg(feature = "transport-kafka")]
             TransportType::Kafka => {
                 let kafka_config = config
@@ -394,7 +328,34 @@ impl AnySender {
                 Ok(Self::Http(transport))
             }
 
-            // Transport types for modules not yet implemented
+            #[cfg(feature = "transport-syslog")]
+            TransportType::Syslog => {
+                let syslog_config = config
+                    .syslog
+                    .as_ref()
+                    .ok_or_else(|| TransportError::Config("syslog config missing".into()))?;
+                Ok(Self::Syslog(super::syslog::SyslogTransport::new(
+                    syslog_config,
+                )?))
+            }
+            #[cfg(feature = "transport-otlp")]
+            TransportType::Otlp => {
+                let otlp_config = config
+                    .otlp
+                    .as_ref()
+                    .ok_or_else(|| TransportError::Config("otlp config missing".into()))?;
+                let transport = super::otlp::OtlpTransport::new(otlp_config)?;
+                Ok(Self::Otlp(transport))
+            }
+
+            TransportType::Custom(name) => {
+                let section = config.custom.get(name).cloned();
+                super::custom::build_sender(name, section)
+                    .await
+                    .map(Self::Custom)
+            }
+
+            // Built-in types whose feature is off.
             #[allow(unreachable_patterns)]
             other => Err(TransportError::Config(format!(
                 "transport type '{other}' is not available (feature not enabled or not yet implemented)"
@@ -443,6 +404,10 @@ pub enum AnyToken {
     #[cfg(feature = "transport-http")]
     /// HTTP sequence token.
     Http(super::http::HttpToken),
+
+    #[cfg(feature = "transport-syslog")]
+    /// Syslog sequence and sender token.
+    Syslog(super::syslog::SyslogToken),
 }
 
 impl std::fmt::Display for AnyToken {
@@ -460,6 +425,8 @@ impl std::fmt::Display for AnyToken {
             Self::File(t) => std::fmt::Display::fmt(t, f),
             #[cfg(feature = "transport-http")]
             Self::Http(t) => std::fmt::Display::fmt(t, f),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => std::fmt::Display::fmt(t, f),
             #[allow(unreachable_patterns)]
             _ => write!(f, "none"),
         }
@@ -480,6 +447,10 @@ impl CommitToken for AnyToken {}
 /// [`AnyReceiver::recv`] wraps each backend token in the matching [`AnyToken`]
 /// variant; [`AnyReceiver::commit`] forwards the inner tokens to that backend
 /// (variant mismatches skipped defensively -- cannot legitimately appear).
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a backend is held inline so a recv makes no extra pointer hop"
+)]
 pub enum AnyReceiver {
     #[cfg(feature = "transport-kafka")]
     Kafka(super::kafka::KafkaTransport),
@@ -498,6 +469,9 @@ pub enum AnyReceiver {
 
     #[cfg(feature = "transport-http")]
     Http(super::http::HttpTransport),
+
+    #[cfg(feature = "transport-syslog")]
+    Syslog(super::syslog::SyslogReceiver),
 }
 
 impl TransportBase for AnyReceiver {
@@ -515,6 +489,8 @@ impl TransportBase for AnyReceiver {
             Self::File(t) => t.close().await,
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.close().await,
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.close().await,
             #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -536,6 +512,8 @@ impl TransportBase for AnyReceiver {
             Self::File(t) => t.is_healthy(),
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.is_healthy(),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.is_healthy(),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -555,8 +533,31 @@ impl TransportBase for AnyReceiver {
             Self::File(t) => t.name(),
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.name(),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.name(),
             #[allow(unreachable_patterns)]
             _ => "none",
+        }
+    }
+
+    fn delivery_guarantee(&self) -> DeliveryGuarantee {
+        match self {
+            #[cfg(feature = "transport-kafka")]
+            Self::Kafka(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-grpc")]
+            Self::Grpc(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-memory")]
+            Self::Memory(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-pipe")]
+            Self::Pipe(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-file")]
+            Self::File(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-http")]
+            Self::Http(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.delivery_guarantee(),
+            #[allow(unreachable_patterns)]
+            _ => DeliveryGuarantee::Acknowledged,
         }
     }
 
@@ -574,6 +575,8 @@ impl TransportBase for AnyReceiver {
             Self::File(t) => t.healthcheck().await,
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.healthcheck().await,
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.healthcheck().await,
             #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -592,7 +595,8 @@ impl TransportBase for AnyReceiver {
     feature = "transport-memory",
     feature = "transport-pipe",
     feature = "transport-file",
-    feature = "transport-http"
+    feature = "transport-http",
+    feature = "transport-syslog"
 ))]
 fn wrap_batch<B: CommitToken>(
     batch: WorkBatch<B>,
@@ -612,7 +616,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-memory",
             feature = "transport-pipe",
             feature = "transport-file",
-            feature = "transport-http"
+            feature = "transport-http",
+            feature = "transport-syslog"
         )),
         allow(unused_variables)
     )]
@@ -648,6 +653,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::Http))
             }
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => {
+                let batch = t.recv(max).await?;
+                Ok(wrap_batch(batch, AnyToken::Syslog))
+            }
             #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -667,7 +677,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-memory",
             feature = "transport-pipe",
             feature = "transport-file",
-            feature = "transport-http"
+            feature = "transport-http",
+            feature = "transport-syslog"
         )),
         allow(unused_variables)
     )]
@@ -706,6 +717,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::Http))
             }
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => {
+                let batch = t.recv_limited(limits).await?;
+                Ok(wrap_batch(batch, AnyToken::Syslog))
+            }
             #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -720,7 +736,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-memory",
             feature = "transport-pipe",
             feature = "transport-file",
-            feature = "transport-http"
+            feature = "transport-http",
+            feature = "transport-syslog"
         )),
         allow(unused_variables)
     )]
@@ -786,6 +803,15 @@ impl TransportReceiver for AnyReceiver {
                 }))
                 .await
             }
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => {
+                t.commit(&extract_tokens(tokens, |tok| match tok {
+                    AnyToken::Syslog(s) => Some(*s),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                }))
+                .await
+            }
             #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -807,6 +833,8 @@ impl TransportReceiver for AnyReceiver {
             Self::File(t) => t.ack_control(),
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.ack_control(),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.ack_control(),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -819,7 +847,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-memory",
             feature = "transport-pipe",
             feature = "transport-file",
-            feature = "transport-http"
+            feature = "transport-http",
+            feature = "transport-syslog"
         )),
         allow(unused_variables)
     )]
@@ -897,6 +926,18 @@ impl TransportReceiver for AnyReceiver {
                 )
                 .await
             }
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => {
+                t.release(
+                    &extract_tokens(tokens, |tok| match tok {
+                        AnyToken::Syslog(s) => Some(*s),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    }),
+                    outcome,
+                )
+                .await
+            }
             #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -911,11 +952,12 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-memory",
             feature = "transport-pipe",
             feature = "transport-file",
-            feature = "transport-http"
+            feature = "transport-http",
+            feature = "transport-syslog"
         )),
         allow(unused_variables)
     )]
-    fn hold_deadline(&self, tokens: &[AnyToken]) -> Option<std::time::Instant> {
+    fn hold_deadline(&self, tokens: &[AnyToken]) -> Option<tokio::time::Instant> {
         match self {
             #[cfg(feature = "transport-kafka")]
             Self::Kafka(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
@@ -950,6 +992,12 @@ impl TransportReceiver for AnyReceiver {
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Http(h) => Some(h.clone()),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
+                AnyToken::Syslog(s) => Some(*s),
                 #[allow(unreachable_patterns)]
                 _ => None,
             })),
@@ -1017,25 +1065,41 @@ async fn armed_grpc(
     .await
 }
 
+/// An HTTP receive server built from `config`, with its
+/// `<key>.http.acknowledgements` section, armed before it listens.
+#[cfg(all(feature = "config", feature = "transport-http"))]
+async fn armed_http(
+    config: &super::TransportConfig,
+    key: &str,
+    wire: impl FnOnce(super::http::HttpTransportBuilder<'_>) -> super::http::HttpTransportBuilder<'_>,
+) -> TransportResult<super::http::HttpTransport> {
+    let http_config = config
+        .http
+        .as_ref()
+        .ok_or_else(|| TransportError::Config("http config missing".into()))?;
+    // Off unless the section is present: without one an HTTP source answers at enqueue.
+    let acknowledgements = acknowledgements_section(key, "http")?
+        .unwrap_or(super::ack::AcknowledgementsConfig::new(false));
+    wire(
+        super::http::HttpTransport::builder(http_config)
+            .acknowledgements(acknowledgements)
+            .armed(true),
+    )
+    .start()
+    .await
+}
+
 /// Why a section under a memory or pipe source has no effect.
 #[cfg(all(
     feature = "config",
-    any(feature = "transport-memory", feature = "transport-pipe")
+    any(
+        feature = "transport-memory",
+        feature = "transport-pipe",
+        feature = "transport-syslog"
+    )
 ))]
 const NO_ACKNOWLEDGEMENT_TO_HOLD: &str = "acknowledgements has no effect here: this source has no \
      acknowledgement to hold, so the pipeline reports best effort";
-
-/// Why a section under an HTTP source has no effect.
-#[cfg(all(feature = "config", feature = "transport-http"))]
-const HTTP_ACKNOWLEDGEMENT_NOT_HELD: &str = "acknowledgements is not supported on an HTTP \
-     source yet: it answers 200 once a request is queued, so a crash loses records answered \
-     but not yet delivered, and the pipeline reports best effort";
-
-/// Why a section under a file source has no effect.
-#[cfg(all(feature = "config", feature = "transport-file"))]
-const FILE_ACKNOWLEDGEMENT_NOT_HELD: &str = "acknowledgements is not supported on a file \
-     source yet: it saves the highest read position released, so a block released Errored is \
-     skipped once a later block is delivered, and the pipeline reports best effort";
 
 /// Warn, once per process and `backend`, when `<key>.<backend>.acknowledgements`
 /// is set on a source that does not hold its acknowledgement.
@@ -1044,8 +1108,7 @@ const FILE_ACKNOWLEDGEMENT_NOT_HELD: &str = "acknowledgements is not supported o
     any(
         feature = "transport-memory",
         feature = "transport-pipe",
-        feature = "transport-file",
-        feature = "transport-http"
+        feature = "transport-syslog"
     )
 ))]
 fn warn_acknowledgements_ignored(
@@ -1073,6 +1136,7 @@ fn warn_acknowledgements_ignored(
     feature = "transport-pipe",
     feature = "transport-file",
     feature = "transport-http",
+    feature = "transport-syslog",
 ))]
 fn extract_tokens<T>(tokens: &[AnyToken], pick: impl Fn(&AnyToken) -> Option<T>) -> Vec<T> {
     tokens.iter().filter_map(pick).collect()
@@ -1118,10 +1182,11 @@ impl AnyReceiver {
     /// every token it takes (the `BatchEngine` pipeline builder or
     /// `SourceAck`): the source is armed before it can take a record.
     ///
-    /// A gRPC receive server is built armed, before it listens, so no push is
-    /// answered at enqueue in the gap before the caller's own `arm`. Other
-    /// sources are armed straight after construction, before any `recv`.
-    /// A source with `acknowledgements.enabled: false` is left unarmed.
+    /// A gRPC or HTTP receive server is built armed, before it listens, so no
+    /// push is answered at enqueue in the gap before the caller's own `arm`.
+    /// Other sources are armed straight after construction, before any
+    /// `recv`. A source with `acknowledgements.enabled: false` is left
+    /// unarmed.
     ///
     /// # Errors
     ///
@@ -1134,6 +1199,12 @@ impl AnyReceiver {
             return armed_grpc(&config, key, |builder| builder)
                 .await
                 .map(Self::Grpc);
+        }
+        #[cfg(feature = "transport-http")]
+        if config.transport_type == TransportType::Http {
+            return armed_http(&config, key, |builder| builder)
+                .await
+                .map(Self::Http);
         }
         Ok(Self::from_transport_config(&config)
             .await?
@@ -1162,6 +1233,14 @@ impl AnyReceiver {
             .await
             .map(Self::Grpc);
         }
+        #[cfg(feature = "transport-http")]
+        if config.transport_type == TransportType::Http {
+            return armed_http(&config, key, |builder| {
+                builder.pressure(governor.pressure())
+            })
+            .await
+            .map(Self::Http);
+        }
         Ok(Self::from_transport_config_with_governor(&config, governor)
             .await?
             .apply_acknowledgements(key)?
@@ -1177,9 +1256,9 @@ impl AnyReceiver {
         self
     }
 
-    /// Apply the `<key>.<type>.acknowledgements` section to a Kafka or gRPC
-    /// source, and warn once per backend when one sits under a memory, pipe,
-    /// file or HTTP source, which does not hold its acknowledgement.
+    /// Apply the `<key>.<type>.acknowledgements` section to a Kafka, gRPC,
+    /// HTTP or file source, and warn once per backend when one sits under a
+    /// memory, pipe or syslog source, which does not hold its acknowledgement.
     #[cfg(feature = "config")]
     #[cfg_attr(
         not(any(
@@ -1188,13 +1267,19 @@ impl AnyReceiver {
             feature = "transport-memory",
             feature = "transport-pipe",
             feature = "transport-file",
-            feature = "transport-http"
+            feature = "transport-http",
+            feature = "transport-syslog"
         )),
         allow(unused_variables)
     )]
-    // Only the Kafka and gRPC arms can fail.
+    // Only the Kafka, gRPC, HTTP and file arms can fail.
     #[cfg_attr(
-        not(any(feature = "transport-kafka", feature = "transport-grpc")),
+        not(any(
+            feature = "transport-kafka",
+            feature = "transport-grpc",
+            feature = "transport-http",
+            feature = "transport-file"
+        )),
         allow(clippy::unnecessary_wraps)
     )]
     fn apply_acknowledgements(self, key: &str) -> TransportResult<Self> {
@@ -1223,26 +1308,30 @@ impl AnyReceiver {
                 warn_acknowledgements_ignored(key, "pipe", &WARNED, NO_ACKNOWLEDGEMENT_TO_HOLD);
                 Ok(Self::Pipe(t))
             }
+            // Without a section a file source saves the highest offset released.
             #[cfg(feature = "transport-file")]
-            Self::File(t) => {
-                static WARNED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                warn_acknowledgements_ignored(key, "file", &WARNED, FILE_ACKNOWLEDGEMENT_NOT_HELD);
-                Ok(Self::File(t))
-            }
+            Self::File(t) => Ok(match acknowledgements_section(key, "file")? {
+                Some(acks) => Self::File(t.with_acknowledgements(acks)),
+                None => Self::File(t),
+            }),
             #[cfg(feature = "transport-http")]
-            Self::Http(t) => {
+            Self::Http(t) => Ok(match acknowledgements_section(key, "http")? {
+                Some(acks) => Self::Http(t.with_acknowledgements(acks)),
+                None => Self::Http(t),
+            }),
+            #[cfg(feature = "transport-syslog")]
+            Self::Syslog(t) => {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                warn_acknowledgements_ignored(key, "http", &WARNED, HTTP_ACKNOWLEDGEMENT_NOT_HELD);
-                Ok(Self::Http(t))
+                warn_acknowledgements_ignored(key, "syslog", &WARNED, NO_ACKNOWLEDGEMENT_TO_HOLD);
+                Ok(Self::Syslog(t))
             }
         }
     }
 
     /// Create a receiver from an explicit `TransportConfig`.
     pub async fn from_transport_config(config: &super::TransportConfig) -> TransportResult<Self> {
-        match config.transport_type {
+        match &config.transport_type {
             #[cfg(feature = "transport-kafka")]
             TransportType::Kafka => {
                 let kafka_config = config
@@ -1297,7 +1386,30 @@ impl AnyReceiver {
                 Ok(Self::Http(transport))
             }
 
-            // Transport types for modules not yet implemented
+            TransportType::Custom(name) => Err(TransportError::Config(format!(
+                "transport type '{name}' is a custom type, and custom transports send only: \
+                 use a built-in type to receive"
+            ))),
+
+            #[cfg(feature = "transport-syslog")]
+            TransportType::Syslog => {
+                let listen = config
+                    .syslog
+                    .as_ref()
+                    .and_then(|syslog| syslog.listen.as_ref())
+                    .ok_or_else(|| {
+                        TransportError::Config(
+                            "syslog listen config missing: set syslog.listen to receive".into(),
+                        )
+                    })?;
+                let transport = super::syslog::SyslogReceiver::new(listen).await?;
+                Ok(Self::Syslog(transport))
+            }
+            TransportType::Otlp => Err(TransportError::Config(
+                "transport type 'otlp' sends only: use a built-in type to receive".into(),
+            )),
+
+            // Built-in types whose feature is off.
             #[allow(unreachable_patterns)]
             other => Err(TransportError::Config(format!(
                 "transport type '{other}' is not available (feature not enabled or not yet implemented)"
@@ -1357,9 +1469,12 @@ impl AnyReceiver {
     ///   `with_pressure(Some(governor.pressure()))`, so it sheds with 503 /
     ///   `Status::unavailable` while the pressure latch holds.
     ///
-    /// Backends with no inbound brake (memory, pipe, file) construct
-    /// exactly as in [`from_transport_config`](Self::from_transport_config) --
-    /// the byte-budget lever already reaches them through the governed driver.
+    /// Backends with no inbound brake the governor works (memory, pipe, file,
+    /// syslog) construct exactly as in
+    /// [`from_transport_config`](Self::from_transport_config). The byte-budget
+    /// lever reaches memory, pipe and file through the governed driver. The
+    /// syslog receiver's brake is its own queue of `recv_buffer_size` records:
+    /// a full one stops its TCP and TLS reads and drops datagrams.
     ///
     /// # Errors
     ///
@@ -1377,7 +1492,7 @@ impl AnyReceiver {
         )]
         governor: &crate::SelfRegulationGovernor,
     ) -> TransportResult<Self> {
-        match config.transport_type {
+        match &config.transport_type {
             #[cfg(feature = "transport-kafka")]
             TransportType::Kafka => {
                 let kafka_config = config
@@ -1426,7 +1541,8 @@ impl AnyReceiver {
             #[cfg(any(
                 feature = "transport-memory",
                 feature = "transport-pipe",
-                feature = "transport-file"
+                feature = "transport-file",
+                feature = "transport-syslog"
             ))]
             _ => Self::from_transport_config(config).await,
 

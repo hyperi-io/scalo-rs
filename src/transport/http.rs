@@ -12,20 +12,35 @@
 //!
 //! ## Send
 //!
-//! POSTs payload bytes to `{endpoint}/{key}` using reqwest.
+//! POSTs each run of records with the same key to `{endpoint}/{key}` as one
+//! body, framed by `framing` and compressed by `compression`. `failover`
+//! endpoints are tried in order after `endpoint`. Redirects are refused unless
+//! `follow_redirects` is set, and no proxy is used unless `proxy` names one.
+//! The guide is `docs/transport/http.md`.
 //!
 //! ## Receive (requires `http-server` feature)
 //!
 //! Starts an embedded axum HTTP server that accepts POST requests on a
-//! configurable path. Incoming payloads are queued into a bounded
-//! `tokio::sync::mpsc` channel. `recv()` drains from this channel.
+//! configurable path. Each body is split into records by `framing`, and its
+//! records are queued together into a bounded `tokio::sync::mpsc` channel.
+//! `recv()` drains from this channel.
+//!
+//! ## Held responses
+//!
+//! Once a caller that releases every token it takes arms the server, a POST is
+//! answered only when every record of its body is released: 200 when they
+//! were delivered, dropped by policy or dead-lettered, 503 with `Retry-After`
+//! when they were not, which senders retry with the whole body. A response
+//! still held after `max_hold_ms`, or refused because `max_held_bytes` of
+//! held bodies leave no room, is answered 503 too. Unarmed, or with
+//! acknowledgements off, which they are unless set, the server answers 200
+//! once the records are queued for `recv`.
 //!
 //! ## Shutdown
 //!
-//! The server answers 200 once a record is queued for `recv`, so a receiving
-//! service shuts down in this order: `close()`, then `recv` until it returns
-//! `TransportError::Closed`, then its final flush. `close()` answers new POSTs
-//! with 503, which senders retry.
+//! A receiving service shuts down in this order: `close()`, then `recv` until
+//! it returns `TransportError::Closed`, then its final flush. `close()`
+//! answers new POSTs with 503, which senders retry.
 //!
 //! ## Example
 //!
@@ -41,7 +56,32 @@
 //! transport.send("events", bytes::Bytes::from_static(b"{\"msg\":\"hello\"}")).await;
 //! ```
 
+mod send;
+#[cfg(test)]
+mod send_tests;
+#[cfg(feature = "http-server")]
+mod split;
+
+pub use send::{HttpAuth, HttpEndpoint};
+
+/// The receive-only `framing`: a JSON array or NDJSON, told apart by the body.
+const JSON_FRAMING: &str = "json";
+
+/// The codecs an HTTP request body takes.
+pub const HTTP_ACCEPTS: Accepts = Accepts::new(
+    "transport.http.compression",
+    &[Codec::None, Codec::Gzip, Codec::Zstd],
+);
+
+#[cfg(feature = "http-server")]
+use super::ack::AckControl;
+use super::ack::{AcknowledgementsConfig, AcknowledgingReceiver};
+use super::core::{Lifecycle, Meter};
 use super::error::{TransportError, TransportResult};
+#[cfg(feature = "http-server")]
+use super::finalizer::DeliveryStatus;
+#[cfg(feature = "http-server")]
+use super::pending::{Held, HoldSettings, Outcome, PendingRegistry};
 #[cfg(feature = "http-server")]
 use super::traits::RecvBatch;
 use super::traits::{CommitToken, TransportBase, TransportReceiver, TransportSender};
@@ -51,11 +91,12 @@ use super::types::Message;
 use super::types::PayloadFormat;
 use super::types::SendResult;
 use super::work_batch::WorkBatch;
+use crate::compression::{Accepts, Codec, Compression};
+use crate::tls_config::Removed;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 #[cfg(feature = "http-server")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The spawned axum serve loop.
 #[cfg(feature = "http-server")]
@@ -63,9 +104,9 @@ type ServerTask = tokio::task::JoinHandle<std::io::Result<()>>;
 
 /// Commit token for HTTP transport.
 ///
-/// HTTP is fire-and-forget from the receiver's perspective, so commit
-/// is a no-op. The token provides sequence tracking and optional
-/// client address for observability.
+/// The response is the acknowledgement, so commit is a no-op. The sequence
+/// number finds the held request a record came from, and the client address
+/// is for observability.
 #[derive(Debug, Clone)]
 pub struct HttpToken {
     /// Local sequence number (monotonically increasing per transport instance).
@@ -126,6 +167,10 @@ fn default_send_timeout_ms() -> u64 {
     30_000
 }
 
+fn default_body_timeout_ms() -> u64 {
+    30_000
+}
+
 fn default_max_body_bytes() -> usize {
     16 * 1024 * 1024
 }
@@ -134,12 +179,81 @@ fn default_max_in_flight_bytes() -> usize {
     64 * 1024 * 1024
 }
 
+fn default_framing() -> crate::framing::FramingConfig {
+    crate::framing::FramingConfig {
+        framing_type: "single".to_string(),
+        ..crate::framing::FramingConfig::default()
+    }
+}
+
+fn default_max_retry_after_ms() -> u64 {
+    60_000
+}
+
+fn default_max_hold_ms() -> u64 {
+    u64::try_from(super::hold::HoldLadder::DEFAULT.top().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn default_max_held_bytes() -> u64 {
+    super::ack::DEFAULT_MAX_HELD_BYTES
+}
+
 /// Configuration for HTTP transport.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HttpTransportConfig {
     /// Endpoint URL for sending (e.g., "http://loader:8080/ingest"). None = send disabled.
+    /// `user:password@` in it is basic auth, and is never logged.
     #[serde(default)]
     pub endpoint: Option<String>,
+
+    /// Endpoints tried in order after `endpoint`, each with its own `auth` or
+    /// the transport's. Every request starts at `endpoint`.
+    #[serde(default)]
+    pub failover: Vec<HttpEndpoint>,
+
+    /// Credentials for `endpoint`, and for each `failover` endpoint without its own.
+    #[serde(default)]
+    pub auth: HttpAuth,
+
+    /// Headers sent on every request. Values are secrets: never logged.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, crate::sensitive::SensitiveString>,
+
+    /// `User-Agent` header. Unset sends none.
+    #[serde(default)]
+    pub user_agent: Option<String>,
+
+    /// How records share a request body, sent and received. Default `single`,
+    /// one record per request. Any [`crate::framing`] name, an app's own
+    /// included, or `json`, which receives a JSON array or NDJSON and can't
+    /// send. The receive side refuses a body of more than
+    /// [`DEFAULT_MAX_RECORDS`](crate::framing::DecodeLimits::DEFAULT_MAX_RECORDS)
+    /// records with 413, and takes one that does not frame as one record.
+    #[serde(default = "default_framing")]
+    pub framing: crate::framing::FramingConfig,
+
+    /// Request body codec, sent as `Content-Encoding`: `none` (default),
+    /// `gzip` or `zstd`. The receiver must decode it.
+    #[serde(default)]
+    pub compression: Compression,
+
+    /// Statuses that mean the body is stored. Empty, the default, is any 2xx.
+    #[serde(default)]
+    pub success_status: Vec<u16>,
+
+    /// `none` (default), `system` (the machine's proxy) or a proxy URL. See
+    /// [`ProxyConfig`](crate::transport::ProxyConfig).
+    #[serde(default)]
+    pub proxy: crate::transport::ProxyConfig,
+
+    /// Follow same-origin redirects, up to 5. Default off: a 3xx is the
+    /// endpoint's fault and holds the records.
+    #[serde(default)]
+    pub follow_redirects: bool,
+
+    /// Longest `Retry-After` wait taken, in ms. Default 60000. 0 ignores the header.
+    #[serde(default = "default_max_retry_after_ms")]
+    pub max_retry_after_ms: u64,
 
     /// Listen address for receiving (e.g., "0.0.0.0:8080"). None = receive disabled.
     /// Requires the `http-server` feature.
@@ -150,7 +264,8 @@ pub struct HttpTransportConfig {
     #[serde(default = "default_recv_path")]
     pub recv_path: String,
 
-    /// Receive buffer size (bounded channel capacity). Default: 10000.
+    /// Requests queued for `recv` at once, each with all its records
+    /// (bounded channel capacity). Default: 10000.
     #[serde(default = "default_buffer_size")]
     pub recv_buffer_size: usize,
 
@@ -188,18 +303,88 @@ pub struct HttpTransportConfig {
     #[serde(default = "default_max_in_flight_bytes")]
     pub max_in_flight_bytes: usize,
 
-    /// Private-CA PEM path for the send-side HTTPS client (needs the `tls`
-    /// feature). Trusts this CA *in addition to* the OS native roots. None =
-    /// native roots only (reqwest default). Maps to `TlsTrust { native_roots:
-    /// true, extra_roots: [ca] }`.
+    /// Longest a request's body may take to arrive once its headers have, in
+    /// ms (receive side). A slower body fails the request and frees the bytes
+    /// it reserved. Default 30000. `0` sets none.
+    #[serde(default = "default_body_timeout_ms")]
+    pub body_timeout_ms: u64,
+
+    /// Longest a response is held for its records' delivery, in ms, once
+    /// acknowledgements hold it, after which it is answered 503. Default
+    /// 25000. A sender's own timeout must be longer.
+    #[serde(default = "default_max_hold_ms")]
+    pub max_hold_ms: u64,
+
+    /// Body bytes of held responses past which a request is answered 503,
+    /// except while nothing is held. Default 256 MiB.
+    #[serde(default = "default_max_held_bytes")]
+    pub max_held_bytes: u64,
+
+    /// Client TLS for `https://` endpoints, the [`ClientTlsConfig`] every
+    /// transport reads: profile, trust, CA files, client certificate and key
+    /// pins. The endpoint's host is the name checked, so `server_name` is
+    /// refused.
+    ///
+    /// [`ClientTlsConfig`]: crate::tls::ClientTlsConfig
     #[serde(default)]
-    pub tls_ca_path: Option<String>,
+    pub tls: crate::tls::ClientTlsConfig,
+
+    /// Removed: `tls.ca_paths`.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, deserialize_with = "removed_tls_ca_path")]
+    pub tls_ca_path: Removed,
+
+    /// Removed: `tls.trust`.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, deserialize_with = "removed_tls_trust")]
+    pub tls_trust: Removed,
+
+    /// Removed: `tls.client_cert_path`.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "removed_tls_client_cert_path"
+    )]
+    pub tls_client_cert_path: Removed,
+
+    /// Removed: `tls.client_key_path`.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "removed_tls_client_key_path"
+    )]
+    pub tls_client_key_path: Removed,
+
+    /// Removed: `tls.pin_sha256`.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing, deserialize_with = "removed_tls_pin_sha256")]
+    pub tls_pin_sha256: Removed,
+}
+
+crate::tls_config::removed_keys! {
+    removed_tls_ca_path: "tls_ca_path" => "tls.ca_paths";
+    removed_tls_trust: "tls_trust" => "tls.trust";
+    removed_tls_client_cert_path: "tls_client_cert_path" => "tls.client_cert_path";
+    removed_tls_client_key_path: "tls_client_key_path" => "tls.client_key_path";
+    removed_tls_pin_sha256: "tls_pin_sha256" => "tls.pin_sha256";
 }
 
 impl Default for HttpTransportConfig {
     fn default() -> Self {
         Self {
             endpoint: None,
+            failover: Vec::new(),
+            auth: HttpAuth::None,
+            headers: std::collections::BTreeMap::new(),
+            user_agent: None,
+            framing: default_framing(),
+            compression: Compression::NONE,
+            success_status: Vec::new(),
+            proxy: crate::transport::ProxyConfig::None,
+            follow_redirects: false,
+            max_retry_after_ms: default_max_retry_after_ms(),
             listen: None,
             recv_path: default_recv_path(),
             recv_buffer_size: default_buffer_size(),
@@ -209,9 +394,50 @@ impl Default for HttpTransportConfig {
             connect_timeout_ms: default_connect_timeout_ms(),
             send_timeout_ms: default_send_timeout_ms(),
             max_body_bytes: default_max_body_bytes(),
+            body_timeout_ms: default_body_timeout_ms(),
             max_in_flight_bytes: default_max_in_flight_bytes(),
-            tls_ca_path: None,
+            max_hold_ms: default_max_hold_ms(),
+            max_held_bytes: default_max_held_bytes(),
+            tls: crate::tls::ClientTlsConfig::default(),
+            tls_ca_path: Removed,
+            tls_trust: Removed,
+            tls_client_cert_path: Removed,
+            tls_client_key_path: Removed,
+            tls_pin_sha256: Removed,
         }
+    }
+}
+
+/// Written out so `endpoint` shows without its user name and password.
+impl std::fmt::Debug for HttpTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransportConfig")
+            .field("endpoint", &self.endpoint.as_deref().map(send::shown_text))
+            .field("failover", &self.failover)
+            .field("auth", &self.auth)
+            .field("headers", &self.headers)
+            .field("user_agent", &self.user_agent)
+            .field("framing", &self.framing)
+            .field("compression", &self.compression)
+            .field("success_status", &self.success_status)
+            .field("proxy", &self.proxy)
+            .field("follow_redirects", &self.follow_redirects)
+            .field("max_retry_after_ms", &self.max_retry_after_ms)
+            .field("listen", &self.listen)
+            .field("recv_path", &self.recv_path)
+            .field("recv_buffer_size", &self.recv_buffer_size)
+            .field("recv_timeout_ms", &self.recv_timeout_ms)
+            .field("filters_in", &self.filters_in)
+            .field("filters_out", &self.filters_out)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("send_timeout_ms", &self.send_timeout_ms)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("body_timeout_ms", &self.body_timeout_ms)
+            .field("max_in_flight_bytes", &self.max_in_flight_bytes)
+            .field("max_hold_ms", &self.max_hold_ms)
+            .field("max_held_bytes", &self.max_held_bytes)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
     }
 }
 
@@ -224,6 +450,22 @@ impl HttpTransportConfig {
     /// `TransportError::Config` when the section is present but does not parse.
     pub fn from_cascade() -> crate::transport::TransportResult<Self> {
         <Self as super::traits::FromCascade>::from_cascade_key("transport.http")
+    }
+
+    /// The client TLS the `tls` section names.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` for half a client identity, a `server_name`,
+    /// or refused profile settings.
+    fn client_tls(&self) -> TransportResult<crate::tls::ClientTls> {
+        let fail = |e: &dyn std::fmt::Display| TransportError::Config(format!("HTTP client {e}"));
+        if self.tls.server_name.is_some() {
+            return Err(fail(
+                &"TLS: tls.server_name is not taken: the endpoint's host is the name checked",
+            ));
+        }
+        self.tls.client_tls().map_err(|e| fail(&e))
     }
 
     /// Create a send-only config pointing at the given endpoint URL.
@@ -250,19 +492,13 @@ impl HttpTransportConfig {
 /// Supports send (POST to endpoint) and receive (embedded axum server).
 /// The receive side requires the `http-server` feature for axum.
 pub struct HttpTransport {
-    /// Removes this component from the health registry when it drops.
-    #[cfg(feature = "health")]
-    _health_registration: crate::health::HealthRegistration,
-    /// reqwest client for sending (always available when transport-http is enabled).
-    client: reqwest::Client,
-
-    /// Base URL for sending (None = send disabled).
-    endpoint: Option<String>,
+    /// The send side, `None` when no `endpoint` is set.
+    sender: Option<send::Sender>,
 
     /// Receiver channel populated by the embedded HTTP server.
     /// Only available when `http-server` feature is enabled AND `listen` is configured.
     #[cfg(feature = "http-server")]
-    receiver: Option<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Message<HttpToken>>>>,
+    receiver: Option<tokio::sync::Mutex<Inbox>>,
 
     /// Address the embedded server bound, with any port-0 request resolved.
     #[cfg(feature = "http-server")]
@@ -283,15 +519,108 @@ pub struct HttpTransport {
     #[cfg(feature = "http-server")]
     server_task: parking_lot::Mutex<Option<ServerTask>>,
 
-    /// Whether the transport is closed.
-    closed: Arc<AtomicBool>,
+    /// Closed, or refused by the proxy: either fails readiness, and a refusal
+    /// lasts until a send goes through.
+    lifecycle: Lifecycle,
 
     /// Receive timeout in milliseconds (used by receive side).
     #[cfg(feature = "http-server")]
     recv_timeout_ms: u64,
 
+    /// The `acknowledgements` section this transport was built with.
+    acknowledgements: AcknowledgementsConfig,
+
+    /// Responses held until their records are released, `None` when `listen`
+    /// is unset.
+    #[cfg(feature = "http-server")]
+    pending: Option<Arc<PendingRegistry>>,
+
     /// Transport-level message filter engine.
     filter_engine: super::filter::TransportFilterEngine,
+}
+
+/// Builds an [`HttpTransport`] with what [`HttpTransportConfig`] does not
+/// carry: acknowledgements, the pressure governor and a connect resolver.
+///
+/// An app that releases every token it takes, through the `BatchEngine`
+/// pipeline builder or `SourceAck`, builds its receive server armed, so no
+/// POST is answered before its records are delivered:
+///
+/// ```rust,ignore
+/// let transport = HttpTransport::builder(&config)
+///     .acknowledgements(app_config.acknowledgements)
+///     .armed(true)
+///     .resolver(Arc::new(proven_routes))
+///     .start()
+///     .await?;
+/// ```
+#[must_use = "the transport starts only when `start` is awaited"]
+pub struct HttpTransportBuilder<'a> {
+    config: &'a HttpTransportConfig,
+    acknowledgements: AcknowledgementsConfig,
+    armed: bool,
+    #[cfg(feature = "governor")]
+    pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+    resolver: Option<Arc<dyn super::ConnectResolver>>,
+}
+
+impl std::fmt::Debug for HttpTransportBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransportBuilder")
+            .field("config", self.config)
+            .field("acknowledgements", &self.acknowledgements)
+            .field("armed", &self.armed)
+            .field("resolver", &self.resolver.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpTransportBuilder<'_> {
+    /// The `acknowledgements` section. Enabled, the receive server holds each
+    /// response until its records are released, once a caller arms it.
+    /// Disabled, or never set, it answers 200 once they are queued.
+    pub fn acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+        self.acknowledgements = acknowledgements;
+        self
+    }
+
+    /// Arm the receive server before it listens, so the first POST that can
+    /// arrive is held until its records are released.
+    ///
+    /// Set it only when the caller releases every token it takes: a held POST
+    /// nobody releases is answered 503 after `max_hold_ms`. Unarmed (the
+    /// default), POSTs are answered once queued until a caller calls
+    /// [`AckControl::arm`].
+    pub fn armed(mut self, armed: bool) -> Self {
+        self.armed = armed;
+        self
+    }
+
+    /// Answer 503 on the receive side while `pressure` holds (`governor`
+    /// feature), as [`HttpTransport::with_pressure`] does.
+    #[cfg(feature = "governor")]
+    pub fn pressure(mut self, pressure: Arc<crate::governor::UnifiedPressure>) -> Self {
+        self.pressure = Some(pressure);
+        self
+    }
+
+    /// Dial each endpoint where `resolver` says, asked at every connect. The
+    /// send side then keeps no idle connection, so a changed answer takes
+    /// the next request, and a `proxy` other than `none` fails
+    /// [`start`](Self::start). See [`ConnectResolver`](super::ConnectResolver).
+    pub fn resolver(mut self, resolver: Arc<dyn super::ConnectResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Bind the receive server and build the client, as configured.
+    ///
+    /// # Errors
+    ///
+    /// As [`HttpTransport::new`], and a resolver beside a proxy.
+    pub async fn start(self) -> TransportResult<HttpTransport> {
+        HttpTransport::new_inner(self).await
+    }
 }
 
 impl HttpTransport {
@@ -304,13 +633,19 @@ impl HttpTransport {
     ///
     /// Returns error if the listen address is invalid or the server fails to bind.
     pub async fn new(config: &HttpTransportConfig) -> TransportResult<Self> {
-        // Default path: no pressure governor -> byte-identical to before.
-        Self::new_inner(
+        Self::builder(config).start().await
+    }
+
+    /// A builder for the settings `config` does not carry.
+    pub fn builder(config: &HttpTransportConfig) -> HttpTransportBuilder<'_> {
+        HttpTransportBuilder {
             config,
+            acknowledgements: AcknowledgementsConfig::new(false),
+            armed: false,
             #[cfg(feature = "governor")]
-            None,
-        )
-        .await
+            pressure: None,
+            resolver: None,
+        }
     }
 
     /// Create an HTTP transport bound to a pressure governor (`governor`
@@ -331,45 +666,65 @@ impl HttpTransport {
         config: &HttpTransportConfig,
         pressure: Option<Arc<crate::governor::UnifiedPressure>>,
     ) -> TransportResult<Self> {
-        Self::new_inner(config, pressure).await
+        let builder = Self::builder(config);
+        match pressure {
+            Some(pressure) => builder.pressure(pressure),
+            None => builder,
+        }
+        .start()
+        .await
     }
 
-    async fn new_inner(
-        config: &HttpTransportConfig,
-        #[cfg(feature = "governor")] pressure: Option<Arc<crate::governor::UnifiedPressure>>,
-    ) -> TransportResult<Self> {
-        // `mut` is only used on the TLS path. Harmless without the feature.
-        #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+    async fn new_inner(options: HttpTransportBuilder<'_>) -> TransportResult<Self> {
+        let config = options.config;
+        #[cfg(feature = "governor")]
+        let pressure = options.pressure;
         let mut client_builder = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_millis(config.connect_timeout_ms))
             .timeout(std::time::Duration::from_millis(config.send_timeout_ms));
 
-        // Private-CA trust via the unified TLS module (augments native roots).
-        #[cfg(feature = "tls")]
-        if let Some(ref ca) = config.tls_ca_path {
-            let trust = crate::tls::TlsTrust {
-                native_roots: true,
-                webpki_roots: false,
-                extra_roots: vec![ca.into()],
-                extra_intermediates: Vec::new(),
-                exclusive: false,
-            };
-            let tls_cfg =
-                crate::tls::build_client_config(crate::tls::TlsConfigSource::Trust(trust))
-                    .map_err(|e| TransportError::Config(format!("HTTP client TLS: {e}")))?;
-            client_builder = client_builder.use_preconfigured_tls((*tls_cfg).clone());
-        }
-        #[cfg(not(feature = "tls"))]
-        if config.tls_ca_path.is_some() {
-            tracing::warn!(
-                "http transport tls_ca_path is set but the `tls` feature is disabled -- \
-                 ignoring (using reqwest default roots)"
-            );
+        let sender = match config.endpoint.as_deref() {
+            Some(endpoint) => {
+                // A kept connection would outlive a moved answer.
+                if let Some(resolver) = options.resolver {
+                    super::resolver::refuse_proxy(&config.proxy, "HTTP")?;
+                    client_builder = client_builder
+                        .dns_resolver(super::resolver::ReqwestResolver(resolver))
+                        .pool_max_idle_per_host(0);
+                }
+                let tls = config.client_tls()?;
+                let settings = tls
+                    .profile_settings()
+                    .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
+                // Plain endpoints need no root store, which a scratch image may lack.
+                let mut urls = std::iter::once(endpoint)
+                    .chain(config.failover.iter().map(|failover| failover.url.as_str()));
+                if urls.any(crate::tls::is_https) {
+                    let tls_cfg = crate::tls::build_client_tls(&tls)
+                        .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
+                    client_builder = client_builder.use_preconfigured_tls((*tls_cfg).clone());
+                }
+                Some(send::Sender::new(
+                    config,
+                    endpoint,
+                    client_builder,
+                    settings,
+                )?)
+            }
+            None => None,
+        };
+        if sender.is_none() && !config.failover.is_empty() {
+            return Err(TransportError::Config(
+                "HTTP failover endpoints need an endpoint to fail over from".into(),
+            ));
         }
 
-        let client = client_builder
-            .build()
-            .map_err(|e| TransportError::Config(format!("failed to create HTTP client: {e}")))?;
+        #[cfg(feature = "http-server")]
+        let pending = config
+            .listen
+            .as_ref()
+            .map(|_| hold_registry(config, options.acknowledgements, options.armed))
+            .transpose()?;
 
         #[cfg(feature = "http-server")]
         let (receiver, local_addr, in_flight, shutdown_tx, server_handle) = if let Some(listen) =
@@ -379,6 +734,17 @@ impl HttpTransport {
                 .parse()
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
             let in_flight = Arc::new(in_flight_budget(config)?);
+            let split = split::BodySplit::new(&config.framing)?;
+
+            // Held bytes near the ceiling hold the same latch the governor's
+            // other sources do. Nothing is held while unarmed or disabled.
+            #[cfg(feature = "governor")]
+            if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
+                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                    pending.held_bytes(),
+                    pending.max_held_bytes(),
+                )));
+            }
 
             let (tx, rx) = tokio::sync::mpsc::channel(config.recv_buffer_size);
             let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
@@ -392,10 +758,14 @@ impl HttpTransport {
                     sequence,
                     in_flight: Arc::clone(&in_flight),
                     max_body_bytes: config.max_body_bytes,
+                    split,
+                    decoders: Arc::new(BodyDecoders::new()?),
+                    pending: pending.clone(),
                     #[cfg(feature = "governor")]
                     pressure: pressure.clone(),
                 },
                 &recv_path,
+                config.body_timeout_ms,
             );
 
             let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
@@ -417,7 +787,10 @@ impl HttpTransport {
             });
 
             (
-                Some(tokio::sync::Mutex::new(rx)),
+                Some(tokio::sync::Mutex::new(Inbox {
+                    queue: rx,
+                    partial: None,
+                })),
                 Some(bound),
                 Some(in_flight),
                 Some(sd_tx),
@@ -432,10 +805,12 @@ impl HttpTransport {
         // signature stays uniform without an unused-variable warning.
         #[cfg(all(feature = "governor", not(feature = "http-server")))]
         let _ = pressure;
+        #[cfg(not(feature = "http-server"))]
+        let _ = options.armed;
 
         #[cfg(feature = "logger")]
         tracing::info!(
-            endpoint = ?config.endpoint,
+            send = sender.is_some(),
             listen = ?config.listen,
             "HTTP transport opened"
         );
@@ -448,25 +823,10 @@ impl HttpTransport {
             &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
         )?;
 
-        let closed = Arc::new(AtomicBool::new(false));
-
-        #[cfg(feature = "health")]
-        let health_registration = {
-            let h = Arc::clone(&closed);
-            crate::health::HealthRegistry::register_scoped("transport:http", move || {
-                if h.load(Ordering::Relaxed) {
-                    crate::health::HealthStatus::Unhealthy
-                } else {
-                    crate::health::HealthStatus::Healthy
-                }
-            })
-        };
+        let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
 
         Ok(Self {
-            #[cfg(feature = "health")]
-            _health_registration: health_registration,
-            client,
-            endpoint: config.endpoint.clone(),
+            sender,
             #[cfg(feature = "http-server")]
             receiver,
             #[cfg(feature = "http-server")]
@@ -477,11 +837,30 @@ impl HttpTransport {
             shutdown_tx: parking_lot::Mutex::new(shutdown_tx),
             #[cfg(feature = "http-server")]
             server_task: parking_lot::Mutex::new(server_handle),
-            closed,
+            lifecycle: Lifecycle::new::<Self>(move || !refusals.is_refused()),
             #[cfg(feature = "http-server")]
             recv_timeout_ms: config.recv_timeout_ms,
+            acknowledgements: options.acknowledgements,
+            #[cfg(feature = "http-server")]
+            pending,
             filter_engine,
         })
+    }
+
+    /// Set the `acknowledgements` config. Unset it is off, unlike Kafka and
+    /// gRPC, and the receive server answers 200 once a body is queued, armed
+    /// or not.
+    ///
+    /// `AnyReceiver::from_config` reads it from `<key>.http.acknowledgements`,
+    /// and a section present with no `enabled` key turns it on.
+    #[must_use]
+    pub fn with_acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+        self.acknowledgements = acknowledgements;
+        #[cfg(feature = "http-server")]
+        if let Some(pending) = &self.pending {
+            pending.set_enabled(acknowledgements.enabled);
+        }
+        self
     }
 
     /// Address the embedded receive server is listening on, or `None` when
@@ -516,6 +895,30 @@ impl HttpTransport {
     }
 }
 
+/// The registry the receive server holds responses in, refusing a
+/// `max_hold_ms` of 0, which would answer every held request 503.
+#[cfg(feature = "http-server")]
+fn hold_registry(
+    config: &HttpTransportConfig,
+    acknowledgements: AcknowledgementsConfig,
+    armed: bool,
+) -> TransportResult<Arc<PendingRegistry>> {
+    if config.max_hold_ms == 0 {
+        return Err(TransportError::Config(
+            "max_hold_ms is 0, which answers every held request 503".into(),
+        ));
+    }
+    Ok(Arc::new(PendingRegistry::new(HoldSettings {
+        enabled: acknowledgements.enabled,
+        armed,
+        max_held_bytes: config.max_held_bytes,
+        max_hold: std::time::Duration::from_millis(config.max_hold_ms),
+        label: "http",
+        #[cfg(feature = "memory")]
+        guard: None,
+    })))
+}
+
 /// The receive side's body-byte budget, refusing a `max_in_flight_bytes` that
 /// could never admit a `max_body_bytes` request.
 #[cfg(feature = "http-server")]
@@ -546,26 +949,59 @@ fn in_flight_budget(config: &HttpTransportConfig) -> TransportResult<tokio::sync
 
 /// Build the axum router for the receive side.
 #[cfg(feature = "http-server")]
-fn build_receiver_router(state: ReceiverState, recv_path: &str) -> axum::Router {
+fn build_receiver_router(
+    state: ReceiverState,
+    recv_path: &str,
+    body_timeout_ms: u64,
+) -> axum::Router {
     use axum::routing::post;
 
     let max_body_bytes = state.max_body_bytes;
-    axum::Router::new()
+    let router = axum::Router::new()
         .route(recv_path, post(ingest_handler))
         // Reject oversized bodies with 413 before the handler buffers them.
-        .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes))
-        .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes));
+    // Bounds the body read alone, so a held answer can still wait max_hold_ms.
+    let router = if body_timeout_ms > 0 {
+        router.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+            std::time::Duration::from_millis(body_timeout_ms),
+        ))
+    } else {
+        router
+    };
+    router.with_state(state)
+}
+
+/// The receive queue, and the rest of the request `recv` last took part of.
+#[cfg(feature = "http-server")]
+struct Inbox {
+    queue: tokio::sync::mpsc::Receiver<Queued>,
+    partial: Option<Queued>,
+}
+
+/// One request's records, queued as one so a body is taken whole or not at all.
+#[cfg(feature = "http-server")]
+struct Queued {
+    messages: std::vec::IntoIter<Message<HttpToken>>,
+    /// In-flight bytes the request holds, returned as `recv` takes its last record.
+    held: usize,
 }
 
 /// Shared state for the receive handler.
 #[cfg(feature = "http-server")]
 #[derive(Clone)]
 struct ReceiverState {
-    sender: tokio::sync::mpsc::Sender<Message<HttpToken>>,
+    sender: tokio::sync::mpsc::Sender<Queued>,
     sequence: Arc<AtomicU64>,
     /// Body bytes read or queued, see [`HttpTransportConfig::max_in_flight_bytes`].
     in_flight: Arc<tokio::sync::Semaphore>,
     max_body_bytes: usize,
+    /// How a body splits into records, from `framing`.
+    split: split::BodySplit,
+    /// Decoding contexts for a compressed request body, kept between requests.
+    decoders: Arc<BodyDecoders>,
+    /// Responses held until their records are released.
+    pending: Option<Arc<PendingRegistry>>,
     /// Optional pressure governor (`governor` feature). `None` by default
     /// -> the handler never consults it. When `Some`, the handler rejects with
     /// 503 while `UnifiedPressure::should_hold` holds -- pressure-driven
@@ -574,12 +1010,86 @@ struct ReceiverState {
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
 }
 
-/// POST handler that accepts raw bytes and queues them into the mpsc channel.
+/// One decoder pool per `Content-Encoding` the receive side reads.
+#[cfg(feature = "http-server")]
+struct BodyDecoders {
+    gzip: crate::compression::CompressorPool,
+    zstd: crate::compression::CompressorPool,
+}
+
+#[cfg(feature = "http-server")]
+impl BodyDecoders {
+    fn new() -> TransportResult<Self> {
+        let pool = |codec| {
+            crate::compression::CompressorPool::new(Compression::new(codec))
+                .map_err(|e| TransportError::Config(e.to_string()))
+        };
+        Ok(Self {
+            gzip: pool(Codec::Gzip)?,
+            zstd: pool(Codec::Zstd)?,
+        })
+    }
+
+    fn get(&self, codec: Codec) -> Option<&crate::compression::CompressorPool> {
+        match codec {
+            Codec::Gzip => Some(&self.gzip),
+            Codec::Zstd => Some(&self.zstd),
+            _ => None,
+        }
+    }
+}
+
+/// The codec a request's `Content-Encoding` names: none when absent or
+/// `identity`, gzip or zstd. Anything else, a list of codings included, is
+/// `None`, answered 415.
+#[cfg(feature = "http-server")]
+fn body_codec(headers: &axum::http::HeaderMap) -> Option<Codec> {
+    let mut values = headers.get_all(axum::http::header::CONTENT_ENCODING).iter();
+    let Some(value) = values.next() else {
+        return Some(Codec::None);
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    match value.to_str().ok()?.trim().to_ascii_lowercase().as_str() {
+        "" | "identity" => Some(Codec::None),
+        "gzip" | "x-gzip" => Some(Codec::Gzip),
+        "zstd" => Some(Codec::Zstd),
+        _ => None,
+    }
+}
+
+/// `body` decoded, held to `limit` bytes, on the blocking pool.
+#[cfg(feature = "http-server")]
+async fn decode_body(
+    decoders: Arc<BodyDecoders>,
+    codec: Codec,
+    body: bytes::Bytes,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let pool = decoders
+            .get(codec)
+            .ok_or_else(|| std::io::Error::other(format!("no decoder for {codec}")))?;
+        let mut decoded = Vec::new();
+        pool.decompress_into(&body, &mut decoded, limit)?;
+        Ok(decoded)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// POST handler that accepts raw bytes and queues their records into the mpsc channel.
+///
+/// A `Content-Encoding` of gzip or zstd is decoded first, to at most
+/// `max_body_bytes`, and the decoded bytes are what the in-flight budget
+/// counts. Any other coding is a 415, answered before the body is read.
 ///
 /// The pressure check and the byte reservation come before the body is read,
 /// so a held governor or a spent budget costs no body buffer. Answers 200 once
-/// the record is queued. A full queue, a held inbound gate, a spent byte budget
-/// and a closed receiver answer 503, which a sender retries.
+/// the records are queued, or, held, once they are released. A full queue, a
+/// held inbound gate, a spent byte budget, a full held-byte ceiling and a
+/// closed receiver answer 503, which a sender retries.
 #[cfg(feature = "http-server")]
 async fn ingest_handler(
     axum::extract::State(state): axum::extract::State<ReceiverState>,
@@ -598,8 +1108,13 @@ async fn ingest_handler(
         #[cfg(feature = "metrics")]
         metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "pressure")
             .increment(1);
+        note_refusal(&state, "pressure");
         return shed_503();
     }
+
+    let Some(codec) = body_codec(request.headers()) else {
+        return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    };
 
     let declared = request
         .headers()
@@ -615,14 +1130,8 @@ async fn ingest_handler(
     }
     // A body with no Content-Length can run to max_body_bytes.
     let reserved = declared.unwrap_or(state.max_body_bytes);
-    let Some(mut permit) = u32::try_from(reserved)
-        .ok()
-        .and_then(|n| Arc::clone(&state.in_flight).try_acquire_many_owned(n).ok())
-    else {
-        #[cfg(feature = "metrics")]
-        metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "in_flight_bytes")
-            .increment(1);
-        return shed_503();
+    let Some(mut permit) = reserve(&state.in_flight, reserved) else {
+        return budget_spent();
     };
 
     // Extract W3C traceparent from incoming HTTP headers for distributed tracing
@@ -647,50 +1156,235 @@ async fn ingest_handler(
     // Keep exactly the bytes read. A short body returns the rest of its reservation.
     drop(permit.split(permit.num_permits().saturating_sub(body.len())));
 
-    let seq = state.sequence.fetch_add(1, Ordering::Relaxed);
-    let format = PayloadFormat::detect(&body);
-    let timestamp_ms = chrono::Utc::now().timestamp_millis();
-
-    // Capture wire size before `body` moves into the message.
-    #[cfg(feature = "metrics")]
-    let body_len = body.len();
-
-    // `body` is `axum::body::Bytes` (= `bytes::Bytes`) -- move it directly,
-    // no copy needed.
-    let msg = Message {
-        key: None,
-        payload: body,
-        token: HttpToken::with_source(seq, addr.to_string()),
-        timestamp_ms: Some(timestamp_ms),
-        format,
-        headers: Vec::new(),
+    let body = if codec == Codec::None {
+        body
+    } else {
+        // Decoding holds the body and up to `max_body_bytes` decoded at once.
+        let Some(decoding) = reserve(&state.in_flight, state.max_body_bytes) else {
+            return budget_spent();
+        };
+        permit.merge(decoding);
+        let decoded = match decode_body(
+            Arc::clone(&state.decoders),
+            codec,
+            body,
+            state.max_body_bytes,
+        )
+        .await
+        {
+            Ok(decoded) => decoded,
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+            Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+        };
+        if decoded.is_empty() {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
+        // The compressed body is gone: keep exactly the decoded bytes.
+        drop(permit.split(permit.num_permits().saturating_sub(decoded.len())));
+        bytes::Bytes::from(decoded)
     };
 
-    match state.sender.try_send(msg) {
-        Ok(()) => {
-            // The queued record holds its bytes until `recv` hands it over.
-            permit.forget();
-            #[cfg(feature = "metrics")]
-            {
-                metrics::counter!("transport_received_bytes_total", "transport" => "http")
-                    .increment(body_len as u64);
-                metrics::counter!("transport_received_events_total", "transport" => "http")
-                    .increment(1);
-            }
-            axum::http::StatusCode::OK.into_response()
-        }
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-            #[cfg(feature = "metrics")]
-            metrics::counter!("transport_backpressured_total", "transport" => "http").increment(1);
-            shed_503()
-        }
-        // A closed receiver is shutting down: 503 so the sender retries, not drops.
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            #[cfg(feature = "metrics")]
-            metrics::counter!("transport_refused_total", "transport" => "http").increment(1);
+    let body_len = body.len();
+    let parts = split_body(state.split.clone(), body).await;
+    match queue(&state, permit, parts, body_len, addr) {
+        Ok(None) => axum::http::StatusCode::OK.into_response(),
+        Ok(Some(held)) => held_answer(held.outcome().await),
+        Err(refused) => refused,
+    }
+}
+
+/// Answer a held request from its outcome: 200 once every record was
+/// delivered, dropped by policy or dead-lettered, 503 otherwise.
+#[cfg(feature = "http-server")]
+fn held_answer(outcome: Outcome) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    match outcome {
+        Outcome::Released(
+            DeliveryStatus::Delivered | DeliveryStatus::Dropped | DeliveryStatus::Rejected,
+        ) => axum::http::StatusCode::OK.into_response(),
+        Outcome::Released(DeliveryStatus::Errored) | Outcome::Expired | Outcome::Shutdown => {
             shed_503()
         }
     }
+}
+
+/// Count a request refused before it was held, while responses are held.
+#[cfg(feature = "http-server")]
+fn note_refusal(state: &ReceiverState, reason: &'static str) {
+    if let Some(pending) = state.pending.as_ref().filter(|p| p.holding()) {
+        pending.count_refused(reason);
+    }
+}
+
+/// Take the sequence range for a request of `len` records carrying `bytes`
+/// and, while responses are held, reserve its bytes and hold it.
+#[cfg(feature = "http-server")]
+fn admit(
+    state: &ReceiverState,
+    len: u64,
+    bytes: u64,
+) -> Result<(u64, Option<Held>), axum::response::Response> {
+    let Some(pending) = state.pending.as_ref().filter(|p| p.holding()) else {
+        return Ok((state.sequence.fetch_add(len, Ordering::Relaxed), None));
+    };
+    let Some(reservation) = pending.reserve(bytes) else {
+        pending.count_refused("ceiling");
+        #[cfg(feature = "metrics")]
+        metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "ceiling")
+            .increment(1);
+        return Err(shed_503());
+    };
+    let base = state.sequence.fetch_add(len, Ordering::Relaxed);
+    let held = reservation.hold(base, len, pending.budget(None), DeliveryStatus::Delivered);
+    Ok((base, Some(held)))
+}
+
+/// A body split into its records, each a slice of the body.
+#[cfg(feature = "http-server")]
+enum Split {
+    /// One record, the whole body.
+    Whole(bytes::Bytes),
+    /// Each record, in order.
+    Each(Vec<bytes::Bytes>),
+    /// More records than the cap.
+    TooMany(usize),
+}
+
+/// Bodies this size or larger are split on the blocking pool, where a depth
+/// scan and parse of the whole body can't hold a runtime worker.
+#[cfg(feature = "http-server")]
+const SPLIT_OFF_WORKER_BYTES: usize = 64 * 1024;
+
+/// `body` split by `split`, on the blocking pool for a large body.
+#[cfg(feature = "http-server")]
+async fn split_body(split: split::BodySplit, body: bytes::Bytes) -> Split {
+    let len = body.len();
+    let run = move || match split.parts(&body) {
+        split::BodyParts::Whole => Split::Whole(body.clone()),
+        split::BodyParts::Each(records) => Split::Each(
+            records
+                .iter()
+                .map(|record| split::slice_of(&body, record))
+                .collect(),
+        ),
+        split::BodyParts::TooMany(max) => Split::TooMany(max),
+    };
+    if len < SPLIT_OFF_WORKER_BYTES {
+        return run();
+    }
+    tokio::task::spawn_blocking(run)
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+/// Split the records of `parts` into messages and queue them together.
+/// `permit` holds the body's bytes of the in-flight budget.
+///
+/// `Ok(None)` is answered 200 now, and `Ok(Some(held))` once its records are
+/// released. A body over the record cap is 413, naming the cap, and nothing
+/// of it is queued, so its sender can retry it smaller.
+#[cfg(feature = "http-server")]
+fn queue(
+    state: &ReceiverState,
+    mut permit: tokio::sync::OwnedSemaphorePermit,
+    parts: Split,
+    body_len: usize,
+    addr: std::net::SocketAddr,
+) -> Result<Option<Held>, axum::response::Response> {
+    use axum::response::IntoResponse as _;
+
+    let source = addr.to_string();
+    let timestamp_ms = Some(crate::clock::epoch_millis());
+    let message = |payload: bytes::Bytes, seq: u64| Message {
+        key: None,
+        format: PayloadFormat::detect(&payload),
+        payload,
+        token: HttpToken::with_source(seq, source.clone()),
+        timestamp_ms,
+        headers: Vec::new(),
+    };
+    let (messages, held): (Vec<Message<HttpToken>>, _) = match parts {
+        Split::Whole(body) => {
+            let (seq, held) = admit(state, 1, body_len as u64)?;
+            (vec![message(body, seq)], held)
+        }
+        // An empty array: nothing to queue, and its bytes return as the permit drops.
+        Split::Each(records) if records.is_empty() => return Ok(None),
+        Split::Each(records) => {
+            // Each record's message and source address are memory the body's bytes do not count.
+            let overhead = records
+                .len()
+                .saturating_mul(size_of::<Message<HttpToken>>() + source.len());
+            let Some(more) = reserve(&state.in_flight, overhead) else {
+                return Err(budget_spent());
+            };
+            permit.merge(more);
+            // One contiguous sequence range per request, so a held request is
+            // found from any of its tokens.
+            let (first, held) = admit(state, records.len() as u64, body_len as u64)?;
+            let messages = records
+                .into_iter()
+                .zip(first..)
+                .map(|(record, seq)| message(record, seq))
+                .collect();
+            (messages, held)
+        }
+        Split::TooMany(max) => {
+            let answer = format!("the body holds more than {max} records: send fewer per request");
+            return Err((axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response());
+        }
+    };
+
+    let records = messages.len();
+    let queued = Queued {
+        messages: messages.into_iter(),
+        held: permit.num_permits(),
+    };
+    // A held request dropped unqueued on a refusal below releases its records Errored.
+    match state.sender.try_send(queued) {
+        Ok(()) => {
+            // The queued records hold their bytes until `recv` takes the last of them.
+            permit.forget();
+            HttpTransport::count_received(records as u64, body_len as u64);
+            Ok(held.map(|mut held| {
+                held.queued();
+                held
+            }))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            HttpTransport::count_backpressured();
+            note_refusal(state, "full");
+            Err(shed_503())
+        }
+        // A closed receiver is shutting down: 503 so the sender retries, not drops.
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            HttpTransport::count_refused();
+            note_refusal(state, "closed");
+            Err(shed_503())
+        }
+    }
+}
+
+/// `bytes` more of the in-flight budget, or `None` when they do not fit.
+#[cfg(feature = "http-server")]
+fn reserve(
+    in_flight: &Arc<tokio::sync::Semaphore>,
+    bytes: usize,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    u32::try_from(bytes)
+        .ok()
+        .and_then(|n| Arc::clone(in_flight).try_acquire_many_owned(n).ok())
+}
+
+/// The 503 for a spent in-flight budget, counted.
+#[cfg(feature = "http-server")]
+fn budget_spent() -> axum::response::Response {
+    #[cfg(feature = "metrics")]
+    metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "in_flight_bytes")
+        .increment(1);
+    shed_503()
 }
 
 /// 503 shed response with a `Retry-After: 1` hint, so a well-behaved sender
@@ -709,19 +1403,20 @@ impl TransportBase for HttpTransport {
     /// Stop sending and receiving, keeping every record already acknowledged.
     ///
     /// A POST that arrives from here on is answered 503, which a sender
-    /// retries. Records the server already answered 200 for stay queued: call
+    /// retries. Records already queued stay queued: call
     /// [`recv`](TransportReceiver::recv) until it returns
-    /// [`TransportError::Closed`] or they are lost. Open connections finish
-    /// their in-flight requests on their own, and the listener is free when this
-    /// returns. Waits for a `recv` in progress (at most `recv_timeout_ms`).
-    /// Idempotent.
+    /// [`TransportError::Closed`] or they are lost. Held responses are
+    /// answered as their records are released, or 503 at `max_hold_ms`. Open
+    /// connections finish their in-flight requests on their own, and the
+    /// listener is free when this returns. Waits for a `recv` in progress (at
+    /// most `recv_timeout_ms`). Idempotent.
     async fn close(&self) -> TransportResult<()> {
-        self.closed.store(true, Ordering::Relaxed);
+        self.lifecycle.close();
 
         #[cfg(feature = "http-server")]
         {
             if let Some(receiver) = &self.receiver {
-                receiver.lock().await.close();
+                receiver.lock().await.queue.close();
             }
             self.stop_server().await;
         }
@@ -729,47 +1424,60 @@ impl TransportBase for HttpTransport {
     }
 
     fn is_healthy(&self) -> bool {
-        !self.closed.load(Ordering::Relaxed)
+        self.lifecycle.is_healthy()
     }
 
     fn name(&self) -> &'static str {
-        "http"
+        Self::TRANSPORT
+    }
+
+    fn delivery_guarantee(&self) -> super::DeliveryGuarantee {
+        super::DeliveryGuarantee::Acknowledged
     }
 }
 
-/// What a failure status says about the send.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatusClass {
-    /// The endpoint, or the gateway in front of it, is busy or failing: retry.
-    Unavailable,
-    /// The credential or the endpoint is wrong, which says nothing about this
-    /// record: keep it until the sink is fixed.
-    Misconfigured,
-    /// The body is over the endpoint's limit: it can never be accepted.
-    TooLarge,
-    /// The endpoint refused this record as malformed: it can never be accepted.
-    Refused,
+impl HttpTransport {
+    /// Send `records`, the block answering by `deadline` when there is one,
+    /// and each body by `send_timeout_ms` when there is not.
+    async fn send_block(
+        &self,
+        records: impl Iterator<Item = (&str, &bytes::Bytes)>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> SendResult {
+        if self.lifecycle.is_closed() {
+            return SendResult::Fatal(TransportError::Closed);
+        }
+        let (kept, handled) = self.filter_engine.partition_outbound(
+            records.map(|(destination, payload)| (destination, payload.as_ref())),
+            |(_, payload)| payload,
+        );
+        if kept.is_empty() {
+            return handled;
+        }
+        let Some(sender) = &self.sender else {
+            return SendResult::Fatal(TransportError::Config(
+                "no endpoint configured for sending".into(),
+            ));
+        };
+        let sent = match deadline {
+            None => sender.send(&kept, None).await,
+            Some(deadline) => tokio::time::timeout_at(deadline, sender.send(&kept, Some(deadline)))
+                .await
+                .unwrap_or_else(|_elapsed| {
+                    tracing::warn!(
+                        records = kept.len(),
+                        "HTTP send deadline elapsed; the records may have arrived and are \
+                             sent again"
+                    );
+                    SendResult::Backpressured
+                }),
+        };
+        if sent.is_ok() { handled } else { sent }
+    }
 }
 
-/// Classify a non-2xx response. Every 5xx is retried, and only a 4xx that is
-/// the payload's fault marks the record undeliverable.
-fn classify_status(status: reqwest::StatusCode) -> StatusClass {
-    use reqwest::StatusCode as S;
-    match status {
-        S::REQUEST_TIMEOUT | S::TOO_MANY_REQUESTS => StatusClass::Unavailable,
-        s if s.is_server_error() => StatusClass::Unavailable,
-        S::PAYLOAD_TOO_LARGE => StatusClass::TooLarge,
-        S::UNAUTHORIZED
-        | S::FORBIDDEN
-        | S::NOT_FOUND
-        | S::METHOD_NOT_ALLOWED
-        | S::PROXY_AUTHENTICATION_REQUIRED
-        | S::GONE
-        | S::MISDIRECTED_REQUEST => StatusClass::Misconfigured,
-        s if s.is_client_error() => StatusClass::Refused,
-        // 1xx and an unfollowed 3xx: the endpoint is not one that takes a POST.
-        _ => StatusClass::Misconfigured,
-    }
+impl Meter for HttpTransport {
+    const TRANSPORT: &'static str = "http";
 }
 
 impl TransportSender for HttpTransport {
@@ -784,115 +1492,31 @@ impl TransportSender for HttpTransport {
     }
 
     async fn send(&self, destination: &str, payload: bytes::Bytes) -> SendResult {
-        if self.closed.load(Ordering::Relaxed) {
-            return SendResult::Fatal(TransportError::Closed);
-        }
-
-        // Outbound filter check
-        if self.filter_engine.has_outbound_filters() {
-            match self.filter_engine.apply_outbound(&payload) {
-                super::filter::FilterDisposition::Pass => {}
-                super::filter::FilterDisposition::Drop => return SendResult::Ok,
-                super::filter::FilterDisposition::Dlq => return SendResult::FilteredDlq,
-            }
-        }
-
-        let Some(base_url) = &self.endpoint else {
-            return SendResult::Fatal(TransportError::Config(
-                "no endpoint configured for sending".into(),
-            ));
-        };
-
-        // Build URL: {base_url}/{destination} when non-empty, otherwise just {base_url}
-        let url = if destination.is_empty() {
-            base_url.clone()
-        } else {
-            let base = base_url.trim_end_matches('/');
-            let suffix = destination.trim_start_matches('/');
-            format!("{base}/{suffix}")
-        };
-
-        #[cfg(feature = "metrics")]
-        let start = std::time::Instant::now();
-
-        // Build request with optional W3C traceparent header for distributed tracing
-        let request_builder = self
-            .client
-            .post(&url)
-            .header("content-type", "application/octet-stream");
-
-        #[cfg(feature = "transport-trace")]
-        let request_builder = if let Some(tp) = super::propagation::current_traceparent() {
-            request_builder.header(super::propagation::TRACEPARENT_HEADER, tp)
-        } else {
-            request_builder
-        };
-
-        // Wire size, taken before `payload` moves into the request body.
-        let payload_len = payload.len();
-        let result = match request_builder.body(payload).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                #[cfg(feature = "logger")]
-                tracing::debug!(url = %url, bytes = payload_len, "HTTP transport: POST sent");
-
-                #[cfg(feature = "metrics")]
-                {
-                    metrics::counter!("transport_sent_total", "transport" => "http").increment(1);
-                    metrics::counter!("transport_sent_bytes_total", "transport" => "http")
-                        .increment(payload_len as u64);
-                }
-                SendResult::Ok
-            }
-            Ok(resp) if classify_status(resp.status()) == StatusClass::Unavailable => {
-                #[cfg(feature = "logger")]
-                tracing::warn!(status = %resp.status(), url = %url, "HTTP transport: backpressure");
-
-                #[cfg(feature = "metrics")]
-                metrics::counter!("transport_backpressured_total", "transport" => "http")
-                    .increment(1);
-                SendResult::Backpressured
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                #[cfg(feature = "logger")]
-                tracing::warn!(status = %status, url = %url, "HTTP transport: send error");
-
-                #[cfg(feature = "metrics")]
-                metrics::counter!("transport_send_errors_total", "transport" => "http")
-                    .increment(1);
-                let detail = format!("HTTP {status} from {url}");
-                SendResult::Fatal(match classify_status(status) {
-                    StatusClass::Misconfigured => TransportError::Config(detail),
-                    StatusClass::TooLarge => TransportError::MessageTooLarge {
-                        bytes: payload_len,
-                        detail,
-                    },
-                    StatusClass::Refused | StatusClass::Unavailable => TransportError::Send(detail),
-                })
-            }
-            Err(e) => {
-                #[cfg(feature = "logger")]
-                tracing::warn!(error = %e, url = %url, "HTTP transport: request failed");
-
-                #[cfg(feature = "metrics")]
-                metrics::counter!("transport_send_errors_total", "transport" => "http")
-                    .increment(1);
-                // Only a request that could never be built or followed is permanent.
-                // Refused, reset and timed-out connections clear when the endpoint returns.
-                if e.is_builder() || e.is_redirect() {
-                    SendResult::Fatal(TransportError::Send(format!("HTTP request failed: {e}")))
-                } else {
-                    SendResult::Backpressured
-                }
-            }
-        };
-
-        #[cfg(feature = "metrics")]
-        metrics::histogram!("transport_send_duration_seconds", "transport" => "http")
-            .record(start.elapsed().as_secs_f64());
-
-        result
+        self.send_block(std::iter::once((destination, &payload)), None)
+            .await
     }
+
+    /// One body per run of records with the same key, each by `send_timeout_ms`.
+    async fn send_batch(&self, records: &[super::work_batch::Record]) -> SendResult {
+        self.send_block(keyed(records), None).await
+    }
+
+    /// One body per run of records with the same key. Each request's timeout
+    /// is its share of the time left, so failover endpoints all get a turn.
+    async fn send_batch_by(
+        &self,
+        records: &[super::work_batch::Record],
+        deadline: tokio::time::Instant,
+    ) -> SendResult {
+        self.send_block(keyed(records), Some(deadline)).await
+    }
+}
+
+/// Each record's destination, its key or none, beside its payload.
+fn keyed(records: &[super::work_batch::Record]) -> impl Iterator<Item = (&str, &bytes::Bytes)> {
+    records
+        .iter()
+        .map(|r| (r.key.as_deref().unwrap_or(""), &r.payload))
 }
 
 impl TransportReceiver for HttpTransport {
@@ -908,7 +1532,7 @@ impl TransportReceiver for HttpTransport {
             use tokio::sync::mpsc::error::TryRecvError;
 
             let Some(receiver) = &self.receiver else {
-                if self.closed.load(Ordering::Relaxed) {
+                if self.lifecycle.is_closed() {
                     return Err(TransportError::Closed);
                 }
                 return Err(TransportError::Config(
@@ -916,36 +1540,41 @@ impl TransportReceiver for HttpTransport {
                 ));
             };
 
-            let mut rx = receiver.lock().await;
+            let mut inbox = receiver.lock().await;
+            let inbox = &mut *inbox;
             let mut messages = Vec::with_capacity(max.min(100));
 
-            for _ in 0..max {
-                // The first record waits up to recv_timeout_ms. The rest only take
-                // what is already queued.
-                let msg = if self.recv_timeout_ms == 0 || !messages.is_empty() {
-                    match rx.try_recv() {
-                        Ok(msg) => msg,
-                        Err(TryRecvError::Disconnected) if messages.is_empty() => {
-                            return Err(TransportError::Closed);
+            while messages.len() < max {
+                let mut queued = match inbox.partial.take() {
+                    Some(queued) => queued,
+                    // The first record waits up to recv_timeout_ms. The rest only
+                    // take what is already queued.
+                    None if self.recv_timeout_ms == 0 || !messages.is_empty() => {
+                        match inbox.queue.try_recv() {
+                            Ok(queued) => queued,
+                            Err(TryRecvError::Disconnected) if messages.is_empty() => {
+                                return Err(TransportError::Closed);
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                         }
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                     }
-                } else {
-                    match tokio::time::timeout(
+                    None => match tokio::time::timeout(
                         std::time::Duration::from_millis(self.recv_timeout_ms),
-                        rx.recv(),
+                        inbox.queue.recv(),
                     )
                     .await
                     {
-                        Ok(Some(msg)) => msg,
+                        Ok(Some(queued)) => queued,
                         Ok(None) => return Err(TransportError::Closed),
                         Err(_elapsed) => break,
-                    }
+                    },
                 };
-                if let Some(in_flight) = &self.in_flight {
-                    in_flight.add_permits(msg.payload.len());
+                messages.extend(queued.messages.by_ref().take(max - messages.len()));
+                if !queued.messages.as_slice().is_empty() {
+                    inbox.partial = Some(queued);
+                } else if let Some(in_flight) = &self.in_flight {
+                    in_flight.add_permits(queued.held);
                 }
-                messages.push(msg);
             }
 
             // Apply inbound filters via the shared partition helper. DLQ
@@ -976,7 +1605,7 @@ impl TransportReceiver for HttpTransport {
         #[cfg(not(feature = "http-server"))]
         {
             let _ = max;
-            if self.closed.load(Ordering::Relaxed) {
+            if self.lifecycle.is_closed() {
                 return Err(TransportError::Closed);
             }
             Err(TransportError::Config(
@@ -986,8 +1615,46 @@ impl TransportReceiver for HttpTransport {
     }
 
     async fn commit(&self, _tokens: &[Self::Token]) -> TransportResult<()> {
-        // HTTP is fire-and-forget -- commit is a no-op.
+        // The response is the acknowledgement, so there is nothing to commit.
         Ok(())
+    }
+
+    /// The held-response controls of the receive server. `None` when
+    /// `listen` is unset.
+    #[cfg(feature = "http-server")]
+    fn ack_control(&self) -> Option<&dyn AckControl> {
+        self.pending.as_deref().map(|p| p as &dyn AckControl)
+    }
+
+    /// Answer the held requests whose last records these are: 200 for
+    /// `Delivered`, `Dropped` and `Rejected`, 503 for `Errored`, which the
+    /// sender retries. Tokens of requests answered at enqueue, or released
+    /// already, are ignored.
+    #[cfg(feature = "http-server")]
+    async fn release(
+        &self,
+        tokens: &[Self::Token],
+        outcome: DeliveryStatus,
+    ) -> TransportResult<()> {
+        if let Some(pending) = &self.pending {
+            pending.release(tokens.iter().map(|t| t.seq), outcome);
+        }
+        Ok(())
+    }
+
+    /// The earliest instant by which a held request among `tokens` must be
+    /// answered: `max_hold_ms` from admission.
+    #[cfg(feature = "http-server")]
+    fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<tokio::time::Instant> {
+        self.pending
+            .as_ref()?
+            .deadline(tokens.iter().map(|t| t.seq))
+    }
+}
+
+impl AcknowledgingReceiver for HttpTransport {
+    fn acknowledgements(&self) -> AcknowledgementsConfig {
+        self.acknowledgements
     }
 }
 
@@ -998,6 +1665,11 @@ impl Drop for HttpTransport {
         if let Some(task) = self.server_task.get_mut().take() {
             task.abort();
         }
+        // Nothing can release a held record once the transport is gone.
+        #[cfg(feature = "http-server")]
+        if let Some(pending) = &self.pending {
+            pending.shutdown();
+        }
     }
 }
 
@@ -1006,6 +1678,8 @@ impl super::traits::FromCascade for HttpTransportConfig {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "http-server")]
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn http_token_display() {
@@ -1037,6 +1711,249 @@ mod tests {
             Some("http://localhost:8080/ingest")
         );
         assert!(config.listen.is_none());
+    }
+
+    /// Every `tls` key reaches the config through the cascade, from YAML and
+    /// from the environment, which wins, a single CA path reads as a list, and
+    /// the retired profile name `commercial` reads as `standard`.
+    #[cfg(feature = "config")]
+    #[test]
+    fn tls_keys_reach_the_config_through_the_cascade() {
+        use crate::tls::{ClientTlsConfig, CryptoProfile, KeyShare, TrustChoice};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "transport:\n  http:\n    tls:\n      profile: commercial\n      trust: bundle\n      \
+             ca_paths: /etc/tls/ca.pem\n      client_cert_path: /etc/tls/client.pem\n      \
+             client_key_path: /etc/tls/yaml.key\n      key_share: classical\n      \
+             pin_sha256: [\"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"]\n",
+        )
+        .unwrap();
+        temp_env::with_vars(
+            [
+                ("HTTPTLS__TRANSPORT__HTTP__TLS__TRUST", Some("platform")),
+                (
+                    "HTTPTLS__TRANSPORT__HTTP__TLS__CLIENT_KEY_PATH",
+                    Some("/etc/tls/env.key"),
+                ),
+            ],
+            || {
+                crate::config::setup(crate::config::ConfigOptions {
+                    env_prefix: "HTTPTLS".to_string(),
+                    config_paths: vec![dir.path().to_path_buf()],
+                    search_standard_paths: false,
+                    load_dotenv: false,
+                    ..crate::config::ConfigOptions::default()
+                })
+                .unwrap();
+            },
+        );
+        let config = HttpTransportConfig::from_cascade().unwrap();
+        assert_eq!(
+            config.tls,
+            ClientTlsConfig {
+                profile: CryptoProfile::Standard,
+                trust: TrustChoice::Platform,
+                ca_paths: vec!["/etc/tls/ca.pem".into()],
+                client_cert_path: Some("/etc/tls/client.pem".into()),
+                client_key_path: Some("/etc/tls/env.key".into()),
+                pin_sha256: vec![
+                    "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+                        .parse()
+                        .unwrap()
+                ],
+                server_name: None,
+                key_share: KeyShare::Classical,
+                ..ClientTlsConfig::default()
+            }
+        );
+    }
+
+    /// A sink with only `http://` endpoints builds no TLS, so it starts where
+    /// no root store can be read, and an `https://` endpoint, failover
+    /// included, still needs one.
+    #[tokio::test]
+    async fn only_an_https_endpoint_builds_tls() {
+        let no_roots = crate::tls::ClientTlsConfig {
+            trust: crate::tls::TrustChoice::Bundle,
+            ..crate::tls::ClientTlsConfig::default()
+        };
+        let config = |endpoint: &str, failover: &[&str]| HttpTransportConfig {
+            endpoint: Some(endpoint.to_string()),
+            failover: failover
+                .iter()
+                .map(|url| HttpEndpoint {
+                    url: (*url).to_string(),
+                    auth: None,
+                })
+                .collect(),
+            tls: no_roots.clone(),
+            ..HttpTransportConfig::default()
+        };
+        let cases = [
+            (
+                "plain",
+                config("http://127.0.0.1:9", &["http://127.0.0.1:10"]),
+                None,
+            ),
+            (
+                "https",
+                config("HTTPS://127.0.0.1:9", &[]),
+                Some("no trusted root"),
+            ),
+            (
+                "https failover",
+                config("http://127.0.0.1:9", &["https://127.0.0.1:10"]),
+                Some("no trusted root"),
+            ),
+        ];
+        for (name, config, refused) in cases {
+            let built = HttpTransport::new(&config).await;
+            match (refused, built) {
+                (None, Ok(_)) => {}
+                (Some(want), Err(TransportError::Config(message))) => {
+                    assert!(message.contains(want), "{name}: {message}");
+                }
+                (_, other) => panic!("{name}: {:?}", other.err()),
+            }
+        }
+    }
+
+    /// A removed TLS key fails the load, naming its replacement, where the
+    /// sink would send with the key dropped.
+    #[cfg(all(feature = "yaml", feature = "figment"))]
+    #[test]
+    fn a_removed_tls_key_fails_the_load() {
+        crate::tls_config::assert_removed::<HttpTransportConfig>(&[
+            (r#"{"tls_ca_path": "/ca.pem"}"#, "tls.ca_paths"),
+            (r#"{"tls_trust": "bundle"}"#, "tls.trust"),
+            (
+                r#"{"tls_client_cert_path": "/c.pem"}"#,
+                "tls.client_cert_path",
+            ),
+            (
+                r#"{"tls_client_key_path": "/k.pem"}"#,
+                "tls.client_key_path",
+            ),
+            (r#"{"tls_pin_sha256": ["x"]}"#, "tls.pin_sha256"),
+        ]);
+    }
+
+    /// The `tls` section refuses what HTTP cannot honour, and a key the
+    /// section does not have, at load.
+    #[test]
+    fn the_tls_section_refuses_what_http_cannot_honour() {
+        let refused = [
+            (
+                "a server name",
+                serde_json::json!({"tls": {"server_name": "other.example"}}),
+                "tls.server_name is not taken",
+            ),
+            (
+                "half an identity",
+                serde_json::json!({"tls": {"client_cert_path": "c.pem"}}),
+                "needs both client_cert_path and client_key_path",
+            ),
+            (
+                "a malformed pin",
+                serde_json::json!({"tls": {"pin_sha256": ["not a pin"]}}),
+                "\"not a pin\" is not a SHA-256",
+            ),
+            (
+                "the old one-file ca_path key",
+                serde_json::json!({"tls": {"ca_path": "ca.pem"}}),
+                "`ca_path` is removed: set ca_paths",
+            ),
+            (
+                "the fips profile",
+                serde_json::json!({"tls": {"profile": "fips"}}),
+                "needs a FIPS 140-3 build",
+            ),
+        ];
+        for (name, value, want) in refused {
+            let got = serde_json::from_value::<HttpTransportConfig>(value)
+                .map_err(|e| e.to_string())
+                .and_then(|config| config.client_tls().map(drop).map_err(|e| e.to_string()));
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains(want)),
+                "{name}: {got:?}"
+            );
+        }
+    }
+
+    /// A send over HTTPS to a server that asks for a client certificate, under
+    /// each trust choice, with and without the identity.
+    #[tokio::test]
+    async fn https_send_uses_the_trust_and_identity_configured() {
+        use crate::tls::TrustChoice;
+        use crate::tls::test_pki::TestCa;
+
+        let ca = TestCa::new("http transport test CA");
+        let server_leaf = ca.server("http server");
+        let client_leaf = ca.client("http client");
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let ca_path: std::path::PathBuf = file("ca.pem", &ca.pem()).into();
+        let cert: std::path::PathBuf = file("client.pem", &client_leaf.cert_pem).into();
+        let key: std::path::PathBuf = file("client.key", &client_leaf.key_pem).into();
+        let addr = crate::tls::test_pki::mtls_ok_server(&ca, &server_leaf).await;
+        let endpoint = format!("https://localhost:{}", addr.port());
+
+        let cases = [
+            ("bundle with the identity", TrustChoice::Bundle, true, true),
+            ("native with the identity", TrustChoice::Native, true, true),
+            (
+                "platform with the identity",
+                TrustChoice::Platform,
+                true,
+                true,
+            ),
+            (
+                "bundle without the identity",
+                TrustChoice::Bundle,
+                false,
+                false,
+            ),
+        ];
+        for (name, trust, identity, delivered) in cases {
+            let config = HttpTransportConfig {
+                tls: crate::tls::ClientTlsConfig {
+                    trust,
+                    ca_paths: vec![ca_path.clone()],
+                    client_cert_path: identity.then(|| cert.clone()),
+                    client_key_path: identity.then(|| key.clone()),
+                    ..crate::tls::ClientTlsConfig::default()
+                },
+                ..HttpTransportConfig::sender(&endpoint)
+            };
+            let transport = HttpTransport::new(&config).await.unwrap();
+            let result = transport
+                .send("ingest", bytes::Bytes::from_static(b"{}"))
+                .await;
+            assert_eq!(result.is_ok(), delivered, "{name}: {result:?}");
+        }
+
+        let missing = HttpTransportConfig {
+            tls: crate::tls::ClientTlsConfig {
+                trust: TrustChoice::Bundle,
+                ca_paths: vec![dir.path().join("gone.pem")],
+                ..crate::tls::ClientTlsConfig::default()
+            },
+            ..HttpTransportConfig::sender(&endpoint)
+        };
+        let error = HttpTransport::new(&missing)
+            .await
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains("gone.pem")),
+            "a missing CA file fails the build: {error:?}"
+        );
     }
 
     #[test]
@@ -1101,105 +2018,16 @@ mod tests {
         );
     }
 
-    /// Whether `buf` holds a full request head and the body it declares.
-    fn request_complete(buf: &[u8]) -> bool {
-        let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
-        let body_len = head
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length:"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        buf.len() >= head_end + 4 + body_len
-    }
-
-    /// A loopback endpoint that answers every request with `status`.
-    async fn status_endpoint(status: u16) -> std::net::SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                // Read the whole request so the reply never races the upload.
-                let mut buf = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                loop {
-                    let n = stream.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if request_complete(&buf) {
-                        break;
-                    }
-                }
-                let reply = format!(
-                    "HTTP/1.1 {status} Canned\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                );
-                let _ = stream.write_all(reply.as_bytes()).await;
-            }
-        });
-        addr
-    }
-
-    /// How the sender answers each failure status: every 5xx and the busy 4xx
-    /// are retried, a wrong credential or endpoint is the sink's fault (the
-    /// record is kept), and only a 4xx about the payload marks it undeliverable.
-    #[tokio::test]
-    async fn a_failure_status_is_retried_unless_the_payload_is_at_fault() {
-        #[derive(Debug, PartialEq)]
-        enum Want {
-            Retried,
-            SinkFault,
-            Undeliverable,
-            Refused,
-        }
-        for (status, want) in [
-            (408, Want::Retried),
-            (429, Want::Retried),
-            (500, Want::Retried),
-            (501, Want::Retried),
-            (502, Want::Retried),
-            (503, Want::Retried),
-            (504, Want::Retried),
-            (599, Want::Retried),
-            (401, Want::SinkFault),
-            (403, Want::SinkFault),
-            (404, Want::SinkFault),
-            (413, Want::Undeliverable),
-            (400, Want::Refused),
-            (422, Want::Refused),
-        ] {
-            let addr = status_endpoint(status).await;
-            let transport =
-                HttpTransport::new(&HttpTransportConfig::sender(&format!("http://{addr}")))
-                    .await
-                    .unwrap();
-            let result = transport
-                .send("ingest", bytes::Bytes::from_static(b"{}"))
-                .await;
-            let got = match &result {
-                SendResult::Backpressured => Want::Retried,
-                SendResult::Fatal(e) if e.is_fatal() => Want::SinkFault,
-                SendResult::Fatal(e) if e.is_undeliverable() => Want::Undeliverable,
-                SendResult::Fatal(TransportError::Send(_)) => Want::Refused,
-                other => panic!("HTTP {status}: unexpected {other:?}"),
-            };
-            assert_eq!(got, want, "HTTP {status}: got {result:?}");
-        }
-    }
-
     /// A record spooled while the endpoint answers 500 stays spooled through
     /// the 500s and is delivered once the endpoint recovers.
     #[cfg(feature = "tiered-sink")]
     #[tokio::test]
     async fn a_spooled_record_survives_a_server_error_and_is_delivered() {
         use crate::tiered_sink::{TieredSink, TieredSinkConfig};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU16, Ordering};
 
-        let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let status = Arc::new(AtomicU16::new(500));
         let addr = switchable_endpoint(Arc::clone(&status)).await;
         let sender = HttpTransport::new(&HttpTransportConfig::sender(&format!("http://{addr}")))
             .await
@@ -1217,7 +2045,7 @@ mod tests {
             headers: Vec::new(),
             metadata: crate::transport::RecordMeta {
                 timestamp_ms: None,
-                format: PayloadFormat::Json,
+                format: crate::transport::PayloadFormat::Json,
             },
         };
         tiered.send(&record).await.expect("spooled on the 500");
@@ -1244,37 +2072,12 @@ mod tests {
     /// holds at the time.
     #[cfg(feature = "tiered-sink")]
     async fn switchable_endpoint(
-        status: Arc<std::sync::atomic::AtomicU16>,
+        status: std::sync::Arc<std::sync::atomic::AtomicU16>,
     ) -> std::net::SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let status = Arc::clone(&status);
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0_u8; 4096];
-                    loop {
-                        let n = stream.read(&mut chunk).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&chunk[..n]);
-                        if request_complete(&buf) {
-                            break;
-                        }
-                    }
-                    let code = status.load(Ordering::SeqCst);
-                    let reply = format!(
-                        "HTTP/1.1 {code} Canned\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        addr
+        use std::sync::atomic::Ordering;
+        send_tests::Server::start(move |_| send_tests::reply(status.load(Ordering::SeqCst), &[]))
+            .await
+            .addr
     }
 
     #[tokio::test]
@@ -1390,6 +2193,361 @@ mod tests {
         assert!(records.is_empty(), "oversized body must not be queued");
 
         receiver.close().await.unwrap();
+    }
+
+    /// A scalo sender's gzip and zstd bodies arrive decoded. Any other
+    /// `Content-Encoding` is a 415, a body that decodes past `max_body_bytes`
+    /// a 413 and one that does not decode a 400, and none of those queues
+    /// anything.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn compressed_bodies_decode_and_refusals_queue_nothing() {
+        use crate::compression::{Codec, Compression};
+
+        enum Post {
+            Scalo(Codec),
+            Raw(&'static str, Vec<u8>, u16),
+        }
+        let receiver = HttpTransport::new(&HttpTransportConfig {
+            listen: Some("127.0.0.1:0".to_string()),
+            recv_timeout_ms: 200,
+            max_body_bytes: 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = receiver.local_addr().expect("receiver bound");
+        let bomb = Compression::new(Codec::Gzip)
+            .compress(&[b'x'; 4096])
+            .unwrap();
+        assert!(bomb.len() < 1024, "the body itself is under the cap");
+        let rows = [
+            ("scalo gzip", Post::Scalo(Codec::Gzip)),
+            ("scalo zstd", Post::Scalo(Codec::Zstd)),
+            ("scalo none", Post::Scalo(Codec::None)),
+            ("brotli", Post::Raw("br", b"{}".to_vec(), 415)),
+            ("two codings", Post::Raw("gzip, zstd", b"{}".to_vec(), 415)),
+            ("decodes past the cap", Post::Raw("gzip", bomb, 413)),
+            ("not gzip", Post::Raw("gzip", b"{\"a\":1}".to_vec(), 400)),
+        ];
+        let client = reqwest::Client::new();
+        for (case, post) in rows {
+            match post {
+                Post::Scalo(codec) => {
+                    let sender = HttpTransport::new(&HttpTransportConfig {
+                        compression: Compression::new(codec),
+                        ..HttpTransportConfig::sender(&format!("http://{addr}"))
+                    })
+                    .await
+                    .unwrap();
+                    let payload = format!(r#"{{"case":"{case}","pad":"{}"}}"#, "a".repeat(200));
+                    let sent = sender
+                        .send("ingest", bytes::Bytes::from(payload.clone()))
+                        .await;
+                    assert!(sent.is_ok(), "{case}: {sent:?}");
+                    let records = receiver.recv(10).await.unwrap().records;
+                    assert_eq!(records.len(), 1, "{case}");
+                    assert_eq!(records[0].payload.as_ref(), payload.as_bytes(), "{case}");
+                    sender.close().await.unwrap();
+                }
+                Post::Raw(encoding, body, want) => {
+                    let status = client
+                        .post(format!("http://{addr}/ingest"))
+                        .header(reqwest::header::CONTENT_ENCODING, encoding)
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status();
+                    assert_eq!(status.as_u16(), want, "{case}");
+                    let records = receiver.recv(10).await.unwrap().records;
+                    assert!(records.is_empty(), "{case}: nothing queued");
+                }
+            }
+        }
+        receiver.close().await.unwrap();
+    }
+
+    /// What a POST in a split row is answered, and what `recv` then takes.
+    #[cfg(feature = "http-server")]
+    enum SplitWant {
+        /// 200, and these records.
+        Records(Vec<String>),
+        /// 200, and the body as one record.
+        Whole,
+        /// 413 naming the cap, and nothing queued.
+        Refused,
+    }
+
+    /// A split row: (case, framing, body, want).
+    #[cfg(feature = "http-server")]
+    type SplitRow = (&'static str, &'static str, String, SplitWant);
+
+    /// `1` nested in `depth` arrays.
+    #[cfg(feature = "http-server")]
+    fn nested(depth: usize) -> String {
+        format!("{}1{}", "[".repeat(depth), "]".repeat(depth))
+    }
+
+    /// `n` ones with `between` between them.
+    #[cfg(feature = "http-server")]
+    fn ones(n: usize, between: &str) -> String {
+        vec!["1"; n].join(between)
+    }
+
+    /// 200, and `items` as the records.
+    #[cfg(feature = "http-server")]
+    fn split_records(items: &[&str]) -> SplitWant {
+        SplitWant::Records(items.iter().map(|i| (*i).into()).collect())
+    }
+
+    /// Rows for `json_array` and `single`.
+    #[cfg(feature = "http-server")]
+    fn array_split_rows() -> Vec<SplitRow> {
+        use crate::parse_guard::MAX_PARSE_DEPTH;
+        use SplitWant::{Records, Refused, Whole};
+
+        let cap = crate::framing::DecodeLimits::DEFAULT_MAX_RECORDS;
+        let wide = r#"{"id":123456789012345678901234}"#;
+        vec![
+            (
+                "array elements as sent",
+                "json_array",
+                format!(r#"[{wide}, {{"n":1.0e2}} ,"a,]"]"#),
+                split_records(&[wide, r#"{"n":1.0e2}"#, r#""a,]""#]),
+            ),
+            (
+                "an array after a UTF-8 byte-order mark",
+                "json_array",
+                "\u{feff}[1,2]".into(),
+                split_records(&["1", "2"]),
+            ),
+            (
+                "the deepest array that splits",
+                "json_array",
+                format!("[{}]", nested(MAX_PARSE_DEPTH)),
+                split_records(&[&nested(MAX_PARSE_DEPTH)]),
+            ),
+            (
+                "an array too deep to split",
+                "json_array",
+                format!("[{}]", nested(MAX_PARSE_DEPTH + 1)),
+                Whole,
+            ),
+            (
+                "an element that does not parse",
+                "json_array",
+                r#"[{"a":1},{"b":}]"#.into(),
+                Whole,
+            ),
+            (
+                "bytes after the closing bracket",
+                "json_array",
+                r#"[{"a":1}] and then some"#.into(),
+                Whole,
+            ),
+            (
+                "a second array after the first",
+                "json_array",
+                "[1][2]".into(),
+                Whole,
+            ),
+            (
+                "an object, not an array",
+                "json_array",
+                r#"{"a":1}"#.into(),
+                Whole,
+            ),
+            (
+                "an array cut short",
+                "json_array",
+                r#"[{"a":1},"#.into(),
+                Whole,
+            ),
+            (
+                "an empty array",
+                "json_array",
+                " [ ] ".into(),
+                split_records(&[]),
+            ),
+            (
+                "cap - 1 elements",
+                "json_array",
+                format!("[{}]", ones(cap - 1, ",")),
+                Records(vec!["1".into(); cap - 1]),
+            ),
+            (
+                "cap elements",
+                "json_array",
+                format!("[{}]", ones(cap, ",")),
+                Records(vec!["1".into(); cap]),
+            ),
+            (
+                "cap + 1 elements",
+                "json_array",
+                format!("[{}]", ones(cap + 1, ",")),
+                Refused,
+            ),
+            (
+                "single keeps an array whole",
+                "single",
+                "[1,2]".into(),
+                Whole,
+            ),
+        ]
+    }
+
+    /// Rows for `ndjson`, and for `json`, which takes an array or NDJSON.
+    #[cfg(feature = "http-server")]
+    fn line_split_rows() -> Vec<SplitRow> {
+        use crate::parse_guard::MAX_PARSE_DEPTH;
+        use SplitWant::{Records, Refused, Whole};
+
+        let cap = crate::framing::DecodeLimits::DEFAULT_MAX_RECORDS;
+        let wide = r#"{"id":123456789012345678901234}"#;
+        let pretty = "{\n  \"a\": 1\n}";
+        vec![
+            (
+                "ndjson lines as sent, a bad later line included",
+                "ndjson",
+                format!("{{\"a\":1}}\r\n\n  {wide}  \nnot json\n"),
+                split_records(&[r#"{"a":1}"#, wide, "not json"]),
+            ),
+            (
+                "a leading UTF-8 byte-order mark is dropped before the split",
+                "ndjson",
+                "\u{feff}{\"a\":1}\n{\"b\":2}\n".into(),
+                split_records(&[r#"{"a":1}"#, r#"{"b":2}"#]),
+            ),
+            ("a pretty-printed object", "ndjson", pretty.into(), Whole),
+            (
+                "a first line that is not JSON",
+                "ndjson",
+                "not json\n{\"a\":1}".into(),
+                Whole,
+            ),
+            (
+                "a first line too deep to parse",
+                "ndjson",
+                format!("{}\n1", nested(MAX_PARSE_DEPTH + 1)),
+                Whole,
+            ),
+            ("one line", "ndjson", "{\"a\":1}\n".into(), Whole),
+            (
+                "cap lines",
+                "ndjson",
+                ones(cap, "\n"),
+                Records(vec!["1".into(); cap]),
+            ),
+            ("cap + 1 lines", "ndjson", ones(cap + 1, "\n"), Refused),
+            (
+                "json: an array",
+                "json",
+                format!(" [{wide},{{\"a\":2}}]"),
+                split_records(&[wide, r#"{"a":2}"#]),
+            ),
+            (
+                "json: ndjson",
+                "json",
+                format!("{wide}\n{{\"a\":2}}\n"),
+                split_records(&[wide, r#"{"a":2}"#]),
+            ),
+            (
+                "json: ndjson of arrays",
+                "json",
+                "[1]\n[2,3]".into(),
+                split_records(&["[1]", "[2,3]"]),
+            ),
+            (
+                "json: an element that does not parse",
+                "json",
+                r#"[{"a":1},{"b":}]"#.into(),
+                Whole,
+            ),
+            (
+                "json: a pretty-printed object",
+                "json",
+                pretty.into(),
+                Whole,
+            ),
+            (
+                "json: cap + 1 elements",
+                "json",
+                format!("[{}]", ones(cap + 1, ",")),
+                Refused,
+            ),
+        ]
+    }
+
+    /// A body splits by `framing` into records holding its own bytes. An array
+    /// too deep to split, holding an element that does not parse, or with bytes
+    /// after its `]` stays one record, as does NDJSON whose first line is not a
+    /// JSON value. `json` takes either shape on one path. A body of more than
+    /// 100000 records is refused whole with 413 naming the cap. The in-flight
+    /// budget is whole again once `recv` has taken every record.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_body_splits_by_framing_and_one_over_the_cap_is_refused_whole() {
+        let cap = crate::framing::DecodeLimits::DEFAULT_MAX_RECORDS.to_string();
+        for (case, framing, body, want) in array_split_rows().into_iter().chain(line_split_rows()) {
+            let (status, answer, got, budget_whole) = post_split(framing, &body).await;
+            let (want_status, want): (u16, Vec<&[u8]>) = match &want {
+                SplitWant::Records(records) => {
+                    (200, records.iter().map(String::as_bytes).collect())
+                }
+                SplitWant::Whole => (200, vec![body.as_bytes()]),
+                SplitWant::Refused => {
+                    assert!(answer.contains(&cap), "{case}: {answer:?}");
+                    (413, Vec::new())
+                }
+            };
+            assert_eq!(status, want_status, "{case}: {answer:?}");
+            assert!(
+                got.iter().map(AsRef::as_ref).eq(want.iter().copied()),
+                "{case}: {} records, want {}, first different at {:?}",
+                got.len(),
+                want.len(),
+                got.iter().zip(&want).position(|(g, w)| g.as_ref() != *w),
+            );
+            assert!(budget_whole, "{case}: in-flight bytes not returned");
+        }
+    }
+
+    /// POST `body` to a receiver splitting by `framing`. Returns the answer's
+    /// status and text, every record `recv` then takes, over several calls so
+    /// a request is taken across them, and whether the in-flight budget is
+    /// whole again.
+    #[cfg(feature = "http-server")]
+    async fn post_split(framing: &str, body: &str) -> (u16, String, Vec<bytes::Bytes>, bool) {
+        let config = HttpTransportConfig {
+            framing: crate::framing::FramingConfig {
+                framing_type: framing.into(),
+                ..crate::framing::FramingConfig::default()
+            },
+            ..receiver_config(50)
+        };
+        let receiver = HttpTransport::new(&config).await.unwrap();
+        let addr = receiver.local_addr().expect("receiver bound");
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/ingest"))
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let answer = response.text().await.unwrap();
+        let mut got = Vec::new();
+        loop {
+            let batch = receiver.recv(40_000).await.unwrap();
+            if batch.records.is_empty() {
+                break;
+            }
+            got.extend(batch.records.into_iter().map(|r| r.payload));
+        }
+        let in_flight = receiver.in_flight.as_ref().expect("receiving");
+        let budget_whole = in_flight.available_permits() == config.max_in_flight_bytes;
+        receiver.close().await.unwrap();
+        (status, answer, got, budget_whole)
     }
 
     /// Test recv without listen returns config error.
@@ -1755,6 +2913,9 @@ mod tests {
             sequence: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(tokio::sync::Semaphore::new(1024)),
             max_body_bytes: 1024,
+            split: split::BodySplit::Single,
+            decoders: Arc::new(BodyDecoders::new().expect("decoders")),
+            pending: None,
             #[cfg(feature = "governor")]
             pressure: None,
         };
@@ -1779,6 +2940,170 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+    }
+
+    /// An armed NDJSON receiver with acknowledgements as given.
+    #[cfg(feature = "http-server")]
+    async fn armed_receiver(enabled: bool, max_hold_ms: u64, max_held_bytes: u64) -> HttpTransport {
+        let mut config = receiver_config(100);
+        config.framing.framing_type = "ndjson".into();
+        config.max_hold_ms = max_hold_ms;
+        config.max_held_bytes = max_held_bytes;
+        HttpTransport::builder(&config)
+            .acknowledgements(AcknowledgementsConfig::new(enabled))
+            .armed(true)
+            .start()
+            .await
+            .expect("receiver")
+    }
+
+    /// POST `body` to `receiver` in a task, giving the status and `Retry-After`.
+    #[cfg(feature = "http-server")]
+    fn post(
+        receiver: &HttpTransport,
+        body: &'static str,
+    ) -> tokio::task::JoinHandle<(u16, Option<String>)> {
+        let url = format!("http://{}/ingest", receiver.local_addr().expect("bound"));
+        tokio::spawn(async move {
+            let answer = reqwest::Client::new()
+                .post(url)
+                .body(body)
+                .send()
+                .await
+                .expect("answered");
+            let retry = answer
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            (answer.status().as_u16(), retry)
+        })
+    }
+
+    /// Receive until `n` records have arrived.
+    #[cfg(feature = "http-server")]
+    async fn recv_n(receiver: &HttpTransport, n: usize) -> WorkBatch<HttpToken> {
+        let mut all = receiver.recv(n).await.expect("recv");
+        while all.records.len() < n {
+            let more = receiver.recv(n - all.records.len()).await.expect("recv");
+            all.records.extend(more.records);
+            all.commit_tokens.extend(more.commit_tokens);
+        }
+        all
+    }
+
+    /// Armed, a POST is answered only once every record of its body is
+    /// released: 200 for delivered, dead-lettered or dropped, 503 with
+    /// `Retry-After` for an errored record or a hold past `max_hold_ms`.
+    /// With acknowledgements off it is answered at enqueue.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_held_post_is_answered_from_the_release_of_every_record() {
+        use DeliveryStatus as S;
+        let rows = [
+            ("delivered", true, Some(S::Delivered), 200),
+            ("dead-lettered", true, Some(S::Rejected), 200),
+            ("dropped", true, Some(S::Dropped), 200),
+            ("errored", true, Some(S::Errored), 503),
+            ("expired", true, None, 503),
+            ("acks off", false, None, 200),
+        ];
+        for (name, enabled, released, want) in rows {
+            let receiver = armed_receiver(enabled, 500, 1 << 20).await;
+            let answer = post(&receiver, "{\"n\":0}\n{\"n\":1}\n{\"n\":2}\n");
+            let batch = recv_n(&receiver, 3).await;
+            let seqs: Vec<u64> = batch.commit_tokens.iter().map(|t| t.seq).collect();
+            assert_eq!(seqs, [0, 1, 2], "{name}: one contiguous range per request");
+            let control = receiver.ack_control().expect("ack-capable");
+            if let Some(status) = released {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(!answer.is_finished(), "{name}: answered before release");
+                assert_eq!(control.held().count, 3, "{name}");
+                receiver
+                    .release(&batch.commit_tokens[..1], S::Delivered)
+                    .await
+                    .expect("release");
+                receiver
+                    .release(&batch.commit_tokens[1..], status)
+                    .await
+                    .expect("release");
+            }
+            let (code, retry) = answer.await.expect("post task");
+            assert_eq!(code, want, "{name}");
+            let want_retry = (want == 503).then(|| "1".to_owned());
+            assert_eq!(retry, want_retry, "{name}: Retry-After");
+            receiver
+                .release(&batch.commit_tokens, S::Delivered)
+                .await
+                .expect("release");
+            assert_eq!(control.held().count, 0, "{name}: nothing left held");
+            assert_eq!(control.held().bytes, 0, "{name}: the bytes go back");
+        }
+    }
+
+    /// A POST that would take held bodies past `max_held_bytes` is refused 503
+    /// at once, and one is admitted while nothing is held, however large.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn the_held_byte_ceiling_refuses_with_a_retry() {
+        let receiver = armed_receiver(true, 5_000, 8).await;
+        let first = post(&receiver, "{\"over\":\"the ceiling\"}\n");
+        let held = recv_n(&receiver, 1).await;
+        let (code, retry) = post(&receiver, "{}\n").await.expect("post task");
+        assert_eq!(
+            (code, retry.as_deref()),
+            (503, Some("1")),
+            "past the ceiling"
+        );
+        receiver
+            .release(&held.commit_tokens, DeliveryStatus::Delivered)
+            .await
+            .expect("release");
+        assert_eq!(first.await.expect("post task").0, 200);
+    }
+
+    /// Dropping an armed transport answers every POST it still holds 503.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_dropped_transport_answers_its_held_posts_503() {
+        let receiver = armed_receiver(true, 5_000, 1 << 20).await;
+        let answer = post(&receiver, "{}\n");
+        let _batch = recv_n(&receiver, 1).await;
+        drop(receiver);
+        let (code, _) = tokio::time::timeout(std::time::Duration::from_secs(2), answer)
+            .await
+            .expect("answered at the drop")
+            .expect("post task");
+        assert_eq!(code, 503);
+    }
+
+    /// A body that stalls past `body_timeout_ms` fails its request and frees
+    /// the bytes it reserved, so the next request is admitted.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_stalled_body_frees_its_budget_at_the_body_timeout() {
+        let receiver = HttpTransport::new(&HttpTransportConfig {
+            max_body_bytes: 64,
+            max_in_flight_bytes: 64,
+            body_timeout_ms: 300,
+            ..receiver_config(100)
+        })
+        .await
+        .expect("receiver");
+        let addr = receiver.local_addr().expect("receiver bound");
+        let mut stalled = partial_post(addr, &[b'x'; 60], 2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let (code, _) = post(&receiver, "{\"a\":1}").await.expect("post task");
+        assert_eq!(code, 503, "the stalled body holds the budget");
+
+        let line = status_line(&mut stalled).await;
+        assert!(
+            !line.contains(" 200 "),
+            "a stalled body was answered {line}"
+        );
+        let (code, _) = post(&receiver, "{\"a\":1}").await.expect("post task");
+        assert_eq!(code, 200, "the budget came back at the body timeout");
+        receiver.close().await.unwrap();
     }
 
     /// `close()` stops the server even while a client holds a request open,

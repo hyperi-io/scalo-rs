@@ -20,10 +20,12 @@
 //!
 //! ## Available Profiles
 //!
-//! - **`production`**: High-throughput, PB/day workloads. Large queues, cooperative
-//!   rebalancing, disabled CRC checks, optimized fetch parameters.
-//! - **`devtest`**: Development and testing. Relaxed SSL validation, smaller queues,
-//!   faster reconnection, debug-friendly settings.
+//! - **`production`** ([`PRODUCTION_PROFILE`]): cooperative rebalancing, 1 MiB
+//!   fetches, offsets committed by the service.
+//! - **`devtest`** ([`DEVTEST_PROFILE`]): smaller queues, fast reconnects,
+//!   connection-close logging, and certificate verification off.
+//!
+//! Both are defined in [`crate::kafka_config`], with the producer profiles.
 //!
 //! ## Example YAML Config
 //!
@@ -44,6 +46,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+
+use crate::compression::{Accepts, Codec, Compression};
+use std::fmt;
 use std::str::FromStr;
 
 // ============================================================================
@@ -80,19 +85,22 @@ pub const PARTITION_FETCH_BYTES: i32 = 1_048_576;
 // Producer codec
 // ============================================================================
 
-/// The codec every sizing profile produces with.
+/// The codec every sizing profile produces with, at its default level 3.
 ///
 /// Every app image has to link a librdkafka built with zstd: without it,
 /// producer creation fails on this default, and a consumer cannot read the
 /// batches it writes.
-pub(crate) const DEFAULT_PRODUCER_CODEC: &str = "zstd";
+pub(crate) const DEFAULT_PRODUCER_COMPRESSION: Compression = Compression::new(Codec::Zstd);
 
-/// The `compression.level` zstd runs at unless a raw map names one.
-///
-/// librdkafka reads a level against whichever codec is set, and lz4 switches
-/// to its slow high-compression mode from 3, so the level is only ever set
-/// while the codec is zstd.
-pub(crate) const ZSTD_COMPRESSION_LEVEL: &str = "3";
+/// The codecs `sizing.producer.compression` takes. librdkafka applies them, so
+/// snappy needs no scalo feature.
+pub const KAFKA_ACCEPTS: Accepts =
+    Accepts::new("kafka.sizing.producer.compression", &Codec::ALL).external();
+
+#[cfg(feature = "config-schema")]
+fn producer_compression_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    KAFKA_ACCEPTS.schema()
+}
 
 // ============================================================================
 // Consumer group protocol (KIP-848)
@@ -263,7 +271,7 @@ impl SelfRegulationProfile {
                 // 20 ms -- enough time to fill the 128 KiB batch.
                 linger_ms: Some(20),
                 // The same codec on every profile. The level follows it.
-                compression_type: Some(DEFAULT_PRODUCER_CODEC.to_string()),
+                compression: Some(DEFAULT_PRODUCER_COMPRESSION),
                 // 64 MiB total producer queue (queue.buffering.max.kbytes in KiB).
                 buffer_memory_bytes: Some(67_108_864),
                 // 5 in-flight per connection -- matches exactly-once safe limit.
@@ -278,7 +286,7 @@ impl SelfRegulationProfile {
             Self::Balanced => ProducerKnobs {
                 batch_size_bytes: Some(65_536), // 64 KiB
                 linger_ms: Some(5),
-                compression_type: Some(DEFAULT_PRODUCER_CODEC.to_string()),
+                compression: Some(DEFAULT_PRODUCER_COMPRESSION),
                 buffer_memory_bytes: Some(33_554_432), // 32 MiB
                 max_in_flight: Some(5),
                 idempotence: None,
@@ -287,7 +295,7 @@ impl SelfRegulationProfile {
             Self::LowLatency => ProducerKnobs {
                 batch_size_bytes: Some(16_384), // 16 KiB
                 linger_ms: Some(0),             // send immediately
-                compression_type: Some(DEFAULT_PRODUCER_CODEC.to_string()),
+                compression: Some(DEFAULT_PRODUCER_COMPRESSION),
                 buffer_memory_bytes: Some(16_777_216), // 16 MiB
                 max_in_flight: Some(5),
                 idempotence: None,
@@ -340,14 +348,16 @@ pub struct ConsumerKnobs {
     #[serde(default)]
     pub fetch_max_bytes: Option<i32>,
 
-    /// Maximum number of messages the recv() loop returns per call.
+    /// Maximum number of messages one `KafkaTransport::recv()` or `recv_limited()`
+    /// call returns, whatever `max` the caller passes. At least 1: a receiving
+    /// transport refuses 0 when it is built, because a receive always takes its
+    /// first record.
     ///
-    /// NOTE: `max.poll.records` does NOT exist in librdkafka -- there is no
-    /// broker-level property for this. This is a purely CLIENT-SIDE cap,
-    /// enforced by passing this value as the `max` argument to
-    /// `KafkaTransport::recv()` via `KafkaSizingConfig::effective_poll_cap()`.
-    /// It bounds the batch size delivered to the WorkBatch layer, not the
-    /// network fetch size (which is byte-governed by the knobs above).
+    /// `max.poll.records` does NOT exist in librdkafka, so this is a CLIENT-SIDE
+    /// cap, read through `KafkaSizingConfig::effective_poll_cap()` when the
+    /// transport is built. It bounds the batch size delivered to the WorkBatch
+    /// layer, not the network fetch size (which is byte-governed by the knobs
+    /// above).
     #[serde(default)]
     pub max_poll_records: Option<usize>,
 }
@@ -373,17 +383,20 @@ pub struct ProducerKnobs {
     #[serde(default)]
     pub linger_ms: Option<u32>,
 
-    /// Compression codec for MessageSets.
+    /// Codec and level for MessageSets: librdkafka's `compression.type` and
+    /// `compression.level`. Codec `none`, `gzip`, `snappy`, `lz4` or `zstd`.
+    /// Default (all profiles): zstd at level 3.
     ///
-    /// librdkafka: `compression.type` (alias for `compression.codec`).
-    /// Valid values: `none`, `gzip`, `snappy`, `lz4`, `zstd`.
-    /// Default (all profiles): `zstd` at `compression.level` 3.
-    ///
-    /// The level is set only while the resolved codec is `zstd`, so another
-    /// codec named here runs at librdkafka's own default level for it. To run
-    /// zstd at another level, set `compression.level` in `producer_librdkafka`.
+    /// An unset level is the codec's default (zstd 3, gzip 6), and lz4, snappy
+    /// and none set no level, so lz4 never drops into its slow high-compression
+    /// mode. A raw map that names a codec takes that codec's default level, or
+    /// keeps this level when it names this codec.
     #[serde(default)]
-    pub compression_type: Option<String>,
+    #[cfg_attr(
+        feature = "config-schema",
+        schemars(schema_with = "producer_compression_schema")
+    )]
+    pub compression: Option<Compression>,
 
     /// Total byte budget for the producer's in-memory queue.
     ///
@@ -442,7 +455,7 @@ pub struct ProducerKnobs {
 /// The raw maps are logged (one line per key) when they override a property
 /// that the sizing surface depends on (the fetch byte sizes and
 /// `enable.auto.commit`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 pub struct KafkaSizingConfig {
     /// Sizing profile (throughput / balanced / low_latency).
@@ -479,6 +492,24 @@ pub struct KafkaSizingConfig {
     /// `request.required.acks` for `acks`).
     #[serde(default)]
     pub producer_librdkafka: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for KafkaSizingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KafkaSizingConfig")
+            .field("profile", &self.profile)
+            .field("consumer", &self.consumer)
+            .field("producer", &self.producer)
+            .field(
+                "consumer_librdkafka",
+                &RedactedRawMap(raw_layer(&self.consumer_librdkafka)),
+            )
+            .field(
+                "producer_librdkafka",
+                &RedactedRawMap(raw_layer(&self.producer_librdkafka)),
+            )
+            .finish()
+    }
 }
 
 // ============================================================================
@@ -584,9 +615,10 @@ impl KafkaSizingConfig {
     /// The transport applies [`KafkaConfig::librdkafka_overrides`] after this
     /// map on every producer path.
     ///
-    /// `compression.level` follows the codec: 3 while the resolved codec is
-    /// `zstd` and no raw map names a level, unset for any other codec. A raw
-    /// key also replaces its librdkafka alias from the layers below it.
+    /// `compression.level` follows the codec: the named compression's level,
+    /// or the default level of a codec a raw map names, unless a raw map names
+    /// a level. A raw key also replaces its librdkafka alias from the layers
+    /// below it.
     ///
     /// KIP-794 note: librdkafka does not support `partitioner.ignore.keys` (a
     /// Java-client-only property). The librdkafka equivalent for uniform sticky
@@ -617,8 +649,16 @@ impl KafkaSizingConfig {
         }
         let layers = [raw_layer(&self.producer_librdkafka), outer];
         overlay_raw_layers(&mut map, &layers);
-        settle_compression_level(&mut map, &layers);
+        settle_compression_level(&mut map, &layers, self.producer_compression());
         map
+    }
+
+    /// The named producer compression: the knob, else the profile's.
+    fn producer_compression(&self) -> Compression {
+        self.producer
+            .compression
+            .or(self.profile.producer_defaults().compression)
+            .unwrap_or(Compression::NONE)
     }
 
     /// The producer map from the profile and the named knobs alone.
@@ -635,12 +675,7 @@ impl KafkaSizingConfig {
             .linger_ms
             .or(profile_knobs.linger_ms)
             .unwrap_or(5);
-        let compression_type = self
-            .producer
-            .compression_type
-            .clone()
-            .or(profile_knobs.compression_type)
-            .unwrap_or_else(|| "none".to_string());
+        let compression = self.producer_compression();
         let buffer_memory_bytes = self
             .producer
             .buffer_memory_bytes
@@ -674,7 +709,13 @@ impl KafkaSizingConfig {
         let mut map = BTreeMap::new();
         map.insert("batch.size".to_string(), batch_size_bytes.to_string());
         map.insert("linger.ms".to_string(), linger_ms.to_string());
-        map.insert("compression.type".to_string(), compression_type);
+        map.insert(
+            "compression.type".to_string(),
+            compression.codec.name().to_string(),
+        );
+        if let Some(level) = compression.effective_level() {
+            map.insert("compression.level".to_string(), level.to_string());
+        }
         map.insert(
             "queue.buffering.max.kbytes".to_string(),
             buffer_kib.to_string(),
@@ -725,8 +766,8 @@ impl KafkaSizingConfig {
     /// Return the effective poll-safety cap (max messages per recv() call).
     ///
     /// This is a CLIENT-SIDE cap only -- there is no librdkafka property for
-    /// `max.poll.records`. The value is passed as the `max` argument to
-    /// `KafkaTransport::recv()` by the ServiceRuntime / WorkBatch layer.
+    /// `max.poll.records`. `KafkaTransport` reads it once, when it is built,
+    /// and holds every `recv()` and `recv_limited()` to it.
     #[must_use]
     pub fn effective_poll_cap(&self) -> usize {
         self.consumer
@@ -809,21 +850,34 @@ fn overlay_raw_layers(map: &mut BTreeMap<String, String>, layers: &[RawLayer<'_>
     }
 }
 
-/// Give zstd [`ZSTD_COMPRESSION_LEVEL`] unless one of `layers` named a level.
-fn settle_compression_level(map: &mut BTreeMap<String, String>, layers: &[RawLayer<'_>]) {
-    let level_named = layers
-        .iter()
-        .flatten()
-        .any(|&(k, _)| k == "compression.level");
-    let codec = map
-        .get("compression.type")
-        .or_else(|| map.get("compression.codec"));
-    if !level_named && codec.is_some_and(|c| c.eq_ignore_ascii_case(DEFAULT_PRODUCER_CODEC)) {
-        map.insert(
-            "compression.level".to_string(),
-            ZSTD_COMPRESSION_LEVEL.to_string(),
-        );
+/// Match `compression.level` to a codec a raw layer chose, unless a raw layer
+/// named a level: `named`'s level when it is the same codec, else that codec's
+/// default, else no level. librdkafka reads a level against whichever codec is
+/// set, so a level never outlives the codec it was for.
+fn settle_compression_level(
+    map: &mut BTreeMap<String, String>,
+    layers: &[RawLayer<'_>],
+    named: Compression,
+) {
+    let raw_named = |key: &str| layers.iter().flatten().any(|&(k, _)| k == key);
+    if raw_named("compression.level")
+        || !(raw_named("compression.type") || raw_named("compression.codec"))
+    {
+        return;
     }
+    let codec: Option<Codec> = map
+        .get("compression.type")
+        .or_else(|| map.get("compression.codec"))
+        .and_then(|c| c.parse().ok());
+    let level = match codec {
+        Some(codec) if codec == named.codec => named.effective_level(),
+        Some(codec) => codec.default_level(),
+        None => None,
+    };
+    match level {
+        Some(level) => map.insert("compression.level".to_string(), level.to_string()),
+        None => map.remove("compression.level"),
+    };
 }
 
 // ============================================================================
@@ -836,7 +890,7 @@ const SECURITY_PROTOCOL_KEYS: &[&str] = &["security.protocol"];
 /// librdkafka's two names for the SASL mechanism.
 const SASL_MECHANISM_KEYS: &[&str] = &["sasl.mechanism", "sasl.mechanisms"];
 
-/// The key every client builder sets to `false` for `ssl_skip_verify`.
+/// librdkafka's certificate check, off when set to `false`.
 const CERTIFICATE_VERIFICATION_KEYS: &[&str] = &["enable.ssl.certificate.verification"];
 
 /// librdkafka's broker hostname check, off when set to `none`.
@@ -1017,209 +1071,22 @@ impl std::fmt::Display for KafkaProfile {
 }
 
 // ============================================================================
-// Merge Helper
-// ============================================================================
-
-/// Merge profile defaults with user overrides.
-///
-/// Starts with `profile` defaults, then applies `overrides` on top.
-/// User overrides always win. Returns the final merged map.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use std::collections::HashMap;
-/// use scalo::transport::kafka::config::{merge_with_overrides, PRODUCTION_PROFILE};
-///
-/// let mut overrides = HashMap::new();
-/// overrides.insert("fetch.min.bytes".to_string(), "2097152".to_string());
-///
-/// let merged = merge_with_overrides(PRODUCTION_PROFILE, &overrides);
-/// assert_eq!(merged.get("fetch.min.bytes").unwrap(), "2097152");
-/// assert_eq!(merged.get("partition.assignment.strategy").unwrap(), "cooperative-sticky");
-/// ```
-#[must_use]
-pub fn merge_with_overrides<S: std::hash::BuildHasher>(
-    profile: &[(&str, &str)],
-    overrides: &HashMap<String, String, S>,
-) -> HashMap<String, String> {
-    let mut config = HashMap::with_capacity(profile.len() + overrides.len());
-
-    for (key, value) in profile {
-        config.insert((*key).to_string(), (*value).to_string());
-    }
-    for (key, value) in overrides {
-        config.insert(key.clone(), value.clone());
-    }
-
-    config
-}
-
-// ============================================================================
 // Profile Defaults
 // ============================================================================
 
-/// Production consumer profile -- lean baseline.
-///
-/// Only settings that differ from librdkafka defaults with clear justification.
-/// Services override on an exception basis via `librdkafka_overrides`.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` | KIP-429: avoids stop-the-world rebalances |
-/// | `fetch.min.bytes` | 1 MiB | 1 byte | Batch fetches for throughput |
-/// | `fetch.wait.max.ms` | 100 ms | 500 ms | Bound latency when fetch.min.bytes not met |
-/// | `queued.min.messages` | 20000 | 100000 | 10-20K batches are most efficient |
-/// | `enable.auto.commit` | false | true | data-plane services manage offset commits |
-/// | `statistics.interval.ms` | 1000 ms | 0 (disabled) | Enable Prometheus metrics |
-pub const PRODUCTION_PROFILE: &[(&str, &str)] = &[
-    ("partition.assignment.strategy", "cooperative-sticky"),
-    ("fetch.min.bytes", "1048576"),
-    ("fetch.wait.max.ms", "100"),
-    ("queued.min.messages", "20000"),
-    ("enable.auto.commit", "false"),
-    ("statistics.interval.ms", "1000"),
-];
-
-/// Development/test consumer profile -- minimal latency, low memory.
-///
-/// Inherits the same "only non-defaults" philosophy. Optimised for fast
-/// iteration on developer machines: no fetch batching, smaller queues,
-/// fast reconnects, debug logging.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` | Consistent across all environments |
-/// | `queued.min.messages` | 1000 | 100000 | Lower memory for dev machines |
-/// | `enable.auto.commit` | false | true | data-plane services manage commits |
-/// | `reconnect.backoff.ms` | 10 ms | 100 ms | Fast reconnect for quick iteration |
-/// | `reconnect.backoff.max.ms` | 100 ms | 10000 ms | Cap quickly |
-/// | `log.connection.close` | true | false | Debug-friendly |
-/// | `statistics.interval.ms` | 1000 ms | 0 (disabled) | Enable metrics even in dev |
-pub const DEVTEST_PROFILE: &[(&str, &str)] = &[
-    ("partition.assignment.strategy", "cooperative-sticky"),
-    ("queued.min.messages", "1000"),
-    ("enable.auto.commit", "false"),
-    ("reconnect.backoff.ms", "10"),
-    ("reconnect.backoff.max.ms", "100"),
-    ("log.connection.close", "true"),
-    ("statistics.interval.ms", "1000"),
-];
-
-// ============================================================================
-// Producer Profile Defaults
-// ============================================================================
-
-/// High-throughput producer -- lean baseline.
-///
-/// Only settings that differ from librdkafka defaults and that the sizing
-/// surface leaves alone. Batching, codec, queue size and delivery settings
-/// come from [`KafkaSizingConfig`], which every producer path applies after
-/// this constant. Services override via `librdkafka_overrides`.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `socket.nagle.disable` | true | false | Kafka batches at app level |
-/// | `statistics.interval.ms` | 1000 ms | 0 (disabled) | Enable Prometheus metrics |
-pub const PRODUCER_HIGH_THROUGHPUT: &[(&str, &str)] = &[
-    ("socket.nagle.disable", "true"),
-    ("statistics.interval.ms", "1000"),
-];
-
-/// Exactly-once producer -- idempotence + ordering.
-///
-/// The delivery invariants are explicit here. The sizing surface, applied
-/// after this constant, also sets `enable.idempotence` and
-/// `max.in.flight.requests.per.connection` on every path, and `acks` while
-/// idempotence is on. The table holds while `sizing.producer.idempotence` is
-/// unset or `true`, the default. With it `false` the producer is not
-/// idempotent whatever this profile says. Batching and codec come from the
-/// sizing surface.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `enable.idempotence` | true | false | Exactly-once within partition |
-/// | `acks` | all | all (-1) | Invariant for EOS (explicit) |
-/// | `max.in.flight.requests.per.connection` | 5 | 1000000 | Max for idempotent producer |
-/// | `socket.nagle.disable` | true | false | Kafka batches at app level |
-/// | `statistics.interval.ms` | 1000 ms | 0 | Enable metrics |
-pub const PRODUCER_EXACTLY_ONCE: &[(&str, &str)] = &[
-    ("enable.idempotence", "true"),
-    ("acks", "all"),
-    ("max.in.flight.requests.per.connection", "5"),
-    ("socket.nagle.disable", "true"),
-    ("statistics.interval.ms", "1000"),
-];
-
-/// Low-latency producer -- leader-ack only.
-///
-/// `acks=1` takes effect only with `sizing.producer.idempotence: false`: the
-/// idempotent producer, on by default, requires `acks=all`, and the sizing
-/// surface sets it after this constant. The batching delay comes from the
-/// sizing profile, and `low_latency` lingers 0 ms.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `acks` | 1 | all (-1) | Leader ack only for speed |
-/// | `socket.nagle.disable` | true | false | No TCP coalescing |
-/// | `statistics.interval.ms` | 1000 ms | 0 | Enable metrics |
-pub const PRODUCER_LOW_LATENCY: &[(&str, &str)] = &[
-    ("acks", "1"),
-    ("socket.nagle.disable", "true"),
-    ("statistics.interval.ms", "1000"),
-];
-
-/// DevTest producer -- fast acks.
-///
-/// `acks=1` takes effect only with `sizing.producer.idempotence: false`, as
-/// for [`PRODUCER_LOW_LATENCY`]. Batching and codec come from the sizing
-/// surface.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `acks` | 1 | all (-1) | Faster for dev |
-/// | `socket.nagle.disable` | true | false | No TCP coalescing |
-/// | `statistics.interval.ms` | 1000 ms | 0 | Enable metrics in dev |
-pub const PRODUCER_DEVTEST: &[(&str, &str)] = &[
-    ("acks", "1"),
-    ("socket.nagle.disable", "true"),
-    ("statistics.interval.ms", "1000"),
-];
+pub use crate::kafka_config::{
+    CONSUMER_DEVTEST as DEVTEST_PROFILE, CONSUMER_LOW_LATENCY as LOW_LATENCY_CONSUMER_DEFAULTS,
+    CONSUMER_PRODUCTION as PRODUCTION_PROFILE, PRODUCER_DEVTEST, PRODUCER_EXACTLY_ONCE,
+    PRODUCER_LOW_LATENCY, PRODUCER_PRODUCTION as PRODUCER_HIGH_THROUGHPUT, merge_with_overrides,
+};
 
 /// Legacy producer defaults -- now aliases `PRODUCER_HIGH_THROUGHPUT`.
 #[deprecated(since = "2.0.0", note = "Use PRODUCER_HIGH_THROUGHPUT instead")]
 pub const PRODUCER_DEFAULTS: &[(&str, &str)] = PRODUCER_HIGH_THROUGHPUT;
 
-// ============================================================================
-// Legacy Constants (for backward compatibility)
-// ============================================================================
-
 /// Alias for `PRODUCTION_PROFILE` (backward compatibility).
 #[deprecated(since = "2.0.0", note = "Use PRODUCTION_PROFILE instead")]
 pub const HIGH_THROUGHPUT_CONSUMER_DEFAULTS: &[(&str, &str)] = PRODUCTION_PROFILE;
-
-/// Low-latency consumer -- minimal fetch delay.
-///
-/// Only settings that differ from librdkafka defaults.
-///
-/// | Setting | Value | librdkafka default | Why |
-/// |---|---|---|---|
-/// | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` | Consistent across envs |
-/// | `fetch.wait.max.ms` | 10 ms | 500 ms | Return quickly |
-/// | `queued.min.messages` | 1000 | 100000 | Smaller pre-fetch queue |
-/// | `enable.auto.commit` | false | true | the data plane manages commits |
-/// | `reconnect.backoff.ms` | 10 ms | 100 ms | Fast reconnect |
-/// | `reconnect.backoff.max.ms` | 100 ms | 10000 ms | Cap quickly |
-/// | `statistics.interval.ms` | 1000 ms | 0 | Enable metrics |
-pub const LOW_LATENCY_CONSUMER_DEFAULTS: &[(&str, &str)] = &[
-    ("partition.assignment.strategy", "cooperative-sticky"),
-    ("fetch.wait.max.ms", "10"),
-    ("queued.min.messages", "1000"),
-    ("enable.auto.commit", "false"),
-    ("reconnect.backoff.ms", "10"),
-    ("reconnect.backoff.max.ms", "100"),
-    ("statistics.interval.ms", "1000"),
-];
 
 // ============================================================================
 // Configuration Struct
@@ -1229,7 +1096,7 @@ pub const LOW_LATENCY_CONSUMER_DEFAULTS: &[(&str, &str)] = &[
 ///
 /// Uses a profile-based system where profiles provide opinionated defaults,
 /// and `librdkafka_overrides` allows overriding any setting.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[allow(clippy::struct_excessive_bools)] // Kafka config legitimately has many boolean flags
 pub struct KafkaConfig {
@@ -1366,35 +1233,61 @@ pub struct KafkaConfig {
     #[serde(default)]
     pub sasl_password: Option<crate::SensitiveString>,
 
-    // --- TLS Configuration ---
-    //
-    // Kafka TLS is configured by FILE PATH because librdkafka (the C library)
-    // owns the TLS stack and reads PEM files directly -- it does not accept a
-    // Rust rustls `ClientConfig`, so the unified `crate::tls` module does not
-    // apply here. The mapping from the unified `TlsTrust` vocabulary is:
-    //   TlsTrust.extra_roots (private CA, single bundle ok) -> ssl_ca_location
-    //   client cert / key (mTLS)                             -> ssl_certificate_location / ssl_key_location
-    //   native/webpki roots                                  -> omit ssl_ca_location: the client builders set ssl.ca.location=probe
-    //   exclusive private-CA pin                             -> set ssl_ca_location to the private CA only
-    /// SSL CA certificate file path (private-CA bundle -- maps to
-    /// `TlsTrust.extra_roots` -- a single combined root+intermediate PEM is
-    /// accepted).
-    #[serde(default)]
-    pub ssl_ca_location: Option<String>,
-
-    /// SSL client certificate file path (mTLS).
-    #[serde(default)]
-    pub ssl_certificate_location: Option<String>,
-
-    /// SSL client key file path (mTLS).
-    #[serde(default)]
-    pub ssl_key_location: Option<String>,
-
-    /// Skip SSL certificate verification.
+    /// Client TLS for `ssl` and `sasl_ssl`: the
+    /// [`ClientTlsConfig`](crate::tls_config::ClientTlsConfig) every transport
+    /// reads, mapped onto librdkafka's properties, which owns the TLS stack.
     ///
-    /// Automatically enabled for `devtest` profile.
+    /// `profile` sets the TLS 1.2 cipher list, the groups and the signature
+    /// schemes, which need librdkafka on OpenSSL 3.5 or later. The version
+    /// floor goes through the file `OPENSSL_CONF` names, one per process
+    /// (`docs/tls-profiles.md`).
+    /// `trust: native` with CA files trusts the OS store and the files,
+    /// `bundle` the files alone, and `platform` is the Windows certificate
+    /// store, taken on Windows only. Pins, `server_name` and a classical
+    /// `key_share` are refused: librdkafka checks the broker's chain and name
+    /// itself.
     #[serde(default)]
-    pub ssl_skip_verify: bool,
+    pub tls: crate::tls_config::ClientTlsConfig,
+
+    /// Removed: `tls.ca_paths` with `tls.trust: bundle`.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "removed_ssl_ca_location"
+    )]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub ssl_ca_location: crate::tls_config::Removed,
+
+    /// Removed: `tls.client_cert_path`.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "removed_ssl_certificate_location"
+    )]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub ssl_certificate_location: crate::tls_config::Removed,
+
+    /// Removed: `tls.client_key_path`.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "removed_ssl_key_location"
+    )]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub ssl_key_location: crate::tls_config::Removed,
+
+    /// Removed: trust the broker's CA with `tls.ca_paths`.
+    #[doc(hidden)]
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "removed_ssl_skip_verify"
+    )]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub ssl_skip_verify: crate::tls_config::Removed,
 
     /// Deliberately permit an unencrypted transport (`plaintext` /
     /// `sasl_plaintext`) in production. Default `false`: production
@@ -1449,18 +1342,6 @@ pub struct KafkaConfig {
     #[serde(default = "default_max_poll_interval")]
     pub max_poll_interval_ms: u32,
 
-    /// Fetch minimum bytes.
-    #[serde(default = "default_fetch_min_bytes")]
-    pub fetch_min_bytes: i32,
-
-    /// Fetch maximum bytes.
-    #[serde(default = "default_fetch_max_bytes")]
-    pub fetch_max_bytes: i32,
-
-    /// Maximum messages per partition per poll.
-    #[serde(default = "default_max_partition_fetch_bytes")]
-    pub max_partition_fetch_bytes: i32,
-
     /// Auto offset reset (earliest, latest, none).
     #[serde(default = "default_auto_offset_reset")]
     pub auto_offset_reset: String,
@@ -1482,7 +1363,7 @@ pub struct KafkaConfig {
     ///     consumer:
     ///       fetch_min_bytes: 2097152  # 2 MiB, overrides profile default
     ///     producer:
-    ///       compression_type: lz4     # the default is zstd at level 3
+    ///       compression: {codec: lz4} # the default is zstd at level 3
     ///     consumer_librdkafka:
     ///       fetch.wait.max.ms: "75"   # raw override wins over the knobs
     ///     producer_librdkafka:
@@ -1521,6 +1402,99 @@ pub struct KafkaConfig {
     /// Outbound message filters (applied on send before transport dispatches).
     #[serde(default)]
     pub filters_out: Vec<crate::transport::filter::FilterRule>,
+}
+
+/// librdkafka credential properties whose names contain neither `password`
+/// nor `secret`.
+const RAW_CREDENTIAL_KEYS: &[&str] = &[
+    "ssl.key.pem",
+    "sasl.oauthbearer.config",
+    "sasl.oauthbearer.assertion.private.key.pem",
+    "sasl.oauthbearer.assertion.private.key.passphrase",
+];
+
+/// Whether a raw librdkafka key holds a credential, in any letter case.
+fn is_raw_credential_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("password")
+        || lower.contains("secret")
+        || RAW_CREDENTIAL_KEYS.contains(&lower.as_str())
+}
+
+/// A raw librdkafka map for `Debug`, with every credential value redacted.
+struct RedactedRawMap<'a>(RawLayer<'a>);
+
+impl fmt::Debug for RedactedRawMap<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Redacted;
+        impl fmt::Debug for Redacted {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(crate::sensitive::REDACTED)
+            }
+        }
+        f.debug_map()
+            .entries(self.0.iter().map(|(key, value)| {
+                let shown: &dyn fmt::Debug = if is_raw_credential_key(key) {
+                    &Redacted
+                } else {
+                    value
+                };
+                (key, shown)
+            }))
+            .finish()
+    }
+}
+
+impl fmt::Debug for KafkaConfig {
+    #[allow(deprecated)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KafkaConfig")
+            .field("profile", &self.profile)
+            .field("brokers", &self.brokers)
+            .field("group", &self.group)
+            .field("client_id", &self.client_id)
+            .field("client_rack", &self.client_rack)
+            .field("group_instance_id", &self.group_instance_id)
+            .field("consumer_protocol", &self.consumer_protocol)
+            .field(
+                "consumer_protocol_probe_ms",
+                &self.consumer_protocol_probe_ms,
+            )
+            .field("topics", &self.topics)
+            .field("auto_discover", &self.auto_discover)
+            .field("topic_include", &self.topic_include)
+            .field("topic_exclude", &self.topic_exclude)
+            .field("topic_refresh_secs", &self.topic_refresh_secs)
+            .field("topic_suppression_rules", &self.topic_suppression_rules)
+            .field("security_protocol", &self.security_protocol)
+            .field("provider", &self.provider)
+            .field("sasl_mechanism", &self.sasl_mechanism)
+            .field("sasl_username", &self.sasl_username)
+            .field("sasl_password", &self.sasl_password)
+            .field("tls", &self.tls)
+            .field("allow_insecure_transport", &self.allow_insecure_transport)
+            .field("allow_auto_create_topics", &self.allow_auto_create_topics)
+            .field("auth_refusal_grace_secs", &self.auth_refusal_grace_secs)
+            .field("enable_auto_commit", &self.enable_auto_commit)
+            .field("auto_commit_interval_ms", &self.auto_commit_interval_ms)
+            .field("session_timeout_ms", &self.session_timeout_ms)
+            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("max_poll_interval_ms", &self.max_poll_interval_ms)
+            .field("auto_offset_reset", &self.auto_offset_reset)
+            .field("enable_partition_eof", &self.enable_partition_eof)
+            .field("sizing", &self.sizing)
+            .field(
+                "librdkafka_overrides",
+                &RedactedRawMap(raw_layer(&self.librdkafka_overrides)),
+            )
+            .field(
+                "extra_config",
+                &RedactedRawMap(raw_layer(&self.extra_config)),
+            )
+            .field("filters_in", &self.filters_in)
+            .field("filters_out", &self.filters_out)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_topic_exclude() -> Vec<String> {
@@ -1583,18 +1557,6 @@ fn default_max_poll_interval() -> u32 {
     300_000
 }
 
-fn default_fetch_min_bytes() -> i32 {
-    1
-}
-
-fn default_fetch_max_bytes() -> i32 {
-    52_428_800 // 50 MB
-}
-
-fn default_max_partition_fetch_bytes() -> i32 {
-    1_048_576 // 1 MB
-}
-
 fn default_auto_offset_reset() -> String {
     "earliest".to_string()
 }
@@ -1605,6 +1567,13 @@ fn default_consumer_protocol_probe_ms() -> u64 {
 
 fn default_auth_refusal_grace_secs() -> u64 {
     120
+}
+
+crate::tls_config::removed_keys! {
+    removed_ssl_ca_location: "ssl_ca_location" => "tls.ca_paths with tls.trust: bundle";
+    removed_ssl_certificate_location: "ssl_certificate_location" => "tls.client_cert_path";
+    removed_ssl_key_location: "ssl_key_location" => "tls.client_key_path";
+    removed_ssl_skip_verify: "ssl_skip_verify" => "tls.ca_paths to trust the broker's CA";
 }
 
 impl Default for KafkaConfig {
@@ -1630,10 +1599,11 @@ impl Default for KafkaConfig {
             sasl_mechanism: None,
             sasl_username: None,
             sasl_password: None,
-            ssl_ca_location: None,
-            ssl_certificate_location: None,
-            ssl_key_location: None,
-            ssl_skip_verify: false,
+            tls: crate::tls_config::ClientTlsConfig::default(),
+            ssl_ca_location: crate::tls_config::Removed,
+            ssl_certificate_location: crate::tls_config::Removed,
+            ssl_key_location: crate::tls_config::Removed,
+            ssl_skip_verify: crate::tls_config::Removed,
             allow_insecure_transport: false,
             allow_auto_create_topics: false,
             auth_refusal_grace_secs: default_auth_refusal_grace_secs(),
@@ -1642,9 +1612,6 @@ impl Default for KafkaConfig {
             session_timeout_ms: default_session_timeout(),
             heartbeat_interval_ms: default_heartbeat_interval(),
             max_poll_interval_ms: default_max_poll_interval(),
-            fetch_min_bytes: default_fetch_min_bytes(),
-            fetch_max_bytes: default_fetch_max_bytes(),
-            max_partition_fetch_bytes: default_max_partition_fetch_bytes(),
             auto_offset_reset: default_auto_offset_reset(),
             enable_partition_eof: false,
             sizing: KafkaSizingConfig::default(),
@@ -1667,13 +1634,10 @@ impl KafkaConfig {
     }
 
     /// Create a config with the devtest profile.
-    ///
-    /// Automatically enables SSL skip verify.
     #[must_use]
     pub fn devtest() -> Self {
         Self {
             profile: KafkaProfile::DevTest,
-            ssl_skip_verify: true,
             ..Default::default()
         }
     }
@@ -1686,7 +1650,6 @@ impl KafkaConfig {
             brokers: vec![brokers.to_string()],
             group: group.to_string(),
             topics,
-            ssl_skip_verify: true,
             ..Default::default()
         }
     }
@@ -1695,9 +1658,6 @@ impl KafkaConfig {
     #[must_use]
     pub fn with_profile(mut self, profile: KafkaProfile) -> Self {
         self.profile = profile;
-        if profile == KafkaProfile::DevTest {
-            self.ssl_skip_verify = true;
-        }
         self
     }
 
@@ -1714,7 +1674,7 @@ impl KafkaConfig {
     ///
     /// Order of precedence (lowest to highest):
     /// 1. Profile defaults
-    /// 2. Explicit config fields (fetch_min_bytes, etc.)
+    /// 2. Explicit config fields (`session_timeout_ms`, etc.)
     /// 3. `extra_config` (legacy, deprecated)
     /// 4. `librdkafka_overrides` (highest priority)
     #[must_use]
@@ -1747,6 +1707,49 @@ impl KafkaConfig {
     pub(crate) fn resolved_producer_settings(&self) -> BTreeMap<String, String> {
         self.sizing
             .producer_map_under(raw_layer(&self.librdkafka_overrides))
+    }
+
+    /// The consumer settings every consumer path applies after its connection
+    /// and group: profile defaults, the explicit consumer fields,
+    /// `extra_config`, the sizing surface, then `librdkafka_overrides`, which
+    /// wins. A key replaces its other librdkafka name from the layers below it.
+    #[allow(deprecated)]
+    pub(crate) fn resolved_consumer_settings(&self) -> BTreeMap<String, String> {
+        let fields = [
+            ("enable.auto.commit", self.enable_auto_commit.to_string()),
+            (
+                "auto.commit.interval.ms",
+                self.auto_commit_interval_ms.to_string(),
+            ),
+            ("session.timeout.ms", self.session_timeout_ms.to_string()),
+            (
+                "heartbeat.interval.ms",
+                self.heartbeat_interval_ms.to_string(),
+            ),
+            (
+                "max.poll.interval.ms",
+                self.max_poll_interval_ms.to_string(),
+            ),
+            ("auto.offset.reset", self.auto_offset_reset.clone()),
+            (
+                "enable.partition.eof",
+                self.enable_partition_eof.to_string(),
+            ),
+        ];
+        let fields: RawLayer<'_> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let sizing = self.sizing.resolved_consumer_map();
+        let mut map = BTreeMap::new();
+        overlay_raw_layers(
+            &mut map,
+            &[
+                self.profile_defaults().to_vec(),
+                fields,
+                raw_layer(&self.extra_config),
+                raw_layer(&sizing),
+                raw_layer(&self.librdkafka_overrides),
+            ],
+        );
+        map
     }
 
     /// Add a librdkafka override.
@@ -1793,7 +1796,8 @@ impl KafkaConfig {
         self
     }
 
-    /// Add TLS configuration.
+    /// Turn TLS on, trusting only the CA file at `ca_location` when one is
+    /// given, and the OS store otherwise.
     #[must_use]
     pub fn with_tls(mut self, ca_location: Option<&str>) -> Self {
         if self.security_protocol == "plaintext" {
@@ -1801,26 +1805,73 @@ impl KafkaConfig {
         } else if self.security_protocol == "sasl_plaintext" {
             self.security_protocol = "sasl_ssl".to_string();
         }
-        self.ssl_ca_location = ca_location.map(String::from);
+        if let Some(ca) = ca_location {
+            self.tls.trust = crate::tls_config::TrustChoice::Bundle;
+            self.tls.ca_paths = vec![ca.into()];
+        } else {
+            self.tls.trust = crate::tls_config::TrustChoice::Native;
+            self.tls.ca_paths.clear();
+        }
         self
     }
 
     /// Add client certificate for mutual TLS.
     #[must_use]
     pub fn with_client_cert(mut self, cert_location: &str, key_location: &str) -> Self {
-        self.ssl_certificate_location = Some(cert_location.to_string());
-        self.ssl_key_location = Some(key_location.to_string());
+        self.tls.client_cert_path = Some(cert_location.into());
+        self.tls.client_key_path = Some(key_location.into());
         self
     }
 
-    /// Skip SSL certificate verification.
+    /// Refuse a `tls` section librdkafka cannot honour.
     ///
-    /// **WARNING**: Only use in development/test environments! Rejected in
-    /// production by [`validate`](Self::validate).
-    #[must_use]
-    pub fn with_ssl_skip_verify(mut self) -> Self {
-        self.ssl_skip_verify = true;
-        self
+    /// # Errors
+    ///
+    /// A pin, a `server_name`, a classical `key_share`, `platform` trust off
+    /// Windows or beside CA files, `bundle` with no CA file, or half a client
+    /// identity.
+    fn validate_tls(&self) -> Result<(), String> {
+        use crate::crypto::KeyShare;
+        use crate::tls_config::TrustChoice;
+
+        let tls = &self.tls;
+        let refuse = |what: &str| Err(format!("kafka: tls.{what}"));
+        if !tls.pin_sha256.is_empty() {
+            return refuse(
+                "pin_sha256 is not taken: librdkafka checks the broker's chain and name, \
+                 not a key pin",
+            );
+        }
+        if tls.server_name.is_some() {
+            return refuse("server_name is not taken: librdkafka checks each broker's own name");
+        }
+        if tls.key_share == KeyShare::Classical {
+            return refuse(
+                "key_share classical is not taken: librdkafka sends its OpenSSL's own key share",
+            );
+        }
+        match (tls.trust, tls.ca_paths.is_empty()) {
+            (TrustChoice::Platform, _) if !cfg!(windows) => {
+                return refuse(
+                    "trust platform is Windows only for Kafka: use native, which reads the OS \
+                     store, or bundle",
+                );
+            }
+            (TrustChoice::Platform, false) => {
+                return refuse(
+                    "trust platform reads the Windows certificate store alone and takes no \
+                     ca_paths: use native for the store and the files",
+                );
+            }
+            (TrustChoice::Bundle, true) => {
+                return refuse("trust bundle needs a CA file in ca_paths");
+            }
+            _ => {}
+        }
+        tls.identity_paths()
+            .map_err(|e| format!("kafka: tls: {e}"))?;
+        crate::crypto::TlsProfiles::from_cascade().map_err(|e| format!("kafka: {e}"))?;
+        Ok(())
     }
 
     /// Resolve the provider preset: if [`provider`](Self::provider) is set, derive
@@ -1907,11 +1958,7 @@ impl KafkaConfig {
 
     /// Validate the Kafka config against the deployment profile.
     ///
-    /// `ssl_skip_verify` disables TLS certificate verification (MITM-exposed),
-    /// and is set by the `devtest`/`for_testing` profiles by design. It is
-    /// permitted only in dev/test. Under a production profile this returns an
-    /// error. Every constructor that builds an rdkafka client from a config
-    /// runs this with [`crate::env::is_production`], after
+    /// Every constructor that builds an rdkafka client from a config runs this with [`crate::env::is_production`], after
     /// [`apply_provider`](Self::apply_provider). Call it directly to check a
     /// config without building a client.
     ///
@@ -1925,15 +1972,15 @@ impl KafkaConfig {
     /// one config can run both values and the weaker one decides. Keys and
     /// values match in any letter case, and values are trimmed.
     ///
-    /// NOTE: `ssl_skip_verify` is slated for removal at GA -- supply the broker
-    /// CA via `ssl_ca_location` (private-CA trust) instead.
-    ///
     /// # Errors
     ///
     /// Returns `Err` (in ANY environment) when the SASL mechanism is `PLAIN`
     /// but the transport is not `sasl_ssl` -- a PLAIN password must never cross
-    /// a plaintext transport. Additionally, when `is_production`, returns `Err`
-    /// if `ssl_skip_verify` is set, a raw map turns certificate or hostname
+    /// a plaintext transport, or the `tls` section holds a key librdkafka
+    /// cannot honour (a pin, `server_name`, a classical `key_share`,
+    /// `platform` off Windows, `bundle` with no CA file, half an identity).
+    /// Additionally, when `is_production`, returns `Err`
+    /// if a raw map turns certificate or hostname
     /// verification off, an unencrypted transport (`plaintext`/`sasl_plaintext`) is
     /// configured without the explicit `allow_insecure_transport` opt-in, a raw
     /// map gives `sasl.oauthbearer.token.endpoint.url` a URL that is not
@@ -1968,22 +2015,21 @@ impl KafkaConfig {
                  {plain}) -- never send a PLAIN password over a plaintext transport"
             ));
         }
+        if let Some(compression) = self.sizing.producer.compression {
+            KAFKA_ACCEPTS
+                .check(compression)
+                .map_err(|e| format!("kafka: {e}"))?;
+        }
+        self.validate_tls()?;
         if !is_production {
             return Ok(());
-        }
-        if self.ssl_skip_verify {
-            return Err(
-                "kafka: ssl_skip_verify (TLS verification disabled) is not permitted \
-                 in production -- configure ssl_ca_location for private-CA trust instead"
-                    .to_string(),
-            );
         }
         if let Some(unverified) =
             raw_settings(&raw_maps, CERTIFICATE_VERIFICATION_KEYS).find(SecuritySetting::is_false)
         {
             return Err(format!(
                 "kafka: {unverified} disables TLS certificate verification, which is not \
-                 permitted in production -- configure ssl_ca_location for private-CA trust \
+                 permitted in production -- configure tls.ca_paths for private-CA trust \
                  instead"
             ));
         }
@@ -2031,18 +2077,6 @@ impl KafkaConfig {
             ));
         }
         Ok(())
-    }
-
-    /// Enable SSL but accept any certificate (for dev/test with self-signed certs).
-    #[must_use]
-    pub fn with_ssl_insecure(mut self) -> Self {
-        if self.security_protocol == "plaintext" {
-            self.security_protocol = "ssl".to_string();
-        } else if self.security_protocol == "sasl_plaintext" {
-            self.security_protocol = "sasl_ssl".to_string();
-        }
-        self.ssl_skip_verify = true;
-        self
     }
 
     // ========================================================================
@@ -2133,7 +2167,7 @@ impl KafkaConfig {
     /// - `{PREFIX}_SASL_MECHANISM` -> sasl_mechanism
     /// - `{PREFIX}_SASL_USERNAME` -> sasl_username (legacy: `{PREFIX}_SASL_USER`)
     /// - `{PREFIX}_SASL_PASSWORD` -> sasl_password
-    /// - `{PREFIX}_SSL_SKIP_VERIFY` -> ssl_skip_verify
+    /// - `{PREFIX}_SSL_SKIP_VERIFY` -> removed: warned of and ignored
     /// - `{PREFIX}_TOPICS` -> topics (comma-separated)
     ///
     /// Also supports standard `KAFKA_*` environment variables as fallback
@@ -2159,9 +2193,6 @@ impl KafkaConfig {
             && let Ok(profile) = val.parse()
         {
             config.profile = profile;
-            if config.profile == KafkaProfile::DevTest {
-                config.ssl_skip_verify = true;
-            }
         }
 
         if let Some(brokers) = prefixed("BOOTSTRAP_SERVERS", &["BROKERS"]).get_list() {
@@ -2228,12 +2259,20 @@ impl KafkaConfig {
             config.sasl_password = Some(crate::SensitiveString::from(val));
         }
 
+        // One CA file, trusted alone, as librdkafka's ssl.ca.location does.
         if let Some(val) = prefixed("SSL_CA_LOCATION", &["CA_CERT", "SSL_CA"]).get() {
-            config.ssl_ca_location = Some(val);
+            config.tls.trust = crate::tls_config::TrustChoice::Bundle;
+            config.tls.ca_paths = vec![val.into()];
         }
 
-        if let Some(val) = prefixed("SSL_SKIP_VERIFY", &["SSL_INSECURE", "INSECURE"]).get_bool() {
-            config.ssl_skip_verify = val;
+        if prefixed("SSL_SKIP_VERIFY", &["SSL_INSECURE", "INSECURE"])
+            .get()
+            .is_some()
+        {
+            tracing::warn!(
+                "{prefix}_SSL_SKIP_VERIFY is removed and ignored, so certificates are verified: \
+                 trust the broker's CA with {prefix}_SSL_CA_LOCATION or tls.ca_paths"
+            );
         }
 
         if let Some(topics) = prefixed("TOPICS", &["TOPIC"]).get_list() {
@@ -2254,7 +2293,6 @@ impl KafkaConfig {
     /// - `KAFKA_SECURITY_PROTOCOL`
     /// - `KAFKA_SASL_MECHANISM`
     /// - `KAFKA_SASL_PASSWORD`
-    /// - `KAFKA_SSL_SKIP_VERIFY`
     /// - `KAFKA_TOPICS`
     /// - `KAFKA_GROUP_ID`
     /// - `KAFKA_CLIENT_ID`
@@ -2271,6 +2309,61 @@ impl KafkaConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A removed TLS key fails the load, naming its replacement, where the
+    /// client would connect with the key dropped.
+    #[cfg(all(feature = "yaml", feature = "figment"))]
+    #[test]
+    fn a_removed_tls_key_fails_the_load() {
+        crate::tls_config::assert_removed::<KafkaConfig>(&[
+            (r#"{"ssl_ca_location": "/ca.pem"}"#, "tls.ca_paths"),
+            (
+                r#"{"ssl_certificate_location": "/c.pem"}"#,
+                "tls.client_cert_path",
+            ),
+            (r#"{"ssl_key_location": "/k.pem"}"#, "tls.client_key_path"),
+        ]);
+    }
+
+    /// The `tls` section reaches the config through the cascade, from YAML
+    /// and from the environment, which wins.
+    #[cfg(all(feature = "config", feature = "yaml", feature = "figment"))]
+    #[test]
+    fn the_tls_section_reaches_the_config_through_the_cascade() {
+        use crate::crypto::CryptoProfile;
+        use crate::tls_config::{ClientTlsConfig, TrustChoice};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "kafka:\n  brokers: [broker:9093]\n  security_protocol: ssl\n  tls:\n    \
+             profile: standard\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
+             client_cert_path: /etc/tls/client.crt\n    client_key_path: /etc/tls/client.key\n",
+        )
+        .unwrap();
+        temp_env::with_var("KAFKATLS__KAFKA__TLS__PROFILE", Some("cnsa2"), || {
+            crate::config::setup(crate::config::ConfigOptions {
+                env_prefix: "KAFKATLS".to_string(),
+                config_paths: vec![dir.path().to_path_buf()],
+                search_standard_paths: false,
+                load_dotenv: false,
+                ..crate::config::ConfigOptions::default()
+            })
+            .unwrap();
+        });
+        let config: KafkaConfig = crate::cascade::section("kafka").unwrap();
+        assert_eq!(
+            config.tls,
+            ClientTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                trust: TrustChoice::Bundle,
+                ca_paths: vec!["/etc/tls/ca.pem".into()],
+                client_cert_path: Some("/etc/tls/client.crt".into()),
+                client_key_path: Some("/etc/tls/client.key".into()),
+                ..ClientTlsConfig::default()
+            }
+        );
+    }
 
     /// A broker grants consumer groups by a fixed per-app prefix, so an
     /// internal client's group id has to start with whatever the app is
@@ -2319,23 +2412,20 @@ mod tests {
         );
     }
 
+    /// `ssl_skip_verify` fails the load in every environment, naming
+    /// `tls.ca_paths`, and a TLS-verifying config validates in production.
     #[test]
-    fn validate_rejects_ssl_skip_verify_in_production() {
-        // devtest sets ssl_skip_verify -- fine in dev, rejected in prod.
-        let dev = KafkaConfig::devtest();
-        assert!(dev.ssl_skip_verify);
-        assert!(dev.validate(false).is_ok(), "dev allows skip_verify");
-        assert!(
-            dev.validate(true).is_err(),
-            "production must reject ssl_skip_verify"
-        );
-
-        // A TLS-verifying config validates in production.
+    fn ssl_skip_verify_fails_the_load_and_verified_tls_validates() {
+        for value in ["true", "false"] {
+            let error =
+                serde_json::from_str::<KafkaConfig>(&format!(r#"{{"ssl_skip_verify": {value}}}"#))
+                    .expect_err("a removed key");
+            assert!(error.to_string().contains("tls.ca_paths"), "{error}");
+        }
         let prod = KafkaConfig {
             security_protocol: "ssl".to_string(),
             ..Default::default()
         };
-        assert!(!prod.ssl_skip_verify);
         assert!(prod.validate(true).is_ok());
     }
 
@@ -2624,9 +2714,11 @@ mod tests {
         }
     }
 
+    /// Secure overrides pass, and `Debug` hides every credential value in
+    /// every raw map `raw_librdkafka_maps` returns.
     #[test]
     fn validate_passes_overrides_that_keep_the_client_secure() {
-        let config = KafkaConfig {
+        let mut config = KafkaConfig {
             security_protocol: "sasl_ssl".to_string(),
             sasl_mechanism: Some("PLAIN".to_string()),
             ..Default::default()
@@ -2635,8 +2727,70 @@ mod tests {
         .with_override("sasl.mechanism", "SCRAM-SHA-512")
         .with_override("enable.ssl.certificate.verification", "true")
         .with_override("statistics.interval.ms", "0");
+        // (map, credential key, value)
+        let credentials = [
+            ("librdkafka_overrides", "sasl.password", "override-pw"),
+            (
+                "librdkafka_overrides",
+                "SSL.Keystore.Password",
+                "keystore-pw",
+            ),
+            (
+                "librdkafka_overrides",
+                "sasl.oauthbearer.client.secret",
+                "oauth-secret",
+            ),
+            ("extra_config", "ssl.key.password", "legacy-pw"),
+            ("sizing.producer_librdkafka", "ssl.key.pem", "producer-pem"),
+            (
+                "sizing.consumer_librdkafka",
+                "sasl.oauthbearer.config",
+                "consumer-oauth",
+            ),
+            (
+                "librdkafka_overrides",
+                "sasl.oauthbearer.assertion.private.key.pem",
+                "assertion-pem",
+            ),
+            (
+                "extra_config",
+                "Sasl.OAuthBearer.Assertion.Private.Key.Passphrase",
+                "assertion-phrase",
+            ),
+        ];
+        for (map, key, value) in credentials {
+            let (key, value) = (key.to_string(), value.to_string());
+            #[allow(deprecated)]
+            match map {
+                "librdkafka_overrides" => {
+                    config.librdkafka_overrides.insert(key, value);
+                }
+                "extra_config" => {
+                    config.extra_config.insert(key, value);
+                }
+                "sizing.producer_librdkafka" => {
+                    config.sizing.producer_librdkafka.insert(key, value);
+                }
+                "sizing.consumer_librdkafka" => {
+                    config.sizing.consumer_librdkafka.insert(key, value);
+                }
+                other => panic!("no raw map {other}"),
+            }
+        }
+        for (map, layer) in config.raw_librdkafka_maps() {
+            assert!(
+                layer.iter().any(|(key, _)| is_raw_credential_key(key)),
+                "{map} is a raw map this test does not fill"
+            );
+        }
         assert!(config.validate(false).is_ok());
         assert!(config.validate(true).is_ok());
+        let debug = format!("{config:?}");
+        for (_, _, value) in credentials {
+            assert!(!debug.contains(value), "Debug shows {value}: {debug}");
+        }
+        assert!(debug.contains("\"sasl.password\""), "Debug keeps key names");
+        assert!(debug.contains("SCRAM-SHA-512"), "Debug keeps other values");
     }
 
     /// librdkafka skips leading whitespace in an enum value, so ` plaintext`
@@ -3253,7 +3407,7 @@ mod tests {
             profile: SelfRegulationProfile::Throughput,
             producer: ProducerKnobs {
                 linger_ms: Some(99), // override the 20 ms throughput default
-                compression_type: Some("lz4".to_string()),
+                compression: Some(Compression::new(Codec::Lz4)),
                 ..Default::default()
             },
             ..Default::default()
@@ -3304,8 +3458,8 @@ mod tests {
         let s = KafkaSizingConfig {
             profile: SelfRegulationProfile::Throughput,
             producer: ProducerKnobs {
-                linger_ms: Some(20),                       // named knob
-                compression_type: Some("lz4".to_string()), // named knob
+                linger_ms: Some(20),                             // named knob
+                compression: Some(Compression::new(Codec::Lz4)), // named knob
                 ..Default::default()
             },
             producer_librdkafka: producer_raw,
@@ -3320,7 +3474,7 @@ mod tests {
             map["compression.type"], "gzip",
             "raw producer_librdkafka compression must win"
         );
-        assert!(!map.contains_key("compression.level"));
+        assert_eq!(map["compression.level"], "6", "gzip's default level");
     }
 
     // --- KIP-794 / sticky partitioner ---
@@ -3348,96 +3502,125 @@ mod tests {
 
     // --- the producer codec and its level ---
 
-    /// The profiles differ in batching and latency, never in codec.
+    /// The codec and level each layer gives, and the level that follows a raw
+    /// codec. Profiles differ in batching, never codec. lz4 turns to its slow
+    /// high-compression mode at 3, so it never inherits a level.
     #[test]
-    fn every_profile_produces_zstd_at_level_3() {
-        for profile in [
-            SelfRegulationProfile::Throughput,
-            SelfRegulationProfile::Balanced,
-            SelfRegulationProfile::LowLatency,
-        ] {
-            let map = sizing_for_profile(profile).resolved_producer_map();
-            assert_eq!(map["compression.type"], "zstd", "profile {profile:?}");
-            assert_eq!(map["compression.level"], "3", "profile {profile:?}");
-        }
-    }
-
-    /// A level means something different to each codec, and lz4 turns to its
-    /// slow high-compression mode at 3, so no other codec inherits it.
-    #[test]
-    fn a_named_codec_other_than_zstd_gets_no_level() {
-        for codec in ["lz4", "gzip", "snappy", "none"] {
+    fn the_producer_codec_and_level_follow_each_layer() {
+        use SelfRegulationProfile::{Balanced, LowLatency, Throughput};
+        type Raw = &'static [(&'static str, &'static str)];
+        let zstd_9 = Some(Compression::new(Codec::Zstd).with_level(9));
+        let lz4 = Some(Compression::new(Codec::Lz4));
+        // (case, profile, named knob, raw producer map, want type, want level)
+        let rows: [(&str, _, Option<Compression>, Raw, &str, Option<&str>); 13] = [
+            ("throughput", Throughput, None, &[], "zstd", Some("3")),
+            ("balanced", Balanced, None, &[], "zstd", Some("3")),
+            ("low_latency", LowLatency, None, &[], "zstd", Some("3")),
+            ("named lz4", Throughput, lz4, &[], "lz4", None),
+            (
+                "named snappy",
+                Throughput,
+                Some(Compression::new(Codec::Snappy)),
+                &[],
+                "snappy",
+                None,
+            ),
+            (
+                "named none",
+                Throughput,
+                Some(Compression::NONE),
+                &[],
+                "none",
+                None,
+            ),
+            (
+                "named gzip",
+                Throughput,
+                Some(Compression::new(Codec::Gzip)),
+                &[],
+                "gzip",
+                Some("6"),
+            ),
+            ("named zstd 9", Throughput, zstd_9, &[], "zstd", Some("9")),
+            (
+                "raw lz4 drops the level",
+                Throughput,
+                None,
+                &[("compression.type", "lz4")],
+                "lz4",
+                None,
+            ),
+            (
+                "raw zstd over named lz4",
+                Throughput,
+                lz4,
+                &[("compression.type", "zstd")],
+                "zstd",
+                Some("3"),
+            ),
+            (
+                "raw zstd keeps named zstd 9",
+                Throughput,
+                zstd_9,
+                &[("compression.type", "zstd")],
+                "zstd",
+                Some("9"),
+            ),
+            (
+                "raw level kept",
+                Throughput,
+                None,
+                &[("compression.level", "6")],
+                "zstd",
+                Some("6"),
+            ),
+            (
+                "raw lz4 and level",
+                Throughput,
+                None,
+                &[("compression.type", "lz4"), ("compression.level", "1")],
+                "lz4",
+                Some("1"),
+            ),
+        ];
+        for (case, profile, named, raw, want_type, want_level) in rows {
             let s = KafkaSizingConfig {
+                profile,
                 producer: ProducerKnobs {
-                    compression_type: Some(codec.to_string()),
+                    compression: named,
                     ..Default::default()
                 },
+                producer_librdkafka: raw
+                    .iter()
+                    .map(|&(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
                 ..Default::default()
             };
             let map = s.resolved_producer_map();
-            assert_eq!(map["compression.type"], codec);
-            assert!(
-                !map.contains_key("compression.level"),
-                "{codec} must run at librdkafka's own level for it"
+            assert_eq!(map["compression.type"], want_type, "{case}");
+            assert_eq!(
+                map.get("compression.level").map(String::as_str),
+                want_level,
+                "{case}"
             );
         }
     }
 
-    /// A raw codec override is the one the producer runs, so the zstd level
-    /// goes with the zstd codec it replaced.
+    /// `validate` takes every codec librdkafka has and refuses a bad level.
     #[test]
-    fn a_raw_codec_override_drops_the_zstd_level() {
-        let s = KafkaSizingConfig {
-            producer_librdkafka: BTreeMap::from([(
-                "compression.type".to_string(),
-                "lz4".to_string(),
-            )]),
-            ..Default::default()
+    fn validate_checks_the_producer_compression() {
+        let with = |compression| {
+            let mut config = KafkaConfig::default();
+            config.sizing.producer.compression = Some(compression);
+            config.validate(false)
         };
-        let map = s.resolved_producer_map();
-        assert_eq!(map["compression.type"], "lz4");
-        assert!(!map.contains_key("compression.level"));
-    }
-
-    /// A raw layer that picks zstd over a named codec gets the zstd level too.
-    #[test]
-    fn a_raw_zstd_override_gets_the_zstd_level() {
-        let s = KafkaSizingConfig {
-            producer: ProducerKnobs {
-                compression_type: Some("lz4".to_string()),
-                ..Default::default()
-            },
-            producer_librdkafka: BTreeMap::from([(
-                "compression.type".to_string(),
-                "zstd".to_string(),
-            )]),
-            ..Default::default()
-        };
-        assert_eq!(s.resolved_producer_map()["compression.level"], "3");
-    }
-
-    /// A level an operator names is theirs, whatever the codec.
-    #[test]
-    fn a_raw_level_is_kept() {
-        let zstd_six = KafkaSizingConfig {
-            producer_librdkafka: BTreeMap::from([(
-                "compression.level".to_string(),
-                "6".to_string(),
-            )]),
-            ..Default::default()
-        };
-        let map = zstd_six.resolved_producer_map();
-        assert_eq!(map["compression.type"], "zstd");
-        assert_eq!(map["compression.level"], "6");
-
-        let lz4_one = KafkaSizingConfig {
-            producer_librdkafka: BTreeMap::from([
-                ("compression.type".to_string(), "lz4".to_string()),
-                ("compression.level".to_string(), "1".to_string()),
-            ]),
-            ..Default::default()
-        };
-        assert_eq!(lz4_one.resolved_producer_map()["compression.level"], "1");
+        assert!(with(Compression::new(Codec::Snappy)).is_ok());
+        let refused = with(Compression::new(Codec::Zstd).with_level(30)).unwrap_err();
+        assert!(
+            refused.contains("kafka.sizing.producer.compression"),
+            "{refused}"
+        );
+        assert!(with(Compression::new(Codec::Lz4).with_level(1)).is_err());
     }
 
     /// rdkafka hands its settings to librdkafka in hash order, so a raw key
@@ -3542,34 +3725,193 @@ mod tests {
         );
     }
 
-    /// The producer profile constants are laid under the sizing surface, so a
-    /// batching or codec key in one would read as a setting and never take
-    /// effect.
+    type Pairs = &'static [(&'static str, &'static str)];
+
+    /// `PRODUCTION_PROFILE`'s keys.
+    const PRODUCTION: Pairs = &[
+        ("partition.assignment.strategy", "cooperative-sticky"),
+        ("fetch.min.bytes", "1048576"),
+        ("fetch.wait.max.ms", "100"),
+        ("queued.min.messages", "20000"),
+        ("enable.auto.commit", "false"),
+        ("statistics.interval.ms", "1000"),
+    ];
+
+    /// `DEVTEST_PROFILE`'s keys.
+    const DEVTEST: Pairs = &[
+        ("partition.assignment.strategy", "cooperative-sticky"),
+        ("queued.min.messages", "1000"),
+        ("enable.auto.commit", "false"),
+        ("reconnect.backoff.ms", "10"),
+        ("reconnect.backoff.max.ms", "100"),
+        ("log.connection.close", "true"),
+        ("statistics.interval.ms", "1000"),
+    ];
+
+    /// The explicit consumer fields' defaults.
+    const CONSUMER_FIELDS: Pairs = &[
+        ("auto.commit.interval.ms", "5000"),
+        ("auto.offset.reset", "earliest"),
+        ("enable.auto.commit", "false"),
+        ("enable.partition.eof", "false"),
+        ("heartbeat.interval.ms", "3000"),
+        ("max.poll.interval.ms", "300000"),
+        ("session.timeout.ms", "45000"),
+    ];
+
+    const AUTO_COMMIT: Pairs = &[("enable.auto.commit", "true")];
+
+    /// The default sizing surface's producer map.
+    const PRODUCER_SIZING: Pairs = &[
+        ("acks", "all"),
+        ("batch.size", "131072"),
+        ("compression.level", "3"),
+        ("compression.type", "zstd"),
+        ("enable.idempotence", "true"),
+        ("linger.ms", "20"),
+        ("max.in.flight.requests.per.connection", "5"),
+        ("message.max.bytes", "16777216"),
+        ("queue.buffering.max.kbytes", "65536"),
+        ("sticky.partitioning.linger.ms", "20"),
+    ];
+
+    /// The default sizing surface's consumer map.
+    const CONSUMER_SIZING: Pairs = &[
+        ("fetch.max.bytes", "52428800"),
+        ("fetch.min.bytes", "1048576"),
+        ("fetch.wait.max.ms", "50"),
+        ("max.partition.fetch.bytes", "1048576"),
+    ];
+
+    /// Each profile's own keys, and the map it resolves to as every scalo
+    /// client lays it: a consumer profile under the explicit consumer fields
+    /// and the sizing surface, a producer profile under the sizing surface. A
+    /// producer profile names no batching or codec key, since the sizing
+    /// surface sets them all.
     #[test]
-    fn producer_profiles_leave_batching_and_codec_to_the_sizing_surface() {
-        const SIZING_OWNED: &[&str] = &[
-            "batch.size",
-            "linger.ms",
-            "queue.buffering.max.ms",
-            "compression.type",
-            "compression.codec",
-            "compression.level",
-            "queue.buffering.max.kbytes",
-            "message.max.bytes",
-            "sticky.partitioning.linger.ms",
-        ];
-        for (name, profile) in [
-            ("PRODUCER_HIGH_THROUGHPUT", PRODUCER_HIGH_THROUGHPUT),
-            ("PRODUCER_EXACTLY_ONCE", PRODUCER_EXACTLY_ONCE),
-            ("PRODUCER_LOW_LATENCY", PRODUCER_LOW_LATENCY),
-            ("PRODUCER_DEVTEST", PRODUCER_DEVTEST),
-        ] {
-            for (key, _) in profile {
-                assert!(
-                    !SIZING_OWNED.contains(key),
-                    "{name} names {key}, which the sizing surface always sets"
-                );
+    fn every_profile_resolves_under_the_sizing_surface() {
+        let map = |pairs: Pairs| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let consumer = |profile: KafkaProfile, enable_auto_commit: bool| {
+            KafkaConfig {
+                profile,
+                enable_auto_commit,
+                ..Default::default()
             }
+            .resolved_consumer_settings()
+        };
+        let producer = |profile: Pairs| {
+            let mut resolved = map(profile);
+            resolved.extend(KafkaConfig::default().resolved_producer_settings());
+            resolved
+        };
+        let mut low_latency = map(LOW_LATENCY_CONSUMER_DEFAULTS);
+        low_latency.extend(KafkaSizingConfig::default().resolved_consumer_map());
+
+        let cases: [(&str, Pairs, Pairs, BTreeMap<String, String>, &[Pairs]); 9] = [
+            (
+                "PRODUCTION_PROFILE",
+                PRODUCTION_PROFILE,
+                PRODUCTION,
+                consumer(KafkaProfile::Production, false),
+                &[CONSUMER_FIELDS, CONSUMER_SIZING],
+            ),
+            (
+                "PRODUCTION_PROFILE under enable_auto_commit",
+                PRODUCTION_PROFILE,
+                PRODUCTION,
+                consumer(KafkaProfile::Production, true),
+                &[CONSUMER_FIELDS, AUTO_COMMIT, CONSUMER_SIZING],
+            ),
+            (
+                "DEVTEST_PROFILE",
+                DEVTEST_PROFILE,
+                DEVTEST,
+                consumer(KafkaProfile::DevTest, false),
+                &[CONSUMER_FIELDS, CONSUMER_SIZING],
+            ),
+            (
+                "DEVTEST_PROFILE under enable_auto_commit",
+                DEVTEST_PROFILE,
+                DEVTEST,
+                consumer(KafkaProfile::DevTest, true),
+                &[CONSUMER_FIELDS, AUTO_COMMIT, CONSUMER_SIZING],
+            ),
+            (
+                "LOW_LATENCY_CONSUMER_DEFAULTS",
+                LOW_LATENCY_CONSUMER_DEFAULTS,
+                &[
+                    ("partition.assignment.strategy", "cooperative-sticky"),
+                    ("fetch.wait.max.ms", "10"),
+                    ("queued.min.messages", "1000"),
+                    ("enable.auto.commit", "false"),
+                    ("reconnect.backoff.ms", "10"),
+                    ("reconnect.backoff.max.ms", "100"),
+                    ("statistics.interval.ms", "1000"),
+                ],
+                low_latency,
+                &[CONSUMER_SIZING],
+            ),
+            (
+                "PRODUCER_HIGH_THROUGHPUT",
+                PRODUCER_HIGH_THROUGHPUT,
+                &[
+                    ("socket.nagle.disable", "true"),
+                    ("statistics.interval.ms", "1000"),
+                ],
+                producer(PRODUCER_HIGH_THROUGHPUT),
+                &[PRODUCER_SIZING],
+            ),
+            (
+                "PRODUCER_EXACTLY_ONCE",
+                PRODUCER_EXACTLY_ONCE,
+                &[
+                    ("enable.idempotence", "true"),
+                    ("acks", "all"),
+                    ("max.in.flight.requests.per.connection", "5"),
+                    ("socket.nagle.disable", "true"),
+                    ("statistics.interval.ms", "1000"),
+                ],
+                producer(PRODUCER_EXACTLY_ONCE),
+                &[PRODUCER_SIZING],
+            ),
+            (
+                "PRODUCER_LOW_LATENCY",
+                PRODUCER_LOW_LATENCY,
+                &[
+                    ("acks", "1"),
+                    ("socket.nagle.disable", "true"),
+                    ("statistics.interval.ms", "1000"),
+                ],
+                producer(PRODUCER_LOW_LATENCY),
+                &[PRODUCER_SIZING],
+            ),
+            (
+                "PRODUCER_DEVTEST",
+                PRODUCER_DEVTEST,
+                &[
+                    ("acks", "1"),
+                    ("socket.nagle.disable", "true"),
+                    ("statistics.interval.ms", "1000"),
+                ],
+                producer(PRODUCER_DEVTEST),
+                &[PRODUCER_SIZING],
+            ),
+        ];
+
+        for (name, profile, own, resolved, layers) in cases {
+            assert_eq!(profile.len(), own.len(), "{name} names a key twice");
+            assert_eq!(map(profile), map(own), "{name}");
+
+            let mut expected = map(own);
+            for &layer in layers {
+                expected.extend(map(layer));
+            }
+            assert_eq!(resolved, expected, "{name} resolved");
         }
     }
 

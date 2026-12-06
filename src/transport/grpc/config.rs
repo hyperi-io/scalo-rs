@@ -8,8 +8,21 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Default send limit, and the HTTP/2 PING period for a client with none.
-pub(crate) const DEFAULT_SEND_TIMEOUT_MS: u64 = 30_000;
+use crate::compression::{Accepts, Compression};
+use crate::tls_config::Removed;
+use crate::transport::tonic_channel::{DEFAULT_SEND_TIMEOUT_MS, TONIC_CODECS};
+
+/// The codecs a gRPC client sends with: none, gzip, and zstd with the
+/// `compression` feature. tonic applies them and fixes the level, so none is
+/// taken and scalo's engine is not needed.
+pub const GRPC_ACCEPTS: Accepts = Accepts::new("transport.grpc.compression", TONIC_CODECS)
+    .without_level()
+    .external();
+
+#[cfg(feature = "config-schema")]
+fn compression_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    GRPC_ACCEPTS.schema()
+}
 
 /// gRPC transport configuration.
 ///
@@ -34,8 +47,23 @@ pub struct GrpcConfig {
     /// When set, the transport accepts incoming Push RPCs.
     pub listen: Option<String>,
 
-    /// Client endpoint URI (e.g., "http://loader:6000").
-    /// When set, the transport can send messages to a remote server.
+    /// TLS for `listen`: the [`ServerTlsConfig`](crate::tls::ServerTlsConfig)
+    /// every listener reads, with its profile, certificate, key, client CAs,
+    /// `client_auth` and reload. Unset, `listen` serves plaintext, which
+    /// production refuses off loopback without `allow_insecure_transport`. It
+    /// needs `listen`.
+    pub listen_tls: Option<crate::tls::ServerTlsConfig>,
+
+    /// Let `listen` serve plaintext in production. Default `false`: the build
+    /// refuses a production listener with no `listen_tls`, so data never
+    /// arrives in the clear by accident. A loopback `listen` (127.0.0.0/8,
+    /// `::1` or `localhost`) needs no opt-in. Set `true` only for an audited
+    /// case, such as mesh-encrypted in-cluster traffic.
+    pub allow_insecure_transport: bool,
+
+    /// Client endpoint URI (e.g., "http://loader:6000"). When set, the
+    /// transport can send messages to a remote server, over TLS when it is
+    /// `https://`.
     pub endpoint: Option<String>,
 
     /// Receive buffer size (messages buffered from incoming RPCs).
@@ -65,29 +93,55 @@ pub struct GrpcConfig {
     /// Maximum message size in bytes (both send and receive).
     pub max_message_size: usize,
 
-    /// Enable gzip compression for gRPC messages.
-    pub compression: bool,
+    /// Payload bytes the receive queue holds before a push is refused with
+    /// `ResourceExhausted`, or `Unavailable` for a Vector push, which senders
+    /// retry. A push into an empty queue is always taken. `0` turns it off.
+    /// Default 64 MiB.
+    pub max_queued_bytes: u64,
 
-    // --- Client TLS. tonic owns its TLS stack (like librdkafka), so these map
-    // TlsTrust onto tonic's ClientTlsConfig rather than crate::tls's rustls
-    // ClientConfig. In-cluster gRPC is usually mesh-mTLS (Istio/Linkerd);
-    // set these only for DIRECT TLS to a remote endpoint. ---
-    /// Enable client TLS for the `endpoint` connection.
-    #[serde(default)]
-    pub tls_enabled: bool,
-    /// Private-CA PEM (maps to `TlsTrust.extra_roots`). When unset with
-    /// `tls_enabled`, falls back to OS native roots.
-    #[serde(default)]
-    pub tls_ca_path: Option<String>,
-    /// Domain name for SNI / certificate verification (overrides the URI host).
-    #[serde(default)]
-    pub tls_domain: Option<String>,
-    /// Client certificate PEM for mTLS (with `tls_client_key_path`).
-    #[serde(default)]
-    pub tls_client_cert_path: Option<String>,
-    /// Client key PEM for mTLS (with `tls_client_cert_path`).
-    #[serde(default)]
-    pub tls_client_key_path: Option<String>,
+    /// Streams one client connection may have open at once. Each open stream
+    /// can reserve up to `max_message_size` before its body arrives. `0`
+    /// leaves the HTTP/2 default. Default 64.
+    pub max_concurrent_streams: u32,
+
+    /// Requests the server works on at once per connection. `0` is no limit.
+    /// Default 64.
+    pub max_requests_per_connection: usize,
+
+    /// How often the server PINGs an idle connection, in milliseconds. `0`
+    /// turns the PING off. Default 60 s.
+    pub http2_keepalive_interval_ms: u64,
+
+    /// How long a PING may go unanswered before the server closes the
+    /// connection, in milliseconds. Default 20 s.
+    pub http2_keepalive_timeout_ms: u64,
+
+    /// A deadline on each received request, in milliseconds, past which the
+    /// server answers `Cancelled`. Keep it above an armed receiver's
+    /// `max_hold_ms`. `0` (default) sets none.
+    pub request_timeout_ms: u64,
+
+    /// Codec the client sends requests with: `none` (default), `gzip` or
+    /// `zstd` with the `compression` feature, with no level. The server reads
+    /// what the build compiles on every connection.
+    #[cfg_attr(
+        feature = "config-schema",
+        schemars(schema_with = "compression_schema")
+    )]
+    pub compression: Compression,
+
+    /// Client TLS for an `https://` endpoint, the
+    /// [`ClientTlsConfig`](crate::tls::ClientTlsConfig) every transport reads.
+    /// An `https://` endpoint with no section takes the defaults: `standard`,
+    /// the OS root store, the endpoint's host as the name. A section beside an
+    /// `http://` endpoint is refused.
+    pub tls: Option<crate::tls::ClientTlsConfig>,
+
+    /// Proxy the `endpoint` connection goes through: `none` (default),
+    /// `system` (the machine's proxy) or a proxy URL. The connection is an
+    /// HTTP CONNECT tunnel, and TLS runs inside it. See
+    /// [`ProxyConfig`](crate::transport::ProxyConfig).
+    pub proxy: crate::transport::ProxyConfig,
 
     /// Enable Vector wire protocol compatibility on the same server.
     /// When true, the server also accepts `/vector.Vector/PushEvents` RPCs
@@ -101,27 +155,111 @@ pub struct GrpcConfig {
 
     /// Outbound message filters (applied on send before transport dispatches).
     pub filters_out: Vec<crate::transport::filter::FilterRule>,
+
+    /// Joining small `send_batch` blocks for `endpoint` into one `RouteBatch`
+    /// call.
+    pub coalesce: CoalesceConfig,
+
+    /// Removed: an `https://` endpoint runs TLS.
+    #[doc(hidden)]
+    #[serde(skip_serializing, deserialize_with = "removed_tls_enabled")]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub tls_enabled: Removed,
+
+    /// Removed: `tls.ca_paths` with `tls.trust: bundle`.
+    #[doc(hidden)]
+    #[serde(skip_serializing, deserialize_with = "removed_tls_ca_path")]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub tls_ca_path: Removed,
+
+    /// Removed: `tls.server_name`.
+    #[doc(hidden)]
+    #[serde(skip_serializing, deserialize_with = "removed_tls_domain")]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub tls_domain: Removed,
+
+    /// Removed: `tls.client_cert_path`.
+    #[doc(hidden)]
+    #[serde(skip_serializing, deserialize_with = "removed_tls_client_cert_path")]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub tls_client_cert_path: Removed,
+
+    /// Removed: `tls.client_key_path`.
+    #[doc(hidden)]
+    #[serde(skip_serializing, deserialize_with = "removed_tls_client_key_path")]
+    #[cfg_attr(feature = "config-schema", schemars(skip))]
+    pub tls_client_key_path: Removed,
+}
+
+crate::tls_config::removed_keys! {
+    removed_tls_enabled: "tls_enabled" => "an https:// endpoint, which runs TLS";
+    removed_tls_ca_path: "tls_ca_path" => "tls.ca_paths with tls.trust: bundle";
+    removed_tls_domain: "tls_domain" => "tls.server_name";
+    removed_tls_client_cert_path: "tls_client_cert_path" => "tls.client_cert_path";
+    removed_tls_client_key_path: "tls_client_key_path" => "tls.client_key_path";
+}
+
+/// How `send_batch` joins small blocks for one endpoint into one `RouteBatch`
+/// call.
+///
+/// When a call slot is free, the next queued block goes out with every block
+/// queued behind it, up to `max_batch_bytes` and `max_message_size` encoded,
+/// with no timer. A block at that cap or over it is sent at once on its own.
+/// `send_timeout_ms` bounds the wait for a slot too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct CoalesceConfig {
+    /// Join blocks. `false` sends every `send_batch` as its own call.
+    pub enabled: bool,
+
+    /// Most bytes one joined call carries, encoded.
+    pub max_batch_bytes: u64,
+
+    /// Calls in flight to the endpoint at once, joined calls only.
+    pub in_flight: usize,
+}
+
+impl Default for CoalesceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_batch_bytes: 65_536,
+            in_flight: 4,
+        }
+    }
 }
 
 impl Default for GrpcConfig {
     fn default() -> Self {
         Self {
             listen: None,
+            listen_tls: None,
+            allow_insecure_transport: false,
             endpoint: None,
             recv_buffer_size: 10_000,
             recv_timeout_ms: 100,
             send_timeout_ms: DEFAULT_SEND_TIMEOUT_MS,
             max_message_size: 16 * 1024 * 1024, // 16 MB
-            compression: false,
-            tls_enabled: false,
-            tls_ca_path: None,
-            tls_domain: None,
-            tls_client_cert_path: None,
-            tls_client_key_path: None,
+            max_queued_bytes: 64 * 1024 * 1024,
+            max_concurrent_streams: 64,
+            max_requests_per_connection: 64,
+            http2_keepalive_interval_ms: 60_000,
+            http2_keepalive_timeout_ms: 20_000,
+            request_timeout_ms: 0,
+            compression: Compression::NONE,
+            tls: None,
+            proxy: crate::transport::ProxyConfig::None,
             #[cfg(feature = "transport-grpc-vector-compat")]
             vector_compat: false,
             filters_in: Vec::new(),
             filters_out: Vec::new(),
+            coalesce: CoalesceConfig::default(),
+            tls_enabled: Removed,
+            tls_ca_path: Removed,
+            tls_domain: Removed,
+            tls_client_cert_path: Removed,
+            tls_client_key_path: Removed,
         }
     }
 }
@@ -155,11 +293,61 @@ impl GrpcConfig {
         }
     }
 
-    /// Enable gzip compression.
+    /// Send requests compressed with `compression`.
     #[must_use]
-    pub fn with_compression(mut self) -> Self {
-        self.compression = true;
+    pub fn with_compression(mut self, compression: Compression) -> Self {
+        self.compression = compression;
         self
+    }
+
+    /// `compression`, if [`GRPC_ACCEPTS`] takes it.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` naming the codecs gRPC takes, or a level.
+    pub fn check_compression(&self) -> crate::transport::TransportResult<()> {
+        GRPC_ACCEPTS
+            .check(self.compression)
+            .map(drop)
+            .map_err(|e| crate::transport::TransportError::Config(e.to_string()))
+    }
+
+    /// `listen` and `listen_tls` together: `listen_tls` needs `listen`, and a
+    /// production listener on anything but loopback needs `listen_tls` or
+    /// `allow_insecure_transport`. `is_production` is
+    /// [`crate::env::is_production`]'s answer, passed in so the rule can be
+    /// tested for both postures.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` when `listen_tls` is set with no `listen`, or
+    /// `listen` would serve plaintext off the host in production.
+    pub(crate) fn check_listen(
+        &self,
+        is_production: bool,
+    ) -> crate::transport::TransportResult<()> {
+        if self.listen_tls.is_some() && self.listen.is_none() {
+            return Err(crate::transport::TransportError::Config(
+                "gRPC: listen_tls needs listen".to_string(),
+            ));
+        }
+        if is_production
+            && !self.allow_insecure_transport
+            && self.listen_tls.is_none()
+            && self
+                .listen
+                .as_deref()
+                .is_some_and(|listen| !is_loopback(listen))
+        {
+            return Err(crate::transport::TransportError::Config(
+                "gRPC: listen with no listen_tls receives data unencrypted and is not \
+                 permitted in production -- set listen_tls, or set \
+                 allow_insecure_transport=true to deliberately opt in (e.g. mesh-encrypted \
+                 in-cluster traffic)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Set max message size.
@@ -179,3 +367,85 @@ impl GrpcConfig {
 }
 
 impl crate::transport::traits::FromCascade for GrpcConfig {}
+
+/// Whether `listen` binds a loopback address: an IP in 127.0.0.0/8, `::1`, or
+/// the host `localhost`. Traffic to it never leaves the host.
+fn is_loopback(listen: &str) -> bool {
+    match listen.parse::<std::net::SocketAddr>() {
+        Ok(addr) => addr.ip().is_loopback(),
+        Err(_) => listen
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
+    }
+}
+
+#[cfg(all(test, feature = "yaml", feature = "figment"))]
+mod tests {
+    use super::*;
+
+    /// A removed TLS key fails the load, naming its replacement, where the
+    /// client would dial with the key dropped.
+    #[test]
+    fn a_removed_tls_key_fails_the_load() {
+        crate::tls_config::assert_removed::<GrpcConfig>(&[
+            (r#"{"tls_enabled": true}"#, "https://"),
+            (r#"{"tls_ca_path": "/ca.pem"}"#, "tls.ca_paths"),
+            (r#"{"tls_domain": "loader"}"#, "tls.server_name"),
+            (
+                r#"{"tls_client_cert_path": "/c.pem"}"#,
+                "tls.client_cert_path",
+            ),
+            (
+                r#"{"tls_client_key_path": "/k.pem"}"#,
+                "tls.client_key_path",
+            ),
+        ]);
+    }
+
+    /// The `tls` section reaches the config through the cascade, from YAML
+    /// and from the environment, which wins.
+    #[cfg(feature = "config")]
+    #[test]
+    fn the_tls_section_reaches_the_config_through_the_cascade() {
+        use crate::tls::{ClientTlsConfig, CryptoProfile, KeyShare, ServerTlsConfig, TrustChoice};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "grpc:\n  listen: 0.0.0.0:6000\n  listen_tls:\n    cert_file: /etc/tls/push.pem\n    \
+             key_file: /etc/tls/push.key\n  endpoint: https://loader:6000\n  tls:\n    \
+             profile: cnsa2\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
+             server_name: loader\n",
+        )
+        .unwrap();
+        temp_env::with_var("GRPCTLS__GRPC__TLS__KEY_SHARE", Some("classical"), || {
+            crate::config::setup(crate::config::ConfigOptions {
+                env_prefix: "GRPCTLS".to_string(),
+                config_paths: vec![dir.path().to_path_buf()],
+                search_standard_paths: false,
+                load_dotenv: false,
+                ..crate::config::ConfigOptions::default()
+            })
+            .unwrap();
+        });
+        let config = GrpcConfig::from_cascade().unwrap();
+        assert_eq!(
+            config.listen_tls,
+            Some(ServerTlsConfig::from_files(
+                "/etc/tls/push.pem",
+                "/etc/tls/push.key"
+            ))
+        );
+        assert_eq!(
+            config.tls,
+            Some(ClientTlsConfig {
+                profile: CryptoProfile::Cnsa2,
+                trust: TrustChoice::Bundle,
+                ca_paths: vec!["/etc/tls/ca.pem".into()],
+                server_name: Some("loader".to_string()),
+                key_share: KeyShare::Classical,
+                ..ClientTlsConfig::default()
+            })
+        );
+    }
+}
