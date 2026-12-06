@@ -15,11 +15,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 
-use cel::common::value::{CowVal, Val};
 use grippo::Value;
-use grippo::number::{Number, NumberReading};
 use grippo::record::{Json, Kind, Miss, Record};
 
 use super::MAX_TARGETS;
@@ -509,7 +506,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
             Condition::Always => true,
             Condition::Native(matcher) => self.matches(matcher, slots, cache),
             Condition::Lowered(program) => self.lowered_holds(program, slots),
-            Condition::Cel(program) => self.cel_holds(program, slots),
         }
     }
 
@@ -570,20 +566,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
         })
     }
 
-    fn cel_holds(&self, program: &cel::Program, slots: &[Option<Assignment<'a>>]) -> bool {
-        let Some(env) = &self.set.cel_env else {
-            return false;
-        };
-        let resolver = Resolver {
-            pass: self,
-            slots,
-            json: self.record.json(),
-        };
-        let mut context = cel::Context::with_env(Arc::clone(env));
-        context.set_variable_resolver(&resolver);
-        matches!(program.execute(&context), Ok(cel::Value::Bool(true)))
-    }
-
     fn resolve(
         &self,
         action: &'a Action,
@@ -599,63 +581,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
                     .get(key.as_ref())
                     .map(|value| Cow::Borrowed(value.as_str()))
             }
-        }
-    }
-}
-
-/// Feeds a CEL condition the record's fields and other targets' values, read
-/// as [`Pass::read`] reads them.
-struct Resolver<'p, 'a, R: ?Sized> {
-    pass: &'p Pass<'a, R>,
-    slots: &'p [Option<Assignment<'a>>],
-    json: Option<Cow<'a, [u8]>>,
-}
-
-impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
-    /// The record's top-level field `name` as a CEL value.
-    fn root(&self, name: &str) -> Option<cel::Value> {
-        let lazy = sonic_rs::get_from_slice(self.json.as_deref()?, [name]).ok()?;
-        let value: serde_json::Value = sonic_rs::from_str(lazy.as_raw_str()).ok()?;
-        Some(crate::expression::evaluator::json_to_cel(&value))
-    }
-}
-
-impl<R: FieldSource + ?Sized> cel::context::VariableResolver for Resolver<'_, '_, R> {
-    fn resolve<'b>(&'b self, name: &str) -> Option<CowVal<'b, 'b>> {
-        let value: Box<dyn Val> = self.value(name)?.try_into().ok()?;
-        Some(CowVal::Owned(value))
-    }
-}
-
-impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
-    /// The value a CEL condition reads for `name`: another target's, else the
-    /// record's top-level field.
-    fn value(&self, name: &str) -> Option<cel::Value> {
-        let other = self
-            .pass
-            .set
-            .targets
-            .iter()
-            .position(|t| t.field.as_str() == name)
-            .filter(|&i| i != self.pass.target);
-        let Some(other) = other else {
-            return self.root(name);
-        };
-        if let Some(assigned) = &self.slots[other] {
-            return Some(cel::Value::String(Arc::new(assigned.value.to_string())));
-        }
-        let field = &self.pass.set.targets[other].field;
-        match self.pass.record.unassigned_target(field) {
-            Lookup::Text(text) => Some(cel::Value::String(Arc::new(text.into_owned()))),
-            Lookup::Number(text) => Some(match NumberReading::Cel.read(&text) {
-                Some(Number::Int(n)) => cel::Value::Int(n),
-                Some(Number::UInt(n)) => cel::Value::UInt(n),
-                Some(Number::Float(n)) => cel::Value::Float(n),
-                _ => cel::Value::String(Arc::new(text.into_owned())),
-            }),
-            Lookup::Null => Some(cel::Value::Null),
-            Lookup::Composite => self.root(name),
-            Lookup::Missing => None,
         }
     }
 }
@@ -782,7 +707,7 @@ mod tests {
         // (number text, how both read it)
         let cases: [(&str, Result<Value<'_>, Miss>); 7] = [
             ("-7", Ok(Value::Int(-7))),
-            ("18446744073709551615", Ok(Value::Uint(u64::MAX))),
+            ("18446744073709551615", Ok(Value::UInt(u64::MAX))),
             (
                 "18446744073709551616",
                 Ok(Value::Float(18_446_744_073_709_551_616.0)),

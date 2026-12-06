@@ -11,9 +11,8 @@
 //! `serde_json::Value`, for a record already parsed.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 
-use grippo::json::{Kind, Paths, Slot, Slots};
+use grippo::json::{Kind, Paths, Slot};
 use grippo::path::Path;
 
 /// A dotted field path, split once when the rule set compiles.
@@ -169,30 +168,23 @@ impl<'a> JsonPayload<'a> {
     }
 }
 
-thread_local! {
-    /// Scratch for [`JsonPayload`] reads, reused from one lookup to the next.
-    static SLOTS: RefCell<Slots> = const { RefCell::new(Slots::new()) };
-}
-
 impl FieldSource for JsonPayload<'_> {
     /// The first value at `path`, read by grippo with every value it passes
     /// checked. A malformed one is [`Lookup::Missing`].
     fn lookup(&self, path: &FieldPath) -> Lookup<'_> {
-        let slot = SLOTS.with_borrow_mut(|slots| {
-            path.read
-                .read_with(self.bytes, slots)
-                .get(0)
-                .unwrap_or(Slot::Malformed)
+        let slot = path.read.read(self.bytes, |values| {
+            values.get(0).unwrap_or(Slot::Malformed)
         });
         let Slot::Found(raw) = slot else {
             return Lookup::Missing;
         };
         match raw.kind() {
             Kind::Null => Lookup::Null,
-            Kind::Object | Kind::Array => Lookup::Composite,
             Kind::Bool => Lookup::Text(Cow::Borrowed(raw.text())),
             Kind::Number => Lookup::Number(normalised_number(Cow::Borrowed(raw.text()))),
-            Kind::String => raw.to_str().map_or(Lookup::Missing, Lookup::Text),
+            Kind::Str => raw.to_str().map_or(Lookup::Missing, Lookup::Text),
+            // Map, List, and any kind grippo adds later: present but not comparable.
+            _ => Lookup::Composite,
         }
     }
 

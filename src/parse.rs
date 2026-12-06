@@ -248,9 +248,10 @@ mod tests {
         let registry = registry();
         let settings = serde_json::json!({ "x": 1 });
         // (name, settings, the built parser's name or the start of the error)
-        let cases: [(&str, Option<&serde_json::Value>, Result<&str, &str>); 8] = [
+        let cases: [(&str, Option<&serde_json::Value>, Result<&str, &str>); 9] = [
             ("probe", None, Ok("probe")),
-            ("probe:fw.eu-1", None, Ok("probe:fw.eu-1")),
+            ("probe:fw-eu-1", None, Ok("probe:fw-eu-1")),
+            ("probe:fw.eu-1", None, Err("parser name \"probe:fw.eu-1\"")),
             (
                 "liar:fw",
                 None,

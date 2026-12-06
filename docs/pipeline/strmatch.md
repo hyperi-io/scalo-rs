@@ -31,5 +31,4 @@ Without `logger` the fall-through logs nothing, and without `metrics` it counts 
 
 - [rules.md](rules.md) -- the `regex` test compiles through `StrMatcher::new`
 - [parse.md](parse.md) -- grippo's parse driver, which runs strmatch signatures to pick a parser
-- [`../../benches/strmatch.rs`](../../benches/strmatch.rs) -- the tier budgets measured through scalo's re-export
 - [../feature-flags.md](../feature-flags.md) -- `strmatch`

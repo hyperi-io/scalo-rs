@@ -26,8 +26,12 @@ Each `grippo-<name>` feature turns on grippo's feature of that name and the re-e
 | `grippo-format-csv` | `format-csv` | the CSV parser |
 | `grippo-format-w3c` | `format-w3c` | the W3C extended log parser |
 | `grippo-format-dissect` | `format-dissect` | the dissect parser |
+| `grippo-format-prometheus` | `format-prometheus` | the Prometheus text exposition parser |
+| `grippo-format-http` | `format-http` | the HTTP request and response parser |
+| `grippo-windows` | `windows` | a Windows command line split into arguments as the C runtime and PowerShell read it |
 | `grippo-decode-text` | `decode-text` | `grippo::decode` and `grippo::charset::Transcoder`: UTF-16 and the WHATWG code pages read to UTF-8, and a stream in one of them decoded before it is split |
 | `grippo-framing` | `framing` | `grippo::framing`: records split from a byte stream (LF, octet-counted, NUL for GELF, JSON values, a streaming JSON array), each cut record held up to a cap |
+| `grippo-tokio` | `tokio` | `grippo::framing::tokio`: a tokio-util codec and async forms of the framing I/O helpers |
 | `grippo-scrub` | `scrub` | `grippo::scrub::Scrubber`: secret, field and text masking |
 | `grippo-scrub-json` | `scrub-json` | `Scrubber::scrub_value_with` over a JSON value |
 

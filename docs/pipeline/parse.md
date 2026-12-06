@@ -47,7 +47,7 @@ PARSERS.register(
 )?;
 ```
 
-- A name is `format` or `format:instance`, such as `kv:firewall`. Both reach the `kv` constructor, which tells them apart by the name it gets.
+- A name is `format` or `format:instance`, such as `kv:firewall`. Both reach the `kv` constructor, which tells them apart by the name it gets. An instance name has no `.`, because it prefixes field paths.
 - `auto`, `each`, `field`, `raw` and `reject` are chain keywords, so the registry refuses them as formats.
 - A name that breaks the rule is `ResolveError::BadName` and an unregistered format `Unknown`. A bare format must build a parser of that name, and an instance one of that format, or it's `Settings`.
 - `auto` and `auto*` choose among the formats whose constructor builds with no settings. One that needs settings is never a candidate.

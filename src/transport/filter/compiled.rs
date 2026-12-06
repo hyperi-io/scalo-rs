@@ -52,15 +52,10 @@ pub enum CompiledFilter {
         /// missing field.
         on_error: CelOnError,
     },
-    // Tier 2/3 -- CEL expression (feature-gated)
+    /// Tier 2/3: text the lowering refuses, run by grippo on cel-rust.
     #[cfg(feature = "expression")]
     CelExpression {
-        program: cel::Program,
-        /// The top-level keys the expression reads. A nested path such as `source.name` is
-        /// read through its root, so CEL gets the whole `source` object to select from.
-        fields: Vec<String>,
-        /// `fields` in the same order, read from a payload in one pass.
-        paths: grippo::json::Paths,
+        program: Program,
         expression_text: String,
         tier: FilterTier,
         action: FilterAction,
@@ -120,44 +115,29 @@ impl CompiledFilter {
         match classification {
             ClassifyResult::Tier1 => Err(format!("filter {expr:?} does not lower")),
             #[cfg(feature = "expression")]
-            ClassifyResult::Tier2 { fields } => {
+            ClassifyResult::Tier2 { .. } | ClassifyResult::Tier3 { .. } => {
                 super::budget::check_static_budget(expr, &tier_config.budget)
                     .map_err(|e| e.to_string())?;
-                let program = crate::expression::compile(expr)
-                    .map_err(|e| format!("CEL compilation failed: {e}"))?;
-                let (fields, paths) = context_roots(fields)?;
-                Ok(Self::CelExpression {
-                    program,
-                    fields,
-                    paths,
-                    expression_text,
-                    tier: FilterTier::Tier2,
-                    action,
-                    max_payload_bytes: tier_config.budget.max_payload_bytes,
-                    on_error: tier_config.cel_on_error,
-                })
-            }
-            #[cfg(feature = "expression")]
-            ClassifyResult::Tier3 { fields } => {
-                super::budget::check_static_budget(expr, &tier_config.budget)
-                    .map_err(|e| e.to_string())?;
-                // `allow_complex_filters_in/out` already approved this
-                // Tier-3 filter, so it compiles with every restricted CEL
-                // category allowed rather than asking a second switch.
+                // The Tier 3 gate already approved every restricted CEL
+                // category, so it doesn't ask a second switch.
+                let complex = tier == FilterTier::Tier3;
                 let profile = crate::expression::ProfileConfig {
-                    allow_regex: true,
-                    allow_iteration: true,
-                    allow_time: true,
+                    allow_regex: complex,
+                    allow_iteration: complex,
+                    allow_time: complex,
                 };
-                let program = crate::expression::compile_with_config(expr, &profile)
-                    .map_err(|e| format!("CEL compilation failed: {e}"))?;
-                let (fields, paths) = context_roots(fields)?;
+                let found = crate::expression::scan_profile(expr, &profile);
+                if let Some(first) = found.first() {
+                    return Err(format!("CEL compilation failed: {}", first.message));
+                }
+                let mut options = lowering(complex);
+                options.fallback = grippo::expr::Fallback::Cel;
+                let program = Program::compile_with(expr, &options)
+                    .map_err(|e| format!("CEL compilation failed: {}", e.why))?;
                 Ok(Self::CelExpression {
                     program,
-                    fields,
-                    paths,
                     expression_text,
-                    tier: FilterTier::Tier3,
+                    tier,
                     action,
                     max_payload_bytes: tier_config.budget.max_payload_bytes,
                     on_error: tier_config.cel_on_error,
@@ -191,21 +171,11 @@ impl CompiledFilter {
             #[cfg(feature = "expression")]
             Self::CelExpression {
                 program,
-                fields,
-                paths,
                 action,
                 max_payload_bytes,
                 on_error,
                 ..
-            } => evaluate_cel(
-                payload,
-                program,
-                fields,
-                paths,
-                *action,
-                *max_payload_bytes,
-                *on_error,
-            ),
+            } => evaluate_cel(payload, program, *action, *max_payload_bytes, *on_error),
         }
     }
 
@@ -262,28 +232,6 @@ impl CompiledFilter {
             } => expression_text,
         }
     }
-}
-
-/// The root segment of each field path, once each, in first-seen order, and
-/// the paths that read them.
-///
-/// CEL resolves `source.name` as member `name` of the variable `source`, so the context
-/// must declare `source` as the whole object, not a variable called `source.name`.
-#[cfg(feature = "expression")]
-fn context_roots(fields: Vec<String>) -> Result<(Vec<String>, grippo::json::Paths), String> {
-    let mut roots: Vec<String> = Vec::with_capacity(fields.len());
-    for field in fields {
-        let root = field.split('.').next().unwrap_or_default();
-        if !roots.iter().any(|r| r == root) {
-            roots.push(root.to_owned());
-        }
-    }
-    let paths = roots
-        .iter()
-        .map(|root| grippo::path::Path::from_keys([root.as_str()]))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("filter field: {e}"))?;
-    Ok((roots, grippo::json::Paths::new(paths)))
 }
 
 #[cfg(test)]
@@ -355,70 +303,36 @@ fn miss(add: CelMisses) {
     }
 }
 
-#[cfg(feature = "expression")]
-thread_local! {
-    /// This thread's scratch for reading a payload's fields.
-    static SLOTS: std::cell::RefCell<grippo::json::Slots> =
-        const { std::cell::RefCell::new(grippo::json::Slots::new()) };
-}
-
 /// Evaluate a Tier 2/3 CEL expression against a JSON payload.
-///
-/// Every field is read in one pass over the payload. Per call, the allocations
-/// are the context's `Vec` and each found field's `serde_json::Value`, and the
-/// field names are borrowed from the filter.
 ///
 /// A payload over `max_payload_bytes`, or one the program can't evaluate to a
 /// bool, takes `on_error`: no action for `pass`, the rule's for `match`.
 #[cfg(feature = "expression")]
 fn evaluate_cel(
     payload: &[u8],
-    program: &cel::Program,
-    fields: &[String],
-    paths: &grippo::json::Paths,
+    program: &Program,
     action: FilterAction,
     max_payload_bytes: usize,
     on_error: CelOnError,
 ) -> Option<FilterAction> {
-    let missed = |add: CelMisses| {
-        miss(add);
-        (on_error == CelOnError::Match).then_some(action)
-    };
-    // Gate 2: skip oversized payloads. Data-driven CEL cost scales with
-    // payload size -- caps the worst case.
-    if payload.len() > max_payload_bytes {
-        return missed(CelMisses {
+    // Gate 2: CEL cost scales with payload size, so oversized payloads skip.
+    let add = if payload.len() > max_payload_bytes {
+        CelMisses {
             skips: 1,
             errors: 0,
-        });
-    }
-
-    let extracted: Vec<(&String, serde_json::Value)> = SLOTS.with_borrow_mut(|slots| {
-        let values = paths.read_with(payload, slots);
-        fields
-            .iter()
-            .zip(values.iter())
-            .filter_map(|(field, slot)| {
-                let raw = slot.found()?;
-                Some((field, sonic_rs::from_str(raw.text()).ok()?))
-            })
-            .collect()
-    });
-
-    // `build_context` takes `(&String, &JsonValue)`. `extracted.iter()` yields
-    // `&(&String, JsonValue)`, so we re-borrow the value to match.
-    let error = CelMisses {
-        skips: 0,
-        errors: 1,
+        }
+    } else {
+        match program.eval(payload) {
+            Outcome::True => return Some(action),
+            Outcome::False => return None,
+            Outcome::Error(_) => CelMisses {
+                skips: 0,
+                errors: 1,
+            },
+        }
     };
-    let Ok(ctx) = crate::expression::build_context(extracted.iter().map(|(k, v)| (*k, v))) else {
-        return missed(error);
-    };
-    match program.execute(&ctx) {
-        Ok(cel::Value::Bool(true)) => Some(action),
-        Ok(cel::Value::Bool(false)) => None,
-        _ => missed(error),
-    }
+    miss(add);
+    (on_error == CelOnError::Match).then_some(action)
 }
 
 #[cfg(test)]
