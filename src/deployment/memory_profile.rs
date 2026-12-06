@@ -102,7 +102,23 @@ pub enum MemoryReading {
     TaskInfo,
 }
 
+/// Percent added to `max_bytes` for the memory limit a generator derives. A
+/// bench window samples the peak and never bounds it. The scalo-service chart
+/// repeats this figure as `$memoryHeadroom` in `_resources.tpl`.
+pub const MEMORY_LIMIT_HEADROOM_PERCENT: u64 = 25;
+
 impl MemoryProfile {
+    /// The memory limit the profile implies: `max_bytes` plus
+    /// [`MEMORY_LIMIT_HEADROOM_PERCENT`], rounded up.
+    #[must_use]
+    pub fn limit_bytes(&self) -> u64 {
+        self.max_bytes.saturating_add(
+            self.max_bytes
+                .saturating_mul(MEMORY_LIMIT_HEADROOM_PERCENT)
+                .div_ceil(100),
+        )
+    }
+
     /// The field at fault and why, for a profile no bench run writes.
     pub(crate) fn fault(&self) -> Option<(&'static str, String)> {
         let optional = [
@@ -184,6 +200,7 @@ mod tests {
             assert_eq!(serde_json::to_value(reading).unwrap(), name);
         }
         assert_eq!(profile.fault(), None);
+        assert_eq!(profile.limit_bytes(), 80 << 20);
     }
 
     /// A profile written before the bench measured the sustained rate and the

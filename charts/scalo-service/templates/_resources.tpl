@@ -5,8 +5,11 @@ empty string in values drops that entry, for a deployment that runs without, say
 limit.
 
 The memory profile requests its average and limits its highest sample plus 25 percent,
-because a bench window samples the peak, it never bounds it. Helm reads the figures as
+because a bench window samples the peak, it never bounds it. The figure matches
+MEMORY_LIMIT_HEADROOM_PERCENT in src/deployment/memory_profile.rs. Helm reads the figures as
 floats, so they go through int64 before toString, or 104857600 renders as 1.048576e+08.
+
+A request above the limit is refused by Kubernetes, so the limit rises to the request.
 */}}
 {{- define "scalo-service.resources" -}}
 {{- $contract := include "scalo-service.contract" . | fromJson -}}
@@ -28,5 +31,30 @@ floats, so they go through int64 before toString, or 104857600 renders as 1.0485
 {{- end -}}
 {{- if not $target }}{{ $_ := unset $resources $kind }}{{ end -}}
 {{- end -}}
+{{- $requested := get (get $resources "requests" | default dict) "memory" | default "" -}}
+{{- $limited := get (get $resources "limits" | default dict) "memory" | default "" -}}
+{{- if and $requested $limited -}}
+{{- $request := include "scalo-service.quantityBytes" $requested | float64 -}}
+{{- $limit := include "scalo-service.quantityBytes" $limited | float64 -}}
+{{- if and (ge $request 0.0) (ge $limit 0.0) (gt $request $limit) -}}
+{{- $_ := set (get $resources "limits") "memory" $requested -}}
+{{- end -}}
+{{- end -}}
 {{- toJson $resources -}}
+{{- end -}}
+
+{{/*
+scalo-service.quantityBytes -- a Kubernetes memory quantity in bytes, or -1 for one this
+cannot read (an exponent, or a milli suffix), so the caller leaves it alone.
+*/}}
+{{- define "scalo-service.quantityBytes" -}}
+{{- $text := toString . -}}
+{{- $number := regexFind "^[0-9]+(\\.[0-9]+)?" $text -}}
+{{- $units := dict "" 1 "k" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 "P" 1000000000000000 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "Pi" 1125899906842624 -}}
+{{- $unit := trimPrefix $number $text -}}
+{{- if and $number (hasKey $units $unit) -}}
+{{- mulf $number (get $units $unit) -}}
+{{- else -}}
+-1
+{{- end -}}
 {{- end -}}

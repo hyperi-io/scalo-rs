@@ -30,3 +30,25 @@ tests:
               memory: 512Mi
             limits:
               cpu: 500m
+
+  - it: raises the limit to a request above it, in any unit
+    set:
+      resources.requests.memory: 512Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+  - it: leaves a request at or below the limit alone
+    set:
+      resources.requests.memory: 160Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: "167772160"
