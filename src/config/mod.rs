@@ -78,7 +78,8 @@ pub mod sensitive;
 mod yaml_file;
 
 pub use load::{
-    Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_strict, log_deferred,
+    Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_managed_text,
+    load_typed_strict, log_deferred,
 };
 pub use managed::ManagedSource;
 
@@ -293,6 +294,16 @@ impl Config {
 
     /// [`Config::new`] with the managed layer already read.
     fn build(opts: ConfigOptions, managed: Option<&ManagedLayer>) -> Result<Self, ConfigError> {
+        Self::build_with(opts, managed, None)
+    }
+
+    /// [`Config::build`], with `settings` merged as the settings layer after
+    /// every `settings.yaml` found, as a file in `config_paths` would be.
+    pub(super) fn build_with(
+        opts: ConfigOptions,
+        managed: Option<&ManagedLayer>,
+        settings: Option<&YamlFile>,
+    ) -> Result<Self, ConfigError> {
         for path in &opts.config_paths {
             Self::check_named_path(path)?;
         }
@@ -325,6 +336,9 @@ impl Config {
         // 5. settings.yaml
         for path in Self::find_config_files("settings", &search) {
             figment = figment.merge(YamlFile::new(path));
+        }
+        if let Some(settings) = settings {
+            figment = figment.merge(settings);
         }
 
         // 4. settings.{env}.yaml, for the environment `get_app_env` resolves

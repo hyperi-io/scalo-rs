@@ -139,12 +139,33 @@ mod tests {
             );
         }
 
+        let pem = crate::tls::ClientIdentityPem::new(
+            leaf.cert_pem.as_str(),
+            leaf.key_pem.as_bytes().to_vec(),
+        );
+        let both = ClientTlsConfig {
+            client_cert_path: Some(cert.clone()),
+            client_key_path: Some(key.clone()),
+            client_identity_pem: Some(pem.clone()),
+            ..pinned(&ca)
+        };
+        let Some(TransportError::Config(message)) = build(&both, ENDPOINT) else {
+            panic!("paths and PEM bytes both built a client");
+        };
+        assert!(message.contains("not both"), "{message}");
+
         let good = ClientTlsConfig {
             client_cert_path: Some(cert),
             client_key_path: Some(key),
             ..pinned(&ca)
         };
-        let client = VectorCompatClient::connect_lazy_tls(ENDPOINT, 1000, &good);
-        assert!(client.is_ok(), "{:?}", client.err());
+        let from_bytes = ClientTlsConfig {
+            client_identity_pem: Some(pem),
+            ..pinned(&ca)
+        };
+        for tls in [good, from_bytes] {
+            let client = VectorCompatClient::connect_lazy_tls(ENDPOINT, 1000, &tls);
+            assert!(client.is_ok(), "{:?}", client.err());
+        }
     }
 }

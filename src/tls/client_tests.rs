@@ -230,6 +230,11 @@ fn each_trust_choice_trusts_what_it_names_and_nothing_else() {
     }
 }
 
+/// `cert` and `key` as an identity held in memory.
+fn pem(cert: &str, key: &str) -> crate::tls::ClientIdentityPem {
+    crate::tls::ClientIdentityPem::new(cert, key.as_bytes().to_vec())
+}
+
 /// A server that asks for a client certificate from CA a, against each trust
 /// choice presenting each kind of identity.
 #[test]
@@ -282,6 +287,33 @@ fn mutual_tls_presents_the_identity_under_every_trust_choice() {
                 "a certificate file that is not there",
                 base().with_identity(pki.path("gone.pem"), &key),
                 build_fails("gone.pem"),
+            ),
+            (
+                "the identity as PEM bytes",
+                base().with_identity_pem(pem(&good.cert_pem, &good.key_pem)),
+                Outcome::Connects,
+            ),
+            (
+                "PEM bytes from another CA",
+                base().with_identity_pem(pem(&foreign.cert_pem, &foreign.key_pem)),
+                Outcome::Refused,
+            ),
+            (
+                "PEM bytes holding no key",
+                base().with_identity_pem(pem(&good.cert_pem, &good.cert_pem)),
+                build_fails("client key"),
+            ),
+            (
+                "PEM bytes holding no certificate",
+                base().with_identity_pem(pem(&good.key_pem, &good.key_pem)),
+                build_fails("holds no certificate"),
+            ),
+            (
+                "files and PEM bytes both",
+                base()
+                    .with_identity(&cert, &key)
+                    .with_identity_pem(pem(&good.cert_pem, &good.key_pem)),
+                build_fails("not both"),
             ),
         ];
         for (name, tls, expected) in cases {

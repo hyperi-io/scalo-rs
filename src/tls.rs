@@ -85,8 +85,8 @@ pub use server::{CertResolver, HandshakeError, Reloaded, ServerTls, ServerTlsOpt
 
 pub use crate::crypto::{CryptoProfile, KeyShare, OpenSslLists, TlsProfiles};
 pub use crate::tls_config::{
-    ClientAuth, ClientTlsConfig, InvalidPin, ServerTlsConfig, SpkiPin, TlsFailure, TrustChoice,
-    Whose,
+    ClientAuth, ClientIdentityPem, ClientTlsConfig, InvalidPin, ServerTlsConfig, SpkiPin,
+    TlsFailure, TrustChoice, Whose,
 };
 
 /// Errors building a TLS client or server config.

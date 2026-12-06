@@ -102,6 +102,8 @@ fn load_config(&self, path: Option<&str>) -> Result<LoaderConfig, CliError> {
 
 `config::load_typed_cascade(path, prefix, managed)` does the same and returns `Loaded { config, cascade }`, the cascade by value, instead of setting up the global one. `load_typed` and `load_typed_managed` build theirs through it.
 
+Each form reads the named file once, and the text it read is both `T` and the cascade's settings layer. An app that reads and checks the file itself, its owner or mode say, passes that text to `config::load_typed_managed_text(text, file_label, prefix, managed)`, so a file swapped after the check is never loaded. `file_label` names the file in errors and log lines.
+
 The config type derives `Serialize` as well as `Deserialize`, because the env merge round-trips it. A `#[serde(skip)]` field comes back at its default, so set it after the call.
 
 `run_app` loads the config before it sets up logging, because the logger reads its settings from that config. So `load_typed` holds the lines it would log until a subscriber exists, and `logger::setup` emits them. An app that installs its own subscriber calls `config::log_deferred()` after doing so.

@@ -1868,8 +1868,13 @@ impl KafkaConfig {
             }
             _ => {}
         }
-        tls.identity_paths()
-            .map_err(|e| format!("kafka: tls: {e}"))?;
+        if let Some(crate::tls_config::ClientIdentitySource::Pem(pem)) =
+            tls.identity().map_err(|e| format!("kafka: tls: {e}"))?
+            && (std::str::from_utf8(pem.cert_pem()).is_err()
+                || std::str::from_utf8(pem.key_pem()).is_err())
+        {
+            return refuse("client_identity_pem must be PEM text, which librdkafka takes as UTF-8");
+        }
         crate::crypto::TlsProfiles::from_cascade().map_err(|e| format!("kafka: {e}"))?;
         Ok(())
     }

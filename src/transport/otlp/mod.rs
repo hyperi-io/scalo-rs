@@ -274,7 +274,9 @@ impl OtlpTransport {
             timeout_ms = config.timeout_ms,
             max_retry_delay_ms = config.max_retry_delay_ms,
             tls = tls.as_ref().map_or("none", |t| t.trust.as_str()),
-            mutual_tls = tls.as_ref().is_some_and(|t| t.identity.is_some()),
+            mutual_tls = tls
+                .as_ref()
+                .is_some_and(crate::tls::ClientTls::presents_identity),
             headers = config.headers.len(),
             guarantee = %DeliveryGuarantee::Acknowledged,
             "OTLP transport built"

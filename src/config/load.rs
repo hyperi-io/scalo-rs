@@ -9,7 +9,7 @@
 //! [`load_typed`]: the app's own config struct, from the file it was started
 //! with or from the cascade, with environment overrides applied.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use figment::Figment;
@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 use super::env_text::EnvText;
 use super::flat_env::{ApplyFlatEnv, Normalize};
 use super::managed::{self, ManagedLayer, ManagedSource};
+use super::yaml_file::YamlFile;
 use super::{CONFIG, Config, ConfigError, ConfigOptions};
 use crate::yaml::{self, Profile};
 
@@ -65,7 +66,7 @@ pub fn load_typed<T>(path: Option<&str>, env_prefix: &str) -> Result<T, ConfigEr
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    load(path, env_prefix, None, Unknown::Note)
+    with_file(path, |file| load(file, env_prefix, None, Unknown::Note))
 }
 
 /// [`load_typed`] on the file at `path`, refusing a nested key no field of `T`
@@ -81,7 +82,9 @@ pub fn load_typed_strict<T>(path: &str, env_prefix: &str) -> Result<T, ConfigErr
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    load(Some(path), env_prefix, None, Unknown::Refuse)
+    with_file(Some(path), |file| {
+        load(file, env_prefix, None, Unknown::Refuse)
+    })
 }
 
 /// What a read does with a nested key no field takes.
@@ -109,7 +112,60 @@ pub fn load_typed_managed<T>(
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    load(path, env_prefix, Some(managed), Unknown::Note)
+    with_file(path, |file| {
+        load(file, env_prefix, Some(managed), Unknown::Note)
+    })
+}
+
+/// [`load_typed_managed`] on `text`, the config file's contents as the caller
+/// read and checked them, so no second read can load a file swapped after the
+/// check. `file_label` names the file in errors and log lines, as the path
+/// does for [`load_typed_managed`].
+///
+/// # Errors
+///
+/// As [`load_typed_managed`] with a path, less the file read.
+pub fn load_typed_managed_text<T>(
+    text: &str,
+    file_label: &str,
+    env_prefix: &str,
+    managed: &ManagedSource,
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    let file = File {
+        label: file_label,
+        text,
+    };
+    load(Some(file), env_prefix, Some(managed), Unknown::Note)
+}
+
+/// A named config file's contents, read once, and the label its errors name.
+#[derive(Clone, Copy)]
+struct File<'a> {
+    label: &'a str,
+    text: &'a str,
+}
+
+/// Run `load` on the file at `path`, read once here, or on none.
+///
+/// # Errors
+///
+/// [`ConfigError::Yaml`] when the file is missing, unreadable or over the
+/// config size limit, and every error `load` returns.
+fn with_file<R>(
+    path: Option<&str>,
+    load: impl FnOnce(Option<File<'_>>) -> Result<R, ConfigError>,
+) -> Result<R, ConfigError> {
+    let Some(path) = path else {
+        return load(None);
+    };
+    let text = yaml::read_capped(Path::new(path), Profile::Config)?;
+    load(Some(File {
+        label: path,
+        text: &text,
+    }))
 }
 
 /// An app's config struct and the cascade it was read from.
@@ -142,13 +198,15 @@ pub fn load_typed_cascade<T>(
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    let (cascade, read) = read_typed(path, env_prefix, managed, Unknown::Note)?;
-    let config = finish(read?, env_prefix)?;
-    Ok(Loaded { config, cascade })
+    with_file(path, |file| {
+        let (cascade, read) = read_typed(file, env_prefix, managed, Unknown::Note)?;
+        let config = finish(read?, env_prefix)?;
+        Ok(Loaded { config, cascade })
+    })
 }
 
 fn load<T>(
-    path: Option<&str>,
+    file: Option<File<'_>>,
     env_prefix: &str,
     source: Option<&ManagedSource>,
     unknown: Unknown,
@@ -156,17 +214,18 @@ fn load<T>(
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    let (cascade, read) = read_typed(path, env_prefix, source, unknown)?;
+    let (cascade, read) = read_typed(file, env_prefix, source, unknown)?;
     // The first cascade set up is kept, so a reload leaves it in place.
     let _ = CONFIG.set(cascade);
     finish(read?, env_prefix)
 }
 
-/// The cascade, and `T` read from the named file or from that cascade.
+/// The cascade, and `T` read from the named file's text or from that cascade.
+/// The text is the cascade's settings layer, so the file is never read here.
 ///
 /// The outer error is the cascade's, the inner one `T`'s.
 fn read_typed<T>(
-    path: Option<&str>,
+    file: Option<File<'_>>,
     env_prefix: &str,
     source: Option<&ManagedSource>,
     unknown: Unknown,
@@ -176,19 +235,17 @@ where
 {
     let options = ConfigOptions {
         env_prefix: env_prefix.to_string(),
-        config_paths: path.map(PathBuf::from).into_iter().collect(),
-        search_standard_paths: path.is_none(),
-        load_dotenv: path.is_none(),
+        search_standard_paths: file.is_none(),
+        load_dotenv: file.is_none(),
         managed: source.cloned(),
         ..ConfigOptions::default()
     };
-    // The file is read first so its errors are `Yaml`, located, before the
-    // cascade refuses the same file.
-    let from_file: Option<T> = path
-        .map(|path| read_file(Path::new(path), unknown))
-        .transpose()?;
+    // The text is parsed first so its errors are `Yaml`, located, before the
+    // cascade refuses the same text.
+    let from_file: Option<T> = file.map(|file| read_text(file, unknown)).transpose()?;
+    let settings = file.map(|file| YamlFile::text(file.label, file.text));
     let layer = managed::read(source)?;
-    let cascade = Config::build(options, layer.as_ref())?;
+    let cascade = Config::build_with(options, layer.as_ref(), settings.as_ref())?;
     let read = match from_file {
         Some(config) => overlay(config, layer.as_ref()),
         None => cascade.unmarshal(),
@@ -228,11 +285,11 @@ where
     Ok(merged)
 }
 
-/// Parse the named file into `T`, logging the keys it skipped and the lints,
-/// or refusing an unknown nested key under [`Unknown::Refuse`].
-fn read_file<T: DeserializeOwned>(path: &Path, unknown: Unknown) -> Result<T, ConfigError> {
-    let loaded = yaml::from_path_reporting::<T>(path, Profile::Config)?;
-    let file = path.display().to_string();
+/// Parse the named file's text into `T`, logging the keys it skipped and the
+/// lints, or refusing an unknown nested key under [`Unknown::Refuse`].
+fn read_text<T: DeserializeOwned>(source: File<'_>, unknown: Unknown) -> Result<T, ConfigError> {
+    let loaded = yaml::from_str_reporting::<T>(source.text, source.label, Profile::Config)?;
+    let file = source.label.to_string();
     if unknown == Unknown::Refuse
         && let Some(key) = loaded.unknown_keys.iter().find(|key| key.contains('.'))
     {
@@ -498,14 +555,58 @@ mod tests {
         let (_dir, path) = file("name: from-file\nkafka:\n  brokers: [a]\n  password: hunter2\n");
         let dict: figment::value::Dict = [("name".to_string(), "from-policy".into())].into();
         let layer = ManagedLayer::new("test".into(), dict);
-        let app: App = overlay(
-            read_file(Path::new(&path), Unknown::Note).unwrap(),
-            Some(&layer),
-        )
-        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = File {
+            label: &path,
+            text: &text,
+        };
+        let app: App = overlay(read_text(file, Unknown::Note).unwrap(), Some(&layer)).unwrap();
         assert_eq!(app.name, "from-policy");
         assert_eq!(app.kafka.brokers, ["a"]);
         assert_eq!(app.kafka.password.expose(), "hunter2");
+    }
+
+    /// The text form loads what the caller read, never the file at the label,
+    /// gives the same struct and cascade as the path form on the same bytes,
+    /// and names the label in a parse error.
+    #[test]
+    fn the_text_form_loads_the_checked_text_not_the_file() {
+        let checked = "name: checked\nkafka:\n  brokers: [a]\n  password: hunter2\n";
+        let (_dir, path) = file(checked);
+        let managed = ManagedSource::default();
+        let by_path: Loaded<App> = load_typed_cascade(Some(&path), "TEXTFORM", None).unwrap();
+        std::fs::write(&path, "name: swapped\n").unwrap();
+        let by_text: App = load_typed_managed_text(checked, &path, "TEXTFORM", &managed).unwrap();
+        assert_eq!(by_text.name, "checked", "the swapped file was read");
+        assert_eq!(by_text.kafka.brokers, by_path.config.kafka.brokers);
+        assert_eq!(by_text.kafka.password.expose(), "hunter2");
+        let cascade = Config::build_with(
+            ConfigOptions {
+                env_prefix: "TEXTFORM".to_string(),
+                search_standard_paths: false,
+                load_dotenv: false,
+                ..ConfigOptions::default()
+            },
+            None,
+            Some(&YamlFile::text(&path, checked)),
+        )
+        .unwrap();
+        assert_eq!(cascade.get_string("name").as_deref(), Some("checked"));
+        assert_eq!(
+            by_path.cascade.get_string("name").as_deref(),
+            Some("checked")
+        );
+
+        let ConfigError::Yaml(err) = load_typed_managed_text::<App>(
+            "name: a\nkafka:\n  brokers: 7\n",
+            "checked.yaml",
+            "TEXTFORM",
+            &managed,
+        )
+        .unwrap_err() else {
+            panic!("expected a YAML error");
+        };
+        assert_eq!((err.origin.as_str(), err.line), ("checked.yaml", Some(3)));
     }
 
     /// No `path` reads the cascade, nested env included.
