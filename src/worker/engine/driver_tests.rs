@@ -4069,8 +4069,8 @@ async fn a_panic_in_process_or_the_sink_releases_the_block_errored() {
     }
 }
 
-/// On a multi-thread worker `process` runs through `block_in_place`, and a
-/// panic there still releases the block `Errored`.
+/// A panic in `process` on a multi-thread runtime still releases the block
+/// `Errored`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_panic_in_process_on_a_worker_releases_the_block_errored() {
     assert_eq!(

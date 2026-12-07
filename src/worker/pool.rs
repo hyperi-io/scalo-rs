@@ -245,7 +245,7 @@ impl AdaptiveWorkerPool {
     ///
     /// This blocks the calling thread until the whole batch is done. From an
     /// async task, call it inside `tokio::task::spawn_blocking`, or inside
-    /// `tokio::task::block_in_place` on a multi-thread runtime, as `BatchEngine`
+    /// `tokio::task::block_in_place` on a multi-thread worker, as `BatchEngine`
     /// does. Called inline it holds a tokio worker for the batch.
     pub fn process_batch<T, R, E, F>(&self, items: &[T], f: F) -> Vec<Result<R, E>>
     where
@@ -455,7 +455,7 @@ impl AdaptiveWorkerPool {
     ///
     /// This blocks the calling thread until the whole batch is done. From an
     /// async task, call it inside `tokio::task::spawn_blocking`, or inside
-    /// `tokio::task::block_in_place` on a multi-thread runtime, as `BatchEngine`
+    /// `tokio::task::block_in_place` on a multi-thread worker, as `BatchEngine`
     /// does. Called inline it holds a tokio worker for the batch.
     pub fn map_owned<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
     where
