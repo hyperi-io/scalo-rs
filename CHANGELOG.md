@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.72](https://github.com/hyperi-io/scalo-rs/compare/v2.14.71...v2.14.72) (2026-12-07)
+
+### Bug Fixes
+
+* cut per-call writes and scans in log_state_change and RateWindow ([6d1a085](https://github.com/hyperi-io/scalo-rs/commit/6d1a0850bf62464b31dd2d898873106d3e6a1f3d)), closes [#682](https://github.com/hyperi-io/scalo-rs/issues/682)
+* hand off blocking work only from a runtime worker ([12f2956](https://github.com/hyperi-io/scalo-rs/commit/12f2956426d9008c82abaca43b41573accb2f598)), closes [#761](https://github.com/hyperi-io/scalo-rs/issues/761)
+* mark wat used outside the wasm tests ([4989a3a](https://github.com/hyperi-io/scalo-rs/commit/4989a3a9132b2dcd850f44f39ebd25e999ce9da2))
+
 ## [2.14.71](https://github.com/hyperi-io/scalo-rs/compare/v2.14.70...v2.14.71) (2026-12-06)
 
 ### Bug Fixes
