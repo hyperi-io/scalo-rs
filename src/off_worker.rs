@@ -16,11 +16,16 @@ use tokio::runtime::RuntimeFlavor;
 ///
 /// [`tokio::runtime::worker_index`] is `None` off a worker, which covers a
 /// `LocalSet` polled by a multi-thread `block_on`, where `block_in_place`
-/// panics. Only a multi-thread worker reports an index above 0. Index 0 is a
-/// current-thread runtime too, so there the entered handle's flavor decides,
-/// and worker 0 with a current-thread handle entered runs in place. Polling
-/// on a current-thread runtime with a multi-thread handle entered still
-/// panics: tokio has no stable call naming the scheduler that runs the thread.
+/// panics. Index 0 is a current-thread runtime too, so the entered handle's
+/// flavor also has to be multi-thread. That holds on every worker:
+/// `block_in_place` restarts the worker on the entered handle's blocking pool,
+/// so a worker with a current-thread handle entered runs in place.
+///
+/// tokio has no stable call naming the runtime or scheduler that runs the
+/// thread. A worker with another multi-thread runtime's handle entered hands
+/// off onto that runtime's blocking pool, so drop that runtime after the
+/// worker's own. Polling on a current-thread runtime with a multi-thread
+/// handle entered panics.
 pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
     let entered = tokio::runtime::Handle::try_current()
         .ok()
@@ -34,11 +39,7 @@ pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
 
 /// Whether a thread at `worker` with the `entered` handle flavor hands off.
 fn hands_off(worker: Option<usize>, entered: Option<RuntimeFlavor>) -> bool {
-    match worker {
-        None => false,
-        Some(0) => entered == Some(RuntimeFlavor::MultiThread),
-        Some(_) => true,
-    }
+    worker.is_some() && entered == Some(RuntimeFlavor::MultiThread)
 }
 
 #[cfg(test)]
@@ -47,16 +48,16 @@ mod tests {
     use tokio::runtime::RuntimeFlavor;
 
     #[test]
-    fn hands_off_only_where_a_multi_thread_worker_is_certain() {
+    fn hands_off_only_on_a_worker_with_a_multi_thread_handle_entered() {
         let cases = [
             (None, None, false),
             (None, Some(RuntimeFlavor::MultiThread), false),
             (Some(0), None, false),
             (Some(0), Some(RuntimeFlavor::CurrentThread), false),
             (Some(0), Some(RuntimeFlavor::MultiThread), true),
-            (Some(1), Some(RuntimeFlavor::CurrentThread), true),
+            (Some(1), Some(RuntimeFlavor::CurrentThread), false),
+            (Some(1), None, false),
             (Some(3), Some(RuntimeFlavor::MultiThread), true),
-            (Some(1), None, true),
         ];
         for (worker, entered, expected) in cases {
             let case = format!("worker {worker:?} with {entered:?} entered");

@@ -185,7 +185,11 @@ pub mod metrics;
 ))]
 mod accept;
 
-#[cfg(any(feature = "transport", feature = "metrics", feature = "otel-metrics"))]
+#[cfg(any(
+    all(feature = "worker-batch", feature = "transport"),
+    feature = "metrics",
+    feature = "otel-metrics"
+))]
 mod off_worker;
 
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
