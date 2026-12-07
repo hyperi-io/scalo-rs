@@ -8,30 +8,61 @@
 
 //! Run blocking work so it doesn't hold a runtime worker.
 
+use tokio::runtime::RuntimeFlavor;
+
 /// Run `work` through [`tokio::task::block_in_place`] on a multi-thread
 /// runtime's worker, which hands the worker's other tasks to another thread,
 /// and in place everywhere else.
 ///
 /// [`tokio::runtime::worker_index`] is `None` off a worker, which covers a
 /// `LocalSet` polled by a multi-thread `block_on`, where `block_in_place`
-/// panics. It is `Some(0)` on a current-thread runtime too, so the flavor
-/// check keeps that runtime in place. Polling on a current-thread runtime
-/// with a multi-thread handle entered still panics: tokio has no stable call
-/// naming the scheduler that runs the thread.
+/// panics. Only a multi-thread worker reports an index above 0. Index 0 is a
+/// current-thread runtime too, so there the entered handle's flavor decides,
+/// and worker 0 with a current-thread handle entered runs in place. Polling
+/// on a current-thread runtime with a multi-thread handle entered still
+/// panics: tokio has no stable call naming the scheduler that runs the thread.
 pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
-    let on_multi_thread_worker = tokio::runtime::worker_index().is_some()
-        && tokio::runtime::Handle::try_current()
-            .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    if on_multi_thread_worker {
+    let entered = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|rt| rt.runtime_flavor());
+    if hands_off(tokio::runtime::worker_index(), entered) {
         tokio::task::block_in_place(work)
     } else {
         work()
     }
 }
 
+/// Whether a thread at `worker` with the `entered` handle flavor hands off.
+fn hands_off(worker: Option<usize>, entered: Option<RuntimeFlavor>) -> bool {
+    match worker {
+        None => false,
+        Some(0) => entered == Some(RuntimeFlavor::MultiThread),
+        Some(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::off_worker;
+    use super::{hands_off, off_worker};
+    use tokio::runtime::RuntimeFlavor;
+
+    #[test]
+    fn hands_off_only_where_a_multi_thread_worker_is_certain() {
+        let cases = [
+            (None, None, false),
+            (None, Some(RuntimeFlavor::MultiThread), false),
+            (Some(0), None, false),
+            (Some(0), Some(RuntimeFlavor::CurrentThread), false),
+            (Some(0), Some(RuntimeFlavor::MultiThread), true),
+            (Some(1), Some(RuntimeFlavor::CurrentThread), true),
+            (Some(3), Some(RuntimeFlavor::MultiThread), true),
+            (Some(1), None, true),
+        ];
+        for (worker, entered, expected) in cases {
+            let case = format!("worker {worker:?} with {entered:?} entered");
+            assert_eq!(hands_off(worker, entered), expected, "{case}");
+        }
+    }
 
     #[test]
     fn runs_in_place_in_a_local_set_and_on_a_current_thread_runtime() {
