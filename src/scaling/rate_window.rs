@@ -14,6 +14,7 @@
 //!
 //! Thread-safe via `parking_lot::RwLock` -- reads are fast and non-blocking.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -21,7 +22,12 @@ use parking_lot::RwLock;
 /// Sliding window rate calculator.
 ///
 /// Tracks (timestamp, counter_value) samples and computes rate per second
-/// over the configured window. Old samples are pruned automatically.
+/// over the configured window. Old samples are pruned automatically, and
+/// samples closer together than 1/64 of the window share one slot, so the
+/// window holds at most about 130 however often it records.
+///
+/// Every `record` takes one write lock, so call it on a tick rather than once
+/// an event from many threads.
 ///
 /// # Example
 ///
@@ -44,8 +50,31 @@ pub struct RateWindow {
 }
 
 struct WindowInner {
-    samples: Vec<(Instant, u64)>,
+    samples: VecDeque<(Instant, u64)>,
     window_size: Duration,
+}
+
+/// Samples closer together than `window_size / SLOTS` share one slot.
+const SLOTS: u32 = 64;
+
+impl WindowInner {
+    fn record(&mut self, at: Instant, counter_value: u64) {
+        let cutoff = at.checked_sub(self.window_size).unwrap_or(at);
+        while self.samples.front().is_some_and(|&(t, _)| t < cutoff) {
+            self.samples.pop_front();
+        }
+        let step = self.window_size / SLOTS;
+        let len = self.samples.len();
+        let coalesce = len >= 2
+            && self
+                .samples
+                .get(len - 2)
+                .is_some_and(|&(t, _)| at.saturating_duration_since(t) < step);
+        if coalesce {
+            self.samples.pop_back();
+        }
+        self.samples.push_back((at, counter_value));
+    }
 }
 
 impl RateWindow {
@@ -56,7 +85,7 @@ impl RateWindow {
     pub fn new(window_size: Duration) -> Self {
         Self {
             inner: RwLock::new(WindowInner {
-                samples: Vec::with_capacity(64),
+                samples: VecDeque::with_capacity(2 * SLOTS as usize + 2),
                 window_size,
             }),
         }
@@ -73,19 +102,13 @@ impl RateWindow {
     /// Old samples outside the window are pruned automatically.
     pub fn record(&self, counter_value: u64) {
         let now = Instant::now();
-        let mut inner = self.inner.write();
-        let cutoff = now.checked_sub(inner.window_size).unwrap_or(now);
-        inner.samples.retain(|&(t, _)| t >= cutoff);
-        inner.samples.push((now, counter_value));
+        self.inner.write().record(now, counter_value);
     }
 
     /// Record a counter value at a specific instant (for testing).
     #[cfg(test)]
     fn record_at(&self, at: Instant, counter_value: u64) {
-        let mut inner = self.inner.write();
-        let cutoff = at.checked_sub(inner.window_size).unwrap_or(at);
-        inner.samples.retain(|&(t, _)| t >= cutoff);
-        inner.samples.push((at, counter_value));
+        self.inner.write().record(at, counter_value);
     }
 
     /// Compute the rate per second over the current window.
@@ -98,8 +121,8 @@ impl RateWindow {
             return 0.0;
         }
 
-        let first = inner.samples.first().unwrap();
-        let last = inner.samples.last().unwrap();
+        let first = inner.samples.front().unwrap();
+        let last = inner.samples.back().unwrap();
 
         let duration = last.0.duration_since(first.0).as_secs_f64();
         if duration <= 0.0 {
@@ -195,6 +218,24 @@ mod tests {
         w.clear();
         assert_eq!(w.sample_count(), 0);
         assert!((w.rate_per_second()).abs() < f64::EPSILON);
+    }
+
+    /// A record every millisecond for the whole window keeps about two
+    /// samples a slot, and the rate still spans first to last.
+    #[test]
+    fn records_closer_than_a_slot_share_it() {
+        let w = RateWindow::new(Duration::from_mins(1));
+        let start = Instant::now();
+        for ms in 0..=60_000_u64 {
+            w.record_at(start + Duration::from_millis(ms), ms * 2);
+        }
+        let held = w.sample_count();
+        assert!(
+            (64..=2 * SLOTS as usize + 2).contains(&held),
+            "{held} samples"
+        );
+        let rate = w.rate_per_second();
+        assert!((rate - 2000.0).abs() < 1.0, "Expected ~2000.0, got {rate}");
     }
 
     #[test]
