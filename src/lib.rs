@@ -343,6 +343,10 @@ pub mod expression;
 #[cfg_attr(docsrs, doc(cfg(feature = "wasm")))]
 pub mod wasm;
 
+// Only the wasm tests parse WAT, so a non-test build marks the crate used.
+#[cfg(all(feature = "wasm-test-support", not(test)))]
+use wat as _;
+
 #[cfg(feature = "rules")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rules")))]
 pub mod rules;
