@@ -78,9 +78,7 @@ pub enum BudgetError {
 /// `max_iteration_depth`. Called once per filter at config-load.
 #[cfg(feature = "expression")]
 pub fn check_static_budget(expression: &str, budget: &FilterBudget) -> Result<(), BudgetError> {
-    // `Program::compile` parses + holds the AST. We re-parse here
-    // (cheap, config-load only) rather than thread the parsed AST
-    // back out of `crate::expression::compile`.
+    // The compiled grippo program holds no CEL AST, so the budget walk parses its own.
     let program = cel::Program::compile(expression)
         .map_err(|errors| BudgetError::Parse(parse_failure(&errors)))?;
 

@@ -534,7 +534,7 @@ pub use output::{FileOutput, FileOutputConfig, OutputError};
 #[cfg(feature = "expression")]
 #[cfg_attr(docsrs, doc(cfg(feature = "expression")))]
 pub use expression::{
-    ALLOWED_FUNCTIONS, DISALLOWED_FUNCTIONS, ExpressionError, ExpressionResult, build_context,
+    ALLOWED_FUNCTIONS, DISALLOWED_FUNCTIONS, Expression, ExpressionError, ExpressionResult,
     compile, evaluate, evaluate_condition, validate,
 };
 

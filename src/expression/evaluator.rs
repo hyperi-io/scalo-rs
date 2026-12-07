@@ -8,10 +8,9 @@
 
 //! Core CEL expression operations -- compile, evaluate, validate.
 //!
-//! Wraps the [`cel`] crate (renamed from `cel-interpreter`), enforcing the
-//! expression profile on every compilation path. Both Python (via
-//! `common-expression-language` PyO3 bindings) and Rust share the **same**
-//! Rust crate -- zero behavioural drift between services.
+//! Every compile path enforces the expression profile, then hands the text to
+//! grippo, which lowers what it can and runs the rest on cel-rust, the code the
+//! transport filters and rule sets run.
 //!
 //! # Profile Configuration
 //!
@@ -43,21 +42,23 @@
 //! let mut data = HashMap::new();
 //! data.insert("severity".into(), json!("critical"));
 //! let result = evaluate(r#"severity == "critical""#, &data).unwrap();
-//! assert_eq!(result, true.into());
+//! assert_eq!(result, json!(true));
 //!
 //! // Boolean condition (missing fields -> false)
 //! let empty = HashMap::new();
 //! assert!(!evaluate_condition(r#"severity == "critical""#, &empty));
 //!
 //! // Compile once, evaluate many (hot path)
-//! let program = compile("amount > threshold").unwrap();
-//! // ... call program.execute(&context) per record
+//! let expression = compile("amount > threshold").unwrap();
+//! data.insert("amount".into(), json!(20));
+//! data.insert("threshold".into(), json!(10));
+//! assert!(expression.holds(&data));
 //! ```
 
-use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::OnceLock;
 
-use cel::{Context, Program, Value};
+use grippo::expr::{Fallback, Options, ValueProgram};
 use serde_json::Value as JsonValue;
 
 use super::diagnostic::{Diagnostic, span_at};
@@ -133,7 +134,7 @@ pub fn validate_with_config(expr: &str, config: &ProfileConfig) -> Vec<String> {
         return profile_errors;
     }
 
-    match Program::compile(expr) {
+    match cel::Program::compile(expr) {
         Ok(_) => vec![],
         Err(e) => vec![format!("{e}")],
     }
@@ -153,38 +154,70 @@ pub fn diagnose(expr: &str) -> Vec<Diagnostic> {
 /// [`diagnose`] with an explicit profile config.
 #[must_use]
 pub fn diagnose_with_config(expr: &str, config: &ProfileConfig) -> Vec<Diagnostic> {
-    compile_diagnosed(expr, config).err().unwrap_or_default()
-}
-
-/// Compile under `config`, or every located problem that stops it.
-pub(crate) fn compile_diagnosed(
-    expr: &str,
-    config: &ProfileConfig,
-) -> Result<Program, Vec<Diagnostic>> {
     if expr.trim().is_empty() {
-        return Err(vec![Diagnostic::new("Expression is empty", None)]);
+        return vec![Diagnostic::new("Expression is empty", None)];
     }
     let profile_errors = profile::scan_profile(expr, config);
     if !profile_errors.is_empty() {
-        return Err(profile_errors);
+        return profile_errors;
     }
-    Program::compile(expr).map_err(|errors| {
-        errors
-            .errors
-            .iter()
-            .map(|e| {
-                // The parser's top-level failure carries its cause in `source`.
-                let message = match (&e.source, e.msg.as_str()) {
-                    (Some(source), "UNKNOWN") => source.to_string(),
-                    _ => e.msg.clone(),
-                };
-                Diagnostic::new(message, span_at(expr, e.pos.0, e.pos.1))
-            })
-            .collect()
-    })
+    let Err(errors) = cel::Program::compile(expr) else {
+        return Vec::new();
+    };
+    errors
+        .errors
+        .iter()
+        .map(|e| {
+            // The parser's top-level failure carries its cause in `source`.
+            let message = match (&e.source, e.msg.as_str()) {
+                (Some(source), "UNKNOWN") => source.to_string(),
+                _ => e.msg.clone(),
+            };
+            Diagnostic::new(message, span_at(expr, e.pos.0, e.pos.1))
+        })
+        .collect()
 }
 
 // -- Compile -------------------------------------------------------
+
+/// A compiled CEL expression, run by grippo: lowered where it can be, else on
+/// cel-rust.
+///
+/// Each top-level key of the data an expression runs on is a variable.
+#[derive(Debug)]
+pub struct Expression {
+    program: ValueProgram,
+}
+
+impl Expression {
+    /// The expression's value on `data`.
+    ///
+    /// # Errors
+    ///
+    /// [`ExpressionError::Evaluation`] for a field the data lacks, a type
+    /// mismatch, or a value JSON has no form for, such as a timestamp.
+    pub fn evaluate<'a>(
+        &self,
+        data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
+    ) -> ExpressionResult<JsonValue> {
+        let record = record_of(data)?;
+        let value = self
+            .program
+            .eval(&record)
+            .map_err(|e| ExpressionError::Evaluation(format!("{e:?}")))?;
+        to_json(&value)
+    }
+
+    /// Whether the expression holds on `data`: a true bool or a non-zero
+    /// number. An error, a missing field included, is false.
+    #[must_use]
+    pub fn holds<'a>(&self, data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>) -> bool {
+        let Ok(record) = record_of(data) else {
+            return false;
+        };
+        self.program.eval(&record).is_ok_and(|value| truthy(&value))
+    }
+}
 
 /// Compile a CEL expression, enforcing the profile.
 ///
@@ -194,7 +227,7 @@ pub(crate) fn compile_diagnosed(
 ///
 /// Returns [`ExpressionError::Validation`] if the expression violates the
 /// profile, or [`ExpressionError::Compilation`] if it has a syntax error.
-pub fn compile(expr: &str) -> ExpressionResult<Program> {
+pub fn compile(expr: &str) -> ExpressionResult<Expression> {
     compile_with_config(expr, get_profile_config())
 }
 
@@ -204,12 +237,17 @@ pub fn compile(expr: &str) -> ExpressionResult<Program> {
 ///
 /// Returns [`ExpressionError::Validation`] if the expression violates the
 /// profile, or [`ExpressionError::Compilation`] if it has a syntax error.
-pub fn compile_with_config(expr: &str, config: &ProfileConfig) -> ExpressionResult<Program> {
+pub fn compile_with_config(expr: &str, config: &ProfileConfig) -> ExpressionResult<Expression> {
     let errors = validate_with_config(expr, config);
     if !errors.is_empty() {
         return Err(ExpressionError::Validation(errors));
     }
-    Program::compile(expr).map_err(|e| ExpressionError::Compilation(format!("{e}")))
+    let mut options = Options::default();
+    options.allow_regex = config.allow_regex;
+    options.fallback = Fallback::Cel;
+    ValueProgram::compile_with(expr, &options)
+        .map(|program| Expression { program })
+        .map_err(|refusal| ExpressionError::Compilation(refusal.why.into_owned()))
 }
 
 // -- Evaluate ------------------------------------------------------
@@ -225,31 +263,8 @@ pub fn compile_with_config(expr: &str, config: &ProfileConfig) -> ExpressionResu
 pub fn evaluate<'a>(
     expr: &str,
     data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
-) -> ExpressionResult<Value> {
-    let program = compile(expr)?;
-    let context = build_context(data)?;
-    program
-        .execute(&context)
-        .map_err(|e| ExpressionError::Evaluation(format!("{e}")))
-}
-
-/// Build a CEL [`Context`] from any iterable of `(key, value)` pairs.
-///
-/// Accepts `&HashMap<String, Value>`, `&serde_json::Map<String, Value>`,
-/// or any other type that iterates over `(&String, &Value)`. This avoids
-/// unnecessary cloning when converting between map types.
-///
-/// Each key-value pair is added as a top-level variable in the CEL
-/// execution context. Supports all JSON types via the `cel`
-/// json feature (serde integration).
-pub fn build_context<'a>(
-    data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
-) -> ExpressionResult<Context<'a, 'a>> {
-    let mut context = Context::default();
-    for (key, value) in data {
-        context.add_variable_from_value(key, json_to_cel(value));
-    }
-    Ok(context)
+) -> ExpressionResult<JsonValue> {
+    compile(expr)?.evaluate(data)
 }
 
 // -- Evaluate Condition --------------------------------------------
@@ -261,55 +276,76 @@ pub fn build_context<'a>(
 /// expression is missing from `data`, returns `false` instead of
 /// returning an error.
 ///
-/// Non-boolean results are coerced: non-zero integers are truthy,
-/// zero and errors are falsy.
+/// Non-boolean results are coerced: non-zero numbers are truthy, and
+/// everything else is falsy.
 #[must_use]
 pub fn evaluate_condition<'a>(
     expr: &str,
     data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
 ) -> bool {
-    match evaluate(expr, data) {
-        Ok(Value::Bool(b)) => b,
-        Ok(Value::Int(n)) => n != 0,
-        Ok(Value::UInt(n)) => n != 0,
-        Ok(Value::Float(f)) => f != 0.0,
-        // Everything else (Null, String, List, Map, errors) -> false
-        _ => false,
-    }
+    compile(expr).is_ok_and(|expression| expression.holds(data))
 }
 
 // -- Helpers -------------------------------------------------------
 
-/// Convert a `serde_json::Value` to a CEL `Value`.
-pub(crate) fn json_to_cel(json: &JsonValue) -> Value {
-    match json {
-        JsonValue::Null => Value::Null,
-        JsonValue::Bool(b) => Value::Bool(*b),
-        JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int(i)
-            } else if let Some(u) = n.as_u64() {
-                Value::UInt(u)
-            } else {
-                Value::Float(n.as_f64().unwrap_or(0.0))
-            }
+/// `data` as one JSON object, its keys the root fields grippo reads.
+fn record_of<'a>(
+    data: impl IntoIterator<Item = (&'a String, &'a JsonValue)>,
+) -> ExpressionResult<Vec<u8>> {
+    let mut record = vec![b'{'];
+    for (i, (key, value)) in data.into_iter().enumerate() {
+        if i > 0 {
+            record.push(b',');
         }
-        JsonValue::String(s) => Value::String(s.clone().into()),
-        JsonValue::Array(arr) => {
-            Value::List(arr.iter().map(json_to_cel).collect::<Vec<_>>().into())
-        }
-        JsonValue::Object(obj) => {
-            let hash: HashMap<cel::objects::Key, Value> = obj
-                .iter()
-                .map(|(k, v)| (k.clone().into(), json_to_cel(v)))
-                .collect();
-            Value::Map(hash.into())
-        }
+        serde_json::to_writer(&mut record, key).map_err(|e| evaluation(&e))?;
+        record.write_all(b":").map_err(|e| evaluation(&e))?;
+        serde_json::to_writer(&mut record, value).map_err(|e| evaluation(&e))?;
     }
+    record.push(b'}');
+    Ok(record)
+}
+
+fn evaluation(error: &impl std::fmt::Display) -> ExpressionError {
+    ExpressionError::Evaluation(error.to_string())
+}
+
+fn truthy(value: &grippo::Value<'_>) -> bool {
+    match value {
+        grippo::Value::Bool(b) => *b,
+        grippo::Value::Int(n) => *n != 0,
+        grippo::Value::UInt(n) => *n != 0,
+        grippo::Value::Float(f) => *f != 0.0,
+        _ => false,
+    }
+}
+
+fn to_json(value: &grippo::Value<'_>) -> ExpressionResult<JsonValue> {
+    Ok(match value {
+        grippo::Value::Null => JsonValue::Null,
+        grippo::Value::Bool(b) => JsonValue::Bool(*b),
+        grippo::Value::Int(n) => JsonValue::from(*n),
+        grippo::Value::UInt(n) => JsonValue::from(*n),
+        grippo::Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(JsonValue::Number)
+            .ok_or_else(|| ExpressionError::Evaluation(format!("{f} has no JSON form")))?,
+        grippo::Value::Str(s) => JsonValue::String(s.to_string()),
+        grippo::Value::List(text) | grippo::Value::Map(text) => {
+            serde_json::from_str(text).map_err(|e| evaluation(&e))?
+        }
+        other => {
+            return Err(ExpressionError::Evaluation(format!(
+                "{other:?} has no JSON form"
+            )));
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
     use super::*;
 
     /// cel's stdlib `bool()` converts a bool and the CEL spec's ten string
@@ -329,11 +365,86 @@ mod tests {
             ("bool('yes')", None),
             ("bool(1)", None),
         ] {
-            let got = match evaluate(expr, &data) {
-                Ok(Value::Bool(b)) => Some(b),
-                _ => None,
-            };
+            let got = evaluate(expr, &data).ok().and_then(|v| v.as_bool());
             assert_eq!(got, want, "{expr}");
+        }
+    }
+
+    /// Each value kind comes back as its JSON form, and one JSON has no form
+    /// for is an evaluation error.
+    #[test]
+    fn evaluate_gives_each_value_as_json() {
+        let time = ProfileConfig {
+            allow_time: true,
+            ..ProfileConfig::default()
+        };
+        let data: HashMap<String, JsonValue> = HashMap::from([
+            ("n".into(), json!(7)),
+            ("big".into(), json!(u64::MAX)),
+            ("s".into(), json!("x")),
+            ("tags".into(), json!(["a", "b"])),
+            ("meta".into(), json!({"k": 1})),
+        ]);
+        for (expr, want) in [
+            ("n + 1", json!(8)),
+            ("big", json!(u64::MAX)),
+            ("double(n) / 2.0", json!(3.5)),
+            ("s + \"y\"", json!("xy")),
+            ("tags", json!(["a", "b"])),
+            ("meta", json!({"k": 1})),
+            ("null", JsonValue::Null),
+        ] {
+            let got = compile_with_config(expr, &time)
+                .and_then(|e| e.evaluate(&data))
+                .unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(got, want, "{expr}");
+        }
+        let stamp = compile_with_config(r#"timestamp("2024-01-01T00:00:00Z")"#, &time)
+            .and_then(|e| e.evaluate(&data));
+        assert!(
+            matches!(stamp, Err(ExpressionError::Evaluation(_))),
+            "{stamp:?}"
+        );
+    }
+
+    /// `allow_time` lets timestamp() and duration() run inside a condition.
+    #[test]
+    fn time_functions_run_under_allow_time() {
+        let time = ProfileConfig {
+            allow_time: true,
+            ..ProfileConfig::default()
+        };
+        let data: HashMap<String, JsonValue> =
+            HashMap::from([("ts".into(), json!("2024-06-01T00:00:00Z"))]);
+        let expression = compile_with_config(
+            r#"timestamp(ts) - timestamp("2024-01-01T00:00:00Z") > duration("24h")"#,
+            &time,
+        )
+        .expect("compiles under allow_time");
+        assert!(expression.holds(&data));
+    }
+
+    /// A missing field, a zero and a string are false. A true bool and a
+    /// non-zero number hold.
+    #[test]
+    fn holds_coerces_like_evaluate_condition() {
+        let data: HashMap<String, JsonValue> = HashMap::from([
+            ("yes".into(), json!(true)),
+            ("zero".into(), json!(0)),
+            ("two".into(), json!(2.5)),
+            ("s".into(), json!("x")),
+        ]);
+        for (expr, want) in [
+            ("yes", true),
+            ("two", true),
+            ("zero", false),
+            ("s", false),
+            ("absent", false),
+            ("absent.x == 1", false),
+        ] {
+            let expression = compile(expr).unwrap_or_else(|e| panic!("{expr}: {e}"));
+            assert_eq!(expression.holds(&data), want, "{expr}");
+            assert_eq!(evaluate_condition(expr, &data), want, "{expr}");
         }
     }
 

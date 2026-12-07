@@ -193,7 +193,7 @@ fn validate_disallowed_duration() {
 fn evaluate_arithmetic() {
     let data = HashMap::new();
     let result = evaluate("1 + 2", &data).unwrap();
-    assert_eq!(result, 3.into());
+    assert_eq!(result, json!(3));
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn evaluate_string_comparison_true() {
     let mut data = HashMap::new();
     data.insert("severity".into(), json!("critical"));
     let result = evaluate(r#"severity == "critical""#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn evaluate_string_comparison_false() {
     let mut data = HashMap::new();
     data.insert("severity".into(), json!("low"));
     let result = evaluate(r#"severity == "critical""#, &data).unwrap();
-    assert_eq!(result, false.into());
+    assert_eq!(result, json!(false));
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn evaluate_numeric_gt() {
     let mut data = HashMap::new();
     data.insert("amount".into(), json!(15000));
     let result = evaluate("amount > 10000", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn evaluate_numeric_gt_false() {
     let mut data = HashMap::new();
     data.insert("amount".into(), json!(5000));
     let result = evaluate("amount > 10000", &data).unwrap();
-    assert_eq!(result, false.into());
+    assert_eq!(result, json!(false));
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn evaluate_logical_and() {
     data.insert("a".into(), json!(5));
     data.insert("b".into(), json!(3));
     let result = evaluate("a > 1 && b < 10", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn evaluate_logical_or() {
     data.insert("a".into(), json!(5));
     data.insert("b".into(), json!(3));
     let result = evaluate("a > 100 || b < 10", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn evaluate_logical_not() {
     let mut data = HashMap::new();
     data.insert("is_test".into(), json!(false));
     let result = evaluate("!is_test", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -259,7 +259,7 @@ fn evaluate_membership_in() {
     let mut data = HashMap::new();
     data.insert("status".into(), json!("active"));
     let result = evaluate(r#"status in ["active", "pending"]"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn evaluate_membership_in_false() {
     let mut data = HashMap::new();
     data.insert("status".into(), json!("blocked"));
     let result = evaluate(r#"status in ["active", "pending"]"#, &data).unwrap();
-    assert_eq!(result, false.into());
+    assert_eq!(result, json!(false));
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn evaluate_string_contains() {
     let mut data = HashMap::new();
     data.insert("msg".into(), json!("an error occurred"));
     let result = evaluate(r#"msg.contains("error")"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -283,7 +283,7 @@ fn evaluate_string_starts_with() {
     let mut data = HashMap::new();
     data.insert("path".into(), json!("/api/v1/users"));
     let result = evaluate(r#"path.startsWith("/api/")"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn evaluate_string_ends_with() {
     let mut data = HashMap::new();
     data.insert("file".into(), json!("app.log"));
     let result = evaluate(r#"file.endsWith(".log")"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -307,10 +307,10 @@ fn evaluate_size_list() {
     let mut data = HashMap::new();
     data.insert("tags".into(), json!(["a", "b"]));
     let result = evaluate("size(tags) > 0", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
-// cel 0.14 keeps `contains` for strings only. Membership in a list or map is `in`.
+// `contains` is for strings only. Membership in a list or map is `in`.
 
 #[test]
 fn evaluate_contains_on_a_list_is_an_error() {
@@ -340,7 +340,7 @@ fn evaluate_in_is_list_membership() {
     let mut data = HashMap::new();
     data.insert("tags".into(), json!(["pii", "audit"]));
     let result = evaluate(r#""pii" in tags"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -348,10 +348,10 @@ fn evaluate_in_is_map_key_membership() {
     let mut data = HashMap::new();
     data.insert("meta".into(), json!({"region": "au"}));
     let result = evaluate(r#""region" in meta"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
-// `min` and `max` are outside the profile, and cel 0.14 has no default overload for either.
+// `min` and `max` are outside the profile.
 #[test]
 fn validate_min_and_max_rejected() {
     assert_ne!(validate("min(a, b) > 0"), [] as [std::string::String; 0]);
@@ -363,7 +363,7 @@ fn evaluate_ternary_true() {
     let mut data = HashMap::new();
     data.insert("is_admin".into(), json!(true));
     let result = evaluate("is_admin ? 95 : 50", &data).unwrap();
-    assert_eq!(result, 95.into());
+    assert_eq!(result, json!(95));
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn evaluate_ternary_false() {
     let mut data = HashMap::new();
     data.insert("is_admin".into(), json!(false));
     let result = evaluate("is_admin ? 95 : 50", &data).unwrap();
-    assert_eq!(result, 50.into());
+    assert_eq!(result, json!(50));
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn evaluate_boolean_true() {
     let mut data = HashMap::new();
     data.insert("enabled".into(), json!(true));
     let result = evaluate("enabled == true", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn evaluate_null_check() {
     let mut data = HashMap::new();
     data.insert("x".into(), json!(null));
     let result = evaluate("x == null", &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -396,7 +396,7 @@ fn evaluate_compound_condition() {
     data.insert("severity".into(), json!("critical"));
     data.insert("amount".into(), json!(15000));
     let result = evaluate(r#"severity == "critical" && amount > 10000"#, &data).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(result, json!(true));
 }
 
 #[test]
@@ -536,9 +536,7 @@ fn compile_and_execute() {
         ("quantity".into(), json!(5)),
         ("threshold".into(), json!(40)),
     ]);
-    let ctx = scalo::expression::build_context(&data).unwrap();
-    let result = program.execute(&ctx).unwrap();
-    assert_eq!(result, true.into());
+    assert_eq!(program.evaluate(&data).unwrap(), json!(true));
 }
 
 #[test]
@@ -546,12 +544,10 @@ fn compile_reuse() {
     let program = compile(r#"severity == "critical""#).unwrap();
 
     let data1 = HashMap::from([("severity".into(), json!("critical"))]);
-    let ctx1 = scalo::expression::build_context(&data1).unwrap();
-    assert_eq!(program.execute(&ctx1).unwrap(), true.into());
+    assert!(program.holds(&data1));
 
     let data2 = HashMap::from([("severity".into(), json!("low"))]);
-    let ctx2 = scalo::expression::build_context(&data2).unwrap();
-    assert_eq!(program.execute(&ctx2).unwrap(), false.into());
+    assert!(!program.holds(&data2));
 }
 
 #[test]
@@ -716,8 +712,8 @@ fn exists_one_runs_only_under_allow_iteration() {
         let expr = format!("[1, 2, 3].{name}(v, v > 2)");
         let program = scalo::expression::compile_with_config(&expr, &allowed)
             .unwrap_or_else(|e| panic!("{expr}: {e}"));
-        let result = program.execute(&cel::Context::default());
-        assert_eq!(result.ok(), Some(true.into()), "{expr}");
+        let empty: HashMap<String, serde_json::Value> = HashMap::new();
+        assert_eq!(program.evaluate(&empty).ok(), Some(json!(true)), "{expr}");
         match scalo::expression::compile_with_config(&expr, &ProfileConfig::default()) {
             Err(ExpressionError::Validation(errors)) => {
                 assert!(errors[0].contains("allow_iteration"), "{expr}: {errors:?}");
