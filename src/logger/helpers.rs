@@ -31,7 +31,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// ```
 #[inline]
 pub fn log_state_change(flag: &AtomicBool, new_state: bool) -> bool {
-    flag.swap(new_state, Ordering::Relaxed) != new_state
+    // A load leaves the cache line shared, so callers checking every request
+    // write only on a transition.
+    flag.load(Ordering::Relaxed) != new_state
+        && flag.swap(new_state, Ordering::Relaxed) != new_state
 }
 
 /// Log every Nth occurrence. Returns true on first call and every `sample_rate`-th call.
