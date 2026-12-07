@@ -263,7 +263,7 @@ serde-saphyr = { version = ">=2.2.0, <3", optional = true }
 serde_ignored = { version = ">=0.1.14, <0.2", optional = true }
 
 dashmap = { version = ">=6.2.1, <7", optional = true }
-serde_json = { version = ">=1.0.154, <2", optional = true }
+serde_json = { version = ">=1.0.157, <2", optional = true }
 
 # `preserve_order` keeps schema properties in declaration order, so `config.schema.*` is byte-deterministic.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"], optional = true }
