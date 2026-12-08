@@ -192,6 +192,12 @@ pub trait SinkDrain<T: Send>: Send + 'static {
         true
     }
 
+    /// Set to `true` before a [`BackgroundSink::write_confirmed`] caller's own
+    /// write and durable flush, and back to `false` after them. That caller
+    /// hears what became of its messages and keeps any lost, so a drain that
+    /// counts losses leaves those out. Default: no-op.
+    fn set_confirming(&mut self, _confirming: bool) {}
+
     /// Bytes `item` counts for against [`BackgroundSinkConfig::max_bytes`].
     ///
     /// Default: 0, so `max_bytes` never splits a batch for a drain that
@@ -397,12 +403,10 @@ impl<T: Send + 'static> BackgroundSink<T> {
     /// Write `items` as a batch of their own, run the drain's durable flush,
     /// and report the outcome of that write to this caller alone.
     ///
-    /// Messages queued before this call are written first, and a failure of
-    /// theirs stays for the next [`flush`](Self::flush), so a concurrent
-    /// caller's refusal never reaches this one and this one's never reaches
-    /// theirs. The durable flush covers every earlier write too, so a failure
-    /// there is reported here and held for the next `flush` as well: it may be
-    /// either caller's.
+    /// Messages queued before this call are written and durably flushed
+    /// first, and a failure of theirs stays for the next
+    /// [`flush`](Self::flush), so a concurrent caller's refusal never reaches
+    /// this one and this one's never reaches theirs.
     ///
     /// # Errors
     ///
@@ -680,12 +684,12 @@ where
     }
 }
 
-/// Write the batch already queued, then `own` on its own, then run
-/// `flush_durable`, and return the outcome of `own` alone.
+/// Write the batch already queued and settle it with `flush_durable`, then
+/// write `own` and flush again, and return the outcome of `own` alone.
 ///
-/// The queued batch's failure is held for the next barrier, since it belongs
-/// to whoever queued it. A durable-flush failure is returned AND held: the
-/// flush covers every earlier write, so it may belong to either.
+/// The first flush settles every earlier write, so the second finds only what
+/// `own` lost. Earlier failures are held for the next barrier, since they
+/// belong to whoever wrote them.
 async fn confirmed_write<T, D: SinkDrain<T>>(
     drain: &mut D,
     queued: Vec<T>,
@@ -701,15 +705,16 @@ where
         let result = write_batch_with_metrics(drain, queued, pending, metric_prefix).await;
         hold_first_failure(held, result);
     }
+    let earlier = drain.flush_durable().await;
+    hold_first_failure(held, earlier);
+    drain.set_confirming(true);
     let written = if own.is_empty() {
         Ok(())
     } else {
         write_batch_with_metrics(drain, own, pending, metric_prefix).await
     };
     let durable = drain.flush_durable().await;
-    if let Err(e) = &durable {
-        hold_first_failure(held, Err(DrainError::Backend(e.to_string().into())));
-    }
+    drain.set_confirming(false);
     let settled = if drain.settled() {
         Ok(())
     } else {
@@ -1414,45 +1419,52 @@ mod tests {
         shutdown.cancel();
     }
 
-    /// Takes every write, and fails its first durable flush.
-    struct FirstDurableFails {
+    /// Takes every write, and fails durable flush number `fail_on`.
+    struct DurableFailsOn {
+        fail_on: u64,
         durable_calls: u64,
     }
 
-    impl SinkDrain<u32> for FirstDurableFails {
+    impl SinkDrain<u32> for DurableFailsOn {
         async fn write_batch(&mut self, _batch: Vec<u32>) -> Result<(), DrainError> {
             Ok(())
         }
 
         async fn flush_durable(&mut self) -> Result<(), DrainError> {
             self.durable_calls += 1;
-            if self.durable_calls == 1 {
+            if self.durable_calls == self.fail_on {
                 return Err(DrainError::Io(std::io::Error::other("durable-fail")));
             }
             Ok(())
         }
     }
 
+    /// `write_confirmed` flushes the earlier writes, then its own: a failure of
+    /// the first goes to the next `flush`, of the second to the caller alone.
     #[tokio::test]
-    async fn a_durable_failure_reaches_the_confirmed_caller_and_the_next_flush() {
-        let shutdown = CancellationToken::new();
-        let (sink, _handle) = BackgroundSink::spawn(
-            FirstDurableFails { durable_calls: 0 },
-            quiet_config(),
-            shutdown.clone(),
-        );
-        let confirmed = sink.write_confirmed(vec![1]).await;
-        assert!(
-            matches!(confirmed, Err(SinkError::Drain(_))),
-            "{confirmed:?}"
-        );
-        let flushed = sink.flush().await;
-        assert!(
-            matches!(flushed, Err(SinkError::Drain(_))),
-            "the failure may be an earlier writer's, so a flush hears of it too: {flushed:?}"
-        );
-        sink.flush().await.expect("reported once to the flushers");
-        shutdown.cancel();
+    async fn a_durable_failure_reaches_only_the_writer_it_covers() {
+        for (fail_on, caller_hears, flush_hears) in [(1, false, true), (2, true, false)] {
+            let shutdown = CancellationToken::new();
+            let drain = DurableFailsOn {
+                fail_on,
+                durable_calls: 0,
+            };
+            let (sink, _handle) = BackgroundSink::spawn(drain, quiet_config(), shutdown.clone());
+            let confirmed = sink.write_confirmed(vec![1]).await;
+            assert_eq!(
+                matches!(confirmed, Err(SinkError::Drain(_))),
+                caller_hears,
+                "flush {fail_on} fails, confirmed caller got {confirmed:?}"
+            );
+            let flushed = sink.flush().await;
+            assert_eq!(
+                matches!(flushed, Err(SinkError::Drain(_))),
+                flush_hears,
+                "flush {fail_on} fails, next flush got {flushed:?}"
+            );
+            sink.flush().await.expect("a loss is reported once");
+            shutdown.cancel();
+        }
     }
 
     /// Takes every write, but never learns what became of them.
