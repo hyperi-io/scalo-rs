@@ -3119,6 +3119,7 @@ mod tests {
         use crate::transport::kafka::test_support::{KAFKA_PORT, require_docker, shared_kafka};
         use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
         use rdkafka::consumer::{BaseConsumer, Consumer};
+        use rdkafka::producer::{FutureProducer, FutureRecord};
 
         const SUITE: Suite = Suite {
             repo: "scalo-rs",
@@ -3127,6 +3128,8 @@ mod tests {
         };
         /// How long the drain may take to empty the spool against the broker.
         const DRAINED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+        /// How long the topic's first write may take on a broker that has just started.
+        const WRITABLE_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
 
         if !require_docker() {
             return;
@@ -3147,6 +3150,23 @@ mod tests {
         {
             created.expect("topic created");
         }
+        // The barrier counts an entry unacked within the ack wait as lost, so the
+        // DLQ's first write must not be the one that waits out a cold broker.
+        let warm_up: FutureProducer = rdkafka::ClientConfig::new()
+            .set("bootstrap.servers", &bootstrap)
+            .set(
+                "message.timeout.ms",
+                WRITABLE_WITHIN.as_millis().to_string(),
+            )
+            .create()
+            .expect("warm-up producer");
+        warm_up
+            .send(
+                FutureRecord::<(), str>::to(&topic).payload("warm-up"),
+                std::time::Duration::ZERO,
+            )
+            .await
+            .expect("the topic takes a write");
         let config = crate::dlq::DlqConfig {
             mode: crate::dlq::DlqMode::KafkaOnly,
             file: crate::dlq::FileDlqConfig {
@@ -3230,7 +3250,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(landed, 1, "the held entry landed once");
+        assert_eq!(landed, 2, "the warm-up and the held entry landed once each");
         tiered.shutdown().await;
         dlq.shutdown().await.expect("DLQ shutdown");
     }
