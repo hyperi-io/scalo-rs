@@ -89,10 +89,18 @@ fn unenforced(profile: CryptoProfile) -> String {
     )
 }
 
+/// The path `OPENSSL_CONF` names. Empty reads as unset, since a pod can only
+/// override an image's variable, not remove it.
+fn openssl_conf() -> Option<PathBuf> {
+    std::env::var_os("OPENSSL_CONF")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The floor, resolved on the first call in the process.
 fn held() -> &'static Held {
     FLOOR.get_or_init(|| {
-        let held = resolve(std::env::var_os("OPENSSL_CONF").map(PathBuf::from));
+        let held = resolve(openssl_conf());
         report(&held);
         publish(&held);
         held
@@ -388,8 +396,8 @@ pub(super) fn version_failure(detail: &str) -> Option<TlsFailure> {
 /// unset, or the file can't be read, is scalo's and can't be written, or is
 /// another user's.
 pub fn set_openssl_conf() -> Result<PathBuf, String> {
-    let path = if let Some(path) = std::env::var_os("OPENSSL_CONF") {
-        PathBuf::from(path)
+    let path = if let Some(path) = openssl_conf() {
+        path
     } else {
         if !single_threaded() {
             return Err(
@@ -917,6 +925,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_openssl_conf_reads_as_unset() {
+        // (OPENSSL_CONF, the path the floor reads)
+        let cases = [
+            (None, None),
+            (Some(""), None),
+            (
+                Some("/run/scalo/floor.cnf"),
+                Some(PathBuf::from("/run/scalo/floor.cnf")),
+            ),
+        ];
+        for (value, want) in cases {
+            let got = temp_env::with_var("OPENSSL_CONF", value, openssl_conf);
+            assert_eq!(got, want, "OPENSSL_CONF={value:?}");
+        }
+    }
+
     /// Only a failed floor stops `config::setup` and `set_openssl_conf`.
     #[test]
     fn the_start_up_write_fails_only_on_a_failed_floor() {
@@ -1225,6 +1250,7 @@ mod tests {
     }
 
     /// The TLS 1.2 suites a client sets with no TLS 1.2 exception.
+    #[cfg(feature = "tls")]
     const TLS12: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384";
 
     /// librdkafka's text for a peer with no version the floor allows maps to

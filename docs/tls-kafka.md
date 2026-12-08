@@ -30,14 +30,14 @@ Each Kafka TLS client is admitted on the file and on whether its exception enabl
 
 | `OPENSSL_CONF` | No TLS 1.2 exception | `versions: tls12` |
 | --- | --- | --- |
-| unset | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | loads, and warns that OpenSSL also takes its default TLS 1.3 suites, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` beside `TLS_AES_256_GCM_SHA384` |
+| unset, or set but empty | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | loads, and warns that OpenSSL also takes its default TLS 1.3 suites, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` beside `TLS_AES_256_GCM_SHA384` |
 | missing, or a file scalo wrote | loads on the profile's floor, sure to hold when `config::setup` or `set_openssl_conf()` ran first in `main` | fails the load, naming how to turn the floor off |
 | an operator's file, owned by this user or root and closed to others | loads on that file | loads, logged at info, and the file decides |
 | a file scalo can't read, owns and can't write, or another user's | fails the load, naming the path and why | the same |
 
 The gauge `kafka_tls_floor{state}` is 1 on the floor's state, `written`, `operator`, `unset` or `failed`, so a process running with the floor off shows on a dashboard.
 
-With `OPENSSL_CONF` unset, every Kafka TLS client in the process carries a TLS 1.2 exception or fails, so no client gets TLS 1.2 without one. To turn the floor off for a TLS 1.2 broker, set `openssl_conf: ""` in the deployment contract, so the image and the chart set no `OPENSSL_CONF`, or point `extraEnv.OPENSSL_CONF` at an OpenSSL config of your own. Either way the floor is off for every Kafka client in the process.
+With `OPENSSL_CONF` unset, every Kafka TLS client in the process carries a TLS 1.2 exception or fails, so no client gets TLS 1.2 without one. To turn the floor off for a TLS 1.2 broker, set `openssl_conf: ""` in the deployment contract, so the image and the chart set no `OPENSSL_CONF`, set `OPENSSL_CONF` empty in the pod, which reads as unset, or point `extraEnv.OPENSSL_CONF` at an OpenSSL config of your own. Either way the floor is off for every Kafka client in the process.
 
 A broker with only TLS 1.2 under the floor fails with `TlsFailure::BrokerNeedsTls13`:
 

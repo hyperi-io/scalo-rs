@@ -113,7 +113,7 @@ impl KafkaLists {
     }
 
     /// Lists as given, for a test of what OpenSSL refuses.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "transport-kafka", feature = "tls"))]
     pub(crate) fn given(cipher_suites: &str, curves: &str, sigalgs: &str) -> Self {
         Self {
             cipher_suites: cipher_suites.to_string(),
