@@ -196,7 +196,7 @@ Kafka runs the profile on librdkafka's OpenSSL, through three lists and an `OPEN
 `standard`, `strong`, `commercial`, `prod`, `devtest` and `highsec` fail the load:
 
 ```text
-TLS profile `standard` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection (docs/tls-profiles.md)
+TLS profile `standard` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection
 ```
 
 Any other unknown name fails naming `cnsa2, cnsa2-strict or public-web`, and `fips` names the missing build. The `tls.profiles` section takes no `allow_tls12: true`: a peer with only TLS 1.2 gets `versions: tls12` in its connection's exception. [migrations/2.14.73.md](migrations/2.14.73.md) maps each retired name to its exception.

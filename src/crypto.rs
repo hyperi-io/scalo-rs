@@ -211,7 +211,7 @@ pub enum ProfileNameError {
     /// The name was a profile once, and fails now.
     #[error(
         "TLS profile `{0}` is retired: name {default}, and give a peer that can't do {default} \
-         a TLS exception on its connection (docs/tls-profiles.md)",
+         a TLS exception on its connection",
         default = CryptoProfile::default()
     )]
     Retired(String),
@@ -700,7 +700,7 @@ mod tests {
                 read(name).unwrap_err().to_string(),
                 format!(
                     "TLS profile `{name}` is retired: name {default}, and give a peer that can't \
-                     do {default} a TLS exception on its connection (docs/tls-profiles.md)"
+                     do {default} a TLS exception on its connection"
                 ),
             );
         }

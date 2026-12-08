@@ -15,7 +15,7 @@
       "devtest",
       "highsec"
     ],
-    "retired_error": "TLS profile `<name>` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection (docs/tls-profiles.md)",
+    "retired_error": "TLS profile `<name>` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection",
     "unknown_name_error": "unknown TLS profile `<name>`: name cnsa2, cnsa2-strict or public-web",
     "fips_error": "TLS profile `fips` needs a FIPS 140-3 build of scalo, and this build is not one: name cnsa2, cnsa2-strict or public-web",
     "client_only_error": "TLS profile `public-web` is for clients only: a server or Kafka connection names cnsa2 or cnsa2-strict",
