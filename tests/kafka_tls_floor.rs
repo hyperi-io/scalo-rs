@@ -169,6 +169,44 @@ fn the_profile_floor_reaches_librdkafka() {
     });
 }
 
+/// (row, listener, CA, OPENSSL_CONF, exception, the outcome starts with, and names)
+type Row<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a std::path::Path>,
+    Option<&'a str>,
+    &'a str,
+    &'a str,
+);
+
+async fn create_topic(broker: &str, ca: &str) {
+    let admin = KafkaConfig {
+        brokers: vec![broker.to_string()],
+        group: String::new(),
+        ..KafkaConfig::default()
+    }
+    .with_tls(Some(ca));
+    KafkaAdmin::new(&admin)
+        .expect("admin")
+        .create_topics(&[(TOPIC, 1, 1)])
+        .await
+        .expect("create the topic");
+}
+
+/// An operator's OpenSSL config in `dir`, which only this user may change,
+/// whatever the umask.
+fn operator_file(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .expect("the temp dir's mode");
+    let operator = dir.join("operator.cnf");
+    std::fs::write(&operator, "# the operator's OpenSSL config\n").expect("the operator's file");
+    std::fs::set_permissions(&operator, std::fs::Permissions::from_mode(0o600))
+        .expect("the operator's file mode");
+    operator
+}
+
 async fn the_floor_holds_on_each_row() {
     if !require_docker() {
         return;
@@ -182,46 +220,15 @@ async fn the_floor_holds_on_each_row() {
     };
     let ca = broker.pki.file("ca.crt");
     let rsa_ca = broker.pki.file("rsa-ca.crt");
-    let admin = KafkaConfig {
-        brokers: vec![broker.tls.clone()],
-        group: String::new(),
-        ..KafkaConfig::default()
-    }
-    .with_tls(Some(ca.as_str()));
-    KafkaAdmin::new(&admin)
-        .expect("admin")
-        .create_topics(&[(TOPIC, 1, 1)])
-        .await
-        .expect("create the topic");
+    create_topic(&broker.tls, &ca).await;
 
     let dir = tempfile::tempdir().expect("temp dir");
-    // Only this user may change an operator's file's directory, whatever the umask.
-    std::fs::set_permissions(
-        dir.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .expect("the temp dir's mode");
     let floor = dir.path().join("openssl.cnf");
     let written = Some(floor.as_path());
-    let operator = dir.path().join("operator.cnf");
-    std::fs::write(&operator, "# the operator's OpenSSL config\n").expect("the operator's file");
-    std::fs::set_permissions(
-        &operator,
-        std::os::unix::fs::PermissionsExt::from_mode(0o600),
-    )
-    .expect("the operator's file mode");
+    let operator = operator_file(dir.path());
     // A pod can override an image's OPENSSL_CONF but not remove it.
     let empty = std::path::Path::new("");
-    // (row, listener, CA, OPENSSL_CONF, exception, the outcome starts with, and names)
-    let rows: [(
-        &str,
-        &str,
-        &str,
-        Option<&std::path::Path>,
-        Option<&str>,
-        &str,
-        &str,
-    ); 10] = [
+    let rows: [Row<'_>; 10] = [
         (
             "cnsa2 against TLS 1.2 only",
             &broker.tls12_only,

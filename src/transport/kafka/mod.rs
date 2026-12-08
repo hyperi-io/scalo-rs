@@ -69,6 +69,7 @@ pub use metrics::{
     BrokerMetrics, KafkaMetrics, StatsContext, healthy_broker_count, total_consumer_lag,
 };
 pub use openssl_floor::set_openssl_conf;
+#[cfg(feature = "config")]
 pub(crate) use openssl_floor::write_at_start as write_openssl_floor_at_start;
 pub use producer::{KafkaProducer, ProducerMetrics, ProducerProfile};
 pub use topic_resolver::{TopicFilters, TopicRefreshHandle, TopicResolver};
