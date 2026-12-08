@@ -31,7 +31,7 @@ pub const REDACTED: &str = "[CREDENTIAL_FIELD_REDACTED]";
 const TARGET_KEY: &str = "target";
 
 /// gitleaks' secret rules, credential field names, PII by value (emails,
-/// cards, IBANs, AU ids, and phones with `logger-phone`) and credential pairs
+/// cards, IBANs, and phones with `logger-phone`) and credential pairs
 /// in text.
 const LOG_LAYERS: Layers = Layers::ALL;
 
