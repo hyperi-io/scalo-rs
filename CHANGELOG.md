@@ -3,6 +3,19 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.73](https://github.com/hyperi-io/scalo-rs/compare/v2.14.72...v2.14.73) (2026-12-08)
+
+### Bug Fixes
+
+* **deps:** raise the serde_json floor to 1.0.157 ([5faf63f](https://github.com/hyperi-io/scalo-rs/commit/5faf63fc016fc9d500929acbbff0d191258d5306))
+* **grpc:** frame batch records without copying their headers ([b09e9fa](https://github.com/hyperi-io/scalo-rs/commit/b09e9fa1149ac2b7fbcfebb11834fd08a4d28939)), closes [#523](https://github.com/hyperi-io/scalo-rs/issues/523)
+* **logger:** remove Australian ID references ([0ce79ed](https://github.com/hyperi-io/scalo-rs/commit/0ce79ed0ddd6a0ebf3c032e73e46f94882497f01))
+* read Retry-After HTTP dates ([2a7fa5b](https://github.com/hyperi-io/scalo-rs/commit/2a7fa5b7bee724832b6a413734087e50a85d298a))
+* release stuck breaker probes, skip lock when closed ([06e48c8](https://github.com/hyperi-io/scalo-rs/commit/06e48c8594e2c0d368044e1d4193f0e1db046c51)), closes [#682](https://github.com/hyperi-io/scalo-rs/issues/682)
+* **tls:** copy interop test files into the openssl container ([51b7765](https://github.com/hyperi-io/scalo-rs/commit/51b7765805a3da8617512d262cd95014f401d18e))
+* **tls:** default to cnsa2 with per-connection exceptions ([385584e](https://github.com/hyperi-io/scalo-rs/commit/385584e33fb8fbbce71ec93b4a6c9b1994fe233c))
+* write to the DLQ rejection test topic before the drain ([e9e74ff](https://github.com/hyperi-io/scalo-rs/commit/e9e74ff8c429a278135a3becd76d6ebf041209e3))
+
 ## [2.14.72](https://github.com/hyperi-io/scalo-rs/compare/v2.14.71...v2.14.72) (2026-12-07)
 
 ### Bug Fixes
