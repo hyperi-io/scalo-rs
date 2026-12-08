@@ -1,6 +1,6 @@
 // Project:   scalo
 // File:      tests/kafka_tls_floor.rs
-// Purpose:   The profile's TLS version floor reaches librdkafka's OpenSSL, against a real broker
+// Purpose:   The profile's TLS version floor and a Kafka TLS exception reach librdkafka's OpenSSL, against a real broker
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -14,8 +14,12 @@
 //!
 //! - `cnsa2` against a TLS 1.2-only listener is refused, naming TLS 1.3.
 //! - `cnsa2` reaches a TLS 1.3-only listener.
-//! - With `OPENSSL_CONF` unset nothing sets the floor, so `cnsa2` reaches
-//!   the TLS 1.2-only listener: the floor, and nothing else, refused row one.
+//! - With `OPENSSL_CONF` unset the client fails to load, unless its exception
+//!   enables TLS 1.2. Then it reaches the TLS 1.2-only listener: the floor,
+//!   and nothing else, refused row one.
+//! - A TLS 1.2 exception under a floor scalo wrote fails to load.
+//! - A `public_pki` exception reaches a TLS 1.3 listener on an RSA-2048 chain
+//!   with AES-128 and AES-256 suites, which the profile alone is refused.
 //!
 //! Skips when Docker is absent, and fails instead of skipping under CI.
 
@@ -26,6 +30,7 @@ mod common;
 use std::process::Command;
 use std::time::Duration;
 
+use scalo::crypto::TlsException;
 use scalo::transport::kafka::test_support::{TlsBroker, require_docker, skip_or_fail};
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaTransport};
 use scalo::transport::{TransportBase, TransportSender};
@@ -34,6 +39,8 @@ use scalo::transport::{TransportBase, TransportSender};
 const PROBE_BROKER: &str = "KAFKA_TLS_FLOOR_PROBE_BROKER";
 /// The CA file the probe trusts.
 const PROBE_CA: &str = "KAFKA_TLS_FLOOR_PROBE_CA";
+/// The probe's exception: `tls12`, `public_pki`, or unset for none.
+const PROBE_EXCEPTION: &str = "KAFKA_TLS_FLOOR_PROBE_EXCEPTION";
 /// The cascade prefix the probe reads its settings under.
 const PREFIX: &str = "KTLSFLOOR";
 const TOPIC: &str = "tls-floor";
@@ -41,6 +48,16 @@ const TEST: &str = "the_profile_floor_reaches_librdkafka";
 
 /// The line the probe prints its outcome on.
 const MARKER: &str = "probe outcome: ";
+
+/// The exception `name` stands for in [`PROBE_EXCEPTION`].
+fn exception(name: &str) -> TlsException {
+    let exception = TlsException::new(name.replace('_', "-"), "the broker can't do the profile");
+    match name {
+        "tls12" => exception.versions(["tls12"]),
+        "public_pki" => exception.signatures(["public_pki"]),
+        other => panic!("no probe exception {other}"),
+    }
+}
 
 /// In the re-run, send one record and print the outcome. Anywhere else, do
 /// nothing.
@@ -60,16 +77,20 @@ fn ran_as_probe() -> bool {
         .build()
         .expect("a runtime for the probe")
         .block_on(async {
-            let config = KafkaConfig {
+            let mut config = KafkaConfig {
                 brokers: vec![broker],
                 group: String::new(),
                 ..KafkaConfig::default()
             }
             .with_tls(Some(ca.as_str()))
             .with_override("message.timeout.ms", "8000");
-            let transport = KafkaTransport::new(&config)
-                .await
-                .expect("the transport builds");
+            config.tls.exception = std::env::var(PROBE_EXCEPTION)
+                .ok()
+                .map(|name| exception(&name));
+            let transport = match KafkaTransport::new(&config).await {
+                Ok(transport) => transport,
+                Err(e) => return format!("load refused: {e}"),
+            };
             let sent = tokio::time::timeout(
                 Duration::from_secs(40),
                 transport.send(TOPIC, bytes::Bytes::from_static(b"{\"floor\":true}")),
@@ -87,17 +108,28 @@ fn ran_as_probe() -> bool {
     true
 }
 
-/// Re-run this binary as the probe against `broker`, with `OPENSSL_CONF` at
-/// `openssl_conf` or unset. Returns the probe's outcome line.
-fn probe(broker: &str, ca: &str, openssl_conf: Option<&std::path::Path>) -> String {
+/// One probe run's settings.
+struct Probe<'a> {
+    broker: &'a str,
+    ca: &'a str,
+    openssl_conf: Option<&'a std::path::Path>,
+    exception: Option<&'a str>,
+}
+
+/// Re-run this binary as `probe`. Returns the probe's outcome line.
+fn probe(probe: &Probe<'_>) -> String {
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     command
         .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
-        .env(PROBE_BROKER, broker)
-        .env(PROBE_CA, ca)
-        .env_remove("OPENSSL_CONF");
-    if let Some(path) = openssl_conf {
+        .env(PROBE_BROKER, probe.broker)
+        .env(PROBE_CA, probe.ca)
+        .env_remove("OPENSSL_CONF")
+        .env_remove(PROBE_EXCEPTION);
+    if let Some(path) = probe.openssl_conf {
         command.env("OPENSSL_CONF", path);
+    }
+    if let Some(name) = probe.exception {
+        command.env(PROBE_EXCEPTION, name);
     }
     let output = command.output().expect("the test binary re-runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -117,12 +149,16 @@ fn the_profile_floor_reaches_librdkafka() {
     if ran_as_probe() {
         return;
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("a runtime")
-        .block_on(the_floor_holds_on_each_row());
+    // The admin that creates the topic runs on a floor of its own.
+    let dir = tempfile::tempdir().expect("temp dir");
+    temp_env::with_var("OPENSSL_CONF", Some(dir.path().join("admin.cnf")), || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(the_floor_holds_on_each_row());
+    });
 }
 
 async fn the_floor_holds_on_each_row() {
@@ -137,6 +173,7 @@ async fn the_floor_holds_on_each_row() {
         }
     };
     let ca = broker.pki.file("ca.crt");
+    let rsa_ca = broker.pki.file("rsa-ca.crt");
     let admin = KafkaConfig {
         brokers: vec![broker.tls.clone()],
         group: String::new(),
@@ -151,34 +188,90 @@ async fn the_floor_holds_on_each_row() {
 
     let dir = tempfile::tempdir().expect("temp dir");
     let floor = dir.path().join("openssl.cnf");
-    // (row, listener, OPENSSL_CONF set, the outcome starts with, and names)
-    let rows: [(&str, &str, bool, &str, &str); 3] = [
+    let written = Some(floor.as_path());
+    // (row, listener, CA, OPENSSL_CONF, exception, the outcome starts with, and names)
+    let rows: [(
+        &str,
+        &str,
+        &str,
+        Option<&std::path::Path>,
+        Option<&str>,
+        &str,
+        &str,
+    ); 7] = [
         (
             "cnsa2 against TLS 1.2 only",
             &broker.tls12_only,
-            true,
+            &ca,
+            written,
+            None,
             "refused",
             "the broker has no TLS 1.3, which profile cnsa2 needs",
         ),
         (
             "cnsa2 against TLS 1.3 only",
             &broker.tls13_only,
-            true,
+            &ca,
+            written,
+            None,
             "delivered",
             "",
         ),
         (
-            "cnsa2 with OPENSSL_CONF unset against TLS 1.2 only",
+            "cnsa2 with OPENSSL_CONF unset",
+            &broker.tls13_only,
+            &ca,
+            None,
+            None,
+            "load refused",
+            "OPENSSL_CONF is unset",
+        ),
+        (
+            "tls12 with OPENSSL_CONF unset against TLS 1.2 only",
             &broker.tls12_only,
-            false,
+            &ca,
+            None,
+            Some("tls12"),
             "delivered",
+            "",
+        ),
+        (
+            "tls12 under a floor scalo wrote",
+            &broker.tls12_only,
+            &ca,
+            written,
+            Some("tls12"),
+            "load refused",
+            "turn the floor off",
+        ),
+        (
+            "cnsa2 and public_pki against an RSA chain on TLS 1.3",
+            &broker.rsa_tls13,
+            &rsa_ca,
+            written,
+            Some("public_pki"),
+            "delivered",
+            "",
+        ),
+        (
+            "cnsa2 alone against an RSA chain on TLS 1.3",
+            &broker.rsa_tls13,
+            &rsa_ca,
+            written,
+            None,
+            "refused",
             "",
         ),
     ];
     let mut failures = Vec::new();
-    for (row, listener, conf, starts, names) in rows {
+    for (row, listener, ca, openssl_conf, exception, starts, names) in rows {
         let _ = std::fs::remove_file(&floor);
-        let outcome = probe(listener, &ca, conf.then_some(floor.as_path()));
+        let outcome = probe(&Probe {
+            broker: listener,
+            ca,
+            openssl_conf,
+            exception,
+        });
         eprintln!("{row}: {outcome}");
         if !outcome.starts_with(starts) || !outcome.contains(names) {
             failures.push(format!(

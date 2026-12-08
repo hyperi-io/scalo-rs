@@ -393,14 +393,15 @@ impl KafkaDlqInner {
 /// A producer config for a broker that refuses at once -- port 1 on
 /// loopback -- so nothing queued is ever acked.
 ///
-/// It asks for TLS, which the production check accepts, because another test
-/// can hold `APP_ENV=production` while this one builds.
+/// It opts into plaintext, which the production check accepts, because
+/// another test can hold `APP_ENV=production` while this one builds, and a
+/// TLS client would need an `OPENSSL_CONF` floor file.
 #[cfg(test)]
 pub(crate) fn unreachable_broker() -> KafkaConfig {
     let mut config = KafkaConfig {
         brokers: vec!["127.0.0.1:1".to_string()],
         group: String::new(),
-        security_protocol: "ssl".to_string(),
+        allow_insecure_transport: true,
         ..KafkaConfig::default()
     };
     config.sizing.producer.idempotence = Some(false);

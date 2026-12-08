@@ -83,7 +83,8 @@ fn create_topic_requests<'a>(
 ///
 /// # Errors
 ///
-/// `TransportError::Config` when [`super::set_tls`] refuses the client.
+/// `TransportError::Config` when [`super::set_tls`] or [`super::finish_tls`]
+/// refuses the client.
 pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<ClientConfig> {
     let mut client_config = ClientConfig::new();
 
@@ -110,7 +111,7 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<Clien
     // Nothing polls the admin's handles for statistics, so each event would
     // sit on the client's queue for the life of the process.
     client_config.set("statistics.interval.ms", "0");
-    super::set_default_ca(&mut client_config);
+    super::finish_tls(&mut client_config, config)?;
     Ok(client_config)
 }
 
@@ -818,7 +819,7 @@ mod tests {
             .librdkafka_overrides
             .insert("fetch.message.max.bytes".to_string(), "2097152".to_string());
 
-        let admin = admin_client_config(&config).unwrap();
+        let admin = super::super::client_gate::with_floor(|| admin_client_config(&config)).unwrap();
         assert_eq!(admin.get("sasl.mechanism"), None);
         assert_eq!(
             super::super::librdkafka_resolves(&admin, "sasl.mechanisms"),

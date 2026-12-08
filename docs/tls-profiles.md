@@ -59,7 +59,7 @@ An added ECDSA scheme verifies on the curve it names or a larger one: `ecdsa_sec
 
 There is no group preset. A peer with only X25519 or P-256 is named by its group.
 
-The load fails, naming the value, for an unknown name, a name already in the profile, an exception that widens nothing, a missing name or reason, an unknown axis, a TLS 1.2 suite without TLS 1.2, and any exception on `cnsa2-strict`. A Kafka connection takes no exception yet, and one set on it fails the load.
+The load fails, naming the value, for an unknown name, a name already in the profile, an exception that widens nothing, a missing name or reason, an unknown axis, a TLS 1.2 suite without TLS 1.2, and any exception on `cnsa2-strict`. A Kafka connection takes fewer axes ([tls-kafka.md](tls-kafka.md#exceptions-on-kafka)).
 
 In YAML, on a client's `tls` section or a listener's:
 
@@ -164,7 +164,7 @@ Bulk, 1 MiB in 16 KiB records, sealed and opened in one thread:
 
 - 1,000 new connections a second cost the server 0.14 of a core on `cnsa2` and 0.24 on `cnsa2-strict`.
 - On an ECDSA chain the client does about three quarters of the work. It verifies two signatures where the server makes one.
-- ML-DSA-87 signing is the server's dearest step, 270 us against 162 us for P-384. `cnsa2-strict` is the fastest profile end to end, the dearest for the server, and sends 23 KB a handshake.
+- ML-DSA-87 signing is the server's dearest step, 270 us against 162 us for P-384. `cnsa2-strict` is the fastest profile over both ends, the dearest for the server, and sends 23 KB a handshake.
 - ML-KEM costs the server next to nothing: 135 us on X25519MLKEM768 against 142 us on X25519. ML-KEM-1024 adds 3 KB on the wire.
 - The P-384 key-exchange fallback doubles the server's cost over the hybrids, 293 us against 135-155 us.
 - AES-256-GCM is 11% slower than AES-128-GCM, and one core seals and opens about 2 GB/s.
@@ -181,55 +181,11 @@ A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behin
 
 `tls_handshakes_total{key_exchange}` reads `mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, and `classical` for the rest.
 
-## FIPS and Kafka
+## FIPS
 
 FIPS 140-3 is a build mode, not a profile. AWS-LC 4 is FIPS 140-3 validated (CMVP #5596 static and #5595 dynamic, 19 Nov 2026) at version 4.0.0 only, and aws-lc-fips-sys 0.14.x builds 4.2.0, so no current scalo build is the validated module. `profile: fips` fails at config load, naming the reason, and never falls back to another profile.
 
-librdkafka owns its TLS stack on OpenSSL, so for Kafka the profile becomes OpenSSL's lists: `ssl.curves.list` gets the groups, `ssl.sigalgs.list` the signature schemes, and `ssl.cipher.suites` the two ECDHE AES-256-GCM TLS 1.2 suites, which the TLS 1.3 floor leaves unused. A raw `librdkafka_overrides` key wins over all of these. A Kafka connection takes no exception yet, so its broker needs TLS 1.3 and a P-384 or ML-DSA-87 certificate.
-
-Both profiles on Kafka need librdkafka built on OpenSSL 3.5 or later, because they name ML-KEM groups and ML-DSA signatures. On an older OpenSSL the Kafka client fails to build with an error naming OpenSSL 3.5, and never falls back to classical groups. A release build links OpenSSL 3.5 statically ([native-deps.md](deployment/native-deps.md)), so this hits only a dev build on the system librdkafka.
-
-librdkafka has no setting for a version floor, and `ssl.cipher.suites` reaches TLS 1.2 only, so both go through OpenSSL's own config. Before the first Kafka TLS client, scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, `Groups` and `SignatureAlgorithms` into the file `OPENSSL_CONF` names, when that file is missing or one scalo wrote. OpenSSL reads it once, at its first TLS context, so every Kafka client in a process takes the first one's, and a later client on the other profile warns. An operator's own file is left alone. `tests/fixtures/crypto_profiles_parity.json` holds each profile's Kafka lists and the file byte for byte.
-
-The file sets OpenSSL's system default, so it reaches every OpenSSL user in the process, and any child process that inherits `OPENSSL_CONF`, not Kafka alone. Images from scalo's Dockerfile generator and pods from the `scalo-service` chart set `OPENSSL_CONF` to the deployment contract's `openssl_conf`, `/tmp/scalo-openssl.cnf` by default. OpenSSL ignores a file that doesn't exist, but it then skips the distro's own `openssl.cnf`, so an app with no Kafka client that runs another OpenSSL user, a child process say, sets `openssl_conf` empty. The chart leaves it to `extraEnv.OPENSSL_CONF` when that is set. Anywhere else, set it to a writable path in the deployment, or call `scalo::transport::kafka::set_openssl_conf()` first thing in `main`, before the runtime starts.
-
-With it unset, the first Kafka TLS client warns and names what OpenSSL takes beyond the profile: TLS 1.2 on the two TLS 1.2 suites, and OpenSSL's own TLS 1.3 suites (`TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256`) where both profiles allow only the first. Where scalo owns the file but can't write it, every Kafka TLS client fails with `TransportError::Config` naming the path and the OS error. A broker with only TLS 1.2 fails with:
-
-```text
-the broker has no TLS 1.3, which profile cnsa2 needs, and a Kafka connection takes no TLS exception yet
-```
-
-## Kafka in a child process
-
-An app that runs librdkafka in a child process scalo never builds gives the child what scalo's own Kafka clients get. Both are in `scalo::transport::kafka` and need only `transport-kafka-config`:
-
-```rust
-use scalo::crypto::CryptoProfile;
-use scalo::transport::kafka::{librdkafka_tls_settings, write_openssl_floor};
-
-let profile = CryptoProfile::Cnsa2;
-let properties = librdkafka_tls_settings(profile); // ssl.cipher.suites, ssl.curves.list, ssl.sigalgs.list
-let floor = write_openssl_floor(profile, None)?; // set OPENSSL_CONF to this in the child
-```
-
-The properties are the ones scalo's clients set, and the file is byte for byte the floor file they write. With a path, `write_openssl_floor` rewrites that path in one rename and leaves a file scalo didn't write alone. With `None` it creates a new file in the temp directory and never writes through one that exists. scalo removes neither, so the app removes the file once the child exits.
-
-## A profile in OpenSSL's names
-
-A tool that configures OpenSSL for another program, such as the librdkafka settings of a Vector sink, maps a profile name through `CryptoProfile::openssl_lists()` rather than copying the lists. It is in `scalo::crypto`, re-exported at `scalo::tls`, and needs no `tls` feature:
-
-```rust
-use scalo::crypto::CryptoProfile;
-
-let lists = CryptoProfile::Cnsa2.openssl_lists();
-assert_eq!(lists.min_protocol, "TLSv1.3");
-assert_eq!(lists.tls13_ciphersuites, "TLS_AES_256_GCM_SHA384");
-assert_eq!(lists.tls12_ciphers, "");
-assert_eq!(lists.groups, "MLKEM1024:SecP384r1MLKEM1024:secp384r1");
-assert_eq!(lists.sigalgs, "ecdsa_secp384r1_sha384:mldsa87");
-```
-
-`"cnsa2".parse::<CryptoProfile>()` reads a profile name from config. `OpenSslLists` names the same algorithms in the same order as scalo's own TLS, so a peer configured from it agrees what a scalo end would.
+Kafka runs the profile on librdkafka's OpenSSL, through three lists and an `OPENSSL_CONF` floor file, and takes an exception's groups, signatures and TLS 1.2 suites. [tls-kafka.md](tls-kafka.md) has the rules, the managed Kafka services and the settings for librdkafka in a child process.
 
 ## Retired names
 
@@ -249,7 +205,7 @@ A failed handshake reads as one of these, from the alert or error rustls raised,
 | --- | --- |
 | `VersionMismatch` | the peer has no TLS 1.3, which profile `<name>` needs: add `versions: tls12` in this connection's TLS exception |
 | `NoSharedParameters` | the peer shares no `<cipher suite, key-exchange group or signature scheme>` with profile `<name>`: add the peer's `<item>` to `<axis>` in this connection's TLS exception |
-| `BrokerNeedsTls13` | the broker has no TLS 1.3, which profile `<name>` needs, and a Kafka connection takes no TLS exception yet |
+| `BrokerNeedsTls13` | the broker has no TLS 1.3, which profile `<name>` needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF unset or naming an OpenSSL config of your own |
 | `UntrustedChain` | the peer's certificate does not chain to a trusted CA |
 | `NameMismatch` | the peer's certificate does not name the host it was reached at |
 | `Expired` | the peer's certificate has expired, or ours has, as the peer reported |

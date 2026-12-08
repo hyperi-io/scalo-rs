@@ -38,7 +38,8 @@
 //! A third test starts a client on an untrusted CA, then fixes the CA file it
 //! names, and expects the transport to connect without a restart.
 //!
-//! The test sets no environment and installs no process-global state, so the
+//! Each test points `OPENSSL_CONF` at a floor file of its own, as a
+//! deployment does, and installs no other process-global state, so the
 //! transport starts the way an app's `main` leaves it.
 //!
 //! Skips when Docker is absent, and fails instead of skipping under CI.
@@ -209,6 +210,14 @@ const REFUSED: &[Refused] = &[
         client_sees: ClientSees::DroppedConnection,
     },
 ];
+
+/// Run `body` with `OPENSSL_CONF` naming a floor file in a new temp
+/// directory, which the first Kafka TLS client writes.
+async fn with_floor(body: impl std::future::Future<Output = ()>) {
+    let dir = tempfile::tempdir().expect("a temp dir for the floor file");
+    let floor = dir.path().join("openssl.cnf");
+    temp_env::async_with_vars([("OPENSSL_CONF", Some(floor.as_path()))], body).await;
+}
 
 fn listener_address(broker: &TlsBroker, listener: Listener) -> &str {
     match listener {
@@ -428,6 +437,10 @@ async fn report(phase: &str, rows: Vec<Outcome>, failures: &mut Vec<String>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kafka_transport_against_a_tls_broker() {
+    with_floor(kafka_transport_against_a_tls_broker_body()).await;
+}
+
+async fn kafka_transport_against_a_tls_broker_body() {
     if !require_docker() {
         return;
     }
@@ -504,6 +517,10 @@ const READY_AFTER_READ_BACK: Duration = Duration::from_secs(5);
 /// that file only when it builds a client, so this needs the rebuild.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_transport_refused_for_its_ca_connects_once_the_ca_is_fixed() {
+    with_floor(a_transport_refused_for_its_ca_connects_once_the_ca_is_fixed_body()).await;
+}
+
+async fn a_transport_refused_for_its_ca_connects_once_the_ca_is_fixed_body() {
     if !require_docker() {
         return;
     }
@@ -610,6 +627,10 @@ async fn a_transport_refused_for_its_ca_connects_once_the_ca_is_fixed() {
 /// bundle holds another CA. Its own process, so the variable reaches only it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_private_ca_in_ssl_cert_file_is_trusted() {
+    with_floor(a_private_ca_in_ssl_cert_file_is_trusted_body()).await;
+}
+
+async fn a_private_ca_in_ssl_cert_file_is_trusted_body() {
     if !require_docker() {
         return;
     }
