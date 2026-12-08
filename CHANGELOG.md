@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.74](https://github.com/hyperi-io/scalo-rs/compare/v2.14.73...v2.14.74) (2026-12-08)
+
+### Bug Fixes
+
+* build on grippo 0.4.0 ([0bdab4f](https://github.com/hyperi-io/scalo-rs/commit/0bdab4f67c2fbba56e2b1d7c0d367c143840a2e7))
+* **ci:** accept grippo 0.4.0 API changes in 2.14.74 ([dbc034c](https://github.com/hyperi-io/scalo-rs/commit/dbc034c785e7d1b3f7af8e51d2cefc3f47a3755c))
+* **tls:** add the client-only public-web profile ([8aca940](https://github.com/hyperi-io/scalo-rs/commit/8aca940624514ae42ca0ad11117250a38f7297b2))
+
 ## [2.14.73](https://github.com/hyperi-io/scalo-rs/compare/v2.14.72...v2.14.73) (2026-12-08)
 
 ### Bug Fixes
