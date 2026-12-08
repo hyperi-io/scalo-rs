@@ -591,10 +591,16 @@ const CASES: &[Case] = &[
         )
     },
     case(
-        "http Retry-After as a date is not read",
+        "http Retry-After as a past date waits nothing",
         HTTP,
-        Answer::Http(503, Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+        Answer::Http(503, Some("Wed, 21 Oct 2015 07:28:00 GMT")),
         "Backpressured",
+    ),
+    case(
+        "http Retry-After as a future date, capped",
+        HTTP,
+        Answer::Http(503, Some("Fri, 01 Jan 2100 00:00:00 GMT")),
+        "RetryAfter(300s)",
     ),
     case("http 502", HTTP, Answer::Http(502, None), "Backpressured"),
     case("http 504", HTTP, Answer::Http(504, None), "Backpressured"),

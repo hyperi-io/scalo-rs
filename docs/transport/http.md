@@ -92,7 +92,7 @@ A body of more than 100000 records is 413, with a text body naming the cap, and 
 
 - A refused, reset or timed-out connection is `Backpressured`. A request that can't be built (a key that makes a bad URL) is `Reject`.
 - A failed TLS handshake (an untrusted or misnamed certificate, a key off `tls.pin_sha256`, a client certificate the endpoint turns away, no version, suite or group in common) is not retried. When no other endpoint takes the body or is worth a retry, the answer is `Fatal(Config)` naming the `TlsFailure`.
-- `Retry-After` is taken in its delta-seconds form, capped at `max_retry_after_ms`. A date, or a `max_retry_after_ms` of 0, leaves the caller's own schedule in charge.
+- `Retry-After` is taken in seconds or as an HTTP date, capped at `max_retry_after_ms`. A past date waits nothing. A `max_retry_after_ms` of 0 leaves the caller's own schedule in charge.
 - A listed 202 counts as stored. Left out of the list, it is sent again: accepted is not stored.
 
 Each body goes to `endpoint`, then each `failover` endpoint in order, starting from `endpoint` on every send. The first `Ok` or `Reject` is the answer. When every endpoint fails, a busy or unreachable one anywhere makes the answer a retry, with the longest `Retry-After` any gave, and otherwise it is `Fatal(Config)` naming each endpoint and its status. The endpoints are one destination, so a receiver that drops repeats by record id sees the same ids from each.

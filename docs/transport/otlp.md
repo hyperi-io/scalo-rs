@@ -73,7 +73,7 @@ The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, e
 
 The split is the OTLP specification's. `Backpressured` and `RetryAfter` hold the records and send them again. `Reject` goes to the caller's dead-letter path and is never retried, because the same request gets the same answer: that includes HTTP 500, gRPC `INTERNAL`, `UNKNOWN` and `INVALID_ARGUMENT`, and `RESOURCE_EXHAUSTED` without `RetryInfo`. `Fatal(Config)` stops until the config or the collector is fixed.
 
-- Waits: a `Retry-After` or `RetryInfo` wait is capped at `max_retry_delay_ms` (default 5 min), so a collector cannot hold the sender indefinitely. A zero wait is `Backpressured`, and so is a `Retry-After` given as an HTTP date, which is not read.
+- Waits: a `Retry-After` or `RetryInfo` wait is capped at `max_retry_delay_ms` (default 5 min), so a collector cannot hold the sender indefinitely. `Retry-After` is read in seconds or as an HTTP date, a past date being a zero wait. A zero wait is `Backpressured`.
 - A `Reject` names no record: a caller holding the records sends the block again one record at a time to find the one refused, which also gets a block over the collector's size limit through.
 - Logs: the build at info, with the endpoint (user name and password left out), `connect_to`, protocol, trust and header count. Each export at debug, a retry or `Reject` at warn, `Fatal` at error.
 - Counters: `transport_sent_total` and `transport_sent_bytes_total` (payload bytes) for each record taken, `transport_backpressured_total` and `transport_send_errors_total` for each failed export, and `transport_send_duration_seconds`, all with `transport="otlp"`.
