@@ -954,8 +954,6 @@ impl ParserWorld for ParserFixture {
 #[cfg(feature = "parse")]
 #[test]
 fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
-    use std::borrow::Cow;
-
     use crate::parse::{Fields, ParseError, Parsed, Parser};
     use crate::strmatch::Signature;
 
@@ -972,13 +970,11 @@ fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
     let input = b"host:web-1";
     let mut out = Fields::new();
     assert_eq!(parser.parse(input, &mut out).unwrap(), Parsed::Done);
-    let key = out.get("key").unwrap();
-    assert!(
-        matches!(key.bytes, Cow::Borrowed(b"host")),
-        "a span is lent"
-    );
+    let at = |name: &str| out.names().position(|n| n == name).expect("the field");
+    assert_eq!(&*out.get("key").unwrap().bytes, b"host");
+    assert!(out.lent_at(at("key")), "a span is lent");
     assert_eq!(&*out.get("value").unwrap().bytes, b"web-1");
-    assert!(matches!(out.get("source").unwrap().bytes, Cow::Owned(_)));
+    assert!(!out.lent_at(at("source")), "a computed value is owned");
 
     let mut out = Fields::new();
     assert_eq!(

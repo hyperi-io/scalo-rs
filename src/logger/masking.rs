@@ -884,7 +884,7 @@ mod tests {
         let input = r#"2026-01-01T00:00:00Z  INFO target: hello password="secret123" user="john""#;
         let result = mask_text(input, &matcher(&["password"]), REDACTED);
         assert!(!result.contains("secret123"));
-        assert!(result.contains("password=[CREDENTIAL_FIELD_REDACTED]"));
+        assert!(result.contains(r#"password="[CREDENTIAL_FIELD_REDACTED]""#));
         assert!(result.contains(r#"user="john""#));
     }
 
@@ -943,7 +943,7 @@ mod tests {
         let field = r#"msg password="a\"b c" user="john""#;
         assert_eq!(
             mask_text(field, defaults, REDACTED),
-            r#"msg password=[CREDENTIAL_FIELD_REDACTED] user="john""#
+            r#"msg password="[CREDENTIAL_FIELD_REDACTED]" user="john""#
         );
         let json = r#"{"password": "a\"b"}"#;
         assert_eq!(
@@ -1039,7 +1039,7 @@ mod tests {
         for (line, expected) in [
             (
                 coloured,
-                " WARN login password=[CREDENTIAL_FIELD_REDACTED]\n",
+                " WARN login password=\"[CREDENTIAL_FIELD_REDACTED]\"\n",
             ),
             (clean, clean),
         ] {

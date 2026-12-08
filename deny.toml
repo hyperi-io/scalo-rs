@@ -45,5 +45,3 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# grippo is pinned by git rev until its 0.4.0 is on crates.io.
-allow-git = ["https://github.com/hyperi-io/grippo-rs"]
