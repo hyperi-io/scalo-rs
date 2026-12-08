@@ -33,8 +33,9 @@ pub(crate) const FIRST_LINE: &str =
 ///
 /// # Errors
 ///
-/// The exception's own refusals, a TLS 1.3 suite, a TLS 1.2 suite OpenSSL has
-/// no name for, or any exception in a build without the `tls` feature.
+/// A client-only profile, the exception's own refusals, a TLS 1.3 suite, a
+/// TLS 1.2 suite OpenSSL has no name for, or any exception in a build without
+/// the `tls` feature.
 ///
 /// # Examples
 ///
@@ -101,13 +102,17 @@ impl KafkaLists {
     ///
     /// # Errors
     ///
-    /// The exception's own refusals, a TLS 1.3 suite, a TLS 1.2 suite OpenSSL
-    /// has no name for, or any exception in a build without the `tls` feature.
+    /// A client-only profile, the exception's own refusals, a TLS 1.3 suite, a
+    /// TLS 1.2 suite OpenSSL has no name for, or any exception in a build
+    /// without the `tls` feature.
     pub(crate) fn resolve(
         profile: CryptoProfile,
         exception: Option<&TlsException>,
     ) -> Result<Self, String> {
-        let lists = profile.openssl_lists();
+        let lists = profile
+            .for_server()
+            .map_err(|e| e.to_string())?
+            .openssl_lists();
         let mut kafka = Self {
             cipher_suites: cipher_suites(lists).to_string(),
             curves: lists.groups.to_string(),
@@ -198,12 +203,15 @@ impl KafkaLists {
 ///
 /// # Errors
 ///
-/// The file cannot be read or written, or a file at `path` is not one scalo
-/// wrote.
+/// A client-only profile, the file cannot be read or written, or a file at
+/// `path` is not one scalo wrote.
 pub fn write_openssl_floor(
     profile: CryptoProfile,
     path: Option<&Path>,
 ) -> std::io::Result<PathBuf> {
+    let profile = profile
+        .for_server()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let text = config_text(profile);
     match path {
         Some(path) if !is_ours(path)? => Err(std::io::Error::new(
@@ -437,6 +445,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (n, profile) in CryptoProfile::ALL.into_iter().enumerate() {
             let chosen = dir.path().join(format!("floor-{n}.cnf"));
+            if profile.client_only() {
+                let refused = write_openssl_floor(profile, Some(&chosen)).unwrap_err();
+                assert!(
+                    refused.to_string().contains("for clients only"),
+                    "{refused}"
+                );
+                assert!(!chosen.exists(), "{profile}");
+                let refused = librdkafka_tls_settings(profile, None).unwrap_err();
+                assert!(refused.contains("for clients only"), "{refused}");
+                continue;
+            }
             let written = write_openssl_floor(profile, Some(&chosen)).unwrap();
             assert_eq!(written, chosen);
             let temp = write_openssl_floor(profile, None).unwrap();

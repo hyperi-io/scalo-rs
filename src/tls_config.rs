@@ -15,7 +15,7 @@
 //!
 //! ```yaml
 //! tls:
-//!   profile: cnsa2             # cnsa2 | cnsa2-strict
+//!   profile: cnsa2             # cnsa2 | cnsa2-strict | public-web
 //!   exception:                 # optional, cnsa2 only
 //!     name: object-store
 //!     reason: the object store serves an RSA-2048 chain
@@ -245,7 +245,8 @@ impl schemars::JsonSchema for SpkiPin {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientTlsConfig {
-    /// `cnsa2` (default) or `cnsa2-strict`.
+    /// `cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client
+    /// reaching public sites. A Kafka connection rejects `public-web`.
     pub profile: CryptoProfile,
     /// What this connection adds to `cnsa2` for a peer that can't meet it,
     /// with the reason, as in [`TlsException`]. Kafka takes groups, signatures
@@ -559,14 +560,14 @@ fn exception_hint(profile: CryptoProfile, add: &str) -> String {
     if profile.takes_exceptions() {
         format!(": add {add} in this connection's TLS exception")
     } else {
-        let takers: Vec<&str> = CryptoProfile::ALL
-            .into_iter()
-            .filter(|p| p.takes_exceptions())
-            .map(CryptoProfile::as_str)
-            .collect();
+        let takers = crate::crypto::profile_list(
+            CryptoProfile::ALL
+                .into_iter()
+                .filter(|p| p.takes_exceptions() && !p.client_only()),
+        );
         format!(
-            ": profile {profile} takes no exception, so name {} and add {add} in a TLS exception",
-            takers.join(" or ")
+            ": profile {profile} takes no exception, so name {takers} and add {add} in a TLS \
+             exception"
         )
     }
 }
@@ -636,7 +637,9 @@ impl std::fmt::Display for ClientAuth {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerTlsConfig {
-    /// `cnsa2` (default) or `cnsa2-strict`.
+    /// `cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients
+    /// only and fails here.
+    #[serde(deserialize_with = "crate::crypto::server_profile")]
     pub profile: CryptoProfile,
     /// What this listener adds to `cnsa2` for clients that can't meet it,
     /// with the reason, as in [`TlsException`].

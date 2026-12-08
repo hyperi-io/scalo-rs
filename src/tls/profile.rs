@@ -17,7 +17,7 @@ use rustls::pki_types::SignatureVerificationAlgorithm;
 use rustls::{NamedGroup, SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion};
 
 use super::exception::Widening;
-use super::lists::{Lists, profile_lists, provider_signatures};
+use super::lists::{Lists, profile_lists, profile_schemes, provider_signatures};
 use crate::crypto::{CryptoProfile, ExceptionError, KeyShare, TlsException};
 
 /// The profile, with a connection's exception when it has one: what one
@@ -112,16 +112,18 @@ impl ProfileSettings {
         groups
     }
 
-    /// The certificate and handshake signatures accepted. The profile's own
-    /// schemes are held to the key each names, and an exception's take the
-    /// algorithms aws-lc-rs maps to them on that key's curve or a larger one.
+    /// The certificate and handshake signatures accepted. The profile's named
+    /// schemes are held to the key each names, and its preset's and an
+    /// exception's take the algorithms aws-lc-rs maps to them on that key's
+    /// curve or a larger one.
     #[must_use]
     pub fn signatures(&self) -> WebPkiSupportedAlgorithms {
+        let (held, open) = profile_schemes(self.profile);
         let added = self
             .exception
             .as_deref()
             .map_or(&[][..], |widening| widening.added().schemes.as_slice());
-        signature_set(&profile_lists(self.profile).schemes, added)
+        signature_set(held, &[open, added].concat())
     }
 
     /// The aws-lc-rs provider holding these settings' suites, groups and
@@ -322,6 +324,74 @@ mod tests {
                 .collect();
             assert_eq!(got, algorithms, "{case}");
         }
+    }
+
+    /// public-web offers TLS 1.2 and the classical groups after cnsa2's, a
+    /// classical key share moves its classical groups first, its named schemes
+    /// keep their key, and its preset's take a key on that curve or a larger
+    /// one, as an exception's do.
+    #[test]
+    fn public_web_widens_cnsa2_for_public_sites() {
+        use rustls::NamedGroup as G;
+        use rustls::SignatureScheme as S;
+
+        let hybrid = super::super::hybrid::name();
+        let settings = |share| ProfileSettings::new(CryptoProfile::PublicWeb, share);
+        let p = settings(KeyShare::Profile);
+        assert!(p.allow_tls12());
+        assert_eq!(
+            p.versions(),
+            [&rustls::version::TLS13, &rustls::version::TLS12]
+        );
+        // (key share, the groups offered in order)
+        let cases = [
+            (
+                KeyShare::Profile,
+                vec![
+                    G::MLKEM1024,
+                    hybrid,
+                    G::secp384r1,
+                    G::X25519MLKEM768,
+                    G::X25519,
+                    G::secp256r1,
+                ],
+            ),
+            (
+                KeyShare::Classical,
+                vec![
+                    G::secp384r1,
+                    G::X25519,
+                    G::secp256r1,
+                    G::MLKEM1024,
+                    hybrid,
+                    G::X25519MLKEM768,
+                ],
+            ),
+        ];
+        for (share, want) in cases {
+            let got: Vec<G> = settings(share)
+                .kx_groups()
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(got, want, "{share:?}");
+        }
+        let set = p.signatures();
+        let keys = |scheme: S| -> Vec<_> {
+            set.mapping
+                .iter()
+                .find(|(s, _)| *s == scheme)
+                .map_or_default(|(_, algorithms)| {
+                    algorithms.iter().map(|a| a.public_key_alg_id()).collect()
+                })
+        };
+        assert_eq!(keys(S::ECDSA_NISTP384_SHA384), [alg_id::ECDSA_P384]);
+        assert_eq!(
+            keys(S::ECDSA_NISTP256_SHA256),
+            [alg_id::ECDSA_P256, alg_id::ECDSA_P384, alg_id::ECDSA_P521]
+        );
+        assert!(keys(S::RSA_PKCS1_SHA256).contains(&alg_id::RSA_ENCRYPTION));
+        assert!(keys(S::ED25519).is_empty(), "public_pki has no Ed25519");
     }
 
     /// An exception's ECDSA scheme verifies on the curve it names or a larger

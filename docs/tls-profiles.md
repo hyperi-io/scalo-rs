@@ -1,11 +1,12 @@
 # TLS profiles
 
-scalo has one default TLS profile, `cnsa2`, and every TLS client and server it builds uses it unless the config names `cnsa2-strict`. A peer that can't do `cnsa2` gets a TLS exception on that one connection, in config or code. The exception needs a reason, which is logged at start, and each handshake on it is labelled with its name.
+scalo has one default TLS profile, `cnsa2`, and every TLS client and server it builds uses it unless the config names `cnsa2-strict`, or `public-web` on a client. A peer that can't do `cnsa2` gets a TLS exception on that one connection, in config or code. The exception needs a reason, which is logged at start, and each handshake on it is labelled with its name.
 
 | Profile | What it is | Exceptions |
 | --- | --- | --- |
 | `cnsa2` (default) | ML-KEM-1024 key exchange preferred, then the SecP384r1MLKEM1024 hybrid, then classical P-384. Accepts ECDSA P-384 or ML-DSA-87 certificates. TLS 1.3, AES-256-GCM. | Can be widened by a reasoned exception |
 | `cnsa2-strict` | The IETF CNSA 2.0 TLS profile (draft-becker-cnsa2-tls-profile-07): ML-KEM-1024 only, ML-DSA-87 certificates only | None |
+| `public-web` | Clients only, for reaching any public site: `cnsa2` first, then TLS 1.2, AES-128-GCM, X25519 and P-256, and the RSA and ECDSA chains public CAs issue. A server or Kafka connection naming it fails at load | Can be widened by a reasoned exception |
 
 `cnsa2` is CNSA 2.0 post-quantum key exchange with a classical fallback, and it accepts P-384 certificates. Never describe a `cnsa2` connection as CNSA 2.0 compliant. Only `cnsa2-strict` is the CNSA 2.0 TLS profile, for hops where both ends hold ML-DSA-87 certificates.
 
@@ -13,17 +14,19 @@ Clients inside other libraries keep those libraries' TLS: Vault through `vaultrs
 
 ## The profiles
 
-| | `cnsa2` (default) | `cnsa2-strict` |
-| --- | --- | --- |
-| Versions | TLS 1.3 | TLS 1.3 |
-| Cipher suites | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` |
-| Groups, in order | `MLKEM1024`, `SecP384r1MLKEM1024`, `secp384r1` | `MLKEM1024` |
-| Signatures verified | `ecdsa_secp384r1_sha384`, `mldsa87` | `mldsa87` |
-| Exceptions | yes | none: setting one fails the load |
+| | `cnsa2` (default) | `cnsa2-strict` | `public-web` (clients only) |
+| --- | --- | --- | --- |
+| Versions | TLS 1.3 | TLS 1.3 | TLS 1.3, TLS 1.2 |
+| Cipher suites | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384`, `TLS_AES_128_GCM_SHA256`, then ECDHE-ECDSA and ECDHE-RSA with AES-256-GCM and AES-128-GCM |
+| Groups, in order | `MLKEM1024`, `SecP384r1MLKEM1024`, `secp384r1` | `MLKEM1024` | `cnsa2`'s, then `X25519MLKEM768`, `x25519`, `secp256r1` |
+| Signatures verified | `ecdsa_secp384r1_sha384`, `mldsa87` | `mldsa87` | `cnsa2`'s, then `public_pki` |
+| Exceptions | yes | none: setting one fails the load | yes |
 
 Each profile is a row of lists in one table, by IANA name, and an exception's names are appended to them. `<app> tls names` prints each profile's lists and every name an exception can use. `tests/fixtures/crypto_profiles_parity.json` holds the same lists for scalo-py.
 
 `ecdsa_secp384r1_sha384` is held to a P-384 key: a P-256 or P-521 certificate signed with SHA-384 doesn't verify on `cnsa2`.
+
+`public-web` replaces the exception a client used to need for a public site. It still sends ML-KEM-1024 first, so a site with X25519MLKEM768 or classical groups costs one more round trip. Its client handshakes count in `tls_client_handshakes_total` under `exception="public-web"` when no exception is set. A server, a listener's `tls:` section and a Kafka connection reject it at load.
 
 rustls has no SecP384r1MLKEM1024, so scalo builds it from rustls's own P-384 and ML-KEM-1024 groups as RFC 10024 lays it out: codepoint 0x11ED, the P-384 share before the ML-KEM-1024 key or ciphertext, and the ECDHE secret before the ML-KEM secret. `src/tls/hybrid.rs` holds it, and `src/tls/openssl_interop_tests.rs` agrees it with OpenSSL 3.5 in both directions. `cnsa2` lists ML-KEM-1024 first, because CNSA 2.0 prefers it and `cnsa2` connections are mostly scalo to scalo.
 
@@ -104,6 +107,7 @@ From published sources, each checked on 4 Dec 2026 unless the row gives another 
 | --- | --- | --- | --- |
 | `cnsa2` | public CA chains on RSA or P-256 (`signatures: public_pki`). Envoy on its default curves, X25519 and P-256 [13] (`groups`). TLS 1.2-only peers (`versions: tls12`): Schannel on Windows 10 and Server 2016/2019 [1], RHEL 7 (OpenSSL 1.0.2) [3], browsers before Chrome 70, Firefox 63, Edge 79 and Safari 14, and IE 11 [2], registry.npmjs.org (probed) | P-384 peers with no ML-KEM: OpenSSL before 3.5, RHEL 8 (1.1.1k) [3], Ubuntu 22.04 (3.0.2) and 24.04 (3.0.13) [4], Debian 12 (3.0.20) [5] | Go 1.26, which offers SecP384r1MLKEM1024 by default [14], and Go 1.27+ on ML-KEM-1024 [16]. OpenSSL 3.5 offering SecP384r1MLKEM1024. Envoy's `CNSA1_202603` and `CNSA2_202603` policies, on ML-KEM-1024 [13]. JDK 27 once SecP384r1MLKEM1024 is enabled [11] |
 | `cnsa2-strict` | any peer without an ML-DSA-87 chain, P-384 peers included, and it takes no exception. Go before 1.27 [16]. Envoy's `CNSA2_202603`, which signs with ECDSA P-384 or RSA [13]. cert-manager issues ML-DSA keys only behind an alpha feature gate in v1.22.0-alpha.0 [15] | none | scalo on either profile holding an ML-DSA-87 chain. Go 1.27+ [16] |
+| `public-web` | sites with only ChaCha20 or CBC suites, TLS 1.1 or older, or SHA-1, DSA or Ed25519 chains | public sites on TLS 1.2 or TLS 1.3 with X25519, P-256 or P-384 and an RSA or ECDSA chain | sites offering X25519MLKEM768, and the `cnsa2` post-quantum peers |
 
 Peers that agree X25519MLKEM768 by default (Chrome and Edge 131+ [7], iOS, iPadOS and macOS 26 [8], Go 1.24+ [9], OpenSSL 3.5+ on RHEL 10.1+, Ubuntu 26.04 and Debian 13 [10], JDK 27 [11], ClickHouse 25.11+ [12]) reach `cnsa2` on P-384 when they have it, and on ML-KEM-1024 or the hybrid where they offer one. ClickHouse ignores its `ecdhCurve` setting from 25.5 and takes any group in OpenSSL's default list [12].
 
@@ -195,7 +199,7 @@ Kafka runs the profile on librdkafka's OpenSSL, through three lists and an `OPEN
 TLS profile `standard` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection (docs/tls-profiles.md)
 ```
 
-Any other unknown name fails naming `cnsa2 or cnsa2-strict`, and `fips` names the missing build. The `tls.profiles` section takes no `allow_tls12: true`: a peer with only TLS 1.2 gets `versions: tls12` in its connection's exception. [migrations/2.14.73.md](migrations/2.14.73.md) maps each retired name to its exception.
+Any other unknown name fails naming `cnsa2, cnsa2-strict or public-web`, and `fips` names the missing build. The `tls.profiles` section takes no `allow_tls12: true`: a peer with only TLS 1.2 gets `versions: tls12` in its connection's exception. [migrations/2.14.73.md](migrations/2.14.73.md) maps each retired name to its exception.
 
 ## Failures
 

@@ -502,25 +502,64 @@ mod tests {
         let [versions, ciphers, groups, signatures] = ExceptionAxis::ALL.map(lists);
         let openssl = profile.openssl_lists();
         // OpenSSL 3.5 names the profile's groups, signatures and TLS 1.3
-        // suites by their IANA names.
-        assert_eq!(versions, ["TLSv1_3"], "{profile}: versions");
-        assert_eq!(openssl.min_protocol, "TLSv1.3", "{profile}: MinProtocol");
+        // suites by their IANA names, and its TLS 1.2 suites by its own.
+        let (tls12, tls13): (Vec<&String>, Vec<&String>) =
+            ciphers.iter().partition(|c| c.contains("_WITH_"));
+        let floor = if tls12.is_empty() {
+            "TLSv1.3"
+        } else {
+            "TLSv1.2"
+        };
         assert_eq!(
-            ciphers.join(":"),
+            versions.len(),
+            1 + usize::from(!tls12.is_empty()),
+            "{profile}"
+        );
+        assert_eq!(openssl.min_protocol, floor, "{profile}: MinProtocol");
+        assert_eq!(
+            tls13
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(":"),
             openssl.tls13_ciphersuites,
             "{profile}: suites"
         );
-        assert_eq!(openssl.tls12_ciphers, "", "{profile}: no TLS 1.2");
+        assert_eq!(
+            openssl
+                .tls12_ciphers
+                .split(':')
+                .filter(|c| !c.is_empty())
+                .count(),
+            tls12.len(),
+            "{profile}: TLS 1.2 suites"
+        );
         assert_eq!(groups.join(":"), openssl.groups, "{profile}: groups");
         assert_eq!(signatures.join(":"), openssl.sigalgs, "{profile}: sigalgs");
-        let kafka = super::super::librdkafka_tls_settings(profile, None).unwrap();
-        let applied = |key: &str| {
-            kafka
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, value)| value.clone())
+        let kafka = super::super::librdkafka_tls_settings(profile, None);
+        let (kafka, config_text) = match kafka {
+            Ok(kafka) => {
+                let applied = |key: &str| {
+                    kafka
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, value)| value.clone())
+                };
+                assert_eq!(kafka.len(), 3, "{profile}: only the three lists are set");
+                (
+                    json!({
+                        "ssl.cipher.suites": applied("ssl.cipher.suites"),
+                        "ssl.curves.list": applied("ssl.curves.list"),
+                        "ssl.sigalgs.list": applied("ssl.sigalgs.list"),
+                    }),
+                    json!(config_text(profile)),
+                )
+            }
+            Err(refused) => {
+                assert!(profile.client_only(), "{profile}: {refused}");
+                (json!(null), json!(null))
+            }
         };
-        assert_eq!(kafka.len(), 3, "{profile}: only the three lists are set");
         json!({
             "name": profile.as_str(),
             "is_default": profile == CryptoProfile::default(),
@@ -538,12 +577,9 @@ mod tests {
                 "groups": openssl.groups,
                 "sigalgs": openssl.sigalgs,
             },
-            "kafka": {
-                "ssl.cipher.suites": applied("ssl.cipher.suites"),
-                "ssl.curves.list": applied("ssl.curves.list"),
-                "ssl.sigalgs.list": applied("ssl.sigalgs.list"),
-            },
-            "config_text": config_text(profile),
+            "client_only": profile.client_only(),
+            "kafka": kafka,
+            "config_text": config_text,
         })
     }
 
@@ -618,6 +654,7 @@ mod tests {
             "retired_error": ProfileNameError::Retired("<name>".to_string()).to_string(),
             "unknown_name_error": ProfileNameError::Unknown("<name>".to_string()).to_string(),
             "fips_error": ProfileNameError::NoFipsBuild.to_string(),
+            "client_only_error": ProfileNameError::ClientOnly(CryptoProfile::PublicWeb).to_string(),
             "allow_tls12_key": "tls.profiles.<name>.allow_tls12",
             "allow_tls12_refused": true,
         });
@@ -681,7 +718,7 @@ mod tests {
     /// beyond the profile: OpenSSL's three TLS 1.3 suites.
     #[test]
     fn an_unwritten_floor_names_what_kafka_takes_beyond_the_profile() {
-        for profile in CryptoProfile::ALL {
+        for profile in CryptoProfile::ALL.into_iter().filter(|p| !p.client_only()) {
             assert_eq!(
                 unenforced(profile),
                 "OpenSSL's TLS 1.3 suites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:\

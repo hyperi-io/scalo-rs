@@ -6,7 +6,7 @@ The `tls` feature covers both ends of a TLS connection. Every client reads one c
 
 ```yaml
 tls:
-  profile: cnsa2             # cnsa2 | cnsa2-strict
+  profile: cnsa2             # cnsa2 | cnsa2-strict | public-web (clients)
   exception:                 # widens cnsa2 for this connection, see tls-profiles.md
     name: billing-public-ca
     reason: the billing API has a public CA chain

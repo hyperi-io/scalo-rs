@@ -5465,6 +5465,20 @@ mod tests {
                 },
                 ..KafkaConfig::default()
             };
+            if profile.client_only() {
+                let refusals = client_gate::with_floor(|| {
+                    [
+                        consumer_client_config(&config, ConsumerProtocol::Classic).err(),
+                        producer_client_config(&config, &[]).err(),
+                        admin::admin_client_config(&config).err(),
+                    ]
+                });
+                for refused in refusals {
+                    let refused = refused.map_or_default(|e| e.to_string());
+                    assert!(refused.contains("is for clients only"), "{refused}");
+                }
+                continue;
+            }
             let settings = librdkafka_tls_settings(profile, None).unwrap();
             // Every profile runs in this one process, so the first one's floor stays.
             let clients = client_gate::with_floor(|| {

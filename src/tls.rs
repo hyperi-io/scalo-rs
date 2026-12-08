@@ -124,7 +124,8 @@ pub enum TlsError {
     #[error("TLS: failed to build config: {0}")]
     Build(String),
 
-    /// The `tls.profiles` cascade section does not parse or is refused.
+    /// The `tls.profiles` cascade section does not parse or is refused, or a
+    /// server names a client-only profile.
     #[error("{0}")]
     Profiles(String),
 
