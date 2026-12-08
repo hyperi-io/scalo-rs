@@ -248,7 +248,8 @@ pub struct ClientTlsConfig {
     /// `cnsa2` (default) or `cnsa2-strict`.
     pub profile: CryptoProfile,
     /// What this connection adds to `cnsa2` for a peer that can't meet it,
-    /// with the reason, as in [`TlsException`]. Kafka takes none yet.
+    /// with the reason, as in [`TlsException`]. Kafka takes groups, signatures
+    /// and TLS 1.2 suites, never TLS 1.3 suites.
     pub exception: Option<TlsException>,
     /// `native` (default), `platform` or `bundle`, as in [`TrustChoice`].
     pub trust: TrustChoice,

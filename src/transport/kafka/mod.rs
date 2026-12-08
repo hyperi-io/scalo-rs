@@ -5464,7 +5464,7 @@ mod tests {
                 },
                 ..KafkaConfig::default()
             };
-            let settings = librdkafka_tls_settings(profile);
+            let settings = librdkafka_tls_settings(profile, None).unwrap();
             // Every profile runs in this one process, so the first one's floor stays.
             let clients = client_gate::with_floor(|| {
                 [
@@ -5475,7 +5475,10 @@ mod tests {
             });
             for client in clients {
                 for key in ["ssl.cipher.suites", "ssl.curves.list", "ssl.sigalgs.list"] {
-                    let want = settings.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+                    let want = settings
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| v.as_str());
                     assert_eq!(client.get(key), want, "{profile}: {key}");
                 }
             }

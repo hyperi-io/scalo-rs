@@ -102,18 +102,18 @@ A cluster that stays TLS 1.2 only is the fallback, not the setup: `versions: tls
 
 ## Kafka in a child process, and other programs
 
-An app that runs librdkafka in a child process scalo never builds gives the child what scalo's own Kafka clients get on the profile alone. Both are in `scalo::transport::kafka` and need only `transport-kafka-config`:
+An app that runs librdkafka in a child process scalo never builds gives the child what scalo's own Kafka clients get on the same profile and exception. Both are in `scalo::transport::kafka` and need only `transport-kafka-config`:
 
 ```rust
 use scalo::crypto::CryptoProfile;
 use scalo::transport::kafka::{librdkafka_tls_settings, write_openssl_floor};
 
 let profile = CryptoProfile::Cnsa2;
-let properties = librdkafka_tls_settings(profile); // ssl.cipher.suites, ssl.curves.list, ssl.sigalgs.list
+let properties = librdkafka_tls_settings(profile, None)?; // ssl.cipher.suites, ssl.curves.list, ssl.sigalgs.list
 let floor = write_openssl_floor(profile, None)?; // set OPENSSL_CONF to this in the child
 ```
 
-The properties are the ones scalo's clients set without an exception, and the file is byte for byte the floor file they write. With a path, `write_openssl_floor` rewrites that path in one rename, and leaves alone a file scalo didn't write or can't read. With `None` it creates a new file in the temp directory and never writes through one that exists. scalo removes neither, so the app removes the file once the child exits.
+Pass the connection's `tls.exception` in place of `None` for its widened lists. An exception that enables TLS 1.2 runs the child with no floor file, `OPENSSL_CONF` unset or empty. The file is byte for byte the floor file they write. With a path, `write_openssl_floor` rewrites that path in one rename, and leaves alone a file scalo didn't write or can't read. With `None` it creates a new file in the temp directory and never writes through one that exists. scalo removes neither, so the app removes the file once the child exits.
 
 A tool that configures OpenSSL for another program, such as the librdkafka settings of a Vector sink, maps a profile name through `CryptoProfile::openssl_lists()` rather than copying the lists. It is in `scalo::crypto`, re-exported at `scalo::tls`, and needs no `tls` feature:
 

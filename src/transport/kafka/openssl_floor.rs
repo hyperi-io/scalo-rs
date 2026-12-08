@@ -513,12 +513,12 @@ mod tests {
         assert_eq!(openssl.tls12_ciphers, "", "{profile}: no TLS 1.2");
         assert_eq!(groups.join(":"), openssl.groups, "{profile}: groups");
         assert_eq!(signatures.join(":"), openssl.sigalgs, "{profile}: sigalgs");
-        let kafka = super::super::librdkafka_tls_settings(profile);
+        let kafka = super::super::librdkafka_tls_settings(profile, None).unwrap();
         let applied = |key: &str| {
             kafka
                 .iter()
                 .find(|(k, _)| *k == key)
-                .map(|(_, value)| value.to_string())
+                .map(|(_, value)| value.clone())
         };
         assert_eq!(kafka.len(), 3, "{profile}: only the three lists are set");
         json!({

@@ -25,10 +25,16 @@ use crate::crypto::{CryptoProfile, ExceptionAxis, OpenSslLists, TlsException};
 pub(crate) const FIRST_LINE: &str =
     "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start";
 
-/// The librdkafka properties scalo's Kafka clients set for `profile`: the
-/// cipher list, groups and signature algorithms. The version floor and the
-/// TLS 1.3 suites have no librdkafka property: they reach OpenSSL through
-/// [`write_openssl_floor`].
+/// The librdkafka properties scalo's Kafka clients set for `profile` widened
+/// by `exception`: the cipher list, groups and signature algorithms. The
+/// version floor and the TLS 1.3 suites have no librdkafka property: they
+/// reach OpenSSL through [`write_openssl_floor`], which a child whose
+/// exception enables TLS 1.2 runs without.
+///
+/// # Errors
+///
+/// The exception's own refusals, a TLS 1.3 suite, a TLS 1.2 suite OpenSSL has
+/// no name for, or any exception in a build without the `tls` feature.
 ///
 /// # Examples
 ///
@@ -36,18 +42,21 @@ pub(crate) const FIRST_LINE: &str =
 /// use scalo::crypto::CryptoProfile;
 /// use scalo::transport::kafka::librdkafka_tls_settings;
 ///
-/// let settings = librdkafka_tls_settings(CryptoProfile::Cnsa2Strict);
-/// assert!(settings.contains(&("ssl.curves.list", "MLKEM1024")));
-/// assert!(settings.contains(&("ssl.sigalgs.list", "mldsa87")));
+/// let settings = librdkafka_tls_settings(CryptoProfile::Cnsa2Strict, None)?;
+/// assert!(settings.contains(&("ssl.curves.list", "MLKEM1024".to_string())));
+/// assert!(settings.contains(&("ssl.sigalgs.list", "mldsa87".to_string())));
+/// # Ok::<(), String>(())
 /// ```
-#[must_use]
-pub fn librdkafka_tls_settings(profile: CryptoProfile) -> Vec<(&'static str, &'static str)> {
-    let lists = profile.openssl_lists();
-    vec![
-        ("ssl.cipher.suites", cipher_suites(lists)),
-        ("ssl.curves.list", lists.groups),
-        ("ssl.sigalgs.list", lists.sigalgs),
-    ]
+pub fn librdkafka_tls_settings(
+    profile: CryptoProfile,
+    exception: Option<&TlsException>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let lists = KafkaLists::resolve(profile, exception)?;
+    Ok(lists
+        .settings()
+        .into_iter()
+        .map(|(key, value)| (key, value.to_string()))
+        .collect())
 }
 
 /// The TLS 1.2 suites librdkafka's cipher list holds a TLS 1.2 peer to while
@@ -167,7 +176,6 @@ impl KafkaLists {
     }
 
     /// The librdkafka properties these lists set.
-    #[cfg_attr(not(feature = "transport-kafka"), allow(dead_code))]
     pub(crate) fn settings(&self) -> [(&'static str, &str); 3] {
         [
             (TLS_LIST_KEYS[0].0, &self.cipher_suites),
@@ -332,7 +340,20 @@ mod tests {
         const SIGALGS: &str = "ecdsa_secp384r1_sha384:mldsa87";
         let base = || TlsException::new("edge", "a reason");
         let lists = |profile, exception: Option<TlsException>| {
-            KafkaLists::resolve(profile, exception.as_ref()).map(|lists| {
+            let public = librdkafka_tls_settings(profile, exception.as_ref());
+            let resolved = KafkaLists::resolve(profile, exception.as_ref());
+            // A child process gets the lists and refusals a scalo client gets.
+            assert_eq!(
+                public,
+                resolved
+                    .as_ref()
+                    .map(|lists| lists
+                        .settings()
+                        .map(|(key, value)| (key, value.to_string()))
+                        .to_vec())
+                    .map_err(Clone::clone),
+            );
+            resolved.map(|lists| {
                 let [ciphers, curves, sigalgs] = lists.settings().map(|(_, v)| v.to_string());
                 (ciphers, curves, sigalgs, lists.tls12)
             })
