@@ -148,12 +148,32 @@ pub fn hinted_delay(
     }
 }
 
-/// The wait an HTTP `Retry-After` header value asks for, in its delta-seconds
-/// form. The HTTP-date form, and anything unparseable, is `None`, which leaves
-/// the caller's own schedule in charge.
+/// The wait an HTTP `Retry-After` header value asks for: its delta-seconds, or
+/// the time until its HTTP-date, zero once that date has passed. Anything
+/// unparseable is `None`, which leaves the caller's own schedule in charge.
+///
+/// The HTTP-date form is read only with the `http` or `transport-otlp`
+/// feature, which carry its parser. Without them a date is `None`.
 #[must_use]
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+    let value = value.trim();
+    let seconds: Option<u64> = value.parse().ok();
+    seconds
+        .map(Duration::from_secs)
+        .or_else(|| http_date_wait(value, std::time::SystemTime::now()))
+}
+
+/// The wait from `now` until an HTTP-date in any of the three forms RFC 9110
+/// accepts, zero for a date already past.
+#[cfg(any(feature = "http", feature = "transport-otlp"))]
+fn http_date_wait(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+#[cfg(not(any(feature = "http", feature = "transport-otlp")))]
+fn http_date_wait(_value: &str, _now: std::time::SystemTime) -> Option<Duration> {
+    None
 }
 
 /// Sub-second nanoseconds of the system clock: enough to give two processes
@@ -288,19 +308,47 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_parses_delta_seconds_only() {
+    fn retry_after_parses_delta_seconds_and_http_dates() {
+        let dates = cfg!(any(feature = "http", feature = "transport-otlp"));
         // (case, header, wait)
         let cases = [
             ("seconds", "120", Some(Duration::from_secs(120))),
             ("padded", " 3 ", Some(Duration::from_secs(3))),
             ("zero", "0", Some(Duration::ZERO)),
-            ("http date", "Wed, 21 Oct 2015 07:28:00 GMT", None),
+            (
+                "past http date",
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+                dates.then_some(Duration::ZERO),
+            ),
             ("negative", "-5", None),
             ("fraction", "1.5", None),
             ("empty", "", None),
+            ("not a date", "Wed, 32 Oct 2015 07:28:00 GMT", None),
         ];
         for (case, header, wait) in cases {
             assert_eq!(parse_retry_after(header), wait, "{case}");
+        }
+    }
+
+    #[cfg(any(feature = "http", feature = "transport-otlp"))]
+    #[test]
+    fn an_http_date_waits_until_that_date() {
+        // 2015-10-21 07:28:00 UTC.
+        let now = std::time::UNIX_EPOCH + Duration::from_mins(24_090_208);
+        let minute = Some(Duration::from_secs(60));
+        let zero = Some(Duration::ZERO);
+        // (case, header, wait)
+        let cases = [
+            ("imf-fixdate", "Wed, 21 Oct 2015 07:29:00 GMT", minute),
+            ("rfc 850", "Wednesday, 21-Oct-15 07:29:00 GMT", minute),
+            ("asctime", "Wed Oct 21 07:29:00 2015", minute),
+            ("now", "Wed, 21 Oct 2015 07:28:00 GMT", zero),
+            ("past", "Wed, 21 Oct 2015 07:27:00 GMT", zero),
+            ("no zone", "Wed, 21 Oct 2015 07:29:00", None),
+            ("seconds", "60", None),
+        ];
+        for (case, header, wait) in cases {
+            assert_eq!(http_date_wait(header, now), wait, "{case}");
         }
     }
 }

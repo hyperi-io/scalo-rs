@@ -170,8 +170,8 @@ impl HttpError {
         }
     }
 
-    /// `Retry-After` delay advertised by the downstream, if any (delta-seconds
-    /// form). HTTP-date form is not parsed -- the exponential schedule is used.
+    /// `Retry-After` delay advertised by the downstream, if any, in seconds or
+    /// as an HTTP-date.
     fn retry_after(&self) -> Option<Duration> {
         let Self::Status(resp) = self else {
             return None;
