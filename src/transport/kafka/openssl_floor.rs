@@ -101,9 +101,25 @@ fn held() -> &'static Held {
 
 /// Write the floor file `OPENSSL_CONF` names when it is scalo's, before
 /// anything in the process initialises OpenSSL. Only the first call in a
-/// process does anything.
-pub(crate) fn write_at_start() {
-    held();
+/// process writes.
+///
+/// # Errors
+///
+/// The file can't be read, is scalo's and can't be written, or is another
+/// user's, so nothing in the process may start OpenSSL on it.
+pub(crate) fn write_at_start() -> Result<(), String> {
+    at_start(held())
+}
+
+/// [`write_at_start`]'s answer on `held`.
+fn at_start(held: &Held) -> Result<(), String> {
+    match held {
+        Held::Failed(why) => Err(format!(
+            "OPENSSL_CONF names a TLS floor file scalo can't use, and OpenSSL would load it: \
+             {why}"
+        )),
+        Held::Written | Held::Operator(_) | Held::Unset => Ok(()),
+    }
 }
 
 /// Admit a Kafka TLS client on `profile` on the floor written at start, or
@@ -145,16 +161,40 @@ fn resolve(conf: Option<PathBuf>) -> Held {
     }
 }
 
-/// Why the file at `path` isn't an operator's, which this process's user or
-/// root owns and neither group nor others can write. `None` when it is.
+/// Why the file at `path` isn't an operator's. `None` when it is: this
+/// process's user or root owns the file, any link to it and the directories
+/// both sit in, and no one else can change any of them.
 #[cfg(unix)]
 fn foreign(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt as _;
 
-    match std::fs::metadata(path) {
-        Ok(meta) => untrusted(meta.uid(), meta.mode(), rustix::process::geteuid().as_raw()),
-        Err(e) => Some(e.to_string()),
-    }
+    let me = rustix::process::geteuid().as_raw();
+    let check = || -> std::io::Result<Option<String>> {
+        let named = std::fs::symlink_metadata(path)?;
+        if named.file_type().is_symlink()
+            && let Some(why) = untrusted(Part::Link, named.uid(), named.mode(), me)
+        {
+            return Ok(Some(why));
+        }
+        let target = std::fs::canonicalize(path)?;
+        let file = std::fs::metadata(&target)?;
+        if let Some(why) = untrusted(Part::File, file.uid(), file.mode(), me) {
+            return Ok(Some(format!("{}: {why}", target.display())));
+        }
+        for dir in [path.parent(), target.parent()].into_iter().flatten() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            let meta = std::fs::metadata(dir)?;
+            if let Some(why) = untrusted(Part::Dir, meta.uid(), meta.mode(), me) {
+                return Ok(Some(format!("{}: {why}", dir.display())));
+            }
+        }
+        Ok(None)
+    };
+    check().unwrap_or_else(|e| Some(e.to_string()))
 }
 
 /// Any file is the operator's where file modes don't say who can change it.
@@ -163,15 +203,37 @@ fn foreign(_: &Path) -> Option<String> {
     None
 }
 
-/// Why a file owned by `uid` with `mode` isn't an operator's to a process
-/// running as `me`. `None` when it is.
+/// What an operator's file is checked through.
 #[cfg(unix)]
-fn untrusted(uid: u32, mode: u32, me: u32) -> Option<String> {
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    /// The config file itself.
+    File,
+    /// A link `OPENSSL_CONF` names, whose own mode never matters.
+    Link,
+    /// A directory the file or link sits in.
+    Dir,
+}
+
+/// Why `part`, owned by `uid` with `mode`, lets someone other than a process
+/// running as `me` or root change the operator's file. `None` when it doesn't.
+#[cfg(unix)]
+fn untrusted(part: Part, uid: u32, mode: u32, me: u32) -> Option<String> {
     let mode = mode & 0o7777;
-    ((uid != me && uid != 0) || mode & 0o022 != 0).then(|| {
+    let open = mode & 0o022 != 0;
+    let (what, closed, rule) = match part {
+        Part::File => ("the file", !open, "not writable by group or others"),
+        Part::Link => ("the link", true, "whatever its mode"),
+        Part::Dir => (
+            "the directory",
+            !open || mode & 0o1000 != 0,
+            "not writable by group or others unless sticky",
+        ),
+    };
+    (!(closed && (uid == me || uid == 0))).then(|| {
         format!(
-            "owned by uid {uid} with mode {mode:o}, where an operator's OpenSSL config is \
-             owned by uid {me} or root and not writable by group or others"
+            "{what} is owned by uid {uid} with mode {mode:o}, where it must be owned by uid \
+             {me} or root, {rule}"
         )
     })
 }
@@ -346,13 +408,12 @@ pub fn set_openssl_conf() -> Result<PathBuf, String> {
         path
     };
     match held() {
-        Held::Written | Held::Operator(_) => Ok(path),
         Held::Unset => Err(
             "set_openssl_conf ran after the TLS floor was resolved with OPENSSL_CONF unset: \
              call it first thing in main, before config::setup"
                 .to_string(),
         ),
-        Held::Failed(why) => Err(why.clone()),
+        held => at_start(held).map(|()| path),
     }
 }
 
@@ -378,6 +439,19 @@ fn single_threaded() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp dir only this user can change, as an operator's file needs,
+    /// whatever the umask.
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        dir
+    }
 
     /// `profile` as the shared fixture writes it: its lists by IANA name, its
     /// OpenSSL lists, the lists Kafka sets and the floor file, which must all
@@ -638,7 +712,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn set_openssl_conf_never_writes_through_a_planted_link() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_dir();
         let victim = dir.path().join("victim");
         let operator = dir.path().join("operator.cnf");
         std::fs::write(&operator, "openssl_conf = site\n").unwrap();
@@ -726,7 +800,22 @@ mod tests {
             let open = dir.path().join("open.cnf");
             std::fs::write(&open, "openssl_conf = site\n").unwrap();
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).unwrap();
-            cases.push(("an operator's, writable by others", open, "with mode 666"));
+            cases.push((
+                "an operator's, writable by others",
+                open,
+                "the file is owned by uid",
+            ));
+            let shared = dir.path().join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let inside = shared.join("site.cnf");
+            std::fs::write(&inside, "openssl_conf = site\n").unwrap();
+            std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).unwrap();
+            cases.push((
+                "an operator's, in a directory others can write",
+                inside,
+                "the directory is owned by uid",
+            ));
         }
         for (case, path, names) in cases {
             let held = resolve(Some(path.clone()));
@@ -749,29 +838,122 @@ mod tests {
     }
 
     /// A file scalo didn't write is an operator's only when this process's
-    /// user or root owns it and neither group nor others can write it.
+    /// user or root owns it, any link to it, and the directories both sit in,
+    /// and no one else can change the file or the directories. A link through
+    /// those to an operator's file is the operator's.
     #[cfg(unix)]
     #[test]
     fn an_operator_file_is_owned_here_and_closed_to_others() {
-        // (case, owner, mode, an operator's)
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // (case, part, owner, mode, an operator's)
         let cases = [
-            ("this user, 0600", 1000, 0o100_600, true),
-            ("this user, 0644", 1000, 0o100_644, true),
-            ("root, 0644", 0, 0o100_644, true),
-            ("this user, group-writable", 1000, 0o100_664, false),
-            ("root, world-writable", 0, 0o100_646, false),
-            ("another user, 0600", 1001, 0o100_600, false),
+            ("file: this user, 0600", Part::File, 1000, 0o100_600, true),
+            ("file: this user, 0644", Part::File, 1000, 0o100_644, true),
+            ("file: root, 0644", Part::File, 0, 0o100_644, true),
+            ("file: group-writable", Part::File, 1000, 0o100_664, false),
+            (
+                "file: root, world-writable",
+                Part::File,
+                0,
+                0o100_646,
+                false,
+            ),
+            (
+                "file: another user, 0600",
+                Part::File,
+                1001,
+                0o100_600,
+                false,
+            ),
+            ("link: this user", Part::Link, 1000, 0o120_777, true),
+            ("link: root", Part::Link, 0, 0o120_777, true),
+            ("link: another user", Part::Link, 1001, 0o120_777, false),
+            ("dir: this user, 0700", Part::Dir, 1000, 0o040_700, true),
+            ("dir: root, sticky 1777", Part::Dir, 0, 0o041_777, true),
+            (
+                "dir: this user, sticky 1777",
+                Part::Dir,
+                1000,
+                0o041_777,
+                true,
+            ),
+            ("dir: root, 0777", Part::Dir, 0, 0o040_777, false),
+            (
+                "dir: group-writable 0770",
+                Part::Dir,
+                1000,
+                0o040_770,
+                false,
+            ),
+            ("dir: another user, 0755", Part::Dir, 1001, 0o040_755, false),
+            (
+                "dir: another user, sticky",
+                Part::Dir,
+                1001,
+                0o041_777,
+                false,
+            ),
         ];
-        for (case, uid, mode, operator) in cases {
-            let why = untrusted(uid, mode, 1000);
+        for (case, part, uid, mode, operator) in cases {
+            let why = untrusted(part, uid, mode, 1000);
             assert_eq!(why.is_none(), operator, "{case}: {why:?}");
             if let Some(why) = why {
                 assert!(
-                    why.starts_with(&format!("owned by uid {uid} with mode {:o}", mode & 0o7777)),
+                    why.contains(&format!("owned by uid {uid} with mode {:o}", mode & 0o7777)),
                     "{case}: {why}"
                 );
             }
         }
+
+        let dir = private_dir();
+        let site = dir.path().join("site.cnf");
+        std::fs::write(&site, "openssl_conf = site\n").unwrap();
+        std::fs::set_permissions(&site, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.cnf");
+        std::os::unix::fs::symlink(&site, &link).unwrap();
+        for path in [site, link] {
+            assert_eq!(foreign(&path), None, "{}", path.display());
+        }
+    }
+
+    /// Only a failed floor stops `config::setup` and `set_openssl_conf`.
+    #[test]
+    fn the_start_up_write_fails_only_on_a_failed_floor() {
+        // (floor, what the failure names, or None when start-up carries on)
+        let cases = [
+            (Held::Written, None),
+            (Held::Operator(PathBuf::from("/etc/ssl/site.cnf")), None),
+            (Held::Unset, None),
+            (
+                Held::Failed("/tmp/x.cnf: the file is owned by uid 1001".to_string()),
+                Some(
+                    "OPENSSL_CONF names a TLS floor file scalo can't use, and OpenSSL would \
+                     load it: /tmp/x.cnf: the file is owned by uid 1001",
+                ),
+            ),
+        ];
+        for (held, want) in cases {
+            assert_eq!(at_start(&held).err().as_deref(), want, "{held:?}");
+        }
+    }
+
+    /// Every floor file scalo writes is readable and writable by this user
+    /// alone, whatever the umask: a new one, and one rewritten in place.
+    #[cfg(unix)]
+    #[test]
+    fn scalo_writes_its_floor_files_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("openssl.cnf");
+        assert_eq!(resolve(Some(named.clone())), Held::Written);
+        let fresh = new_conf_file().unwrap();
+        for path in [&named, &fresh] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}: {mode:o}", path.display());
+        }
+        std::fs::remove_file(&fresh).unwrap();
     }
 
     /// The text every event emitted inside `body` writes at INFO and above,
@@ -930,7 +1112,8 @@ mod tests {
     }
 
     /// `config::setup` writes the floor file before it loads config, so the
-    /// file is in place before any Kafka client exists.
+    /// file is in place before any Kafka client exists. A file it can't use
+    /// fails the load, naming the path, owner and mode.
     #[cfg(feature = "config")]
     #[test]
     fn config_setup_writes_the_floor_before_any_client() {
@@ -951,6 +1134,35 @@ mod tests {
                 config_text(CryptoProfile::default())
             );
             assert!(PROFILE.get().is_none(), "no Kafka client was built");
+        });
+    }
+
+    #[cfg(all(feature = "config", unix))]
+    #[test]
+    fn config_setup_refuses_a_floor_file_it_cant_use() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site.cnf");
+        std::fs::write(&path, "openssl_conf = site\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        temp_env::with_var("OPENSSL_CONF", Some(&path), || {
+            let why = crate::config::setup(crate::config::ConfigOptions {
+                env_prefix: "FLOORSTART".to_string(),
+                search_standard_paths: false,
+                load_dotenv: false,
+                ..crate::config::ConfigOptions::default()
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                why.starts_with("invalid config value for 'OPENSSL_CONF': OPENSSL_CONF names a")
+                    && why.contains(&*path.to_string_lossy())
+                    && why.contains("the file is owned by uid")
+                    && why.contains("with mode 666"),
+                "{why}"
+            );
+            assert!(crate::config::loaded().is_none(), "config never loaded");
         });
     }
 

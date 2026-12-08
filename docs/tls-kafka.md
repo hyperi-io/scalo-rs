@@ -18,20 +18,20 @@ Both profiles on Kafka need librdkafka built on OpenSSL 3.5 or later, because th
 
 ## The floor file
 
-librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through the OpenSSL config file `OPENSSL_CONF` names. OpenSSL reads it once, when anything in the process first starts OpenSSL (a SASL client's HMAC, or libgit2 loading config), and skips a file missing then for good. So scalo writes it at start: `config::setup` before loading config, `set_openssl_conf()` when it sets the variable, and any Kafka client when neither ran.
+librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through the OpenSSL config file `OPENSSL_CONF` names. OpenSSL reads it once, when anything in the process first starts OpenSSL (a SASL client's HMAC, or libgit2 loading config), and skips a file missing then for good. `config::setup` writes it before loading config and `set_openssl_conf()` when it sets the variable, so calling one of them first in `main` is how the floor is sure to take effect. Otherwise the first Kafka client writes it, which takes effect only if nothing in the process started OpenSSL before that client.
 
 scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, and the default profile's `Groups` and `SignatureAlgorithms`, when the file is missing or one scalo wrote. Each client's own lists replace the file's groups and signatures. `tests/fixtures/crypto_profiles_parity.json` holds the file byte for byte.
 
-Any other file is the operator's, left alone when this process's user or root owns it and neither group nor others can write it. Otherwise every Kafka TLS client fails, naming its owner and mode, since OpenSSL config can load provider modules.
+Any other file is the operator's and left alone, when this process's user or root owns the file, any link to it and the directories both sit in. No one else may write the file, or the directories unless they're sticky. Otherwise `config::setup` and every Kafka client fail, naming the path, owner and mode, since OpenSSL config can load provider modules.
 
-The file sets OpenSSL's system default, so it reaches every OpenSSL user in the process, and any child process that inherits `OPENSSL_CONF`, not Kafka alone. Images from scalo's Dockerfile generator and pods from the `scalo-service` chart set `OPENSSL_CONF` to the deployment contract's `openssl_conf`, `/tmp/scalo-openssl.cnf` by default. OpenSSL ignores a file that doesn't exist, but it then skips the distro's own `openssl.cnf`, so an app with no Kafka client that runs another OpenSSL user, a child process say, sets `openssl_conf` empty. The chart leaves it to `extraEnv.OPENSSL_CONF` when that is set. Anywhere else, set it to a writable path in the deployment, or call `scalo::transport::kafka::set_openssl_conf()` first thing in `main`, before the runtime starts.
+The file sets OpenSSL's system default, so it reaches every OpenSSL user in the process and any child that inherits `OPENSSL_CONF`. Images from scalo's Dockerfile generator and pods from the `scalo-service` chart set `OPENSSL_CONF` to the deployment contract's `openssl_conf` (`/tmp/scalo-openssl.cnf` by default), or the chart's `extraEnv.OPENSSL_CONF`. Even with the file missing OpenSSL skips the distro's `openssl.cnf`, so an app with no Kafka client that runs another OpenSSL user sets `openssl_conf` empty. Anywhere else, set it to a writable path, or call `scalo::transport::kafka::set_openssl_conf()` first thing in `main`.
 
 Each Kafka TLS client is admitted on the file and on whether its exception enables TLS 1.2:
 
 | `OPENSSL_CONF` | No TLS 1.2 exception | `versions: tls12` |
 | --- | --- | --- |
 | unset | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | loads, and warns that OpenSSL also takes its default TLS 1.3 suites, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` beside `TLS_AES_256_GCM_SHA384` |
-| missing, or a file scalo wrote | loads on the profile's floor | fails the load, naming how to turn the floor off |
+| missing, or a file scalo wrote | loads on the profile's floor, sure to hold when `config::setup` or `set_openssl_conf()` ran first in `main` | fails the load, naming how to turn the floor off |
 | an operator's file, owned by this user or root and closed to others | loads on that file | loads, logged at info, and the file decides |
 | a file scalo can't read, owns and can't write, or another user's | fails the load, naming the path and why | the same |
 
@@ -79,7 +79,9 @@ transport:
 
 ## Managed Kafka
 
-The recommended setup on Amazon MSK is `cnsa2` with `signatures: public_pki`, as above, and the cluster on a TLS 1.3 policy. Confluent Cloud and Redpanda Cloud take the same exception.
+The recommended setup on Amazon MSK is `cnsa2` with `signatures: public_pki`, as above, and the cluster on a TLS 1.3 policy. `public_pki` widens signatures only. `cnsa2`'s groups are ML-KEM-1024, its secp384r1 hybrid and secp384r1, so Redpanda Cloud, which offers secp384r1, agrees a group.
+
+MSK and Confluent Cloud don't name their groups. A broker on X25519 or P-256 alone also needs `groups: [x25519]` or `groups: [secp256r1]` in the exception. Without it the broker ends the handshake with alert 40, handshake failure, and the error doesn't say whether the groups or the signatures failed.
 
 | Service | TLS 1.3 | Certificate | Groups | Exception |
 | --- | --- | --- | --- | --- |

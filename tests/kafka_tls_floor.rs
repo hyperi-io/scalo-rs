@@ -195,6 +195,12 @@ async fn the_floor_holds_on_each_row() {
         .expect("create the topic");
 
     let dir = tempfile::tempdir().expect("temp dir");
+    // Only this user may change an operator's file's directory, whatever the umask.
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("the temp dir's mode");
     let floor = dir.path().join("openssl.cnf");
     let written = Some(floor.as_path());
     let operator = dir.path().join("operator.cnf");

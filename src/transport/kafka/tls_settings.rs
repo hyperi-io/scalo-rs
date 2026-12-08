@@ -238,19 +238,20 @@ pub(crate) fn write_new(text: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Write `text` to the first of `names` that does not exist yet, and return
-/// it. `create_new` is `O_CREAT | O_EXCL`, which fails on any file or link at
-/// the name, so a planted link is never followed.
+/// it, readable and writable by this user alone whatever the umask.
+/// `create_new` is `O_CREAT | O_EXCL`, which fails on any file or link at the
+/// name, so a planted link is never followed.
 ///
 /// # Errors
 ///
 /// The write fails, or every name is taken.
 fn create_new_at(names: impl Iterator<Item = PathBuf>, text: &str) -> std::io::Result<PathBuf> {
     for path in names {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
             Ok(mut file) => {
                 file.write_all(text.as_bytes())?;
                 return Ok(path);

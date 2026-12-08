@@ -914,7 +914,7 @@ pub(super) fn set_tls(
 
 /// Finish a client's TLS once every layer has run. The OpenSSL floor file is
 /// written first, if nothing wrote it at start, since any client can
-/// initialise OpenSSL. A layer that set a TLS list is refused. When the
+/// initialise OpenSSL, and a file scalo can't use refuses every client. A layer that set a TLS list is refused. When the
 /// effective `security.protocol` runs TLS, the client is admitted on the
 /// floor and given the profile's lists with its exception's additions. Then
 /// the default CA.
@@ -929,7 +929,7 @@ pub(super) fn finish_tls(
     client_config: &mut ClientConfig,
     config: &KafkaConfig,
 ) -> TransportResult<()> {
-    openssl_floor::write_at_start();
+    openssl_floor::write_at_start().map_err(|e| TransportError::Config(format!("kafka: {e}")))?;
     let layered = client_config.config_map().into_keys().find_map(|set| {
         TLS_LIST_KEYS
             .iter()
