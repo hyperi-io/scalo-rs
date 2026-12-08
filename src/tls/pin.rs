@@ -32,19 +32,25 @@ fn pin_of(cert: &CertificateDer<'_>) -> Result<SpkiPin, rustls::Error> {
 }
 
 /// `inner` with the server's key checked against `pins` once `inner` accepts
-/// its chain, each full handshake counted under `exception`, and each TLS 1.2
-/// one on `profile` warned and counted.
+/// its chain, each full handshake counted under `exception`, or a client-only
+/// profile's name without one, and each TLS 1.2 one on `profile` warned and
+/// counted.
 pub(super) fn checked(
     inner: Arc<dyn ServerCertVerifier>,
     pins: &[SpkiPin],
     profile: CryptoProfile,
     exception: Option<&str>,
 ) -> Arc<dyn ServerCertVerifier> {
+    let unwidened = if profile.client_only() {
+        profile.as_str()
+    } else {
+        crate::crypto::NO_EXCEPTION
+    };
     Arc::new(CheckedVerifier {
         inner,
         pins: pins.to_vec(),
         profile,
-        exception: exception.unwrap_or(crate::crypto::NO_EXCEPTION).to_string(),
+        exception: exception.unwrap_or(unwidened).to_string(),
     })
 }
 
@@ -71,8 +77,8 @@ pub(super) fn note_tls12(role: &'static str, profile: CryptoProfile) {
         tracing::warn!(
             role,
             profile = profile.as_str(),
-            "TLS 1.2 negotiated: the peer has no TLS 1.3, and the connection's TLS exception \
-             enables 1.2. Repeats are counted in tls_tls12_handshakes_total and logged once an \
+            "TLS 1.2 negotiated: the peer has no TLS 1.3, and the connection's profile or TLS \
+             exception enables 1.2. Repeats are counted in tls_tls12_handshakes_total and logged once an \
              hour"
         );
     }

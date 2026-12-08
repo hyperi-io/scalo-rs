@@ -186,7 +186,7 @@ impl ServerTls {
     /// certificate, key or CA set up wrongly, [`TlsError::ClientCaRequired`]
     /// when client certificates are asked for with no CA, a read or parse
     /// error for any source, [`TlsError::Profiles`] for a refused
-    /// `tls.profiles` section, [`TlsError::Exception`] for a refused
+    /// `tls.profiles` section or a client-only profile, [`TlsError::Exception`] for a refused
     /// exception, and [`TlsError::Build`] for a key that does not match its
     /// certificate.
     pub async fn load_with(
@@ -200,7 +200,11 @@ impl ServerTls {
             tracing::warn!("TLS client CA is set but client_auth is none, so it is unused");
         }
         crate::crypto::check_tls_section().map_err(TlsError::Profiles)?;
-        let settings = ProfileSettings::new(config.profile, KeyShare::Profile);
+        let profile = config
+            .profile
+            .for_server()
+            .map_err(|e| TlsError::Profiles(e.to_string()))?;
+        let settings = ProfileSettings::new(profile, KeyShare::Profile);
         let settings = match &config.exception {
             Some(exception) => settings.with_exception(exception)?,
             None => settings,

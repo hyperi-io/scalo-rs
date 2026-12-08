@@ -21,11 +21,12 @@ use rustls::{SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion};
 
 use super::hybrid::SECP384R1MLKEM1024;
 use crate::crypto::iana::{self, Registry};
+use crate::crypto::presets;
 use crate::crypto::{CryptoProfile, ExceptionAxis};
 
 /// Each profile, per axis, most preferred first. Every profile's contents
 /// are here.
-const PROFILES: [(CryptoProfile, Names); 2] = [
+const PROFILES: [(CryptoProfile, Names); 3] = [
     (
         CryptoProfile::Cnsa2,
         Names {
@@ -33,6 +34,7 @@ const PROFILES: [(CryptoProfile, Names); 2] = [
             ciphers: &["TLS_AES_256_GCM_SHA384"],
             groups: &["MLKEM1024", "SecP384r1MLKEM1024", "secp384r1"],
             signatures: &["ecdsa_secp384r1_sha384", "mldsa87"],
+            signature_presets: &[],
         },
     ),
     (
@@ -42,6 +44,31 @@ const PROFILES: [(CryptoProfile, Names); 2] = [
             ciphers: &["TLS_AES_256_GCM_SHA384"],
             groups: &["MLKEM1024"],
             signatures: &["mldsa87"],
+            signature_presets: &[],
+        },
+    ),
+    (
+        CryptoProfile::PublicWeb,
+        Names {
+            versions: &["TLSv1_3", "TLSv1_2"],
+            ciphers: &[
+                "TLS_AES_256_GCM_SHA384",
+                "TLS_AES_128_GCM_SHA256",
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            ],
+            groups: &[
+                "MLKEM1024",
+                "SecP384r1MLKEM1024",
+                "secp384r1",
+                "X25519MLKEM768",
+                "x25519",
+                "secp256r1",
+            ],
+            signatures: &["ecdsa_secp384r1_sha384", "mldsa87"],
+            signature_presets: &["public_pki"],
         },
     ),
 ];
@@ -51,7 +78,11 @@ struct Names {
     versions: &'static [&'static str],
     ciphers: &'static [&'static str],
     groups: &'static [&'static str],
+    /// Schemes held to the key each names.
     signatures: &'static [&'static str],
+    /// Presets whose schemes are added after, each on its key's curve or a
+    /// larger one, as an exception's are.
+    signature_presets: &'static [&'static str],
 }
 
 /// Resolved items per axis, most preferred first.
@@ -200,7 +231,15 @@ pub(crate) fn provider_signatures() -> WebPkiSupportedAlgorithms {
     rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
 }
 
-static RESOLVED: LazyLock<Vec<(CryptoProfile, Lists)>> = LazyLock::new(|| {
+/// One profile resolved: its lists, and how many of its schemes are held to
+/// the key each names.
+struct Resolved {
+    profile: CryptoProfile,
+    lists: Lists,
+    held_schemes: usize,
+}
+
+static RESOLVED: LazyLock<Vec<Resolved>> = LazyLock::new(|| {
     PROFILES
         .iter()
         .map(|(profile, names)| {
@@ -218,17 +257,43 @@ static RESOLVED: LazyLock<Vec<(CryptoProfile, Lists)>> = LazyLock::new(|| {
                     lists.push(found);
                 }
             }
-            (*profile, lists)
+            let held_schemes = lists.schemes.len();
+            for name in names.signature_presets {
+                let preset = presets::find(ExceptionAxis::Signatures, name)
+                    .unwrap_or_else(|| panic!("profile {profile} names no preset `{name}`"));
+                schemes()
+                    .filter(|s| scheme_item(*s).iana.is_some_and(|n| preset.rule.matches(n)))
+                    .for_each(|s| lists.push(Found::Scheme(s)));
+            }
+            Resolved {
+                profile: *profile,
+                lists,
+                held_schemes,
+            }
         })
         .collect()
 });
 
+/// `profile`'s row.
+fn resolved(profile: CryptoProfile) -> &'static Resolved {
+    RESOLVED
+        .iter()
+        .find(|r| r.profile == profile)
+        .unwrap_or_else(|| panic!("profile {profile} has no row in the profile table"))
+}
+
 /// The lists of `profile`.
 pub(crate) fn profile_lists(profile: CryptoProfile) -> &'static Lists {
-    RESOLVED.iter().find(|(p, _)| *p == profile).map_or_else(
-        || panic!("profile {profile} has no row in the profile table"),
-        |(_, lists)| lists,
-    )
+    &resolved(profile).lists
+}
+
+/// `profile`'s schemes held to the key each names, and those after, which
+/// take that key's curve or a larger one.
+pub(crate) fn profile_schemes(
+    profile: CryptoProfile,
+) -> (&'static [SignatureScheme], &'static [SignatureScheme]) {
+    let row = resolved(profile);
+    row.lists.schemes.split_at(row.held_schemes)
 }
 
 /// One item's names and code point.
@@ -314,6 +379,38 @@ mod tests {
                 vec!["MLKEM1024"],
                 vec!["mldsa87"],
             ),
+            (
+                CryptoProfile::PublicWeb,
+                vec!["TLSv1_3", "TLSv1_2"],
+                vec![
+                    "TLS_AES_256_GCM_SHA384",
+                    "TLS_AES_128_GCM_SHA256",
+                    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+                    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+                    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                ],
+                vec![
+                    "MLKEM1024",
+                    "SecP384r1MLKEM1024",
+                    "secp384r1",
+                    "X25519MLKEM768",
+                    "x25519",
+                    "secp256r1",
+                ],
+                vec![
+                    "ecdsa_secp384r1_sha384",
+                    "mldsa87",
+                    "ecdsa_secp256r1_sha256",
+                    "ecdsa_secp521r1_sha512",
+                    "rsa_pss_rsae_sha512",
+                    "rsa_pss_rsae_sha384",
+                    "rsa_pss_rsae_sha256",
+                    "rsa_pkcs1_sha512",
+                    "rsa_pkcs1_sha384",
+                    "rsa_pkcs1_sha256",
+                ],
+            ),
         ];
         for (profile, versions, ciphers, groups, signatures) in cases {
             let lists = profile_lists(profile);
@@ -327,6 +424,27 @@ mod tests {
             }
         }
         assert_eq!(PROFILES.map(|(p, _)| p), CryptoProfile::ALL);
+        for profile in CryptoProfile::ALL {
+            let lists = profile.openssl_lists();
+            let own = profile_lists(profile);
+            assert_eq!(
+                own.labels(Groups).join(":"),
+                lists.groups,
+                "{profile} groups"
+            );
+            assert_eq!(
+                own.labels(Signatures).join(":"),
+                lists.sigalgs,
+                "{profile} sigalgs"
+            );
+            let (held, open) = profile_schemes(profile);
+            assert_eq!(held.len(), 2.min(own.schemes.len()), "{profile}");
+            assert_eq!(
+                open.is_empty(),
+                profile != CryptoProfile::PublicWeb,
+                "{profile}"
+            );
+        }
     }
 
     /// The code point of the item `found` is.

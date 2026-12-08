@@ -136,8 +136,9 @@ impl Resolver<'_> {
             }
         }
         let tls12 = added.versions.contains(&&rustls::version::TLS12);
+        let has_tls12 = tls12 || self.own.versions.contains(&&rustls::version::TLS12);
         if let Some(suite) = added.suites.iter().find(|s| s.tls13().is_none())
-            && !tls12
+            && !has_tls12
         {
             let name = suite_item(*suite).label();
             return Err(self.error(
@@ -199,16 +200,15 @@ impl Widening {
     ) -> Result<Self, ExceptionError> {
         exception.validate()?;
         if !profile.takes_exceptions() {
-            let takers: Vec<&str> = CryptoProfile::ALL
-                .into_iter()
-                .filter(|p| p.takes_exceptions())
-                .map(CryptoProfile::as_str)
-                .collect();
+            let takers = crate::crypto::profile_list(
+                CryptoProfile::ALL
+                    .into_iter()
+                    .filter(|p| p.takes_exceptions() && !p.client_only()),
+            );
             return Err(ExceptionError(format!(
-                "TLS exception `{}`: profile {profile} takes no exception: name {} for a \
+                "TLS exception `{}`: profile {profile} takes no exception: name {takers} for a \
                  connection that needs one",
                 exception.name(),
-                takers.join(" or ")
             )));
         }
         let resolver = Resolver {
@@ -321,7 +321,12 @@ pub fn names_report() -> String {
         } else {
             "takes no exception"
         };
-        let _ = writeln!(out, "profile {profile} ({takes})");
+        let clients = if profile.client_only() {
+            ", clients only"
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "profile {profile} ({takes}{clients})");
         for axis in ExceptionAxis::ALL {
             let _ = writeln!(out, "  {axis}: {}", lists.labels(axis).join(", "));
         }
@@ -546,6 +551,21 @@ mod tests {
             "TLS exception `edge`: profile cnsa2-strict takes no exception: name cnsa2 for a \
              connection that needs one"
         );
+        let web = |e: &TlsException| {
+            Widening::resolve(CryptoProfile::PublicWeb, e)
+                .map(|w| w.added.labels(ExceptionAxis::Ciphers))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            web(&base().ciphers(["TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"])).unwrap(),
+            ["TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"],
+            "public-web takes a TLS 1.2 suite with no versions, having TLS 1.2"
+        );
+        assert!(
+            web(&base().signatures(["public_pki"]))
+                .unwrap_err()
+                .contains("preset `public_pki` adds nothing to profile public-web"),
+        );
     }
 
     /// The settings put an exception's items after the profile's own, take
@@ -698,6 +718,8 @@ mod tests {
             "  groups: MLKEM1024, SecP384r1MLKEM1024, secp384r1",
             "profile cnsa2-strict (takes no exception)",
             "  signatures: mldsa87",
+            "profile public-web (takes exceptions, clients only)",
+            "  versions: TLSv1_3, TLSv1_2",
             "TLS_CHACHA20_POLY1305_SHA256",
             "X25519MLKEM768",
             "rsa_pss_rsae_sha256",

@@ -225,6 +225,135 @@ async fn a_tls12_server_is_reached_only_with_the_tls12_exception() {
     );
 }
 
+/// A public-web client, with no exception, reaches each server a public site
+/// runs that cnsa2 refuses: TLS 1.2 only, X25519 only, and an RSA-2048 or
+/// P-256 chain. Each handshake keeps an AES-GCM suite and a group the profile
+/// offers.
+#[tokio::test]
+async fn public_web_reaches_the_servers_public_sites_run() {
+    use rustls::crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx};
+
+    let groups: Vec<G> =
+        super::ProfileSettings::new(CryptoProfile::PublicWeb, crate::crypto::KeyShare::Profile)
+            .kx_groups()
+            .iter()
+            .map(|g| g.name())
+            .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let only_x25519 = |leaf: &Leaf| {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.cipher_suites = vec![cs::TLS13_AES_128_GCM_SHA256];
+        provider.kx_groups = vec![kx::X25519];
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf.der.clone()],
+                    rustls_pki_types::PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes())
+                        .unwrap(),
+                )
+                .unwrap(),
+        )
+    };
+    let p384 = TestCa::new("p-384 ca");
+    // (case, CA, server, the version and suite agreed)
+    let cases = [
+        (
+            "tls 1.2 only",
+            &p384,
+            plain_server(&p384.server("tls12"), &[&rustls::version::TLS12]),
+            (
+                rustls::ProtocolVersion::TLSv1_2,
+                C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            ),
+        ),
+        (
+            "x25519 and aes-128 only",
+            &p384,
+            only_x25519(&p384.server("x25519")),
+            (
+                rustls::ProtocolVersion::TLSv1_3,
+                C::TLS13_AES_128_GCM_SHA256,
+            ),
+        ),
+    ];
+    let rsa = TestCa::rsa_2048("rsa-2048 ca");
+    let p256 = TestCa::p256("p-256 ca");
+    let chains = [
+        (
+            "rsa-2048 chain",
+            &rsa,
+            plain_server(&rsa.server("rsa"), &[&rustls::version::TLS13]),
+        ),
+        (
+            "p-256 chain",
+            &p256,
+            plain_server(&p256.server("p256"), &[&rustls::version::TLS13]),
+        ),
+    ]
+    .map(|(case, ca, server)| {
+        let agreed = (
+            rustls::ProtocolVersion::TLSv1_3,
+            C::TLS13_AES_256_GCM_SHA384,
+        );
+        (case, ca, server, agreed)
+    });
+    for (n, (case, ca, server, (version, suite))) in cases.into_iter().chain(chains).enumerate() {
+        let ca_file = ca_file(&dir, ca, &format!("ca-{n}.pem")).await;
+        let refused = handshake(&client(&ca_file, CryptoProfile::Cnsa2), Arc::clone(&server));
+        assert!(refused.is_err(), "{case}: cnsa2 agreed {refused:?}");
+        let agreed = handshake(&client(&ca_file, CryptoProfile::PublicWeb), server)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(agreed.version, Some(version), "{case}");
+        assert_eq!(agreed.suite, Some(suite), "{case}");
+        assert!(
+            agreed.group.is_some_and(|g| groups.contains(&g)),
+            "{case}: {agreed:?}"
+        );
+    }
+}
+
+/// A listener on public-web fails at load, from config and from code.
+#[cfg(all(feature = "yaml", feature = "figment"))]
+#[tokio::test]
+async fn a_listener_refuses_the_client_only_profile() {
+    let refused = crate::yaml::from_str::<super::ServerTlsConfig>(
+        "profile: public-web",
+        "listener",
+        crate::yaml::Profile::Config,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        refused.contains("TLS profile `public-web` is for clients only"),
+        "{refused}"
+    );
+
+    let ca = TestCa::new("listener ca");
+    let dir = tempfile::tempdir().unwrap();
+    let leaf = ca.server("listener");
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    tokio::fs::write(&cert, &leaf.cert_pem).await.unwrap();
+    tokio::fs::write(&key, &leaf.key_pem).await.unwrap();
+    let config = super::ServerTlsConfig {
+        profile: CryptoProfile::PublicWeb,
+        reload_interval_secs: 0,
+        ..super::ServerTlsConfig::from_files(cert, key)
+    };
+    let refused = super::ServerTls::load(&config)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|e| e.contains("is for clients only")),
+        "{refused:?}"
+    );
+}
+
 /// A scalo listener on cnsa2 refuses a TLS 1.2-only client, and takes it once
 /// the listener's exception adds `versions: tls12`.
 #[tokio::test]

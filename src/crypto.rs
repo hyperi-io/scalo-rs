@@ -11,13 +11,18 @@
 //! Every TLS client and server runs on a [`CryptoProfile`], and never
 //! assembles a cipher or group list itself. The `tls` module builds every
 //! client and server config from the profile, and Kafka maps it onto
-//! librdkafka's OpenSSL lists. Both profiles are TLS 1.3 only on
+//! librdkafka's OpenSSL lists. The two CNSA 2.0 profiles are TLS 1.3 only on
 //! TLS_AES_256_GCM_SHA384.
 //!
 //! | Profile | Key exchange | Signatures |
 //! | --- | --- | --- |
 //! | `cnsa2` (default) | ML-KEM-1024, SecP384r1MLKEM1024, then P-384 | ECDSA P-384, ML-DSA-87 |
 //! | `cnsa2-strict` | ML-KEM-1024 | ML-DSA-87 |
+//! | `public-web` (clients only) | `cnsa2`'s, then X25519MLKEM768, X25519, P-256 | `cnsa2`'s, then RSA and ECDSA |
+//!
+//! `public-web` is for a client reaching any public site: TLS 1.3 and 1.2,
+//! AES-GCM only, and the schemes public CAs sign with. A server or Kafka
+//! connection naming it fails at load.
 //!
 //! A peer that can't meet `cnsa2` is reached through a [`TlsException`] on
 //! that one connection: a name, a required reason, and the versions,
@@ -59,6 +64,11 @@ pub enum CryptoProfile {
     /// exception.
     #[serde(rename = "cnsa2-strict")]
     Cnsa2Strict,
+    /// Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM
+    /// TLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and
+    /// ECDSA schemes public CAs sign with.
+    #[serde(rename = "public-web")]
+    PublicWeb,
 }
 
 impl Default for CryptoProfile {
@@ -72,7 +82,7 @@ impl CryptoProfile {
     pub const DEFAULT: Self = Self::Cnsa2;
 
     /// Every profile.
-    pub const ALL: [Self; 2] = [Self::Cnsa2, Self::Cnsa2Strict];
+    pub const ALL: [Self; 3] = [Self::Cnsa2, Self::Cnsa2Strict, Self::PublicWeb];
 
     /// The name config uses.
     #[must_use]
@@ -80,13 +90,21 @@ impl CryptoProfile {
         match self {
             Self::Cnsa2 => "cnsa2",
             Self::Cnsa2Strict => "cnsa2-strict",
+            Self::PublicWeb => "public-web",
         }
     }
 
     /// Whether a connection on this profile can take a [`TlsException`].
     #[must_use]
     pub fn takes_exceptions(self) -> bool {
-        self == Self::Cnsa2
+        self != Self::Cnsa2Strict
+    }
+
+    /// Whether only a client can run on this profile, so a server or Kafka
+    /// connection naming it fails.
+    #[must_use]
+    pub fn client_only(self) -> bool {
+        self == Self::PublicWeb
     }
 
     /// The profile in OpenSSL 3.5's names: the algorithms `scalo::tls`
@@ -94,21 +112,55 @@ impl CryptoProfile {
     /// profile name.
     #[must_use]
     pub fn openssl_lists(self) -> OpenSslLists {
-        let (groups, sigalgs) = match self {
-            Self::Cnsa2 => (
-                "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
-                "ecdsa_secp384r1_sha384:mldsa87",
-            ),
-            Self::Cnsa2Strict => ("MLKEM1024", "mldsa87"),
-        };
-        OpenSslLists {
+        let cnsa2 = OpenSslLists {
             min_protocol: "TLSv1.3",
             tls13_ciphersuites: "TLS_AES_256_GCM_SHA384",
             tls12_ciphers: "",
-            groups,
-            sigalgs,
+            groups: "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+            sigalgs: "ecdsa_secp384r1_sha384:mldsa87",
+        };
+        match self {
+            Self::Cnsa2 => cnsa2,
+            Self::Cnsa2Strict => OpenSslLists {
+                groups: "MLKEM1024",
+                sigalgs: "mldsa87",
+                ..cnsa2
+            },
+            Self::PublicWeb => OpenSslLists {
+                min_protocol: "TLSv1.2",
+                tls13_ciphersuites: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256",
+                tls12_ciphers: "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
+                                ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
+                groups: "MLKEM1024:SecP384r1MLKEM1024:secp384r1:X25519MLKEM768:x25519:secp256r1",
+                sigalgs: "ecdsa_secp384r1_sha384:mldsa87:ecdsa_secp256r1_sha256:\
+                          ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:\
+                          rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256",
+            },
         }
     }
+
+    /// Refuse a client-only profile for a server or Kafka connection.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileNameError::ClientOnly`] for a profile only a client runs on.
+    pub fn for_server(self) -> Result<Self, ProfileNameError> {
+        if self.client_only() {
+            return Err(ProfileNameError::ClientOnly(self));
+        }
+        Ok(self)
+    }
+}
+
+/// Read a profile for a server or Kafka connection, refusing a client-only
+/// one at load.
+#[cfg(any(feature = "tls", feature = "http-server"))]
+pub(crate) fn server_profile<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<CryptoProfile, D::Error> {
+    CryptoProfile::deserialize(deserializer)?
+        .for_server()
+        .map_err(serde::de::Error::custom)
 }
 
 /// A profile in OpenSSL 3.5's names, from [`CryptoProfile::openssl_lists`].
@@ -159,19 +211,33 @@ pub enum ProfileNameError {
     /// The name was a profile once, and fails now.
     #[error(
         "TLS profile `{0}` is retired: name {default}, and give a peer that can't do {default} \
-         a TLS exception on its connection (docs/tls-profiles.md)",
+         a TLS exception on its connection",
         default = CryptoProfile::default()
     )]
     Retired(String),
     /// No profile has this name.
     #[error("unknown TLS profile `{0}`: name {names}", names = profile_names())]
     Unknown(String),
+    /// A server or Kafka connection named a profile only a client runs on.
+    #[error(
+        "TLS profile `{0}` is for clients only: a server or Kafka connection names {names}",
+        names = profile_list(CryptoProfile::ALL.into_iter().filter(|p| !p.client_only()))
+    )]
+    ClientOnly(CryptoProfile),
 }
 
 /// Every profile name, for an error that lists them.
 fn profile_names() -> String {
-    let names: Vec<&str> = CryptoProfile::ALL.map(CryptoProfile::as_str).into();
-    names.join(" or ")
+    profile_list(CryptoProfile::ALL.into_iter())
+}
+
+/// `profiles` as `a, b or c`.
+pub(crate) fn profile_list(profiles: impl Iterator<Item = CryptoProfile>) -> String {
+    let names: Vec<&str> = profiles.map(CryptoProfile::as_str).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.join(""),
+    }
 }
 
 impl std::str::FromStr for CryptoProfile {
@@ -270,13 +336,20 @@ mod section {
     pub(super) fn check_profile_options(
         profiles: &BTreeMap<String, ProfileOptions>,
     ) -> Result<(), String> {
-        match profiles.iter().find(|(_, options)| options.allow_tls12) {
-            Some((name, _)) => Err(format!(
+        let Some((name, _)) = profiles.iter().find(|(_, options)| options.allow_tls12) else {
+            return Ok(());
+        };
+        let has_tls12 = name
+            .parse::<CryptoProfile>()
+            .is_ok_and(|p| !p.openssl_lists().tls12_ciphers.is_empty());
+        Err(if has_tls12 {
+            format!("TLS profiles: {name} offers TLS 1.2 already, so it takes no allow_tls12")
+        } else {
+            format!(
                 "TLS profiles: {name} is TLS 1.3 only, so it takes no allow_tls12: give a peer \
                  that has only TLS 1.2 `versions: tls12` in its connection's TLS exception"
-            )),
-            None => Ok(()),
-        }
+            )
+        })
     }
 }
 
@@ -627,11 +700,11 @@ mod tests {
                 read(name).unwrap_err().to_string(),
                 format!(
                     "TLS profile `{name}` is retired: name {default}, and give a peer that can't \
-                     do {default} a TLS exception on its connection (docs/tls-profiles.md)"
+                     do {default} a TLS exception on its connection"
                 ),
             );
         }
-        let names = "cnsa2 or cnsa2-strict";
+        let names = "cnsa2, cnsa2-strict or public-web";
         for (name, error) in [
             (
                 "fips",
@@ -653,7 +726,23 @@ mod tests {
         }
         assert_eq!(
             CryptoProfile::ALL.map(CryptoProfile::takes_exceptions),
-            [true, false]
+            [true, false, true]
+        );
+        for profile in CryptoProfile::ALL {
+            match profile.for_server() {
+                Ok(p) => assert!(!p.client_only(), "{profile}"),
+                Err(error) => assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "TLS profile `{profile}` is for clients only: a server or Kafka \
+                         connection names cnsa2 or cnsa2-strict"
+                    )
+                ),
+            }
+        }
+        assert_eq!(
+            CryptoProfile::ALL.map(CryptoProfile::client_only),
+            [false, false, true]
         );
     }
 
@@ -710,6 +799,12 @@ mod tests {
                 )),
             ),
             ("cnsa2-strict", false, None),
+            ("public-web", false, None),
+            (
+                "public-web",
+                true,
+                Some("public-web offers TLS 1.2 already, so it takes no allow_tls12".into()),
+            ),
             (
                 "cnsa2-strict",
                 true,

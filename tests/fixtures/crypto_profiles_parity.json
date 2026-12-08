@@ -1,10 +1,11 @@
 {
-  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name and for fips, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file.",
+  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file.",
   "rules": {
     "default": "cnsa2",
     "profiles": [
       "cnsa2",
-      "cnsa2-strict"
+      "cnsa2-strict",
+      "public-web"
     ],
     "retired": [
       "standard",
@@ -14,9 +15,10 @@
       "devtest",
       "highsec"
     ],
-    "retired_error": "TLS profile `<name>` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection (docs/tls-profiles.md)",
-    "unknown_name_error": "unknown TLS profile `<name>`: name cnsa2 or cnsa2-strict",
-    "fips_error": "TLS profile `fips` needs a FIPS 140-3 build of scalo, and this build is not one: name cnsa2 or cnsa2-strict",
+    "retired_error": "TLS profile `<name>` is retired: name cnsa2, and give a peer that can't do cnsa2 a TLS exception on its connection",
+    "unknown_name_error": "unknown TLS profile `<name>`: name cnsa2, cnsa2-strict or public-web",
+    "fips_error": "TLS profile `fips` needs a FIPS 140-3 build of scalo, and this build is not one: name cnsa2, cnsa2-strict or public-web",
+    "client_only_error": "TLS profile `public-web` is for clients only: a server or Kafka connection names cnsa2 or cnsa2-strict",
     "allow_tls12_key": "tls.profiles.<name>.allow_tls12",
     "allow_tls12_refused": true
   },
@@ -153,6 +155,7 @@
         "groups": "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
         "sigalgs": "ecdsa_secp384r1_sha384:mldsa87"
       },
+      "client_only": false,
       "kafka": {
         "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
         "ssl.curves.list": "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
@@ -185,12 +188,62 @@
         "groups": "MLKEM1024",
         "sigalgs": "mldsa87"
       },
+      "client_only": false,
       "kafka": {
         "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
         "ssl.curves.list": "MLKEM1024",
         "ssl.sigalgs.list": "mldsa87"
       },
       "config_text": "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start\nopenssl_conf = scalo_openssl\n\n[scalo_openssl]\nssl_conf = scalo_ssl\n\n[scalo_ssl]\nsystem_default = scalo_tls\n\n[scalo_tls]\nMinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384\nGroups = MLKEM1024\nSignatureAlgorithms = mldsa87\n"
+    },
+    {
+      "name": "public-web",
+      "is_default": false,
+      "takes_exceptions": true,
+      "lists": {
+        "versions": [
+          "TLSv1_3",
+          "TLSv1_2"
+        ],
+        "ciphers": [
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_AES_128_GCM_SHA256",
+          "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+        ],
+        "groups": [
+          "MLKEM1024",
+          "SecP384r1MLKEM1024",
+          "secp384r1",
+          "X25519MLKEM768",
+          "x25519",
+          "secp256r1"
+        ],
+        "signatures": [
+          "ecdsa_secp384r1_sha384",
+          "mldsa87",
+          "ecdsa_secp256r1_sha256",
+          "ecdsa_secp521r1_sha512",
+          "rsa_pss_rsae_sha512",
+          "rsa_pss_rsae_sha384",
+          "rsa_pss_rsae_sha256",
+          "rsa_pkcs1_sha512",
+          "rsa_pkcs1_sha384",
+          "rsa_pkcs1_sha256"
+        ]
+      },
+      "openssl_lists": {
+        "min_protocol": "TLSv1.2",
+        "tls13_ciphersuites": "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256",
+        "tls12_ciphers": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256",
+        "groups": "MLKEM1024:SecP384r1MLKEM1024:secp384r1:X25519MLKEM768:x25519:secp256r1",
+        "sigalgs": "ecdsa_secp384r1_sha384:mldsa87:ecdsa_secp256r1_sha256:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha256"
+      },
+      "client_only": true,
+      "kafka": null,
+      "config_text": null
     }
   ],
   "kafka_exceptions": [
