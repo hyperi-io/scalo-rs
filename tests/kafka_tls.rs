@@ -212,7 +212,8 @@ const REFUSED: &[Refused] = &[
 ];
 
 /// Run `body` with `OPENSSL_CONF` naming a floor file in a new temp
-/// directory, which the first Kafka TLS client writes.
+/// directory, which the first Kafka client writes, as nothing calls
+/// `config::setup` here.
 async fn with_floor(body: impl std::future::Future<Output = ()>) {
     let dir = tempfile::tempdir().expect("a temp dir for the floor file");
     let floor = dir.path().join("openssl.cnf");

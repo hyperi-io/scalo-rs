@@ -17,7 +17,9 @@
 //! - With `OPENSSL_CONF` unset the client fails to load, unless its exception
 //!   enables TLS 1.2. Then it reaches the TLS 1.2-only listener: the floor,
 //!   and nothing else, refused row one.
-//! - A TLS 1.2 exception under a floor scalo wrote fails to load.
+//! - A TLS 1.2 exception under a floor scalo wrote fails to load, and under
+//!   an operator's file reaches the TLS 1.2-only listener.
+//! - `config::setup` writes the floor file before any Kafka client.
 //! - A `public_pki` exception reaches a TLS 1.3 listener on an RSA-2048 chain
 //!   with AES-128 and AES-256 suites, which the profile alone is refused.
 //!
@@ -72,38 +74,44 @@ fn ran_as_probe() -> bool {
         ..scalo::config::ConfigOptions::default()
     })
     .expect("the probe's cascade");
-    let outcome = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime for the probe")
-        .block_on(async {
-            let mut config = KafkaConfig {
-                brokers: vec![broker],
-                group: String::new(),
-                ..KafkaConfig::default()
-            }
-            .with_tls(Some(ca.as_str()))
-            .with_override("message.timeout.ms", "8000");
-            config.tls.exception = std::env::var(PROBE_EXCEPTION)
-                .ok()
-                .map(|name| exception(&name));
-            let transport = match KafkaTransport::new(&config).await {
-                Ok(transport) => transport,
-                Err(e) => return format!("load refused: {e}"),
-            };
-            let sent = tokio::time::timeout(
-                Duration::from_secs(40),
-                transport.send(TOPIC, bytes::Bytes::from_static(b"{\"floor\":true}")),
-            )
-            .await
-            .expect("the send settles");
-            if sent.is_ok() {
-                "delivered".to_string()
-            } else {
-                let health = transport.healthcheck().await;
-                format!("refused: {sent:?}, health {health:?}")
-            }
-        });
+    let missing_at_start =
+        std::env::var_os("OPENSSL_CONF").is_some_and(|path| !std::path::Path::new(&path).exists());
+    let outcome = if missing_at_start {
+        "the floor file was missing after config::setup".to_string()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the probe")
+            .block_on(async {
+                let mut config = KafkaConfig {
+                    brokers: vec![broker],
+                    group: String::new(),
+                    ..KafkaConfig::default()
+                }
+                .with_tls(Some(ca.as_str()))
+                .with_override("message.timeout.ms", "8000");
+                config.tls.exception = std::env::var(PROBE_EXCEPTION)
+                    .ok()
+                    .map(|name| exception(&name));
+                let transport = match KafkaTransport::new(&config).await {
+                    Ok(transport) => transport,
+                    Err(e) => return format!("load refused: {e}"),
+                };
+                let sent = tokio::time::timeout(
+                    Duration::from_secs(40),
+                    transport.send(TOPIC, bytes::Bytes::from_static(b"{\"floor\":true}")),
+                )
+                .await
+                .expect("the send settles");
+                if sent.is_ok() {
+                    "delivered".to_string()
+                } else {
+                    let health = transport.healthcheck().await;
+                    format!("refused: {sent:?}, health {health:?}")
+                }
+            })
+    };
     println!("{MARKER}{outcome}");
     true
 }
@@ -189,6 +197,13 @@ async fn the_floor_holds_on_each_row() {
     let dir = tempfile::tempdir().expect("temp dir");
     let floor = dir.path().join("openssl.cnf");
     let written = Some(floor.as_path());
+    let operator = dir.path().join("operator.cnf");
+    std::fs::write(&operator, "# the operator's OpenSSL config\n").expect("the operator's file");
+    std::fs::set_permissions(
+        &operator,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("the operator's file mode");
     // (row, listener, CA, OPENSSL_CONF, exception, the outcome starts with, and names)
     let rows: [(
         &str,
@@ -198,7 +213,7 @@ async fn the_floor_holds_on_each_row() {
         Option<&str>,
         &str,
         &str,
-    ); 7] = [
+    ); 8] = [
         (
             "cnsa2 against TLS 1.2 only",
             &broker.tls12_only,
@@ -243,6 +258,15 @@ async fn the_floor_holds_on_each_row() {
             Some("tls12"),
             "load refused",
             "turn the floor off",
+        ),
+        (
+            "tls12 under an operator's file against TLS 1.2 only",
+            &broker.tls12_only,
+            &ca,
+            Some(operator.as_path()),
+            Some("tls12"),
+            "delivered",
+            "",
         ),
         (
             "cnsa2 and public_pki against an RSA chain on TLS 1.3",

@@ -18,7 +18,11 @@ Both profiles on Kafka need librdkafka built on OpenSSL 3.5 or later, because th
 
 ## The floor file
 
-librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through OpenSSL's own config. Before the first Kafka TLS client, scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, `Groups` and `SignatureAlgorithms` into the file `OPENSSL_CONF` names, when that file is missing or one scalo wrote. OpenSSL reads it once, at its first TLS context, so every Kafka client in a process takes the first one's, and a later client on the other profile warns. Each client's own lists replace the file's groups and signatures. An operator's own file is left alone. `tests/fixtures/crypto_profiles_parity.json` holds each profile's Kafka lists and the file byte for byte.
+librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through the OpenSSL config file `OPENSSL_CONF` names. OpenSSL reads it once, when anything in the process first starts OpenSSL (a SASL client's HMAC, or libgit2 loading config), and skips a file missing then for good. So scalo writes it at start: `config::setup` before loading config, `set_openssl_conf()` when it sets the variable, and any Kafka client when neither ran.
+
+scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, and the default profile's `Groups` and `SignatureAlgorithms`, when the file is missing or one scalo wrote. Each client's own lists replace the file's groups and signatures. `tests/fixtures/crypto_profiles_parity.json` holds the file byte for byte.
+
+Any other file is the operator's, left alone when this process's user or root owns it and neither group nor others can write it. Otherwise every Kafka TLS client fails, naming its owner and mode, since OpenSSL config can load provider modules.
 
 The file sets OpenSSL's system default, so it reaches every OpenSSL user in the process, and any child process that inherits `OPENSSL_CONF`, not Kafka alone. Images from scalo's Dockerfile generator and pods from the `scalo-service` chart set `OPENSSL_CONF` to the deployment contract's `openssl_conf`, `/tmp/scalo-openssl.cnf` by default. OpenSSL ignores a file that doesn't exist, but it then skips the distro's own `openssl.cnf`, so an app with no Kafka client that runs another OpenSSL user, a child process say, sets `openssl_conf` empty. The chart leaves it to `extraEnv.OPENSSL_CONF` when that is set. Anywhere else, set it to a writable path in the deployment, or call `scalo::transport::kafka::set_openssl_conf()` first thing in `main`, before the runtime starts.
 
@@ -28,8 +32,10 @@ Each Kafka TLS client is admitted on the file and on whether its exception enabl
 | --- | --- | --- |
 | unset | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | loads, and warns that OpenSSL also takes its default TLS 1.3 suites, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` beside `TLS_AES_256_GCM_SHA384` |
 | missing, or a file scalo wrote | loads on the profile's floor | fails the load, naming how to turn the floor off |
-| an operator's own file | loads on that file | loads, logged at info, and the file decides |
-| a file scalo can't read, or owns and can't write | fails the load, naming the path and the OS error | the same |
+| an operator's file, owned by this user or root and closed to others | loads on that file | loads, logged at info, and the file decides |
+| a file scalo can't read, owns and can't write, or another user's | fails the load, naming the path and why | the same |
+
+The gauge `kafka_tls_floor{state}` is 1 on the floor's state, `written`, `operator`, `unset` or `failed`, so a process running with the floor off shows on a dashboard.
 
 With `OPENSSL_CONF` unset, every Kafka TLS client in the process carries a TLS 1.2 exception or fails, so no client gets TLS 1.2 without one. To turn the floor off for a TLS 1.2 broker, set `openssl_conf: ""` in the deployment contract, so the image and the chart set no `OPENSSL_CONF`, or point `extraEnv.OPENSSL_CONF` at an OpenSSL config of your own. Either way the floor is off for every Kafka client in the process.
 
@@ -46,7 +52,7 @@ A Kafka connection takes `tls.exception` with the names, presets and load errors
 | Axis | On Kafka |
 | --- | --- |
 | `versions` | `tls12`, only where no floor file of scalo's is in force |
-| `ciphers` | TLS 1.2 suites, in OpenSSL's names. A TLS 1.3 suite fails the load, because only the floor file sets those |
+| `ciphers` | TLS 1.2 suites by IANA name, as on rustls (`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`), which scalo maps to OpenSSL's names. They replace the two default suites. A TLS 1.3 suite fails the load, because only the floor file sets those |
 | `groups` | appended to `ssl.curves.list` |
 | `signatures` | appended to `ssl.sigalgs.list`, `public_pki` included |
 

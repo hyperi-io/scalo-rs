@@ -82,6 +82,7 @@ counter transport_sent_total transport="syslog"
 counter transport_truncated_total transport="syslog"
 gauge <name>
 gauge kafka_partition_limited
+gauge kafka_tls_floor state=<held.state()>
 gauge pipeline_delivery_guarantee guarantee=<self.guarantee.as_str()> reason=<self.reason.as_str()>
 gauge pipeline_delivery_guarantee guarantee=<self.guarantee.as_str()> reason=<self.reason.as_str()> listener=<listener.to_owned()>
 gauge transport_ack_held transport=<transport>

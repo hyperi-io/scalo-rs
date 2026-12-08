@@ -2891,8 +2891,14 @@ mod tests {
             .sizing
             .producer_librdkafka
             .insert("ssl.cipher.suites".to_string(), "eNULL".to_string());
-        // (case, config, what the refusal names)
+        // (case, config, what the refusal names, or "" when it loads)
         let cases = [
+            ("no TLS list", verified(), ""),
+            (
+                "another ssl key",
+                verified().with_override("ssl.endpoint.identification.algorithm", "https"),
+                "",
+            ),
             (
                 "an override's cipher list",
                 verified().with_override("ssl.cipher.suites", "HIGH:!aNULL"),
@@ -2920,14 +2926,15 @@ mod tests {
         ];
         for (case, config, names) in cases {
             for production in [false, true] {
-                let why = config.validate(production).unwrap_err();
-                assert!(
-                    why.contains(names),
-                    "{case}, production {production}: {why}"
-                );
+                match config.validate(production) {
+                    Ok(()) => assert!(names.is_empty(), "{case}, production {production}: loaded"),
+                    Err(why) => assert!(
+                        !names.is_empty() && why.contains(names),
+                        "{case}, production {production}: {why}"
+                    ),
+                }
             }
         }
-        assert!(verified().validate(true).is_ok());
     }
 
     #[test]

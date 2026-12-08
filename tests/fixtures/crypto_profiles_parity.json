@@ -1,5 +1,5 @@
 {
-  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name and for fips, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte. A Kafka exception appends its groups, signatures and TLS 1.2 suites to the Kafka lists, and never changes the floor file.",
+  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name and for fips, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file.",
   "rules": {
     "default": "cnsa2",
     "profiles": [
@@ -29,7 +29,9 @@
     ],
     "name_max": 63,
     "name_chars": "A-Za-z0-9._-",
-    "name_reserved_any_case": ["none"],
+    "name_reserved_any_case": [
+      "none"
+    ],
     "presets": [
       {
         "name": "public_pki",
@@ -189,6 +191,53 @@
         "ssl.sigalgs.list": "mldsa87"
       },
       "config_text": "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start\nopenssl_conf = scalo_openssl\n\n[scalo_openssl]\nssl_conf = scalo_ssl\n\n[scalo_ssl]\nsystem_default = scalo_tls\n\n[scalo_tls]\nMinProtocol = TLSv1.3\nCiphersuites = TLS_AES_256_GCM_SHA384\nGroups = MLKEM1024\nSignatureAlgorithms = mldsa87\n"
+    }
+  ],
+  "kafka_exceptions": [
+    {
+      "case": "tls12 alone",
+      "profile": "cnsa2",
+      "versions": [
+        "tls12"
+      ],
+      "ciphers": [],
+      "outcome": {
+        "kafka": {
+          "ssl.cipher.suites": "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
+          "ssl.curves.list": "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+          "ssl.sigalgs.list": "ecdsa_secp384r1_sha384:mldsa87"
+        },
+        "enables_tls12": true
+      }
+    },
+    {
+      "case": "tls12 and a named suite",
+      "profile": "cnsa2",
+      "versions": [
+        "tls12"
+      ],
+      "ciphers": [
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+      ],
+      "outcome": {
+        "kafka": {
+          "ssl.cipher.suites": "ECDHE-RSA-AES128-GCM-SHA256",
+          "ssl.curves.list": "MLKEM1024:SecP384r1MLKEM1024:secp384r1",
+          "ssl.sigalgs.list": "ecdsa_secp384r1_sha384:mldsa87"
+        },
+        "enables_tls12": true
+      }
+    },
+    {
+      "case": "a TLS 1.3 suite",
+      "profile": "cnsa2",
+      "versions": [],
+      "ciphers": [
+        "TLS_CHACHA20_POLY1305_SHA256"
+      ],
+      "outcome": {
+        "refused": "TLS exception `fixture` ciphers: `TLS_CHACHA20_POLY1305_SHA256` is a TLS 1.3 suite, which a Kafka connection takes only from the OPENSSL_CONF floor file, since librdkafka sets none per client"
+      }
     }
   ]
 }

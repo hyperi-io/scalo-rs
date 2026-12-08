@@ -527,6 +527,12 @@ fn kafka(registry: &MetricRegistry) {
         &[
             Series::histogram("kafka_poll_duration_seconds", "Time one Kafka poll took"),
             Series::gauge(
+                "kafka_tls_floor",
+                "1 on the state of the OpenSSL TLS floor file Kafka clients run on: written, \
+                 operator, unset or failed",
+            )
+            .labels(&["state"]),
+            Series::gauge(
                 "rdkafka_global_msg_cnt",
                 "Messages in the client's producer queue",
             )

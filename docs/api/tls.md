@@ -142,6 +142,7 @@ tokio::spawn(async move {
 | `tls_handshake_failures_total` | `reason` (`error`, `timeout`) |
 | `tls_certificate_reloads_total` | `result` (`success`, `failure`) |
 | `tls_tls12_handshakes_total` | `role` (`client`, `server`), `profile` |
+| `kafka_tls_floor` | `state` (`written`, `operator`, `unset`, `failed`). 1 on the state of the OpenSSL floor file Kafka clients run on, see [tls-kafka.md](../tls-kafka.md#the-floor-file) |
 
 A failed handshake logs at debug and emits a `tls.event` security event with the peer address. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
 

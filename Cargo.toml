@@ -205,7 +205,7 @@ transport-memory = ["transport"]
 # Kafka config and token types with no librdkafka.
 transport-kafka-config = ["transport", "base64", "dep:zeroize"]
 # `rustls-native-certs` reads the OS store into ssl.ca.pem for `trust: native` beside CA files. `arc-swap` holds the consumer a rebuild replaces.
-transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap"]
+transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap", "dep:rustix"]
 # Kafka fixtures for consumer test suites. Needs a Docker daemon at test time.
 transport-kafka-test-support = ["transport-kafka", "deployment-test-support", "dep:tempfile", "tokio/process"]
 # Shaped senders and delivery approaches for tests and benches: src/transport/test_support/mod.rs
@@ -433,6 +433,10 @@ plist = { version = ">=1.10.4, <2", default-features = false, optional = true }
 # Reads the system proxy for `proxy: system`. Held to the 0.7 line hyper-util's
 # `client-proxy-system` takes, so a consumer's macOS build compiles one copy.
 system-configuration = { version = ">=0.7.0, <0.8", optional = true }
+
+# The process's user, which owns an operator's OpenSSL config for the Kafka TLS floor.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = ">=1.1.6, <2", features = ["process"], optional = true }
 
 # Reads Group Policy for the managed config layer.
 [target.'cfg(windows)'.dependencies]

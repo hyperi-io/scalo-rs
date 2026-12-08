@@ -123,7 +123,8 @@ impl KafkaLists {
         }
     }
 
-    /// Append what `exception` adds to `profile`.
+    /// Append the groups and signatures `exception` adds to `profile`, and
+    /// replace the TLS 1.2 suites with its own when it enables TLS 1.2.
     #[cfg(feature = "tls")]
     fn widen(&mut self, profile: CryptoProfile, exception: &TlsException) -> Result<(), String> {
         let added = crate::tls::ProfileSettings::new(profile, crate::crypto::KeyShare::Profile)
@@ -181,8 +182,8 @@ impl KafkaLists {
 ///
 /// With `path`, the file is written there in one rename, unless a file there
 /// is not one scalo wrote. With none, scalo creates a new file in the temp
-/// directory, never one that exists. scalo removes neither: the child reads
-/// it at its first TLS context, so the app removes it once the child exits.
+/// directory, never one that exists. scalo removes neither: the child's
+/// OpenSSL reads it when it starts, so the app removes it once the child exits.
 ///
 /// The file sets OpenSSL's system default, so it reaches every OpenSSL user
 /// in the child, not librdkafka alone.
