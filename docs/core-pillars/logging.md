@@ -45,6 +45,7 @@ setup(LoggerOptions {
 | `LOG_THROTTLE_ENABLED` | Global `tracing-throttle` token bucket (default off) |
 | `LOG_THROTTLE_BURST` | Burst capacity (default 50) |
 | `LOG_THROTTLE_RATE` | Recovery tokens/sec (default 1.0) |
+| `LOG_SCRUB_HASH_KEY` | The key `logger.hash_redaction` hashes with, 16 bytes or more. Unset or empty, a random key per process. See [Hashed tokens](#hashed-tokens) |
 | `SERVICE_NAME` / `SERVICE_VERSION` | Injected into JSON lines |
 
 When config is loaded, `setup_default()` reads `logger.format` and `setup()` reads `logger.color` from the cascade.
@@ -142,6 +143,12 @@ All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line ho
 | `partition_key=order_id` | unchanged |
 
 Beyond URL passwords and bearer tokens, masking reads names, not values. gitleaks' secret rules also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
+
+---
+
+## Hashed tokens
+
+With `logger.hash_redaction: true` a secret or personal value becomes `[<RULE>_<32 hex>]`, the first 16 bytes of HMAC-SHA384 over it, so one address logs as one `[EMAIL_...]` token a search can follow. The key is `LOG_SCRUB_HASH_KEY` (16 bytes or more, else `setup` fails with `LoggerError::HashKey`), or a random key per process when unset. Share the key with scalo-py and both hash alike. A value masked for its field name keeps `[CREDENTIAL_FIELD_REDACTED]`.
 
 ---
 

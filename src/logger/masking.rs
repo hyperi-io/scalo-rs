@@ -20,7 +20,13 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
-use grippo::scrub::{GITLEAKS, Layers, Report, RuleConfig, ScrubRules, ScrubScratch, Scrubber};
+use grippo::scrub::{
+    GITLEAKS, HashKey, Layers, MIN_HASH_KEY, Redaction, Report, RuleConfig, ScrubRules,
+    ScrubScratch, Scrubber,
+};
+
+/// The variable [`hash_key`] reads, as scalo-py does.
+const HASH_KEY_VAR: &str = "LOG_SCRUB_HASH_KEY";
 
 /// The token a credential field or a credential pair in text becomes. A
 /// gitleaks rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
@@ -73,11 +79,40 @@ fn credential_matcher<'t>(terms: impl IntoIterator<Item = &'t str>) -> Credentia
     CredentialMatcher::new(&kept).unwrap_or_else(|_| CredentialMatcher::default_terms().clone())
 }
 
-/// The log scrubber for `fields`, built once per distinct set. `None` when
-/// `fields` is empty, which turns masking off.
-fn log_scrubber<'f>(fields: impl IntoIterator<Item = &'f String>) -> Option<Arc<Scrubber>> {
-    static RULES: LazyLock<Option<RuleConfig>> =
-        LazyLock::new(|| RuleConfig::from_toml(GITLEAKS).ok());
+/// The key `logger.hash_redaction` hashes with: `LOG_SCRUB_HASH_KEY`'s bytes,
+/// or 32 random bytes drawn once per process when it is unset or empty.
+///
+/// # Errors
+///
+/// [`LoggerError::HashKey`](super::LoggerError::HashKey) when the variable
+/// holds fewer than [`MIN_HASH_KEY`] bytes, or no random key could be drawn.
+pub(crate) fn hash_key() -> Result<HashKey, super::LoggerError> {
+    static RANDOM: LazyLock<Option<HashKey>> = LazyLock::new(|| {
+        let mut key = vec![0; 32];
+        getrandom::fill(&mut key).ok()?;
+        HashKey::new(key)
+    });
+    match std::env::var_os(HASH_KEY_VAR).map(std::ffi::OsString::into_encoded_bytes) {
+        Some(key) if !key.is_empty() => {
+            let len = key.len();
+            HashKey::new(key).ok_or_else(|| {
+                super::LoggerError::HashKey(format!(
+                    "{HASH_KEY_VAR} is {len} bytes, and hash redaction needs at least {MIN_HASH_KEY}"
+                ))
+            })
+        }
+        _ => RANDOM.clone().ok_or_else(|| {
+            super::LoggerError::HashKey("the OS gave no random bytes for a hash key".into())
+        }),
+    }
+}
+
+/// The log scrubber for `fields`. `None` when `fields` is empty, which turns
+/// masking off. A masking scrubber is built once per distinct set.
+fn log_scrubber<'f>(
+    fields: impl IntoIterator<Item = &'f String>,
+    redaction: &Redaction,
+) -> Option<Arc<Scrubber>> {
     static BUILT: LazyLock<Mutex<HashMap<Vec<String>, Arc<Scrubber>>>> =
         LazyLock::new(Mutex::default);
 
@@ -87,29 +122,39 @@ fn log_scrubber<'f>(fields: impl IntoIterator<Item = &'f String>) -> Option<Arc<
     }
     key.sort_unstable();
     key.dedup();
+    if !matches!(redaction, Redaction::Mask) {
+        return build_log_scrubber(&key, redaction).map(Arc::new);
+    }
     let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(scrubber) = built.get(&key) {
         return Some(Arc::clone(scrubber));
     }
+    let scrubber = Arc::new(build_log_scrubber(&key, redaction)?);
+    built.insert(key, Arc::clone(&scrubber));
+    Some(scrubber)
+}
+
+fn build_log_scrubber(fields: &[String], redaction: &Redaction) -> Option<Scrubber> {
+    static RULES: LazyLock<Option<RuleConfig>> =
+        LazyLock::new(|| RuleConfig::from_toml(GITLEAKS).ok());
+
     let make = |layers: Layers, rules: &RuleConfig| {
         ScrubRules::builder()
             .layers(layers)
             .build(rules)
             .ok()?
             .policy()
-            .credential_terms(credential_matcher(key.iter().map(String::as_str)))
+            .credential_terms(credential_matcher(fields.iter().map(String::as_str)))
             .except_fields([TARGET_KEY])
+            .redaction(redaction.clone())
             .build()
             .ok()
     };
     // Without gitleaks' rules a log line still gets the field and text layers.
-    let scrubber = RULES
+    RULES
         .as_ref()
         .and_then(|rules| make(LOG_LAYERS, rules))
-        .or_else(|| make(LOG_LAYERS.without(Layers::SECRET), &RuleConfig::default()))?;
-    let scrubber = Arc::new(scrubber);
-    built.insert(key, Arc::clone(&scrubber));
-    Some(scrubber)
+        .or_else(|| make(LOG_LAYERS.without(Layers::SECRET), &RuleConfig::default()))
 }
 
 /// Configuration for sensitive field detection.
@@ -177,15 +222,16 @@ impl Default for MaskingLayer {
 pub(crate) fn make_masking_writer<W, F>(
     inner: F,
     sensitive_fields: HashSet<String>,
+    redaction: &Redaction,
     is_json: bool,
     service_name: Option<String>,
     service_version: Option<String>,
-) -> impl Fn() -> MaskingWriter<W> + Send + Sync
+) -> impl Fn() -> MaskingWriter<W> + Send + Sync + use<W, F>
 where
     W: io::Write,
     F: Fn() -> W + Send + Sync,
 {
-    let scrubber = log_scrubber(&sensitive_fields);
+    let scrubber = log_scrubber(&sensitive_fields, redaction);
     let name = service_name.map(Arc::from);
     let version = service_version.map(Arc::from);
     move || MaskingWriter {
@@ -232,7 +278,7 @@ impl<W: io::Write> MaskingWriter<W> {
         Self {
             inner,
             buffer: Vec::with_capacity(512),
-            scrubber: log_scrubber(sensitive_fields.iter()),
+            scrubber: log_scrubber(sensitive_fields.iter(), &Redaction::Mask),
             is_json,
             service_name: None,
             service_version: None,
@@ -514,11 +560,11 @@ mod tests {
 
     fn scrubber(fields: &[&str]) -> Option<Arc<Scrubber>> {
         let fields: Vec<String> = fields.iter().map(|f| (*f).to_owned()).collect();
-        log_scrubber(&fields)
+        log_scrubber(&fields, &Redaction::Mask)
     }
 
     fn defaults() -> Option<Arc<Scrubber>> {
-        log_scrubber(&default_sensitive_fields())
+        log_scrubber(&default_sensitive_fields(), &Redaction::Mask)
     }
 
     fn writer(
@@ -619,7 +665,7 @@ mod tests {
         for unspellable in ["＿＿", "--", "_", ""] {
             assert!(!spells_a_name(unspellable), "{unspellable:?}");
             assert!(
-                log_scrubber(&fields(unspellable)).is_some(),
+                log_scrubber(&fields(unspellable), &Redaction::Mask).is_some(),
                 "{unspellable:?}"
             );
             let layer = MaskingLayer::with_fields(fields(unspellable));
@@ -813,6 +859,62 @@ mod tests {
             let mut fields = fill(&case["input"]);
             scrubber.scrub_value_with(&mut fields, &mut scrubber.scratch(), &mut scrubber.report());
             assert_eq!(fields, fill(&case["expected"]), "case {}", case["id"]);
+        }
+    }
+
+    /// `text` through a log scrubber over the default fields with `redaction`.
+    fn scrub_with(redaction: Redaction, text: &str) -> String {
+        let scrubber = build_log_scrubber(&default_sensitive_fields(), &redaction)
+            .expect("default fields build a scrubber");
+        scrub_text(&scrubber, text).unwrap_or_else(|| text.to_owned())
+    }
+
+    /// The hash cases of the shared corpus, keyed as scalo-py keys them.
+    #[test]
+    fn hash_cases_match_the_shared_corpus() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/credential_masking_parity.json"
+        ))
+        .expect("corpus parses");
+        let secret = format!("FAKE-{}-{}", "credname", "X".repeat(12));
+        let fill = |case: &serde_json::Value, key: &str| -> String {
+            case[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} in {case}"))
+                .replace("{secret}", &secret)
+                .replace("{mask}", REDACTED)
+        };
+        let cases = corpus["hash_cases"].as_array().expect("hash_cases");
+        assert!(!cases.is_empty(), "corpus lost its hash cases");
+        for case in cases {
+            let key =
+                HashKey::new(fill(case, "key").into_bytes()).expect("key of 16 bytes or more");
+            let masked = scrub_with(Redaction::Hash(key), &fill(case, "input"));
+            assert_eq!(masked, fill(case, "expected"), "hash {}", case["id"]);
+        }
+    }
+
+    /// A short `LOG_SCRUB_HASH_KEY` is refused. Unset or empty, every call
+    /// gets the one random key, so a value hashes alike all process long.
+    #[test]
+    fn the_hash_key_comes_from_the_environment_or_one_random_draw() {
+        temp_env::with_var(HASH_KEY_VAR, Some("five5"), || {
+            let refused = hash_key().expect_err("5 bytes is under the minimum");
+            assert!(refused.to_string().contains("is 5 bytes"), "{refused}");
+        });
+        let email = "alice@example.com";
+        let keyed = temp_env::with_var(HASH_KEY_VAR, Some("scalo-parity-hash-key-0001"), || {
+            scrub_with(Redaction::Hash(hash_key().expect("26 bytes")), email)
+        });
+        assert_eq!(keyed, "[EMAIL_46033b78dffd0866f3f52ed15b7a0e43]");
+        for unset in [None, Some("")] {
+            temp_env::with_var(HASH_KEY_VAR, unset, || {
+                let first = scrub_with(Redaction::Hash(hash_key().expect("random")), email);
+                let again = scrub_with(Redaction::Hash(hash_key().expect("random")), email);
+                assert_eq!(first, again, "{unset:?}");
+                assert_ne!(first, keyed, "{unset:?}");
+                assert!(first.starts_with("[EMAIL_"), "{first}");
+            });
         }
     }
 

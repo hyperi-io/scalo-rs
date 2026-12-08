@@ -185,6 +185,7 @@ mod tests {
     use std::sync::mpsc::Sender;
 
     use super::super::masking::make_masking_writer;
+    use grippo::scrub::Redaction;
 
     /// A writer whose first write blocks until its sender drops.
     struct Stalled(Receiver<()>);
@@ -234,8 +235,14 @@ mod tests {
     {
         let fields: HashSet<String> = HashSet::from(["password".to_string()]);
         if is_json {
-            let writer =
-                make_masking_writer(inner, fields, true, Some("svc".into()), Some("1.0".into()));
+            let writer = make_masking_writer(
+                inner,
+                fields,
+                &Redaction::Mask,
+                true,
+                Some("svc".into()),
+                Some("1.0".into()),
+            );
             Box::new(
                 tracing_subscriber::fmt()
                     .json()
@@ -244,7 +251,7 @@ mod tests {
                     .finish(),
             )
         } else {
-            let writer = make_masking_writer(inner, fields, false, None, None);
+            let writer = make_masking_writer(inner, fields, &Redaction::Mask, false, None, None);
             Box::new(
                 tracing_subscriber::fmt()
                     .with_ansi(false)

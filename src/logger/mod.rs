@@ -257,6 +257,10 @@ pub enum LoggerError {
     /// digit, so its values would log in clear.
     #[error("sensitive field {0:?} has no letter or digit, so the masker can't match it")]
     SensitiveField(String),
+
+    /// `logger.hash_redaction` is on and no usable key was found.
+    #[error("hash redaction key: {0}")]
+    HashKey(String),
 }
 
 /// Log output format.
@@ -404,6 +408,14 @@ pub struct LoggerSettings {
     /// (`true`, `1` or `yes` is on). `LOG_COLOR` and `NO_COLOR` outrank it.
     #[serde(default, deserialize_with = "deserialize_flag")]
     pub color: Option<bool>,
+
+    /// Replace a masked secret or PII value with `[<RULE>_<32 hex>]`, the
+    /// first 16 bytes of HMAC-SHA384 over it, so one value logs the same token
+    /// wherever the key is shared. The key is `LOG_SCRUB_HASH_KEY` (16 bytes
+    /// or more), or a random one per process when unset. A value masked by its
+    /// field name keeps the plain token. Read as `color` is.
+    #[serde(default, deserialize_with = "deserialize_flag")]
+    pub hash_redaction: Option<bool>,
 }
 
 /// Read a bool, number or string as on or off, the way scalo-py reads `logging.color`.
@@ -535,12 +547,20 @@ pub fn setup_with_layers(
     #[cfg(not(feature = "otel-tracing"))]
     let otel: Option<tracing_subscriber::layer::Identity> = None;
 
+    let settings = LoggerSettings::from_cascade()?;
+    let redaction = if opts.enable_masking && settings.hash_redaction == Some(true) {
+        grippo::scrub::Redaction::Hash(masking::hash_key()?)
+    } else {
+        grippo::scrub::Redaction::Mask
+    };
+
     let queue = line_queue()?;
     let stack = match format {
         LogFormat::Json => {
             let writer = masking::make_masking_writer(
                 || queue.line(),
                 sensitive,
+                &redaction,
                 true,
                 opts.service_name.clone(),
                 opts.service_version.clone(),
@@ -549,12 +569,18 @@ pub fn setup_with_layers(
             layer_stack(printed, throttle_filter, otel, layers, &mut level_handle)
         }
         LogFormat::Text => {
-            let writer =
-                masking::make_masking_writer(|| queue.line(), sensitive, false, None, None);
+            let writer = masking::make_masking_writer(
+                || queue.line(),
+                sensitive,
+                &redaction,
+                false,
+                None,
+                None,
+            );
             let ansi = colour_enabled(
                 std::env::var("LOG_COLOR").ok().as_deref(),
                 is_no_color(),
-                LoggerSettings::from_cascade()?.color,
+                settings.color,
                 ConsoleContext::detect().tty,
             );
             let formatter = format::ColouredFormatter::new(ansi)
@@ -862,6 +888,7 @@ mod tests {
         let writer = masking::make_masking_writer(
             move || Sink(Arc::clone(&out)),
             sensitive,
+            &grippo::scrub::Redaction::Mask,
             true,
             Some("svc".into()),
             Some("1.2.3".into()),
