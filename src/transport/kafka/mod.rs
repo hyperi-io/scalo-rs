@@ -807,8 +807,8 @@ fn consumer_client_config(
 /// client identity is one `validate` refuses. When the effective
 /// `security.protocol` runs TLS, also when the exception doesn't resolve or
 /// OpenSSL refuses its lists, or the process's OpenSSL TLS floor refuses the
-/// client: see [`finish_tls`], which writes the floor file first when
-/// `config::setup` didn't.
+/// client. The floor file is written here first when `config::setup` or
+/// [`set_openssl_conf`] didn't write it.
 ///
 /// # Examples
 ///
