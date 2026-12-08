@@ -21,8 +21,10 @@
 //! lock never crosses a suspension point (`await_holding_lock` is denied
 //! crate-wide).
 //!
-//! A separate lock-free [`AtomicU8`] mirror is published (under the lock) for
-//! the health-check closure, which must read the phase without taking the lock.
+//! A separate lock-free [`AtomicU8`] mirror of the phase and an [`AtomicU32`]
+//! mirror of the failure count are published (under the lock). The health-check
+//! closure reads the phase from the mirror, and a closed breaker with no
+//! failures admits a request and takes a success without touching the lock.
 //!
 //! ## Single half-open probe
 //!
@@ -33,14 +35,16 @@
 //! stops a recovery thundering-herd from hammering a still-fragile downstream.
 //! A probe that never reports, because its caller's future was dropped or its
 //! outcome recorded neither, is lost once the reset timeout has passed since it
-//! was admitted, and the next caller probes again.
+//! was admitted, and the next caller probes again. The sink's own send and
+//! drain paths hold an `Admission` across the call, which gives the probe back
+//! the moment it is dropped with no outcome recorded.
 //! [`state`](CircuitBreaker::state) / [`is_open`](CircuitBreaker::is_open) are
 //! side-effect-free observers (they report the *effective* phase for gauges and
 //! tests) and never take the probe permit -- only `allow_request` does.
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -67,6 +71,33 @@ impl CircuitState {
     }
 }
 
+/// What a gate decision let through.
+enum Gate {
+    Refused,
+    Closed,
+    /// The caller holds the half-open probe, admitted at this instant.
+    Probe(Instant),
+}
+
+/// A request the breaker let through. Dropping it with no outcome recorded
+/// (the send was cancelled, or ended in neither success nor failure) gives a
+/// half-open probe back, so the next caller probes at once.
+pub(crate) struct Admission<'a> {
+    breaker: &'a CircuitBreaker,
+    probe: Option<Instant>,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        if let Some(admitted) = self.probe {
+            let mut inner = self.breaker.lock();
+            if inner.state == CircuitState::HalfOpen && inner.probe_admitted == Some(admitted) {
+                inner.probe_admitted = None;
+            }
+        }
+    }
+}
+
 /// All mutable breaker state, guarded as one unit.
 #[derive(Debug)]
 struct Inner {
@@ -89,8 +120,11 @@ pub struct CircuitBreaker {
     inner: Mutex<Inner>,
     failure_threshold: u32,
     reset_timeout: Duration,
-    /// Lock-free mirror of `inner.state` for the sync health-check closure.
+    /// Lock-free mirror of `inner.state` for the sync health-check closure and
+    /// the closed fast path.
     health_state: Arc<AtomicU8>,
+    /// Lock-free mirror of `inner.consecutive_failures`.
+    failure_count: AtomicU32,
 }
 
 impl CircuitBreaker {
@@ -126,6 +160,7 @@ impl CircuitBreaker {
             failure_threshold,
             reset_timeout,
             health_state,
+            failure_count: AtomicU32::new(0),
         }
     }
 
@@ -157,19 +192,44 @@ impl CircuitBreaker {
     ///
     /// Returns `true` if the caller may proceed to the sink.
     pub async fn allow_request(&self) -> bool {
+        !matches!(self.gate(), Gate::Refused)
+    }
+
+    /// [`allow_request`](Self::allow_request) for a caller that sends next: the
+    /// returned `Admission` gives back a claimed probe if it is dropped with no
+    /// outcome recorded.
+    pub(crate) fn admit(&self) -> Option<Admission<'_>> {
+        match self.gate() {
+            Gate::Refused => None,
+            Gate::Closed => Some(Admission {
+                breaker: self,
+                probe: None,
+            }),
+            Gate::Probe(admitted) => Some(Admission {
+                breaker: self,
+                probe: Some(admitted),
+            }),
+        }
+    }
+
+    fn gate(&self) -> Gate {
+        if self.health_state.load(Ordering::Acquire) == CircuitState::Closed.code() {
+            return Gate::Closed;
+        }
         let mut inner = self.lock();
         let since = match inner.state {
-            CircuitState::Closed => return true,
+            CircuitState::Closed => return Gate::Closed,
             CircuitState::Open => inner.last_failure,
             CircuitState::HalfOpen => inner.probe_admitted,
         };
         if !self.reset_elapsed(since) {
-            return false;
+            return Gate::Refused;
         }
         // First caller past the timeout claims the sole probe.
+        let admitted = Instant::now();
         self.set_state(&mut inner, CircuitState::HalfOpen);
-        inner.probe_admitted = Some(Instant::now());
-        true
+        inner.probe_admitted = Some(admitted);
+        Gate::Probe(admitted)
     }
 
     /// Get the current *effective* circuit state (side-effect-free).
@@ -198,8 +258,14 @@ impl CircuitBreaker {
 
     /// Record a successful request: clears failures and closes the circuit.
     pub async fn record_success(&self) {
+        if self.health_state.load(Ordering::Acquire) == CircuitState::Closed.code()
+            && self.failure_count.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
         let mut inner = self.lock();
         inner.consecutive_failures = 0;
+        self.failure_count.store(0, Ordering::Release);
         self.set_state(&mut inner, CircuitState::Closed);
     }
 
@@ -209,6 +275,8 @@ impl CircuitBreaker {
     pub async fn record_failure(&self) {
         let mut inner = self.lock();
         inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+        self.failure_count
+            .store(inner.consecutive_failures, Ordering::Release);
         inner.last_failure = Some(Instant::now());
 
         if inner.consecutive_failures >= self.failure_threshold {
@@ -219,13 +287,14 @@ impl CircuitBreaker {
     /// Get the number of consecutive failures.
     #[must_use]
     pub fn consecutive_failures(&self) -> u32 {
-        self.lock().consecutive_failures
+        self.failure_count.load(Ordering::Acquire)
     }
 
     /// Reset the circuit breaker to closed state.
     pub async fn reset(&self) {
         let mut inner = self.lock();
         inner.consecutive_failures = 0;
+        self.failure_count.store(0, Ordering::Release);
         inner.last_failure = None;
         self.set_state(&mut inner, CircuitState::Closed);
     }
@@ -378,6 +447,37 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert!(cb.allow_request().await, "a lost probe is readmitted");
         assert!(!cb.allow_request().await, "one probe at a time");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admission_gives_its_probe_back_only_while_it_is_the_outstanding_one() {
+        let timeout = Duration::from_secs(30);
+        let cb = CircuitBreaker::new(1, timeout);
+        cb.record_failure().await;
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
+
+        // Dropped with no outcome: the next caller probes at once.
+        let first = cb.admit().expect("the first caller is the probe");
+        assert!(cb.admit().is_none(), "one probe at a time");
+        drop(first);
+        let second = cb.admit().expect("a returned probe is admitted again");
+
+        // An outcome closes the circuit, and the drop that follows leaves it closed.
+        cb.record_success().await;
+        drop(second);
+        assert_eq!(cb.state().await, CircuitState::Closed);
+
+        // A probe lost to the timeout and re-admitted is not given back by the
+        // admission that held the old one.
+        cb.record_failure().await;
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
+        let stale = cb.admit().expect("probe");
+        tokio::time::advance(timeout + Duration::from_secs(1)).await;
+        let current = cb.admit().expect("the lost probe is admitted again");
+        drop(stale);
+        assert!(cb.admit().is_none(), "the current probe is still out");
+        drop(current);
+        assert!(cb.admit().is_some());
     }
 
     #[tokio::test(start_paused = true)]

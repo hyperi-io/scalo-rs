@@ -549,6 +549,11 @@ harness = false
 required-features = ["concurrency"]
 
 [[bench]]
+name = "contention"
+harness = false
+required-features = ["tiered-sink", "compression", "worker", "rules", "memory", "metrics", "transport"]
+
+[[bench]]
 name = "strmatch"
 harness = false
 required-features = ["strmatch"]

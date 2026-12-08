@@ -54,6 +54,9 @@ impl PipelineStats {
         self.received.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one processed message. The counters share a cache line, so threads
+    /// calling this per message slow each other down. Count locally and call
+    /// [`add_processed`](Self::add_processed) once a batch instead.
     pub fn incr_processed(&self) {
         self.processed.fetch_add(1, Ordering::Relaxed);
     }
