@@ -24,11 +24,21 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::profile::ProfileSettings;
-use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+use crate::crypto::{CryptoProfile, KeyShare};
 
-/// A fresh ECDSA P-384 key, the key every profile but cnsa2-strict verifies.
+/// A fresh ECDSA P-384 key, the key cnsa2 verifies.
 fn p384_key() -> KeyPair {
     KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()
+}
+
+/// A fresh ECDSA P-256 key, which cnsa2 verifies only under `public_pki`.
+fn p256_key() -> KeyPair {
+    KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap()
+}
+
+/// A fresh RSA-2048 key, which cnsa2 verifies only under `public_pki`.
+fn rsa_2048_key() -> KeyPair {
+    KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048).unwrap()
 }
 
 /// A fresh ML-DSA-87 key, the one key cnsa2-strict verifies.
@@ -42,6 +52,7 @@ const LEAF_HOSTS: &[&str] = &["localhost", "target.test"];
 /// A self-signed CA that signs leaves.
 pub(crate) struct TestCa {
     issuer: CertifiedIssuer<'static, KeyPair>,
+    leaf_key: fn() -> KeyPair,
 }
 
 /// A certificate and key signed by a [`TestCa`].
@@ -71,22 +82,32 @@ impl Leaf {
 
 impl TestCa {
     pub(crate) fn new(name: &str) -> Self {
-        Self::on_key(name, p384_key())
+        Self::on_key(name, p384_key(), p384_key)
     }
 
     /// A CA on an ML-DSA-87 key, so every certificate it signs carries an
     /// ML-DSA-87 signature.
     pub(crate) fn ml_dsa_87(name: &str) -> Self {
-        Self::on_key(name, ml_dsa_87_key())
+        Self::on_key(name, ml_dsa_87_key(), p384_key)
     }
 
-    fn on_key(name: &str, key: KeyPair) -> Self {
+    /// A CA and leaves on RSA-2048 keys, the chain a public web PKI peer has.
+    pub(crate) fn rsa_2048(name: &str) -> Self {
+        Self::on_key(name, rsa_2048_key(), rsa_2048_key)
+    }
+
+    /// A CA and leaves on ECDSA P-256 keys.
+    pub(crate) fn p256(name: &str) -> Self {
+        Self::on_key(name, p256_key(), p256_key)
+    }
+
+    fn on_key(name: &str, key: KeyPair, leaf_key: fn() -> KeyPair) -> Self {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.distinguished_name.push(DnType::CommonName, name);
         let issuer = CertifiedIssuer::self_signed(params, key).unwrap();
-        Self { issuer }
+        Self { issuer, leaf_key }
     }
 
     pub(crate) fn pem(&self) -> String {
@@ -113,15 +134,9 @@ impl TestCa {
         self.leaf_on(
             name,
             ExtendedKeyUsagePurpose::ServerAuth,
-            p384_key(),
+            (self.leaf_key)(),
             &[host],
         )
-    }
-
-    /// A `localhost` server certificate on a P-256 key, which cnsa2 refuses.
-    pub(crate) fn server_p256(&self, name: &str) -> Leaf {
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        self.leaf_on(name, ExtendedKeyUsagePurpose::ServerAuth, key, LEAF_HOSTS)
     }
 
     /// A `localhost` server certificate on an ML-DSA-87 key.
@@ -131,7 +146,7 @@ impl TestCa {
     }
 
     fn leaf(&self, name: &str, usage: ExtendedKeyUsagePurpose) -> Leaf {
-        self.leaf_on(name, usage, p384_key(), LEAF_HOSTS)
+        self.leaf_on(name, usage, (self.leaf_key)(), LEAF_HOSTS)
     }
 
     fn leaf_on(
@@ -168,13 +183,9 @@ pub(crate) fn connector(ca_pem: &str, identity: Option<&Leaf>, alpn: &[&[u8]]) -
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let settings = ProfileSettings::new(
-        CryptoProfile::Standard,
-        &TlsProfiles::default(),
-        KeyShare::Profile,
-    );
+    let settings = ProfileSettings::new(CryptoProfile::DEFAULT, KeyShare::Profile);
     let builder = ClientConfig::builder_with_provider(settings.provider())
-        .with_protocol_versions(settings.versions())
+        .with_protocol_versions(&settings.versions())
         .unwrap()
         .with_root_certificates(roots);
     let mut config = match identity {
@@ -382,7 +393,7 @@ pub(crate) async fn server_tls_on(
     };
     let options = super::ServerTlsOptions {
         alpn_protocols: alpn.iter().map(|p| p.to_vec()).collect(),
-        profiles: Some(TlsProfiles::default()),
+        ..super::ServerTlsOptions::default()
     };
     let tls = super::ServerTls::load_with(&config, options).await.unwrap();
     (tls, dir)

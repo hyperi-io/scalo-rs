@@ -132,7 +132,7 @@ pub struct GrpcConfig {
 
     /// Client TLS for an `https://` endpoint, the
     /// [`ClientTlsConfig`](crate::tls::ClientTlsConfig) every transport reads.
-    /// An `https://` endpoint with no section takes the defaults: `standard`,
+    /// An `https://` endpoint with no section takes the defaults: `cnsa2`,
     /// the OS root store, the endpoint's host as the name. A section beside an
     /// `http://` endpoint is refused.
     pub tls: Option<crate::tls::ClientTlsConfig>,

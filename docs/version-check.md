@@ -64,8 +64,9 @@ version_check:
 | `timeout` | `5` | HTTP timeout in seconds. |
 | `send_instance_id` | `true` | `false` strips the instance id from the payload. |
 | `instance_id` | empty | Explicit id, sent verbatim -- overrides the derived one. |
+| `tls` | `cnsa2`, OS roots | Client TLS for an `https://` `api_url`, the section every client takes ([api/tls.md](api/tls.md)). A releases endpoint on a public CA chain needs `exception: { name: ..., reason: ..., signatures: public_pki }`. `server_name` is refused, because the endpoint's host is the name checked. |
 
-A boolean reads `true`/`false`, `1`/`0` and `yes`/`no`/`on`/`off` in any case, `timeout` takes `5` or `"5s"`, and a number for a text key is read as its text. A value that is still unreadable is warned about and falls to the default, and the other keys still apply, so `<PREFIX>_VERSION_CHECK__ENABLED=0` holds beside a bad `timeout`.
+A boolean reads `true`/`false`, `1`/`0` and `yes`/`no`/`on`/`off` in any case, `timeout` takes `5` or `"5s"`, and a number for a text key is read as its text. A value that is still unreadable, a `tls` section included, is warned about and falls to the default, and the other keys still apply, so `<PREFIX>_VERSION_CHECK__ENABLED=0` holds beside a bad `timeout`.
 
 `from_cascade_or` overlays the cascade on the caller's defaults: a key
 the cascade sets wins, an unset key falls to the given default. Plain

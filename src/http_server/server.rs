@@ -191,9 +191,13 @@ impl HttpServer {
             }
             (Some(tls), None) => Some(tls),
             (None, Some(config)) => Some(
-                ServerTls::load_with(&config, ServerTlsOptions::http())
-                    .await
-                    .map_err(|e| HttpServerError::TlsConfig(e.to_string()))?,
+                ServerTls::load_with(
+                    &config,
+                    ServerTlsOptions::http()
+                        .with_connection(format!("http listener {}", self.config.bind_address)),
+                )
+                .await
+                .map_err(|e| HttpServerError::TlsConfig(e.to_string()))?,
             ),
             (None, None) => None,
         };
@@ -776,50 +780,38 @@ mod tests {
             }
         }
 
-        /// The section's profile reaches the handshake: a standard client meets
-        /// a cnsa2 server on ML-KEM-1024, where a standard server agrees X25519MLKEM768.
+        /// The section's profile reaches the handshake: a cnsa2 client meets a
+        /// cnsa2 server on ML-KEM-1024.
         #[tokio::test]
         async fn the_tls_section_profile_reaches_the_handshake() {
             let ca = TestCa::new("http profile ca");
-            for (profile, group) in [
-                (
-                    crate::crypto::CryptoProfile::Standard,
-                    rustls::NamedGroup::X25519MLKEM768,
-                ),
-                (
-                    crate::crypto::CryptoProfile::Cnsa2,
-                    rustls::NamedGroup::MLKEM1024,
-                ),
-            ] {
-                let dir = tempfile::TempDir::new().unwrap();
-                let mut config = tls_config(&dir, &ca);
-                if let Some(tls) = config.tls.as_mut() {
-                    tls.profile = profile;
-                }
-                let server = HttpServer::new(config);
-                let listener = server.bind_listener().await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let prepared = server.prepare(listener, Router::new()).await.unwrap();
-                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-                let running = tokio::spawn(prepared.run(async move {
-                    let _ = stopped.await;
-                }));
-                let stream = connect(&connector(&ca.pem(), None, &[b"http/1.1"]), addr)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    stream
-                        .get_ref()
-                        .1
-                        .negotiated_key_exchange_group()
-                        .map(|g| g.name()),
-                    Some(group),
-                    "{profile}"
-                );
-                drop(stream);
-                stop.send(()).unwrap();
-                running.await.unwrap().unwrap();
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut config = tls_config(&dir, &ca);
+            if let Some(tls) = config.tls.as_mut() {
+                tls.profile = crate::crypto::CryptoProfile::Cnsa2;
             }
+            let server = HttpServer::new(config);
+            let listener = server.bind_listener().await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let prepared = server.prepare(listener, Router::new()).await.unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let running = tokio::spawn(prepared.run(async move {
+                let _ = stopped.await;
+            }));
+            let stream = connect(&connector(&ca.pem(), None, &[b"http/1.1"]), addr)
+                .await
+                .unwrap();
+            assert_eq!(
+                stream
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name()),
+                Some(rustls::NamedGroup::MLKEM1024)
+            );
+            drop(stream);
+            stop.send(()).unwrap();
+            running.await.unwrap().unwrap();
         }
 
         #[tokio::test]

@@ -430,10 +430,16 @@ fn tls(registry: &MetricRegistry) {
         &[
             Series::counter(
                 "tls_handshakes_total",
-                "Completed server TLS handshakes, by protocol and key exchange \
-                 (mlkem1024, post_quantum or classical)",
+                "Completed server TLS handshakes, by protocol, key exchange \
+                 (mlkem1024, post_quantum or classical) and TLS exception (its name, or none)",
             )
-            .labels(&["protocol", "key_exchange"]),
+            .labels(&["protocol", "key_exchange", "exception"]),
+            Series::counter(
+                "tls_client_handshakes_total",
+                "Full client TLS handshakes whose server signature verified, by protocol and \
+                 TLS exception (its name, or none). A resumed session is not counted",
+            )
+            .labels(&["protocol", "exception"]),
             Series::counter(
                 "tls_handshake_failures_total",
                 "Server TLS handshakes that failed, by reason",
@@ -446,7 +452,7 @@ fn tls(registry: &MetricRegistry) {
             .labels(&["result"]),
             Series::counter(
                 "tls_tls12_handshakes_total",
-                "TLS 1.2 handshakes under a pinned profile, by role and profile",
+                "TLS 1.2 handshakes, which only a TLS exception allows, by role and profile",
             )
             .labels(&["role", "profile"]),
         ],
@@ -520,6 +526,12 @@ fn kafka(registry: &MetricRegistry) {
         "platform",
         &[
             Series::histogram("kafka_poll_duration_seconds", "Time one Kafka poll took"),
+            Series::gauge(
+                "kafka_tls_floor",
+                "1 on the state of the OpenSSL TLS floor file Kafka clients run on: written, \
+                 operator, unset or failed",
+            )
+            .labels(&["state"]),
             Series::gauge(
                 "rdkafka_global_msg_cnt",
                 "Messages in the client's producer queue",

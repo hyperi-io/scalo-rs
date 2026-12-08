@@ -81,7 +81,9 @@ impl HttpDlqInner {
             let tls = config
                 .tls
                 .client_tls()
-                .and_then(|tls| crate::tls::build_client_tls(&tls))
+                .and_then(|tls| {
+                    crate::tls::build_client_tls(&tls.with_connection(&config.endpoint))
+                })
                 .map_err(|e| refused(&e))?;
             builder = builder.use_preconfigured_tls((*tls).clone());
         }

@@ -49,5 +49,5 @@ pub use lease::PartitionLease;
 pub use providers::{
     AuthKind, KafkaProvider, KnownProvider, MetadataMode, ProviderCapabilities, SchemaRegistry,
 };
-pub use tls_settings::{allow_tls12, librdkafka_tls_settings, write_openssl_floor};
+pub use tls_settings::{librdkafka_tls_settings, write_openssl_floor};
 pub use token::{KafkaAssignment, KafkaToken};

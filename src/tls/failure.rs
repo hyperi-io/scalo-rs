@@ -15,6 +15,7 @@
 //! every suite and group is worded from that alert.
 
 use super::profile::ProfileSettings;
+use crate::crypto::ExceptionAxis;
 use crate::tls_config::{TlsFailure, Whose};
 
 /// The error the key pin check fails a chain with, found by [`TlsFailure`].
@@ -29,24 +30,21 @@ impl TlsFailure {
     #[must_use]
     pub fn find(
         error: &(dyn std::error::Error + 'static),
-        settings: ProfileSettings,
+        settings: &ProfileSettings,
     ) -> Option<Self> {
         super::rustls_error(error).and_then(|tls| Self::of(tls, settings))
     }
 
     /// The failure `error` is, for a connection on `settings`.
     #[must_use]
-    pub fn of(error: &rustls::Error, settings: ProfileSettings) -> Option<Self> {
+    pub fn of(error: &rustls::Error, settings: &ProfileSettings) -> Option<Self> {
         use rustls::{AlertDescription as A, CertificateError as C, PeerIncompatible as P};
 
-        let profile = settings.profile;
-        let no_shared = || Self::NoSharedParameters {
-            profile,
-            wider: profile.wider(),
-        };
+        let profile = settings.profile();
+        let no_shared = |axis| Self::NoSharedParameters { profile, axis };
         let version = || Self::VersionMismatch {
             profile,
-            tls12_offered: settings.allow_tls12,
+            tls12_offered: settings.allow_tls12(),
         };
         Some(match error {
             rustls::Error::InvalidCertificate(certificate) => match certificate {
@@ -55,6 +53,10 @@ impl TlsFailure {
                 C::NotValidYet | C::NotValidYetContext { .. } => {
                     Self::NotYetValid { whose: Whose::Peer }
                 }
+                C::UnsupportedSignatureAlgorithmContext { .. }
+                | C::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+                    no_shared(Some(ExceptionAxis::Signatures))
+                }
                 C::Other(other) if other.0.downcast_ref::<PinMismatch>().is_some() => {
                     Self::PinMismatch
                 }
@@ -62,7 +64,7 @@ impl TlsFailure {
             },
             rustls::Error::AlertReceived(alert) => match alert {
                 A::ProtocolVersion => version(),
-                A::HandshakeFailure | A::InsufficientSecurity => no_shared(),
+                A::HandshakeFailure | A::InsufficientSecurity => no_shared(None),
                 A::CertificateExpired => Self::Expired { whose: Whose::Ours },
                 A::BadCertificate
                 | A::UnknownCA
@@ -79,10 +81,11 @@ impl TlsFailure {
                 | P::SupportedVersionsExtensionRequired
                 | P::Tls12NotOffered
                 | P::Tls12NotOfferedOrEnabled => version(),
-                P::NoCipherSuitesInCommon
-                | P::NoKxGroupsInCommon
-                | P::NoSignatureSchemesInCommon
-                | P::NoCertificateRequestSignatureSchemesInCommon => no_shared(),
+                P::NoCipherSuitesInCommon => no_shared(Some(ExceptionAxis::Ciphers)),
+                P::NoKxGroupsInCommon => no_shared(Some(ExceptionAxis::Groups)),
+                P::NoSignatureSchemesInCommon | P::NoCertificateRequestSignatureSchemesInCommon => {
+                    no_shared(Some(ExceptionAxis::Signatures))
+                }
                 _ => return None,
             },
             _ => return None,
@@ -95,32 +98,52 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::crypto::{CryptoProfile, KeyShare, TlsException};
 
     /// Each rustls error and alert maps to its reason, found bare and inside
-    /// an `io::Error`, and the hints name the fix.
+    /// an `io::Error`, and each message names the exception axis that would
+    /// let the handshake through.
     #[test]
     fn rustls_errors_map_to_their_reason() {
-        use rustls::{AlertDescription as A, CertificateError as C, Error as E};
+        use rustls::{
+            AlertDescription as A, CertificateError as C, Error as E, PeerIncompatible as P,
+        };
 
-        use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
-
-        let settings =
-            |profile| ProfileSettings::new(profile, &TlsProfiles::default(), KeyShare::Profile);
-        let standard = CryptoProfile::Standard;
+        let cnsa2 = CryptoProfile::Cnsa2;
+        let settings = |profile| ProfileSettings::new(profile, KeyShare::Profile);
+        let shared = |axis| {
+            Some(TlsFailure::NoSharedParameters {
+                profile: cnsa2,
+                axis,
+            })
+        };
         let cases: Vec<(E, Option<TlsFailure>)> = vec![
             (
                 E::AlertReceived(A::ProtocolVersion),
                 Some(TlsFailure::VersionMismatch {
-                    profile: standard,
+                    profile: cnsa2,
                     tls12_offered: false,
                 }),
             ),
+            (E::AlertReceived(A::HandshakeFailure), shared(None)),
             (
-                E::AlertReceived(A::HandshakeFailure),
-                Some(TlsFailure::NoSharedParameters {
-                    profile: standard,
-                    wider: None,
+                E::PeerIncompatible(P::NoCipherSuitesInCommon),
+                shared(Some(ExceptionAxis::Ciphers)),
+            ),
+            (
+                E::PeerIncompatible(P::NoKxGroupsInCommon),
+                shared(Some(ExceptionAxis::Groups)),
+            ),
+            (
+                E::PeerIncompatible(P::NoSignatureSchemesInCommon),
+                shared(Some(ExceptionAxis::Signatures)),
+            ),
+            (
+                E::InvalidCertificate(C::UnsupportedSignatureAlgorithmContext {
+                    signature_algorithm_id: Vec::new(),
+                    supported_algorithms: Vec::new(),
                 }),
+                shared(Some(ExceptionAxis::Signatures)),
             ),
             (
                 E::InvalidCertificate(C::UnknownIssuer),
@@ -155,61 +178,70 @@ mod tests {
         ];
         for (error, want) in cases {
             let name = format!("{error:?}");
-            assert_eq!(TlsFailure::of(&error, settings(standard)), want, "{name}");
+            assert_eq!(TlsFailure::of(&error, &settings(cnsa2)), want, "{name}");
             let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, error);
             assert_eq!(
-                TlsFailure::find(&wrapped, settings(standard)),
+                TlsFailure::find(&wrapped, &settings(cnsa2)),
                 want,
                 "{name} in an io::Error"
             );
         }
 
-        let tls12_on = ProfileSettings::new(
-            standard,
-            &TlsProfiles::default().with_tls12(standard, true),
-            KeyShare::Profile,
-        );
+        let tls12_on = settings(cnsa2)
+            .with_exception(&TlsException::new("old", "TLS 1.2 peer").versions(["tls12"]))
+            .unwrap();
+        let strict = settings(CryptoProfile::Cnsa2Strict);
         let cases = [
             (
                 E::AlertReceived(A::ProtocolVersion),
-                settings(standard),
-                "peer supports only TLS 1.2: enable allow_tls12 on profile standard",
+                settings(cnsa2),
+                "the peer has no TLS 1.3, which profile cnsa2 needs: add `versions: tls12` in \
+                 this connection's TLS exception",
             ),
             (
                 E::AlertReceived(A::ProtocolVersion),
                 tls12_on,
-                "the peer has neither TLS 1.3 nor 1.2, which profile standard offers",
+                "the peer has neither TLS 1.3 nor 1.2, which this connection offers",
             ),
             (
                 E::AlertReceived(A::HandshakeFailure),
-                settings(standard),
-                "the peer refused every suite and group profile `standard` offers",
+                settings(cnsa2),
+                "the peer shares no suite, group or signature scheme with profile `cnsa2`: add \
+                 the peer's suite to `ciphers`, group to `groups` or scheme to `signatures` \
+                 (`public_pki` for a public CA chain) in this connection's TLS exception",
+            ),
+            (
+                E::PeerIncompatible(P::NoKxGroupsInCommon),
+                settings(cnsa2),
+                "the peer shares no key-exchange group with profile `cnsa2`: add the peer's \
+                 group to `groups` in this connection's TLS exception",
+            ),
+            (
+                E::InvalidCertificate(C::UnsupportedSignatureAlgorithmContext {
+                    signature_algorithm_id: Vec::new(),
+                    supported_algorithms: Vec::new(),
+                }),
+                settings(cnsa2),
+                "the peer shares no signature scheme with profile `cnsa2`: add the peer's scheme \
+                 to `signatures` (`public_pki` for a public CA chain) in this connection's TLS \
+                 exception",
+            ),
+            (
+                E::PeerIncompatible(P::NoCipherSuitesInCommon),
+                strict.clone(),
+                "the peer shares no cipher suite with profile `cnsa2-strict`: profile \
+                 cnsa2-strict takes no exception, so name cnsa2 and add the peer's suite to \
+                 `ciphers` in a TLS exception",
             ),
             (
                 E::AlertReceived(A::ProtocolVersion),
-                settings(CryptoProfile::Cnsa2),
-                "the peer has no TLS 1.3, and profile cnsa2 has no TLS 1.2",
-            ),
-            (
-                E::AlertReceived(A::HandshakeFailure),
-                settings(CryptoProfile::Cnsa2),
-                "the peer refused every suite and group profile `cnsa2` offers: try profile \
-                 `standard`",
-            ),
-            (
-                E::AlertReceived(A::ProtocolVersion),
-                settings(CryptoProfile::Cnsa2Strict),
-                "the peer has no TLS 1.3, and profile cnsa2-strict has no TLS 1.2",
-            ),
-            (
-                E::AlertReceived(A::HandshakeFailure),
-                settings(CryptoProfile::Cnsa2Strict),
-                "the peer refused every suite and group profile `cnsa2-strict` offers: try \
-                 profile `cnsa2`",
+                strict,
+                "the peer has no TLS 1.3, which profile cnsa2-strict needs: profile cnsa2-strict \
+                 takes no exception, so name cnsa2 and add `versions: tls12` in a TLS exception",
             ),
         ];
         for (error, settings, want) in cases {
-            assert_eq!(TlsFailure::of(&error, settings).unwrap().to_string(), want);
+            assert_eq!(TlsFailure::of(&error, &settings).unwrap().to_string(), want);
         }
     }
 }

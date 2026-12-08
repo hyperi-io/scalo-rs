@@ -15,7 +15,11 @@
 //!
 //! ```yaml
 //! tls:
-//!   profile: standard          # standard | cnsa2 | cnsa2-strict
+//!   profile: cnsa2             # cnsa2 | cnsa2-strict
+//!   exception:                 # optional, cnsa2 only
+//!     name: object-store
+//!     reason: the object store serves an RSA-2048 chain
+//!     signatures: public_pki
 //!   trust: native              # native | platform | bundle
 //!   ca_paths: [/etc/tls/ca.pem]
 //!   client_cert_path: /etc/tls/client.pem
@@ -33,9 +37,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::crypto::CryptoProfile;
+use crate::crypto::{CryptoProfile, TlsException};
 #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
-use crate::crypto::KeyShare;
+use crate::crypto::{ExceptionAxis, KeyShare};
 
 /// A removed config key. Any value for it fails the load, naming the key that
 /// replaced it, so a config written for the old shape can't load with its TLS
@@ -241,10 +245,12 @@ impl schemars::JsonSchema for SpkiPin {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientTlsConfig {
-    /// `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
-    /// settings, such as `allow_tls12`, live in the `tls.profiles` cascade
-    /// section.
+    /// `cnsa2` (default) or `cnsa2-strict`.
     pub profile: CryptoProfile,
+    /// What this connection adds to `cnsa2` for a peer that can't meet it,
+    /// with the reason, as in [`TlsException`]. Kafka takes groups, signatures
+    /// and TLS 1.2 suites, never TLS 1.3 suites.
+    pub exception: Option<TlsException>,
     /// `native` (default), `platform` or `bundle`, as in [`TrustChoice`].
     pub trust: TrustChoice,
     /// CA PEM files, trusted beside the OS store under `native` and
@@ -461,17 +467,26 @@ pub enum TlsFailure {
         /// Whether TLS 1.2 was offered beside TLS 1.3.
         tls12_offered: bool,
     },
-    /// The peer refused every suite, group and signature scheme the profile
-    /// offers.
+    /// A Kafka broker has no TLS 1.3, which only a TLS 1.2 exception with no
+    /// floor file of scalo's reaches.
     #[error(
-        "the peer refused every suite and group profile `{profile}` offers{}",
-        wider.map_or_default(|p| format!(": try profile `{p}`"))
+        "the broker has no TLS 1.3, which profile {profile} needs: give the broker TLS 1.3, or \
+         set tls.exception `versions: tls12` with OPENSSL_CONF unset or naming an OpenSSL \
+         config of your own"
     )]
+    BrokerNeedsTls13 {
+        /// The profile in use.
+        profile: CryptoProfile,
+    },
+    /// The peer shares no suite, group or signature scheme with the
+    /// connection.
+    #[error("{}", no_shared_hint(*profile, *axis))]
     NoSharedParameters {
         /// The profile in use.
         profile: CryptoProfile,
-        /// The next profile to try, when a wider one exists.
-        wider: Option<CryptoProfile>,
+        /// The exception axis that would let the handshake through, where the
+        /// failure names one.
+        axis: Option<ExceptionAxis>,
     },
     /// The peer's certificate does not chain to a trusted CA, or a signature
     /// in the chain does not verify.
@@ -505,28 +520,68 @@ pub enum TlsFailure {
 #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
 fn version_hint(profile: CryptoProfile, tls12_offered: bool) -> String {
     if tls12_offered {
-        format!("the peer has neither TLS 1.3 nor 1.2, which profile {profile} offers")
-    } else if profile.has_tls12() {
-        format!("peer supports only TLS 1.2: enable allow_tls12 on profile {profile}")
+        "the peer has neither TLS 1.3 nor 1.2, which this connection offers".to_string()
     } else {
-        format!("the peer has no TLS 1.3, and profile {profile} has no TLS 1.2")
+        format!(
+            "the peer has no TLS 1.3, which profile {profile} needs{}",
+            exception_hint(profile, "`versions: tls12`")
+        )
+    }
+}
+
+/// The no-shared-parameters message, naming the exception axis to widen.
+#[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+fn no_shared_hint(profile: CryptoProfile, axis: Option<ExceptionAxis>) -> String {
+    let (what, add) = match axis {
+        Some(ExceptionAxis::Ciphers) => ("no cipher suite", "the peer's suite to `ciphers`"),
+        Some(ExceptionAxis::Groups) => ("no key-exchange group", "the peer's group to `groups`"),
+        Some(ExceptionAxis::Signatures) => (
+            "no signature scheme",
+            "the peer's scheme to `signatures` (`public_pki` for a public CA chain)",
+        ),
+        Some(ExceptionAxis::Versions) => ("no TLS version", "`versions: tls12`"),
+        None => (
+            "no suite, group or signature scheme",
+            "the peer's suite to `ciphers`, group to `groups` or scheme to `signatures` \
+             (`public_pki` for a public CA chain)",
+        ),
+    };
+    format!(
+        "the peer shares {what} with profile `{profile}`{}",
+        exception_hint(profile, add)
+    )
+}
+
+/// How to add `add` to the connection: its TLS exception, or a profile that
+/// takes one.
+#[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+fn exception_hint(profile: CryptoProfile, add: &str) -> String {
+    if profile.takes_exceptions() {
+        format!(": add {add} in this connection's TLS exception")
+    } else {
+        let takers: Vec<&str> = CryptoProfile::ALL
+            .into_iter()
+            .filter(|p| p.takes_exceptions())
+            .map(CryptoProfile::as_str)
+            .collect();
+        format!(
+            ": profile {profile} takes no exception, so name {} and add {add} in a TLS exception",
+            takers.join(" or ")
+        )
     }
 }
 
 #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
 impl TlsFailure {
-    /// The version mismatch in OpenSSL's error text `detail`, for a
-    /// connection on `profile`. `None` for any other failure.
+    /// The version mismatch in librdkafka's OpenSSL error text `detail`, for
+    /// a Kafka connection on `profile`. `None` for any other failure.
     #[must_use]
-    pub fn from_openssl(detail: &str, profile: CryptoProfile, tls12_offered: bool) -> Option<Self> {
+    pub fn from_openssl(detail: &str, profile: CryptoProfile) -> Option<Self> {
         let detail = detail.to_ascii_lowercase();
         ["alert protocol version", "unsupported protocol"]
             .iter()
             .any(|marker| detail.contains(marker))
-            .then_some(Self::VersionMismatch {
-                profile,
-                tls12_offered,
-            })
+            .then_some(Self::BrokerNeedsTls13 { profile })
     }
 }
 
@@ -568,7 +623,7 @@ impl std::fmt::Display for ClientAuth {
 ///
 /// ```yaml
 /// tls:
-///   profile: standard
+///   profile: cnsa2
 ///   cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert
 ///   key_file: /etc/tls/tls.key        # or key_secret
 ///   ca_files: /etc/tls/ca.crt         # or a list, or ca_secret
@@ -581,8 +636,11 @@ impl std::fmt::Display for ClientAuth {
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerTlsConfig {
-    /// `standard` (default), `cnsa2` or `cnsa2-strict`.
+    /// `cnsa2` (default) or `cnsa2-strict`.
     pub profile: CryptoProfile,
+    /// What this listener adds to `cnsa2` for clients that can't meet it,
+    /// with the reason, as in [`TlsException`].
+    pub exception: Option<TlsException>,
     /// PEM certificate chain, leaf first.
     pub cert_file: Option<PathBuf>,
     /// Secret spec for the PEM certificate chain.
@@ -625,6 +683,7 @@ impl Default for ServerTlsConfig {
     fn default() -> Self {
         Self {
             profile: CryptoProfile::default(),
+            exception: None,
             cert_file: None,
             cert_secret: None,
             key_file: None,
@@ -646,6 +705,7 @@ impl std::fmt::Debug for ServerTlsConfig {
         let set = |spec: &Option<String>| spec.as_ref().map(|_| "<set>");
         f.debug_struct("ServerTlsConfig")
             .field("profile", &self.profile)
+            .field("exception", &self.exception)
             .field("cert_file", &self.cert_file)
             .field("cert_secret", &set(&self.cert_secret))
             .field("key_file", &self.key_file)

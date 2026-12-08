@@ -137,7 +137,7 @@ impl Connector {
                     TlsConnector::from(Arc::clone(&tls.config))
                         .connect(tls.server_name.clone(), tcp)
                         .await
-                        .map_err(|e| classify_handshake(e, tls.settings))?,
+                        .map_err(|e| classify_handshake(e, &tls.settings))?,
                 ),
             };
             Ok(stream)
@@ -154,7 +154,7 @@ impl Connector {
 
 /// A rustls failure (refused certificate, name or key pin, nothing in common)
 /// is a trust error, named on `settings`.
-fn classify_handshake(e: io::Error, settings: crate::tls::ProfileSettings) -> ConnectError {
+fn classify_handshake(e: io::Error, settings: &crate::tls::ProfileSettings) -> ConnectError {
     match crate::tls::describe_failure(&e, settings) {
         Some(reason) => ConnectError::Trust(reason),
         None => ConnectError::Unreachable(e),

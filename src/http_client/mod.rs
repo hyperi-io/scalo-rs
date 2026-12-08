@@ -68,7 +68,7 @@
 //!   retry_non_idempotent: false
 //!   user_agent: "my-app/1.0"
 //!   tls:
-//!     profile: standard
+//!     profile: cnsa2
 //! ```
 
 pub mod config;
@@ -654,14 +654,13 @@ mod tests {
         );
     }
 
-    /// The client's TLS comes from its `tls` section and profile: a TLS
-    /// 1.2-only server is refused on the default standard profile and reached
-    /// once the app default sets allow_tls12, and a `server_name` is refused at
-    /// build.
+    /// The client's TLS comes from its `tls` section: a TLS 1.2-only server
+    /// is refused on the default profile and reached with a `versions: tls12`
+    /// exception, and a `server_name` is refused at build.
     #[tokio::test]
-    async fn the_tls_section_and_profile_reach_the_handshake() {
+    async fn the_tls_section_and_exception_reach_the_handshake() {
         use crate::tls::test_pki::{TestCa, tls12_https_server};
-        use crate::tls::{ClientTlsConfig, CryptoProfile, TrustChoice};
+        use crate::tls::{ClientTlsConfig, TlsException, TrustChoice};
 
         let ca = TestCa::new("http client ca");
         let dir = tempfile::tempdir().unwrap();
@@ -671,11 +670,11 @@ mod tests {
             "https://localhost:{}/",
             tls12_https_server(&ca).await.port()
         );
-        let client = |profile| {
+        let client = |exception| {
             HttpClient::new(HttpClientConfig {
                 max_retries: 0,
                 tls: ClientTlsConfig {
-                    profile,
+                    exception,
                     trust: TrustChoice::Bundle,
                     ca_paths: vec![ca_file.clone()],
                     ..ClientTlsConfig::default()
@@ -685,13 +684,10 @@ mod tests {
             .unwrap()
         };
 
-        let refused = client(CryptoProfile::Standard).get(&url).await;
-        assert!(refused.is_err(), "standard reached a TLS 1.2-only server");
-        crate::tls::TlsProfiles::set_app_default(
-            crate::tls::TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
-        )
-        .unwrap();
-        let reached = client(CryptoProfile::Standard).get(&url).await.unwrap();
+        let refused = client(None).get(&url).await;
+        assert!(refused.is_err(), "cnsa2 reached a TLS 1.2-only server");
+        let tls12 = TlsException::new("old-api", "the server has only TLS 1.2").versions(["tls12"]);
+        let reached = client(Some(tls12)).get(&url).await.unwrap();
         assert_eq!(reached.status(), StatusCode::OK);
 
         let named = HttpClient::new(HttpClientConfig {
@@ -713,16 +709,11 @@ mod tests {
     #[tokio::test]
     async fn an_empty_os_store_builds_and_refuses_https() {
         use crate::tls::test_pki::{TestCa, tls12_https_server};
-        use crate::tls::{ClientTlsConfig, CryptoProfile};
+        use crate::tls::{ClientTlsConfig, TlsException};
 
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.pem");
         std::fs::write(&empty, "").unwrap();
-        // The server below answers TLS 1.2 only.
-        crate::tls::TlsProfiles::set_app_default(
-            crate::tls::TlsProfiles::default().with_tls12(CryptoProfile::Standard, true),
-        )
-        .unwrap();
         let client = temp_env::with_vars(
             [
                 ("SSL_CERT_FILE", Some(empty.as_os_str())),
@@ -731,8 +722,12 @@ mod tests {
             || {
                 HttpClient::new(HttpClientConfig {
                     max_retries: 0,
+                    // The server below answers TLS 1.2 only.
                     tls: ClientTlsConfig {
-                        profile: CryptoProfile::Standard,
+                        exception: Some(
+                            TlsException::new("old-api", "the server has only TLS 1.2")
+                                .versions(["tls12"]),
+                        ),
                         ..ClientTlsConfig::default()
                     },
                     ..HttpClientConfig::default()

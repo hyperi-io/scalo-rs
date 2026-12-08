@@ -30,7 +30,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::NoServerSessionStorage;
 use rustls::{ClientConfig, Connection, RootCertStore, ServerConfig, SupportedCipherSuite};
 
-use scalo::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+use scalo::crypto::{CryptoProfile, KeyShare};
 use scalo::tls::ProfileSettings;
 
 /// A CA root and a `localhost` leaf signed by it, both on `algorithm`.
@@ -280,8 +280,7 @@ fn by_profile(c: &mut Criterion) {
     let cases: Vec<Case> = CryptoProfile::ALL
         .iter()
         .map(|profile| {
-            let settings =
-                ProfileSettings::new(*profile, &TlsProfiles::default(), KeyShare::Profile);
+            let settings = ProfileSettings::new(*profile, KeyShare::Profile);
             let pki = if *profile == CryptoProfile::Cnsa2Strict {
                 &ml_dsa
             } else {

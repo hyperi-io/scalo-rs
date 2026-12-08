@@ -1,123 +1,159 @@
 // Project:   scalo
 // File:      src/tls/profile.rs
-// Purpose:   The rustls versions, suites, groups and signature schemes of each TLS profile
+// Purpose:   A connection's TLS lists, the profile's with its exception's after, as a rustls provider
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Each [`CryptoProfile`] as a rustls provider over aws-lc-rs.
-//!
-//! Suites and groups are named from rustls's constants, never its defaults, so
-//! a rustls release that changes its defaults changes no suite or group. cnsa2
-//! and cnsa2-strict name their signature schemes too. standard verifies
-//! aws-lc-rs's signature set less Ed25519, which a rustls release can change.
+//! A connection's lists are its [`CryptoProfile`]'s with its
+//! [`TlsException`]'s additions after them, rendered to an aws-lc-rs
+//! provider by one function whatever the profile.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use rustls::crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms};
 use rustls::pki_types::SignatureVerificationAlgorithm;
-use rustls::pki_types::alg_id;
 use rustls::{NamedGroup, SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion};
 
-use super::hybrid::SECP384R1MLKEM1024;
-use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+use super::exception::Widening;
+use super::lists::{Lists, profile_lists, provider_signatures};
+use crate::crypto::{CryptoProfile, ExceptionError, KeyShare, TlsException};
 
-/// A profile with its cascade settings applied: what one config is built on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The profile, with a connection's exception when it has one: what one
+/// config is built on.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSettings {
-    /// The profile.
-    pub profile: CryptoProfile,
-    /// Whether TLS 1.2 is offered beside TLS 1.3.
-    pub allow_tls12: bool,
+    profile: CryptoProfile,
     /// The key share a client sends first.
     pub key_share: KeyShare,
+    exception: Option<Arc<Widening>>,
 }
 
 impl ProfileSettings {
-    /// `profile` with its `profiles` settings, sending `key_share` first.
+    /// `profile`, sending `key_share` first.
     #[must_use]
-    pub fn new(profile: CryptoProfile, profiles: &TlsProfiles, key_share: KeyShare) -> Self {
+    pub fn new(profile: CryptoProfile, key_share: KeyShare) -> Self {
         Self {
             profile,
-            allow_tls12: profile.has_tls12() && profiles.options(profile).allow_tls12,
             key_share,
+            exception: None,
         }
+    }
+
+    /// These settings widened by `exception`, each entry after the profile's
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// The exception fails [`TlsException::validate`], is set on a profile
+    /// that takes none, names something the TLS stack doesn't have, names an
+    /// item the profile already has, names a TLS 1.2 suite without enabling
+    /// TLS 1.2, or enables TLS 1.2 with no TLS 1.2 suite.
+    pub fn with_exception(mut self, exception: &TlsException) -> Result<Self, ExceptionError> {
+        let widening = Widening::resolve(self.profile, exception)?;
+        self.exception = Some(Arc::new(widening));
+        Ok(self)
+    }
+
+    /// The profile.
+    #[must_use]
+    pub fn profile(&self) -> CryptoProfile {
+        self.profile
+    }
+
+    /// The exception's name, or `None` on the profile alone.
+    #[must_use]
+    pub fn exception_name(&self) -> Option<&str> {
+        self.exception.as_deref().map(Widening::name)
+    }
+
+    /// The profile's lists with the exception's after them.
+    fn lists(&self) -> Lists {
+        let own = profile_lists(self.profile);
+        match &self.exception {
+            Some(widening) => own.extended(widening.added()),
+            None => own.clone(),
+        }
+    }
+
+    /// Whether TLS 1.2 is offered beside TLS 1.3, which only an exception
+    /// adds.
+    #[must_use]
+    pub fn allow_tls12(&self) -> bool {
+        self.lists().versions.contains(&&rustls::version::TLS12)
     }
 
     /// The protocol versions offered.
     #[must_use]
-    pub fn versions(self) -> &'static [&'static SupportedProtocolVersion] {
-        static TLS13: [&SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
-        static TLS13_AND_12: [&SupportedProtocolVersion; 2] =
-            [&rustls::version::TLS13, &rustls::version::TLS12];
-        if self.allow_tls12 {
-            &TLS13_AND_12
-        } else {
-            &TLS13
-        }
+    pub fn versions(&self) -> Vec<&'static SupportedProtocolVersion> {
+        self.lists().versions
     }
 
     /// The cipher suites offered, most preferred first.
     #[must_use]
-    pub fn cipher_suites(self) -> Vec<SupportedCipherSuite> {
-        let tls12: &[SupportedCipherSuite] = match self.profile {
-            CryptoProfile::Standard => &[
-                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            ],
-            CryptoProfile::Cnsa2 | CryptoProfile::Cnsa2Strict => &[],
-        };
-        let mut suites = vec![cs::TLS13_AES_256_GCM_SHA384];
-        if self.allow_tls12 {
-            suites.extend_from_slice(tls12);
-        }
-        suites
+    pub fn cipher_suites(&self) -> Vec<SupportedCipherSuite> {
+        self.lists().suites
     }
 
-    /// The key-exchange groups offered, the first one shared.
+    /// The key-exchange groups offered, the first one shared. A classical
+    /// key share reorders the profile's own groups, and an exception's stay
+    /// after them.
     #[must_use]
-    pub fn kx_groups(self) -> Vec<&'static dyn SupportedKxGroup> {
-        let mut groups: Vec<&'static dyn SupportedKxGroup> = match self.profile {
-            CryptoProfile::Standard => vec![
-                kx::X25519MLKEM768,
-                kx::SECP256R1MLKEM768,
-                kx::MLKEM1024,
-                kx::SECP384R1,
-                kx::SECP256R1,
-            ],
-            CryptoProfile::Cnsa2 => {
-                vec![kx::MLKEM1024, SECP384R1MLKEM1024, kx::SECP384R1]
-            }
-            CryptoProfile::Cnsa2Strict => vec![kx::MLKEM1024],
-        };
+    pub fn kx_groups(&self) -> Vec<&'static dyn SupportedKxGroup> {
+        let mut groups = profile_lists(self.profile).groups.clone();
         if self.key_share == KeyShare::Classical {
-            // Stable, so each half keeps the profile's order.
+            // Stable, so each half keeps the list's order.
             groups.sort_by_key(|group| is_post_quantum(group.name()));
+        }
+        if let Some(widening) = &self.exception {
+            groups.extend(widening.added().groups.iter().copied());
         }
         groups
     }
 
-    /// The certificate and handshake signatures accepted.
+    /// The certificate and handshake signatures accepted. The profile's own
+    /// schemes are held to the key each names, and an exception's take the
+    /// algorithms aws-lc-rs maps to them on that key's curve or a larger one.
     #[must_use]
-    pub fn signatures(self) -> WebPkiSupportedAlgorithms {
-        match self.profile {
-            CryptoProfile::Standard => STANDARD.supported(),
-            CryptoProfile::Cnsa2 => CNSA2.supported(),
-            CryptoProfile::Cnsa2Strict => CNSA2_STRICT.supported(),
-        }
+    pub fn signatures(&self) -> WebPkiSupportedAlgorithms {
+        let added = self
+            .exception
+            .as_deref()
+            .map_or(&[][..], |widening| widening.added().schemes.as_slice());
+        signature_set(&profile_lists(self.profile).schemes, added)
     }
 
     /// The aws-lc-rs provider holding these settings' suites, groups and
     /// signatures.
     #[must_use]
-    pub fn provider(self) -> Arc<CryptoProvider> {
+    pub fn provider(&self) -> Arc<CryptoProvider> {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.cipher_suites = self.cipher_suites();
         provider.kx_groups = self.kx_groups();
         provider.signature_verification_algorithms = self.signatures();
         Arc::new(provider)
+    }
+
+    /// The exception's additions in OpenSSL 3.5's names, empty with none.
+    ///
+    /// # Errors
+    ///
+    /// A TLS 1.2 suite OpenSSL has no name for.
+    #[cfg(feature = "transport-kafka-config")]
+    pub(crate) fn openssl_additions(&self) -> Result<super::OpenSslAdditions, ExceptionError> {
+        self.exception
+            .as_deref()
+            .map_or_else(|| Ok(super::OpenSslAdditions::default()), Widening::openssl)
+    }
+
+    /// Log the lists the exception gives `connection`, once per process for
+    /// each connection and exception.
+    pub(crate) fn log_exception(&self, connection: Option<&str>) {
+        let Some(widening) = &self.exception else {
+            return;
+        };
+        widening.log_once(self.profile, connection, &self.lists());
     }
 }
 
@@ -145,264 +181,216 @@ pub(crate) fn key_exchange_label(group: Option<NamedGroup>) -> &'static str {
     }
 }
 
-/// One CNSA 2.0 signature scheme and the certificate algorithms it accepts.
-struct Cnsa2Scheme {
-    scheme: SignatureScheme,
-    algorithms: LazyLock<Vec<&'static dyn SignatureVerificationAlgorithm>>,
+type Algorithms = &'static [&'static dyn SignatureVerificationAlgorithm];
+
+/// The size of an ECDSA key's curve, `None` for any other key.
+fn ecdsa_curve_bits(algorithm: &dyn SignatureVerificationAlgorithm) -> Option<u16> {
+    use rustls::pki_types::alg_id;
+
+    let key = algorithm.public_key_alg_id();
+    [
+        (alg_id::ECDSA_P256, 256),
+        (alg_id::ECDSA_P384, 384),
+        (alg_id::ECDSA_P521, 521),
+    ]
+    .into_iter()
+    .find_map(|(id, bits)| (id == key).then_some(bits))
 }
 
-/// The aws-lc-rs algorithms with `key` and `signature` identifiers.
-fn algorithms(
-    key: rustls::pki_types::AlgorithmIdentifier,
-    signature: rustls::pki_types::AlgorithmIdentifier,
-) -> Vec<&'static dyn SignatureVerificationAlgorithm> {
-    aws_lc_rs_signatures()
-        .all
+/// `algorithms` without an ECDSA key on a smaller curve than the first one's,
+/// the key the scheme names.
+fn no_smaller_curve(algorithms: Algorithms) -> Algorithms {
+    let Some(named) = algorithms.first().and_then(|a| ecdsa_curve_bits(*a)) else {
+        return algorithms;
+    };
+    let kept: Vec<_> = algorithms
         .iter()
         .copied()
-        .filter(|alg| alg.public_key_alg_id() == key && alg.signature_alg_id() == signature)
-        .collect()
-}
-
-/// ECDSA P-384 with SHA-384, and ML-DSA-87 last, so `cnsa2-strict` takes the
-/// tail.
-static CNSA2_SCHEMES: [Cnsa2Scheme; 2] = [
-    Cnsa2Scheme {
-        scheme: SignatureScheme::ECDSA_NISTP384_SHA384,
-        algorithms: LazyLock::new(|| algorithms(alg_id::ECDSA_P384, alg_id::ECDSA_SHA384)),
-    },
-    Cnsa2Scheme {
-        scheme: SignatureScheme::ML_DSA_87,
-        algorithms: LazyLock::new(|| algorithms(alg_id::ML_DSA_87, alg_id::ML_DSA_87)),
-    },
-];
-
-type SchemeAlgorithms = (
-    SignatureScheme,
-    &'static [&'static dyn SignatureVerificationAlgorithm],
-);
-
-/// A profile's signature set, in rustls's form.
-struct SchemeSet {
-    all: LazyLock<Vec<&'static dyn SignatureVerificationAlgorithm>>,
-    mapping: LazyLock<Vec<SchemeAlgorithms>>,
-}
-
-impl SchemeSet {
-    fn supported(&'static self) -> WebPkiSupportedAlgorithms {
-        WebPkiSupportedAlgorithms {
-            all: self.all.as_slice(),
-            mapping: self.mapping.as_slice(),
-        }
+        .filter(|a| ecdsa_curve_bits(*a).is_none_or(|bits| bits >= named))
+        .collect();
+    if kept.len() == algorithms.len() {
+        algorithms
+    } else {
+        Box::leak(kept.into_boxed_slice())
     }
 }
 
-fn all_of(schemes: &'static [Cnsa2Scheme]) -> Vec<&'static dyn SignatureVerificationAlgorithm> {
-    schemes
-        .iter()
-        .flat_map(|scheme| scheme.algorithms.iter().copied())
-        .collect()
-}
+/// The signature set with `held` schemes on the first algorithm aws-lc-rs
+/// maps each to, the one whose key the scheme names, and `open` schemes on
+/// each of theirs whose ECDSA curve is no smaller than that key's. rustls
+/// takes `'static` slices, so each distinct set is built once and kept, which
+/// the profiles and configured exceptions bound.
+fn signature_set(held: &[SignatureScheme], open: &[SignatureScheme]) -> WebPkiSupportedAlgorithms {
+    type Key = (Vec<SignatureScheme>, Vec<SignatureScheme>);
+    static SETS: LazyLock<Mutex<Vec<(Key, WebPkiSupportedAlgorithms)>>> =
+        LazyLock::new(Mutex::default);
 
-fn mapping_of(schemes: &'static [Cnsa2Scheme]) -> Vec<SchemeAlgorithms> {
-    schemes
-        .iter()
-        .map(|scheme| (scheme.scheme, scheme.algorithms.as_slice()))
-        .collect()
-}
-
-/// aws-lc-rs's verification set, which rustls can change.
-fn aws_lc_rs_signatures() -> WebPkiSupportedAlgorithms {
-    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
-}
-
-/// aws-lc-rs's set less every Ed25519 algorithm.
-static STANDARD: SchemeSet = SchemeSet {
-    all: LazyLock::new(|| {
-        aws_lc_rs_signatures()
-            .all
-            .iter()
-            .copied()
-            .filter(|alg| alg.public_key_alg_id() != alg_id::ED25519)
-            .collect()
-    }),
-    mapping: LazyLock::new(|| {
-        aws_lc_rs_signatures()
+    let key: Key = (held.to_vec(), open.to_vec());
+    let mut sets = SETS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, set)) = sets.iter().find(|(k, _)| *k == key) {
+        return *set;
+    }
+    let provider = provider_signatures();
+    let mapped = |scheme: &SignatureScheme| -> Algorithms {
+        provider
             .mapping
             .iter()
-            .copied()
-            .filter(|(scheme, _)| *scheme != SignatureScheme::ED25519)
-            .collect()
-    }),
-};
-
-static CNSA2: SchemeSet = SchemeSet {
-    all: LazyLock::new(|| all_of(&CNSA2_SCHEMES)),
-    mapping: LazyLock::new(|| mapping_of(&CNSA2_SCHEMES)),
-};
-
-static CNSA2_STRICT: SchemeSet = SchemeSet {
-    all: LazyLock::new(|| all_of(&CNSA2_SCHEMES[1..])),
-    mapping: LazyLock::new(|| mapping_of(&CNSA2_SCHEMES[1..])),
-};
+            .find(|(s, _)| s == scheme)
+            .map_or(&[], |(_, algorithms)| *algorithms)
+    };
+    let mapping: Vec<(SignatureScheme, Algorithms)> = held
+        .iter()
+        .map(|scheme| (*scheme, mapped(scheme).get(..1).unwrap_or_default()))
+        .chain(
+            open.iter()
+                .map(|scheme| (*scheme, no_smaller_curve(mapped(scheme)))),
+        )
+        .collect();
+    let mut all: Vec<&'static dyn SignatureVerificationAlgorithm> = Vec::new();
+    let id = |a: &dyn SignatureVerificationAlgorithm| (a.public_key_alg_id(), a.signature_alg_id());
+    for algorithm in mapping.iter().flat_map(|(_, algorithms)| algorithms.iter()) {
+        if !all.iter().any(|a| id(*a) == id(*algorithm)) {
+            all.push(*algorithm);
+        }
+    }
+    let set = WebPkiSupportedAlgorithms {
+        all: Box::leak(all.into_boxed_slice()),
+        mapping: Box::leak(mapping.into_boxed_slice()),
+    };
+    sets.push((key, set));
+    set
+}
 
 #[cfg(test)]
 mod tests {
+    use rustls::pki_types::alg_id;
+
     use super::*;
 
-    fn profile_settings(
-        profile: CryptoProfile,
-        allow_tls12: bool,
-        key_share: KeyShare,
-    ) -> ProfileSettings {
-        ProfileSettings::new(
-            profile,
-            &TlsProfiles::default().with_tls12(CryptoProfile::Standard, allow_tls12),
-            key_share,
-        )
-    }
-
-    /// Each profile offers its own suites, groups and schemes, in order, and
-    /// a classical key share moves the classical groups first.
+    /// Each profile offers its own suites, groups and schemes, in order, a
+    /// classical key share moves the classical groups first, and the
+    /// profile's schemes take only the key each names.
     #[test]
     fn each_profile_offers_its_own_lists() {
         use rustls::CipherSuite as C;
         use rustls::NamedGroup as G;
 
-        let names = |p: ProfileSettings| {
-            let suites: Vec<C> = p.cipher_suites().iter().map(|s| s.suite()).collect();
-            let groups: Vec<G> = p.kx_groups().iter().map(|g| g.name()).collect();
-            (suites, groups)
-        };
+        let hybrid = super::super::hybrid::name();
         let aes256 = vec![C::TLS13_AES_256_GCM_SHA384];
-        let standard_groups = vec![
-            G::X25519MLKEM768,
-            G::secp256r1MLKEM768,
-            G::MLKEM1024,
-            G::secp384r1,
-            G::secp256r1,
-        ];
-        let cases: Vec<(&str, ProfileSettings, Vec<C>, Vec<G>)> = vec![
-            (
-                "standard",
-                profile_settings(CryptoProfile::Standard, false, KeyShare::Profile),
-                aes256.clone(),
-                standard_groups.clone(),
-            ),
-            (
-                "standard with allow_tls12",
-                profile_settings(CryptoProfile::Standard, true, KeyShare::Profile),
-                vec![
-                    C::TLS13_AES_256_GCM_SHA384,
-                    C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                    C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                ],
-                standard_groups,
-            ),
-            (
-                "standard, classical share first",
-                profile_settings(CryptoProfile::Standard, false, KeyShare::Classical),
-                aes256.clone(),
-                vec![
-                    G::secp384r1,
-                    G::secp256r1,
-                    G::X25519MLKEM768,
-                    G::secp256r1MLKEM768,
-                    G::MLKEM1024,
-                ],
-            ),
+        // (case, settings, suites, groups, certificate key and signature algorithms)
+        let cases = [
             (
                 "cnsa2",
-                profile_settings(CryptoProfile::Cnsa2, false, KeyShare::Profile),
+                ProfileSettings::new(CryptoProfile::Cnsa2, KeyShare::Profile),
                 aes256.clone(),
-                vec![G::MLKEM1024, super::super::hybrid::name(), G::secp384r1],
+                vec![G::MLKEM1024, hybrid, G::secp384r1],
+                vec![
+                    (alg_id::ECDSA_P384, alg_id::ECDSA_SHA384),
+                    (alg_id::ML_DSA_87, alg_id::ML_DSA_87),
+                ],
             ),
             (
                 "cnsa2, classical share first",
-                profile_settings(CryptoProfile::Cnsa2, false, KeyShare::Classical),
+                ProfileSettings::new(CryptoProfile::Cnsa2, KeyShare::Classical),
                 aes256.clone(),
-                vec![G::secp384r1, G::MLKEM1024, super::super::hybrid::name()],
+                vec![G::secp384r1, G::MLKEM1024, hybrid],
+                vec![
+                    (alg_id::ECDSA_P384, alg_id::ECDSA_SHA384),
+                    (alg_id::ML_DSA_87, alg_id::ML_DSA_87),
+                ],
             ),
             (
                 "cnsa2-strict",
-                profile_settings(CryptoProfile::Cnsa2Strict, false, KeyShare::Profile),
-                aes256.clone(),
-                vec![G::MLKEM1024],
-            ),
-            (
-                "cnsa2-strict, classical share first, which it has none of",
-                profile_settings(CryptoProfile::Cnsa2Strict, false, KeyShare::Classical),
+                ProfileSettings::new(CryptoProfile::Cnsa2Strict, KeyShare::Classical),
                 aes256,
                 vec![G::MLKEM1024],
+                vec![(alg_id::ML_DSA_87, alg_id::ML_DSA_87)],
             ),
         ];
-        for (name, p, suites, groups) in cases {
-            assert_eq!(names(p), (suites, groups), "{name}");
-        }
-
-        let schemes = |profile| {
-            let signatures = profile_settings(profile, false, KeyShare::Profile).signatures();
-            let mapped: Vec<SignatureScheme> = signatures
-                .mapping
-                .iter()
-                .map(|(scheme, _)| *scheme)
-                .collect();
-            (mapped, signatures.all.len())
-        };
-        assert_eq!(
-            schemes(CryptoProfile::Cnsa2),
-            (
-                vec![
-                    SignatureScheme::ECDSA_NISTP384_SHA384,
-                    SignatureScheme::ML_DSA_87
-                ],
-                2
-            ),
-            "cnsa2 verifies ECDSA P-384 with SHA-384 and ML-DSA-87 certificates only"
-        );
-        assert_eq!(
-            schemes(CryptoProfile::Cnsa2Strict),
-            (vec![SignatureScheme::ML_DSA_87], 1),
-            "cnsa2-strict verifies ML-DSA-87 certificates only"
-        );
-        let aws_lc_rs = aws_lc_rs_signatures();
-        let standard = profile_settings(CryptoProfile::Standard, false, KeyShare::Profile);
-        let (mapped, all) = schemes(CryptoProfile::Standard);
-        let wanted: Vec<SignatureScheme> = aws_lc_rs
-            .mapping
-            .iter()
-            .map(|(scheme, _)| *scheme)
-            .filter(|scheme| *scheme != SignatureScheme::ED25519)
-            .collect();
-        assert_eq!(mapped, wanted, "standard is aws-lc-rs's set less Ed25519");
-        assert_eq!(
-            all,
-            aws_lc_rs.all.len() - 1,
-            "one Ed25519 algorithm dropped"
-        );
-        assert!(
-            standard
+        for (case, p, suites, groups, algorithms) in cases {
+            let got_suites: Vec<C> = p.cipher_suites().iter().map(|s| s.suite()).collect();
+            let got_groups: Vec<G> = p.kx_groups().iter().map(|g| g.name()).collect();
+            assert_eq!((got_suites, got_groups), (suites, groups), "{case}");
+            assert!(!p.allow_tls12(), "{case}");
+            assert_eq!(p.versions(), [&rustls::version::TLS13], "{case}");
+            assert_eq!(p.exception_name(), None, "{case}");
+            let got: Vec<_> = p
                 .signatures()
                 .all
                 .iter()
-                .all(|alg| alg.public_key_alg_id() != alg_id::ED25519)
-        );
-        assert!(
-            mapped.contains(&SignatureScheme::RSA_PKCS1_SHA256),
-            "standard verifies RSA chains, such as AD CS RSA-2048"
-        );
+                .map(|a| (a.public_key_alg_id(), a.signature_alg_id()))
+                .collect();
+            assert_eq!(got, algorithms, "{case}");
+        }
     }
 
-    /// cnsa2 and cnsa2-strict never offer TLS 1.2, whatever the settings say.
+    /// An exception's ECDSA scheme verifies on the curve it names or a larger
+    /// one, never a smaller one, an RSA scheme keeps every key aws-lc-rs maps
+    /// to it, and an exception's groups stay after the profile's whatever
+    /// the key share.
     #[test]
-    fn cnsa2_has_no_tls12() {
-        let profiles = TlsProfiles::default()
-            .with_tls12(CryptoProfile::Cnsa2, true)
-            .with_tls12(CryptoProfile::Cnsa2Strict, true);
-        for profile in [CryptoProfile::Cnsa2, CryptoProfile::Cnsa2Strict] {
-            let p = ProfileSettings::new(profile, &profiles, KeyShare::Profile);
-            assert!(!p.allow_tls12, "{profile}");
-            assert_eq!(p.versions(), [&rustls::version::TLS13], "{profile}");
+    fn an_exception_keeps_its_curve_and_its_place() {
+        use rustls::NamedGroup as G;
+        use rustls::SignatureScheme as S;
+
+        let widened = |exception: &TlsException, share| {
+            ProfileSettings::new(CryptoProfile::Cnsa2, share)
+                .with_exception(exception)
+                .unwrap()
+        };
+        let keys = |set: WebPkiSupportedAlgorithms, scheme: S| -> Vec<_> {
+            set.mapping
+                .iter()
+                .find(|(s, _)| *s == scheme)
+                .map_or_default(|(_, algorithms)| {
+                    algorithms.iter().map(|a| a.public_key_alg_id()).collect()
+                })
+        };
+        // (scheme named, the certificate keys its signatures verify on)
+        let cases = [
+            (
+                "ecdsa_secp521r1_sha512",
+                S::ECDSA_NISTP521_SHA512,
+                vec![alg_id::ECDSA_P521],
+            ),
+            (
+                "ecdsa_secp256r1_sha256",
+                S::ECDSA_NISTP256_SHA256,
+                vec![alg_id::ECDSA_P256, alg_id::ECDSA_P384, alg_id::ECDSA_P521],
+            ),
+            (
+                "rsa_pkcs1_sha256",
+                S::RSA_PKCS1_SHA256,
+                keys(provider_signatures(), S::RSA_PKCS1_SHA256),
+            ),
+        ];
+        for (name, scheme, want) in cases {
+            let exception = TlsException::new("edge", "a reason").signatures([name]);
+            let got = keys(widened(&exception, KeyShare::Profile).signatures(), scheme);
+            assert!(!got.is_empty(), "{name}");
+            assert_eq!(got, want, "{name}");
+        }
+
+        let hybrid = super::super::hybrid::name();
+        let x25519 = TlsException::new("edge", "a reason").groups(["x25519"]);
+        // (key share, the groups offered in order)
+        let cases = [
+            (
+                KeyShare::Profile,
+                vec![G::MLKEM1024, hybrid, G::secp384r1, G::X25519],
+            ),
+            (
+                KeyShare::Classical,
+                vec![G::secp384r1, G::MLKEM1024, hybrid, G::X25519],
+            ),
+        ];
+        for (share, want) in cases {
+            let got: Vec<G> = widened(&x25519, share)
+                .kx_groups()
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(got, want, "{share:?}");
         }
     }
 

@@ -91,7 +91,7 @@ With the `tls` feature the server terminates TLS itself. Its `tls` section is th
 http_server:
   bind_address: 0.0.0.0:8443
   tls:
-    profile: standard
+    profile: cnsa2
     cert_file: /etc/tls/tls.crt
     key_file: /etc/tls/tls.key
 ```

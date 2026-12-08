@@ -18,8 +18,8 @@
 //! through `vaultrs` and AWS Secrets Manager through the AWS SDK.
 //!
 //! Versions, suites, groups and signatures come from the section's
-//! [`CryptoProfile`], with its settings from the `tls.profiles` cascade
-//! section: see [`crate::crypto`].
+//! [`CryptoProfile`], widened by the section's [`TlsException`] where it has
+//! one: see [`crate::crypto`].
 //!
 //! ## Client trust and identity
 //!
@@ -65,8 +65,10 @@ use rustls::crypto::CryptoProvider;
 use rustls::{NamedGroup, ProtocolVersion};
 
 mod client;
+mod exception;
 mod failure;
 pub(crate) mod hybrid;
+mod lists;
 #[cfg(test)]
 mod matrix_tests;
 #[cfg(all(test, unix, feature = "transport-kafka-test-support"))]
@@ -80,10 +82,15 @@ pub(crate) mod test_pki;
 pub use client::{ClientIdentity, ClientTls, build_client_tls};
 #[cfg(feature = "http")]
 pub(crate) use client::{NoRoots, build_client_tls_with};
+#[cfg(feature = "transport-kafka-config")]
+pub(crate) use exception::OpenSslAdditions;
+pub use exception::names_report;
 pub use profile::{ProfileSettings, is_post_quantum};
 pub use server::{CertResolver, HandshakeError, Reloaded, ServerTls, ServerTlsOptions};
 
-pub use crate::crypto::{CryptoProfile, KeyShare, OpenSslLists, TlsProfiles};
+pub use crate::crypto::{
+    CryptoProfile, ExceptionAxis, ExceptionError, KeyShare, OpenSslLists, TlsException,
+};
 pub use crate::tls_config::{
     ClientAuth, ClientIdentityPem, ClientTlsConfig, InvalidPin, ServerTlsConfig, SpkiPin,
     TlsFailure, TrustChoice, Whose,
@@ -120,6 +127,10 @@ pub enum TlsError {
     /// The `tls.profiles` cascade section does not parse or is refused.
     #[error("{0}")]
     Profiles(String),
+
+    /// The connection's TLS exception is refused.
+    #[error(transparent)]
+    Exception(#[from] ExceptionError),
 
     /// A server certificate or key has no source configured.
     #[error("TLS: set `{file}` or `{secret}`")]
@@ -253,7 +264,7 @@ pub(crate) fn rustls_error<'a>(
 ))]
 pub(crate) fn describe_failure(
     error: &(dyn std::error::Error + 'static),
-    settings: ProfileSettings,
+    settings: &ProfileSettings,
 ) -> Option<String> {
     let tls = rustls_error(error)?;
     Some(
@@ -267,7 +278,7 @@ pub(crate) fn describe_failure(
 /// or TLS 1.2. For a caller holding a rustls connection
 /// (`negotiated_key_exchange_group()` and `protocol_version()`).
 pub fn warn_if_downgraded(
-    settings: ProfileSettings,
+    settings: &ProfileSettings,
     negotiated_version: Option<ProtocolVersion>,
     negotiated_group: Option<NamedGroup>,
     peer: &str,
@@ -279,7 +290,7 @@ pub fn warn_if_downgraded(
     if leads_post_quantum && negotiated_group.is_some_and(|g| !is_post_quantum(g)) {
         tracing::warn!(
             peer,
-            profile = settings.profile.as_str(),
+            profile = settings.profile().as_str(),
             group = ?negotiated_group,
             "TLS negotiated a classical key exchange: the peer offers no post-quantum group"
         );
@@ -287,7 +298,10 @@ pub fn warn_if_downgraded(
     if negotiated_version == Some(ProtocolVersion::TLSv1_2) {
         tracing::warn!(
             peer,
-            profile = settings.profile.as_str(),
+            profile = settings.profile().as_str(),
+            exception = settings
+                .exception_name()
+                .unwrap_or(crate::crypto::NO_EXCEPTION),
             "TLS negotiated 1.2, below the preferred 1.3"
         );
     }

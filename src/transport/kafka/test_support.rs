@@ -260,28 +260,37 @@ const CLUSTER_ID: &str = "MkU3OEVBNTcwNTJENDM2Qk";
 /// Certificates for the broker and its clients.
 ///
 /// `ca.crt` signs `server` (valid for `localhost` and `127.0.0.1`) and `client`.
-/// `rogue-ca.crt` is an unrelated CA that signs `rogue-client`.
+/// `rogue-ca.crt` is an unrelated CA that signs `rogue-client`. `rsa-ca.crt`
+/// signs `server-rsa` with RSA-2048 and SHA-256, the chain a public CA issues.
 const PKI_SCRIPT: &str = r#"set -e
 mkdir /pki && cd /pki
-key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"; }
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$1"; }
 ca() {
   key "$1.key"
-  openssl req -x509 -new -key "$1.key" -subj "/CN=$1" -days 2 \
+  openssl req -x509 -new -sha384 -key "$1.key" -subj "/CN=$1" -days 2 \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$1.crt"
 }
 leaf() {
   key "$1.key"
   openssl req -new -key "$1.key" -subj "/CN=$1" -out "$1.csr"
   printf '%s\n' "basicConstraints=CA:FALSE" "$3" > "$1.ext"
-  openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.crt"
+  openssl x509 -req -sha384 -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.crt"
 }
 ca ca
 ca rogue-ca
 leaf server ca "subjectAltName=DNS:localhost,IP:127.0.0.1
 extendedKeyUsage=serverAuth"
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out rsa-ca.key
+openssl req -x509 -new -sha256 -key rsa-ca.key -subj "/CN=rsa-ca" -days 2 \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out rsa-ca.crt
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out server-rsa.key
+openssl req -new -key server-rsa.key -subj "/CN=server-rsa" -out server-rsa.csr
+printf '%s\n' "basicConstraints=CA:FALSE" "subjectAltName=DNS:localhost,IP:127.0.0.1" "extendedKeyUsage=serverAuth" > server-rsa.ext
+openssl x509 -req -sha256 -in server-rsa.csr -CA rsa-ca.crt -CAkey rsa-ca.key -CAcreateserial -days 2 -extfile server-rsa.ext -out server-rsa.crt
 leaf client ca "extendedKeyUsage=clientAuth"
 leaf rogue-client rogue-ca "extendedKeyUsage=clientAuth"
 cat server.key server.crt > server.pem
+cat server-rsa.key server-rsa.crt > server-rsa.pem
 rm -f *.csr *.ext *.srl
 chmod 644 *
 tar -cf - .
@@ -436,6 +445,10 @@ pub struct TlsBroker {
     pub tls12_only: String,
     /// `SSL_TLS13` listener: TLS 1.3 only, no client certificate.
     pub tls13_only: String,
+    /// `SSL_RSA13` listener: TLS 1.3 only on `server-rsa`, with
+    /// TLS_AES_128_GCM_SHA256 and TLS_AES_256_GCM_SHA384, no client
+    /// certificate.
+    pub rsa_tls13: String,
     scratch: tempfile::TempDir,
 }
 
@@ -447,6 +460,7 @@ struct Ports {
     mtls: u16,
     tls12: u16,
     tls13: u16,
+    rsa13: u16,
 }
 
 fn server_properties(ports: &Ports) -> String {
@@ -457,6 +471,7 @@ fn server_properties(ports: &Ports) -> String {
         mtls,
         tls12,
         tls13,
+        rsa13,
     } = ports;
     format!(
         "process.roles=broker,controller\n\
@@ -465,12 +480,13 @@ fn server_properties(ports: &Ports) -> String {
          controller.listener.names=CONTROLLER\n\
          listeners=CONTROLLER://127.0.0.1:{controller},SSL://127.0.0.1:{tls},\
          SASL_SSL://127.0.0.1:{sasl_ssl},SSL_MTLS://127.0.0.1:{mtls},\
-         SSL_TLS12://127.0.0.1:{tls12},SSL_TLS13://127.0.0.1:{tls13}\n\
+         SSL_TLS12://127.0.0.1:{tls12},SSL_TLS13://127.0.0.1:{tls13},\
+         SSL_RSA13://127.0.0.1:{rsa13}\n\
          advertised.listeners=SSL://127.0.0.1:{tls},SASL_SSL://127.0.0.1:{sasl_ssl},\
          SSL_MTLS://127.0.0.1:{mtls},SSL_TLS12://127.0.0.1:{tls12},\
-         SSL_TLS13://127.0.0.1:{tls13}\n\
+         SSL_TLS13://127.0.0.1:{tls13},SSL_RSA13://127.0.0.1:{rsa13}\n\
          listener.security.protocol.map=CONTROLLER:PLAINTEXT,SSL:SSL,SASL_SSL:SASL_SSL,\
-         SSL_MTLS:SSL,SSL_TLS12:SSL,SSL_TLS13:SSL\n\
+         SSL_MTLS:SSL,SSL_TLS12:SSL,SSL_TLS13:SSL,SSL_RSA13:SSL\n\
          inter.broker.listener.name=SSL\n\
          ssl.keystore.type=PEM\n\
          ssl.keystore.location={BROKER_DIR}/server.pem\n\
@@ -482,6 +498,10 @@ fn server_properties(ports: &Ports) -> String {
          listener.name.ssl_tls12.ssl.enabled.protocols=TLSv1.2\n\
          listener.name.ssl_tls13.ssl.protocol=TLSv1.3\n\
          listener.name.ssl_tls13.ssl.enabled.protocols=TLSv1.3\n\
+         listener.name.ssl_rsa13.ssl.keystore.location={BROKER_DIR}/server-rsa.pem\n\
+         listener.name.ssl_rsa13.ssl.protocol=TLSv1.3\n\
+         listener.name.ssl_rsa13.ssl.enabled.protocols=TLSv1.3\n\
+         listener.name.ssl_rsa13.ssl.cipher.suites=TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384\n\
          sasl.enabled.mechanisms=SCRAM-SHA-512\n\
          listener.name.sasl_ssl.scram-sha-512.sasl.jaas.config=\
          org.apache.kafka.common.security.scram.ScramLoginModule required;\n\
@@ -528,10 +548,11 @@ impl TlsBroker {
             mtls: free_port(),
             tls12: free_port(),
             tls13: free_port(),
+            rsa13: free_port(),
         };
 
         let scratch = tempfile::tempdir().map_err(|e| format!("temp dir: {e}"))?;
-        for name in ["ca.crt", "server.pem"] {
+        for name in ["ca.crt", "server.pem", "server-rsa.pem"] {
             tokio::fs::copy(pki.dir().join(name), scratch.path().join(name))
                 .await
                 .map_err(|e| format!("stage {name}: {e}"))?;
@@ -588,6 +609,7 @@ impl TlsBroker {
             mtls: format!("127.0.0.1:{}", ports.mtls),
             tls12_only: format!("127.0.0.1:{}", ports.tls12),
             tls13_only: format!("127.0.0.1:{}", ports.tls13),
+            rsa_tls13: format!("127.0.0.1:{}", ports.rsa13),
             scratch,
         };
 

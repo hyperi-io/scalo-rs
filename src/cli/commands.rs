@@ -78,6 +78,20 @@ pub enum StandardCommand {
     /// service's Prometheus `/metrics` endpoint.
     #[cfg(feature = "top")]
     Top(TopArgs),
+
+    /// TLS profiles and the names a TLS exception takes.
+    #[cfg(feature = "tls")]
+    #[command(subcommand)]
+    Tls(TlsCommand),
+}
+
+/// The `tls` subcommands.
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum TlsCommand {
+    /// Print each profile's lists, every name each exception axis takes, and
+    /// what each preset adds, then exit.
+    Names,
 }
 
 /// Arguments for the `generate-artefacts` subcommand.

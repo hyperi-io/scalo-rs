@@ -132,9 +132,15 @@ impl SyslogReceiver {
         let ip_filter = Arc::new(IpFilter::new(&config.ip_filter)?);
         let tls = match &config.tls {
             Some(tls) => Some(
-                ServerTls::load(tls)
-                    .await
-                    .map_err(|e| TransportError::Config(format!("syslog listen: TLS: {e}")))?,
+                ServerTls::load_with(
+                    tls,
+                    crate::tls::ServerTlsOptions {
+                        connection: addresses.tls.map(|a| format!("syslog listener {a}")),
+                        ..crate::tls::ServerTlsOptions::default()
+                    },
+                )
+                .await
+                .map_err(|e| TransportError::Config(format!("syslog listen: TLS: {e}")))?,
             ),
             None => None,
         };

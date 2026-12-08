@@ -319,7 +319,10 @@ async fn load_listen_tls(config: &GrpcConfig) -> TransportResult<Option<crate::t
     };
     let options = crate::tls::ServerTlsOptions {
         alpn_protocols: vec![b"h2".to_vec()],
-        profiles: None,
+        connection: config
+            .listen
+            .as_ref()
+            .map(|listen| format!("grpc listener {listen}")),
     };
     crate::tls::ServerTls::load_with(section, options)
         .await
@@ -1157,7 +1160,7 @@ fn redelivery_reason(status: &tonic::Status) -> Option<&'static str> {
 fn failed_rpc_result(
     status: &tonic::Status,
     refusals: &Refusals,
-    settings: Option<crate::tls::ProfileSettings>,
+    settings: Option<&crate::tls::ProfileSettings>,
 ) -> SendResult {
     if let Some(refused) = crate::transport::proxy::refusal(status) {
         return refusals.hold(refused, "grpc");
@@ -1261,7 +1264,7 @@ impl TransportSender for GrpcTransport {
                 self.max_message_size,
                 status.message(),
             ),
-            Err(status) => failed_rpc_result(&status, refusals, *settings),
+            Err(status) => failed_rpc_result(&status, refusals, settings.as_ref()),
         };
 
         #[cfg(feature = "metrics")]
@@ -1645,7 +1648,7 @@ impl Wire {
             }
             Err(status) => {
                 code = Some(status.code());
-                failed_rpc_result(&status, &self.refusals, self.settings)
+                failed_rpc_result(&status, &self.refusals, self.settings.as_ref())
             }
         };
 
@@ -2922,7 +2925,7 @@ mod tests {
 
         let (server, _) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
         let ca = TestCa::new("grpc handshake ca");
-        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[b"h2"]).await;
+        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Cnsa2, &[b"h2"]).await;
         let front = Front::start(tls, server.local_addr().unwrap()).await;
         let ca_file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(ca_file.path(), ca.pem()).unwrap();

@@ -16,18 +16,14 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tempfile::TempDir;
 
 use super::{ClientTls, TrustChoice, build_client_tls, read_certs};
-use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+use crate::crypto::{CryptoProfile, KeyShare};
 use crate::tls::TlsError;
 use crate::tls::profile::ProfileSettings;
 use crate::tls::test_pki::{Leaf, TestCa, pump};
 
-/// The standard profile on the default settings.
-fn standard() -> ProfileSettings {
-    ProfileSettings::new(
-        CryptoProfile::Standard,
-        &TlsProfiles::default(),
-        KeyShare::Profile,
-    )
+/// The default profile with no exception.
+fn default_profile() -> ProfileSettings {
+    ProfileSettings::new(CryptoProfile::DEFAULT, KeyShare::Profile)
 }
 
 /// What building a client and running its handshake came to.
@@ -92,8 +88,8 @@ impl Pki {
 /// A server presenting `leaf`, asking for a client certificate from
 /// `client_ca` when one is given.
 fn server_config(leaf: &Leaf, client_ca: Option<&TestCa>) -> Arc<ServerConfig> {
-    let builder = ServerConfig::builder_with_provider(standard().provider())
-        .with_protocol_versions(standard().versions())
+    let builder = ServerConfig::builder_with_provider(default_profile().provider())
+        .with_protocol_versions(&default_profile().versions())
         .unwrap();
     let builder = match client_ca {
         Some(ca) => {
@@ -101,10 +97,12 @@ fn server_config(leaf: &Leaf, client_ca: Option<&TestCa>) -> Arc<ServerConfig> {
             roots
                 .add(CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap())
                 .unwrap();
-            let verifier =
-                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), standard().provider())
-                    .build()
-                    .unwrap();
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                default_profile().provider(),
+            )
+            .build()
+            .unwrap();
             builder.with_client_cert_verifier(verifier)
         }
         None => builder.with_no_client_auth(),
@@ -119,11 +117,9 @@ fn server_config(leaf: &Leaf, client_ca: Option<&TestCa>) -> Arc<ServerConfig> {
     )
 }
 
-/// Build a client from `tls`, on the default profile settings, and run its
-/// handshake against `server`.
+/// Build a client from `tls` and run its handshake against `server`.
 fn connect(tls: &ClientTls, server: Arc<ServerConfig>) -> Outcome {
-    let tls = tls.clone().with_profiles(TlsProfiles::default());
-    let config = match build_client_tls(&tls) {
+    let config = match build_client_tls(tls) {
         Ok(config) => config,
         Err(TlsError::EmptyTrustStore) => return Outcome::Refused,
         Err(e) => return Outcome::BuildFails(e.to_string()),
@@ -339,8 +335,7 @@ fn the_profile_applies_under_every_trust_choice() {
     ] {
         let tls = ClientTls::new(trust)
             .with_ca(pki.path("ca_a.pem"))
-            .with_profile(CryptoProfile::Cnsa2)
-            .with_profiles(TlsProfiles::default());
+            .with_profile(CryptoProfile::Cnsa2);
         let config = build_client_tls(&tls).unwrap();
         let mut client =
             ClientConnection::new(config, ServerName::try_from("localhost").unwrap()).unwrap();
@@ -472,7 +467,7 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
             ("SSL_CERT_DIR", None),
         ],
         || {
-            let tls = ClientTls::new(TrustChoice::Native).with_profiles(TlsProfiles::default());
+            let tls = ClientTls::new(TrustChoice::Native);
             assert!(matches!(
                 build_client_tls(&tls),
                 Err(TlsError::EmptyTrustStore)
@@ -490,4 +485,25 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
             );
         },
     );
+}
+
+/// A connection named by a URL keeps its host and port and drops the
+/// scheme, credentials and path, so none of them reach the log.
+#[test]
+fn a_connection_name_drops_credentials_and_path() {
+    // (name given, name kept)
+    let cases = [
+        (
+            "https://user:secret@api.example:8443/v1?token=x",
+            "api.example:8443",
+        ),
+        ("https://collector:4318/v1/logs", "collector:4318"),
+        ("https://gateway.example#frag", "gateway.example"),
+        ("https://[::1]:443/", "[::1]:443"),
+        ("grpc listener 0.0.0.0:6000", "grpc listener 0.0.0.0:6000"),
+    ];
+    for (name, want) in cases {
+        let tls = ClientTls::default().with_connection(name);
+        assert_eq!(tls.connection.as_deref(), Some(want), "{name}");
+    }
 }

@@ -9,9 +9,9 @@
 //! The verifier every client config ends in: the trust choice's verifier,
 //! then the key pins once the chain verifies.
 //!
-//! rustls calls `verify_tls12_signature` only in a TLS 1.2 handshake, so the
-//! wrapper is also where a client sees one, whatever library drives the
-//! connection.
+//! rustls calls `verify_tls12_signature` and `verify_tls13_signature` once a
+//! full handshake and never on resumption, so the wrapper is also where a
+//! client counts its handshakes, whatever library drives the connection.
 
 use std::sync::Arc;
 
@@ -32,17 +32,32 @@ fn pin_of(cert: &CertificateDer<'_>) -> Result<SpkiPin, rustls::Error> {
 }
 
 /// `inner` with the server's key checked against `pins` once `inner` accepts
-/// its chain, and each TLS 1.2 handshake on `profile` warned and counted.
+/// its chain, each full handshake counted under `exception`, and each TLS 1.2
+/// one on `profile` warned and counted.
 pub(super) fn checked(
     inner: Arc<dyn ServerCertVerifier>,
     pins: &[SpkiPin],
     profile: CryptoProfile,
+    exception: Option<&str>,
 ) -> Arc<dyn ServerCertVerifier> {
     Arc::new(CheckedVerifier {
         inner,
         pins: pins.to_vec(),
         profile,
+        exception: exception.unwrap_or(crate::crypto::NO_EXCEPTION).to_string(),
     })
+}
+
+/// Count one full client handshake on `protocol` under `exception`.
+#[cfg_attr(not(feature = "metrics-core"), allow(unused_variables))]
+fn note_client_handshake(protocol: &'static str, exception: &str) {
+    #[cfg(feature = "metrics-core")]
+    metrics::counter!(
+        "tls_client_handshakes_total",
+        "protocol" => protocol,
+        "exception" => exception.to_string()
+    )
+    .increment(1);
 }
 
 /// How often the TLS 1.2 warning repeats for one role and profile. A client
@@ -56,8 +71,9 @@ pub(super) fn note_tls12(role: &'static str, profile: CryptoProfile) {
         tracing::warn!(
             role,
             profile = profile.as_str(),
-            "TLS 1.2 negotiated: the peer has no TLS 1.3, and allow_tls12 is on for this \
-             profile. Repeats are counted in tls_tls12_handshakes_total and logged once an hour"
+            "TLS 1.2 negotiated: the peer has no TLS 1.3, and the connection's TLS exception \
+             enables 1.2. Repeats are counted in tls_tls12_handshakes_total and logged once an \
+             hour"
         );
     }
     #[cfg(feature = "metrics-core")]
@@ -98,6 +114,7 @@ struct CheckedVerifier {
     inner: Arc<dyn ServerCertVerifier>,
     pins: Vec<SpkiPin>,
     profile: CryptoProfile,
+    exception: String,
 }
 
 impl ServerCertVerifier for CheckedVerifier {
@@ -142,6 +159,7 @@ impl ServerCertVerifier for CheckedVerifier {
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
         let valid = self.inner.verify_tls12_signature(message, cert, dss)?;
         note_tls12("client", self.profile);
+        note_client_handshake("1.2", &self.exception);
         Ok(valid)
     }
 
@@ -151,7 +169,9 @@ impl ServerCertVerifier for CheckedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.inner.verify_tls13_signature(message, cert, dss)
+        let valid = self.inner.verify_tls13_signature(message, cert, dss)?;
+        note_client_handshake("1.3", &self.exception);
+        Ok(valid)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -178,32 +198,26 @@ mod tests {
         let start = std::time::Instant::now();
         let later = start + TLS12_WARN_INTERVAL;
         let cases: [(&str, &'static str, CryptoProfile, std::time::Instant, bool); 5] = [
-            ("first", "warn-a", CryptoProfile::Standard, start, true),
+            ("first", "warn-a", CryptoProfile::Cnsa2, start, true),
             (
                 "same key, same instant",
                 "warn-a",
-                CryptoProfile::Standard,
+                CryptoProfile::Cnsa2,
                 start,
                 false,
             ),
             (
                 "another profile",
                 "warn-a",
-                CryptoProfile::Cnsa2,
+                CryptoProfile::Cnsa2Strict,
                 start,
                 true,
             ),
-            (
-                "another role",
-                "warn-b",
-                CryptoProfile::Standard,
-                start,
-                true,
-            ),
+            ("another role", "warn-b", CryptoProfile::Cnsa2, start, true),
             (
                 "a full interval later",
                 "warn-a",
-                CryptoProfile::Standard,
+                CryptoProfile::Cnsa2,
                 later,
                 true,
             ),

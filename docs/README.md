@@ -134,7 +134,8 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Other subsystems | [api/secrets.md](api/secrets.md) | OpenBao/Vault, AWS Secrets Manager |
 | Other subsystems | [api/http-server.md](api/http-server.md) | axum server, probe wiring, route extensions |
 | Other subsystems | [api/tls.md](api/tls.md) | The one client and server TLS section, certificate reload from file or secret, handshake helper |
-| Other subsystems | [tls-profiles.md](tls-profiles.md) | The `standard`, `cnsa2` and `cnsa2-strict` profiles, who can connect, what they cost, TLS 1.2 and the Kafka floor |
+| Other subsystems | [tls-profiles.md](tls-profiles.md) | The `cnsa2` and `cnsa2-strict` profiles, TLS exceptions, who can connect and what they cost |
+| Other subsystems | [tls-kafka.md](tls-kafka.md) | The profile and its exception on librdkafka's OpenSSL, the `OPENSSL_CONF` floor, and managed Kafka services |
 | Other subsystems | [api/http-client.md](api/http-client.md) | `reqwest` + retry + request signing |
 | Other subsystems | [api/directory-config.md](api/directory-config.md) | YAML directory store with optional `git2` |
 | Other subsystems | [api/concurrency.md](api/concurrency.md) | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` |

@@ -11,27 +11,30 @@
 //! never builds.
 //!
 //! The child takes [`librdkafka_tls_settings`] as its librdkafka properties
-//! and the path [`write_openssl_floor`] returns as its `OPENSSL_CONF`, with
-//! `allow_tls12` from [`allow_tls12`], and so runs on the lists and floor a
-//! scalo Kafka client on the same profile runs on.
+//! and the path [`write_openssl_floor`] returns as its `OPENSSL_CONF`, and so
+//! runs on the lists and floor a scalo Kafka client on the same profile runs
+//! on.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::crypto::{CryptoProfile, OpenSslLists, TlsProfiles};
+use crate::crypto::{CryptoProfile, ExceptionAxis, OpenSslLists, TlsException};
 
 /// The first line of every floor file scalo writes, which marks it as scalo's.
 pub(crate) const FIRST_LINE: &str =
     "# scalo: the TLS floor and TLS 1.3 suites for Kafka clients, rewritten at start";
 
-/// The librdkafka properties scalo's Kafka clients set for `profile` with
-/// TLS 1.2 on where `allow_tls12` asks and the profile has it.
+/// The librdkafka properties scalo's Kafka clients set for `profile` widened
+/// by `exception`: the cipher list, groups and signature algorithms. The
+/// version floor and the TLS 1.3 suites have no librdkafka property: they
+/// reach OpenSSL through [`write_openssl_floor`], which a child whose
+/// exception enables TLS 1.2 runs without.
 ///
-/// `ssl.cipher.suites` is always set. `ssl.curves.list` and `ssl.sigalgs.list`
-/// are set for the cnsa2 profiles only, as `standard` takes OpenSSL's groups
-/// and signature algorithms. The version floor and the TLS 1.3 suites have no
-/// librdkafka property: they reach OpenSSL through [`write_openssl_floor`].
+/// # Errors
+///
+/// The exception's own refusals, a TLS 1.3 suite, a TLS 1.2 suite OpenSSL has
+/// no name for, or any exception in a build without the `tls` feature.
 ///
 /// # Examples
 ///
@@ -39,74 +42,171 @@ pub(crate) const FIRST_LINE: &str =
 /// use scalo::crypto::CryptoProfile;
 /// use scalo::transport::kafka::librdkafka_tls_settings;
 ///
-/// let settings = librdkafka_tls_settings(CryptoProfile::Cnsa2Strict, false);
-/// assert!(settings.contains(&("ssl.curves.list", "MLKEM1024")));
-/// assert!(settings.contains(&("ssl.sigalgs.list", "mldsa87")));
+/// let settings = librdkafka_tls_settings(CryptoProfile::Cnsa2Strict, None)?;
+/// assert!(settings.contains(&("ssl.curves.list", "MLKEM1024".to_string())));
+/// assert!(settings.contains(&("ssl.sigalgs.list", "mldsa87".to_string())));
+/// # Ok::<(), String>(())
 /// ```
-#[must_use]
 pub fn librdkafka_tls_settings(
     profile: CryptoProfile,
-    allow_tls12: bool,
-) -> Vec<(&'static str, &'static str)> {
-    let lists = profile.openssl_lists(allow_tls12);
-    let mut settings = vec![("ssl.cipher.suites", cipher_suites(lists))];
-    if lists.apply_groups_and_sigalgs {
-        settings.push(("ssl.curves.list", lists.groups));
-        settings.push(("ssl.sigalgs.list", lists.sigalgs));
-    }
-    settings
+    exception: Option<&TlsException>,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let lists = KafkaLists::resolve(profile, exception)?;
+    Ok(lists
+        .settings()
+        .into_iter()
+        .map(|(key, value)| (key, value.to_string()))
+        .collect())
 }
 
-/// librdkafka's `ssl.cipher.suites` for `lists`. With TLS 1.2 off the floor
-/// file refuses it, and standard's TLS 1.2 suites bound what a peer gets
-/// while the file is not written.
+/// The TLS 1.2 suites librdkafka's cipher list holds a TLS 1.2 peer to while
+/// no floor file keeps TLS 1.2 off: ECDHE with AES-256-GCM.
+const TLS12_BOUND: &str = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384";
+
+/// librdkafka's `ssl.cipher.suites` for `lists`: their TLS 1.2 suites, or
+/// [`TLS12_BOUND`] where they have none, as the list can't be empty.
 fn cipher_suites(lists: OpenSslLists) -> &'static str {
     if lists.tls12_ciphers.is_empty() {
-        CryptoProfile::Standard.openssl_lists(true).tls12_ciphers
+        TLS12_BOUND
     } else {
         lists.tls12_ciphers
     }
 }
 
-/// Whether scalo's Kafka clients on `profile` allow TLS 1.2: the profile has
-/// it and the `tls.profiles` cascade section, over the app default, turns it
-/// on.
-///
-/// # Errors
-///
-/// The `tls` section does not parse, or sets `allow_tls12` on `cnsa2`.
-pub fn allow_tls12(profile: CryptoProfile) -> Result<bool, String> {
-    TlsProfiles::from_cascade().map(|profiles| tls12_on(profile, profiles))
+/// The librdkafka keys that set a TLS list, and the exception axis that
+/// widens each instead.
+pub(crate) const TLS_LIST_KEYS: [(&str, ExceptionAxis); 3] = [
+    ("ssl.cipher.suites", ExceptionAxis::Ciphers),
+    ("ssl.curves.list", ExceptionAxis::Groups),
+    ("ssl.sigalgs.list", ExceptionAxis::Signatures),
+];
+
+/// One Kafka client's three TLS lists: the profile's, then its exception's
+/// additions.
+#[cfg_attr(not(feature = "transport-kafka"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct KafkaLists {
+    cipher_suites: String,
+    curves: String,
+    sigalgs: String,
+    /// The exception's name when it enables TLS 1.2.
+    pub(crate) tls12: Option<String>,
 }
 
-/// Whether `profiles` turns TLS 1.2 on for `profile`, which must have it.
-pub(crate) fn tls12_on(profile: CryptoProfile, profiles: TlsProfiles) -> bool {
-    profile.has_tls12() && profiles.options(profile).allow_tls12
+impl KafkaLists {
+    /// The lists for `profile` widened by `exception`. librdkafka sets no
+    /// TLS 1.3 suite or version per client, so an exception widens its groups,
+    /// signatures and TLS 1.2 suites, and TLS 1.2 itself only where no floor
+    /// file of scalo's holds the process to TLS 1.3.
+    ///
+    /// # Errors
+    ///
+    /// The exception's own refusals, a TLS 1.3 suite, a TLS 1.2 suite OpenSSL
+    /// has no name for, or any exception in a build without the `tls` feature.
+    pub(crate) fn resolve(
+        profile: CryptoProfile,
+        exception: Option<&TlsException>,
+    ) -> Result<Self, String> {
+        let lists = profile.openssl_lists();
+        let mut kafka = Self {
+            cipher_suites: cipher_suites(lists).to_string(),
+            curves: lists.groups.to_string(),
+            sigalgs: lists.sigalgs.to_string(),
+            tls12: None,
+        };
+        let Some(exception) = exception else {
+            return Ok(kafka);
+        };
+        kafka.widen(profile, exception)?;
+        Ok(kafka)
+    }
+
+    /// Lists as given, for a test of what OpenSSL refuses.
+    #[cfg(all(test, feature = "transport-kafka", feature = "tls"))]
+    pub(crate) fn given(cipher_suites: &str, curves: &str, sigalgs: &str) -> Self {
+        Self {
+            cipher_suites: cipher_suites.to_string(),
+            curves: curves.to_string(),
+            sigalgs: sigalgs.to_string(),
+            tls12: None,
+        }
+    }
+
+    /// Append the groups and signatures `exception` adds to `profile`, and
+    /// replace the TLS 1.2 suites with its own when it enables TLS 1.2.
+    #[cfg(feature = "tls")]
+    fn widen(&mut self, profile: CryptoProfile, exception: &TlsException) -> Result<(), String> {
+        let added = crate::tls::ProfileSettings::new(profile, crate::crypto::KeyShare::Profile)
+            .with_exception(exception)
+            .and_then(|settings| settings.openssl_additions())
+            .map_err(|e| e.to_string())?;
+        if let Some(suite) = added.tls13_ciphers.first() {
+            return Err(format!(
+                "TLS exception `{}` ciphers: `{suite}` is a TLS 1.3 suite, which a Kafka \
+                 connection takes only from the OPENSSL_CONF floor file, since librdkafka sets \
+                 none per client",
+                exception.name()
+            ));
+        }
+        if added.tls12 {
+            self.cipher_suites = added.tls12_ciphers.join(":");
+            self.tls12 = Some(exception.name().to_string());
+        }
+        for (list, more) in [
+            (&mut self.curves, &added.groups),
+            (&mut self.sigalgs, &added.sigalgs),
+        ] {
+            for name in more {
+                list.push(':');
+                list.push_str(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Without the `tls` feature no exception resolves.
+    #[cfg(not(feature = "tls"))]
+    #[allow(clippy::unused_self)]
+    fn widen(&mut self, _: CryptoProfile, exception: &TlsException) -> Result<(), String> {
+        Err(format!(
+            "TLS exception `{}`: a Kafka connection takes an exception only in a build with \
+             scalo's `tls` feature",
+            exception.name()
+        ))
+    }
+
+    /// The librdkafka properties these lists set.
+    pub(crate) fn settings(&self) -> [(&'static str, &str); 3] {
+        [
+            (TLS_LIST_KEYS[0].0, &self.cipher_suites),
+            (TLS_LIST_KEYS[1].0, &self.curves),
+            (TLS_LIST_KEYS[2].0, &self.sigalgs),
+        ]
+    }
 }
 
-/// Write the OpenSSL floor file scalo's Kafka clients run on for `profile`
-/// and `allow_tls12`, and return its path for a child process's
-/// `OPENSSL_CONF`.
+/// Write the OpenSSL floor file scalo's Kafka clients run on for `profile`,
+/// and return its path for a child process's `OPENSSL_CONF`.
 ///
 /// With `path`, the file is written there in one rename, unless a file there
 /// is not one scalo wrote. With none, scalo creates a new file in the temp
-/// directory, never one that exists. scalo removes neither: the child reads
-/// it at its first TLS context, so the app removes it once the child exits.
+/// directory, never one that exists. scalo removes neither: the child's
+/// OpenSSL reads it when it starts, so the app removes it once the child exits.
 ///
 /// The file sets OpenSSL's system default, so it reaches every OpenSSL user
 /// in the child, not librdkafka alone.
 ///
 /// # Errors
 ///
-/// The file cannot be written, or a file at `path` is not one scalo wrote.
+/// The file cannot be read or written, or a file at `path` is not one scalo
+/// wrote.
 pub fn write_openssl_floor(
     profile: CryptoProfile,
-    allow_tls12: bool,
     path: Option<&Path>,
 ) -> std::io::Result<PathBuf> {
-    let text = config_text(profile, allow_tls12);
+    let text = config_text(profile);
     match path {
-        Some(path) if !is_ours(path) => Err(std::io::Error::new(
+        Some(path) if !is_ours(path)? => Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!(
                 "{}: not a TLS floor file scalo wrote, so it is left alone",
@@ -146,19 +246,20 @@ pub(crate) fn write_new(text: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Write `text` to the first of `names` that does not exist yet, and return
-/// it. `create_new` is `O_CREAT | O_EXCL`, which fails on any file or link at
-/// the name, so a planted link is never followed.
+/// it, readable and writable by this user alone whatever the umask.
+/// `create_new` is `O_CREAT | O_EXCL`, which fails on any file or link at the
+/// name, so a planted link is never followed.
 ///
 /// # Errors
 ///
 /// The write fails, or every name is taken.
 fn create_new_at(names: impl Iterator<Item = PathBuf>, text: &str) -> std::io::Result<PathBuf> {
     for path in names {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&path) {
             Ok(mut file) => {
                 file.write_all(text.as_bytes())?;
                 return Ok(path);
@@ -173,19 +274,11 @@ fn create_new_at(names: impl Iterator<Item = PathBuf>, text: &str) -> std::io::R
     ))
 }
 
-/// An OpenSSL config setting the floor and the TLS 1.3 suites, and for the
-/// cnsa2 profiles the groups and signature algorithms, which OpenSSL applies
-/// to every context it creates.
-pub(crate) fn config_text(profile: CryptoProfile, tls12: bool) -> String {
-    let lists = profile.openssl_lists(tls12);
-    let groups = if lists.apply_groups_and_sigalgs {
-        format!(
-            "Groups = {}\nSignatureAlgorithms = {}\n",
-            lists.groups, lists.sigalgs
-        )
-    } else {
-        String::new()
-    };
+/// An OpenSSL config setting the floor, the TLS 1.3 suites, the groups and
+/// the signature algorithms, which OpenSSL applies to every context it
+/// creates.
+pub(crate) fn config_text(profile: CryptoProfile) -> String {
+    let lists = profile.openssl_lists();
     format!(
         "{FIRST_LINE}\n\
          openssl_conf = scalo_openssl\n\n\
@@ -196,8 +289,9 @@ pub(crate) fn config_text(profile: CryptoProfile, tls12: bool) -> String {
          [scalo_tls]\n\
          MinProtocol = {}\n\
          Ciphersuites = {}\n\
-         {groups}",
-        lists.min_protocol, lists.tls13_ciphersuites,
+         Groups = {}\n\
+         SignatureAlgorithms = {}\n",
+        lists.min_protocol, lists.tls13_ciphersuites, lists.groups, lists.sigalgs,
     )
 }
 
@@ -218,10 +312,15 @@ pub(crate) fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Whether `path` is free for scalo to write: missing, or scalo's.
-pub(crate) fn is_ours(path: &Path) -> bool {
+///
+/// # Errors
+///
+/// The file exists but can't be read.
+pub(crate) fn is_ours(path: &Path) -> std::io::Result<bool> {
     match std::fs::read_to_string(path) {
-        Ok(text) => text.lines().next() == Some(FIRST_LINE),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(text) => Ok(text.lines().next() == Some(FIRST_LINE)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
     }
 }
 
@@ -229,13 +328,106 @@ pub(crate) fn is_ours(path: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// Each floor a Kafka client can ask, in config's names.
-    const FLOORS: [(CryptoProfile, bool); 4] = [
-        (CryptoProfile::Standard, true),
-        (CryptoProfile::Standard, false),
-        (CryptoProfile::Cnsa2, false),
-        (CryptoProfile::Cnsa2Strict, false),
-    ];
+    /// An exception appends its groups and signatures after the profile's,
+    /// replaces the TLS 1.2 bound with its own suites when it enables TLS 1.2,
+    /// and is refused a TLS 1.3 suite or a profile that takes none.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn an_exception_widens_the_kafka_lists() {
+        type Want =
+            Result<(&'static str, String, &'static str, Option<&'static str>), &'static str>;
+        const CURVES: &str = "MLKEM1024:SecP384r1MLKEM1024:secp384r1";
+        const SIGALGS: &str = "ecdsa_secp384r1_sha384:mldsa87";
+        let base = || TlsException::new("edge", "a reason");
+        let lists = |profile, exception: Option<TlsException>| {
+            let public = librdkafka_tls_settings(profile, exception.as_ref());
+            let resolved = KafkaLists::resolve(profile, exception.as_ref());
+            // A child process gets the lists and refusals a scalo client gets.
+            assert_eq!(
+                public,
+                resolved
+                    .as_ref()
+                    .map(|lists| lists
+                        .settings()
+                        .map(|(key, value)| (key, value.to_string()))
+                        .to_vec())
+                    .map_err(Clone::clone),
+            );
+            resolved.map(|lists| {
+                let [ciphers, curves, sigalgs] = lists.settings().map(|(_, v)| v.to_string());
+                (ciphers, curves, sigalgs, lists.tls12)
+            })
+        };
+        let cnsa2 = CryptoProfile::Cnsa2;
+        // (case, profile, exception, the lists and TLS 1.2 exception, or what the refusal names)
+        let cases: Vec<(&str, CryptoProfile, Option<TlsException>, Want)> = vec![
+            (
+                "none",
+                cnsa2,
+                None,
+                Ok((TLS12_BOUND, CURVES.to_string(), SIGALGS, None)),
+            ),
+            (
+                "groups",
+                cnsa2,
+                Some(base().groups(["x25519", "X25519MLKEM768"])),
+                Ok((
+                    TLS12_BOUND,
+                    format!("{CURVES}:x25519:X25519MLKEM768"),
+                    SIGALGS,
+                    None,
+                )),
+            ),
+            (
+                "tls12",
+                cnsa2,
+                Some(base().versions(["tls12"])),
+                Ok((TLS12_BOUND, CURVES.to_string(), SIGALGS, Some("edge"))),
+            ),
+            (
+                "tls12 with an AES-128 suite",
+                cnsa2,
+                Some(
+                    base()
+                        .versions(["tls12"])
+                        .ciphers(["TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"]),
+                ),
+                Ok((
+                    "ECDHE-RSA-AES128-GCM-SHA256",
+                    CURVES.to_string(),
+                    SIGALGS,
+                    Some("edge"),
+                )),
+            ),
+            (
+                "a TLS 1.3 suite",
+                cnsa2,
+                Some(base().ciphers(["TLS_CHACHA20_POLY1305_SHA256"])),
+                Err(
+                    "`TLS_CHACHA20_POLY1305_SHA256` is a TLS 1.3 suite, which a Kafka \
+                     connection takes only from the OPENSSL_CONF floor file",
+                ),
+            ),
+            (
+                "cnsa2-strict",
+                CryptoProfile::Cnsa2Strict,
+                Some(base().groups(["x25519"])),
+                Err("profile cnsa2-strict takes no exception"),
+            ),
+        ];
+        for (case, profile, exception, want) in cases {
+            match (lists(profile, exception), want) {
+                (Ok((ciphers, curves, sigalgs, tls12)), Ok(want)) => {
+                    assert_eq!(ciphers, want.0, "{case}");
+                    assert_eq!(curves, want.1, "{case}");
+                    assert_eq!(sigalgs, want.2, "{case}");
+                    assert_eq!(tls12.as_deref(), want.3, "{case}");
+                }
+                (Err(why), Err(want)) => assert!(why.contains(want), "{case}: {why}"),
+                (got, want) => panic!("{case}: wanted {want:?}, got {got:?}"),
+            }
+        }
+    }
 
     /// The file written at a chosen path or a new temp file holds the text
     /// scalo's own floor file holds, and a file scalo did not write is left
@@ -243,20 +435,20 @@ mod tests {
     #[test]
     fn the_written_floor_file_holds_the_clients_floor() {
         let dir = tempfile::tempdir().unwrap();
-        for (n, (profile, tls12)) in FLOORS.into_iter().enumerate() {
+        for (n, profile) in CryptoProfile::ALL.into_iter().enumerate() {
             let chosen = dir.path().join(format!("floor-{n}.cnf"));
-            let written = write_openssl_floor(profile, tls12, Some(&chosen)).unwrap();
+            let written = write_openssl_floor(profile, Some(&chosen)).unwrap();
             assert_eq!(written, chosen);
-            let temp = write_openssl_floor(profile, tls12, None).unwrap();
+            let temp = write_openssl_floor(profile, None).unwrap();
             for path in [&written, &temp] {
                 assert_eq!(
                     std::fs::read_to_string(path).unwrap(),
-                    config_text(profile, tls12),
-                    "{profile} allow_tls12={tls12}: {}",
+                    config_text(profile),
+                    "{profile}: {}",
                     path.display()
                 );
             }
-            let again = write_openssl_floor(profile, tls12, None).unwrap();
+            let again = write_openssl_floor(profile, None).unwrap();
             assert_ne!(again, temp, "each temp file is new");
             std::fs::remove_file(&temp).unwrap();
             std::fs::remove_file(&again).unwrap();
@@ -264,8 +456,7 @@ mod tests {
 
         let theirs = dir.path().join("theirs.cnf");
         std::fs::write(&theirs, "openssl_conf = site\n").unwrap();
-        let refused =
-            write_openssl_floor(CryptoProfile::Standard, false, Some(&theirs)).unwrap_err();
+        let refused = write_openssl_floor(CryptoProfile::default(), Some(&theirs)).unwrap_err();
         assert!(refused.to_string().contains("left alone"), "{refused}");
         assert_eq!(
             std::fs::read_to_string(&theirs).unwrap(),
