@@ -188,7 +188,8 @@ mod accept;
 #[cfg(any(
     all(feature = "worker-batch", feature = "transport"),
     feature = "metrics",
-    feature = "otel-metrics"
+    feature = "otel-metrics",
+    feature = "transport-kafka"
 ))]
 mod off_worker;
 

@@ -135,6 +135,18 @@ impl ProfileSettings {
         Arc::new(provider)
     }
 
+    /// The exception's additions in OpenSSL 3.5's names, empty with none.
+    ///
+    /// # Errors
+    ///
+    /// A TLS 1.2 suite OpenSSL has no name for.
+    #[cfg(feature = "transport-kafka-config")]
+    pub(crate) fn openssl_additions(&self) -> Result<super::OpenSslAdditions, ExceptionError> {
+        self.exception
+            .as_deref()
+            .map_or_else(|| Ok(super::OpenSslAdditions::default()), Widening::openssl)
+    }
+
     /// Log the lists the exception gives `connection`, once per process for
     /// each connection and exception.
     pub(crate) fn log_exception(&self, connection: Option<&str>) {

@@ -47,6 +47,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
+use super::tls_settings::TLS_LIST_KEYS;
 use crate::compression::{Accepts, Codec, Compression};
 use std::fmt;
 use std::str::FromStr;
@@ -899,9 +900,6 @@ const HOSTNAME_VERIFICATION_KEYS: &[&str] = &["ssl.endpoint.identification.algor
 /// The OIDC token endpoint librdkafka posts the OAUTHBEARER client secret to.
 const TOKEN_ENDPOINT_KEYS: &[&str] = &["sasl.oauthbearer.token.endpoint.url"];
 
-/// The OpenSSL cipher list librdkafka hands to `SSL_CTX_set_cipher_list`.
-const CIPHER_SUITES_KEYS: &[&str] = &["ssl.cipher.suites"];
-
 /// Where a value a client may run a security setting with was set.
 #[derive(Debug, Clone, Copy)]
 enum SettingOrigin<'a> {
@@ -957,27 +955,6 @@ impl<'a> SecuritySetting<'a> {
                 .value
                 .split_once(':')
                 .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
-    }
-
-    /// Whether the value, an OpenSSL cipher list, names a suite with no
-    /// encryption.
-    ///
-    /// The list splits on `:`, `,`, `;` and whitespace. A token names one when
-    /// a `+`, `-` or `_` separated part of it is `NULL` or `eNULL`, in any
-    /// case: `eNULL`, `NULL-SHA`, `ECDHE-RSA-NULL-SHA`, `RSA+eNULL`.
-    /// `COMPLEMENTOFALL`, the one alias whose suites are the eNULL ones, counts
-    /// too. Other aliases are not expanded. A token led by `!` or `-` removes
-    /// suites, so it never counts.
-    fn names_null_cipher(&self) -> bool {
-        self.value
-            .split(|c: char| matches!(c, ':' | ',' | ';') || c.is_whitespace())
-            .filter(|token| !token.starts_with(['!', '-']))
-            .flat_map(|token| token.trim_start_matches('+').split(['+', '-', '_']))
-            .any(|part| {
-                ["NULL", "eNULL", "COMPLEMENTOFALL"]
-                    .iter()
-                    .any(|null| part.eq_ignore_ascii_case(null))
-            })
     }
 }
 
@@ -1238,9 +1215,9 @@ pub struct KafkaConfig {
     /// reads, mapped onto librdkafka's properties, which owns the TLS stack.
     ///
     /// `profile` sets the TLS 1.2 cipher list, the groups and the signature
-    /// schemes, which need librdkafka on OpenSSL 3.5 or later. The version
-    /// floor goes through the file `OPENSSL_CONF` names, one per process
-    /// (`docs/tls-profiles.md`).
+    /// schemes, which need librdkafka on OpenSSL 3.5 or later, and
+    /// `exception` widens all three. The version floor goes through the file
+    /// `OPENSSL_CONF` names, one per process (`docs/tls-kafka.md`).
     /// `trust: native` with CA files trusts the OS store and the files,
     /// `bundle` the files alone, and `platform` is the Windows certificate
     /// store, taken on Windows only. Pins, `server_name` and a classical
@@ -1827,9 +1804,10 @@ impl KafkaConfig {
     ///
     /// # Errors
     ///
-    /// A pin, a `server_name`, a classical `key_share`, a TLS exception,
-    /// `platform` trust off Windows or beside CA files, `bundle` with no CA
-    /// file, or half a client identity.
+    /// A pin, a `server_name`, a classical `key_share`, a TLS exception that
+    /// doesn't resolve or adds a TLS 1.3 suite, `platform` trust off Windows
+    /// or beside CA files, `bundle` with no CA file, or half a client
+    /// identity.
     fn validate_tls(&self) -> Result<(), String> {
         use crate::crypto::KeyShare;
         use crate::tls_config::TrustChoice;
@@ -1845,14 +1823,8 @@ impl KafkaConfig {
         if tls.server_name.is_some() {
             return refuse("server_name is not taken: librdkafka checks each broker's own name");
         }
-        if let Some(exception) = &tls.exception {
-            return refuse(&format!(
-                "exception `{}` is not taken: Kafka connections take no TLS exception yet, so \
-                 the broker needs profile {}",
-                exception.name(),
-                tls.profile
-            ));
-        }
+        super::tls_settings::KafkaLists::resolve(tls.profile, tls.exception.as_ref())
+            .map_err(|e| format!("kafka: tls: {e}"))?;
         if tls.key_share == KeyShare::Classical {
             return refuse(
                 "key_share classical is not taken: librdkafka sends its OpenSSL's own key share",
@@ -1979,8 +1951,8 @@ impl KafkaConfig {
     /// field, and each value `librdkafka_overrides`, `sizing.producer_librdkafka`,
     /// `sizing.consumer_librdkafka` or `extra_config` gives `security.protocol`,
     /// `sasl.mechanism` (or `sasl.mechanisms`), `enable.ssl.certificate.verification`,
-    /// `ssl.endpoint.identification.algorithm`, `sasl.oauthbearer.token.endpoint.url`
-    /// or `ssl.cipher.suites`. The consumer sets the typed security fields
+    /// `ssl.endpoint.identification.algorithm` or
+    /// `sasl.oauthbearer.token.endpoint.url`. The consumer sets the typed security fields
     /// after those maps and the producer and admin clients set them before, so
     /// one config can run both values and the weaker one decides. Keys and
     /// values match in any letter case, and values are trimmed.
@@ -1989,17 +1961,19 @@ impl KafkaConfig {
     ///
     /// Returns `Err` (in ANY environment) when the SASL mechanism is `PLAIN`
     /// but the transport is not `sasl_ssl` -- a PLAIN password must never cross
-    /// a plaintext transport, or the `tls` section holds a key librdkafka
+    /// a plaintext transport, the `tls` section holds a key librdkafka
     /// cannot honour (a pin, `server_name`, a classical `key_share`,
-    /// `platform` off Windows, `bundle` with no CA file, half an identity).
+    /// `platform` off Windows, `bundle` with no CA file, half an identity) or
+    /// an exception that doesn't resolve for Kafka, or a raw map sets
+    /// `ssl.cipher.suites`, `ssl.curves.list` or `ssl.sigalgs.list`, which
+    /// `tls.profile` and `tls.exception` own.
     /// Additionally, when `is_production`, returns `Err`
     /// if a raw map turns certificate or hostname
     /// verification off, an unencrypted transport (`plaintext`/`sasl_plaintext`) is
     /// configured without the explicit `allow_insecure_transport` opt-in, a raw
     /// map gives `sasl.oauthbearer.token.endpoint.url` a URL that is not
-    /// `https` (one with no scheme included), or a raw map's `ssl.cipher.suites`
-    /// names a `NULL`, `eNULL` or `COMPLEMENTOFALL` suite that no `!` or `-`
-    /// excludes. A refusal a raw map caused names the map and the key.
+    /// `https` (one with no scheme included). A refusal a raw map caused names
+    /// the map and the key.
     pub fn validate(&self, is_production: bool) -> Result<(), String> {
         let raw_maps = self.raw_librdkafka_maps();
         let protocols: Vec<SecuritySetting<'_>> = std::iter::once(SecuritySetting::field(
@@ -2034,6 +2008,28 @@ impl KafkaConfig {
                 .map_err(|e| format!("kafka: {e}"))?;
         }
         self.validate_tls()?;
+        if let Some((setting, axis)) = TLS_LIST_KEYS.iter().find_map(|(key, axis)| {
+            raw_maps.iter().find_map(|&(map, ref layer)| {
+                layer
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|&(key, value)| {
+                        let origin = SettingOrigin::Raw { map, key };
+                        (
+                            SecuritySetting {
+                                value: value.trim(),
+                                origin,
+                            },
+                            *axis,
+                        )
+                    })
+            })
+        }) {
+            return Err(format!(
+                "kafka: {setting} sets a TLS list scalo derives from tls.profile: widen the \
+                 profile with tls.exception `{axis}` instead"
+            ));
+        }
         if !is_production {
             return Ok(());
         }
@@ -2078,15 +2074,6 @@ impl KafkaConfig {
                  OAUTHBEARER client secret unencrypted, which is not permitted in \
                  production -- use an https:// token endpoint",
                 endpoint.origin
-            ));
-        }
-        if let Some(suites) =
-            raw_settings(&raw_maps, CIPHER_SUITES_KEYS).find(SecuritySetting::names_null_cipher)
-        {
-            return Err(format!(
-                "kafka: {suites} offers a NULL cipher suite, which sends data unencrypted \
-                 and is not permitted in production -- remove it, or exclude it with \
-                 '!eNULL'"
             ));
         }
         Ok(())
@@ -2886,64 +2873,67 @@ mod tests {
         }
     }
 
-    /// A NULL suite authenticates the broker and encrypts nothing.
+    /// A raw map that sets a TLS list fails the load in any environment,
+    /// naming the map, the key and the exception axis that widens it.
     #[test]
-    fn validate_refuses_a_null_cipher_suite_in_production() {
-        const KEY: &str = "ssl.cipher.suites";
+    fn validate_refuses_a_raw_tls_list() {
         let verified = || KafkaConfig {
             security_protocol: "ssl".to_string(),
             ..Default::default()
         };
-        for suites in [
-            "eNULL",
-            "NULL",
-            " enull ",
-            "NULL-SHA",
-            "ECDHE-RSA-NULL-SHA",
-            "TLS_RSA_WITH_NULL_SHA256",
-            "ECDHE-ECDSA-AES256-GCM-SHA384:eNULL",
-            "HIGH,NULL-SHA256",
-            "HIGH NULL",
-            "HIGH;ENULL",
-            "RSA+eNULL",
-            "+eNULL",
-            "COMPLEMENTOFALL",
-            "HIGH:complementofall",
-        ] {
-            let config = verified().with_override(KEY, suites);
-            assert!(config.validate(false).is_ok(), "dev allows {suites:?}");
-            let why = refusal(&config, true);
-            assert!(
-                why.contains(&format!("librdkafka_overrides key '{KEY}'")),
-                "the refusal of {suites:?} does not name the override: {why}"
-            );
-        }
-
-        let mut producer = verified();
-        producer
+        let mut consumer_sized = verified();
+        consumer_sized.sizing.consumer_librdkafka.insert(
+            "SSL.Sigalgs.List".to_string(),
+            "rsa_pss_rsae_sha256".to_string(),
+        );
+        let mut sized = KafkaConfig::default();
+        sized
             .sizing
             .producer_librdkafka
-            .insert("SSL.Cipher.Suites".to_string(), "eNULL".to_string());
-        let why = refusal(&producer, true);
-        assert!(
-            why.contains("sizing.producer_librdkafka key 'SSL.Cipher.Suites'='eNULL'"),
-            "the refusal does not name the map and key: {why}"
-        );
-
-        for suites in [
-            "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
-            "HIGH:!aNULL:!eNULL",
-            "ALL:!NULL",
-            "DEFAULT:-eNULL",
-            "HIGH,!RSA+eNULL",
-            "HIGH:!COMPLEMENTOFALL",
-            "",
-        ] {
-            let config = verified().with_override(KEY, suites);
-            assert!(
-                config.validate(true).is_ok(),
-                "{suites:?} offers no NULL suite"
-            );
+            .insert("ssl.cipher.suites".to_string(), "eNULL".to_string());
+        // (case, config, what the refusal names, or "" when it loads)
+        let cases = [
+            ("no TLS list", verified(), ""),
+            (
+                "another ssl key",
+                verified().with_override("ssl.endpoint.identification.algorithm", "https"),
+                "",
+            ),
+            (
+                "an override's cipher list",
+                verified().with_override("ssl.cipher.suites", "HIGH:!aNULL"),
+                "librdkafka_overrides key 'ssl.cipher.suites'='HIGH:!aNULL' sets a TLS list \
+                 scalo derives from tls.profile: widen the profile with tls.exception `ciphers`",
+            ),
+            (
+                "an override's groups",
+                verified().with_override("ssl.curves.list", "X25519"),
+                "librdkafka_overrides key 'ssl.curves.list'='X25519' sets a TLS list scalo \
+                 derives from tls.profile: widen the profile with tls.exception `groups`",
+            ),
+            (
+                "a consumer sizing map's signatures, in any case",
+                consumer_sized,
+                "sizing.consumer_librdkafka key 'SSL.Sigalgs.List'='rsa_pss_rsae_sha256' sets a \
+                 TLS list scalo derives from tls.profile: widen the profile with tls.exception \
+                 `signatures`",
+            ),
+            (
+                "a sizing map on plaintext",
+                sized,
+                "sizing.producer_librdkafka key 'ssl.cipher.suites'='eNULL'",
+            ),
+        ];
+        for (case, config, names) in cases {
+            for production in [false, true] {
+                match config.validate(production) {
+                    Ok(()) => assert!(names.is_empty(), "{case}, production {production}: loaded"),
+                    Err(why) => assert!(
+                        !names.is_empty() && why.contains(names),
+                        "{case}, production {production}: {why}"
+                    ),
+                }
+            }
         }
     }
 

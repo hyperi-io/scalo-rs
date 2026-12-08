@@ -46,7 +46,7 @@ openssl x509 -in server.pem -pubkey -noout | openssl pkey -pubin -outform der \
   | openssl dgst -sha256 -binary | base64
 ```
 
-`server_name` is the name the certificate is checked against and sent as SNI, in place of the endpoint's host. gRPC, OTLP over gRPC, Vector compat and syslog take it, and so do the exporters under `grpc`. HTTP and OTLP over HTTP check the endpoint's host, and refuse it. Kafka refuses pins, `server_name` and a classical `key_share`, takes `platform` on Windows only, and maps the rest onto librdkafka's properties ([tls-profiles.md](../tls-profiles.md#fips-and-kafka)).
+`server_name` is the name the certificate is checked against and sent as SNI, in place of the endpoint's host. gRPC, OTLP over gRPC, Vector compat and syslog take it, and so do the exporters under `grpc`. HTTP and OTLP over HTTP check the endpoint's host, and refuse it. Kafka refuses pins, `server_name` and a classical `key_share`, takes `platform` on Windows only, and maps the rest onto librdkafka's properties ([tls-kafka.md](../tls-kafka.md)).
 
 The gRPC transports and the gRPC exporters run this config over each stream they dial, so gRPC takes every trust choice, pins and the profile like the rest. The channel asks for ALPN `h2` and refuses a server that does not agree to it. scalo enables none of tonic's own TLS features.
 
@@ -142,6 +142,7 @@ tokio::spawn(async move {
 | `tls_handshake_failures_total` | `reason` (`error`, `timeout`) |
 | `tls_certificate_reloads_total` | `result` (`success`, `failure`) |
 | `tls_tls12_handshakes_total` | `role` (`client`, `server`), `profile` |
+| `kafka_tls_floor` | `state` (`written`, `operator`, `unset`, `failed`). 1 on the state of the OpenSSL floor file Kafka clients run on, see [tls-kafka.md](../tls-kafka.md#the-floor-file) |
 
 A failed handshake logs at debug and emits a `tls.event` security event with the peer address. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
 

@@ -69,6 +69,7 @@ pub use metrics::{
     BrokerMetrics, KafkaMetrics, StatsContext, healthy_broker_count, total_consumer_lag,
 };
 pub use openssl_floor::set_openssl_conf;
+pub(crate) use openssl_floor::write_at_start as write_openssl_floor_at_start;
 pub use producer::{KafkaProducer, ProducerMetrics, ProducerProfile};
 pub use topic_resolver::{TopicFilters, TopicRefreshHandle, TopicResolver};
 use types::config;
@@ -77,6 +78,7 @@ pub use types::*;
 
 use config::{librdkafka_alias, raw_layer};
 use metrics::Rebalanced;
+use types::tls_settings::{KafkaLists, TLS_LIST_KEYS};
 
 use super::ack::{
     AckControl, AcknowledgementsConfig, AcknowledgingReceiver, DeadLetterReason, SinkConfirmation,
@@ -736,7 +738,8 @@ fn settle_stale_poll(polled: Polled) -> Polled {
 ///
 /// # Errors
 ///
-/// `TransportError::Config` when [`set_tls`] refuses the client.
+/// `TransportError::Config` when [`set_tls`] or [`finish_tls`] refuses the
+/// client.
 fn consumer_client_config(
     config: &KafkaConfig,
     protocol: ConsumerProtocol,
@@ -784,7 +787,7 @@ fn consumer_client_config(
     }
 
     apply_group_protocol(&mut client_config, protocol);
-    set_default_ca(&mut client_config);
+    finish_tls(&mut client_config, config)?;
     Ok(client_config)
 }
 
@@ -799,12 +802,12 @@ fn consumer_client_config(
 ///
 /// # Errors
 ///
-/// `TransportError::Config` when the protocol runs TLS and the process's
-/// OpenSSL TLS floor can't be honoured: scalo owns the file `OPENSSL_CONF`
-/// names but could not write it, or this config needs a higher `MinProtocol`
-/// or other TLS 1.3 suites than the file the process's first Kafka TLS
-/// client wrote. Also when the `tls` client identity is one `validate`
-/// refuses.
+/// `TransportError::Config` when a layer sets a TLS list, or the `tls`
+/// client identity is one `validate` refuses. When the effective
+/// `security.protocol` runs TLS, also when the exception doesn't resolve or
+/// OpenSSL refuses its lists, or the process's OpenSSL TLS floor refuses the
+/// client: see [`finish_tls`], which writes the floor file first when
+/// `config::setup` didn't.
 ///
 /// # Examples
 ///
@@ -851,19 +854,17 @@ pub fn producer_client_config(
     apply_layer(&mut client_config, profile_defaults);
     let settings = config.resolved_producer_settings();
     apply_layer(&mut client_config, &raw_layer(&settings));
-    set_default_ca(&mut client_config);
+    finish_tls(&mut client_config, config)?;
     Ok(client_config)
 }
 
-/// Set librdkafka's TLS properties from the `tls` section of `config`, the
-/// profile's lists only when the protocol runs TLS.
+/// Set librdkafka's CA and client identity from the `tls` section of
+/// `config`. [`finish_tls`] sets the lists once every layer has run.
 ///
 /// # Errors
 ///
-/// `TransportError::Config` when the protocol runs TLS and the OpenSSL TLS
-/// floor refuses the client: see `openssl_floor::apply`, or the client
-/// identity is half a pair of paths, paths and PEM bytes both, or PEM bytes
-/// that are not text.
+/// `TransportError::Config` when the client identity is half a pair of
+/// paths, paths and PEM bytes both, or PEM bytes that are not text.
 pub(super) fn set_tls(
     client_config: &mut ClientConfig,
     config: &KafkaConfig,
@@ -908,24 +909,65 @@ pub(super) fn set_tls(
         }
         None => {}
     }
-    let runs_tls = ["ssl", "sasl_ssl"]
-        .iter()
-        .any(|p| config.security_protocol.trim().eq_ignore_ascii_case(p));
-    if runs_tls {
-        if let Some(exception) = &tls.exception {
-            return Err(TransportError::Config(format!(
-                "kafka: tls.exception `{}` is not taken: Kafka connections take no TLS exception \
-                 yet, so the broker needs profile {}",
-                exception.name(),
-                tls.profile
-            )));
-        }
-        openssl_floor::apply(tls.profile)?;
-        for (key, value) in librdkafka_tls_settings(tls.profile) {
+    Ok(())
+}
+
+/// Finish a client's TLS once every layer has run. The OpenSSL floor file is
+/// written first, if nothing wrote it at start, since any client can
+/// initialise OpenSSL, and a file scalo can't use refuses every client. A layer that set a TLS list is refused. When the
+/// effective `security.protocol` runs TLS, the client is admitted on the
+/// floor and given the profile's lists with its exception's additions. Then
+/// the default CA.
+///
+/// # Errors
+///
+/// `TransportError::Config` when a layer set `ssl.cipher.suites`,
+/// `ssl.curves.list` or `ssl.sigalgs.list`. When the protocol runs TLS, also
+/// when the exception doesn't resolve or OpenSSL refuses its lists, or the
+/// floor refuses the client: see `openssl_floor::apply`.
+pub(super) fn finish_tls(
+    client_config: &mut ClientConfig,
+    config: &KafkaConfig,
+) -> TransportResult<()> {
+    openssl_floor::write_at_start().map_err(|e| TransportError::Config(format!("kafka: {e}")))?;
+    let layered = client_config.config_map().into_keys().find_map(|set| {
+        TLS_LIST_KEYS
+            .iter()
+            .find(|(key, _)| set.eq_ignore_ascii_case(key))
+    });
+    if let Some((key, axis)) = layered {
+        return Err(TransportError::Config(format!(
+            "kafka: a librdkafka layer sets {key}, which scalo derives from tls.profile: widen \
+             the profile with tls.exception `{axis}` instead"
+        )));
+    }
+    if client_config.get("security.protocol").is_some_and(runs_tls) {
+        let tls = &config.tls;
+        let lists = KafkaLists::resolve(tls.profile, tls.exception.as_ref())
+            .map_err(|e| TransportError::Config(format!("kafka: tls: {e}")))?;
+        openssl_floor::apply(tls.profile, lists.tls12.as_deref())?;
+        for (key, value) in lists.settings() {
             client_config.set(key, value);
         }
+        if let Some(exception) = &tls.exception {
+            openssl_floor::check_lists(&lists, exception.name())?;
+            #[cfg(feature = "tls")]
+            if let Ok(settings) =
+                crate::tls::ProfileSettings::new(tls.profile, crate::crypto::KeyShare::Profile)
+                    .with_exception(exception)
+            {
+                settings.log_exception(Some(&format!("kafka {}", config.brokers.join(","))));
+            }
+        }
     }
+    set_default_ca(client_config);
     Ok(())
+}
+
+/// Whether librdkafka's `security.protocol` value runs TLS.
+fn runs_tls(protocol: &str) -> bool {
+    let protocol = protocol.trim();
+    protocol.eq_ignore_ascii_case("ssl") || protocol.eq_ignore_ascii_case("sasl_ssl")
 }
 
 /// The CA files at `files`, after the OS root store when `with_os`, as one
@@ -960,10 +1002,8 @@ fn ca_pem(with_os: bool, files: &[std::path::PathBuf]) -> Result<String, std::pa
 
 /// With TLS on and no CA named, trust what [`default_ca_location`] picks. A
 /// `ssl.ca.location` or `ssl.ca.pem` from any layer wins.
-pub(super) fn set_default_ca(client_config: &mut ClientConfig) {
-    let tls = client_config
-        .get("security.protocol")
-        .is_some_and(|p| p.eq_ignore_ascii_case("ssl") || p.eq_ignore_ascii_case("sasl_ssl"));
+fn set_default_ca(client_config: &mut ClientConfig) {
+    let tls = client_config.get("security.protocol").is_some_and(runs_tls);
     if tls
         && client_config.get("ssl.ca.location").is_none()
         && client_config.get("ssl.ca.pem").is_none()
@@ -1162,12 +1202,22 @@ pub(crate) mod client_gate {
             .with_override("security.protocol", "SSL")
             .with_override("enable.ssl.certificate.verification", "true");
         temp_env::with_var("APP_ENV", Some("production"), || {
-            for config in [&verified, &overridden] {
-                if let Some(refusal) = build(config) {
-                    panic!("refused a TLS-verifying config under production: {refusal}");
+            with_floor(|| {
+                for config in [&verified, &overridden] {
+                    if let Some(refusal) = build(config) {
+                        panic!("refused a TLS-verifying config under production: {refusal}");
+                    }
                 }
-            }
+            });
         });
+    }
+
+    /// Run `f` with `OPENSSL_CONF` naming a floor file in a new temp
+    /// directory, as a deployment sets it. The process's first Kafka TLS
+    /// client writes it, and later clients on another profile only warn.
+    pub(crate) fn with_floor<R>(f: impl FnOnce() -> R) -> R {
+        let dir = tempfile::tempdir().expect("a temp dir for the floor file");
+        temp_env::with_var("OPENSSL_CONF", Some(dir.path().join("openssl.cnf")), f)
     }
 
     /// The refusal a transport-side constructor returned, `None` when it built.
@@ -5271,6 +5321,133 @@ mod tests {
         assert_eq!(built.delivery_guarantee(), DeliveryGuarantee::FireAndForget);
     }
 
+    /// A `tls.exception` widens every client's groups and signatures after the
+    /// profile's, under a floor scalo wrote. The effective `security.protocol`
+    /// decides whether the lists are set. A layer that sets a list, and TLS 1.2
+    /// under a floor scalo wrote, refuse the client.
+    // One row per case with each client's outcome, so the table is the length.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn a_kafka_exception_widens_every_clients_lists() {
+        use crate::crypto::TlsException;
+        use crate::tls_config::ClientTlsConfig;
+
+        /// ssl.curves.list and ssl.sigalgs.list, None for no lists, or what the
+        /// refusal names.
+        type Want = Result<Option<(&'static str, &'static str)>, &'static str>;
+        const CURVES: &str = "MLKEM1024:SecP384r1MLKEM1024:secp384r1";
+        const SIGALGS: &str = "ecdsa_secp384r1_sha384:mldsa87";
+        const PUBLIC_PKI: &str = "ecdsa_secp384r1_sha384:mldsa87:ecdsa_secp256r1_sha256:\
+                                  ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:\
+                                  rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:\
+                                  rsa_pkcs1_sha384:rsa_pkcs1_sha256";
+        let with = |protocol: &str, exception: Option<TlsException>| KafkaConfig {
+            brokers: vec!["127.0.0.1:1".to_string()],
+            security_protocol: protocol.to_string(),
+            tls: ClientTlsConfig {
+                exception,
+                ..ClientTlsConfig::default()
+            },
+            ..KafkaConfig::default()
+        };
+        let public_ca = || {
+            TlsException::new("public-ca", "an RSA chain from a public CA")
+                .signatures(["public_pki"])
+        };
+        let x25519 = || TlsException::new("x25519", "the broker's groups").groups(["x25519"]);
+
+        let tls12 = || TlsException::new("old", "TLS 1.2 only").versions(["tls12"]);
+        let public = Ok(Some((CURVES, PUBLIC_PKI)));
+        let profile = Ok(Some((CURVES, SIGALGS)));
+        let groups_refused = Err(
+            "a librdkafka layer sets ssl.curves.list, which scalo derives \
+                                  from tls.profile: widen the profile with tls.exception \
+                                  `groups` instead",
+        );
+        let sigalgs_refused = Err("tls.exception `signatures`");
+        let tls12_refused = Err("kafka: tls.exception `old` enables TLS 1.2, but the floor \
+                                 file scalo wrote at OPENSSL_CONF holds every Kafka client in \
+                                 the process to TLS 1.3: turn the floor off");
+        // The consumer runs the typed protocol over a raw one, and only the
+        // producer takes profile defaults.
+        // (case, config, producer profile defaults, [consumer, producer, admin])
+        let cases: Vec<(&str, KafkaConfig, &[(&str, &str)], [Want; 3])> = vec![
+            (
+                "public_pki",
+                with("ssl", Some(public_ca())),
+                &[],
+                [public, public, public],
+            ),
+            (
+                "x25519 on sasl_ssl",
+                with("sasl_ssl", Some(x25519())),
+                &[],
+                [Ok(Some((
+                    "MLKEM1024:SecP384r1MLKEM1024:secp384r1:x25519",
+                    SIGALGS,
+                ))); 3],
+            ),
+            (
+                "an override turns TLS on",
+                with("plaintext", Some(public_ca())).with_override("security.protocol", "SSL"),
+                &[],
+                [Ok(None), public, public],
+            ),
+            (
+                "an override turns TLS off",
+                with("ssl", Some(public_ca())).with_override("security.protocol", "plaintext"),
+                &[],
+                [public, Ok(None), Ok(None)],
+            ),
+            (
+                "a profile default sets the groups",
+                with("ssl", None),
+                &[("ssl.curves.list", "X25519")],
+                [profile, groups_refused, profile],
+            ),
+            (
+                "an override sets the signatures on plaintext",
+                with("plaintext", None).with_override("ssl.sigalgs.list", "ed25519"),
+                &[],
+                [sigalgs_refused; 3],
+            ),
+            (
+                "TLS 1.2 under a floor scalo wrote",
+                with("ssl", Some(tls12())),
+                &[],
+                [tls12_refused; 3],
+            ),
+        ];
+        client_gate::with_floor(|| {
+            for (case, config, defaults, wants) in cases {
+                let clients = [
+                    (
+                        "consumer",
+                        consumer_client_config(&config, ConsumerProtocol::Classic),
+                    ),
+                    ("producer", producer_client_config(&config, defaults)),
+                    ("admin", admin::admin_client_config(&config)),
+                ];
+                for ((client, built), want) in clients.into_iter().zip(wants) {
+                    match (built, want) {
+                        (Ok(built), Ok(want)) => {
+                            let lists = built
+                                .get("ssl.curves.list")
+                                .zip(built.get("ssl.sigalgs.list"));
+                            assert_eq!(lists, want, "{case}, {client}");
+                        }
+                        (built, Err(names)) => {
+                            let why = client_gate::config_refusal(built)
+                                .unwrap_or_else(|| panic!("{case}, {client}: built"));
+                            assert!(why.contains(names), "{case}, {client}: {why}");
+                        }
+                        (Err(e), Ok(_)) => panic!("{case}, {client}: {e}"),
+                    }
+                }
+            }
+        });
+    }
+
     /// Every client on each profile holds the lists `librdkafka_tls_settings`
     /// gives an app's child process, and no other.
     #[test]
@@ -5288,8 +5465,8 @@ mod tests {
                 ..KafkaConfig::default()
             };
             let settings = librdkafka_tls_settings(profile);
-            // Every profile runs in this one process, so no floor file is written and none is refused.
-            let clients = temp_env::with_var_unset("OPENSSL_CONF", || {
+            // Every profile runs in this one process, so the first one's floor stays.
+            let clients = client_gate::with_floor(|| {
                 [
                     consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
                     producer_client_config(&config, &[]).unwrap(),
@@ -5325,7 +5502,7 @@ mod tests {
             ..ClientTlsConfig::default()
         });
         config.validate(false).unwrap();
-        let clients = temp_env::with_var_unset("OPENSSL_CONF", || {
+        let clients = client_gate::with_floor(|| {
             [
                 consumer_client_config(&config, ConsumerProtocol::Classic).unwrap(),
                 producer_client_config(&config, &[]).unwrap(),
@@ -5365,9 +5542,7 @@ mod tests {
             assert!(error.contains(want), "{name}: {error}");
             assert!(!error.contains("BBBB"), "{name}: {error}");
             // A builder called without validate still refuses it.
-            let built = temp_env::with_var_unset("OPENSSL_CONF", || {
-                producer_client_config(&config, &[]).map(drop)
-            });
+            let built = client_gate::with_floor(|| producer_client_config(&config, &[]).map(drop));
             match built {
                 Err(TransportError::Config(error)) => {
                     assert!(error.contains(want), "{name}: {error}");
@@ -5411,9 +5586,9 @@ mod tests {
             ca_paths: files,
             ..ClientTlsConfig::default()
         };
-        // Every profile runs in this one process, so no floor file is written and none is refused.
+        // Every profile runs in this one process, so the first one's floor stays.
         let built = |config: &KafkaConfig| {
-            temp_env::with_var_unset("OPENSSL_CONF", || {
+            client_gate::with_floor(|| {
                 [
                     consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
                     producer_client_config(config, &[]).unwrap(),
@@ -5517,28 +5692,29 @@ mod tests {
                 "needs both client_cert_path and client_key_path",
             ),
             (
-                "a TLS exception",
+                "a TLS 1.3 suite in the exception",
                 ClientTlsConfig {
                     exception: Some(
-                        crate::crypto::TlsException::new("old-broker", "RSA chain")
-                            .signatures(["public_pki"]),
+                        crate::crypto::TlsException::new("old-broker", "AES-128 only")
+                            .ciphers(["TLS_AES_128_GCM_SHA256"]),
                     ),
                     ..ClientTlsConfig::default()
                 },
-                "exception `old-broker` is not taken: Kafka connections take no TLS exception \
-                 yet, so the broker needs profile cnsa2",
+                "kafka: tls: TLS exception `old-broker` ciphers: `TLS_AES_128_GCM_SHA256` is a \
+                 TLS 1.3 suite, which a Kafka connection takes only from the OPENSSL_CONF floor \
+                 file",
             ),
         ];
         for (name, tls, want) in refused {
             let config = with(tls);
             let error = config.validate(false).unwrap_err();
             assert!(error.contains(want), "{name}: {error}");
-            if name == "a TLS exception" {
-                let built = temp_env::with_var_unset("OPENSSL_CONF", || {
-                    producer_client_config(&config, &[]).map(|_| ())
-                });
+            if name.contains("exception") {
+                // A builder called without validate refuses it too.
+                let built =
+                    client_gate::with_floor(|| producer_client_config(&config, &[]).map(|_| ()));
                 let error = client_gate::config_refusal(built).unwrap();
-                assert!(error.contains("take no TLS exception yet"), "{error}");
+                assert!(error.contains(want), "{name}: {error}");
             }
         }
         let platform = with(ClientTlsConfig {
@@ -5629,29 +5805,32 @@ mod tests {
             ),
         ];
         for (env, file, dir, default) in envs {
-            temp_env::with_vars([("SSL_CERT_FILE", file), ("SSL_CERT_DIR", dir)], || {
-                for (name, config, want) in &rows {
-                    let want = match want {
-                        Want::Unset => None,
-                        Want::Default => Some(default),
-                        Want::Exactly(location) => Some(*location),
-                    };
-                    let built = [
-                        (
-                            "consumer",
-                            consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
-                        ),
-                        ("producer", producer_client_config(config, &[]).unwrap()),
-                        ("admin", admin::admin_client_config(config).unwrap()),
-                    ];
-                    for (client, built) in built {
-                        assert_eq!(
-                            built.get("ssl.ca.location"),
-                            want,
-                            "{env}, {name}, {client}: ssl.ca.location"
-                        );
+            let vars = [("SSL_CERT_FILE", file), ("SSL_CERT_DIR", dir)];
+            client_gate::with_floor(|| {
+                temp_env::with_vars(vars, || {
+                    for (name, config, want) in &rows {
+                        let want = match want {
+                            Want::Unset => None,
+                            Want::Default => Some(default),
+                            Want::Exactly(location) => Some(*location),
+                        };
+                        let built = [
+                            (
+                                "consumer",
+                                consumer_client_config(config, ConsumerProtocol::Classic).unwrap(),
+                            ),
+                            ("producer", producer_client_config(config, &[]).unwrap()),
+                            ("admin", admin::admin_client_config(config).unwrap()),
+                        ];
+                        for (client, built) in built {
+                            assert_eq!(
+                                built.get("ssl.ca.location"),
+                                want,
+                                "{env}, {name}, {client}: ssl.ca.location"
+                            );
+                        }
                     }
-                }
+                });
             });
         }
     }

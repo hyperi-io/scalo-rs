@@ -24,6 +24,53 @@ pub(crate) struct Widening {
     added: Lists,
 }
 
+/// What an exception adds, in OpenSSL 3.5's names.
+#[cfg_attr(not(feature = "transport-kafka-config"), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OpenSslAdditions {
+    /// Whether it enables TLS 1.2.
+    pub(crate) tls12: bool,
+    /// Its TLS 1.2 suites, for `SSL_CTX_set_cipher_list`.
+    pub(crate) tls12_ciphers: Vec<&'static str>,
+    /// Its TLS 1.3 suites, for `SSL_CTX_set_ciphersuites`.
+    pub(crate) tls13_ciphers: Vec<String>,
+    /// Its groups, for `SSL_CTX_set1_groups_list`.
+    pub(crate) groups: Vec<String>,
+    /// Its signature schemes, for `SSL_CTX_set1_sigalgs_list`.
+    pub(crate) sigalgs: Vec<String>,
+}
+
+/// OpenSSL's name for each TLS 1.2 suite the TLS stack has, by IANA name.
+/// OpenSSL takes IANA names for groups, signatures and TLS 1.3 suites, but
+/// not in a TLS 1.2 cipher list.
+#[cfg_attr(not(feature = "transport-kafka-config"), allow(dead_code))]
+const OPENSSL_TLS12: [(&str, &str); 6] = [
+    (
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "ECDHE-ECDSA-AES256-GCM-SHA384",
+    ),
+    (
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "ECDHE-ECDSA-AES128-GCM-SHA256",
+    ),
+    (
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        "ECDHE-ECDSA-CHACHA20-POLY1305",
+    ),
+    (
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        "ECDHE-RSA-AES256-GCM-SHA384",
+    ),
+    (
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "ECDHE-RSA-AES128-GCM-SHA256",
+    ),
+    (
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        "ECDHE-RSA-CHACHA20-POLY1305",
+    ),
+];
+
 /// One exception being resolved against one profile.
 struct Resolver<'a> {
     profile: CryptoProfile,
@@ -183,6 +230,39 @@ impl Widening {
     /// The items the exception adds, per axis.
     pub(crate) fn added(&self) -> &Lists {
         &self.added
+    }
+
+    /// The additions in OpenSSL 3.5's names.
+    ///
+    /// # Errors
+    ///
+    /// A TLS 1.2 suite with no entry in [`OPENSSL_TLS12`].
+    #[cfg_attr(not(feature = "transport-kafka-config"), allow(dead_code))]
+    pub(crate) fn openssl(&self) -> Result<OpenSslAdditions, ExceptionError> {
+        let mut additions = OpenSslAdditions {
+            tls12: self.added.versions.contains(&&rustls::version::TLS12),
+            groups: self.added.labels(ExceptionAxis::Groups),
+            sigalgs: self.added.labels(ExceptionAxis::Signatures),
+            ..OpenSslAdditions::default()
+        };
+        for suite in &self.added.suites {
+            let iana = suite_item(*suite).label();
+            if suite.tls13().is_some() {
+                additions.tls13_ciphers.push(iana);
+                continue;
+            }
+            let openssl = OPENSSL_TLS12
+                .iter()
+                .find(|(name, _)| *name == iana)
+                .ok_or_else(|| {
+                    ExceptionError(format!(
+                        "TLS exception `{}` ciphers: `{iana}` has no OpenSSL name scalo knows",
+                        self.name
+                    ))
+                })?;
+            additions.tls12_ciphers.push(openssl.1);
+        }
+        Ok(additions)
     }
 
     /// Log the exception and the `lists` it gives the first time this process
@@ -523,6 +603,89 @@ mod tests {
             "one set per distinct exception"
         );
         assert_eq!(one, two);
+    }
+
+    /// Every TLS 1.2 suite the TLS stack has has an OpenSSL name, and an
+    /// exception renders to OpenSSL's names axis by axis.
+    #[test]
+    fn an_exception_renders_to_openssl_names() {
+        let tls12_suites: Vec<String> = suites()
+            .filter(|s| s.tls13().is_none())
+            .map(|s| suite_item(s).label())
+            .collect();
+        let mapped: Vec<String> = OPENSSL_TLS12
+            .iter()
+            .map(|(iana, _)| (*iana).to_string())
+            .collect();
+        assert_eq!(
+            BTreeSet::from_iter(tls12_suites),
+            BTreeSet::from_iter(mapped)
+        );
+
+        let base = || TlsException::new("edge", "a reason");
+        let render = |e: TlsException| {
+            Widening::resolve(CryptoProfile::Cnsa2, &e)
+                .unwrap()
+                .openssl()
+                .unwrap()
+        };
+        // (case, exception, what it renders to)
+        let cases = [
+            (
+                "tls12",
+                base().versions(["tls12"]),
+                OpenSslAdditions {
+                    tls12: true,
+                    tls12_ciphers: vec![
+                        "ECDHE-ECDSA-AES256-GCM-SHA384",
+                        "ECDHE-RSA-AES256-GCM-SHA384",
+                    ],
+                    ..OpenSslAdditions::default()
+                },
+            ),
+            (
+                "tls12 with a named suite",
+                base()
+                    .versions(["tls12"])
+                    .ciphers(["TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"]),
+                OpenSslAdditions {
+                    tls12: true,
+                    tls12_ciphers: vec!["ECDHE-RSA-CHACHA20-POLY1305"],
+                    ..OpenSslAdditions::default()
+                },
+            ),
+            (
+                "a TLS 1.3 suite",
+                base().ciphers(["TLS_AES_128_GCM_SHA256"]),
+                OpenSslAdditions {
+                    tls13_ciphers: vec!["TLS_AES_128_GCM_SHA256".to_string()],
+                    ..OpenSslAdditions::default()
+                },
+            ),
+            (
+                "groups and public_pki",
+                base().groups(["x25519"]).signatures(["public_pki"]),
+                OpenSslAdditions {
+                    groups: vec!["x25519".to_string()],
+                    sigalgs: [
+                        "ecdsa_secp256r1_sha256",
+                        "ecdsa_secp521r1_sha512",
+                        "rsa_pss_rsae_sha512",
+                        "rsa_pss_rsae_sha384",
+                        "rsa_pss_rsae_sha256",
+                        "rsa_pkcs1_sha512",
+                        "rsa_pkcs1_sha384",
+                        "rsa_pkcs1_sha256",
+                    ]
+                    .map(str::to_string)
+                    .to_vec(),
+                    ..OpenSslAdditions::default()
+                },
+            ),
+        ];
+        for (case, exception, want) in cases {
+            assert_eq!(render(exception), want, "{case}");
+        }
     }
 
     /// `tls names` lists each profile's lists, every accepted name and what

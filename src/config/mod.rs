@@ -688,12 +688,22 @@ fn parse_duration(s: &str) -> Option<Duration> {
 
 // Global singleton functions
 
-/// Initialise the global configuration.
+/// Initialise the global configuration. With Kafka, first write the OpenSSL
+/// TLS floor file `OPENSSL_CONF` names, see `scalo::transport::kafka::set_openssl_conf`.
 ///
 /// # Errors
 ///
 /// Returns an error if configuration loading fails or if already initialised.
+/// With Kafka, also when `OPENSSL_CONF` names a floor file scalo can't use.
 pub fn setup(opts: ConfigOptions) -> Result<(), ConfigError> {
+    // OpenSSL reads its config file once, and loading config can start it.
+    #[cfg(feature = "transport-kafka")]
+    crate::transport::kafka::write_openssl_floor_at_start().map_err(|reason| {
+        ConfigError::InvalidValue {
+            key: "OPENSSL_CONF".to_string(),
+            reason,
+        }
+    })?;
     let config = Config::new(opts)?;
     CONFIG
         .set(config)
