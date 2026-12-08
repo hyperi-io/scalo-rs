@@ -329,29 +329,73 @@ mod tests {
         assert_eq!(PROFILES.map(|(p, _)| p), CryptoProfile::ALL);
     }
 
-    /// The names each axis takes are exactly the TLS stack's items, plus the
-    /// hybrid group, and each suite, group and scheme has an IANA name.
+    /// The code point of the item `found` is.
+    fn code_of(found: Found) -> u16 {
+        match found {
+            Found::Version(version) => version.version.into(),
+            Found::Suite(suite) => suite.suite().into(),
+            Found::Group(group) => group.name().into(),
+            Found::Scheme(scheme) => scheme.into(),
+        }
+    }
+
+    /// The names each axis takes are the rustls aws-lc-rs provider's items,
+    /// plus the hybrid group, and [`find`] resolves each one by its IANA name,
+    /// its rustls name and its code point.
     #[test]
     fn the_accepted_items_are_the_providers() {
+        use ExceptionAxis::{Ciphers, Groups, Signatures, Versions};
+
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let suite_codes: Vec<u16> = suites().map(|s| suite_item(s).code).collect();
+        let group_codes: Vec<u16> = groups().map(|g| group_item(g).code).collect();
+        for suite in &provider.cipher_suites {
+            let code = suite_item(*suite).code;
+            assert!(suite_codes.contains(&code), "{:?}", suite.suite());
+        }
+        for group in &provider.kx_groups {
+            let code = group_item(*group).code;
+            assert!(group_codes.contains(&code), "{:?}", group.name());
+        }
+        let all_suites: Vec<u16> = ALL_CIPHER_SUITES
+            .iter()
+            .map(|s| suite_item(*s).code)
+            .collect();
+        assert_eq!(suite_codes, all_suites);
+        let mut all_groups: Vec<u16> = ALL_KX_GROUPS.iter().map(|g| group_item(*g).code).collect();
+        all_groups.push(super::super::hybrid::name().into());
+        assert_eq!(group_codes, all_groups);
         assert_eq!(
-            suites().map(|s| s.suite()).collect::<Vec<_>>(),
-            ALL_CIPHER_SUITES
-                .iter()
-                .map(|s| s.suite())
-                .collect::<Vec<_>>()
+            schemes().collect::<Vec<_>>(),
+            provider
+                .signature_verification_algorithms
+                .supported_schemes()
         );
-        let mut want: Vec<_> = ALL_KX_GROUPS.iter().map(|g| g.name()).collect();
-        want.push(super::super::hybrid::name());
-        assert_eq!(groups().map(|g| g.name()).collect::<Vec<_>>(), want);
         assert_eq!(versions().count(), rustls::ALL_VERSIONS.len());
-        for suite in suites() {
-            assert!(suite_item(suite).iana.is_some(), "{:?}", suite.suite());
-        }
-        for group in groups() {
-            assert!(group_item(group).iana.is_some(), "{:?}", group.name());
-        }
-        for scheme in schemes() {
-            assert!(scheme_item(scheme).iana.is_some(), "{scheme:?}");
+
+        let items = versions()
+            .map(|v| (Versions, version_item(v)))
+            .chain(suites().map(|s| (Ciphers, suite_item(s))))
+            .chain(groups().map(|g| (Groups, group_item(g))))
+            .chain(schemes().map(|s| (Signatures, scheme_item(s))));
+        for (axis, item) in items {
+            assert!(
+                axis == Versions || item.iana.is_some(),
+                "{axis} {} has no IANA name",
+                iana::format_code(item.code)
+            );
+            let forms = [
+                item.iana.map(str::to_string),
+                item.rustls.map(str::to_string),
+                Some(iana::format_code(item.code)),
+            ];
+            for name in forms.into_iter().flatten() {
+                assert_eq!(
+                    find(axis, &name).map(code_of),
+                    Some(item.code),
+                    "{axis} `{name}`"
+                );
+            }
         }
     }
 

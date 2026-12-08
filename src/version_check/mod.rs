@@ -49,6 +49,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 ///   timeout: 5
 ///   send_instance_id: true   # false = no identifier in the payload
 ///   instance_id: ""          # explicit override of the derived id
+///   tls:                     # client TLS for an https:// api_url
+///     exception: { name: releases, reason: "public CA on P-256", signatures: public_pki }
 /// ```
 ///
 /// `product` and `current_version` are always set programmatically -- they
@@ -94,6 +96,11 @@ pub struct VersionCheckConfig {
     /// identifier in config.
     #[serde(default)]
     pub instance_id: String,
+    /// Client TLS for an `https://` `api_url`, the
+    /// [`ClientTlsConfig`](crate::tls::ClientTlsConfig) every client reads.
+    /// The endpoint's host is the name checked, so `server_name` is refused.
+    #[serde(default)]
+    pub tls: crate::tls::ClientTlsConfig,
 }
 
 fn default_true() -> bool {
@@ -131,6 +138,7 @@ impl Default for VersionCheckConfig {
             enabled: true,
             send_instance_id: true,
             instance_id: String::new(),
+            tls: crate::tls::ClientTlsConfig::default(),
         }
     }
 }
@@ -213,6 +221,8 @@ struct PartialVersionCheckConfig {
     instance_id: Option<String>,
     #[serde(default, deserialize_with = "lenient_string")]
     deployment: Option<String>,
+    #[serde(default, deserialize_with = "lenient_tls")]
+    tls: Option<crate::tls::ClientTlsConfig>,
 }
 
 /// `true`/`false`, `1`/`0`, and `yes`/`no`/`on`/`off` in any case, as YAML,
@@ -262,6 +272,23 @@ fn lenient_secs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duratio
         .or_else(|| unreadable(&value, "whole seconds")))
 }
 
+/// A client TLS section. One that doesn't parse is warned about, naming the
+/// error and never the section, which can hold a private key.
+#[cfg(feature = "config")]
+fn lenient_tls<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::tls::ClientTlsConfig>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(value)
+        .inspect_err(|error| {
+            tracing::warn!(%error, "version_check: tls section not read, using the default");
+        })
+        .ok())
+}
+
 /// Warn about a `version_check` value the overlay skips.
 #[cfg(feature = "config")]
 fn unreadable<T>(value: &serde_json::Value, wanted: &str) -> Option<T> {
@@ -283,6 +310,7 @@ impl PartialVersionCheckConfig {
             enabled: self.enabled.unwrap_or(defaults.enabled),
             send_instance_id: self.send_instance_id.unwrap_or(defaults.send_instance_id),
             instance_id: self.instance_id.unwrap_or(defaults.instance_id),
+            tls: self.tls.unwrap_or(defaults.tls),
         }
     }
 }
@@ -511,9 +539,16 @@ async fn do_version_check(
 
     let mut builder = reqwest::Client::builder().timeout(config.timeout);
     if crate::tls::is_https(&config.api_url) {
-        let tls = crate::tls::ClientTlsConfig::default()
+        if config.tls.server_name.is_some() {
+            return Err(VersionCheckError::Http(
+                "TLS: tls.server_name is not taken: the endpoint's host is the name checked"
+                    .to_string(),
+            ));
+        }
+        let tls = config
+            .tls
             .client_tls()
-            .and_then(|tls| crate::tls::build_client_tls(&tls))
+            .and_then(|tls| crate::tls::build_client_tls(&tls.with_connection(&config.api_url)))
             .map_err(|e| VersionCheckError::Http(e.to_string()))?;
         builder = builder.use_preconfigured_tls((*tls).clone());
     }
@@ -758,6 +793,37 @@ mod tests {
         assert!(merged.enabled);
         assert_eq!(merged.api_url, "https://mirror.example.com/");
         assert_eq!(merged.timeout, Duration::from_secs(9));
+    }
+
+    /// The `tls` section reads an exception, and one that doesn't parse falls
+    /// to the app's section while the other keys still apply.
+    #[cfg(feature = "config")]
+    #[test]
+    fn test_overlay_reads_the_tls_section() {
+        let exception = crate::crypto::TlsException::new("releases", "public CA on P-256")
+            .signatures(["public_pki"]);
+        // (case, cascade json, the exception the merged section holds)
+        let cases = [
+            (
+                "an exception",
+                r#"{"timeout": 9, "tls": {"exception": {"name": "releases",
+                    "reason": "public CA on P-256", "signatures": "public_pki"}}}"#,
+                Some(&exception),
+            ),
+            (
+                "an unknown key",
+                r#"{"timeout": 9, "tls": {"exceptions": {}}}"#,
+                None,
+            ),
+            ("no section", r#"{"timeout": 9}"#, None),
+        ];
+        for (case, json, want) in cases {
+            let partial: PartialVersionCheckConfig =
+                serde_json::from_str(json).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let merged = partial.over(VersionCheckConfig::default());
+            assert_eq!(merged.tls.exception.as_ref(), want, "{case}");
+            assert_eq!(merged.timeout, Duration::from_secs(9), "{case}");
+        }
     }
 
     #[test]

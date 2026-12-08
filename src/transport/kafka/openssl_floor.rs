@@ -346,6 +346,10 @@ mod tests {
         );
         assert_eq!(exception["name_max"], 63);
         assert_eq!(exception["name_chars"], "A-Za-z0-9._-");
+        assert_eq!(
+            exception["name_reserved_any_case"],
+            json!([crate::crypto::NO_EXCEPTION])
+        );
     }
 
     /// The file sets the floor, the TLS 1.3 suites, the groups and the

@@ -221,7 +221,7 @@ impl OtlpConfig {
                 .clone()
                 .unwrap_or_default()
                 .client_tls()
-                .map(Some)
+                .map(|tls| Some(tls.with_connection(url)))
                 .map_err(|e| TransportError::Config(format!("OTLP {e}"))),
             (Some("http"), None) => Ok(None),
             (Some("http"), Some(_)) => Err(TransportError::Config(
@@ -431,7 +431,7 @@ mod tests {
                 Ok((
                     "https://collector:4317",
                     "https://collector:4317",
-                    Some(ClientTls::default()),
+                    Some(ClientTls::default().with_connection("collector:4317")),
                 )),
             ),
             (
@@ -443,7 +443,11 @@ mod tests {
                 Ok((
                     "https://collector:4318/v1/logs",
                     "https://collector:4318/v1/metrics",
-                    Some(ClientTls::pinned("ca.pem").with_identity("c.pem", "k.pem")),
+                    Some(
+                        ClientTls::pinned("ca.pem")
+                            .with_identity("c.pem", "k.pem")
+                            .with_connection("collector:4318"),
+                    ),
                 )),
             ),
             (
@@ -502,7 +506,7 @@ mod tests {
                 Ok((
                     "https://gateway.example/otlp/v1/logs",
                     "https://gateway.example/otlp/v1/metrics",
-                    Some(ClientTls::default()),
+                    Some(ClientTls::default().with_connection("gateway.example")),
                 )),
             ),
             ("blank", OtlpConfig::grpc("  "), Err("endpoint is empty")),

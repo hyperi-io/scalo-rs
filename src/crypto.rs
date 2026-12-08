@@ -328,6 +328,9 @@ pub struct ExceptionError(pub(crate) String);
 /// The longest exception name, which labels `tls_handshakes_total`.
 const NAME_MAX: usize = 63;
 
+/// The exception label on a connection with none, so no exception takes it.
+pub(crate) const NO_EXCEPTION: &str = "none";
+
 /// A named, reasoned widening of the profile for one connection.
 ///
 /// Each axis takes names the TLS stack has, or a code point such as
@@ -431,9 +434,9 @@ impl TlsException {
     ///
     /// # Errors
     ///
-    /// The name is empty, longer than 63 characters or holds anything but
-    /// letters, digits, `.`, `_` and `-`, the reason is blank, or no axis
-    /// names anything.
+    /// The name is empty, longer than 63 characters, holds anything but
+    /// letters, digits, `.`, `_` and `-`, or is `none` in any case, the
+    /// reason is blank, or no axis names anything.
     pub fn validate(&self) -> Result<(), ExceptionError> {
         let name = &self.name;
         if name.is_empty() {
@@ -450,6 +453,12 @@ impl TlsException {
             return Err(ExceptionError(format!(
                 "TLS exception name `{name}`: use at most {NAME_MAX} letters, digits, `.`, `_` \
                  and `-`"
+            )));
+        }
+        if name.eq_ignore_ascii_case(NO_EXCEPTION) {
+            return Err(ExceptionError(format!(
+                "TLS exception name `{name}` is reserved: `{NO_EXCEPTION}` labels the handshakes \
+                 of a connection with no exception"
             )));
         }
         if self.reason.trim().is_empty() {
@@ -479,7 +488,7 @@ impl TlsException {
 #[serde(default, deny_unknown_fields)]
 struct RawException {
     /// Labels the exception's handshakes on `tls_handshakes_total`: letters,
-    /// digits, `.`, `_` and `-`, at most 63.
+    /// digits, `.`, `_` and `-`, at most 63, and not `none`.
     name: String,
     /// Why this peer can't do the profile, logged once at startup.
     reason: String,
@@ -752,7 +761,7 @@ mod tests {
     }
 
     /// An exception reads from a list or a comma-separated string, through
-    /// the builder, and one with no name, a bad name, no reason or no axis
+    /// the builder, and one with no name, a bad or reserved name, no reason or no axis
     /// fails at load, naming what is wrong.
     #[cfg(feature = "serde_json")]
     #[test]
@@ -799,6 +808,16 @@ mod tests {
                 "a name of 64",
                 serde_json::json!({"name": "a".repeat(64), "reason": "r", "groups": "x25519"}),
                 Err("use at most 63"),
+            ),
+            (
+                "the no-exception label",
+                serde_json::json!({"name": "none", "reason": "r", "groups": "x25519"}),
+                Err("TLS exception name `none` is reserved"),
+            ),
+            (
+                "the no-exception label in capitals",
+                serde_json::json!({"name": "NONE", "reason": "r", "groups": "x25519"}),
+                Err("is reserved"),
             ),
             (
                 "no reason",

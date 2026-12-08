@@ -186,13 +186,14 @@ impl Widening {
     }
 
     /// Log the exception and the `lists` it gives the first time this process
-    /// builds a connection on it.
-    pub(crate) fn log_once(&self, profile: CryptoProfile, lists: &Lists) {
+    /// builds `connection` on it, blank when the caller has no name.
+    pub(crate) fn log_once(&self, profile: CryptoProfile, connection: Option<&str>, lists: &Lists) {
         static LOGGED: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
         let [versions, ciphers, groups, signatures] =
             ExceptionAxis::ALL.map(|axis| lists.labels(axis).join(","));
+        let connection = connection.unwrap_or("");
         let key = format!(
-            "{}|{}|{profile}|{versions}|{ciphers}|{groups}|{signatures}",
+            "{connection}|{}|{}|{profile}|{versions}|{ciphers}|{groups}|{signatures}",
             self.name, self.reason
         );
         let first = LOGGED
@@ -201,6 +202,7 @@ impl Widening {
             .insert(key);
         if first {
             tracing::warn!(
+                connection,
                 exception = %self.name,
                 reason = %self.reason,
                 profile = profile.as_str(),
@@ -467,8 +469,8 @@ mod tests {
     }
 
     /// The settings put an exception's items after the profile's own, take
-    /// every algorithm aws-lc-rs maps to an added scheme, and build one
-    /// signature set per distinct exception.
+    /// each key aws-lc-rs maps to an added scheme on its curve or a larger
+    /// one, and build one signature set per distinct exception.
     #[test]
     fn the_settings_append_the_exception_after_the_profile() {
         use rustls::pki_types::alg_id;
@@ -514,7 +516,7 @@ mod tests {
                 alg_id::ECDSA_P384,
                 alg_id::ECDSA_P521,
             ],
-            "cnsa2's own P-384 SHA-384 alone, then every key aws-lc-rs maps to the added scheme"
+            "cnsa2's own P-384 SHA-384 alone, then P-256 and the larger curves for the added scheme"
         );
         assert!(
             std::ptr::eq(one.signatures().all, two.signatures().all),

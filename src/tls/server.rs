@@ -52,6 +52,9 @@ use crate::tls_config::{ClientAuth, ServerTlsConfig};
 pub struct ServerTlsOptions {
     /// ALPN protocols offered, most preferred first. Empty offers none.
     pub alpn_protocols: Vec<Vec<u8>>,
+    /// The listener's name in the exception's startup log, so each listener
+    /// that names one logs it. `None` logs it once a process.
+    pub connection: Option<String>,
 }
 
 impl ServerTlsOptions {
@@ -60,7 +63,15 @@ impl ServerTlsOptions {
     pub fn http() -> Self {
         Self {
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            connection: None,
         }
+    }
+
+    /// Name the listener in the exception's startup log.
+    #[must_use]
+    pub fn with_connection(mut self, name: impl Into<String>) -> Self {
+        self.connection = Some(name.into());
+        self
     }
 }
 
@@ -202,9 +213,11 @@ impl ServerTls {
         let verifier = client_verifier(config.client_auth, material.ca.as_deref(), &provider)?;
         let server_config =
             build_server_config(&options, &settings, &provider, verifier, &resolver)?;
+        settings.log_exception(options.connection.as_deref());
         tracing::info!(
-            profile = settings.profile.as_str(),
-            exception = settings.exception_name().unwrap_or("none"),
+            connection = options.connection.as_deref().unwrap_or(""),
+            profile = settings.profile().as_str(),
+            exception = settings.exception_name().unwrap_or(crate::crypto::NO_EXCEPTION),
             client_auth = %config.client_auth,
             "TLS server config built"
         );
@@ -690,7 +703,7 @@ fn record_handshake(
     settings: &ProfileSettings,
 ) {
     if protocol == Some(ProtocolVersion::TLSv1_2) {
-        super::pin::note_tls12("server", settings.profile);
+        super::pin::note_tls12("server", settings.profile());
     }
     #[cfg(feature = "metrics-core")]
     {
@@ -703,7 +716,7 @@ fn record_handshake(
             "tls_handshakes_total",
             "protocol" => protocol,
             "key_exchange" => super::profile::key_exchange_label(group),
-            "exception" => settings.exception_name().unwrap_or("none").to_string()
+            "exception" => settings.exception_name().unwrap_or(crate::crypto::NO_EXCEPTION).to_string()
         )
         .increment(1);
     }

@@ -191,9 +191,13 @@ impl HttpServer {
             }
             (Some(tls), None) => Some(tls),
             (None, Some(config)) => Some(
-                ServerTls::load_with(&config, ServerTlsOptions::http())
-                    .await
-                    .map_err(|e| HttpServerError::TlsConfig(e.to_string()))?,
+                ServerTls::load_with(
+                    &config,
+                    ServerTlsOptions::http()
+                        .with_connection(format!("http listener {}", self.config.bind_address)),
+                )
+                .await
+                .map_err(|e| HttpServerError::TlsConfig(e.to_string()))?,
             ),
             (None, None) => None,
         };

@@ -319,6 +319,10 @@ async fn load_listen_tls(config: &GrpcConfig) -> TransportResult<Option<crate::t
     };
     let options = crate::tls::ServerTlsOptions {
         alpn_protocols: vec![b"h2".to_vec()],
+        connection: config
+            .listen
+            .as_ref()
+            .map(|listen| format!("grpc listener {listen}")),
     };
     crate::tls::ServerTls::load_with(section, options)
         .await

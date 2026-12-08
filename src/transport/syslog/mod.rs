@@ -204,7 +204,10 @@ impl SyslogTransport {
                 TransportError::Config(format!("syslog: TLS server name `{name}`: {e}"))
             })?;
             let fail = |e: crate::tls::TlsError| TransportError::Config(format!("syslog: {e}"));
-            let client = section.client_tls().map_err(fail)?;
+            let client = section
+                .client_tls()
+                .map_err(fail)?
+                .with_connection(&format!("syslog {}", config.address));
             let settings = client.profile_settings().map_err(fail)?;
             Some(stream::ConnectorTls {
                 config: crate::tls::build_client_tls(&client).map_err(fail)?,

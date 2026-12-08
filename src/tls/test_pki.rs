@@ -393,6 +393,7 @@ pub(crate) async fn server_tls_on(
     };
     let options = super::ServerTlsOptions {
         alpn_protocols: alpn.iter().map(|p| p.to_vec()).collect(),
+        ..super::ServerTlsOptions::default()
     };
     let tls = super::ServerTls::load_with(&config, options).await.unwrap();
     (tls, dir)

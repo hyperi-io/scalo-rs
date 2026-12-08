@@ -288,7 +288,7 @@ pub fn warn_if_downgraded(
     if leads_post_quantum && negotiated_group.is_some_and(|g| !is_post_quantum(g)) {
         tracing::warn!(
             peer,
-            profile = settings.profile.as_str(),
+            profile = settings.profile().as_str(),
             group = ?negotiated_group,
             "TLS negotiated a classical key exchange: the peer offers no post-quantum group"
         );
@@ -296,8 +296,10 @@ pub fn warn_if_downgraded(
     if negotiated_version == Some(ProtocolVersion::TLSv1_2) {
         tracing::warn!(
             peer,
-            profile = settings.profile.as_str(),
-            exception = settings.exception_name().unwrap_or("none"),
+            profile = settings.profile().as_str(),
+            exception = settings
+                .exception_name()
+                .unwrap_or(crate::crypto::NO_EXCEPTION),
             "TLS negotiated 1.2, below the preferred 1.3"
         );
     }

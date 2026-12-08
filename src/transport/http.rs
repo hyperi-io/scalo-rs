@@ -692,7 +692,7 @@ impl HttpTransport {
                         .dns_resolver(super::resolver::ReqwestResolver(resolver))
                         .pool_max_idle_per_host(0);
                 }
-                let tls = config.client_tls()?;
+                let tls = config.client_tls()?.with_connection(endpoint);
                 let settings = tls
                     .profile_settings()
                     .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;

@@ -486,3 +486,24 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
         },
     );
 }
+
+/// A connection named by a URL keeps its host and port and drops the
+/// scheme, credentials and path, so none of them reach the log.
+#[test]
+fn a_connection_name_drops_credentials_and_path() {
+    // (name given, name kept)
+    let cases = [
+        (
+            "https://user:secret@api.example:8443/v1?token=x",
+            "api.example:8443",
+        ),
+        ("https://collector:4318/v1/logs", "collector:4318"),
+        ("https://gateway.example#frag", "gateway.example"),
+        ("https://[::1]:443/", "[::1]:443"),
+        ("grpc listener 0.0.0.0:6000", "grpc listener 0.0.0.0:6000"),
+    ];
+    for (name, want) in cases {
+        let tls = ClientTls::default().with_connection(name);
+        assert_eq!(tls.connection.as_deref(), Some(want), "{name}");
+    }
+}

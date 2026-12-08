@@ -41,7 +41,7 @@ An exception widens `cnsa2` for one connection or listener. It only adds names a
 
 | Key | Takes | Example |
 | --- | --- | --- |
-| `name` | required: letters, digits, `.`, `_` and `-`, at most 63 | `old-billing-api` |
+| `name` | required: letters, digits, `.`, `_` and `-`, at most 63, and not `none` | `old-billing-api` |
 | `reason` | required: why this peer can't do `cnsa2` | `vendor appliance, TLS 1.2 only` |
 | `versions` | TLS versions, or the preset `tls12` | `tls12` |
 | `ciphers` | cipher suites | `TLS_AES_128_GCM_SHA256` |
@@ -53,7 +53,9 @@ A name matches the IANA name, the rustls name or the code point (`0x1301`), with
 Two presets:
 
 - `versions: tls12` adds TLS 1.2 and the suites `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` and `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384`, unless `ciphers` names a TLS 1.2 suite of its own.
-- `signatures: public_pki` adds RSA PKCS#1, RSA-PSS and ECDSA P-256, P-384 and P-521 with SHA-256, SHA-384 or SHA-512: what a public CA chain is signed with.
+- `signatures: public_pki` adds `ecdsa_secp256r1_sha256`, `ecdsa_secp521r1_sha512`, and RSA-PSS and RSA PKCS#1 with SHA-256, SHA-384 or SHA-512: what a public CA chain is signed with. It leaves `ecdsa_secp384r1_sha384` as `cnsa2` has it, held to a P-384 key, so a P-256 or P-521 CA signing with SHA-384 still fails.
+
+An added ECDSA scheme verifies on the curve it names or a larger one: `ecdsa_secp256r1_sha256` on P-256, P-384 and P-521 keys, `ecdsa_secp521r1_sha512` on P-521 only. An RSA scheme verifies on any RSA key.
 
 There is no group preset. A peer with only X25519 or P-256 is named by its group.
 
@@ -92,7 +94,7 @@ let exception = TlsException::new("billing-public-ca", "the billing API has a pu
 let tls = ClientTls::pinned("/etc/tls/ca.pem").with_exception(exception);
 ```
 
-Each exception logs one warning at start with its name, its reason and the four resolved lists. `tls_handshakes_total{exception}` carries its name on every handshake, and `none` on a connection without one.
+Each exception logs one warning for each connection or listener that names it, with the connection, its name, its reason and the four resolved lists. A server counts its handshakes in `tls_handshakes_total{exception}` and a client in `tls_client_handshakes_total{protocol, exception}`, each with the exception's name, or `none` on a connection without one. A client counts a full handshake once the server's signature verifies, so a resumed session isn't counted.
 
 ## Who can connect
 
@@ -169,13 +171,13 @@ Bulk, 1 MiB in 16 KiB records, sealed and opened in one thread:
 
 ## TLS 1.2 and the key share
 
-Every TLS 1.2 handshake logs a warning and counts `tls_tls12_handshakes_total{role, profile}`, on clients and servers. Only a `versions: tls12` exception allows one. A client that meets a TLS 1.2-only peer without it fails with:
+A TLS 1.2 handshake logs a warning at most once an hour for each side and profile, and `tls_tls12_handshakes_total{role, profile}` counts every one, on clients and servers. Only a `versions: tls12` exception allows one. A client that meets a TLS 1.2-only peer without it fails with:
 
 ```text
 the peer has no TLS 1.3, which profile cnsa2 needs: add `versions: tls12` in this connection's TLS exception
 ```
 
-A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behind one sets `key_share: classical` in its `tls` section: it sends its profile's first classical group and lists the post-quantum ones, so a server that prefers them still gets them, one round trip later.
+A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behind one sets `key_share: classical` in its `tls` section: it sends its profile's first classical group and lists the post-quantum ones, so a server that prefers them still gets them, one round trip later. It reorders the profile's own groups only, and an exception's groups stay after them.
 
 `tls_handshakes_total{key_exchange}` reads `mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, and `classical` for the rest.
 

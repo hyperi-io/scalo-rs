@@ -24,8 +24,7 @@ use crate::crypto::{CryptoProfile, ExceptionError, KeyShare, TlsException};
 /// config is built on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSettings {
-    /// The profile.
-    pub profile: CryptoProfile,
+    profile: CryptoProfile,
     /// The key share a client sends first.
     pub key_share: KeyShare,
     exception: Option<Arc<Widening>>,
@@ -43,8 +42,7 @@ impl ProfileSettings {
     }
 
     /// These settings widened by `exception`, each entry after the profile's
-    /// own. The first time a process sees an exception, it logs its name,
-    /// reason and the lists it gives.
+    /// own.
     ///
     /// # Errors
     ///
@@ -55,8 +53,13 @@ impl ProfileSettings {
     pub fn with_exception(mut self, exception: &TlsException) -> Result<Self, ExceptionError> {
         let widening = Widening::resolve(self.profile, exception)?;
         self.exception = Some(Arc::new(widening));
-        self.log_exception();
         Ok(self)
+    }
+
+    /// The profile.
+    #[must_use]
+    pub fn profile(&self) -> CryptoProfile {
+        self.profile
     }
 
     /// The exception's name, or `None` on the profile alone.
@@ -93,20 +96,25 @@ impl ProfileSettings {
         self.lists().suites
     }
 
-    /// The key-exchange groups offered, the first one shared.
+    /// The key-exchange groups offered, the first one shared. A classical
+    /// key share reorders the profile's own groups, and an exception's stay
+    /// after them.
     #[must_use]
     pub fn kx_groups(&self) -> Vec<&'static dyn SupportedKxGroup> {
-        let mut groups = self.lists().groups;
+        let mut groups = profile_lists(self.profile).groups.clone();
         if self.key_share == KeyShare::Classical {
             // Stable, so each half keeps the list's order.
             groups.sort_by_key(|group| is_post_quantum(group.name()));
+        }
+        if let Some(widening) = &self.exception {
+            groups.extend(widening.added().groups.iter().copied());
         }
         groups
     }
 
     /// The certificate and handshake signatures accepted. The profile's own
-    /// schemes are held to the key each names, and an exception's take every
-    /// algorithm aws-lc-rs maps to them.
+    /// schemes are held to the key each names, and an exception's take the
+    /// algorithms aws-lc-rs maps to them on that key's curve or a larger one.
     #[must_use]
     pub fn signatures(&self) -> WebPkiSupportedAlgorithms {
         let added = self
@@ -127,12 +135,13 @@ impl ProfileSettings {
         Arc::new(provider)
     }
 
-    /// Log the lists an exception gives, once per process for each exception.
-    fn log_exception(&self) {
+    /// Log the lists the exception gives `connection`, once per process for
+    /// each connection and exception.
+    pub(crate) fn log_exception(&self, connection: Option<&str>) {
         let Some(widening) = &self.exception else {
             return;
         };
-        widening.log_once(self.profile, &self.lists());
+        widening.log_once(self.profile, connection, &self.lists());
     }
 }
 
@@ -162,10 +171,43 @@ pub(crate) fn key_exchange_label(group: Option<NamedGroup>) -> &'static str {
 
 type Algorithms = &'static [&'static dyn SignatureVerificationAlgorithm];
 
+/// The size of an ECDSA key's curve, `None` for any other key.
+fn ecdsa_curve_bits(algorithm: &dyn SignatureVerificationAlgorithm) -> Option<u16> {
+    use rustls::pki_types::alg_id;
+
+    let key = algorithm.public_key_alg_id();
+    [
+        (alg_id::ECDSA_P256, 256),
+        (alg_id::ECDSA_P384, 384),
+        (alg_id::ECDSA_P521, 521),
+    ]
+    .into_iter()
+    .find_map(|(id, bits)| (id == key).then_some(bits))
+}
+
+/// `algorithms` without an ECDSA key on a smaller curve than the first one's,
+/// the key the scheme names.
+fn no_smaller_curve(algorithms: Algorithms) -> Algorithms {
+    let Some(named) = algorithms.first().and_then(|a| ecdsa_curve_bits(*a)) else {
+        return algorithms;
+    };
+    let kept: Vec<_> = algorithms
+        .iter()
+        .copied()
+        .filter(|a| ecdsa_curve_bits(*a).is_none_or(|bits| bits >= named))
+        .collect();
+    if kept.len() == algorithms.len() {
+        algorithms
+    } else {
+        Box::leak(kept.into_boxed_slice())
+    }
+}
+
 /// The signature set with `held` schemes on the first algorithm aws-lc-rs
 /// maps each to, the one whose key the scheme names, and `open` schemes on
-/// all of theirs. rustls takes `'static` slices, so each distinct set is
-/// built once and kept, which the profiles and configured exceptions bound.
+/// each of theirs whose ECDSA curve is no smaller than that key's. rustls
+/// takes `'static` slices, so each distinct set is built once and kept, which
+/// the profiles and configured exceptions bound.
 fn signature_set(held: &[SignatureScheme], open: &[SignatureScheme]) -> WebPkiSupportedAlgorithms {
     type Key = (Vec<SignatureScheme>, Vec<SignatureScheme>);
     static SETS: LazyLock<Mutex<Vec<(Key, WebPkiSupportedAlgorithms)>>> =
@@ -187,7 +229,10 @@ fn signature_set(held: &[SignatureScheme], open: &[SignatureScheme]) -> WebPkiSu
     let mapping: Vec<(SignatureScheme, Algorithms)> = held
         .iter()
         .map(|scheme| (*scheme, mapped(scheme).get(..1).unwrap_or_default()))
-        .chain(open.iter().map(|scheme| (*scheme, mapped(scheme))))
+        .chain(
+            open.iter()
+                .map(|scheme| (*scheme, no_smaller_curve(mapped(scheme)))),
+        )
         .collect();
     let mut all: Vec<&'static dyn SignatureVerificationAlgorithm> = Vec::new();
     let id = |a: &dyn SignatureVerificationAlgorithm| (a.public_key_alg_id(), a.signature_alg_id());
@@ -264,6 +309,76 @@ mod tests {
                 .map(|a| (a.public_key_alg_id(), a.signature_alg_id()))
                 .collect();
             assert_eq!(got, algorithms, "{case}");
+        }
+    }
+
+    /// An exception's ECDSA scheme verifies on the curve it names or a larger
+    /// one, never a smaller one, an RSA scheme keeps every key aws-lc-rs maps
+    /// to it, and an exception's groups stay after the profile's whatever
+    /// the key share.
+    #[test]
+    fn an_exception_keeps_its_curve_and_its_place() {
+        use rustls::NamedGroup as G;
+        use rustls::SignatureScheme as S;
+
+        let widened = |exception: &TlsException, share| {
+            ProfileSettings::new(CryptoProfile::Cnsa2, share)
+                .with_exception(exception)
+                .unwrap()
+        };
+        let keys = |set: WebPkiSupportedAlgorithms, scheme: S| -> Vec<_> {
+            set.mapping
+                .iter()
+                .find(|(s, _)| *s == scheme)
+                .map_or_default(|(_, algorithms)| {
+                    algorithms.iter().map(|a| a.public_key_alg_id()).collect()
+                })
+        };
+        // (scheme named, the certificate keys its signatures verify on)
+        let cases = [
+            (
+                "ecdsa_secp521r1_sha512",
+                S::ECDSA_NISTP521_SHA512,
+                vec![alg_id::ECDSA_P521],
+            ),
+            (
+                "ecdsa_secp256r1_sha256",
+                S::ECDSA_NISTP256_SHA256,
+                vec![alg_id::ECDSA_P256, alg_id::ECDSA_P384, alg_id::ECDSA_P521],
+            ),
+            (
+                "rsa_pkcs1_sha256",
+                S::RSA_PKCS1_SHA256,
+                keys(provider_signatures(), S::RSA_PKCS1_SHA256),
+            ),
+        ];
+        for (name, scheme, want) in cases {
+            let exception = TlsException::new("edge", "a reason").signatures([name]);
+            let got = keys(widened(&exception, KeyShare::Profile).signatures(), scheme);
+            assert!(!got.is_empty(), "{name}");
+            assert_eq!(got, want, "{name}");
+        }
+
+        let hybrid = super::super::hybrid::name();
+        let x25519 = TlsException::new("edge", "a reason").groups(["x25519"]);
+        // (key share, the groups offered in order)
+        let cases = [
+            (
+                KeyShare::Profile,
+                vec![G::MLKEM1024, hybrid, G::secp384r1, G::X25519],
+            ),
+            (
+                KeyShare::Classical,
+                vec![G::secp384r1, G::MLKEM1024, hybrid, G::X25519],
+            ),
+        ];
+        for (share, want) in cases {
+            let got: Vec<G> = widened(&x25519, share)
+                .kx_groups()
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(got, want, "{share:?}");
         }
     }
 

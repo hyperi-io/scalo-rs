@@ -40,7 +40,7 @@ impl TlsFailure {
     pub fn of(error: &rustls::Error, settings: &ProfileSettings) -> Option<Self> {
         use rustls::{AlertDescription as A, CertificateError as C, PeerIncompatible as P};
 
-        let profile = settings.profile;
+        let profile = settings.profile();
         let no_shared = |axis| Self::NoSharedParameters { profile, axis };
         let version = || Self::VersionMismatch {
             profile,

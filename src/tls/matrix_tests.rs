@@ -335,3 +335,106 @@ async fn each_axis_lets_through_the_peer_it_names() {
         );
     }
 }
+
+/// A cnsa2 listener whose exception adds `ecdsa_secp256r1_sha256` takes a
+/// client certificate on a P-256 chain, and the same listener without it
+/// refuses the certificate.
+#[tokio::test]
+async fn a_listener_exception_admits_the_client_certificate_it_names() {
+    let server_ca = TestCa::new("listener ca");
+    let client_ca = TestCa::p256("p-256 client ca");
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = ca_file(&dir, &server_ca, "server-ca.pem").await;
+    let client_ca_file = ca_file(&dir, &client_ca, "client-ca.pem").await;
+    let (server_leaf, client_leaf) = (server_ca.server("listener"), client_ca.client("p-256"));
+    let mut files = Vec::new();
+    for (name, pem) in [
+        ("cert.pem", &server_leaf.cert_pem),
+        ("key.pem", &server_leaf.key_pem),
+        ("client.pem", &client_leaf.cert_pem),
+        ("client-key.pem", &client_leaf.key_pem),
+    ] {
+        let path = dir.path().join(name);
+        tokio::fs::write(&path, pem).await.unwrap();
+        files.push(path);
+    }
+    let presenting = client(&trusted, CryptoProfile::Cnsa2).with_identity(&files[2], &files[3]);
+    let p256 = TlsException::new("p256-clients", "the agents hold P-256 certificates")
+        .signatures(["ecdsa_secp256r1_sha256"]);
+
+    // (the listener's exception, what the client's handshake comes to)
+    let cases = [
+        (None, Err(Some(TlsFailure::ClientCertRejected))),
+        (
+            Some(p256),
+            Ok(Agreed::tls13(C::TLS13_AES_256_GCM_SHA384, G::MLKEM1024)),
+        ),
+    ];
+    for (exception, want) in cases {
+        let config = super::ServerTlsConfig {
+            client_auth: ClientAuth::Required,
+            ca_files: vec![client_ca_file.clone()],
+            reload_interval_secs: 0,
+            exception: exception.clone(),
+            ..super::ServerTlsConfig::from_files(files[0].clone(), files[1].clone())
+        };
+        let server = super::ServerTls::load(&config).await.unwrap();
+        assert_eq!(
+            handshake(&presenting, server.server_config()),
+            want,
+            "{exception:?}"
+        );
+    }
+}
+
+/// A client counts each full handshake in `tls_client_handshakes_total`,
+/// under its exception's name, or `none` without one.
+#[cfg(all(feature = "metrics-core", feature = "otel-metrics"))]
+#[tokio::test]
+async fn a_client_counts_its_handshakes_under_its_exception() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let ca = TestCa::new("count ca");
+    let dir = tempfile::tempdir().unwrap();
+    let ca_file = ca_file(&dir, &ca, "ca.pem").await;
+    let (server, _files) = server_tls(&ca, CryptoProfile::Cnsa2, &[]).await;
+    let named = TlsException::new("counted", "the peer has X25519").groups(["x25519"]);
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        for tls in [
+            client(&ca_file, CryptoProfile::Cnsa2),
+            client(&ca_file, CryptoProfile::Cnsa2).with_exception(named),
+        ] {
+            assert!(handshake(&tls, server.server_config()).is_ok());
+        }
+    });
+    let mut counted: Vec<(Vec<(String, String)>, u64)> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "tls_client_handshakes_total")
+        .map(|(key, _, _, value)| {
+            let mut labels: Vec<(String, String)> = key
+                .key()
+                .labels()
+                .map(|l| (l.key().to_string(), l.value().to_string()))
+                .collect();
+            labels.sort();
+            let count = match value {
+                DebugValue::Counter(count) => count,
+                DebugValue::Gauge(_) | DebugValue::Histogram(_) => 0,
+            };
+            (labels, count)
+        })
+        .collect();
+    counted.sort();
+    let label = |exception: &str| {
+        vec![
+            ("exception".to_string(), exception.to_string()),
+            ("protocol".to_string(), "1.3".to_string()),
+        ]
+    };
+    assert_eq!(counted, vec![(label("counted"), 1), (label("none"), 1)]);
+}

@@ -435,6 +435,12 @@ fn tls(registry: &MetricRegistry) {
             )
             .labels(&["protocol", "key_exchange", "exception"]),
             Series::counter(
+                "tls_client_handshakes_total",
+                "Full client TLS handshakes whose server signature verified, by protocol and \
+                 TLS exception (its name, or none). A resumed session is not counted",
+            )
+            .labels(&["protocol", "exception"]),
+            Series::counter(
                 "tls_handshake_failures_total",
                 "Server TLS handshakes that failed, by reason",
             )

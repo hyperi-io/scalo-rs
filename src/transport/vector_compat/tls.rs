@@ -31,7 +31,8 @@ pub(super) fn channel_tls(
 ) -> TransportResult<ChannelTls> {
     let tls = section
         .client_tls()
-        .map_err(|e| config_error(e.to_string()))?;
+        .map_err(|e| config_error(e.to_string()))?
+        .with_connection(endpoint);
     ChannelTls::for_origin(&tls, endpoint).map_err(config_error)
 }
 

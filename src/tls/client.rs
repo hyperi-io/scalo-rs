@@ -73,6 +73,9 @@ pub struct ClientTls {
     /// The name the server's certificate is checked against, in place of the
     /// endpoint's host.
     pub server_name: Option<String>,
+    /// The connection's name in the exception's startup log, so each
+    /// connection that names one logs it. `None` logs it once a process.
+    pub connection: Option<String>,
 }
 
 impl ClientTls {
@@ -160,6 +163,14 @@ impl ClientTls {
         self
     }
 
+    /// Name the connection in the exception's startup log. A URL is cut to
+    /// its host and port, so no credentials or path reach the log.
+    #[must_use]
+    pub fn with_connection(mut self, name: &str) -> Self {
+        self.connection = Some(connection_name(name));
+        self
+    }
+
     /// The profile widened by the exception, if any.
     ///
     /// # Errors
@@ -195,6 +206,7 @@ impl ClientTlsConfig {
             identity_pem: None,
             pin_sha256: self.pin_sha256.clone(),
             server_name: self.server_name.clone(),
+            connection: None,
         };
         match self.identity().map_err(TlsError::Build)? {
             Some(ClientIdentitySource::Paths { cert, key }) => tls = tls.with_identity(cert, key),
@@ -227,10 +239,22 @@ impl ClientTlsConfig {
                 .cloned()
                 .unwrap_or_default()
                 .client_tls()
-                .map(Some)
+                .map(|tls| Some(tls.with_connection(endpoint)))
                 .map_err(|e| e.to_string()),
         }
     }
+}
+
+/// `name`, or its host and port when it is a URL, without credentials or path.
+fn connection_name(name: &str) -> String {
+    let Some((_, rest)) = name.split_once("://") else {
+        return name.to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .to_string()
 }
 
 /// Build a rustls [`ClientConfig`] for `tls`.
@@ -297,7 +321,12 @@ pub(crate) fn build_client_tls_with(
     };
     let builder = builder
         .dangerous()
-        .with_custom_certificate_verifier(pin::checked(verifier, &tls.pin_sha256, tls.profile));
+        .with_custom_certificate_verifier(pin::checked(
+            verifier,
+            &tls.pin_sha256,
+            tls.profile,
+            settings.exception_name(),
+        ));
     let identity = match (&tls.identity, &tls.identity_pem) {
         (Some(_), Some(_)) => {
             return Err(TlsError::Build(
@@ -314,9 +343,11 @@ pub(crate) fn build_client_tls_with(
             .map_err(|e| TlsError::Build(format!("client certificate: {e}")))?,
         None => builder.with_no_client_auth(),
     };
+    settings.log_exception(tls.connection.as_deref());
     tracing::info!(
-        profile = settings.profile.as_str(),
-        exception = settings.exception_name().unwrap_or("none"),
+        connection = tls.connection.as_deref().unwrap_or(""),
+        profile = settings.profile().as_str(),
+        exception = settings.exception_name().unwrap_or(crate::crypto::NO_EXCEPTION),
         trust = %tls.trust,
         ca_files = tls.ca_paths.len(),
         mutual_tls = tls.presents_identity(),
