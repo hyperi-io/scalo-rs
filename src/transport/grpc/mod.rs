@@ -86,6 +86,7 @@ use super::tonic_channel::ChannelTls;
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender};
 use super::types::{Message, PayloadFormat, SendResult};
 use super::work_batch::{Record, WorkBatch};
+use batch::{Body, Framed};
 use pending::{Held, Outcome, PendingRegistry};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -649,24 +650,78 @@ fn native_server(
     server
 }
 
-type Client = proto::transport_client::TransportClient<tonic::transport::Channel>;
+/// A `Transport` service method: its name and its request path.
+struct Method {
+    name: &'static str,
+    path: &'static str,
+}
 
-/// The client each RPC goes out on.
+const SERVICE: &str = "scalo.transport.v1.Transport";
+const PUSH: Method = Method {
+    name: "Push",
+    path: "/scalo.transport.v1.Transport/Push",
+};
+const ROUTE_BATCH: Method = Method {
+    name: "RouteBatch",
+    path: "/scalo.transport.v1.Transport/RouteBatch",
+};
+
+/// The channel each RPC goes out on.
 #[derive(Clone)]
-enum Clients {
+enum Channels {
     /// One lazily dialled channel for the transport's life.
-    Kept(Client),
+    Kept(tonic::transport::Channel),
     /// A channel per RPC, dialled where a caller's resolver says at the time
     /// and closed once the RPC is dropped.
-    Fresh(Arc<dyn Fn() -> Client + Send + Sync>),
+    Fresh(Arc<dyn Fn() -> tonic::transport::Channel + Send + Sync>),
+}
+
+/// The channels RPCs go out on, with the decoding limit and compression each
+/// call uses.
+#[derive(Clone)]
+struct Clients {
+    channels: Channels,
+    max_message_size: usize,
+    encoding: Option<tonic::codec::CompressionEncoding>,
 }
 
 impl Clients {
-    fn get(&self) -> Client {
-        match self {
-            Self::Kept(client) => client.clone(),
-            Self::Fresh(dial) => dial(),
+    /// Call `method` as a generated client would. `codec` sets what the
+    /// request and answer are, so `RouteBatch` can send a body framed ahead of
+    /// the call.
+    async fn unary<C>(
+        &self,
+        method: &Method,
+        mut request: Request<C::Encode>,
+        codec: C,
+    ) -> Result<Response<C::Decode>, Status>
+    where
+        C: tonic::codec::Codec,
+        C::Encode: Sync,
+        C::Decode: Sync,
+    {
+        let channel = match &self.channels {
+            Channels::Kept(channel) => channel.clone(),
+            Channels::Fresh(dial) => dial(),
+        };
+        // No encoding limit: tonic's refusal arrives as a stream reset that
+        // reads as an outage, so send and send_batch check the size instead.
+        let mut grpc =
+            tonic::client::Grpc::new(channel).max_decoding_message_size(self.max_message_size);
+        for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
+            grpc = grpc.accept_compressed(accepted);
         }
+        if let Some(encoding) = self.encoding {
+            grpc = grpc.send_compressed(encoding);
+        }
+        grpc.ready()
+            .await
+            .map_err(|e| Status::unknown(format!("Service was not ready: {e}")))?;
+        request
+            .extensions_mut()
+            .insert(tonic::GrpcMethod::new(SERVICE, method.name));
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static(method.path);
+        grpc.unary(request, path, codec).await
     }
 }
 
@@ -682,42 +737,33 @@ fn build_client(
     let ep = super::tonic_channel::endpoint(endpoint, None, tls.is_some())
         .map_err(TransportError::Config)?;
     let (tls, settings) = tls.unzip();
-    let (max_message_size, send_timeout_ms) = (config.max_message_size, config.send_timeout_ms);
-    let encoding = super::tonic_channel::encoding(config.compression.codec);
-    // No encoding limit: tonic's refusal arrives as a stream reset that
-    // reads as an outage, so send and send_batch check the size instead.
-    let client = move |channel: tonic::transport::Channel| {
-        let mut client = Client::new(channel).max_decoding_message_size(max_message_size);
-        for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
-            client = client.accept_compressed(accepted);
-        }
-        match encoding {
-            Some(encoding) => client.send_compressed(encoding),
-            None => client,
-        }
-    };
-
-    let clients = match resolver {
-        None => Clients::Kept(client(super::tonic_channel::lazy_channel(
+    let send_timeout_ms = config.send_timeout_ms;
+    let channels = match resolver {
+        None => Channels::Kept(super::tonic_channel::lazy_channel(
             ep,
             send_timeout_ms,
             config.proxy.dialer()?,
             tls,
-        ))),
+        )),
         // A kept channel would outlive a moved answer.
         Some(resolver) => {
             super::resolver::refuse_proxy(&config.proxy, "gRPC")?;
             let dial = super::resolver::ResolvedDial::new(resolver, endpoint)
                 .map_err(TransportError::Config)?;
-            Clients::Fresh(Arc::new(move || {
-                client(super::tonic_channel::resolved_channel(
+            Channels::Fresh(Arc::new(move || {
+                super::tonic_channel::resolved_channel(
                     ep.clone(),
                     send_timeout_ms,
                     dial.clone(),
                     tls.clone(),
-                ))
+                )
             }))
         }
+    };
+    let clients = Clients {
+        channels,
+        max_message_size: config.max_message_size,
+        encoding: super::tonic_channel::encoding(config.compression.codec),
     };
     Ok((clients, settings))
 }
@@ -1199,8 +1245,9 @@ impl TransportSender for GrpcTransport {
         #[cfg(feature = "metrics")]
         let in_flight = InFlight::enter(&self.inflight);
 
-        let mut client = clients.get();
-        let result = match within_send_timeout(self.send_timeout_ms, client.push(request)).await {
+        let codec = tonic_prost::ProstCodec::<proto::PushRequest, proto::PushResponse>::default();
+        let rpc = clients.unary(&PUSH, request, codec);
+        let result = match within_send_timeout(self.send_timeout_ms, rpc).await {
             Ok(_) => {
                 refusals.clear("grpc");
                 Self::count_sent(1, payload_len as u64);
@@ -1227,9 +1274,10 @@ impl TransportSender for GrpcTransport {
     /// Send a whole batch of records in ONE `RouteBatch` RPC.
     ///
     /// Native batch override of [`TransportSender::send_batch`]: serde-less
-    /// scalo<->scalo transfer. Records map to a proto
-    /// [`Batch`](proto::Batch) via [`batch::records_to_proto`]; payloads travel
-    /// as OPAQUE `bytes`, the JSON / MsgPack codec is NEVER invoked in transit.
+    /// scalo<->scalo transfer. Records are framed as a proto
+    /// [`Batch`](proto::Batch) body without a copy of each record's headers.
+    /// Payloads travel as OPAQUE `bytes`, the JSON / MsgPack codec is NEVER
+    /// invoked in transit.
     ///
     /// Commit tokens and inline-DLQ entries are NOT sent -- the SENDER's local
     /// concern. Pass the records (e.g. `&workbatch.records`). The caller fires
@@ -1343,20 +1391,11 @@ impl TransportSender for GrpcTransport {
     }
 }
 
-/// A record as a field of a `Batch` body, and the bytes it adds to the body.
-struct Framed {
-    record: proto::Record,
-    len: usize,
-}
-
 /// `record` as a field of a `Batch` body.
 #[cfg(test)]
 fn as_field(record: &Record) -> Framed {
-    let record = batch::record_ref_to_proto(record);
-    // The record as a field of `Batch`: its tag, its length prefix, then the
-    // record itself, so the parts sum to the body's encoded length.
-    let len = prost::encoding::message::encoded_len(1, &record);
-    Framed { record, len }
+    let mut framed = batch::frame_all(&[(record, batch::record_field_len(record))]);
+    framed.remove(0)
 }
 
 /// `record`'s encoded length as a field of a `Batch` body, or `None`, warned
@@ -1379,52 +1418,27 @@ fn sized(record: &Record, limit: usize) -> Option<usize> {
     Some(len)
 }
 
-/// `record` as a field of a `Batch` body, or `None` as [`sized`] says.
-fn frame(record: &Record, limit: usize) -> Option<Framed> {
-    sized(record, limit).map(|len| Framed {
-        record: batch::record_ref_to_proto(record),
-        len,
-    })
-}
-
 /// `records` framed for `limit` again, for a block framed once before: a record
 /// over it was warned of and counted then, so it is left out quietly.
 fn reframed(records: Vec<&Record>, limit: usize) -> Vec<Framed> {
-    records
+    let sized: Vec<_> = records
         .into_iter()
-        .filter_map(|record| {
-            let len = batch::record_field_len(record);
-            (len <= limit).then(|| Framed {
-                record: batch::record_ref_to_proto(record),
-                len,
-            })
-        })
-        .collect()
-}
-
-/// `records` framed for `limit`, in order, counting the ones left out in
-/// `left_out`.
-fn frames<'a>(
-    records: Vec<&'a Record>,
-    limit: usize,
-    left_out: &'a mut u64,
-) -> impl Iterator<Item = Framed> + 'a {
-    records.into_iter().filter_map(move |record| {
-        let framed = frame(record, limit);
-        *left_out += u64::from(framed.is_none());
-        framed
-    })
+        .map(|record| (record, batch::record_field_len(record)))
+        .filter(|&(_, len)| len <= limit)
+        .collect();
+    batch::frame_all(&sized)
 }
 
 /// Cut `records` into `Batch` bodies that each encode within `limit`, in
 /// order.
-fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: usize) -> Vec<proto::Batch> {
-    let mut batches = Vec::new();
+fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: usize) -> Vec<Body> {
+    let mut bodies = Vec::new();
     let mut current = Vec::new();
     let mut current_len = 0;
-    for Framed { record, len } in records {
+    for record in records {
+        let len = record.len();
         if current_len + len > limit {
-            batches.push(proto::Batch {
+            bodies.push(Body {
                 records: std::mem::take(&mut current),
             });
             current_len = 0;
@@ -1433,17 +1447,16 @@ fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: usize) -> Vec
         current.push(record);
     }
     if !current.is_empty() {
-        batches.push(proto::Batch { records: current });
+        bodies.push(Body { records: current });
     }
-    batches
+    bodies
 }
 
 /// Split `records` into `Batch` bodies that each encode within `limit`, in
 /// order, and count the records left out.
-fn batches_within(records: Vec<&Record>, limit: usize) -> (Vec<proto::Batch>, u64) {
-    let mut left_out = 0_u64;
-    let batches = bodies_within(frames(records, limit, &mut left_out), limit);
-    (batches, left_out)
+fn batches_within(records: Vec<&Record>, limit: usize) -> (Vec<Body>, u64) {
+    let (sized, left_out) = sized_within(records, limit);
+    (bodies_within(batch::frame_all(&sized), limit), left_out)
 }
 
 /// `records` within `limit` with their encoded lengths, in order, and the
@@ -1459,17 +1472,6 @@ fn sized_within(records: Vec<&Record>, limit: usize) -> (Vec<(&Record, usize)>, 
         })
         .collect();
     (sized, left_out)
-}
-
-/// `sized` records framed, their lengths taken as counted.
-fn framed_from(sized: &[(&Record, usize)]) -> Vec<Framed> {
-    sized
-        .iter()
-        .map(|&(record, len)| Framed {
-            record: batch::record_ref_to_proto(record),
-            len,
-        })
-        .collect()
 }
 
 /// Count records `send_batch` left out of a block: they were dropped, not
@@ -1518,12 +1520,15 @@ impl GrpcTransport {
             // the block is kept.
             let again = || reframed(self.outbound(records).0, self.max_message_size);
             stage
-                .send(framed, || framed_from(&sized), deadline, again)
+                .send(framed, || batch::frame_all(&sized), deadline, again)
                 .await
         } else {
             // A block over the ceiling goes as several requests in order.
-            wire.send_bodies(bodies_within(framed_from(&sized), self.max_message_size))
-                .await
+            wire.send_bodies(bodies_within(
+                batch::frame_all(&sized),
+                self.max_message_size,
+            ))
+            .await
         };
         (result, left_out)
     }
@@ -1560,12 +1565,12 @@ impl Wire {
 
     /// Send `bodies` in order, one `RouteBatch` RPC each, stopping at the first
     /// that is not `Ok`.
-    async fn send_bodies(&self, bodies: Vec<proto::Batch>) -> SendResult {
+    async fn send_bodies(&self, bodies: Vec<Body>) -> SendResult {
         self.answer_to(bodies).await.result
     }
 
     /// As `send_bodies`, with the status code of the RPC that failed.
-    async fn answer_to(&self, bodies: Vec<proto::Batch>) -> Answer {
+    async fn answer_to(&self, bodies: Vec<Body>) -> Answer {
         for body in bodies {
             let answer = self.route_batch(body).await;
             if !answer.result.is_ok() {
@@ -1579,12 +1584,12 @@ impl Wire {
     }
 
     /// Send one `Batch` body as a `RouteBatch` RPC under `send_timeout_ms`.
-    async fn route_batch(&self, proto_batch: proto::Batch) -> Answer {
-        let sent_count = proto_batch.records.len();
+    async fn route_batch(&self, body: Body) -> Answer {
+        let sent_count = body.records.len();
         #[cfg(feature = "metrics")]
-        let payload_bytes: usize = proto_batch.records.iter().map(|r| r.payload.len()).sum();
+        let payload_bytes = body.payload_len();
 
-        let mut request = tonic::Request::new(proto_batch);
+        let mut request = tonic::Request::new(body);
 
         // Inject W3C traceparent into gRPC metadata.
         #[cfg(feature = "transport-trace")]
@@ -1604,8 +1609,7 @@ impl Wire {
         #[cfg(feature = "metrics")]
         let in_flight = InFlight::enter(&self.inflight);
 
-        let mut client = self.clients.get();
-        let rpc = client.route_batch(request);
+        let rpc = self.clients.unary(&ROUTE_BATCH, request, batch::BodyCodec);
         let mut code = None;
         let result = match within_send_timeout(self.send_timeout_ms, rpc).await {
             Ok(response) => {
@@ -3504,14 +3508,10 @@ mod tests {
         let total: usize = batches.iter().map(|b| b.records.len()).sum();
         assert_eq!(total, 40, "no record lost in the split");
         for b in &batches {
-            assert!(prost::Message::encoded_len(b) <= limit);
+            let bytes = b.to_vec();
+            assert_eq!(bytes.len(), b.encoded_len());
+            assert!(bytes.len() <= limit);
         }
-        let framed: usize = batches[0]
-            .records
-            .iter()
-            .map(|r| prost::encoding::message::encoded_len(1, r))
-            .sum();
-        assert_eq!(framed, prost::Message::encoded_len(&batches[0]));
     }
 
     #[cfg(feature = "metrics")]

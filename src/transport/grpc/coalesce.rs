@@ -753,7 +753,7 @@ mod tests {
                 vec![as_field(&record(&name))]
             };
             let block = || vec![as_field(&record(&name))];
-            let framed = as_field(&record(&name)).len;
+            let framed = as_field(&record(&name)).len();
             stage
                 .send(framed, block, super::Deadline::after(0), again)
                 .await
