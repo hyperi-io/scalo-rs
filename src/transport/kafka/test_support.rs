@@ -239,6 +239,9 @@ const START_DEADLINE: Duration = Duration::from_secs(240);
 /// How long an image may take to pull.
 const PULL_DEADLINE: Duration = Duration::from_secs(300);
 
+/// Starts a broker gets when another process took one of its ports first.
+const START_ATTEMPTS: u32 = 3;
+
 /// The SCRAM-SHA-512 user the broker is formatted with.
 // Kept: consumer suites may log in with this user, so a new value changes their broker login.
 pub const SCRAM_USER: &str = "dfe";
@@ -540,6 +543,20 @@ impl TlsBroker {
     /// The docker CLI's complaint when an image will not pull, the files will
     /// not copy in, or the broker does not come up.
     pub async fn start(suite: &Suite, test: &str) -> Result<Self, String> {
+        // `free_port` can't hold a port until the broker binds it, so a broker
+        // that lost one to another process starts again on fresh ports.
+        let mut attempt = 1;
+        loop {
+            match Self::start_once(suite, test).await {
+                Err(e) if attempt < START_ATTEMPTS && e.contains("Address already in use") => {
+                    attempt += 1;
+                }
+                started => return started,
+            }
+        }
+    }
+
+    async fn start_once(suite: &Suite, test: &str) -> Result<Self, String> {
         let pki = Pki::generate(suite, test).await;
         let ports = Ports {
             controller: free_port(),
