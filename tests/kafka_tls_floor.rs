@@ -7,14 +7,14 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! librdkafka has no version property, so scalo writes the floor into the
-//! file `OPENSSL_CONF` names and OpenSSL reads it at its first TLS context.
+//! file `OPENSSL_CONF` names and OpenSSL reads it when it starts.
 //! That is once per process, so each row re-runs this binary as a probe in a
 //! process of its own, with the environment a deployment would give it, and
 //! sends one record to Apache Kafka in Docker:
 //!
 //! - `cnsa2` against a TLS 1.2-only listener is refused, naming TLS 1.3.
 //! - `cnsa2` reaches a TLS 1.3-only listener.
-//! - With `OPENSSL_CONF` unset the client fails to load, unless its exception
+//! - With `OPENSSL_CONF` unset or empty the client fails to load, unless its exception
 //!   enables TLS 1.2. Then it reaches the TLS 1.2-only listener: the floor,
 //!   and nothing else, refused row one.
 //! - A TLS 1.2 exception under a floor scalo wrote fails to load, and under
@@ -74,8 +74,8 @@ fn ran_as_probe() -> bool {
         ..scalo::config::ConfigOptions::default()
     })
     .expect("the probe's cascade");
-    let missing_at_start =
-        std::env::var_os("OPENSSL_CONF").is_some_and(|path| !std::path::Path::new(&path).exists());
+    let missing_at_start = std::env::var_os("OPENSSL_CONF")
+        .is_some_and(|path| !path.is_empty() && !std::path::Path::new(&path).exists());
     let outcome = if missing_at_start {
         "the floor file was missing after config::setup".to_string()
     } else {
@@ -210,6 +210,8 @@ async fn the_floor_holds_on_each_row() {
         std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )
     .expect("the operator's file mode");
+    // A pod can override an image's OPENSSL_CONF but not remove it.
+    let empty = std::path::Path::new("");
     // (row, listener, CA, OPENSSL_CONF, exception, the outcome starts with, and names)
     let rows: [(
         &str,
@@ -219,7 +221,7 @@ async fn the_floor_holds_on_each_row() {
         Option<&str>,
         &str,
         &str,
-    ); 8] = [
+    ); 10] = [
         (
             "cnsa2 against TLS 1.2 only",
             &broker.tls12_only,
@@ -252,6 +254,24 @@ async fn the_floor_holds_on_each_row() {
             &broker.tls12_only,
             &ca,
             None,
+            Some("tls12"),
+            "delivered",
+            "",
+        ),
+        (
+            "cnsa2 with OPENSSL_CONF empty",
+            &broker.tls13_only,
+            &ca,
+            Some(empty),
+            None,
+            "load refused",
+            "OPENSSL_CONF is unset",
+        ),
+        (
+            "tls12 with OPENSSL_CONF empty against TLS 1.2 only",
+            &broker.tls12_only,
+            &ca,
+            Some(empty),
             Some("tls12"),
             "delivered",
             "",
