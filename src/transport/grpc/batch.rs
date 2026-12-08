@@ -24,9 +24,10 @@
 //!
 //! ## Swappable wire
 //!
-//! The mapping is isolated to this module: a future hand-rolled frame could
-//! replace [`records_to_proto`] / [`proto_batch_to_records`] without touching
-//! the `WorkBatch` types or the transport traits.
+//! The mapping is isolated to this module. The sender frames records straight
+//! into a `Batch` body (`frame_all`, `BodyCodec`) with no proto copy of
+//! their keys or headers. The receiver decodes with prost and maps back with
+//! [`proto_batch_to_records`].
 //!
 //! ## What does NOT cross the wire
 //!
@@ -39,7 +40,8 @@
 use super::proto;
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Record, RecordMeta};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
+use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
 use std::sync::Arc;
 
 /// Map a scalo [`PayloadFormat`] onto the proto [`Format`](proto::Format).
@@ -87,9 +89,9 @@ pub(crate) fn record_to_proto(record: Record) -> proto::Record {
     )
 }
 
-/// Map a borrowed scalo [`Record`] onto a proto [`Record`](proto::Record), for
-/// a sender holding the caller's slice: the payload is shared by refcount and
-/// the headers are copied.
+/// Map a borrowed scalo [`Record`] onto a proto [`Record`](proto::Record): the
+/// payload is shared by refcount and the headers are copied.
+#[cfg(test)]
 pub(crate) fn record_ref_to_proto(record: &Record) -> proto::Record {
     let headers = record
         .headers
@@ -107,25 +109,35 @@ pub(crate) fn record_ref_to_proto(record: &Record) -> proto::Record {
     )
 }
 
-/// The bytes `record` adds to a `Batch` body as its field 1, as
-/// `prost::encoding::message::encoded_len(1, &record_ref_to_proto(record))`
-/// counts them, without building the proto record.
+/// The bytes `record` adds to a `Batch` body as its field 1, as prost counts
+/// them for the same proto record, without building one.
 pub(crate) fn record_field_len(record: &Record) -> usize {
-    use prost::encoding::{encoded_len_varint, key_len};
-    // A length-delimited field: its key, its length, then its bytes. Proto3
-    // leaves out an empty one.
-    let delimited = |tag: u32, len: usize| {
-        if len == 0 {
-            0
-        } else {
-            key_len(tag) + encoded_len_varint(len as u64) + len
-        }
-    };
+    let body = record_body_len(record);
+    key_len(1) + encoded_len_varint(body as u64) + body
+}
+
+/// A length-delimited field's encoded length: its key, its length, then its
+/// bytes. Proto3 leaves out an empty one.
+fn delimited_len(tag: u32, len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        key_len(tag) + encoded_len_varint(len as u64) + len
+    }
+}
+
+/// The encoded length of a `Header` body.
+fn header_body_len(key: &str, value: &[u8]) -> usize {
+    delimited_len(1, key.len()) + delimited_len(2, value.len())
+}
+
+/// The encoded length of `record` as a proto `Record` body.
+fn record_body_len(record: &Record) -> usize {
     let headers: usize = record
         .headers
         .iter()
         .map(|(key, value)| {
-            let header = delimited(1, key.len()) + delimited(2, value.len());
+            let header = header_body_len(key, value);
             key_len(3) + encoded_len_varint(header as u64) + header
         })
         .sum();
@@ -134,18 +146,174 @@ pub(crate) fn record_field_len(record: &Record) -> usize {
         Some(ts) => key_len(4) + encoded_len_varint(ts.cast_unsigned()) + key_len(5) + 1,
         None => 0,
     };
-    let format = format_to_proto(record.metadata.format) as i32;
+    let format = format_number(record);
     let format = if format == 0 {
         0
     } else {
-        key_len(6) + encoded_len_varint(i64::from(format).cast_unsigned())
+        key_len(6) + encoded_len_varint(format)
     };
-    let body = delimited(1, record.payload.len())
-        + delimited(2, record.key.as_deref().map_or(0, str::len))
+    delimited_len(1, record.payload.len())
+        + delimited_len(2, record.key.as_deref().map_or(0, str::len))
         + headers
         + timestamp
-        + format;
-    key_len(1) + encoded_len_varint(body as u64) + body
+        + format
+}
+
+/// `record`'s format as prost writes the enum's varint.
+fn format_number(record: &Record) -> u64 {
+    i64::from(format_to_proto(record.metadata.format) as i32).cast_unsigned()
+}
+
+/// Write a length-delimited field, left out when empty as proto3 leaves it.
+fn put_delimited(buf: &mut BytesMut, tag: u32, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(bytes.len() as u64, buf);
+        buf.put_slice(bytes);
+    }
+}
+
+/// A record framed as field 1 of a `Batch` body, without a proto copy of its
+/// key or headers.
+///
+/// `head` and `tail` are slices of one buffer shared by the records framed
+/// together, and `payload` shares the record's payload by refcount.
+#[derive(Debug, Clone)]
+pub(crate) struct Framed {
+    /// The record's field key and length, then the payload's key and length.
+    head: Bytes,
+    payload: Bytes,
+    /// The key, headers, timestamp and format fields.
+    tail: Bytes,
+}
+
+impl Framed {
+    /// The bytes this record adds to a `Batch` body.
+    pub(crate) fn len(&self) -> usize {
+        self.head.len() + self.payload.len() + self.tail.len()
+    }
+}
+
+/// `records` framed into one shared buffer. Each comes with its length as
+/// [`record_field_len`] counts it, which sizes the buffer.
+pub(crate) fn frame_all(records: &[(&Record, usize)]) -> Vec<Framed> {
+    let outside_payloads = records
+        .iter()
+        .map(|&(record, len)| len - record.payload.len())
+        .sum();
+    let mut buf = BytesMut::with_capacity(outside_payloads);
+    records
+        .iter()
+        .map(|&(record, _)| {
+            encode_key(1, WireType::LengthDelimited, &mut buf);
+            encode_varint(record_body_len(record) as u64, &mut buf);
+            if !record.payload.is_empty() {
+                encode_key(1, WireType::LengthDelimited, &mut buf);
+                encode_varint(record.payload.len() as u64, &mut buf);
+            }
+            let head = buf.split().freeze();
+
+            put_delimited(&mut buf, 2, record.key.as_deref().unwrap_or("").as_bytes());
+            for (key, value) in &record.headers {
+                encode_key(3, WireType::LengthDelimited, &mut buf);
+                encode_varint(header_body_len(key, value) as u64, &mut buf);
+                put_delimited(&mut buf, 1, key.as_bytes());
+                put_delimited(&mut buf, 2, value);
+            }
+            if let Some(ts) = record.metadata.timestamp_ms {
+                if ts != 0 {
+                    encode_key(4, WireType::Varint, &mut buf);
+                    encode_varint(ts.cast_unsigned(), &mut buf);
+                }
+                encode_key(5, WireType::Varint, &mut buf);
+                encode_varint(1, &mut buf);
+            }
+            let format = format_number(record);
+            if format != 0 {
+                encode_key(6, WireType::Varint, &mut buf);
+                encode_varint(format, &mut buf);
+            }
+            Framed {
+                head,
+                payload: record.payload.clone(),
+                tail: buf.split().freeze(),
+            }
+        })
+        .collect()
+}
+
+/// A `Batch` body of framed records, sent through [`BodyCodec`].
+#[derive(Debug, Default)]
+pub(crate) struct Body {
+    pub(crate) records: Vec<Framed>,
+}
+
+impl Body {
+    /// The body's encoded length.
+    #[cfg(test)]
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.records.iter().map(Framed::len).sum()
+    }
+
+    /// The payload bytes the body carries.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn payload_len(&self) -> usize {
+        self.records.iter().map(|r| r.payload.len()).sum()
+    }
+
+    /// Write the body as prost writes the same `proto::Batch`.
+    fn write_to(&self, buf: &mut impl BufMut) {
+        for record in &self.records {
+            buf.put_slice(&record.head);
+            buf.put_slice(&record.payload);
+            buf.put_slice(&record.tail);
+        }
+    }
+
+    /// The body's bytes on the wire.
+    #[cfg(test)]
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.encoded_len());
+        self.write_to(&mut bytes);
+        bytes
+    }
+}
+
+/// The `RouteBatch` codec: a framed [`Body`] out, a prost `BatchAck` back.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BodyCodec;
+
+/// Writes a [`Body`] into tonic's encode buffer.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BodyEncoder;
+
+impl tonic::codec::Encoder for BodyEncoder {
+    type Item = Body;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: Body,
+        buf: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), tonic::Status> {
+        item.write_to(buf);
+        Ok(())
+    }
+}
+
+impl tonic::codec::Codec for BodyCodec {
+    type Encode = Body;
+    type Decode = proto::BatchAck;
+    type Encoder = BodyEncoder;
+    type Decoder = tonic_prost::ProstDecoder<proto::BatchAck>;
+
+    fn encoder(&mut self) -> BodyEncoder {
+        BodyEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        tonic_prost::ProstDecoder::default()
+    }
 }
 
 /// The proto [`Record`](proto::Record) of its parts.
@@ -244,11 +412,14 @@ mod tests {
         }
     }
 
-    /// `record_field_len` counts what prost encodes for every field shape:
-    /// empty and set, a zero, negative and absent timestamp, each format, an
-    /// empty header key or value, and a payload past one varint byte of length.
+    /// `record_field_len` counts, and `frame_all` writes, what prost encodes for
+    /// every field shape: empty and set, a zero, negative and absent
+    /// timestamp, each format, an empty header key or value, and a payload past
+    /// one varint byte of length. Framed together, the records' bytes outside
+    /// their payloads sit end to end in one buffer.
     #[test]
     fn record_field_len_matches_what_prost_encodes() {
+        use prost::Message as _;
         let with = |f: &dyn Fn(&mut Record)| {
             let mut record = full_record();
             f(&mut record);
@@ -291,9 +462,31 @@ mod tests {
                 with(&|r| r.payload = Bytes::from(vec![7_u8; 70_000])),
             ),
         ];
-        for (case, record) in cases {
-            let want = prost::encoding::message::encoded_len(1, &record_ref_to_proto(&record));
-            assert_eq!(record_field_len(&record), want, "{case}");
+        for (case, record) in &cases {
+            let want = prost::encoding::message::encoded_len(1, &record_ref_to_proto(record));
+            assert_eq!(record_field_len(record), want, "{case}");
+            let body = Body {
+                records: frame_all(&[(record, want)]),
+            };
+            let prost = records_to_proto(vec![record.clone()]).encode_to_vec();
+            assert_eq!(body.to_vec(), prost, "{case}");
+        }
+
+        let sized: Vec<_> = cases
+            .iter()
+            .map(|(_, record)| (record, record_field_len(record)))
+            .collect();
+        let body = Body {
+            records: frame_all(&sized),
+        };
+        let all: Vec<Record> = cases.iter().map(|(_, record)| record.clone()).collect();
+        assert_eq!(body.to_vec(), records_to_proto(all).encode_to_vec());
+        let end = |b: &Bytes| b.as_ptr().wrapping_add(b.len());
+        for (i, framed) in body.records.iter().enumerate() {
+            assert_eq!(end(&framed.head), framed.tail.as_ptr(), "record {i}");
+            if let Some(next) = body.records.get(i + 1) {
+                assert_eq!(end(&framed.tail), next.head.as_ptr(), "record {i}");
+            }
         }
     }
 
