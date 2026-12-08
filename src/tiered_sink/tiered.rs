@@ -783,7 +783,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         };
         let count = records.len() as u64;
 
-        if self.should_use_hot_path().await {
+        if let Some(_admission) = self.should_use_hot_path().await {
             match self.try_hot_path(records).await {
                 Ok(()) => {
                     self.hot_path_count
@@ -861,8 +861,10 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         self
     }
 
-    /// Determine if we should attempt the hot path.
-    async fn should_use_hot_path(&self) -> bool {
+    /// The breaker's admission when we should attempt the hot path, `None` when
+    /// the send spools. A claimed half-open probe goes back if the admission
+    /// drops before the send records an outcome.
+    async fn should_use_hot_path(&self) -> Option<super::circuit::Admission<'_>> {
         // Observe the effective state for the gauge (side-effect-free).
         #[cfg(feature = "metrics")]
         ::metrics::gauge!("spool_circuit_state").set(match self.circuit.state().await {
@@ -879,12 +881,12 @@ impl<S: TransportSender + 'static> TieredSink<S> {
             OrderingMode::StrictFifo => self.spool_count.load(AtomicOrdering::Relaxed) == 0,
         };
         if !ordering_ok {
-            return false;
+            return None;
         }
 
         // Breaker gate LAST: this is the one call that may claim the half-open
         // probe, so we only take it when we are actually going to send.
-        self.circuit.allow_request().await
+        self.circuit.admit()
     }
 
     /// Try to send via hot path (direct to the downstream sender, no encode).
@@ -1804,6 +1806,36 @@ mod tests {
         // Third failure opens circuit
         tiered.send(&rec(b"3")).await.unwrap();
         assert_eq!(tiered.circuit_state().await, CircuitState::Open);
+
+        tiered.shutdown().await;
+    }
+
+    /// A half-open probe the sink answers `Fatal` to records no outcome, so the
+    /// next send probes at once rather than spooling until the reset timeout.
+    #[tokio::test]
+    async fn a_fatal_probe_leaves_the_next_send_to_probe() {
+        let dir = tempdir().unwrap();
+        let sink = TestSink::new();
+        sink.set_available(false);
+        let mut config = spilling_config(&dir.path().join("q"));
+        config.circuit_reset_timeout_ms = 100;
+        // The drain stays idle, so only these sends touch the breaker.
+        config.drain_interval_ms = 3_600_000;
+        let tiered = TieredSink::new(sink, config).await.unwrap();
+
+        tiered.send(&rec(b"trips")).await.unwrap();
+        assert_eq!(tiered.circuit_state().await, CircuitState::Open);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        tiered
+            .inner()
+            .answer_fatal(Some(|| TransportError::Send("refused".into())));
+        assert!(tiered.send(&rec(b"fatal")).await.is_err());
+
+        tiered.inner().answer_fatal(None);
+        tiered.inner().set_available(true);
+        tiered.send(&rec(b"probe again")).await.unwrap();
+        assert_eq!(tiered.hot_path_count(), 1, "the next send probed the sink");
 
         tiered.shutdown().await;
     }

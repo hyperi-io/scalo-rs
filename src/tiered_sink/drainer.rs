@@ -992,9 +992,9 @@ pub async fn drain_loop<S: TransportSender + 'static>(
         // Gate the drain through the breaker. When half-open this claims the
         // single recovery-probe permit, so the drainer alone probes the
         // recovering sink rather than racing the hot path onto it.
-        if !circuit.allow_request().await {
+        let Some(_admission) = circuit.admit() else {
             continue;
-        }
+        };
 
         // StrictFifo: hold the gate across dequeue + send + commit.
         let _gate = match &fifo_gate {

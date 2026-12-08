@@ -109,7 +109,7 @@ pub const MEMORY_LIMIT_HEADROOM_PERCENT: u64 = 25;
 
 impl MemoryProfile {
     /// The memory limit the profile implies: `max_bytes` plus
-    /// [`MEMORY_LIMIT_HEADROOM_PERCENT`], rounded up.
+    /// `MEMORY_LIMIT_HEADROOM_PERCENT`, rounded up.
     #[must_use]
     pub fn limit_bytes(&self) -> u64 {
         self.max_bytes.saturating_add(
