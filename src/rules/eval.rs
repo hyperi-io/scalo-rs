@@ -15,11 +15,9 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::Arc;
 
-use cel::common::value::{CowVal, Val};
-use grippo::number::{Number, NumberReading};
-use grippo::record::{Json, Miss, Record, Typed};
+use grippo::Value;
+use grippo::record::{Json, Kind, Miss, Record};
 
 use super::MAX_TARGETS;
 use super::compile::{Action, Condition, FieldId, Matcher, RuleSet, Test};
@@ -508,7 +506,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
             Condition::Always => true,
             Condition::Native(matcher) => self.matches(matcher, slots, cache),
             Condition::Lowered(program) => self.lowered_holds(program, slots),
-            Condition::Cel(program) => self.cel_holds(program, slots),
         }
     }
 
@@ -569,20 +566,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
         })
     }
 
-    fn cel_holds(&self, program: &cel::Program, slots: &[Option<Assignment<'a>>]) -> bool {
-        let Some(env) = &self.set.cel_env else {
-            return false;
-        };
-        let resolver = Resolver {
-            pass: self,
-            slots,
-            json: self.record.json(),
-        };
-        let mut context = cel::Context::with_env(Arc::clone(env));
-        context.set_variable_resolver(&resolver);
-        matches!(program.execute(&context), Ok(cel::Value::Bool(true)))
-    }
-
     fn resolve(
         &self,
         action: &'a Action,
@@ -599,84 +582,6 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
                     .map(|value| Cow::Borrowed(value.as_str()))
             }
         }
-    }
-}
-
-/// Feeds a CEL condition the record's fields and other targets' values, read
-/// as [`Pass::read`] reads them.
-struct Resolver<'p, 'a, R: ?Sized> {
-    pass: &'p Pass<'a, R>,
-    slots: &'p [Option<Assignment<'a>>],
-    json: Option<Cow<'a, [u8]>>,
-}
-
-impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
-    /// The record's top-level field `name` as a CEL value.
-    fn root(&self, name: &str) -> Option<cel::Value> {
-        let lazy = sonic_rs::get_from_slice(self.json.as_deref()?, [name]).ok()?;
-        let value: serde_json::Value = sonic_rs::from_str(lazy.as_raw_str()).ok()?;
-        Some(crate::expression::evaluator::json_to_cel(&value))
-    }
-}
-
-impl<R: FieldSource + ?Sized> cel::context::VariableResolver for Resolver<'_, '_, R> {
-    fn resolve<'b>(&'b self, name: &str) -> Option<CowVal<'b, 'b>> {
-        let value: Box<dyn Val> = self.value(name)?.try_into().ok()?;
-        Some(CowVal::Owned(value))
-    }
-}
-
-impl<R: FieldSource + ?Sized> Resolver<'_, '_, R> {
-    /// The value a CEL condition reads for `name`: another target's, else the
-    /// record's top-level field.
-    fn value(&self, name: &str) -> Option<cel::Value> {
-        let other = self
-            .pass
-            .set
-            .targets
-            .iter()
-            .position(|t| t.field.as_str() == name)
-            .filter(|&i| i != self.pass.target);
-        let Some(other) = other else {
-            return self.root(name);
-        };
-        if let Some(assigned) = &self.slots[other] {
-            return Some(cel::Value::String(Arc::new(assigned.value.to_string())));
-        }
-        let field = &self.pass.set.targets[other].field;
-        match self.pass.record.unassigned_target(field) {
-            Lookup::Text(text) => Some(cel::Value::String(Arc::new(text.into_owned()))),
-            Lookup::Number(text) => Some(match typed_number(&text) {
-                Typed::Int(n) => cel::Value::Int(n),
-                Typed::Uint(n) => cel::Value::UInt(n),
-                Typed::Double(n) => cel::Value::Float(n),
-                _ => cel::Value::String(Arc::new(text.into_owned())),
-            }),
-            Lookup::Null => Some(cel::Value::Null),
-            Lookup::Composite => self.root(name),
-            Lookup::Missing => None,
-        }
-    }
-}
-
-/// A number's text typed as a cel context built from JSON types it: an int
-/// when it fits `i64`, then a uint, then a double.
-fn typed_number(text: &str) -> Typed<'static> {
-    text.parse::<i64>()
-        .map(Typed::Int)
-        .or_else(|_| text.parse::<u64>().map(Typed::Uint))
-        .or_else(|_| text.parse::<f64>().map(Typed::Double))
-        .unwrap_or(Typed::Null)
-}
-
-/// A number's text typed without rounding: an int when it fits `i64`, then a
-/// uint, then a double, else the text as written.
-fn typed_number_exact(text: &str) -> Typed<'_> {
-    match NumberReading::Exact.read(text) {
-        Some(Number::Int(n)) => Typed::Int(n),
-        Some(Number::UInt(n)) => Typed::Uint(n),
-        Some(Number::Float(n)) => Typed::Double(n),
-        _ => Typed::Str(Cow::Borrowed(text)),
     }
 }
 
@@ -726,20 +631,30 @@ impl<'r> Record<'r> for Overlay<'r> {
         }
     }
 
-    fn typed(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+    fn kind(self, at: At<'r>) -> Result<Kind, Miss> {
         match at {
-            At::Json(raw) => self.json.typed(raw),
-            At::Target(Lookup::Text(text)) => Ok(Typed::Str(Cow::Borrowed(text))),
-            At::Target(Lookup::Number(text)) => Ok(typed_number(text)),
-            At::Target(_) => Ok(Typed::Null),
+            At::Json(raw) => self.json.kind(raw),
+            At::Target(Lookup::Number(_)) => Ok(Kind::Number),
+            At::Target(Lookup::Text(_)) => Ok(Kind::Str),
+            At::Target(_) => Ok(Kind::Null),
         }
     }
 
-    fn typed_exact(self, at: At<'r>) -> Result<Typed<'r>, Miss> {
+    /// A target's number reads as the record's JSON reads the same text.
+    fn value(self, at: At<'r>) -> Result<Value<'r>, Miss> {
         match at {
-            At::Json(raw) => self.json.typed_exact(raw),
-            At::Target(Lookup::Number(text)) => Ok(typed_number_exact(text)),
-            At::Target(_) => self.typed(at),
+            At::Json(raw) => self.json.value(raw),
+            At::Target(Lookup::Number(text)) => self.json.value(text.as_ref()),
+            At::Target(Lookup::Text(text)) => Ok(Value::Str(Cow::Borrowed(text))),
+            At::Target(_) => Ok(Value::Null),
+        }
+    }
+
+    fn value_exact(self, at: At<'r>) -> Result<Value<'r>, Miss> {
+        match at {
+            At::Json(raw) => self.json.value_exact(raw),
+            At::Target(Lookup::Number(text)) => self.json.value_exact(text.as_ref()),
+            At::Target(_) => self.value(at),
         }
     }
 
@@ -778,5 +693,42 @@ fn test_holds(check: &Test, found: &Lookup<'_>) -> bool {
             (*min..=*max).contains(&len)
         }
         Test::Regex(matcher) => matcher.is_match(text.as_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A target's number types as the same text does in the record's JSON,
+    /// which is how a lowered `when` reads it in scalo-py too.
+    #[test]
+    fn a_target_number_types_as_the_record_json_does() {
+        // (number text, how both read it)
+        let cases: [(&str, Result<Value<'_>, Miss>); 7] = [
+            ("-7", Ok(Value::Int(-7))),
+            ("18446744073709551615", Ok(Value::UInt(u64::MAX))),
+            (
+                "18446744073709551616",
+                Ok(Value::Float(18_446_744_073_709_551_616.0)),
+            ),
+            ("1.5", Ok(Value::Float(1.5))),
+            ("-0.0", Ok(Value::Float(-0.0))),
+            ("-0", Ok(Value::Float(-0.0))),
+            ("1e400", Err(Miss::Malformed)),
+        ];
+        for (text, want) in cases {
+            let record = format!("{{\"t\":{text}}}");
+            let json = Json::new(record.as_bytes());
+            let from_record = json.find(&["t"]).and_then(|at| json.value(at));
+            let targets = [Some(("t", Lookup::Number(Cow::Borrowed(text))))];
+            let overlay = Overlay {
+                json: Json::new(b"{}"),
+                targets: &targets,
+            };
+            let from_target = overlay.find(&["t"]).and_then(|at| overlay.value(at));
+            assert_eq!(from_target, from_record, "{text}");
+            assert_eq!(from_target, want, "{text}");
+        }
     }
 }

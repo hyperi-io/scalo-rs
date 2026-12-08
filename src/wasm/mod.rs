@@ -42,6 +42,10 @@ mod trust;
 #[cfg(all(test, feature = "wasm-test-support"))]
 mod tests;
 
+// `wat` builds the test guests, so only test code names it.
+#[cfg(all(not(test), feature = "wasm-test-support"))]
+use wat as _;
+
 pub use config::WasmConfig;
 pub use engine::{EngineError, LoadError, PluginSource, WasmEngine};
 pub use host::{HostBudget, HostCtx, LimitHit};

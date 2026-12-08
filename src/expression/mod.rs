@@ -8,11 +8,9 @@
 
 //! CEL expression evaluation -- compile, evaluate, validate.
 //!
-//! Provides a profile-restricted CEL expression evaluator built on the
-//! [`cel`] crate (renamed from `cel-interpreter`). Both Python (via
-//! `common-expression-language` PyO3 bindings) and Rust use the **same**
-//! underlying Rust crate, ensuring identical parsing and evaluation
-//! semantics across all data-plane components.
+//! A profile-restricted CEL evaluator run by grippo, which lowers what it can
+//! and runs the rest on cel-rust, the code the transport filters and rule
+//! sets run.
 //!
 //! # Expression Profile
 //!
@@ -61,8 +59,9 @@
 //! assert!(!evaluate_condition(r#"severity == "critical""#, &HashMap::new()));
 //!
 //! // Compile for hot-path reuse
-//! let program = compile("score > threshold").unwrap();
-//! // ... program.execute(&context) per record
+//! let expression = compile("score > threshold").unwrap();
+//! let record = HashMap::from([("score".into(), json!(9)), ("threshold".into(), json!(5))]);
+//! assert!(expression.holds(&record));
 //! ```
 
 pub mod diagnostic;
@@ -73,7 +72,7 @@ pub mod profile;
 pub use diagnostic::{Diagnostic, Span};
 pub use error::{ExpressionError, ExpressionResult};
 pub use evaluator::{
-    build_context, compile, compile_with_config, diagnose, diagnose_with_config, evaluate,
+    Expression, compile, compile_with_config, diagnose, diagnose_with_config, evaluate,
     evaluate_condition, validate, validate_with_config,
 };
 pub use profile::{

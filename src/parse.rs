@@ -18,9 +18,9 @@
 //!
 //! use scalo::parse::{
 //!     FieldSink, FieldValue, Fields, Hint, PARSERS, ParseError, ParsePlan, Parsed, Parser,
-//!     ResolveError,
+//!     ResolveError, Tier,
 //! };
-//! use scalo::strmatch::{MatcherTier, Signature};
+//! use scalo::strmatch::Signature;
 //!
 //! /// `tag:<value>` as a `tag` field.
 //! struct Tag(Signature);
@@ -29,8 +29,8 @@
 //!     fn name(&self) -> &str {
 //!         "tag"
 //!     }
-//!     fn tier(&self) -> MatcherTier {
-//!         MatcherTier::Literal
+//!     fn tier(&self) -> Tier {
+//!         Tier::Literal
 //!     }
 //!     fn signature(&self) -> &Signature {
 //!         &self.0
@@ -55,9 +55,9 @@
 //! PARSERS.register("tag", Arc::new(make))?;
 //!
 //! // `chain: auto` picks `tag` by its signature.
-//! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::chain("auto")?, &PARSERS)?;
+//! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::from_chain("auto")?, &PARSERS)?;
 //! let mut out = Fields::new();
-//! plan.parse(b"tag:web", &mut plan.source_state(), &mut out);
+//! plan.parse(b"tag:web", &mut out);
 //! assert_eq!(out.get("tag").map(|v| &*v.bytes), Some(&b"web"[..]));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -96,40 +96,25 @@ pub fn from_cascade() -> Result<Option<ParseConfig>, CascadeError> {
     crate::cascade::section("parse")
 }
 
-/// Register grippo's stock parsers in [`PARSERS`], one constructor per format,
-/// for the formats `parse-stock` turns on. A stock parser takes no settings.
+/// Register grippo's stock formats in [`PARSERS`], one constructor per format,
+/// for the formats this build of grippo turns on. Each resolves through
+/// [`grippo::format::Formats::stock`], so `kv`, `xml`, `csv`, `dissect` and
+/// `grok` build from settings.
 ///
 /// # Errors
 ///
 /// [`RegistryError`] when a format is registered already.
 pub fn register_stock() -> Result<(), RegistryError> {
-    let mut by_format: std::collections::BTreeMap<String, Vec<Arc<dyn Parser>>> =
-        std::collections::BTreeMap::new();
-    for parser in grippo::format::stock() {
-        let format = parser
-            .name()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        by_format.entry(format).or_default().push(parser);
-    }
-    for (format, parsers) in by_format {
-        let make = move |name: &str,
-                         settings: Option<&serde_json::Value>|
-              -> Result<Arc<dyn Parser>, ResolveError> {
-            let parser = parsers
-                .iter()
-                .find(|p| p.name() == name)
-                .ok_or_else(|| ResolveError::Unknown(name.to_owned()))?;
-            if settings.is_some() {
-                return Err(ResolveError::Settings {
-                    name: name.to_owned(),
-                    reason: "a stock parser takes no settings".to_owned(),
-                });
-            }
-            Ok(Arc::clone(parser))
-        };
+    let formats = Arc::new(grippo::format::Formats::stock());
+    let names: std::collections::BTreeSet<String> = formats
+        .formats()
+        .iter()
+        .map(|name| name.split(':').next().unwrap_or_default().to_owned())
+        .collect();
+    for format in names {
+        let formats = Arc::clone(&formats);
+        let make =
+            move |name: &str, settings: Option<&serde_json::Value>| formats.resolve(name, settings);
         PARSERS.register(&format, Arc::new(make))?;
     }
     Ok(())
@@ -149,7 +134,15 @@ impl Resolve for Registry<ParserConstructor> {
             .get(format)
             .ok_or_else(|| ResolveError::Unknown(name.to_owned()))?;
         let parser = make(name, settings)?;
-        if parser.name() != name {
+        // An instance may build under its format's name: the plan prefixes
+        // fields with the name config gave.
+        let built = parser.name();
+        let fits = if name == format {
+            built == name
+        } else {
+            built.split_once(':').map_or(built, |(f, _)| f) == format
+        };
+        if !fits {
             return Err(ResolveError::Settings {
                 name: name.to_owned(),
                 reason: format!("its constructor built a parser named {:?}", parser.name()),
@@ -170,7 +163,7 @@ impl Resolve for Registry<ParserConstructor> {
 mod tests {
     use super::*;
 
-    use crate::strmatch::{MatcherTier, Signature};
+    use crate::strmatch::Signature;
 
     /// Writes the input after `<name>:` as `body`.
     struct Probe {
@@ -182,8 +175,8 @@ mod tests {
         fn name(&self) -> &str {
             &self.name
         }
-        fn tier(&self) -> MatcherTier {
-            MatcherTier::Literal
+        fn tier(&self) -> Tier {
+            Tier::Literal
         }
         fn signature(&self) -> &Signature {
             &self.signature
@@ -255,9 +248,15 @@ mod tests {
         let registry = registry();
         let settings = serde_json::json!({ "x": 1 });
         // (name, settings, the built parser's name or the start of the error)
-        let cases: [(&str, Option<&serde_json::Value>, Result<&str, &str>); 7] = [
+        let cases: [(&str, Option<&serde_json::Value>, Result<&str, &str>); 9] = [
             ("probe", None, Ok("probe")),
-            ("probe:fw.eu-1", None, Ok("probe:fw.eu-1")),
+            ("probe:fw-eu-1", None, Ok("probe:fw-eu-1")),
+            ("probe:fw.eu-1", None, Err("parser name \"probe:fw.eu-1\"")),
+            (
+                "liar:fw",
+                None,
+                Err("parser \"liar:fw\": its constructor built"),
+            ),
             ("needs", Some(&settings), Ok("needs")),
             ("needs", None, Err("parser \"needs\": takes settings")),
             ("missing", None, Err("no parser named \"missing\"")),
@@ -297,47 +296,70 @@ mod tests {
     #[test]
     fn a_plan_compiles_over_the_registry_by_name_and_by_detection() {
         let registry = registry();
-        let chain = |text: &str| ParseConfig::chain(text).unwrap();
+        let chain = |text: &str| ParseConfig::from_chain(text).unwrap();
         // (config, input, status, body)
-        let cases: [(ParseConfig, &[u8], Status, Option<&[u8]>); 3] = [
+        let cases: [(ParseConfig, &[u8], ParseStatus, Option<&[u8]>); 3] = [
             (
                 chain("probe:fw"),
                 b"probe:fw:deny",
-                Status::Parsed,
+                ParseStatus::Parsed,
                 Some(b"deny"),
             ),
             (
                 chain("auto"),
                 b"probe:allow",
-                Status::Parsed,
+                ParseStatus::Parsed,
                 Some(b"allow"),
             ),
-            (chain("auto"), b"nothing here", Status::Fallback, None),
+            (chain("auto"), b"nothing here", ParseStatus::Fallback, None),
         ];
         for (config, input, status, body) in cases {
             let plan = ParsePlan::compile(&config, &registry).unwrap();
             let mut out = Fields::new();
-            let outcome = plan.parse(input, &mut plan.source_state(), &mut out);
+            let outcome = plan.parse(input, &mut out);
             let text = String::from_utf8_lossy(input);
             assert_eq!(outcome.status, status, "{text}");
-            assert_eq!(out.get("body").map(|v| &*v.bytes), body, "{text}");
+            assert_eq!(out.get("body").as_ref().map(|v| &*v.bytes), body, "{text}");
         }
     }
 
-    /// Each stock format resolves by its own name through the registry, and
-    /// takes no settings.
+    /// Each stock format resolves by its own name through the registry. `kv`
+    /// and `syslog_nopri` build from settings, `cef` takes none, and `syslog`
+    /// refuses `pri_optional`.
     #[cfg(feature = "parse-stock")]
     #[test]
     fn the_stock_parsers_resolve_by_name() {
         register_stock().unwrap();
         for name in [
-            "cef", "leef", "syslog", "kv", "ndjson", "gelf", "cri", "xml",
+            "cef",
+            "leef",
+            "syslog",
+            "syslog_nopri",
+            "kv",
+            "ndjson",
+            "gelf",
+            "cri",
+            "xml",
         ] {
             let parser = PARSERS.resolve(name, None).unwrap();
             assert_eq!(parser.name(), name);
         }
-        let settings = serde_json::json!({ "x": 1 });
-        assert!(PARSERS.resolve("cef", Some(&settings)).is_err());
+        let empty = serde_json::json!({});
+        let parser = PARSERS.resolve("kv:fw", Some(&empty)).unwrap();
+        assert_eq!(parser.name(), "kv");
+        let unknown = serde_json::json!({ "x": 1 });
+        assert!(PARSERS.resolve("kv:fw", Some(&unknown)).is_err());
+        assert!(PARSERS.resolve("cef", Some(&empty)).is_err());
+        let nopri = serde_json::json!({ "pri_optional": true });
+        assert!(PARSERS.resolve("syslog:fw", Some(&nopri)).is_err());
+        let parser = PARSERS.resolve("syslog_nopri:fw", Some(&empty)).unwrap();
+        assert_eq!(parser.name(), "syslog_nopri");
+        // A factory-only format registers too, and wants settings.
+        #[cfg(feature = "grippo-format-dissect")]
+        assert!(matches!(
+            PARSERS.resolve("dissect", None),
+            Err(ResolveError::Settings { .. })
+        ));
         assert!(
             register_stock().is_err(),
             "a second call finds them registered"
@@ -352,7 +374,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         let with = |edit: fn(&mut ParseConfig)| {
-            let mut config = ParseConfig::chain("syslog").unwrap();
+            let mut config = ParseConfig::from_chain("syslog").unwrap();
             edit(&mut config);
             config
         };
@@ -362,7 +384,7 @@ mod tests {
                 "chain",
                 "chain: syslog > auto",
                 "syslog > auto",
-                ParseConfig::chain("syslog > auto").unwrap(),
+                ParseConfig::from_chain("syslog > auto").unwrap(),
             ),
             ("max_depth", "max_depth: 7", "7", with(|c| c.max_depth = 7)),
             (

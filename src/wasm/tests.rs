@@ -954,8 +954,6 @@ impl ParserWorld for ParserFixture {
 #[cfg(feature = "parse")]
 #[test]
 fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
-    use std::borrow::Cow;
-
     use crate::parse::{Fields, ParseError, Parsed, Parser};
     use crate::strmatch::Signature;
 
@@ -967,18 +965,16 @@ fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
     let signature = Signature::builder().any_of([":"]).build().unwrap();
     let parser = WasmParser::new("kv", signature, plugin, || ());
     assert_eq!(parser.name(), "kv");
-    assert_eq!(parser.tier(), crate::strmatch::MatcherTier::Backtracking);
+    assert_eq!(parser.tier(), grippo::Tier::Backtracking);
 
     let input = b"host:web-1";
     let mut out = Fields::new();
     assert_eq!(parser.parse(input, &mut out).unwrap(), Parsed::Done);
-    let key = out.get("key").unwrap();
-    assert!(
-        matches!(key.bytes, Cow::Borrowed(b"host")),
-        "a span is lent"
-    );
+    let at = |name: &str| out.names().position(|n| n == name).expect("the field");
+    assert_eq!(&*out.get("key").unwrap().bytes, b"host");
+    assert!(out.lent_at(at("key")), "a span is lent");
     assert_eq!(&*out.get("value").unwrap().bytes, b"web-1");
-    assert!(matches!(out.get("source").unwrap().bytes, Cow::Owned(_)));
+    assert!(!out.lent_at(at("source")), "a computed value is owned");
 
     let mut out = Fields::new();
     assert_eq!(
@@ -989,7 +985,15 @@ fn a_wasm_guest_parses_through_the_grippo_parser_trait() {
 
     // (input, the error it gives), each writing no field
     let cases: [(&[u8], fn(&ParseError) -> bool); 2] = [
-        (b"!trap", |e| matches!(e, ParseError::Other(_))),
+        (b"!trap", |e| {
+            matches!(
+                e,
+                ParseError::Other {
+                    class: grippo::ErrorClass::External,
+                    ..
+                }
+            )
+        }),
         (b"#past", |e| matches!(e, ParseError::Malformed { .. })),
     ];
     for (input, expected) in cases {

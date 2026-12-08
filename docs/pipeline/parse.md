@@ -47,10 +47,11 @@ PARSERS.register(
 )?;
 ```
 
-- A name is `format` or `format:instance`, such as `kv:firewall`. Both reach the `kv` constructor, which tells them apart by the name it gets.
+- A name is `format` or `format:instance`, such as `kv:firewall`. Both reach the `kv` constructor, which tells them apart by the name it gets. An instance name has no `.`, because it prefixes field paths.
 - `auto`, `each`, `field`, `raw` and `reject` are chain keywords, so the registry refuses them as formats.
-- A name that breaks the rule is `ResolveError::BadName`, an unregistered format `Unknown`, and a parser built under another name than the one asked for `Settings`.
+- A name that breaks the rule is `ResolveError::BadName` and an unregistered format `Unknown`. A bare format must build a parser of that name, and an instance one of that format, or it's `Settings`.
 - `auto` and `auto*` choose among the formats whose constructor builds with no settings. One that needs settings is never a candidate.
-- With `parse-stock`, `scalo::parse::register_stock()` registers grippo's stock parsers: cef, cri, gelf, kv, leef, ndjson, syslog and xml. They take no settings.
+- With `parse-stock`, `scalo::parse::register_stock()` registers grippo's stock formats: cef, cri, gelf, kv, leef, ndjson, syslog, syslog_nopri and xml, plus csv, dissect, grok and the text decoders where their `grippo-*` features are on. Each resolves through grippo's `Formats::stock()`, and all but cef, cri, gelf and leef take settings.
+- `syslog` refuses `pri_optional` in its settings. Name `syslog_nopri`, or `syslog_nopri:<instance>`, for a PRI that may be missing.
 
 [strmatch.md](strmatch.md) covers the matcher behind every parser's signature, and [../core-pillars/config.md](../core-pillars/config.md) the cascade layers and env spelling.

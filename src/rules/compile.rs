@@ -11,13 +11,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
 
 use super::config::{MatchConfig, MatchOp, RuleConfig, RuleSetConfig, SetAction};
 use super::error::{RuleDiagnostic, RulesError};
 use super::field::{FieldPath, Lookup};
 use super::usage::Usage;
 use super::{CompileOptions, MAX_TARGETS};
+use crate::expression::{Diagnostic, Span};
 use crate::strmatch::StrMatcher;
 
 /// Longest rule id, rule set name or lookup table name.
@@ -35,8 +35,6 @@ pub struct RuleSet {
     pub(crate) rules: Box<[CompiledRule]>,
     pub(crate) fields: Box<[FieldSlot]>,
     pub(crate) tables: Box<[HashMap<String, String>]>,
-    /// Built once per set: `Env::stdlib()` builds every function declaration.
-    pub(crate) cel_env: Option<Arc<cel::Env>>,
     pub(crate) warnings: Vec<RuleDiagnostic>,
     pub(crate) usage: Usage,
 }
@@ -84,11 +82,11 @@ impl EqualsRun {
     pub(crate) fn rows(&self, found: &Lookup<'_>) -> &[usize] {
         let value = match found {
             Lookup::Number(text) => grippo::json::Scalar::Number(text),
-            Lookup::Text(text) => grippo::json::Scalar::String(text),
+            Lookup::Text(text) => grippo::json::Scalar::Str(text),
             _ => return &[],
         };
         let mut rows: &[usize] = &[];
-        self.index.rows_with(0, value, |run| rows = run);
+        self.index.rows_for(0, value, |run| rows = run);
         rows
     }
 }
@@ -153,10 +151,9 @@ pub(crate) struct CompiledRule {
 pub(crate) enum Condition {
     Always,
     Native(Matcher),
-    /// A `when` grippo lowers, read from the record's JSON.
-    Lowered(grippo::expr::Program),
-    /// A `when` grippo refuses, run on the CEL interpreter.
-    Cel(cel::Program),
+    /// A `when` grippo runs on the record's JSON: lowered, or on cel-rust for
+    /// text the lowering refuses.
+    Lowered(Box<grippo::expr::Program>),
 }
 
 pub(crate) enum Matcher {
@@ -289,7 +286,6 @@ struct Builder<'o> {
     field_index: HashMap<String, FieldId>,
     target_index: HashMap<String, usize>,
     table_index: BTreeMap<String, usize>,
-    needs_cel: bool,
 }
 
 impl<'o> Builder<'o> {
@@ -301,7 +297,6 @@ impl<'o> Builder<'o> {
             field_index: HashMap::new(),
             target_index: HashMap::new(),
             table_index: BTreeMap::new(),
-            needs_cel: false,
         }
     }
 
@@ -397,7 +392,6 @@ impl<'o> Builder<'o> {
             rules: compiled.into(),
             fields: std::mem::take(&mut self.fields).into(),
             tables: tables.into(),
-            cel_env: self.needs_cel.then(|| Arc::new(cel::Env::stdlib())),
             warnings: self
                 .found
                 .iter()
@@ -586,21 +580,28 @@ impl<'o> Builder<'o> {
         lowering.allow_regex = self.options.profile.allow_regex;
         lowering.missing_parent_false = true;
         if let Ok(program) = grippo::expr::Program::compile_with(when, &lowering) {
-            return Some(Condition::Lowered(program));
+            return Some(Condition::Lowered(Box::new(program)));
         }
-        match crate::expression::evaluator::compile_diagnosed(when, &self.options.profile) {
-            Ok(program) => {
-                self.needs_cel = true;
-                Some(Condition::Cel(program))
-            }
-            Err(found) => {
-                for d in found {
-                    self.found
-                        .push(RuleDiagnostic::error(at, d.message).for_rule(id).at(d.span));
+        // Text the lowering refuses runs on cel-rust, inside scalo's profile.
+        let mut found = crate::expression::scan_profile(when, &self.options.profile);
+        if found.is_empty() {
+            lowering.fallback = grippo::expr::Fallback::Cel;
+            match grippo::expr::Program::compile_with(when, &lowering) {
+                Ok(program) => return Some(Condition::Lowered(Box::new(program))),
+                Err(refusal) => {
+                    found = crate::expression::diagnose_with_config(when, &self.options.profile);
+                    if found.is_empty() {
+                        let span = Span::new(refusal.span.start, refusal.span.end);
+                        found.push(Diagnostic::new(refusal.why, Some(span)));
+                    }
                 }
-                None
             }
         }
+        for d in found {
+            self.found
+                .push(RuleDiagnostic::error(at, d.message).for_rule(id).at(d.span));
+        }
+        None
     }
 
     fn matcher(&mut self, id: &str, at: &str, m: &MatchConfig) -> Option<Matcher> {
