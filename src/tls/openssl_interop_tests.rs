@@ -50,7 +50,7 @@ struct Container(String);
 
 impl Drop for Container {
     fn drop(&mut self) {
-        // Best effort: the container is already gone when `--rm` reaped it.
+        // Best effort: a test that failed before `docker create` left none.
         drop(
             std::process::Command::new("docker")
                 .args(["rm", "-f", &self.0])
@@ -74,15 +74,49 @@ fn openssl_image() -> String {
     image
 }
 
-/// `openssl` in `image` on the host network, with `dir` mounted read-only at
-/// the same path, so host paths and 127.0.0.1 mean the same inside.
-fn openssl(image: &str, dir: &Path, container: &Container) -> tokio::process::Command {
-    let dir = dir.to_string_lossy();
+/// `command`, which must exit 0.
+fn docker_ok(command: &mut std::process::Command) {
+    let output = command.output().expect("docker on PATH");
+    assert!(
+        output.status.success(),
+        "{command:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// `openssl ARGS` created in `image` on the host network, so 127.0.0.1 means
+/// the same inside, with each of `files` copied to `/tmp/<name>`. A copy, not
+/// a bind mount, because a runner's Docker daemon may not see this host's
+/// filesystem. `stdin` keeps the container's stdin open for `start`.
+fn create_openssl(
+    image: &str,
+    container: &Container,
+    stdin: bool,
+    args: &[&str],
+    files: &[(&str, &str)],
+) {
+    let mut create = std::process::Command::new("docker");
+    create.args(["create", "--name", &container.0, "--network", "host"]);
+    if stdin {
+        create.arg("-i");
+    }
+    docker_ok(create.args(["--entrypoint", "openssl", image]).args(args));
+    let dir = tempfile::tempdir().unwrap();
+    for (name, contents) in files {
+        let source = file(dir.path(), name, contents);
+        let target = format!("{}:/tmp/{name}", container.0);
+        docker_ok(std::process::Command::new("docker").args(["cp", &source, &target]));
+    }
+}
+
+/// `docker start` attached to `container`, exiting with its status.
+fn start(container: &Container, stdin: bool) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("docker");
-    command
-        .args(["run", "--rm", "-i", "--name", &container.0])
-        .args(["--network", "host", "-v", &format!("{dir}:{dir}:ro")])
-        .args(["--entrypoint", "openssl", image]);
+    command.args(["start", "-a"]);
+    if stdin {
+        command.arg("-i");
+    }
+    command.arg(&container.0);
     command
 }
 
@@ -99,17 +133,35 @@ async fn openssl_interop_scalo_client_against_openssl_server() {
     let leaf = ca.server("openssl server");
     let dir = tempfile::tempdir().unwrap();
     let ca_file = file(dir.path(), "ca.pem", &ca.pem());
-    let cert = file(dir.path(), "cert.pem", &leaf.cert_pem);
-    let key = file(dir.path(), "key.pem", &leaf.key_pem);
     let port = free_port();
     let container = Container(format!(
         "scalo-interop-s-server-{}-{port}",
         std::process::id()
     ));
-    let _server = openssl(&image, dir.path(), &container)
-        .args(["s_server", "-accept", &format!("127.0.0.1:{port}")])
-        .args(["-cert", &cert, "-key", &key, "-tls1_3"])
-        .args(["-groups", "SecP384r1MLKEM1024", "-quiet"])
+    let accept = format!("127.0.0.1:{port}");
+    create_openssl(
+        &image,
+        &container,
+        true,
+        &[
+            "s_server",
+            "-accept",
+            &accept,
+            "-cert",
+            "/tmp/cert.pem",
+            "-key",
+            "/tmp/key.pem",
+            "-tls1_3",
+            "-groups",
+            "SecP384r1MLKEM1024",
+            "-quiet",
+        ],
+        &[
+            ("cert.pem", leaf.cert_pem.as_str()),
+            ("key.pem", leaf.key_pem.as_str()),
+        ],
+    );
+    let _server = start(&container, true)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -152,8 +204,6 @@ async fn openssl_interop_openssl_client_against_scalo_server() {
     }
     let image = openssl_image();
     let ca = TestCa::new("interop ca");
-    let dir = tempfile::tempdir().unwrap();
-    let ca_file = file(dir.path(), "ca.pem", &ca.pem());
     let (tls, _files) = server_tls(&ca, CryptoProfile::Cnsa2, &[]).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -170,11 +220,28 @@ async fn openssl_interop_openssl_client_against_scalo_server() {
         "scalo-interop-s-client-{}-{port}",
         std::process::id()
     ));
-    let output = openssl(&image, dir.path(), &container)
-        .args(["s_client", "-connect", &format!("127.0.0.1:{port}")])
-        .args(["-servername", "localhost", "-tls1_3"])
-        .args(["-groups", "SecP384r1MLKEM1024", "-CAfile", &ca_file])
-        .args(["-verify_return_error", "-brief"])
+    let connect = format!("127.0.0.1:{port}");
+    create_openssl(
+        &image,
+        &container,
+        false,
+        &[
+            "s_client",
+            "-connect",
+            &connect,
+            "-servername",
+            "localhost",
+            "-tls1_3",
+            "-groups",
+            "SecP384r1MLKEM1024",
+            "-CAfile",
+            "/tmp/ca.pem",
+            "-verify_return_error",
+            "-brief",
+        ],
+        &[("ca.pem", ca.pem().as_str())],
+    );
+    let output = start(&container, false)
         .stdin(Stdio::null())
         .output()
         .await
