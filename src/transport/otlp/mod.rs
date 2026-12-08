@@ -297,7 +297,7 @@ impl OtlpTransport {
     /// Why the TLS handshake behind `error` failed, named on this transport's
     /// profile. `None` when no TLS error is in it.
     fn tls_failure(&self, error: &(dyn std::error::Error + 'static)) -> Option<String> {
-        match self.settings {
+        match &self.settings {
             Some(settings) => crate::tls::describe_failure(error, settings),
             None => crate::tls::rustls_error(error).map(ToString::to_string),
         }

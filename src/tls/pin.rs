@@ -56,8 +56,9 @@ pub(super) fn note_tls12(role: &'static str, profile: CryptoProfile) {
         tracing::warn!(
             role,
             profile = profile.as_str(),
-            "TLS 1.2 negotiated: the peer has no TLS 1.3, and allow_tls12 is on for this \
-             profile. Repeats are counted in tls_tls12_handshakes_total and logged once an hour"
+            "TLS 1.2 negotiated: the peer has no TLS 1.3, and the connection's TLS exception \
+             enables 1.2. Repeats are counted in tls_tls12_handshakes_total and logged once an \
+             hour"
         );
     }
     #[cfg(feature = "metrics-core")]
@@ -178,32 +179,26 @@ mod tests {
         let start = std::time::Instant::now();
         let later = start + TLS12_WARN_INTERVAL;
         let cases: [(&str, &'static str, CryptoProfile, std::time::Instant, bool); 5] = [
-            ("first", "warn-a", CryptoProfile::Standard, start, true),
+            ("first", "warn-a", CryptoProfile::Cnsa2, start, true),
             (
                 "same key, same instant",
                 "warn-a",
-                CryptoProfile::Standard,
+                CryptoProfile::Cnsa2,
                 start,
                 false,
             ),
             (
                 "another profile",
                 "warn-a",
-                CryptoProfile::Cnsa2,
+                CryptoProfile::Cnsa2Strict,
                 start,
                 true,
             ),
-            (
-                "another role",
-                "warn-b",
-                CryptoProfile::Standard,
-                start,
-                true,
-            ),
+            ("another role", "warn-b", CryptoProfile::Cnsa2, start, true),
             (
                 "a full interval later",
                 "warn-a",
-                CryptoProfile::Standard,
+                CryptoProfile::Cnsa2,
                 later,
                 true,
             ),

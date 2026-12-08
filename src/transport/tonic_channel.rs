@@ -144,8 +144,7 @@ mod tests {
     }
 
     fn channel_tls(ca: &std::path::Path, name: &str) -> ChannelTls {
-        let tls =
-            crate::tls::ClientTls::pinned(ca).with_profiles(crate::tls::TlsProfiles::default());
+        let tls = crate::tls::ClientTls::pinned(ca);
         let config = crate::tls::build_client_tls(&tls).unwrap();
         ChannelTls::new(&config, name).unwrap()
     }
@@ -182,9 +181,8 @@ mod tests {
         .expect("a health check over TLS");
 
         // `platform` trust verifies through the OS verifier, with the CA file beside it.
-        let platform = crate::tls::ClientTls::new(crate::tls::TrustChoice::Platform)
-            .with_ca(ca.path())
-            .with_profiles(crate::tls::TlsProfiles::default());
+        let platform =
+            crate::tls::ClientTls::new(crate::tls::TrustChoice::Platform).with_ca(ca.path());
         let config = crate::tls::build_client_tls(&platform).unwrap();
         health(
             &origin,

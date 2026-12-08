@@ -1714,17 +1714,18 @@ mod tests {
     }
 
     /// Every `tls` key reaches the config through the cascade, from YAML and
-    /// from the environment, which wins, a single CA path reads as a list, and
-    /// the retired profile name `commercial` reads as `standard`.
+    /// from the environment, which wins, and a single CA path reads as a list.
     #[cfg(feature = "config")]
     #[test]
     fn tls_keys_reach_the_config_through_the_cascade() {
-        use crate::tls::{ClientTlsConfig, CryptoProfile, KeyShare, TrustChoice};
+        use crate::tls::{ClientTlsConfig, CryptoProfile, KeyShare, TlsException, TrustChoice};
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "transport:\n  http:\n    tls:\n      profile: commercial\n      trust: bundle\n      \
+            "transport:\n  http:\n    tls:\n      profile: cnsa2\n      trust: bundle\n      \
+             exception:\n        name: public-ca\n        reason: the API has a public CA\n        \
+             signatures: public_pki\n      \
              ca_paths: /etc/tls/ca.pem\n      client_cert_path: /etc/tls/client.pem\n      \
              client_key_path: /etc/tls/yaml.key\n      key_share: classical\n      \
              pin_sha256: [\"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\"]\n",
@@ -1733,6 +1734,10 @@ mod tests {
         temp_env::with_vars(
             [
                 ("HTTPTLS__TRANSPORT__HTTP__TLS__TRUST", Some("platform")),
+                (
+                    "HTTPTLS__TRANSPORT__HTTP__TLS__EXCEPTION__VERSIONS",
+                    Some("tls12"),
+                ),
                 (
                     "HTTPTLS__TRANSPORT__HTTP__TLS__CLIENT_KEY_PATH",
                     Some("/etc/tls/env.key"),
@@ -1753,7 +1758,12 @@ mod tests {
         assert_eq!(
             config.tls,
             ClientTlsConfig {
-                profile: CryptoProfile::Standard,
+                profile: CryptoProfile::Cnsa2,
+                exception: Some(
+                    TlsException::new("public-ca", "the API has a public CA")
+                        .signatures(["public_pki"])
+                        .versions(["tls12"])
+                ),
                 trust: TrustChoice::Platform,
                 ca_paths: vec!["/etc/tls/ca.pem".into()],
                 client_cert_path: Some("/etc/tls/client.pem".into()),

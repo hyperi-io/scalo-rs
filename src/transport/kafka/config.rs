@@ -1827,9 +1827,9 @@ impl KafkaConfig {
     ///
     /// # Errors
     ///
-    /// A pin, a `server_name`, a classical `key_share`, `platform` trust off
-    /// Windows or beside CA files, `bundle` with no CA file, or half a client
-    /// identity.
+    /// A pin, a `server_name`, a classical `key_share`, a TLS exception,
+    /// `platform` trust off Windows or beside CA files, `bundle` with no CA
+    /// file, or half a client identity.
     fn validate_tls(&self) -> Result<(), String> {
         use crate::crypto::KeyShare;
         use crate::tls_config::TrustChoice;
@@ -1844,6 +1844,14 @@ impl KafkaConfig {
         }
         if tls.server_name.is_some() {
             return refuse("server_name is not taken: librdkafka checks each broker's own name");
+        }
+        if let Some(exception) = &tls.exception {
+            return refuse(&format!(
+                "exception `{}` is not taken: Kafka connections take no TLS exception yet, so \
+                 the broker needs profile {}",
+                exception.name(),
+                tls.profile
+            ));
         }
         if tls.key_share == KeyShare::Classical {
             return refuse(
@@ -1875,7 +1883,7 @@ impl KafkaConfig {
         {
             return refuse("client_identity_pem must be PEM text, which librdkafka takes as UTF-8");
         }
-        crate::crypto::TlsProfiles::from_cascade().map_err(|e| format!("kafka: {e}"))?;
+        crate::crypto::check_tls_section().map_err(|e| format!("kafka: {e}"))?;
         Ok(())
     }
 
@@ -2342,7 +2350,7 @@ mod tests {
         std::fs::write(
             dir.path().join("settings.yaml"),
             "kafka:\n  brokers: [broker:9093]\n  security_protocol: ssl\n  tls:\n    \
-             profile: standard\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
+             profile: cnsa2-strict\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
              client_cert_path: /etc/tls/client.crt\n    client_key_path: /etc/tls/client.key\n",
         )
         .unwrap();

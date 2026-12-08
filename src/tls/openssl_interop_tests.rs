@@ -25,7 +25,7 @@ use tokio_rustls::TlsConnector;
 
 use super::test_pki::{TestCa, server_tls};
 use super::{ClientTls, build_client_tls};
-use crate::crypto::{CryptoProfile, TlsProfiles};
+use crate::crypto::CryptoProfile;
 use crate::deployment::test_support::mirror_image;
 use crate::transport::kafka::test_support::{OPENSSL_IMAGE, require_docker};
 
@@ -117,12 +117,8 @@ async fn openssl_interop_scalo_client_against_openssl_server() {
         .spawn()
         .expect("docker on PATH");
 
-    let config = build_client_tls(
-        &ClientTls::pinned(&ca_file)
-            .with_profile(CryptoProfile::Cnsa2)
-            .with_profiles(TlsProfiles::default()),
-    )
-    .unwrap();
+    let config =
+        build_client_tls(&ClientTls::pinned(&ca_file).with_profile(CryptoProfile::Cnsa2)).unwrap();
     let mut tcp = None;
     for _ in 0..600 {
         if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {

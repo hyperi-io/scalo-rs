@@ -98,7 +98,7 @@ pub struct OtlpConfig {
 
     /// Client TLS for an `https://` endpoint, the [`ClientTlsConfig`] every
     /// transport reads. Without it an `https://` endpoint takes the defaults:
-    /// `standard`, the OS root store. With it, the endpoint must be `https://`.
+    /// `cnsa2`, the OS root store. With it, the endpoint must be `https://`.
     /// `server_name` is taken under `grpc` only: under `http` the endpoint's
     /// host is the name checked.
     pub tls: Option<ClientTlsConfig>,
@@ -388,8 +388,6 @@ mod tests {
             client_key_path: key.map(PathBuf::from),
             ..ClientTlsConfig::default()
         };
-        // A section's profile settings are read from the cascade, here unset.
-        let resolved = |tls: ClientTls| tls.with_profiles(crate::tls::TlsProfiles::default());
         // (case, config, logs and metrics URLs and client TLS, or the error text)
         let cases: Vec<(&str, OtlpConfig, Want)> = vec![
             (
@@ -433,7 +431,7 @@ mod tests {
                 Ok((
                     "https://collector:4317",
                     "https://collector:4317",
-                    Some(resolved(ClientTls::default())),
+                    Some(ClientTls::default()),
                 )),
             ),
             (
@@ -445,9 +443,7 @@ mod tests {
                 Ok((
                     "https://collector:4318/v1/logs",
                     "https://collector:4318/v1/metrics",
-                    Some(resolved(
-                        ClientTls::pinned("ca.pem").with_identity("c.pem", "k.pem"),
-                    )),
+                    Some(ClientTls::pinned("ca.pem").with_identity("c.pem", "k.pem")),
                 )),
             ),
             (
@@ -506,7 +502,7 @@ mod tests {
                 Ok((
                     "https://gateway.example/otlp/v1/logs",
                     "https://gateway.example/otlp/v1/metrics",
-                    Some(resolved(ClientTls::default())),
+                    Some(ClientTls::default()),
                 )),
             ),
             ("blank", OtlpConfig::grpc("  "), Err("endpoint is empty")),

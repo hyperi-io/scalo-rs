@@ -263,17 +263,17 @@ const CLUSTER_ID: &str = "MkU3OEVBNTcwNTJENDM2Qk";
 /// `rogue-ca.crt` is an unrelated CA that signs `rogue-client`.
 const PKI_SCRIPT: &str = r#"set -e
 mkdir /pki && cd /pki
-key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"; }
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$1"; }
 ca() {
   key "$1.key"
-  openssl req -x509 -new -key "$1.key" -subj "/CN=$1" -days 2 \
+  openssl req -x509 -new -sha384 -key "$1.key" -subj "/CN=$1" -days 2 \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$1.crt"
 }
 leaf() {
   key "$1.key"
   openssl req -new -key "$1.key" -subj "/CN=$1" -out "$1.csr"
   printf '%s\n' "basicConstraints=CA:FALSE" "$3" > "$1.ext"
-  openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.crt"
+  openssl x509 -req -sha384 -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.crt"
 }
 ca ca
 ca rogue-ca

@@ -430,10 +430,10 @@ fn tls(registry: &MetricRegistry) {
         &[
             Series::counter(
                 "tls_handshakes_total",
-                "Completed server TLS handshakes, by protocol and key exchange \
-                 (mlkem1024, post_quantum or classical)",
+                "Completed server TLS handshakes, by protocol, key exchange \
+                 (mlkem1024, post_quantum or classical) and TLS exception (its name, or none)",
             )
-            .labels(&["protocol", "key_exchange"]),
+            .labels(&["protocol", "key_exchange", "exception"]),
             Series::counter(
                 "tls_handshake_failures_total",
                 "Server TLS handshakes that failed, by reason",
@@ -446,7 +446,7 @@ fn tls(registry: &MetricRegistry) {
             .labels(&["result"]),
             Series::counter(
                 "tls_tls12_handshakes_total",
-                "TLS 1.2 handshakes under a pinned profile, by role and profile",
+                "TLS 1.2 handshakes, which only a TLS exception allows, by role and profile",
             )
             .labels(&["role", "profile"]),
         ],

@@ -263,7 +263,7 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
     let command = app.command().cloned().unwrap_or(StandardCommand::Run);
     let args = app.common_args();
     let config_file = args.config_path(app.env_prefix());
-    if !matches!(command, StandardCommand::Version) {
+    if !is_standalone(&command) {
         setup_cascade(&app)?;
     }
 
@@ -395,6 +395,22 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
             let top_config = crate::top::TopConfig::from_args(top_args);
             crate::top::run_top(&top_config).map_err(|e| CliError::Service(e.to_string()))
         }
+
+        #[cfg(feature = "tls")]
+        StandardCommand::Tls(super::commands::TlsCommand::Names) => {
+            print!("{}", crate::tls::names_report());
+            Ok(())
+        }
+    }
+}
+
+/// Whether `command` reads no config, so runs without the cascade.
+fn is_standalone(command: &StandardCommand) -> bool {
+    match command {
+        StandardCommand::Version => true,
+        #[cfg(feature = "tls")]
+        StandardCommand::Tls(_) => true,
+        _ => false,
     }
 }
 
@@ -972,6 +988,18 @@ mod tests {
             crate::config::try_get().is_none(),
             "version sets nothing up"
         );
+        #[cfg(feature = "tls")]
+        {
+            run_app(app(StandardCommand::Tls(
+                super::super::commands::TlsCommand::Names,
+            )))
+            .await
+            .expect("tls names");
+            assert!(
+                crate::config::try_get().is_none(),
+                "tls names sets nothing up"
+            );
+        }
 
         run_app(app(StandardCommand::ConfigCheck))
             .await

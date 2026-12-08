@@ -431,7 +431,7 @@ async fn the_tls_section_reaches_the_handshake() {
 
     let peer = StreamPeer::start(None, StreamMode::Keep).await;
     let ca = TestCa::new("syslog handshake ca");
-    let (tls, files) = server_tls(&ca, CryptoProfile::Standard, &[]).await;
+    let (tls, files) = server_tls(&ca, CryptoProfile::Cnsa2, &[]).await;
     let front = Front::start(tls, peer.addr).await;
     let ca_file = files.path().join("ca.pem");
     write(&ca_file, &ca.pem());

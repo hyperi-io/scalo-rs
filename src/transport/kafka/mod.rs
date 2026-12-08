@@ -912,12 +912,16 @@ pub(super) fn set_tls(
         .iter()
         .any(|p| config.security_protocol.trim().eq_ignore_ascii_case(p));
     if runs_tls {
-        // validate refuses a section that does not parse, so the app default stands in only here.
-        let tls12 = allow_tls12(tls.profile).unwrap_or_else(|_| {
-            types::tls_settings::tls12_on(tls.profile, crate::crypto::TlsProfiles::app_default())
-        });
-        openssl_floor::apply(tls.profile, tls12)?;
-        for (key, value) in librdkafka_tls_settings(tls.profile, tls12) {
+        if let Some(exception) = &tls.exception {
+            return Err(TransportError::Config(format!(
+                "kafka: tls.exception `{}` is not taken: Kafka connections take no TLS exception \
+                 yet, so the broker needs profile {}",
+                exception.name(),
+                tls.profile
+            )));
+        }
+        openssl_floor::apply(tls.profile)?;
+        for (key, value) in librdkafka_tls_settings(tls.profile) {
             client_config.set(key, value);
         }
     }
@@ -5283,7 +5287,7 @@ mod tests {
                 },
                 ..KafkaConfig::default()
             };
-            let settings = librdkafka_tls_settings(profile, allow_tls12(profile).unwrap());
+            let settings = librdkafka_tls_settings(profile);
             // Every profile runs in this one process, so no floor file is written and none is refused.
             let clients = temp_env::with_var_unset("OPENSSL_CONF", || {
                 [
@@ -5377,6 +5381,8 @@ mod tests {
     /// CA files to `ssl.ca.location` or `ssl.ca.pem`, the identity to its
     /// files, and the profile to OpenSSL's lists once the protocol runs TLS.
     /// Keys librdkafka cannot honour fail validation.
+    // One row per trust choice and refusal, so the table is the length.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn the_tls_section_maps_onto_librdkafka() {
         use crate::crypto::{CryptoProfile, KeyShare};
@@ -5426,10 +5432,8 @@ mod tests {
             );
             assert_eq!(
                 client.get("ssl.curves.list"),
-                None,
-                "standard leaves groups to OpenSSL"
+                Some("MLKEM1024:SecP384r1MLKEM1024:secp384r1")
             );
-            assert_eq!(client.get("ssl.sigalgs.list"), None);
         }
         let native = with(ClientTlsConfig {
             ca_paths: vec![a.clone()],
@@ -5512,10 +5516,30 @@ mod tests {
                 },
                 "needs both client_cert_path and client_key_path",
             ),
+            (
+                "a TLS exception",
+                ClientTlsConfig {
+                    exception: Some(
+                        crate::crypto::TlsException::new("old-broker", "RSA chain")
+                            .signatures(["public_pki"]),
+                    ),
+                    ..ClientTlsConfig::default()
+                },
+                "exception `old-broker` is not taken: Kafka connections take no TLS exception \
+                 yet, so the broker needs profile cnsa2",
+            ),
         ];
         for (name, tls, want) in refused {
-            let error = with(tls).validate(false).unwrap_err();
+            let config = with(tls);
+            let error = config.validate(false).unwrap_err();
             assert!(error.contains(want), "{name}: {error}");
+            if name == "a TLS exception" {
+                let built = temp_env::with_var_unset("OPENSSL_CONF", || {
+                    producer_client_config(&config, &[]).map(|_| ())
+                });
+                let error = client_gate::config_refusal(built).unwrap();
+                assert!(error.contains("take no TLS exception yet"), "{error}");
+            }
         }
         let platform = with(ClientTlsConfig {
             trust: TrustChoice::Platform,

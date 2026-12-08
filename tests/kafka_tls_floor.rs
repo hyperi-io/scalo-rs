@@ -12,11 +12,9 @@
 //! process of its own, with the environment a deployment would give it, and
 //! sends one record to Apache Kafka in Docker:
 //!
-//! - `standard` against a TLS 1.2-only listener is refused, naming
-//!   `allow_tls12`.
-//! - `standard` with `allow_tls12` set through the cascade reaches it.
-//! - `standard` reaches a TLS 1.3-only listener.
-//! - With `OPENSSL_CONF` unset nothing sets the floor, so `standard` reaches
+//! - `cnsa2` against a TLS 1.2-only listener is refused, naming TLS 1.3.
+//! - `cnsa2` reaches a TLS 1.3-only listener.
+//! - With `OPENSSL_CONF` unset nothing sets the floor, so `cnsa2` reaches
 //!   the TLS 1.2-only listener: the floor, and nothing else, refused row one.
 //!
 //! Skips when Docker is absent, and fails instead of skipping under CI.
@@ -36,7 +34,7 @@ use scalo::transport::{TransportBase, TransportSender};
 const PROBE_BROKER: &str = "KAFKA_TLS_FLOOR_PROBE_BROKER";
 /// The CA file the probe trusts.
 const PROBE_CA: &str = "KAFKA_TLS_FLOOR_PROBE_CA";
-/// The cascade prefix the probe reads its profile settings under.
+/// The cascade prefix the probe reads its settings under.
 const PREFIX: &str = "KTLSFLOOR";
 const TOPIC: &str = "tls-floor";
 const TEST: &str = "the_profile_floor_reaches_librdkafka";
@@ -90,9 +88,8 @@ fn ran_as_probe() -> bool {
 }
 
 /// Re-run this binary as the probe against `broker`, with `OPENSSL_CONF` at
-/// `openssl_conf` or unset, and `allow_tls12` on standard when asked. Returns
-/// the probe's outcome line.
-fn probe(broker: &str, ca: &str, openssl_conf: Option<&std::path::Path>, tls12: bool) -> String {
+/// `openssl_conf` or unset. Returns the probe's outcome line.
+fn probe(broker: &str, ca: &str, openssl_conf: Option<&std::path::Path>) -> String {
     let mut command = Command::new(std::env::current_exe().expect("the test binary"));
     command
         .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
@@ -101,12 +98,6 @@ fn probe(broker: &str, ca: &str, openssl_conf: Option<&std::path::Path>, tls12: 
         .env_remove("OPENSSL_CONF");
     if let Some(path) = openssl_conf {
         command.env("OPENSSL_CONF", path);
-    }
-    if tls12 {
-        command.env(
-            format!("{PREFIX}__TLS__PROFILES__STANDARD__ALLOW_TLS12"),
-            "true",
-        );
     }
     let output = command.output().expect("the test binary re-runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -160,45 +151,34 @@ async fn the_floor_holds_on_each_row() {
 
     let dir = tempfile::tempdir().expect("temp dir");
     let floor = dir.path().join("openssl.cnf");
-    // (row, listener, OPENSSL_CONF set, allow_tls12, the outcome starts with, and names)
-    let rows: [(&str, &str, bool, bool, &str, &str); 4] = [
+    // (row, listener, OPENSSL_CONF set, the outcome starts with, and names)
+    let rows: [(&str, &str, bool, &str, &str); 3] = [
         (
-            "standard against TLS 1.2 only",
+            "cnsa2 against TLS 1.2 only",
             &broker.tls12_only,
             true,
-            false,
             "refused",
-            "peer supports only TLS 1.2: enable allow_tls12 on profile standard",
+            "the broker has no TLS 1.3, which profile cnsa2 needs",
         ),
         (
-            "standard with allow_tls12 against TLS 1.2 only",
-            &broker.tls12_only,
-            true,
-            true,
-            "delivered",
-            "",
-        ),
-        (
-            "standard against TLS 1.3 only",
+            "cnsa2 against TLS 1.3 only",
             &broker.tls13_only,
             true,
-            false,
             "delivered",
             "",
         ),
         (
-            "standard with OPENSSL_CONF unset against TLS 1.2 only",
+            "cnsa2 with OPENSSL_CONF unset against TLS 1.2 only",
             &broker.tls12_only,
-            false,
             false,
             "delivered",
             "",
         ),
     ];
     let mut failures = Vec::new();
-    for (row, listener, conf, tls12, starts, names) in rows {
+    for (row, listener, conf, starts, names) in rows {
         let _ = std::fs::remove_file(&floor);
-        let outcome = probe(listener, &ca, conf.then_some(floor.as_path()), tls12);
+        let outcome = probe(listener, &ca, conf.then_some(floor.as_path()));
         eprintln!("{row}: {outcome}");
         if !outcome.starts_with(starts) || !outcome.contains(names) {
             failures.push(format!(

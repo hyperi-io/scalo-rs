@@ -29,7 +29,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use super::TlsError;
 use super::pin;
 use super::profile::ProfileSettings;
-use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+use crate::crypto::{CryptoProfile, KeyShare, TlsException};
 use crate::tls_config::{
     ClientIdentityPem, ClientIdentitySource, ClientTlsConfig, SpkiPin, TrustChoice,
 };
@@ -47,17 +47,15 @@ pub struct ClientIdentity {
 
 /// What a client TLS config is built from.
 ///
-/// The default is the `standard` profile, [`TrustChoice::Native`], no CA file,
-/// no client certificate and no pin, with the profile settings read from the
-/// cascade when the config is built.
+/// The default is the default profile, no exception, [`TrustChoice::Native`],
+/// no CA file, no client certificate and no pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientTls {
     /// The profile the versions, suites and groups come from.
     pub profile: CryptoProfile,
-    /// Per-profile settings. `None` reads the `tls.profiles` cascade section
-    /// when the config is built.
-    pub profiles: Option<TlsProfiles>,
+    /// What the connection adds to the profile, as in [`TlsException`].
+    pub exception: Option<TlsException>,
     /// The key share sent first.
     pub key_share: KeyShare,
     /// Which certificates the client accepts the server's from.
@@ -141,10 +139,10 @@ impl ClientTls {
         self
     }
 
-    /// Take the per-profile settings from `profiles`, not the cascade.
+    /// Widen the profile by `exception`.
     #[must_use]
-    pub fn with_profiles(mut self, profiles: TlsProfiles) -> Self {
-        self.profiles = Some(profiles);
+    pub fn with_exception(mut self, exception: TlsException) -> Self {
+        self.exception = Some(exception);
         self
     }
 
@@ -162,39 +160,34 @@ impl ClientTls {
         self
     }
 
-    /// The profile with its settings applied.
+    /// The profile widened by the exception, if any.
     ///
     /// # Errors
     ///
-    /// [`TlsError::Profiles`] when the settings come from a cascade section
-    /// that does not parse or is refused.
+    /// [`TlsError::Profiles`] when the `tls.profiles` cascade section does
+    /// not parse or is refused, and [`TlsError::Exception`] when the
+    /// exception is.
     pub fn profile_settings(&self) -> Result<ProfileSettings, TlsError> {
-        let profiles = match self.profiles {
-            Some(profiles) => profiles,
-            None => TlsProfiles::from_cascade().map_err(TlsError::Profiles)?,
-        };
-        Ok(ProfileSettings::new(
-            self.profile,
-            &profiles,
-            self.key_share,
-        ))
+        crate::crypto::check_tls_section().map_err(TlsError::Profiles)?;
+        let settings = ProfileSettings::new(self.profile, self.key_share);
+        Ok(match &self.exception {
+            Some(exception) => settings.with_exception(exception)?,
+            None => settings,
+        })
     }
 }
 
 impl ClientTlsConfig {
-    /// The [`ClientTls`] this section names, with the profile settings read
-    /// from the cascade now.
+    /// The [`ClientTls`] this section names.
     ///
     /// # Errors
     ///
     /// [`TlsError::Build`] when only one of the client certificate and key is
-    /// set, and [`TlsError::Profiles`] for a `tls.profiles` section that does
-    /// not parse or is refused.
+    /// set.
     pub fn client_tls(&self) -> Result<ClientTls, TlsError> {
-        let profiles = TlsProfiles::from_cascade().map_err(TlsError::Profiles)?;
         let mut tls = ClientTls {
             profile: self.profile,
-            profiles: Some(profiles),
+            exception: self.exception.clone(),
             key_share: self.key_share,
             trust: self.trust,
             ca_paths: self.ca_paths.clone(),
@@ -250,7 +243,8 @@ impl ClientTlsConfig {
 /// [`TlsError::PemRead`] or [`TlsError::NoCertsFound`] for a CA or certificate
 /// file, [`TlsError::InvalidPem`] for a key file with no key,
 /// [`TlsError::EmptyTrustStore`] when nothing is trusted (`bundle` with no CA
-/// file), [`TlsError::Profiles`] for refused profile settings, and
+/// file), [`TlsError::Profiles`] for a refused `tls.profiles` section,
+/// [`TlsError::Exception`] for a refused exception, and
 /// [`TlsError::Build`] when the OS verifier cannot start, the key does not
 /// match the certificate, or the identity is set as files and as PEM bytes.
 pub fn build_client_tls(tls: &ClientTls) -> Result<Arc<ClientConfig>, TlsError> {
@@ -280,7 +274,7 @@ pub(crate) fn build_client_tls_with(
     let settings = tls.profile_settings()?;
     let provider = settings.provider();
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(settings.versions())
+        .with_protocol_versions(&settings.versions())
         .map_err(|e| TlsError::Build(e.to_string()))?;
     let verifier: Arc<dyn ServerCertVerifier> = match tls.trust {
         TrustChoice::Native => match root_store(&tls.ca_paths, Roots::WithOs) {
@@ -322,7 +316,7 @@ pub(crate) fn build_client_tls_with(
     };
     tracing::info!(
         profile = settings.profile.as_str(),
-        allow_tls12 = settings.allow_tls12,
+        exception = settings.exception_name().unwrap_or("none"),
         trust = %tls.trust,
         ca_files = tls.ca_paths.len(),
         mutual_tls = tls.presents_identity(),

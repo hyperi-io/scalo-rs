@@ -382,8 +382,8 @@ pub(crate) mod test_collector {
             tokio::spawn(async move { axum::serve(listener, app).await });
 
             let ca = TestCa::new("otlp collector ca");
-            let (grpc_tls, grpc_files) = server_tls(&ca, CryptoProfile::Standard, &[b"h2"]).await;
-            let (http_tls, http_files) = server_tls(&ca, CryptoProfile::Standard, &[]).await;
+            let (grpc_tls, grpc_files) = server_tls(&ca, CryptoProfile::Cnsa2, &[b"h2"]).await;
+            let (http_tls, http_files) = server_tls(&ca, CryptoProfile::Cnsa2, &[]).await;
             let cas = tempfile::tempdir().unwrap();
             let trusted = cas.path().join("trusted.pem");
             let untrusted = cas.path().join("untrusted.pem");

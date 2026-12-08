@@ -44,7 +44,7 @@ use tokio_rustls::server::TlsStream;
 
 use super::TlsError;
 use super::profile::ProfileSettings;
-use crate::crypto::{CryptoProfile, KeyShare, TlsProfiles};
+use crate::crypto::KeyShare;
 use crate::tls_config::{ClientAuth, ServerTlsConfig};
 
 /// Code-side choices for a [`ServerTls`], as opposed to deployment config.
@@ -52,9 +52,6 @@ use crate::tls_config::{ClientAuth, ServerTlsConfig};
 pub struct ServerTlsOptions {
     /// ALPN protocols offered, most preferred first. Empty offers none.
     pub alpn_protocols: Vec<Vec<u8>>,
-    /// Per-profile settings. `None` reads the `tls.profiles` cascade section
-    /// at load.
-    pub profiles: Option<TlsProfiles>,
 }
 
 impl ServerTlsOptions {
@@ -63,15 +60,7 @@ impl ServerTlsOptions {
     pub fn http() -> Self {
         Self {
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            profiles: None,
         }
-    }
-
-    /// Take the per-profile settings from `profiles`, not the cascade.
-    #[must_use]
-    pub fn with_profiles(mut self, profiles: TlsProfiles) -> Self {
-        self.profiles = Some(profiles);
-        self
     }
 }
 
@@ -185,8 +174,9 @@ impl ServerTls {
     /// [`TlsError::MissingSource`] or [`TlsError::ConflictingSource`] for a
     /// certificate, key or CA set up wrongly, [`TlsError::ClientCaRequired`]
     /// when client certificates are asked for with no CA, a read or parse
-    /// error for any source, [`TlsError::Profiles`] for refused profile
-    /// settings, and [`TlsError::Build`] for a key that does not match its
+    /// error for any source, [`TlsError::Profiles`] for a refused
+    /// `tls.profiles` section, [`TlsError::Exception`] for a refused
+    /// exception, and [`TlsError::Build`] for a key that does not match its
     /// certificate.
     pub async fn load_with(
         config: &ServerTlsConfig,
@@ -198,11 +188,12 @@ impl ServerTls {
         {
             tracing::warn!("TLS client CA is set but client_auth is none, so it is unused");
         }
-        let profiles = match options.profiles {
-            Some(profiles) => profiles,
-            None => TlsProfiles::from_cascade().map_err(TlsError::Profiles)?,
+        crate::crypto::check_tls_section().map_err(TlsError::Profiles)?;
+        let settings = ProfileSettings::new(config.profile, KeyShare::Profile);
+        let settings = match &config.exception {
+            Some(exception) => settings.with_exception(exception)?,
+            None => settings,
         };
-        let settings = ProfileSettings::new(config.profile, &profiles, KeyShare::Profile);
         let material = sources.read().await?;
         let provider = settings.provider();
 
@@ -210,10 +201,10 @@ impl ServerTls {
         let resolver = Arc::new(CertResolver::new(key));
         let verifier = client_verifier(config.client_auth, material.ca.as_deref(), &provider)?;
         let server_config =
-            build_server_config(&options, settings, &provider, verifier, &resolver)?;
+            build_server_config(&options, &settings, &provider, verifier, &resolver)?;
         tracing::info!(
             profile = settings.profile.as_str(),
-            allow_tls12 = settings.allow_tls12,
+            exception = settings.exception_name().unwrap_or("none"),
             client_auth = %config.client_auth,
             "TLS server config built"
         );
@@ -248,7 +239,7 @@ impl ServerTls {
     /// built on.
     #[must_use]
     pub fn profile_settings(&self) -> ProfileSettings {
-        self.inner.settings
+        self.inner.settings.clone()
     }
 
     /// The certificate resolver every config from this `ServerTls` uses.
@@ -272,7 +263,8 @@ impl ServerTls {
 
     /// Run the server handshake on `io`, bounded by the handshake timeout.
     ///
-    /// Counts `tls_handshakes_total{protocol, key_exchange}` on success and
+    /// Counts `tls_handshakes_total{protocol, key_exchange, exception}` on
+    /// success, `exception` holding the exception's name or `none`, and
     /// `tls_handshake_failures_total{reason}` on failure. A TLS 1.2 handshake
     /// is warned and counted on `tls_tls12_handshakes_total` as well. `peer`
     /// goes into the failure's log and security event.
@@ -296,7 +288,7 @@ impl ServerTls {
                 record_handshake(
                     connection.protocol_version(),
                     connection.negotiated_key_exchange_group().map(|g| g.name()),
-                    self.inner.settings.profile,
+                    &self.inner.settings,
                 );
                 Ok(stream)
             }
@@ -415,7 +407,7 @@ impl Inner {
             )?;
             Some(build_server_config(
                 &self.options,
-                self.settings,
+                &self.settings,
                 &self.provider,
                 verifier,
                 &self.resolver,
@@ -676,14 +668,14 @@ fn client_verifier(
 
 fn build_server_config(
     options: &ServerTlsOptions,
-    settings: ProfileSettings,
+    settings: &ProfileSettings,
     provider: &Arc<CryptoProvider>,
     verifier: Arc<dyn ClientCertVerifier>,
     resolver: &Arc<CertResolver>,
 ) -> Result<ServerConfig, TlsError> {
     let resolver: Arc<dyn ResolvesServerCert> = Arc::clone(resolver) as _;
     let mut config = ServerConfig::builder_with_provider(Arc::clone(provider))
-        .with_protocol_versions(settings.versions())
+        .with_protocol_versions(&settings.versions())
         .map_err(|e| TlsError::Build(e.to_string()))?
         .with_client_cert_verifier(verifier)
         .with_cert_resolver(resolver);
@@ -695,10 +687,10 @@ fn build_server_config(
 fn record_handshake(
     protocol: Option<ProtocolVersion>,
     group: Option<NamedGroup>,
-    profile: CryptoProfile,
+    settings: &ProfileSettings,
 ) {
     if protocol == Some(ProtocolVersion::TLSv1_2) {
-        super::pin::note_tls12("server", profile);
+        super::pin::note_tls12("server", settings.profile);
     }
     #[cfg(feature = "metrics-core")]
     {
@@ -710,7 +702,8 @@ fn record_handshake(
         metrics::counter!(
             "tls_handshakes_total",
             "protocol" => protocol,
-            "key_exchange" => super::profile::key_exchange_label(group)
+            "key_exchange" => super::profile::key_exchange_label(group),
+            "exception" => settings.exception_name().unwrap_or("none").to_string()
         )
         .increment(1);
     }

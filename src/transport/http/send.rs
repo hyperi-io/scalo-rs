@@ -517,7 +517,7 @@ impl Sender {
                 Err(e) => {
                     let held = e.is_redirect();
                     let timed_out = e.is_timeout();
-                    let tls = crate::tls::describe_failure(&e, self.settings);
+                    let tls = crate::tls::describe_failure(&e, &self.settings);
                     let detail = describe(e);
                     tracing::warn!(endpoint = %shown, records, error = %detail, "HTTP request failed");
                     HttpTransport::count_send_error();

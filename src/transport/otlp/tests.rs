@@ -188,7 +188,7 @@ async fn grpc_collector(answer: Answer, seen: Shared, ca: Option<&TestCa>) -> So
     };
     let (tls, _files) = crate::tls::test_pki::server_tls_with(
         ca,
-        crate::crypto::CryptoProfile::Standard,
+        crate::crypto::CryptoProfile::Cnsa2,
         &[b"h2"],
         crate::tls::ClientAuth::Required,
     )
@@ -1315,7 +1315,7 @@ async fn the_tls_section_reaches_the_handshake() {
         } else {
             http_collector(Answer::Accept, Arc::clone(&seen)).await
         };
-        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[alpn]).await;
+        let (tls, _files) = server_tls(&ca, crate::crypto::CryptoProfile::Cnsa2, &[alpn]).await;
         let front = Front::start(tls, collector).await;
         let transport = super::OtlpTransport::new(&OtlpConfig {
             endpoint: format!("https://localhost:{}", front.addr.port()),

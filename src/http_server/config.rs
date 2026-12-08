@@ -260,7 +260,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "http_server:\n  bind_address: 0.0.0.0:8443\n  tls:\n    profile: standard\n    \
+            "http_server:\n  bind_address: 0.0.0.0:8443\n  tls:\n    profile: cnsa2-strict\n    \
              cert_file: /etc/tls/tls.crt\n    key_file: /etc/tls/tls.key\n    \
              ca_files: /etc/tls/ca.pem\n    client_auth: optional\n",
         )
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(
             config.tls,
             Some(ServerTlsConfig {
-                profile: CryptoProfile::Standard,
+                profile: CryptoProfile::Cnsa2Strict,
                 cert_file: Some("/etc/tls/tls.crt".into()),
                 key_file: Some("/etc/tls/tls.key".into()),
                 ca_files: vec!["/etc/tls/ca.pem".into()],

@@ -989,7 +989,7 @@ async fn the_tls_section_reaches_the_handshake() {
     let target = Server::status(200).await;
     let ca = TestCa::new("http handshake ca");
     let (server, _files) =
-        server_tls(&ca, crate::crypto::CryptoProfile::Standard, &[b"http/1.1"]).await;
+        server_tls(&ca, crate::crypto::CryptoProfile::Cnsa2, &[b"http/1.1"]).await;
     let front = Front::start(server, target.addr).await;
     let ca_file = tempfile::NamedTempFile::new().unwrap();
     tokio::fs::write(ca_file.path(), ca.pem()).await.unwrap();

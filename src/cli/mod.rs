@@ -84,5 +84,7 @@ pub use bench::BenchPipeline;
 #[cfg(feature = "cli-service")]
 pub use runtime::ServiceRuntime;
 
+#[cfg(feature = "tls")]
+pub use commands::TlsCommand;
 #[cfg(feature = "top")]
 pub use commands::TopArgs;
