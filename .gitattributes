@@ -1,0 +1,2 @@
+# IANA registry exports, kept byte for byte as IANA serves them (CRLF, some mixed).
+src/crypto/iana/*.csv -text
