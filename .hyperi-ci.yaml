@@ -63,6 +63,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.75"
       reason: "An HttpClient TLS exception is bound to the client's origins: HttpClientConfig gains `origins` and HttpError gains `Origin`. Consumers move in lockstep per docs/migrations/2.14.75.md."
+    - tool: cargo-semver-checks
+      id: "2.14.76"
+      reason: "grippo is required with framing, so the `grippo` feature is gone. LoggerError gains HashKey, LoggerSettings gains hash_redaction and OpenBaoConfig gains tls. Consumers move in lockstep per docs/migrations/2.14.76.md."
 test:
   enabled: true
   coverage: false
