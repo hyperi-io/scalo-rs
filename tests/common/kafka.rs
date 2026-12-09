@@ -19,16 +19,27 @@ pub async fn shared_bootstrap() -> String {
     shared_kafka(SUITE).await.addr(KAFKA_PORT)
 }
 
+/// A KIP-848 group session past any outage plus broker restart. The broker
+/// sets it, and its 45 s default drops a member a stopped broker held.
+const CONSUMER_SESSION_TIMEOUT_MS: &str = "240000";
+
 /// A broker only `test` uses, on a host port that survives a restart, and its
 /// bootstrap address. Removed when the holder drops or this process exits.
 pub async fn broker_alone(test: &str) -> (OwnedContainer, String) {
     let port = free_port();
     let name = shared_service::container_name(&SUITE, Some(test), "kafka");
-    let node = tokio::task::spawn_blocking(move || {
-        shared_service::start_alone(&SUITE, &kafka_spec(Some(port)), &name)
-    })
-    .await
-    .expect("start a broker of the test's own");
+    let mut spec = kafka_spec(Some(port));
+    for key in [
+        "KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS",
+        "KAFKA_GROUP_CONSUMER_MAX_SESSION_TIMEOUT_MS",
+    ] {
+        spec.env
+            .push((key.to_string(), CONSUMER_SESSION_TIMEOUT_MS.to_string()));
+    }
+    let node =
+        tokio::task::spawn_blocking(move || shared_service::start_alone(&SUITE, &spec, &name))
+            .await
+            .expect("start a broker of the test's own");
     let bootstrap = node.container.addr(KAFKA_PORT);
     (node, bootstrap)
 }
