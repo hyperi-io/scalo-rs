@@ -17,7 +17,13 @@ https://www.mozilla.org/MPL/2.0/):
     proto/vector/vector.proto
     proto/vector/event.proto
 
-These two files remain under MPL-2.0. All other files in this
+It also carries the TLSRef server-side TLS guidelines, version 6.0
+(https://data.tlsref.org/guidelines/6.0.json, from
+https://github.com/tlsref/data), unmodified and licensed under MPL-2.0:
+
+    src/crypto/tlsref/guidelines-6.0.json
+
+These three files remain under MPL-2.0. All other files in this
 distribution are under the Apache License 2.0.
 
 This distribution contains a modified copy of yaque 0.6.6

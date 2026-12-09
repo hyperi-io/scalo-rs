@@ -1,5 +1,5 @@
 {
-  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file. kafka_floor_admission holds whether each OPENSSL_CONF floor (unset or empty, a file scalo wrote, an operator's file, a file scalo can't use) admits a cnsa2 client with and without a TLS 1.2 exception, and the refusal, null when admitted. A TLS 1.2 exception loads only under an operator's file. http_origins holds the origins an HTTP client with a TLS exception reaches: an origin is scheme://host[:port], the host in lower case and the scheme's default port left out. A request or redirect to an origin outside the configured list fails with refused, and a configured entry that isn't an http or https URL fails the load with invalid. The host is IDNA-encoded to punycode, an IPv6 host keeps its brackets, a trailing dot stays part of the host, the scheme is lower-cased and an empty port reads as the default.",
+  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file. kafka_floor_admission holds whether each OPENSSL_CONF floor (unset or empty, a file scalo wrote, an operator's file, a file scalo can't use) admits a cnsa2 client with and without a TLS 1.2 exception, and the refusal, null when admitted. A TLS 1.2 exception loads only under an operator's file. http_origins holds the origins an HTTP client with a TLS exception reaches: an origin is scheme://host[:port], the host in lower case and the scheme's default port left out. A request or redirect to an origin outside the configured list fails with refused, and a configured entry that isn't an http or https URL fails the load with invalid. The host is IDNA-encoded to punycode, an IPv6 host keeps its brackets, a trailing dot stays part of the host, the scheme is lower-cased and an empty port reads as the default. catalogue holds the entries an exception names in extends: mozilla-modern and mozilla-intermediate from the TLSRef 6.0 guidelines file (tlsref), mapped through tlsref_versions and tlsref_groups, ciphers being ciphersuites then ciphers.iana, and signatures tlsref_ecdsa per certificate curve when certificate_types has ecdsa, then tlsref_rsa when it has rsa. iana-recommended takes every row whose Recommended column is Y in the stored IANA registries, with the versions the entry writes. cases hold each entry's items by IANA name before a TLS stack drops the ones it lacks.",
   "rules": {
     "default": "cnsa2",
     "profiles": [
@@ -476,6 +476,152 @@
         "url": "https://api.example.com:/",
         "origin": "https://api.example.com",
         "admitted": true
+      }
+    ]
+  },
+  "catalogue": {
+    "tlsref": "src/crypto/tlsref/guidelines-6.0.json",
+    "tlsref_versions": {
+      "TLSv1.2": "0x0303",
+      "TLSv1.3": "0x0304"
+    },
+    "tlsref_groups": {
+      "X25519MLKEM768": "X25519MLKEM768",
+      "X25519": "x25519",
+      "prime256v1": "secp256r1",
+      "secp384r1": "secp384r1"
+    },
+    "tlsref_ecdsa": {
+      "prime256v1": "ecdsa_secp256r1_sha256",
+      "secp384r1": "ecdsa_secp384r1_sha384"
+    },
+    "tlsref_rsa": [
+      "rsa_pss_rsae_sha256",
+      "rsa_pss_rsae_sha384",
+      "rsa_pss_rsae_sha512",
+      "rsa_pkcs1_sha256",
+      "rsa_pkcs1_sha384",
+      "rsa_pkcs1_sha512"
+    ],
+    "entries": [
+      {
+        "name": "mozilla-modern",
+        "tlsref": "modern"
+      },
+      {
+        "name": "mozilla-intermediate",
+        "tlsref": "intermediate"
+      },
+      {
+        "name": "iana-recommended",
+        "iana_recommended": true,
+        "versions": [
+          "0x0303",
+          "0x0304"
+        ]
+      }
+    ],
+    "cases": [
+      {
+        "name": "mozilla-modern",
+        "versions": [
+          "0x0304"
+        ],
+        "ciphers": [
+          "TLS_AES_128_GCM_SHA256",
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256"
+        ],
+        "groups": [
+          "X25519MLKEM768",
+          "x25519",
+          "secp256r1",
+          "secp384r1"
+        ],
+        "signatures": [
+          "ecdsa_secp256r1_sha256",
+          "ecdsa_secp384r1_sha384"
+        ]
+      },
+      {
+        "name": "mozilla-intermediate",
+        "versions": [
+          "0x0303",
+          "0x0304"
+        ],
+        "ciphers": [
+          "TLS_AES_128_GCM_SHA256",
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256",
+          "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+          "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+        ],
+        "groups": [
+          "X25519MLKEM768",
+          "x25519",
+          "secp256r1",
+          "secp384r1"
+        ],
+        "signatures": [
+          "ecdsa_secp256r1_sha256",
+          "ecdsa_secp384r1_sha384",
+          "rsa_pss_rsae_sha256",
+          "rsa_pss_rsae_sha384",
+          "rsa_pss_rsae_sha512",
+          "rsa_pkcs1_sha256",
+          "rsa_pkcs1_sha384",
+          "rsa_pkcs1_sha512"
+        ]
+      },
+      {
+        "name": "iana-recommended",
+        "versions": [
+          "0x0303",
+          "0x0304"
+        ],
+        "ciphers": [
+          "TLS_AES_128_GCM_SHA256",
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256",
+          "TLS_AES_128_CCM_SHA256",
+          "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+          "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+          "TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256",
+          "TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256",
+          "TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384",
+          "TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256"
+        ],
+        "groups": [
+          "secp256r1",
+          "secp384r1",
+          "x25519",
+          "x448",
+          "X25519MLKEM768"
+        ],
+        "signatures": [
+          "rsa_pkcs1_sha256",
+          "ecdsa_secp256r1_sha256",
+          "rsa_pkcs1_sha384",
+          "ecdsa_secp384r1_sha384",
+          "rsa_pkcs1_sha512",
+          "ecdsa_secp521r1_sha512",
+          "rsa_pss_rsae_sha256",
+          "rsa_pss_rsae_sha384",
+          "rsa_pss_rsae_sha512",
+          "ed25519",
+          "ed448",
+          "rsa_pss_pss_sha256",
+          "rsa_pss_pss_sha384",
+          "rsa_pss_pss_sha512"
+        ]
       }
     ]
   }

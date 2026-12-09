@@ -44,6 +44,8 @@
 //! each connects to.
 
 #[cfg(feature = "tls")]
+pub(crate) mod catalogue;
+#[cfg(feature = "tls")]
 pub(crate) mod iana;
 #[cfg(feature = "tls")]
 pub(crate) mod presets;
@@ -417,9 +419,11 @@ pub(crate) fn reserved_exception_names() -> impl Iterator<Item = &'static str> {
 /// `0x1301`, or a preset: `versions: tls12` adds TLS 1.2 and, unless `ciphers`
 /// names a TLS 1.2 suite, the ECDHE AES-256-GCM suites, and
 /// `signatures: public_pki` adds the RSA and ECDSA schemes public CAs sign
-/// with. Every entry goes after the profile's own, so the profile's choices
-/// stay preferred, and nothing removes one. `scalo tls names` lists what this
-/// build takes.
+/// with. `extends` names a published configuration, `mozilla-modern`,
+/// `mozilla-intermediate` or `iana-recommended`, and adds every item of it
+/// the profile lacks and the TLS stack has. Every entry goes after the
+/// profile's own, so the profile's choices stay preferred, and nothing
+/// removes one. `scalo tls names` lists what this build takes.
 ///
 /// Config and code build it the same way:
 ///
@@ -436,6 +440,7 @@ pub(crate) fn reserved_exception_names() -> impl Iterator<Item = &'static str> {
 pub struct TlsException {
     name: String,
     reason: String,
+    extends: Vec<String>,
     versions: Vec<String>,
     ciphers: Vec<String>,
     groups: Vec<String>,
@@ -450,11 +455,20 @@ impl TlsException {
         Self {
             name: name.into(),
             reason: reason.into(),
+            extends: Vec::new(),
             versions: Vec::new(),
             ciphers: Vec::new(),
             groups: Vec::new(),
             signatures: Vec::new(),
         }
+    }
+
+    /// Add the published configurations `names`, such as
+    /// `mozilla-intermediate`.
+    #[must_use]
+    pub fn extends<I: IntoIterator<Item = S>, S: Into<String>>(mut self, names: I) -> Self {
+        self.extends.extend(names.into_iter().map(Into::into));
+        self
     }
 
     /// Add `names` to the versions.
@@ -497,6 +511,12 @@ impl TlsException {
         &self.reason
     }
 
+    /// The published configurations given, as written.
+    #[must_use]
+    pub fn extended(&self) -> &[String] {
+        &self.extends
+    }
+
     /// The names given for `axis`, as written.
     #[must_use]
     pub fn names(&self, axis: ExceptionAxis) -> &[String] {
@@ -516,7 +536,7 @@ impl TlsException {
     ///
     /// The name is empty, longer than 63 characters, holds anything but
     /// letters, digits, `.`, `_` and `-`, or is `none` in any case, the
-    /// reason is blank, or no axis names anything.
+    /// reason is blank, or neither `extends` nor any axis names anything.
     pub fn validate(&self) -> Result<(), ExceptionError> {
         let name = &self.name;
         if name.is_empty() {
@@ -548,13 +568,14 @@ impl TlsException {
                 CryptoProfile::default()
             )));
         }
-        if ExceptionAxis::ALL
-            .iter()
-            .all(|axis| self.names(*axis).is_empty())
+        if self.extends.is_empty()
+            && ExceptionAxis::ALL
+                .iter()
+                .all(|axis| self.names(*axis).is_empty())
         {
             return Err(ExceptionError(format!(
-                "TLS exception `{name}` widens nothing: set versions, ciphers, groups or \
-                 signatures"
+                "TLS exception `{name}` widens nothing: set extends, versions, ciphers, groups \
+                 or signatures"
             )));
         }
         Ok(())
@@ -572,6 +593,11 @@ struct RawException {
     name: String,
     /// Why this peer can't do the profile, logged once at startup.
     reason: String,
+    /// Published configurations to add: `mozilla-modern`,
+    /// `mozilla-intermediate` or `iana-recommended`.
+    #[serde(deserialize_with = "name_list")]
+    #[cfg_attr(feature = "config-schema", schemars(schema_with = "name_list_schema"))]
+    extends: Vec<String>,
     /// Versions to add, such as `tls12`.
     #[serde(deserialize_with = "name_list")]
     #[cfg_attr(feature = "config-schema", schemars(schema_with = "name_list_schema"))]
@@ -595,6 +621,7 @@ impl TryFrom<RawException> for TlsException {
 
     fn try_from(raw: RawException) -> Result<Self, Self::Error> {
         let exception = Self::new(raw.name, raw.reason)
+            .extends(raw.extends)
             .versions(raw.versions)
             .ciphers(raw.ciphers)
             .groups(raw.groups)
@@ -609,6 +636,7 @@ impl From<TlsException> for RawException {
         Self {
             name: exception.name,
             reason: exception.reason,
+            extends: exception.extends,
             versions: exception.versions,
             ciphers: exception.ciphers,
             groups: exception.groups,
@@ -876,6 +904,8 @@ mod tests {
             .ciphers(["TLS_AES_128_GCM_SHA256", "0x1303"])
             .groups(["x25519", "secp256r1"])
             .signatures(["public_pki"]);
+        let extended =
+            TlsException::new("s3", "r").extends(["mozilla-intermediate", "iana-recommended"]);
         // (case, config, the exception or the error it holds)
         let cases: Vec<(&str, serde_json::Value, Result<&TlsException, &str>)> = vec![
             (
@@ -947,6 +977,25 @@ mod tests {
                 Err("TLS exception `s3` widens nothing"),
             ),
             (
+                "extends alone, as a list",
+                serde_json::json!({
+                    "name": "s3", "reason": "r", "extends": ["mozilla-intermediate", "iana-recommended"]
+                }),
+                Ok(&extended),
+            ),
+            (
+                "extends alone, comma-separated",
+                serde_json::json!({
+                    "name": "s3", "reason": "r", "extends": "mozilla-intermediate, iana-recommended"
+                }),
+                Ok(&extended),
+            ),
+            (
+                "an empty extends",
+                serde_json::json!({"name": "s3", "reason": "r", "extends": ""}),
+                Err("widens nothing: set extends"),
+            ),
+            (
                 "an axis of empty names",
                 serde_json::json!({"name": "s3", "reason": "r", "groups": " , "}),
                 Err("widens nothing"),
@@ -964,8 +1013,18 @@ mod tests {
                 (got, want) => panic!("{case}: wanted {want:?}, got {got:?}"),
             }
         }
-        let written = serde_json::to_value(&built).unwrap();
-        assert_eq!(read(written).unwrap(), built, "config reads what it writes");
+        for exception in [&built, &extended] {
+            let written = serde_json::to_value(exception).unwrap();
+            assert_eq!(
+                &read(written).unwrap(),
+                exception,
+                "config reads what it writes"
+            );
+        }
+        assert_eq!(
+            extended.extended(),
+            ["mozilla-intermediate", "iana-recommended"]
+        );
         assert_eq!(built.name(), "s3");
         assert_eq!(built.reason(), "RSA-2048 chain");
     }
@@ -993,6 +1052,7 @@ mod tests {
             .exception
         };
         let want = TlsException::new("s3", "RSA-2048 chain")
+            .extends(["mozilla-modern"])
             .versions(["tls12"])
             .ciphers(["TLS_AES_128_GCM_SHA256", "0x1303"])
             .groups(["x25519"])
@@ -1002,7 +1062,7 @@ mod tests {
         std::fs::write(
             dir.path().join("settings.yaml"),
             "edge:\n  tls:\n    exception:\n      name: s3\n      reason: RSA-2048 chain\n      \
-             versions: [tls12]\n      ciphers: [TLS_AES_128_GCM_SHA256, 0x1303]\n      \
+             extends: mozilla-modern\n      versions: [tls12]\n      ciphers: [TLS_AES_128_GCM_SHA256, 0x1303]\n      \
              groups: x25519\n      signatures: public_pki\n",
         )
         .unwrap();
@@ -1012,6 +1072,7 @@ mod tests {
         let env = [
             ("NAME", "s3"),
             ("REASON", "RSA-2048 chain"),
+            ("EXTENDS", "mozilla-modern"),
             ("VERSIONS", "tls12"),
             ("CIPHERS", "TLS_AES_128_GCM_SHA256,0x1303"),
             ("GROUPS", "[x25519]"),

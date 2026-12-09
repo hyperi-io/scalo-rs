@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use super::lists::{Found, Lists, find, profile_lists, scheme_item, schemes, suite_item, suites};
+use crate::crypto::catalogue::{self, Entry};
 use crate::crypto::presets::{self, Preset};
 use crate::crypto::{CryptoProfile, ExceptionAxis, ExceptionError, TlsException};
 
@@ -106,9 +107,41 @@ impl Resolver<'_> {
         })
     }
 
-    /// The exception's additions, axis by axis.
+    /// The items of `entry` the profile lacks and the TLS stack has.
+    fn entry(&self, entry: &Entry, added: &mut Lists) -> Result<(), ExceptionError> {
+        let mut adds = false;
+        for axis in ExceptionAxis::ALL {
+            for found in entry.names(axis).iter().filter_map(|name| find(axis, name)) {
+                if !self.own.holds(found) {
+                    added.push(found);
+                    adds = true;
+                }
+            }
+        }
+        if adds {
+            return Ok(());
+        }
+        Err(ExceptionError(format!(
+            "TLS exception `{}` extends `{}`: it adds nothing to profile {} that this build has",
+            self.exception.name(),
+            entry.name(),
+            self.profile
+        )))
+    }
+
+    /// The exception's additions: its `extends` entries, then axis by axis.
     fn resolve(&self) -> Result<Lists, ExceptionError> {
         let mut added = Lists::default();
+        for name in self.exception.extended() {
+            let entry = catalogue::find(name).ok_or_else(|| {
+                ExceptionError(format!(
+                    "TLS exception `{}` extends `{name}`: not a configuration scalo has: use {}",
+                    self.exception.name(),
+                    catalogue::names()
+                ))
+            })?;
+            self.entry(entry, &mut added)?;
+        }
         let mut cipher_rules: Vec<&Preset> = Vec::new();
         for axis in ExceptionAxis::ALL {
             for name in self.exception.names(axis) {
@@ -297,7 +330,8 @@ impl Widening {
 }
 
 /// What `tls names` prints: each profile's lists, then every name each
-/// exception axis takes and what each preset gives the default profile.
+/// exception axis takes and what each preset and `extends` entry gives the
+/// default profile.
 #[must_use]
 pub fn names_report() -> String {
     use std::fmt::Write as _;
@@ -352,6 +386,15 @@ pub fn names_report() -> String {
             let _ = writeln!(out, "  preset {}: {}", preset.name, expansion(preset));
         }
     }
+    let _ = writeln!(
+        out,
+        "\nextends  (what each published configuration gives profile {})",
+        CryptoProfile::default()
+    );
+    for entry in catalogue::all() {
+        let exception = TlsException::new("extends", "r").extends([entry.name()]);
+        let _ = writeln!(out, "  {}: {}", entry.name(), gives(&exception));
+    }
     out
 }
 
@@ -363,7 +406,12 @@ fn expansion(preset: &Preset) -> String {
         ExceptionAxis::Groups => TlsException::new("preset", "r").groups([&preset.name]),
         ExceptionAxis::Signatures => TlsException::new("preset", "r").signatures([&preset.name]),
     };
-    match Widening::resolve(CryptoProfile::default(), &exception) {
+    gives(&exception)
+}
+
+/// What `exception` gives the default profile, axis by axis.
+fn gives(exception: &TlsException) -> String {
+    match Widening::resolve(CryptoProfile::default(), exception) {
         Ok(widening) => ExceptionAxis::ALL
             .into_iter()
             .filter_map(|axis| {
@@ -708,6 +756,133 @@ mod tests {
         }
     }
 
+    /// `extends` adds an entry's items the profile lacks, in the entry's order,
+    /// drops the ones the TLS stack lacks, and refuses an unknown entry or one
+    /// that adds nothing.
+    #[test]
+    fn extends_adds_what_the_profile_lacks() {
+        let base = || TlsException::new("edge", "a reason");
+        let added = |profile, e: &TlsException| {
+            Widening::resolve(profile, e)
+                .map(|w| ExceptionAxis::ALL.map(|axis| w.added.labels(axis)))
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            added(CryptoProfile::Cnsa2, &base().extends(["mozilla-modern"])).unwrap(),
+            [
+                vec![],
+                vec!["TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"],
+                vec!["X25519MLKEM768", "x25519", "secp256r1"],
+                vec!["ecdsa_secp256r1_sha256"],
+            ]
+        );
+        let lacking = |entry: &str| -> Vec<&str> {
+            let entry = catalogue::find(entry).unwrap();
+            ExceptionAxis::ALL
+                .into_iter()
+                .flat_map(|axis| entry.names(axis).iter().map(move |name| (axis, name)))
+                .filter(|(axis, name)| find(*axis, name).is_none())
+                .map(|(_, name)| name.as_str())
+                .collect()
+        };
+        assert_eq!(lacking("mozilla-modern"), Vec::<&str>::new());
+        assert_eq!(lacking("mozilla-intermediate"), Vec::<&str>::new());
+        assert_eq!(
+            lacking("iana-recommended"),
+            [
+                "TLS_AES_128_CCM_SHA256",
+                "TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256",
+                "TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_PSK_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_PSK_WITH_AES_128_CCM_SHA256",
+                "x448",
+                "ed448",
+                "rsa_pss_pss_sha256",
+                "rsa_pss_pss_sha384",
+                "rsa_pss_pss_sha512",
+            ]
+        );
+
+        let intermediate = Widening::resolve(
+            CryptoProfile::Cnsa2,
+            &base().extends(["Mozilla_Intermediate"]).groups(["x25519"]),
+        )
+        .unwrap()
+        .openssl()
+        .unwrap();
+        assert!(intermediate.tls12);
+        assert_eq!(
+            intermediate.tls12_ciphers,
+            [
+                "ECDHE-ECDSA-AES128-GCM-SHA256",
+                "ECDHE-RSA-AES128-GCM-SHA256",
+                "ECDHE-ECDSA-AES256-GCM-SHA384",
+                "ECDHE-RSA-AES256-GCM-SHA384",
+                "ECDHE-ECDSA-CHACHA20-POLY1305",
+                "ECDHE-RSA-CHACHA20-POLY1305",
+            ],
+            "every suite intermediate adds has an OpenSSL name, and a named item it holds is kept once"
+        );
+        assert_eq!(
+            intermediate.groups,
+            ["X25519MLKEM768", "x25519", "secp256r1"]
+        );
+
+        // (case, profile, exception, the error it holds)
+        let refusals = [
+            (
+                "an unknown entry",
+                CryptoProfile::Cnsa2,
+                base().extends(["mozilla-old"]),
+                "TLS exception `edge` extends `mozilla-old`: not a configuration scalo has: use \
+                 `mozilla-modern`, `mozilla-intermediate`, `iana-recommended`",
+            ),
+            (
+                "a named item the profile holds, after extends",
+                CryptoProfile::Cnsa2,
+                base().extends(["mozilla-modern"]).groups(["secp384r1"]),
+                "`secp384r1` is already in profile cnsa2",
+            ),
+        ];
+        for (case, profile, exception, want) in refusals {
+            let error = added(profile, &exception).unwrap_err();
+            assert!(error.contains(want), "{case}: {error}");
+        }
+        assert_eq!(
+            added(
+                CryptoProfile::PublicWeb,
+                &base().extends(["mozilla-modern"])
+            )
+            .unwrap(),
+            [vec![], vec!["TLS_CHACHA20_POLY1305_SHA256"], vec![], vec![]],
+            "public-web lacks only modern's ChaCha20 suite"
+        );
+        let resolver = Resolver {
+            profile: CryptoProfile::Cnsa2,
+            own: profile_lists(CryptoProfile::Cnsa2),
+            exception: &base(),
+        };
+        let held = Entry::of(
+            "held",
+            [
+                vec![],
+                vec![
+                    "TLS_AES_256_GCM_SHA384".to_string(),
+                    "TLS_AES_128_CCM_SHA256".to_string(),
+                ],
+                vec![],
+                vec![],
+            ],
+        );
+        assert_eq!(
+            resolver
+                .entry(&held, &mut Lists::default())
+                .unwrap_err()
+                .to_string(),
+            "TLS exception `edge` extends `held`: it adds nothing to profile cnsa2 that this build has"
+        );
+    }
+
     /// `tls names` lists each profile's lists, every accepted name and what
     /// each preset gives.
     #[test]
@@ -726,6 +901,10 @@ mod tests {
             "preset tls12: versions TLSv1_2; ciphers TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, \
              TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
             "preset public_pki: signatures ecdsa_secp256r1_sha256,",
+            "extends  (what each published configuration gives profile cnsa2)",
+            "  mozilla-modern: ciphers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256; \
+             groups X25519MLKEM768, x25519, secp256r1; signatures ecdsa_secp256r1_sha256",
+            "  iana-recommended: versions TLSv1_2;",
         ] {
             assert!(report.contains(part), "{part}\n{report}");
         }

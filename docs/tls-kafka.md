@@ -51,6 +51,7 @@ A Kafka connection takes `tls.exception` with the names, presets and load errors
 
 | Axis | On Kafka |
 | --- | --- |
+| `extends` | fails the load, since every entry adds a TLS 1.3 suite to `cnsa2`: name the entry's TLS 1.2 suites, groups and signatures instead |
 | `versions` | `tls12`, only under an operator's file at `OPENSSL_CONF` |
 | `ciphers` | TLS 1.2 suites by IANA name, as on rustls (`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`), which scalo maps to OpenSSL's names. They replace the two default suites. A TLS 1.3 suite fails the load, because only the floor file sets those |
 | `groups` | appended to `ssl.curves.list` |
