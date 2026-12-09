@@ -233,6 +233,7 @@ impl Dlq {
             backends,
             lost: Arc::clone(&lost),
             lost_log_ms: Arc::clone(&lost_log_ms),
+            confirming: false,
         };
 
         let sink_config = BackgroundSinkConfig {
@@ -301,7 +302,9 @@ impl Dlq {
 
     /// Total entries dropped since spawn: queue overflow, sends into a
     /// disabled DLQ, batches every backend refused, and entries only Kafka
-    /// held that a flush or the shutdown found lost or never acked.
+    /// held that a flush or the shutdown found lost or never acked. Entries a
+    /// [`write_confirmed`](Self::write_confirmed) call reports lost are not
+    /// counted: that caller still holds them.
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.sink.as_ref().map_or(0, BackgroundSink::dropped) + self.lost.load(Ordering::Relaxed)
@@ -396,10 +399,11 @@ impl Dlq {
     /// The entries are written as one batch of their own, and the answer is
     /// about that batch, so a concurrent caller's refusal never reaches this
     /// call and this call's refusal never reaches another caller's `flush`.
-    /// The durable flush after the write (the Kafka ack wait) covers every
-    /// earlier write too, so a loss it finds is returned here and to the next
-    /// `flush` as well. A disabled DLQ counts the entries in
-    /// [`dropped`](Self::dropped) and returns `Ok`, as `send` does.
+    /// Earlier writes are settled by a durable flush (the Kafka ack wait)
+    /// before these entries go out, so a loss found after them is theirs. A
+    /// loss reported here is not counted in [`dropped`](Self::dropped). A
+    /// disabled DLQ counts the entries in `dropped` and returns `Ok`, as
+    /// `send` does.
     ///
     /// # Errors
     ///
@@ -651,13 +655,16 @@ struct DlqDrain {
     lost: Arc<AtomicU64>,
     /// Shared debounce clock for the dead-letter-drop ERROR log.
     lost_log_ms: Arc<AtomicU64>,
+    /// Set while a `write_confirmed` caller's entries are written and
+    /// flushed. Their losses go back to that caller, so they are not drops.
+    confirming: bool,
 }
 
 impl DlqDrain {
     /// Count and shout dead letters no backend holds: a batch every backend
     /// refused, or entries a barrier found only Kafka held and lost.
     fn note_lost(&self, count: u64) {
-        if count == 0 {
+        if count == 0 || self.confirming {
             return;
         }
         let total = self.lost.fetch_add(count, Ordering::Relaxed) + count;
@@ -842,6 +849,10 @@ impl SinkDrain<DlqEntry> for DlqDrain {
     /// Settled once no backend holds entries whose fate it has not heard.
     fn settled(&self) -> bool {
         self.backends.iter().all(|b| b.unsettled() == 0)
+    }
+
+    fn set_confirming(&mut self, confirming: bool) {
+        self.confirming = confirming;
     }
 
     /// Settle every backend before the drain drops it, and count what no
@@ -1095,16 +1106,35 @@ mod tests {
         let shutdown = CancellationToken::new();
         let dlq = spawn_dlq(&tmp_config(dir.path()), &shutdown);
         break_file_backend(dir.path());
+        dlq.send(test_entry("theirs")).await.expect("queued");
 
         let refused = dlq.write_confirmed(vec![test_entry("mine")]).await;
         assert!(
             matches!(refused, Err(DlqError::File(_))),
             "got: {refused:?}"
         );
-        assert_eq!(dlq.dropped(), 1, "the refused entry is counted lost");
+        assert_eq!(
+            dlq.dropped(),
+            1,
+            "the sent entry is lost, the confirmed one is still its caller's"
+        );
+        assert!(dlq.flush().await.is_err(), "the sender hears of its loss");
         dlq.flush()
             .await
-            .expect("the refusal went to the caller that wrote it, not to a flusher");
+            .expect("the confirmed write's refusal went to its caller alone");
+
+        mend_file_backend(dir.path());
+        // The file backend reopens on a write once its 250 ms backoff has run.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        dlq.write_confirmed(vec![test_entry("mine")])
+            .await
+            .expect("the retry lands");
+        assert_eq!(dlq_lines(dir.path()), 1);
+        assert_eq!(
+            dlq.dropped(),
+            1,
+            "an entry whose retry landed was never dropped"
+        );
         shutdown.cancel();
     }
 
@@ -1635,7 +1665,7 @@ mod tests {
                 matches!(refused, Err(DlqError::File(_))),
                 "no backend holds it: {refused:?}"
             );
-            assert_eq!(dlq.dropped(), 1, "the entry no backend took is counted");
+            assert_eq!(dlq.dropped(), 0, "the refused entry is still its caller's");
             dlq.shutdown().await.expect("shutdown");
         }
 
