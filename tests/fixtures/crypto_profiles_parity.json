@@ -32,7 +32,10 @@
     "name_max": 63,
     "name_chars": "A-Za-z0-9._-",
     "name_reserved_any_case": [
-      "none"
+      "none",
+      "cnsa2",
+      "cnsa2-strict",
+      "public-web"
     ],
     "presets": [
       {

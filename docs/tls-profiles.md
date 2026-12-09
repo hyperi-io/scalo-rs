@@ -44,7 +44,7 @@ An exception widens `cnsa2` for one connection or listener. It only adds names a
 
 | Key | Takes | Example |
 | --- | --- | --- |
-| `name` | required: letters, digits, `.`, `_` and `-`, at most 63, and not `none` | `old-billing-api` |
+| `name` | required: letters, digits, `.`, `_` and `-`, at most 63, and not `none` or a profile name, in any case | `old-billing-api` |
 | `reason` | required: why this peer can't do `cnsa2` | `vendor appliance, TLS 1.2 only` |
 | `versions` | TLS versions, or the preset `tls12` | `tls12` |
 | `ciphers` | cipher suites | `TLS_AES_128_GCM_SHA256` |

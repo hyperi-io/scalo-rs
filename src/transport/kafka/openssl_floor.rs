@@ -709,7 +709,7 @@ mod tests {
         assert_eq!(exception["name_chars"], "A-Za-z0-9._-");
         assert_eq!(
             exception["name_reserved_any_case"],
-            json!([crate::crypto::NO_EXCEPTION])
+            json!(crate::crypto::reserved_exception_names().collect::<Vec<_>>())
         );
     }
 
