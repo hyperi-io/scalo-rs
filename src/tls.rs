@@ -73,7 +73,12 @@ mod lists;
 mod matrix_tests;
 #[cfg(all(test, unix, feature = "transport-kafka-test-support"))]
 mod openssl_interop_tests;
-#[cfg(any(feature = "http", feature = "dlq-http", feature = "version-check"))]
+#[cfg(any(
+    feature = "http",
+    feature = "dlq-http",
+    feature = "version-check",
+    feature = "secrets-vault"
+))]
 pub(crate) mod origins;
 mod pin;
 mod profile;
@@ -219,6 +224,7 @@ pub fn install_default_provider() -> bool {
 
 /// Whether `url` is an `https://` URL, in any case.
 #[cfg(any(
+    feature = "secrets-vault",
     feature = "transport-http",
     feature = "transport-grpc",
     feature = "dlq-http",

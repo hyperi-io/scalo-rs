@@ -453,13 +453,28 @@ impl Front {
 /// from `ca`, and answers every request 200 with an empty body.
 #[cfg(feature = "http")]
 pub(crate) async fn tls12_https_server(ca: &TestCa) -> SocketAddr {
+    https_server(&ca.server("tls12 https"), &[&rustls::version::TLS12], "").await
+}
+
+/// An HTTPS server on localhost serving `leaf` over `versions`, which answers
+/// every request 200 with the JSON `body`.
+#[cfg(any(feature = "http", feature = "secrets-vault"))]
+pub(crate) async fn https_server(
+    leaf: &Leaf,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    body: &'static str,
+) -> SocketAddr {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let leaf = ca.server("tls12 https");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
     let config = rustls::ServerConfig::builder_with_provider(
         rustls::crypto::aws_lc_rs::default_provider().into(),
     )
-    .with_protocol_versions(&[&rustls::version::TLS12])
+    .with_protocol_versions(versions)
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(
@@ -473,15 +488,14 @@ pub(crate) async fn tls12_https_server(ca: &TestCa) -> SocketAddr {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
+            let response = response.clone();
             tokio::spawn(async move {
                 let Ok(mut stream) = acceptor.accept(stream).await else {
                     return;
                 };
                 let mut request = [0_u8; 4096];
                 let _ = stream.read(&mut request).await;
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .await;
+                let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             });
         }

@@ -1393,6 +1393,7 @@ mod tests {
                     ca_cert: None,
                     skip_verify: false,
                     timeout_secs: 60,
+                    tls: crate::tls::ClientTlsConfig::default(),
                 }),
                 ..SecretsConfig::default()
             };
