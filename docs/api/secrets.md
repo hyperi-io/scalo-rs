@@ -232,13 +232,25 @@ A source whose backend's feature is off fails with `SecretsError::ProviderNotCon
 | `refresh_interval_secs` | `1800` | Seconds between the refreshes `spawn_refresh()` runs. `0` turns it off |
 | `refresh_jitter_secs` | `300` | Up to this many seconds added to each of those waits |
 
-`openbao` takes `address`, `auth`, and optionally `namespace`, `ca_cert` (a PEM CA file), `skip_verify` (default `false`, rejected under a production profile) and `timeout_secs`, the seconds one request may take, a login included (default 60, `0` for none, and `VAULT_CLIENT_TIMEOUT` where the config comes from the `VAULT_*` environment), so a server that never answers fails the lookup rather than hanging startup. `auth.method` picks the fields that go with it:
+`openbao` takes `address`, `auth`, and optionally `namespace`, `ca_cert` (a PEM CA file), `skip_verify` (default `false`, rejected under a production profile), `tls` and `timeout_secs`, the seconds one request may take, a login included (default 60, `0` for none, and `VAULT_CLIENT_TIMEOUT` where the config comes from the `VAULT_*` environment), so a server that never answers fails the lookup rather than hanging startup. `auth.method` picks the fields that go with it:
 
 | `method` | Fields |
 | -------- | ------ |
 | `token` | `token` |
 | `approle` (or `app_role`) | `role_id`, `secret_id`, `mount` (default `approle`) |
 | `kubernetes` | `role`, `token_path` (default the pod's service account token), `mount` (default `kubernetes`) |
+
+An `https://` address connects on the `tls` section's profile, `cnsa2` by default, like every other scalo client. An OpenBao on a P-256 or RSA chain needs an [exception](../tls-profiles.md#exceptions) naming its signature, and under one a redirect to another origin is refused. `ca_cert`, else `VAULT_CACERT` and `VAULT_CAPATH`, adds CA files to `tls.ca_paths`. `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` set the client certificate when `tls` names none. A `tls` section beside `skip_verify`, an `http://` address or a `server_name` fails the build.
+
+```yaml
+openbao:
+  address: https://openbao.example.com:8200
+  tls:
+    exception:
+      name: k3s
+      reason: the cluster CA signs P-256
+      signatures: [ecdsa_secp256r1_sha256]
+```
 
 `aws` takes `region` and `endpoint_url`, both optional. An unset region is left to the AWS SDK's own resolution chain.
 

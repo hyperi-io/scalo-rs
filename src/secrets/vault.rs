@@ -16,12 +16,13 @@
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 use vaultrs::api::kv2::requests::ReadSecretRequest;
-use vaultrs::client::{Client, VaultClient, VaultClientSettingsBuilder};
+use vaultrs::client::{Client, VaultClient, VaultClientSettings, VaultClientSettingsBuilder};
 
 use super::error::{SecretsError, SecretsResult};
 use super::provider::SecretProvider;
 use super::types::{SecretMetadata, SecretValue};
 use crate::sensitive::SensitiveString;
+use crate::tls::ClientTlsConfig;
 
 /// OpenBao/Vault connection configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,13 +37,20 @@ pub struct OpenBaoConfig {
     #[serde(default)]
     pub namespace: Option<String>,
 
-    /// TLS CA certificate path for Vault server.
+    /// A CA PEM file trusted beside `tls.ca_paths`.
     #[serde(default)]
     pub ca_cert: Option<String>,
 
-    /// Skip TLS verification (not recommended for production).
+    /// Skip TLS verification: dev only, refused in production and beside a
+    /// `tls` section.
     #[serde(default)]
     pub skip_verify: bool,
+
+    /// TLS for an `https://` address: the profile, an exception, trust, CA
+    /// files, a client certificate and pins. Under an exception, redirects
+    /// stay on `address`'s origin.
+    #[serde(default)]
+    pub tls: ClientTlsConfig,
 
     /// Seconds one request to OpenBao may take, a login included, so a server
     /// that accepts and never answers fails the lookup rather than hanging it.
@@ -195,6 +203,7 @@ impl OpenBaoConfig {
                 .get()
                 .and_then(|v| v.trim().trim_end_matches('s').parse().ok())
                 .unwrap_or_else(default_timeout_secs),
+            tls: ClientTlsConfig::default(),
         })
     }
 
@@ -210,6 +219,7 @@ impl OpenBaoConfig {
             ca_cert: None,
             skip_verify: false,
             timeout_secs: default_timeout_secs(),
+            tls: ClientTlsConfig::default(),
         }
     }
 
@@ -227,6 +237,7 @@ impl OpenBaoConfig {
             ca_cert: None,
             skip_verify: false,
             timeout_secs: default_timeout_secs(),
+            tls: ClientTlsConfig::default(),
         }
     }
 
@@ -259,17 +270,32 @@ impl OpenBaoConfig {
     /// production profile this returns an error. Call at startup with
     /// [`crate::env::is_production`].
     ///
-    /// Private-CA trust via `ca_cert` (the unified TLS module) is the
-    /// supported path.
+    /// Private-CA trust via `ca_cert` or `tls.ca_paths` is the supported path.
     ///
     /// # Errors
     ///
-    /// Returns `Err` when `is_production` and `skip_verify` is set.
+    /// Returns `Err` when `is_production` and `skip_verify` is set, when a
+    /// `tls` section sits beside `skip_verify` or an `http://` address, and
+    /// when it sets `server_name`.
     pub fn validate(&self, is_production: bool) -> Result<(), String> {
         if is_production && self.skip_verify {
             return Err(
                 "vault: skip_verify (TLS verification disabled) is not permitted in \
                  production -- configure ca_cert for private-CA trust instead"
+                    .to_string(),
+            );
+        }
+        if self.tls != ClientTlsConfig::default() {
+            if self.skip_verify {
+                return Err("vault: skip_verify and a tls section don't mix".to_string());
+            }
+            if !crate::tls::is_https(&self.address) {
+                return Err("vault: a tls section needs an https:// address".to_string());
+            }
+        }
+        if self.tls.server_name.is_some() {
+            return Err(
+                "vault: tls.server_name is not taken: the address's host is the name checked"
                     .to_string(),
             );
         }
@@ -353,10 +379,6 @@ impl OpenBaoProvider {
             settings.namespace(Some(ns.clone()));
         }
 
-        // Private-CA trust + verification. vaultrs owns its reqwest client, so we route through its
-        // native settings rather than the unified `tls` module: a PEM CA file
-        // for private-CA deployments, and TLS verification on unless the
-        // dev-only `skip_verify` is set (rejected in prod by `validate`).
         if let Some(ref ca) = self.config.ca_cert {
             settings.ca_certs(vec![ca.clone()]);
         }
@@ -370,10 +392,17 @@ impl OpenBaoProvider {
         let settings = settings.build().map_err(|e| {
             SecretsError::ConfigError(format!("failed to build Vault client settings: {e}"))
         })?;
+        // vaultrs's own client stays only for http:// and the dev-only skip_verify.
+        let profiled = (crate::tls::is_https(&self.config.address) && !self.config.skip_verify)
+            .then(|| self.profile_client(&settings))
+            .transpose()?;
 
         let mut client = VaultClient::new(settings).map_err(|e| {
             SecretsError::ProviderError(format!("failed to create Vault client: {e}"))
         })?;
+        if let Some(http) = profiled {
+            client.http.http = http;
+        }
 
         // Authenticate based on method
         match &self.config.auth {
@@ -399,6 +428,46 @@ impl OpenBaoProvider {
         }
 
         Ok(client)
+    }
+
+    /// The HTTP client for an `https://` address, on the `tls` section's
+    /// profile and exception. It trusts the CA files vaultrs resolved
+    /// (`ca_cert`, else `VAULT_CACERT` and `VAULT_CAPATH`) and presents
+    /// `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` when the section names no
+    /// client certificate, as vaultrs's own client does.
+    fn profile_client(&self, settings: &VaultClientSettings) -> SecretsResult<reqwest::Client> {
+        let refused =
+            |e: &dyn std::fmt::Display| SecretsError::ConfigError(format!("vault TLS: {e}"));
+        let mut section = self.config.tls.clone();
+        section
+            .ca_paths
+            .extend(settings.ca_certs.iter().map(std::path::PathBuf::from));
+        if section.client_cert_path.is_none() && section.client_identity_pem.is_none() {
+            let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+            if let (Some(cert), Some(key)) = (var("VAULT_CLIENT_CERT"), var("VAULT_CLIENT_KEY")) {
+                section.client_cert_path = Some(cert.into());
+                section.client_key_path = Some(key.into());
+            }
+        }
+        let tls = section
+            .client_tls()
+            .and_then(|tls| {
+                crate::tls::build_client_tls(&tls.with_connection(&self.config.address))
+            })
+            .map_err(|e| refused(&e))?;
+        let mut builder = reqwest::Client::builder().use_preconfigured_tls((*tls).clone());
+        if let Some(timeout) = settings.timeout {
+            builder = builder.timeout(timeout);
+        }
+        // The exception widens the handshake to this address, and no other a redirect names.
+        if self.config.tls.exception.is_some() {
+            let origins = crate::tls::origins::Origins::parse([self.config.address.as_str()])
+                .map_err(|e| refused(&e))?;
+            builder = builder.redirect(origins.redirects(reqwest::redirect::Policy::default()));
+        }
+        builder
+            .build()
+            .map_err(|e| SecretsError::ProviderError(format!("failed to create Vault client: {e}")))
     }
 
     /// Authenticate using AppRole.
@@ -1039,8 +1108,84 @@ mod tests {
             ca_cert: None,
             skip_verify: false,
             timeout_secs: 60,
+            tls: ClientTlsConfig::default(),
         };
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains("vault.example.com"));
+    }
+
+    /// A `tls` section is refused where it can't take effect.
+    #[test]
+    fn validate_refuses_a_tls_section_it_cannot_honour() {
+        let pinned = ClientTlsConfig {
+            ca_paths: vec!["/etc/tls/ca.pem".into()],
+            ..ClientTlsConfig::default()
+        };
+        let named = ClientTlsConfig {
+            server_name: Some("other.example".to_string()),
+            ..ClientTlsConfig::default()
+        };
+        let cases = [
+            ("https://vault:8200", false, pinned.clone(), None),
+            ("http://vault:8200", false, ClientTlsConfig::default(), None),
+            ("http://vault:8200", false, pinned.clone(), Some("https://")),
+            ("https://vault:8200", true, pinned, Some("skip_verify")),
+            ("https://vault:8200", false, named, Some("server_name")),
+        ];
+        for (address, skip_verify, tls, refused) in cases {
+            let config = OpenBaoConfig {
+                skip_verify,
+                tls,
+                ..OpenBaoConfig::with_token(address, "t")
+            };
+            match (config.validate(false), refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(word)) => assert!(e.contains(word), "{address}: {e}"),
+                (got, want) => {
+                    panic!("{address} skip_verify={skip_verify}: {got:?}, want {want:?}")
+                }
+            }
+        }
+    }
+
+    /// The client runs the profile: an OpenBao on a P-256 chain is refused
+    /// under cnsa2 and read once the `tls` section's exception names P-256.
+    #[tokio::test]
+    async fn the_tls_exception_reaches_an_openbao_on_a_p256_chain() {
+        use crate::tls::test_pki::{TestCa, https_server};
+        use crate::tls::{TlsException, TrustChoice};
+
+        const KV: &str = r#"{"request_id":"","lease_id":"","lease_duration":0,
+            "renewable":false,"wrap_info":null,"warnings":null,"auth":null,
+            "data":{"data":{"password":"hunter2"},"metadata":{"created_time":"",
+            "deletion_time":"","custom_metadata":null,"destroyed":false,"version":1}}}"#;
+        let ca = TestCa::p256("openbao ca");
+        let dir = tempfile::tempdir().unwrap();
+        let ca_file = dir.path().join("ca.pem");
+        tokio::fs::write(&ca_file, ca.pem()).await.unwrap();
+        let addr = https_server(&ca.server("openbao"), &[&rustls::version::TLS13], KV).await;
+        let read = |exception| {
+            let config = OpenBaoConfig {
+                tls: ClientTlsConfig {
+                    exception,
+                    trust: TrustChoice::Bundle,
+                    ca_paths: vec![ca_file.clone()],
+                    ..ClientTlsConfig::default()
+                },
+                ..OpenBaoConfig::with_token(&format!("https://localhost:{}", addr.port()), "t")
+            };
+            async move {
+                OpenBaoProvider::new(&config)
+                    .unwrap()
+                    .get("kv/app", "password")
+                    .await
+            }
+        };
+
+        assert!(read(None).await.is_err(), "cnsa2 reached a P-256 chain");
+        let p256 = TlsException::new("k3s", "the cluster CA signs P-256")
+            .signatures(["ecdsa_secp256r1_sha256"]);
+        let value = read(Some(p256)).await.unwrap();
+        assert_eq!(value.as_str().unwrap(), "hunter2");
     }
 }

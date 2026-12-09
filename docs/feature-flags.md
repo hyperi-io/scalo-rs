@@ -103,7 +103,7 @@ production apps list what you use.
 | Feature | Adds |
 | --------- | ------ |
 | `secrets` | `SecretsManager`, the `SecretProvider` trait and the file backend |
-| `secrets-vault` | Above + OpenBao/Vault backend (`vaultrs`) |
+| `secrets-vault` | Above + OpenBao/Vault backend (`vaultrs`), on the TLS profile through `reqwest` and `tls` |
 | `secrets-aws` | Above + AWS Secrets Manager backend (`aws-sdk-secretsmanager`) |
 | `secrets-all` | Vault + AWS |
 
