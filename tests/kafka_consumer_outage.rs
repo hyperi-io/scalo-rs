@@ -44,6 +44,11 @@ const TOPIC: &str = "outage";
 /// Records written before the outage and after it.
 const RECORDS: usize = 20;
 
+/// A classic group session past any outage plus broker restart, which takes
+/// 15 s idle and 36 s on a busy host. Past the 45 s default the broker drops
+/// the member, and a commit after the outage fails with `UnknownMemberId`.
+const SESSION_TIMEOUT_MS: u32 = 240_000;
+
 /// How long the broker stays down while the consumer keeps polling.
 const OUTAGE: Duration = Duration::from_secs(20);
 
@@ -148,9 +153,13 @@ async fn ride_out_an_outage(test: &str, protocol: ConsumerProtocol, group: &str)
     create_topic(&bootstrap).await;
     let producer = raw_producer(&bootstrap);
 
-    let consumer = KafkaTransport::new(&consumer_config(&bootstrap, group, protocol))
-        .await
-        .expect("kafka consumer");
+    // KIP-848 drops session_timeout_ms, because there the broker sets the session.
+    let consumer = KafkaTransport::new(&KafkaConfig {
+        session_timeout_ms: SESSION_TIMEOUT_MS,
+        ..consumer_config(&bootstrap, group, protocol)
+    })
+    .await
+    .expect("kafka consumer");
 
     let before = produce(&producer, "before").await;
     let tokens = consume_all(&consumer, &before, Duration::from_secs(60)).await;
@@ -270,11 +279,9 @@ async fn a_commit_during_an_outage_reports_instead_of_hanging() {
 /// the broker returns, not after one backoff per error librdkafka queued
 /// meanwhile.
 ///
-/// The outage must stay inside the group session, or the broker drops the
-/// member and the consumer waits out a rejoin that is not what this test
-/// measures. A JVM broker restart takes 15 s idle and 36 s on a busy
-/// host, so the session is set well past any restart rather than racing it.
-/// A 100 ms reconnect backoff keeps queueing errors through the outage.
+/// The session is [`SESSION_TIMEOUT_MS`], so the outage measures the resume and
+/// not a rejoin. A 100 ms reconnect backoff keeps queueing errors through the
+/// outage.
 #[tokio::test]
 async fn a_consumer_left_unpolled_through_an_outage_resumes_promptly() {
     if !require_docker() {
@@ -282,7 +289,6 @@ async fn a_consumer_left_unpolled_through_an_outage_resumes_promptly() {
     }
     const UNPOLLED: Duration = Duration::from_secs(15);
     const RESUME_WITHIN: Duration = Duration::from_secs(30);
-    const SESSION_TIMEOUT_MS: u32 = 240_000;
 
     let (node, bootstrap) = broker_alone(test_name!()).await;
     create_topic(&bootstrap).await;
