@@ -31,13 +31,26 @@ Each Kafka TLS client is admitted on the file and on whether its exception enabl
 | `OPENSSL_CONF` | No TLS 1.2 exception | `versions: tls12` |
 | --- | --- | --- |
 | unset, or set but empty | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | fails the load, naming the TLS 1.3 suites OpenSSL would add, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` |
-| missing, or a file scalo wrote | loads on the profile's floor, sure to hold when `config::setup` or `set_openssl_conf()` ran first in `main` | fails the load, naming an operator's file as the way through |
-| an operator's file, owned by this user or root and closed to others | loads on that file | loads, logged at info, and the file decides |
+| missing, or a file scalo wrote | loads once the self-test shows the floor took, which it does when `config::setup` or `set_openssl_conf()` ran first in `main` | fails the load, naming an operator's file as the way through |
+| an operator's file, owned by this user or root and closed to others | loads when the self-test shows the file holds TLS 1.3 alone | loads, logged at info when the file lets TLS 1.2 through, at warn when it doesn't |
 | a file scalo can't read, owns and can't write, or another user's | fails the load, naming the path and why | the same |
+
+Under a file, scalo's or an operator's, the first Kafka TLS client runs a self-test. A librdkafka client connects to a loopback port, and scalo reads the TLS versions and TLS 1.3 suites in its ClientHello, which bound what any broker can agree. A TLS 1.3 suite outside the profile fails every client, naming the suites. TLS 1.2 fails a client with no `versions: tls12` exception. A self-test that reads no ClientHello within 5 s fails every client. The offer is logged at info once a process.
 
 The gauge `kafka_tls_floor{state}` is 1 on the floor's state, `written`, `operator`, `unset` or `failed`, so a process running with the floor off shows on a dashboard.
 
-A TLS 1.2 broker needs `openssl_conf` or `extraEnv.OPENSSL_CONF` pointed at an OpenSSL config of your own, mounted into the pod. That config sets the TLS 1.3 suites for every Kafka client in the process.
+A TLS 1.2 broker needs `openssl_conf` or `extraEnv.OPENSSL_CONF` pointed at an OpenSSL config of your own, mounted into the pod. That config sets the TLS 1.3 suites for every Kafka client in the process, and every Kafka client in it needs `versions: tls12`:
+
+```ini
+openssl_conf = site
+[site]
+ssl_conf = site_ssl
+[site_ssl]
+system_default = site_tls
+[site_tls]
+MinProtocol = TLSv1.2
+Ciphersuites = TLS_AES_256_GCM_SHA384
+```
 
 A broker with only TLS 1.2 under the floor fails with `TlsFailure::BrokerNeedsTls13`:
 

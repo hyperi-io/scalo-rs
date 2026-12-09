@@ -53,6 +53,7 @@ mod acks;
 mod admin;
 mod classify;
 mod destinations;
+mod floor_probe;
 mod headers;
 mod metrics;
 mod openssl_floor;
