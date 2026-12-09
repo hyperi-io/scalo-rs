@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.77](https://github.com/hyperi-io/scalo-rs/compare/v2.14.76...v2.14.77) (2026-12-09)
+
+### Bug Fixes
+
+* **ci:** accept the 2.14.76 API changes ([d797003](https://github.com/hyperi-io/scalo-rs/commit/d797003297cb85ee2cd66ef7c33fd6012d33603e))
+* **deps:** raise the grippo floor to 0.4.2 ([e77a87e](https://github.com/hyperi-io/scalo-rs/commit/e77a87e2ad09671f9455ac28be056d395119175d))
+* **test:** extend group session timeouts in outage tests ([63a07c7](https://github.com/hyperi-io/scalo-rs/commit/63a07c71b9e1099387e094872f12a68a33678f28))
+
 ## [2.14.76](https://github.com/hyperi-io/scalo-rs/compare/v2.14.75...v2.14.76) (2026-12-09)
 
 ### Bug Fixes
