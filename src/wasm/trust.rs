@@ -89,7 +89,7 @@ impl From<VerifyError> for Refusal {
         match error {
             VerifyError::IdentityMismatch { .. }
             | VerifyError::IssuerMismatch { .. }
-            | VerifyError::SignatureInvalid(_) => Self::Untrusted(error.to_string()),
+            | VerifyError::SignatureInvalid { .. } => Self::Untrusted(error.to_string()),
             other => Self::Bad(other.to_string()),
         }
     }
@@ -251,12 +251,17 @@ mod tests {
             ),
             (
                 "signature",
-                VerifyError::SignatureInvalid(String::new()),
+                VerifyError::SignatureInvalid {
+                    content: sigstore_verify::SignedContent::Artifact,
+                    source: sigstore_verify::crypto::Error::Signing(String::new()),
+                },
                 true,
             ),
             (
                 "artifact",
-                VerifyError::ArtifactMismatch(String::new()),
+                VerifyError::ArtifactMismatch {
+                    binding: sigstore_verify::ArtifactBinding::MessageDigest,
+                },
                 false,
             ),
         ];

@@ -40,7 +40,7 @@ A client sends a key share for its first group. A server takes the first group i
 
 ## Exceptions
 
-An exception widens `cnsa2` for one connection or listener. It only adds names after the profile's own and never removes one, so the connection still offers ML-KEM-1024 first.
+An exception widens `cnsa2` for one connection or listener. It only adds names after the profile's own and never removes one, so the connection still offers ML-KEM-1024 first. An HTTP client reaches only the hosts it names, `endpoint` and `failover` on the HTTP transport and `origins` on an `HttpClient` ([api/http-client.md](api/http-client.md#config-shape)), so a redirect elsewhere fails rather than take the widened handshake.
 
 | Key | Takes | Example |
 | --- | --- | --- |
@@ -209,7 +209,7 @@ A failed handshake reads as one of these, from the alert or error rustls raised,
 | --- | --- |
 | `VersionMismatch` | the peer has no TLS 1.3, which profile `<name>` needs: add `versions: tls12` in this connection's TLS exception |
 | `NoSharedParameters` | the peer shares no `<cipher suite, key-exchange group or signature scheme>` with profile `<name>`: add the peer's `<item>` to `<axis>` in this connection's TLS exception |
-| `BrokerNeedsTls13` | the broker has no TLS 1.3, which profile `<name>` needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF unset or naming an OpenSSL config of your own |
+| `BrokerNeedsTls13` | the broker has no TLS 1.3, which profile `<name>` needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF naming an OpenSSL config of your own |
 | `UntrustedChain` | the peer's certificate does not chain to a trusted CA |
 | `NameMismatch` | the peer's certificate does not name the host it was reached at |
 | `Expired` | the peer's certificate has expired, or ours has, as the peer reported |

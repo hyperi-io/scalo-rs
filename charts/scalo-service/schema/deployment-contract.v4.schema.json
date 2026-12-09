@@ -113,7 +113,7 @@
     "base_image": {
       "description": "Base container image for the runtime stage.",
       "type": "string",
-      "default": "ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
+      "default": "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
     },
     "native_deps": {
       "description": "Runtime native dependencies for the container image.\n\nUse [`NativeDepsContract::for_scalo_features`] to auto-populate from\nscalo feature flags. The Dockerfile generator emits the correct\nAPT repo setup and package installation commands.",

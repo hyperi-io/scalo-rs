@@ -39,7 +39,7 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 /// buried in a crate default is invisible to Renovate, which only reads
 /// Cargo.toml.
 // renovate: datasource=docker depName=otel/opentelemetry-collector
-const COLLECTOR_TAG: &str = "0.163.2";
+const COLLECTOR_TAG: &str = "0.166.0";
 
 const OTLP_GRPC_PORT: u16 = 4317;
 

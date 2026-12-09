@@ -57,7 +57,7 @@ use crate::deployment::test_support::shared_service::{
 ///
 /// renovate: datasource=docker depName=alpine/openssl
 pub const OPENSSL_IMAGE: &str =
-    "alpine/openssl:3.5.9@sha256:9698e7956c08e713265da24c4587205beba3eaa6af2b319d73575d30a6ff033e";
+    "alpine/openssl:3.5.10@sha256:397a274428e17bcddd5c4b3a9d8d7ae8c37fe478ccba90456c4e2354153f86b0";
 
 /// The broker image every Kafka test starts, as `image:tag@digest`.
 ///
@@ -66,7 +66,7 @@ pub const OPENSSL_IMAGE: &str =
 ///
 /// renovate: datasource=docker depName=apache/kafka
 pub const KAFKA_IMAGE: &str =
-    "apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837";
+    "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f";
 
 /// [`KAFKA_IMAGE`] without the image name, as `tag@digest`.
 ///

@@ -551,6 +551,12 @@ async fn do_version_check(
             .and_then(|tls| crate::tls::build_client_tls(&tls.with_connection(&config.api_url)))
             .map_err(|e| VersionCheckError::Http(e.to_string()))?;
         builder = builder.use_preconfigured_tls((*tls).clone());
+        // The exception widens the API's handshake, and no other's.
+        if config.tls.exception.is_some() {
+            let origins = crate::tls::origins::Origins::parse([config.api_url.as_str()])
+                .map_err(VersionCheckError::Http)?;
+            builder = builder.redirect(origins.redirects(reqwest::redirect::Policy::default()));
+        }
     }
     let client = builder
         .build()

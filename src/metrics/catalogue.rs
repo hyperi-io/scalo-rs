@@ -96,7 +96,7 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
     registry.describe(
         "platform",
         &[Series::counter(
-            "strmatch_regex_fallback_total",
+            "grippo_strmatch_regex_fallback_total",
             "Matches that fell back to the regex engine",
         )],
     );
@@ -803,7 +803,7 @@ mod tests {
     /// manifest is one the source writes.
     /// Series grippo writes under scalo's `metrics` feature, which no scalo
     /// source names.
-    const GRIPPO_WRITES: &[&str] = &["strmatch_regex_fallback_total"];
+    const GRIPPO_WRITES: &[&str] = &["grippo_strmatch_regex_fallback_total"];
 
     #[test]
     fn every_series_scalo_writes_is_in_the_manifest() {

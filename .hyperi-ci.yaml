@@ -60,6 +60,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.74"
       reason: "scalo moves to grippo 0.4.0: the grippo-* features merge into grippo's, scalo::parse and scalo::strmatch take grippo's names, and scalo::grippo re-exports grippo 0.4's API. Consumers move in lockstep per docs/migrations/2.14.74.md."
+    - tool: cargo-semver-checks
+      id: "2.14.75"
+      reason: "An HttpClient TLS exception is bound to the client's origins: HttpClientConfig gains `origins` and HttpError gains `Origin`. Consumers move in lockstep per docs/migrations/2.14.75.md."
 test:
   enabled: true
   coverage: false

@@ -61,7 +61,7 @@ use super::native_deps::BaseDistro;
 /// gets the same bytes on amd64 and arm64. Renovate refreshes the digest.
 // renovate: datasource=docker depName=ubuntu
 pub const DEFAULT_BASE_IMAGE: &str =
-    "ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db";
+    "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd";
 
 /// Default distro release the generated runtime package names target.
 ///

@@ -73,6 +73,8 @@ mod lists;
 mod matrix_tests;
 #[cfg(all(test, unix, feature = "transport-kafka-test-support"))]
 mod openssl_interop_tests;
+#[cfg(any(feature = "http", feature = "dlq-http", feature = "version-check"))]
+pub(crate) mod origins;
 mod pin;
 mod profile;
 mod server;

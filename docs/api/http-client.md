@@ -119,6 +119,7 @@ http_client:
   max_retry_interval_ms: 30000
   retry_non_idempotent: false
   user_agent: "my-app/1.0"
+  origins: ["https://api.example.com"]
   tls:
     profile: cnsa2
 ```
@@ -127,6 +128,8 @@ http_client:
 own default.
 
 `tls` is the client section every scalo TLS client reads ([tls.md](tls.md), [../tls-profiles.md](../tls-profiles.md)), minus `server_name`: the URL's host is the name checked. The client builds it when created, so it needs a root store, or `trust: bundle` with CA files.
+
+`origins` lists the scheme, host and port the client reaches, written as URLs. A request or redirect to any other origin fails with `HttpError::Origin` before it connects. A `tls.exception` needs `origins`, so the widened handshake reaches only those hosts, and the build fails without them. Empty means any origin. `.client()` skips the request check, but its redirects still stop at `origins`.
 
 Redirects are not in the config: they are a property of what the client
 is for, so they are set where it is built.

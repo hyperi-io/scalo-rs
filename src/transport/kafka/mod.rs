@@ -5368,7 +5368,8 @@ mod tests {
         let sigalgs_refused = Err("tls.exception `signatures`");
         let tls12_refused = Err("kafka: tls.exception `old` enables TLS 1.2, but the floor \
                                  file scalo wrote at OPENSSL_CONF holds every Kafka client in \
-                                 the process to TLS 1.3: turn the floor off");
+                                 the process to TLS 1.3: point OPENSSL_CONF at an OpenSSL \
+                                 config of your own");
         // The consumer runs the typed protocol over a raw one, and only the
         // producer takes profile defaults.
         // (case, config, producer profile defaults, [consumer, producer, admin])

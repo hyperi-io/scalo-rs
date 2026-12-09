@@ -86,6 +86,12 @@ impl HttpDlqInner {
                 })
                 .map_err(|e| refused(&e))?;
             builder = builder.use_preconfigured_tls((*tls).clone());
+            // The exception widens the endpoint's handshake, and no other's.
+            if config.tls.exception.is_some() {
+                let origins = crate::tls::origins::Origins::parse([config.endpoint.as_str()])
+                    .map_err(|e| refused(&e))?;
+                builder = builder.redirect(origins.redirects(reqwest::redirect::Policy::default()));
+            }
         }
         let client = builder
             .build()
