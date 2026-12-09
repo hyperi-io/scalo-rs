@@ -138,7 +138,7 @@ tokio::spawn(async move {
 | Metric | Labels |
 | --- | --- |
 | `tls_handshakes_total` | `protocol` (`1.2`, `1.3`), `key_exchange` (`mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, `classical`), `exception` (its name, or `none`) |
-| `tls_client_handshakes_total` | `protocol` (`1.2`, `1.3`), `exception` (its name, or `none`). A full client handshake, counted once the server's signature verifies, so a resumed session isn't |
+| `tls_client_handshakes_total` | `protocol` (`1.2`, `1.3`), `exception` (its name, `public-web` on that profile without one, or `none`). A full client handshake, counted once the server's signature verifies, so a resumed session isn't |
 | `tls_handshake_failures_total` | `reason` (`error`, `timeout`) |
 | `tls_certificate_reloads_total` | `result` (`success`, `failure`) |
 | `tls_tls12_handshakes_total` | `role` (`client`, `server`), `profile` |

@@ -404,6 +404,13 @@ const NAME_MAX: usize = 63;
 /// The exception label on a connection with none, so no exception takes it.
 pub(crate) const NO_EXCEPTION: &str = "none";
 
+/// The names no exception takes in any case: [`NO_EXCEPTION`] and every
+/// profile's, because a client-only profile labels its handshakes with its
+/// own name.
+pub(crate) fn reserved_exception_names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(NO_EXCEPTION).chain(CryptoProfile::ALL.map(CryptoProfile::as_str))
+}
+
 /// A named, reasoned widening of the profile for one connection.
 ///
 /// Each axis takes names the TLS stack has, or a code point such as
@@ -528,10 +535,10 @@ impl TlsException {
                  and `-`"
             )));
         }
-        if name.eq_ignore_ascii_case(NO_EXCEPTION) {
+        if reserved_exception_names().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
             return Err(ExceptionError(format!(
-                "TLS exception name `{name}` is reserved: `{NO_EXCEPTION}` labels the handshakes \
-                 of a connection with no exception"
+                "TLS exception name `{name}` is reserved: `{NO_EXCEPTION}` and the profile names \
+                 label the handshakes of a connection with no exception"
             )));
         }
         if self.reason.trim().is_empty() {
@@ -912,6 +919,16 @@ mod tests {
             (
                 "the no-exception label in capitals",
                 serde_json::json!({"name": "NONE", "reason": "r", "groups": "x25519"}),
+                Err("is reserved"),
+            ),
+            (
+                "a client-only profile's label",
+                serde_json::json!({"name": "Public-Web", "reason": "r", "groups": "x25519"}),
+                Err("TLS exception name `Public-Web` is reserved"),
+            ),
+            (
+                "a profile name",
+                serde_json::json!({"name": "cnsa2-strict", "reason": "r", "groups": "x25519"}),
                 Err("is reserved"),
             ),
             (
