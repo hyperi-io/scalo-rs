@@ -597,8 +597,9 @@ async fn fan_out_counts_a_kafka_loss_only_where_no_other_backend_holds_the_entry
 }
 
 /// Kafka-only: a confirmed write the broker refuses part of for its size is
-/// `Refused`, naming exactly the entries refused since the last barrier, this
-/// write's and the queued one before it, and the rest lands once.
+/// `Refused`, naming only its own refused entries, and the rest lands once.
+/// The queued entry before it is the DLQ's own loss: counted in `dropped` and
+/// named to the next barrier.
 #[tokio::test]
 async fn a_confirmed_write_names_the_entries_the_broker_refused_for_good() {
     if !require_docker() {
@@ -626,13 +627,22 @@ async fn a_confirmed_write_names_the_entries_the_broker_refused_for_good() {
     let Err(DlqError::Refused(named)) = &result else {
         panic!("the only backend refused them for their size, got {result:?}");
     };
-    assert_eq!(named.len(), 2, "{named:?}");
-    assert!(named.contains(&refused) && named.contains(&queued));
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named.contains(&refused), "{named:?}");
     assert!(
         !named.contains(&held),
         "the entry the broker took is not named"
     );
-    assert_eq!(dlq.dropped(), 2);
+    assert_eq!(
+        dlq.dropped(),
+        1,
+        "the queued entry, not the confirmed write's"
+    );
+    let next = dlq.flush().await;
+    let Err(DlqError::Refused(earlier)) = &next else {
+        panic!("the next barrier carries the queued entry's refusal, got {next:?}");
+    };
+    assert!(earlier.contains(&queued), "{earlier:?}");
     assert_eq!(read_reasons_async(&bootstrap, topic).await, ["held"]);
 }
 
@@ -723,7 +733,8 @@ fn dead_letter_every_record(
 /// A Kafka-sourced pipeline whose dead letters go to a DLQ topic that refuses
 /// one of them, which the producer's own ceiling passes. Kafka-only, the
 /// refused one is dropped and counted in
-/// `pipeline_dead_letters_dropped_total{reason="too_large"}`, the other
+/// `pipeline_dead_letters_dropped_total{reason="too_large"}` and not in the
+/// DLQ's own `dropped`, since the pipeline drops it, the other
 /// lands once, and the block is released and committed rather than written
 /// again. Cascade, the file backend holds the refused one and nothing drops.
 #[cfg(all(feature = "worker-batch", feature = "metrics"))]
@@ -816,7 +827,11 @@ async fn a_pipeline_releases_a_block_whose_dead_letter_the_broker_refuses() {
             "{mode:?}"
         );
         assert_eq!(file_reasons(dir.path()), in_file, "{mode:?}");
-        assert_eq!(dlq.dropped(), too_large, "{mode:?}");
+        assert_eq!(
+            dlq.dropped(),
+            0,
+            "{mode:?}: the DLQ hands the refusal back to the pipeline"
+        );
         let counted = rendered
             .render()
             .lines()
