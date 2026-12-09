@@ -3236,7 +3236,11 @@ mod tests {
             Vec::<Vec<u8>>::new(),
             "both records were dead letters"
         );
-        assert_eq!(dlq.dropped(), 1, "only the refused entry is lost");
+        assert_eq!(
+            dlq.dropped(),
+            0,
+            "the DLQ hands the refusal back to the drain, which drops the entry"
+        );
         let landed = tokio::task::spawn_blocking(move || {
             let consumer: BaseConsumer = rdkafka::ClientConfig::new()
                 .set("bootstrap.servers", &bootstrap)
