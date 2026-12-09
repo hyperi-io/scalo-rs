@@ -3,6 +3,18 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.76](https://github.com/hyperi-io/scalo-rs/compare/v2.14.75...v2.14.76) (2026-12-09)
+
+### Bug Fixes
+
+* correct DLQ counts, hash log values and retry TlsBroker ports ([382597f](https://github.com/hyperi-io/scalo-rs/commit/382597ff96cc50f8acb60e7279c88b543787c267)), closes [#782](https://github.com/hyperi-io/scalo-rs/issues/782) [#780](https://github.com/hyperi-io/scalo-rs/issues/780)
+* **deps:** raise the grippo floor to 0.4.1 ([7fc5ed7](https://github.com/hyperi-io/scalo-rs/commit/7fc5ed71d9964476d78e7e30378760642ad87a42))
+* **dlq:** correct drop count expectations for rejected writes ([f0f88c7](https://github.com/hyperi-io/scalo-rs/commit/f0f88c7b112f004a65b95b9d4ee8e3b2dd7f7b4a))
+* reserve profile names as TLS exception names ([85cac8c](https://github.com/hyperi-io/scalo-rs/commit/85cac8ce99cdb60977a93eda11f41c9499c595f5))
+* split lf, ndjson and octet frames with grippo ([d7ee02b](https://github.com/hyperi-io/scalo-rs/commit/d7ee02bc7445dcc976847c4fd957c07c32c593ac)), closes [#644](https://github.com/hyperi-io/scalo-rs/issues/644)
+* **tls:** let an exception extend a published config ([454f7f7](https://github.com/hyperi-io/scalo-rs/commit/454f7f731b4c5f59ca2cfe25039b9db346efd75c))
+* use the TLS profile for OpenBao connections ([f9688f8](https://github.com/hyperi-io/scalo-rs/commit/f9688f868deec4a061ea9094e013e8c4dfc9d370))
+
 ## [2.14.75](https://github.com/hyperi-io/scalo-rs/compare/v2.14.74...v2.14.75) (2026-12-09)
 
 ### Bug Fixes
