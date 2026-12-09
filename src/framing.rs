@@ -44,6 +44,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
+use grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{Registry, RegistryError};
@@ -294,6 +295,9 @@ pub trait Framing: Send + Sync + std::fmt::Debug {
         unit: &'a [u8],
         limits: &DecodeLimits,
     ) -> Result<Decoded<'a>, FramingError> {
+        if let Some(LineSplit(lines)) = self.lines() {
+            return decode_lines(lines, unit, limits);
+        }
         limits.check(unit)?;
         let mut decoded = Decoded::default();
         let mut at = 0;
@@ -344,6 +348,139 @@ pub trait Framing: Send + Sync + std::fmt::Debug {
         let _ = (buf, seen, limits, at_end);
         Err(FramingError::NotAStream)
     }
+
+    /// The line split a built-in framing decodes and streams with. Only
+    /// scalo's own framings can name one, so an app's leaves it `None`.
+    #[doc(hidden)]
+    fn lines(&self) -> Option<LineSplit> {
+        None
+    }
+}
+
+/// A built-in line split, as [`Framing::lines`] names it.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct LineSplit(Lines);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lines {
+    Lf,
+    Ndjson,
+    Octets(CarriageReturns),
+}
+
+impl Lines {
+    /// grippo's scanner settings for this split, keeping `keep_head` bytes of
+    /// an oversize frame.
+    fn config(self, limits: &DecodeLimits, keep_head: usize) -> StreamConfig {
+        let mut config = StreamConfig::default();
+        config.split = match self {
+            Self::Octets(_) => StreamSplit::OctetCounted,
+            Self::Lf | Self::Ndjson => StreamSplit::Lf,
+        };
+        config.max_bytes = limits.max_record_bytes;
+        config.max_frame_bytes = limits.max_frame_bytes;
+        config.carriage_returns = if self == Self::Octets(CarriageReturns::Keep) {
+            grippo::framing::CarriageReturns::Keep
+        } else {
+            grippo::framing::CarriageReturns::Strip
+        };
+        config.strip_bom = false;
+        config.keep_head = keep_head;
+        config
+    }
+
+    /// The record in `buf[record]`: an ndjson line, and an octet-counting
+    /// line the end of input cut off, lose the ASCII whitespace around them.
+    fn trim(self, buf: &[u8], record: Range<usize>, consume: usize, at_end: bool) -> Range<usize> {
+        let trim = match self {
+            Self::Lf => false,
+            Self::Ndjson => true,
+            Self::Octets(_) => {
+                let counted = record.start >= 2
+                    && buf[record.start - 1] == b' '
+                    && buf[record.start - 2].is_ascii_digit();
+                at_end && consume == buf.len() && buf.last() != Some(&b'\n') && !counted
+            }
+        };
+        if !trim {
+            return record;
+        }
+        let inner = without_whitespace(&buf[record.clone()]);
+        record.start + inner.start..record.start + inner.end
+    }
+
+    /// The record of the oversize frame in `frame`: a counted frame's bytes
+    /// after its header, else the last line without its `\n`.
+    fn oversize<'a>(self, frame: &'a [u8], limits: &DecodeLimits) -> &'a [u8] {
+        if matches!(self, Self::Octets(_))
+            && let Some(at) = counted_record(frame, limits)
+        {
+            return &frame[at..];
+        }
+        let line = frame.strip_suffix(b"\n").unwrap_or(frame);
+        let from = line.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        &line[from..]
+    }
+}
+
+/// Where the record of the counted frame in `frame` starts, after any blank
+/// lines before its header, or `None` when the frame is not counted.
+fn counted_record(frame: &[u8], limits: &DecodeLimits) -> Option<usize> {
+    let start = frame.iter().position(|b| !b.is_ascii_whitespace())?;
+    let header = &frame[start..];
+    if !matches!(header.first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    let digits = header.iter().take_while(|b| b.is_ascii_digit()).count();
+    let count: usize = std::str::from_utf8(&header[..digits]).ok()?.parse().ok()?;
+    let trusted = count <= limits.max_frame_bytes.max(limits.max_record_bytes);
+    (trusted && header.get(digits..digits + 2) == Some(b" <")).then_some(start + digits + 1)
+}
+
+/// The records of `unit` under a built-in line split.
+fn decode_lines<'a>(
+    lines: Lines,
+    unit: &'a [u8],
+    limits: &DecodeLimits,
+) -> Result<Decoded<'a>, FramingError> {
+    limits.check(unit)?;
+    let mut scanner = Scanner::new(&lines.config(limits, 0));
+    let mut decoded = Decoded::default();
+    // Where the frame being read began, so an oversize one is handed back whole.
+    let (mut at, mut start) = (0, 0);
+    while at < unit.len() || scanner.discarding() {
+        let rest = &unit[at..];
+        let held = decoded.records.len() + decoded.oversize.len();
+        match scanner.next(rest, true) {
+            ScanStep::Record { consume, record } => {
+                let record = lines.trim(rest, record, consume, true);
+                if !record.is_empty() {
+                    limits.check_records(held)?;
+                    decoded.records.push(&rest[record]);
+                }
+                at += consume;
+                start = at;
+            }
+            ScanStep::Oversize { consume, .. } => {
+                limits.check_records(held)?;
+                at += consume;
+                decoded
+                    .oversize
+                    .push(lines.oversize(&unit[start..at], limits));
+                start = at;
+            }
+            ScanStep::Skip { consume } | ScanStep::Malformed { consume, .. } if consume > 0 => {
+                at += consume;
+                if !scanner.discarding() {
+                    start = at;
+                }
+            }
+            // A counted frame the end of the unit cut short is dropped.
+            _ => break,
+        }
+    }
+    Ok(decoded)
 }
 
 /// Newline-delimited JSON: each record then `\n`, unless it already ends in
@@ -374,16 +511,8 @@ impl Framing for Ndjson {
         records.len()
     }
 
-    fn split(
-        &self,
-        buf: &[u8],
-        seen: usize,
-        limits: &DecodeLimits,
-        at_end: bool,
-    ) -> Result<Split, FramingError> {
-        Ok(split_line(buf, seen, limits, at_end, |line, _| {
-            without_whitespace(line)
-        }))
+    fn lines(&self) -> Option<LineSplit> {
+        Some(LineSplit(Lines::Ndjson))
     }
 }
 
@@ -414,16 +543,8 @@ impl Framing for Lf {
         records.len()
     }
 
-    fn split(
-        &self,
-        buf: &[u8],
-        seen: usize,
-        limits: &DecodeLimits,
-        at_end: bool,
-    ) -> Result<Split, FramingError> {
-        Ok(split_line(buf, seen, limits, at_end, |line, _| {
-            without_carriage_returns(line)
-        }))
+    fn lines(&self) -> Option<LineSplit> {
+        Some(LineSplit(Lines::Lf))
     }
 }
 
@@ -491,27 +612,8 @@ impl Framing for OctetCounting {
         records.len()
     }
 
-    fn split(
-        &self,
-        buf: &[u8],
-        seen: usize,
-        limits: &DecodeLimits,
-        at_end: bool,
-    ) -> Result<Split, FramingError> {
-        if let Some(split) = split_counted(buf, limits, at_end) {
-            return Ok(split);
-        }
-        Ok(split_line(
-            buf,
-            seen,
-            limits,
-            at_end,
-            |line, ended| match (ended, self.carriage_returns) {
-                (true, CarriageReturns::Strip) => without_carriage_returns(line),
-                (true, CarriageReturns::Keep) => 0..line.len(),
-                (false, _) => without_whitespace(line),
-            },
-        ))
+    fn lines(&self) -> Option<LineSplit> {
+        Some(LineSplit(Lines::Octets(self.carriage_returns)))
     }
 }
 
@@ -872,6 +974,7 @@ pub enum Frame {
         /// Its first `max_record_bytes` or fewer.
         head: Vec<u8>,
         /// The frame's length in the stream, its header and delimiter included.
+        /// A counted frame's is its header and count, however much arrived.
         len: u64,
     },
 }
@@ -897,6 +1000,8 @@ pub struct StreamDecoder {
     seen: usize,
     /// The oversize frame being read past.
     skipping: Option<Skipping>,
+    /// A built-in framing's split, and the scanner that splits it.
+    scanner: Option<(Lines, Scanner)>,
     taken: u64,
     at_end: bool,
     /// Whether the last [`read_from`](Self::read_from) filled the room it had.
@@ -929,12 +1034,17 @@ impl StreamDecoder {
     /// stream, [`next_frame`](Self::next_frame) answers [`FramingError::NotAStream`].
     #[must_use]
     pub fn new(framing: Arc<dyn Framing>, limits: DecodeLimits) -> Self {
+        let scanner = framing.lines().map(|LineSplit(lines)| {
+            let config = lines.config(&limits, limits.max_record_bytes);
+            (lines, Scanner::new(&config))
+        });
         Self {
             framing,
             limits,
             buf: bytes::BytesMut::new(),
             seen: 0,
             skipping: None,
+            scanner,
             taken: 0,
             at_end: false,
             #[cfg(feature = "tokio")]
@@ -965,7 +1075,9 @@ impl StreamDecoder {
     /// frames no longer count, so a connection idle between frames is not mid-frame.
     #[must_use]
     pub fn mid_frame(&self) -> bool {
-        self.skipping.is_some() || !self.buf.is_empty()
+        self.skipping.is_some()
+            || !self.buf.is_empty()
+            || self.scanner.as_ref().is_some_and(|(_, s)| s.discarding())
     }
 
     /// The next frame, or `None` until more bytes arrive.
@@ -975,6 +1087,9 @@ impl StreamDecoder {
     /// [`FramingError`] from the framing, and [`FramingError::UnexpectedEof`]
     /// when the input ended inside a frame the framing could not end.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, FramingError> {
+        if self.scanner.is_some() {
+            return self.next_scanned();
+        }
         loop {
             if self.skipping.is_some() {
                 return Ok(self.skip());
@@ -1014,6 +1129,49 @@ impl StreamDecoder {
                         rest,
                     });
                 }
+            }
+        }
+    }
+
+    /// The next frame of a built-in line split, read by grippo's scanner.
+    fn next_scanned(&mut self) -> Result<Option<Frame>, FramingError> {
+        let Self {
+            buf,
+            scanner,
+            taken,
+            at_end,
+            ..
+        } = self;
+        let Some((lines, scanner)) = scanner.as_mut() else {
+            return Ok(None);
+        };
+        loop {
+            if buf.is_empty() && !(*at_end && scanner.discarding()) {
+                return Ok(None);
+            }
+            let step = scanner.next(buf, *at_end);
+            let consume = step.consume(buf);
+            *taken += consume as u64;
+            match step {
+                ScanStep::Record { consume, record } => {
+                    let record = lines.trim(buf, record, consume, *at_end);
+                    let frame = buf.split_to(consume).freeze();
+                    if !record.is_empty() {
+                        return Ok(Some(Frame::Record(frame.slice(record))));
+                    }
+                }
+                ScanStep::Oversize { len, head, .. } => {
+                    bytes::Buf::advance(buf, consume);
+                    let head = head.map_or_default(<[u8]>::into_vec);
+                    return Ok(Some(Frame::Oversize { head, len }));
+                }
+                // The input ended inside a counted frame.
+                ScanStep::Cut { .. } => {
+                    buf.clear();
+                    return Err(FramingError::UnexpectedEof);
+                }
+                ScanStep::Need => return Ok(None),
+                _ => bytes::Buf::advance(buf, consume),
             }
         }
     }
@@ -1119,47 +1277,6 @@ impl StreamDecoder {
     }
 }
 
-/// The line at the front of `buf`, the record in it being `record(line,
-/// ended)`, where `ended` is false for a last line the end of input cut off.
-fn split_line(
-    buf: &[u8],
-    seen: usize,
-    limits: &DecodeLimits,
-    at_end: bool,
-    record: impl Fn(&[u8], bool) -> Range<usize>,
-) -> Split {
-    let (line, len, ended) = match newline(buf.get(seen..).unwrap_or_default()) {
-        Some(at) => (&buf[..seen + at], seen + at + 1, true),
-        None if at_end => (buf, buf.len(), false),
-        None if buf.len() > limits.max_record_bytes => {
-            return Split::Oversize {
-                record: 0..buf.len(),
-                len: buf.len(),
-                rest: Some(Rest::Line),
-            };
-        }
-        None => return Split::More,
-    };
-    if line.len() > limits.max_record_bytes {
-        return Split::Oversize {
-            record: 0..line.len(),
-            len,
-            rest: None,
-        };
-    }
-    let record = record(line, ended);
-    if record.is_empty() {
-        Split::Skip { len }
-    } else {
-        Split::Record { record, len }
-    }
-}
-
-/// The line without the carriage returns that end it.
-fn without_carriage_returns(line: &[u8]) -> Range<usize> {
-    0..line.iter().rposition(|&b| b != b'\r').map_or(0, |i| i + 1)
-}
-
 /// The line without the ASCII whitespace around it.
 fn without_whitespace(line: &[u8]) -> Range<usize> {
     let end = line
@@ -1173,48 +1290,8 @@ fn without_whitespace(line: &[u8]) -> Range<usize> {
     start..end
 }
 
-/// The counted frame at the front of `buf`, or `None` when it does not start
-/// with a count to trust.
-fn split_counted(buf: &[u8], limits: &DecodeLimits, at_end: bool) -> Option<Split> {
-    if !matches!(buf.first(), Some(b'1'..=b'9')) {
-        return None;
-    }
-    let digits = buf.iter().take_while(|b| b.is_ascii_digit()).count();
-    let count = buf[..digits].iter().try_fold(0_usize, |count, &digit| {
-        count
-            .checked_mul(10)
-            .and_then(|count| count.checked_add(usize::from(digit - b'0')))
-    });
-    let frame_limit = limits.max_frame_bytes.max(limits.max_record_bytes);
-    let count = count.filter(|&count| count <= frame_limit)?;
-    let start = digits + 1;
-    match (buf.get(digits), buf.get(start)) {
-        (Some(b' '), Some(b'<')) => {}
-        (Some(b' '), None) | (None, _) if !at_end => return Some(Split::More),
-        _ => return None,
-    }
-    let held = buf.len() - start;
-    // A frame the end of input cut short holds what arrived of it.
-    let end = buf.len().min(start + count);
-    if count > limits.max_record_bytes {
-        let rest = (held < count && !at_end).then(|| Rest::Bytes((count - held) as u64));
-        return Some(Split::Oversize {
-            record: start..end,
-            len: end,
-            rest,
-        });
-    }
-    Some(match (held >= count, at_end) {
-        (true, _) => Split::Record {
-            record: start..end,
-            len: end,
-        },
-        (false, true) => Split::Skip { len: end },
-        (false, false) => Split::More,
-    })
-}
-
 /// The index of the first `\n` in `bytes`.
+#[cfg(feature = "bytes")]
 fn newline(bytes: &[u8]) -> Option<usize> {
     #[cfg(feature = "memchr")]
     return memchr::memchr(b'\n', bytes);
@@ -1783,8 +1860,9 @@ mod tests {
         );
         assert_eq!(lines.taken(), 4);
 
-        // At the end of input a cut oversize frame reports, and a cut frame
-        // within the limit is dropped, its bytes counted as taken.
+        // At the end of input a cut oversize frame reports its header and
+        // count, and a cut frame within the limit is an error, its bytes
+        // counted as taken.
         let mut counted = StreamDecoder::new(Arc::new(OCTET), SMALL);
         counted.push(b"6 <ab");
         assert_eq!(counted.next_frame(), Ok(None));
@@ -1792,13 +1870,17 @@ mod tests {
         let head = b"<ab".to_vec();
         assert_eq!(
             counted.next_frame(),
-            Ok(Some(Frame::Oversize { head, len: 5 }))
+            Ok(Some(Frame::Oversize { head, len: 8 }))
         );
         let mut cut = StreamDecoder::new(Arc::new(OCTET), ANY);
         cut.push(b"10 <short");
         assert_eq!(cut.next_frame(), Ok(None));
         cut.finish();
-        assert_eq!((cut.next_frame(), cut.taken()), (Ok(None), 9));
+        assert_eq!(
+            (cut.next_frame(), cut.taken()),
+            (Err(FramingError::UnexpectedEof), 9)
+        );
+        assert_eq!(cut.next_frame(), Ok(None));
 
         // A space at the end of what arrived waits for the byte after it.
         let mut split = StreamDecoder::new(Arc::new(OCTET), ANY);

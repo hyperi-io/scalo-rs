@@ -1,8 +1,8 @@
 # grippo
 
-`scalo::grippo` is the whole [grippo](https://docs.rs/grippo) crate, re-exported under the `grippo` feature. An app reaches grippo through its scalo pin, so the two versions always match and the app carries one dependency line.
+`scalo::grippo` is the whole [grippo](https://docs.rs/grippo) crate, always re-exported. An app reaches grippo through its scalo pin, so the two versions always match and the app carries one dependency line.
 
-Each `grippo-<name>` feature turns on grippo's feature of that name and the re-export with it:
+Each `grippo-<name>` feature turns on grippo's feature of that name:
 
 | scalo feature | grippo feature | Adds |
 | --- | --- | --- |
