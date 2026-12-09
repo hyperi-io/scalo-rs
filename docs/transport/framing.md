@@ -35,7 +35,7 @@ Appends means two units back to back decode as the records of both, so a file ca
 
 An LF line under `octet_counting` loses the `\r`s before its `\n`. `OctetCounting::new(CarriageReturns::Keep)` keeps them, so `a\r\n` is the record `a\r` and a line of one `\r` is a record, as a syslog listener that hands on the line as sent needs.
 
-At the end of input `octet_counting` drops a counted frame cut short, or reports it as oversize when its count is over `max_record_bytes`. A last line with no `\n` loses its ASCII whitespace and is dropped when nothing is left. `lf` keeps a last line as it keeps every other, spaces and all, which is what the pipe transport reads at EOF.
+At the end of input a counted frame cut short is oversize when its count is over `max_record_bytes`. Otherwise `decode` drops it and `StreamDecoder::next_frame` answers `FramingError::UnexpectedEof`, which the syslog receiver counts as `cut_off`. A last line with no `\n` loses its ASCII whitespace and is dropped when nothing is left. `lf` keeps a last line as it keeps every other, spaces and all, which is what the pipe transport reads at EOF.
 
 A framing that streams decodes a byte stream as it arrives:
 

@@ -26,7 +26,7 @@ fn keep_cr() -> SyslogListenConfig {
 
 /// The records `data` frames into on a connection under `config`, fed
 /// `chunk` bytes at a time and read to the end of the stream when `eof`,
-/// with the count of messages skipped as oversize.
+/// with the count of messages dropped: oversize, or cut off by the end.
 fn decode_chunked(
     config: &SyslogListenConfig,
     data: &[u8],
@@ -35,12 +35,13 @@ fn decode_chunked(
 ) -> (Vec<Bytes>, u64) {
     let connection = Connection::new(config);
     let mut decoder = StreamDecoder::new(connection.framing, connection.limits);
-    let (mut records, mut oversize) = (Vec::new(), 0);
+    let (mut records, mut dropped) = (Vec::new(), 0);
     let mut take = |decoder: &mut StreamDecoder| {
-        while let Some(frame) = decoder.next_frame().unwrap() {
-            match frame {
-                Frame::Record(record) => records.push(record),
-                Frame::Oversize { .. } => oversize += 1,
+        loop {
+            match decoder.next_frame() {
+                Ok(Some(Frame::Record(record))) => records.push(record),
+                Ok(Some(Frame::Oversize { .. })) | Err(_) => dropped += 1,
+                Ok(None) => break,
             }
         }
     };
@@ -52,17 +53,17 @@ fn decode_chunked(
         decoder.finish();
         take(&mut decoder);
     }
-    (records, oversize)
+    (records, dropped)
 }
 
 /// The bytes sent, whether the stream then ends, the records expected and
-/// how many messages are skipped for their size.
+/// how many messages are dropped.
 struct Case {
     name: &'static str,
     data: Vec<u8>,
     eof: bool,
     records: &'static [&'static [u8]],
-    oversize: u64,
+    dropped: u64,
 }
 
 fn case(
@@ -70,14 +71,14 @@ fn case(
     data: impl Into<Vec<u8>>,
     eof: bool,
     records: &'static [&'static [u8]],
-    oversize: u64,
+    dropped: u64,
 ) -> Case {
     Case {
         name,
         data: data.into(),
         eof,
         records,
-        oversize,
+        dropped,
     }
 }
 
@@ -206,7 +207,7 @@ fn eof_and_cr_cases() -> Vec<Case> {
             *b"<14>one\n20 <14>cut",
             true,
             &[b"<14>one"],
-            0,
+            1,
         ),
         case(
             "trailing_whitespace_at_eof",
@@ -257,11 +258,11 @@ fn records_match_the_framing_table_in_any_pieces() {
     for c in stream_cases().into_iter().chain(eof_and_cr_cases()) {
         for chunk in [c.data.len(), 7, 1] {
             runs += 1;
-            let (records, oversize) = decode_chunked(&config, &c.data, chunk, c.eof);
+            let (records, dropped) = decode_chunked(&config, &c.data, chunk, c.eof);
             let records: Vec<&[u8]> = records.iter().map(|r| &r[..]).collect();
-            if records != c.records || oversize != c.oversize {
+            if records != c.records || dropped != c.dropped {
                 failures.push(format!(
-                    "{} (chunk {chunk}): got {:?}, oversize {oversize}",
+                    "{} (chunk {chunk}): got {:?}, dropped {dropped}",
                     c.name,
                     records
                         .iter()
@@ -282,8 +283,8 @@ fn records_match_the_framing_table_in_any_pieces() {
         ..keep_cr()
     };
     let message = format!("<14>{}", "x".repeat(96));
-    let (records, oversize) = decode_chunked(&small, format!("100 {message}").as_bytes(), 3, false);
-    assert_eq!((records, oversize), (vec![Bytes::from(message)], 0));
+    let (records, dropped) = decode_chunked(&small, format!("100 {message}").as_bytes(), 3, false);
+    assert_eq!((records, dropped), (vec![Bytes::from(message)], 0));
 
     assert_eq!(decode_chunked(&config, b"", 1, false), (Vec::new(), 0));
 }
@@ -443,6 +444,28 @@ async fn only_a_frame_in_progress_runs_the_frame_clock() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A counted frame the end of the stream cuts short counts as `cut_off`.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn a_frame_cut_off_by_the_end_of_the_stream_is_counted() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    // A current-thread runtime runs the reader on this thread, which sees the recorder.
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let steps = vec![Step::Send(b"a\n20 <14>cut")];
+    let got = run(&keep_cr(), steps, Duration::ZERO).await;
+    assert_eq!(got, (vec!["a".to_string()], None));
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line.starts_with("transport_dropped_total")
+                && line.contains(r#"reason="cut_off""#)
+                && line.ends_with(" 1")),
+        "{rendered}"
+    );
 }
 
 /// Records queued so far, waiting until `count` arrive or 5 s pass.

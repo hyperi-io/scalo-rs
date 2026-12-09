@@ -58,56 +58,55 @@ shutdown = ["tokio", "tokio-util", "tracing"]
 runtime = ["dirs"]
 config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
 
-yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json", "dep:grippo", "grippo/scrub"]
-logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:getrandom", "dep:grippo", "grippo/tracing", "grippo/scrub-json", "grippo/json", "grippo/record"]
+yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json", "grippo/scrub"]
+logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:getrandom", "grippo/tracing", "grippo/scrub-json", "grippo/json", "grippo/record"]
 # Phone numbers masked by value in log lines too. Building it needs `protoc`.
 logger-phone = ["logger", "grippo/scrub-phone"]
 
 # docs/api/concurrency.md
 concurrency = ["tokio", "tokio-util", "tracing", "metrics-core"]
 # grippo's matcher and parse driver, re-exported: docs/pipeline/strmatch.md, docs/pipeline/parse.md
-strmatch = ["dep:grippo", "grippo/strmatch"]
+strmatch = ["grippo/strmatch"]
 # grippo's JSON nesting-depth scan behind parse_guard.
-json-depth = ["dep:grippo", "grippo/json"]
+json-depth = ["grippo/json"]
 parse = ["strmatch", "grippo/parse", "serde_json"]
 # grippo's stock parsers, which `parse::register_stock` puts in PARSERS.
 parse-stock = ["parse", "grippo/stock"]
-# The whole grippo crate as `scalo::grippo`, so an app pins scalo alone. Each
+# The whole grippo crate is `scalo::grippo`, so an app pins scalo alone. Each
 # `grippo-<name>` turns on grippo's feature of that name: docs/pipeline/grippo.md.
-grippo = ["dep:grippo"]
-grippo-json = ["grippo", "grippo/json"]
-grippo-compare-number = ["grippo", "grippo/compare-number"]
-grippo-record = ["grippo", "grippo/record"]
-grippo-expr = ["grippo", "grippo/expr"]
-grippo-field = ["grippo", "grippo/field"]
-grippo-time = ["grippo", "grippo/time"]
-grippo-time-tz = ["grippo", "grippo/time-tz"]
-grippo-convert = ["grippo", "grippo/convert"]
-grippo-uri = ["grippo", "grippo/uri"]
-grippo-domain = ["grippo", "grippo/domain"]
-grippo-ua = ["grippo", "grippo/ua"]
-grippo-xml = ["grippo", "grippo/xml"]
-grippo-glob = ["grippo", "grippo/glob"]
-grippo-grok = ["grippo", "grippo/grok"]
-grippo-framing = ["grippo", "grippo/framing"]
-grippo-tokio = ["grippo", "grippo/tokio"]
-grippo-windows = ["grippo", "grippo/windows"]
-grippo-backtracking = ["grippo", "grippo/backtracking"]
-grippo-format-syslog = ["grippo", "grippo/format-syslog"]
-grippo-format-kv = ["grippo", "grippo/format-kv"]
-grippo-format-csv = ["grippo", "grippo/format-csv"]
-grippo-format-w3c = ["grippo", "grippo/format-w3c"]
-grippo-format-dissect = ["grippo", "grippo/format-dissect"]
-grippo-format-prometheus = ["grippo", "grippo/format-prometheus"]
-grippo-format-http = ["grippo", "grippo/format-http"]
-grippo-decode-text = ["grippo", "grippo/decode-text"]
-grippo-scrub = ["grippo", "grippo/scrub"]
-grippo-scrub-json = ["grippo", "grippo/scrub-json"]
+grippo-json = ["grippo/json"]
+grippo-compare-number = ["grippo/compare-number"]
+grippo-record = ["grippo/record"]
+grippo-expr = ["grippo/expr"]
+grippo-field = ["grippo/field"]
+grippo-time = ["grippo/time"]
+grippo-time-tz = ["grippo/time-tz"]
+grippo-convert = ["grippo/convert"]
+grippo-uri = ["grippo/uri"]
+grippo-domain = ["grippo/domain"]
+grippo-ua = ["grippo/ua"]
+grippo-xml = ["grippo/xml"]
+grippo-glob = ["grippo/glob"]
+grippo-grok = ["grippo/grok"]
+grippo-framing = ["grippo/framing"]
+grippo-tokio = ["grippo/tokio"]
+grippo-windows = ["grippo/windows"]
+grippo-backtracking = ["grippo/backtracking"]
+grippo-format-syslog = ["grippo/format-syslog"]
+grippo-format-kv = ["grippo/format-kv"]
+grippo-format-csv = ["grippo/format-csv"]
+grippo-format-w3c = ["grippo/format-w3c"]
+grippo-format-dissect = ["grippo/format-dissect"]
+grippo-format-prometheus = ["grippo/format-prometheus"]
+grippo-format-http = ["grippo/format-http"]
+grippo-decode-text = ["grippo/decode-text"]
+grippo-scrub = ["grippo/scrub"]
+grippo-scrub-json = ["grippo/scrub-json"]
 
 # Tiers, and why `metrics` pulls the OTLP exporters: docs/core-pillars/metrics.md#feature-tiers.
 metrics-core = ["dep:metrics", "tracing"]
 metrics-process = ["metrics-core", "sysinfo", "dep:windows"]
-metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing", "grippo?/metrics"]
+metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing", "grippo/metrics"]
 
 # `metrics` enables `otel-metrics`, never the reverse: the other direction is a cargo feature cycle.
 # `opentelemetry-http` and the rest after it carry an export to an `https://` collector on
@@ -181,7 +180,7 @@ dlq-http = ["dlq", "reqwest", "tls"]
 
 output-file = ["io", "serde_json", "tracing"]
 
-expression = ["dep:cel", "serde_json", "dep:grippo", "grippo/expr", "grippo/expr-cel"]
+expression = ["dep:cel", "serde_json", "grippo/expr", "grippo/expr-cel"]
 
 # docs/pipeline/rules.md
 rules = ["expression", "strmatch", "memchr", "serde_json", "json-depth", "grippo/compare-number", "grippo/expr", "grippo/parse", "tracing"]
@@ -197,7 +196,7 @@ deployment-test-support = ["deployment", "dotenvy", "dep:tempfile"]
 testcontainers = ["transport-kafka-test-support", "transport-proxy-test-support"]
 
 # docs/reflectable-config-shape.md
-config-schema = ["dep:schemars", "serde_json", "deployment", "grippo?/schemars"]
+config-schema = ["dep:schemars", "serde_json", "deployment", "grippo/schemars"]
 
 version-check = ["reqwest", "tokio", "serde_json", "tracing", "dep:jiff", "dirs", "dep:uuid", "tls"]
 
@@ -385,7 +384,7 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 memchr = { version = ">=2.8.4, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
-grippo = { version = ">=0.4.0, <0.5", default-features = false, optional = true }
+grippo = { version = ">=0.4.0, <0.5", default-features = false, features = ["framing"] }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 tempfile = { version = ">=3.27.0, <4", optional = true }
