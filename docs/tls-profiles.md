@@ -46,6 +46,7 @@ An exception widens `cnsa2` for one connection or listener. It only adds names a
 | --- | --- | --- |
 | `name` | required: letters, digits, `.`, `_` and `-`, at most 63, and not `none` or a profile name, in any case | `old-billing-api` |
 | `reason` | required: why this peer can't do `cnsa2` | `vendor appliance, TLS 1.2 only` |
+| `extends` | published configurations, below | `mozilla-intermediate` |
 | `versions` | TLS versions, or the preset `tls12` | `tls12` |
 | `ciphers` | cipher suites | `TLS_AES_128_GCM_SHA256` |
 | `groups` | key-exchange groups | `x25519`, `secp256r1` |
@@ -62,7 +63,17 @@ An added ECDSA scheme verifies on the curve it names or a larger one: `ecdsa_sec
 
 There is no group preset. A peer with only X25519 or P-256 is named by its group.
 
-The load fails, naming the value, for an unknown name, a name already in the profile, an exception that widens nothing, a missing name or reason, an unknown axis, a TLS 1.2 suite without TLS 1.2, and any exception on `cnsa2-strict`. A Kafka connection takes fewer axes ([tls-kafka.md](tls-kafka.md#exceptions-on-kafka)).
+`extends` adds a published configuration in one name. Each entry adds every item the profile lacks and the TLS stack has, in the entry's order, before the exception's own names:
+
+| Entry | Source | Adds to `cnsa2` |
+| --- | --- | --- |
+| `mozilla-modern` | Mozilla's modern configuration, TLSRef server-side TLS guidelines 6.0 | `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256`, `X25519MLKEM768`, `x25519`, `secp256r1`, `ecdsa_secp256r1_sha256` |
+| `mozilla-intermediate` | Mozilla's intermediate configuration, the same file | modern's, then TLS 1.2, the six ECDHE AES-GCM and ChaCha20 suites, and RSA-PSS and RSA PKCS#1 with SHA-256, SHA-384 or SHA-512 |
+| `iana-recommended` | every row IANA marks Recommended in the TLS cipher suite, group and signature scheme registries, and TLS 1.2 | intermediate's items, and `ecdsa_secp521r1_sha512` and `ed25519` |
+
+`iana-recommended` names items rustls lacks, which it drops: `TLS_AES_128_CCM_SHA256`, the four ECDHE-PSK suites, `x448`, `ed448` and the three `rsa_pss_pss` schemes. `src/crypto/tlsref/guidelines-6.0.json` is the TLSRef file as published (MPL-2.0), and `tests/fixtures/crypto_profiles_parity.json` holds each entry's items for scalo-py. `<app> tls names` prints what each entry adds on this build.
+
+The load fails, naming the value, for an unknown name, a name already in the profile, an unknown `extends` entry or one that adds nothing, an exception that widens nothing, a missing name or reason, an unknown axis, a TLS 1.2 suite without TLS 1.2, and any exception on `cnsa2-strict`. A Kafka connection takes fewer axes ([tls-kafka.md](tls-kafka.md#exceptions-on-kafka)).
 
 In YAML, on a client's `tls` section or a listener's:
 

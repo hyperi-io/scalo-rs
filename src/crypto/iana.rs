@@ -79,10 +79,29 @@ pub(crate) fn format_code(code: u16) -> String {
     format!("0x{code:04X}")
 }
 
+/// The names `registry` marks `Y` in its Recommended column, in registry order.
+pub(crate) fn recommended(registry: Registry) -> Vec<&'static str> {
+    let csv = match registry {
+        Registry::Ciphers => CIPHERS,
+        Registry::Groups => GROUPS,
+        Registry::Signatures => SIGNATURES,
+    };
+    let mut rows = records(csv);
+    let column = rows
+        .next()
+        .and_then(|header| header.iter().position(|field| *field == "Recommended"));
+    let Some(column) = column else {
+        return Vec::new();
+    };
+    rows.filter(|row| row[column].trim() == "Y")
+        .map(|row| row[1])
+        .collect()
+}
+
 /// Every single-code-point row of `csv` whose description is a name.
 fn table(csv: &'static str, registry: Registry) -> BTreeMap<u16, &'static str> {
     let mut names = BTreeMap::new();
-    for (value, description) in records(csv).skip(1) {
+    for [value, description, ..] in records(csv).skip(1) {
         let code = match registry {
             Registry::Ciphers => cipher_code(value),
             Registry::Groups => value.parse().ok(),
@@ -107,15 +126,18 @@ fn cipher_code(value: &str) -> Option<u16> {
     Some(u16::from_be_bytes([byte(high)?, byte(low)?]))
 }
 
-/// The first two fields of each CSV record, unquoted. A quoted field may hold
-/// commas and line breaks.
-fn records(csv: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
+/// The fields a record keeps: enough for every registry's Recommended column.
+const FIELDS: usize = 4;
+
+/// The first [`FIELDS`] fields of each CSV record, unquoted, empty where the
+/// record is shorter. A quoted field may hold commas and line breaks.
+fn records(csv: &'static str) -> impl Iterator<Item = [&'static str; FIELDS]> {
     let mut rest = csv;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
-        let mut fields: [&'static str; 2] = ["", ""];
+        let mut fields: [&'static str; FIELDS] = [""; FIELDS];
         let (mut field, mut start, mut quoted) = (0, 0, false);
         let bytes = rest.as_bytes();
         let mut end = bytes.len();
@@ -123,7 +145,7 @@ fn records(csv: &'static str) -> impl Iterator<Item = (&'static str, &'static st
             match b {
                 b'"' => quoted = !quoted,
                 b',' | b'\n' if !quoted => {
-                    if field < 2 {
+                    if field < FIELDS {
                         fields[field] = unquote(&rest[start..i]);
                     }
                     field += 1;
@@ -136,11 +158,11 @@ fn records(csv: &'static str) -> impl Iterator<Item = (&'static str, &'static st
                 _ => {}
             }
         }
-        if end == bytes.len() && field < 2 {
+        if end == bytes.len() && field < FIELDS {
             fields[field] = unquote(&rest[start..]);
         }
         rest = &rest[end..];
-        Some((fields[0], fields[1]))
+        Some(fields)
     })
 }
 
@@ -221,11 +243,27 @@ mod tests {
         assert_eq!(
             got,
             [
-                ("Value", "Description"),
-                ("0x00,0x01", "A"),
-                ("3", "B"),
-                ("4", "C")
+                ["Value", "Description", "", ""],
+                ["0x00,0x01", "A", "x,\ny", ""],
+                ["3", "B", "", ""],
+                ["4", "C", "", ""]
             ]
         );
+    }
+
+    /// The Recommended column is found by its header in each registry.
+    #[test]
+    fn recommended_reads_each_registry_by_its_header() {
+        let ciphers = recommended(Registry::Ciphers);
+        assert!(ciphers.contains(&"TLS_AES_128_GCM_SHA256"));
+        assert!(ciphers.contains(&"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"));
+        assert!(!ciphers.contains(&"TLS_RSA_WITH_AES_128_CBC_SHA"));
+        assert_eq!(
+            recommended(Registry::Groups),
+            ["secp256r1", "secp384r1", "x25519", "x448", "X25519MLKEM768"]
+        );
+        let signatures = recommended(Registry::Signatures);
+        assert!(signatures.contains(&"rsa_pss_rsae_sha256"));
+        assert!(!signatures.contains(&"rsa_pkcs1_sha1"));
     }
 }
