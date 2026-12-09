@@ -468,12 +468,12 @@ pub enum TlsFailure {
         /// Whether TLS 1.2 was offered beside TLS 1.3.
         tls12_offered: bool,
     },
-    /// A Kafka broker has no TLS 1.3, which only a TLS 1.2 exception with no
-    /// floor file of scalo's reaches.
+    /// A Kafka broker has no TLS 1.3, which only a TLS 1.2 exception under an
+    /// operator's OpenSSL config reaches.
     #[error(
         "the broker has no TLS 1.3, which profile {profile} needs: give the broker TLS 1.3, or \
-         set tls.exception `versions: tls12` with OPENSSL_CONF unset or naming an OpenSSL \
-         config of your own"
+         set tls.exception `versions: tls12` with OPENSSL_CONF naming an OpenSSL config of \
+         your own"
     )]
     BrokerNeedsTls13 {
         /// The profile in use.

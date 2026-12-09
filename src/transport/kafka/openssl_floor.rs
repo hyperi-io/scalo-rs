@@ -30,7 +30,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
 #[cfg(test)]
@@ -138,9 +137,8 @@ fn at_start(held: &Held) -> Result<(), String> {
 ///
 /// `TransportError::Config` when the file `OPENSSL_CONF` names can't be read,
 /// is scalo's and can't be written, or is another user's, for every client in
-/// the process. Also for a client with no TLS 1.2 exception while
-/// `OPENSSL_CONF` is unset, and one with a TLS 1.2 exception under a floor
-/// scalo wrote.
+/// the process. Also for any client while `OPENSSL_CONF` is unset, and one
+/// with a TLS 1.2 exception under a floor scalo wrote.
 pub(super) fn apply(profile: CryptoProfile, tls12: Option<&str>) -> TransportResult<()> {
     let held = held();
     let _ = PROFILE.set(profile);
@@ -252,10 +250,9 @@ fn untrusted(part: Part, uid: u32, mode: u32, me: u32) -> Option<String> {
 /// # Errors
 ///
 /// `TransportError::Config` when the file is failed, when nothing sets a
-/// floor and the client has no TLS 1.2 exception, and when the client has one
-/// under a floor scalo wrote.
+/// floor, and when the client has a TLS 1.2 exception under a floor scalo
+/// wrote. Only an operator's file admits a TLS 1.2 exception.
 fn admit(held: &Held, profile: CryptoProfile, tls12: Option<&str>) -> TransportResult<()> {
-    static UNSET_WARNED: AtomicBool = AtomicBool::new(false);
     match (held, tls12) {
         (Held::Failed(why), _) => Err(TransportError::Config(format!(
             "kafka: OPENSSL_CONF names a TLS floor file scalo can't use ({why}), so \
@@ -266,26 +263,19 @@ fn admit(held: &Held, profile: CryptoProfile, tls12: Option<&str>) -> TransportR
             "kafka: OPENSSL_CONF is unset, so nothing holds librdkafka's OpenSSL to profile \
              {profile}'s TLS 1.3 floor: set OPENSSL_CONF to a writable path in the deployment, \
              or call scalo::transport::kafka::set_openssl_conf first thing in main. A broker \
-             with no TLS 1.3 takes tls.exception `versions: tls12`"
+             with no TLS 1.3 takes tls.exception `versions: tls12` and an OpenSSL config of \
+             your own at OPENSSL_CONF"
         ))),
-        (Held::Unset, Some(exception)) => {
-            if !UNSET_WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    profile = profile.as_str(),
-                    exception,
-                    "kafka: OPENSSL_CONF is unset and a TLS exception enables TLS 1.2, so \
-                     librdkafka's OpenSSL also takes {}",
-                    unenforced(profile)
-                );
-            }
-            Ok(())
-        }
+        (Held::Unset, Some(exception)) => Err(TransportError::Config(format!(
+            "kafka: tls.exception `{exception}` enables TLS 1.2, but OPENSSL_CONF is unset, so \
+             librdkafka's OpenSSL would also take {}: point OPENSSL_CONF at an OpenSSL config \
+             of your own, which sets the TLS 1.3 suites",
+            unenforced(profile)
+        ))),
         (Held::Written, Some(exception)) => Err(TransportError::Config(format!(
             "kafka: tls.exception `{exception}` enables TLS 1.2, but the floor file scalo \
-             wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: turn \
-             the floor off by leaving OPENSSL_CONF unset (`openssl_conf: \"\"` in the \
-             deployment contract), or point it at an OpenSSL config of your own, which scalo \
-             leaves alone"
+             wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point \
+             OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
         ))),
         (Held::Operator(path), Some(exception)) => {
             tracing::info!(
@@ -635,6 +625,34 @@ mod tests {
         json!(cases)
     }
 
+    /// Whether each floor admits a `cnsa2` client with and without a TLS 1.2
+    /// exception, and the refusal, as the shared fixture writes them.
+    #[cfg(feature = "tls")]
+    fn kafka_floor_admission() -> serde_json::Value {
+        use serde_json::json;
+
+        let floors = [
+            ("unset", Held::Unset),
+            ("written", Held::Written),
+            ("operator", Held::Operator(PathBuf::from("<path>"))),
+            ("failed", Held::Failed("<why>".to_string())),
+        ];
+        let rows: Vec<_> = floors
+            .iter()
+            .flat_map(|(floor, held)| {
+                [None, Some("<exception>")].map(|tls12| {
+                    let refusal = super::super::client_gate::config_refusal(admit(
+                        held,
+                        CryptoProfile::Cnsa2,
+                        tls12,
+                    ));
+                    json!({ "floor": floor, "tls12": tls12.is_some(), "refusal": refusal })
+                })
+            })
+            .collect();
+        json!(rows)
+    }
+
     /// Each profile's lists, OpenSSL lists, Kafka lists and floor file, the
     /// Kafka lists an exception gives, the rules for profile names and the
     /// exception's shape, built from the code here and in `scalo::tls`, match
@@ -667,12 +685,19 @@ mod tests {
             "rules": rules,
             "cases": cases,
             "kafka_exceptions": kafka_exception_cases(),
+            "kafka_floor_admission": kafka_floor_admission(),
         });
         assert!(
-            ["rules", "cases", "kafka_exceptions"]
-                .iter()
-                .all(|key| fixture[key] == generated[key]),
-            "the fixture's rules, cases and kafka_exceptions differ from the code's:\n{}",
+            [
+                "rules",
+                "cases",
+                "kafka_exceptions",
+                "kafka_floor_admission"
+            ]
+            .iter()
+            .all(|key| fixture[key] == generated[key]),
+            "the fixture's rules, cases, kafka_exceptions and kafka_floor_admission differ from \
+             the code's:\n{}",
             serde_json::to_string_pretty(&generated).unwrap()
         );
         let exception = &fixture["exception"];
@@ -714,7 +739,7 @@ mod tests {
         }
     }
 
-    /// With no floor file, the warning names what a TLS 1.2 client takes
+    /// With no floor file, the refusal names what a TLS 1.2 client would take
     /// beyond the profile: OpenSSL's three TLS 1.3 suites.
     #[test]
     fn an_unwritten_floor_names_what_kafka_takes_beyond_the_profile() {
@@ -1058,9 +1083,9 @@ mod tests {
     }
 
     /// Each floor admits or refuses a client by whether its exception enables
-    /// TLS 1.2: unset needs it and warns once a process, a file scalo wrote
-    /// refuses it, and an operator's file takes either, logging the TLS 1.2
-    /// one at info.
+    /// TLS 1.2: unset refuses both, a file scalo wrote refuses the TLS 1.2
+    /// one, and an operator's file takes either, logging the TLS 1.2 one at
+    /// info.
     #[test]
     fn each_floor_admits_a_client_by_its_tls12_exception() {
         let operator = || Held::Operator(PathBuf::from("/etc/ssl/site.cnf"));
@@ -1068,18 +1093,24 @@ mod tests {
                              OpenSSL to profile cnsa2's TLS 1.3 floor: set OPENSSL_CONF to a \
                              writable path in the deployment, or call \
                              scalo::transport::kafka::set_openssl_conf first thing in main. A \
-                             broker with no TLS 1.3 takes tls.exception `versions: tls12`";
+                             broker with no TLS 1.3 takes tls.exception `versions: tls12` and \
+                             an OpenSSL config of your own at OPENSSL_CONF";
+        let unset_tls12_refused = "kafka: tls.exception `old` enables TLS 1.2, but OPENSSL_CONF \
+                                   is unset, so librdkafka's OpenSSL would also take OpenSSL's \
+                                   TLS 1.3 suites TLS_AES_256_GCM_SHA384:\
+                                   TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where \
+                                   the profile allows TLS_AES_256_GCM_SHA384: point OPENSSL_CONF \
+                                   at an OpenSSL config of your own, which sets the TLS 1.3 \
+                                   suites";
         let written_refused = "tls.exception `old` enables TLS 1.2, but the floor file scalo \
                                wrote at OPENSSL_CONF holds every Kafka client in the process to \
-                               TLS 1.3: turn the floor off by leaving OPENSSL_CONF unset \
-                               (`openssl_conf: \"\"` in the deployment contract), or point it \
-                               at an OpenSSL config of your own";
-        let unset_warning = "kafka: OPENSSL_CONF is unset and a TLS exception enables TLS 1.2";
+                               TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, \
+                               which scalo leaves alone";
         let operator_info = "kafka: a TLS exception enables TLS 1.2, which the operator's \
                              OpenSSL config at OPENSSL_CONF allows or refuses";
         // (case, floor, the client's TLS 1.2 exception, what the refusal
         // names or None when admitted, what it logs or "" for nothing)
-        let cases: [(&str, Held, Option<&str>, Option<&str>, &str); 7] = [
+        let cases: [(&str, Held, Option<&str>, Option<&str>, &str); 6] = [
             (
                 "unset, no TLS 1.2",
                 Held::Unset,
@@ -1091,10 +1122,9 @@ mod tests {
                 "unset, TLS 1.2",
                 Held::Unset,
                 Some("old"),
-                None,
-                unset_warning,
+                Some(unset_tls12_refused),
+                "",
             ),
-            ("unset, TLS 1.2 again", Held::Unset, Some("old"), None, ""),
             ("written, no TLS 1.2", Held::Written, None, None, ""),
             (
                 "written, TLS 1.2",
@@ -1303,8 +1333,8 @@ mod tests {
             refused.map(|f| f.to_string()).as_deref(),
             Some(
                 "the broker has no TLS 1.3, which profile cnsa2 needs: give the broker TLS 1.3, \
-                 or set tls.exception `versions: tls12` with OPENSSL_CONF unset or naming an \
-                 OpenSSL config of your own"
+                 or set tls.exception `versions: tls12` with OPENSSL_CONF naming an OpenSSL \
+                 config of your own"
             )
         );
         assert!(cnsa2("SSL handshake failed: certificate verify failed").is_none());

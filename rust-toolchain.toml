@@ -8,6 +8,6 @@
 
 # Matches `rust-version` in Cargo.toml. Moves to each new stable with the dependency update.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy", "llvm-tools-preview"]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]

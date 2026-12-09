@@ -1,5 +1,5 @@
 {
-  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file.",
+  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file. kafka_floor_admission holds whether each OPENSSL_CONF floor (unset or empty, a file scalo wrote, an operator's file, a file scalo can't use) admits a cnsa2 client with and without a TLS 1.2 exception, and the refusal, null when admitted. A TLS 1.2 exception loads only under an operator's file. http_origins holds the origins an HTTP client with a TLS exception reaches: an origin is scheme://host[:port], the host in lower case and the scheme's default port left out. A request or redirect to an origin outside the configured list fails with refused, and a configured entry that isn't an http or https URL fails the load with invalid. The host is IDNA-encoded to punycode, an IPv6 host keeps its brackets, a trailing dot stays part of the host, the scheme is lower-cased and an empty port reads as the default.",
   "rules": {
     "default": "cnsa2",
     "profiles": [
@@ -292,5 +292,188 @@
         "refused": "TLS exception `fixture` ciphers: `TLS_CHACHA20_POLY1305_SHA256` is a TLS 1.3 suite, which a Kafka connection takes only from the OPENSSL_CONF floor file, since librdkafka sets none per client"
       }
     }
-  ]
+  ],
+  "kafka_floor_admission": [
+    {
+      "floor": "unset",
+      "tls12": false,
+      "refusal": "kafka: OPENSSL_CONF is unset, so nothing holds librdkafka's OpenSSL to profile cnsa2's TLS 1.3 floor: set OPENSSL_CONF to a writable path in the deployment, or call scalo::transport::kafka::set_openssl_conf first thing in main. A broker with no TLS 1.3 takes tls.exception `versions: tls12` and an OpenSSL config of your own at OPENSSL_CONF"
+    },
+    {
+      "floor": "unset",
+      "tls12": true,
+      "refusal": "kafka: tls.exception `<exception>` enables TLS 1.2, but OPENSSL_CONF is unset, so librdkafka's OpenSSL would also take OpenSSL's TLS 1.3 suites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where the profile allows TLS_AES_256_GCM_SHA384: point OPENSSL_CONF at an OpenSSL config of your own, which sets the TLS 1.3 suites"
+    },
+    {
+      "floor": "written",
+      "tls12": false,
+      "refusal": null
+    },
+    {
+      "floor": "written",
+      "tls12": true,
+      "refusal": "kafka: tls.exception `<exception>` enables TLS 1.2, but the floor file scalo wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
+    },
+    {
+      "floor": "operator",
+      "tls12": false,
+      "refusal": null
+    },
+    {
+      "floor": "operator",
+      "tls12": true,
+      "refusal": null
+    },
+    {
+      "floor": "failed",
+      "tls12": false,
+      "refusal": "kafka: OPENSSL_CONF names a TLS floor file scalo can't use (<why>), so librdkafka's OpenSSL would run without profile cnsa2's floor: point OPENSSL_CONF at a path scalo can write, or at an OpenSSL config of your own"
+    },
+    {
+      "floor": "failed",
+      "tls12": true,
+      "refusal": "kafka: OPENSSL_CONF names a TLS floor file scalo can't use (<why>), so librdkafka's OpenSSL would run without profile cnsa2's floor: point OPENSSL_CONF at a path scalo can write, or at an OpenSSL config of your own"
+    }
+  ],
+  "http_origins": {
+    "refused": "<origin> is not one of the client's origins",
+    "invalid": "origins: `<url>` is not an http or https URL",
+    "invalid_cases": [
+      "api.example.com",
+      "ftp://files.example.com",
+      "data:text/plain,x"
+    ],
+    "cases": [
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://api.example.com/v1/x?token=t",
+        "origin": "https://api.example.com",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://API.Example.COM:443/v1",
+        "origin": "https://api.example.com",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://api.example.com:443/base/"
+        ],
+        "url": "https://api.example.com/other",
+        "origin": "https://api.example.com",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://user:pw@api.example.com"
+        ],
+        "url": "https://api.example.com/",
+        "origin": "https://api.example.com",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "http://api.example.com:80"
+        ],
+        "url": "http://api.example.com/",
+        "origin": "http://api.example.com",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "http://api.example.com/",
+        "origin": "http://api.example.com",
+        "admitted": false
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://api.example.com:8443/",
+        "origin": "https://api.example.com:8443",
+        "admitted": false
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://other.example.com/",
+        "origin": "https://other.example.com",
+        "admitted": false
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://api.example.com.evil.test/",
+        "origin": "https://api.example.com.evil.test",
+        "admitted": false
+      },
+      {
+        "origins": [
+          "https://a.example",
+          "https://b.example:8443"
+        ],
+        "url": "https://b.example:8443/x",
+        "origin": "https://b.example:8443",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://a.example",
+          "https://b.example:8443"
+        ],
+        "url": "https://b.example/x",
+        "origin": "https://b.example",
+        "admitted": false
+      },
+      {
+        "origins": [
+          "https://xn--bcher-kva.example"
+        ],
+        "url": "https://Bücher.example/",
+        "origin": "https://xn--bcher-kva.example",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://[::1]"
+        ],
+        "url": "https://[::1]:443/x",
+        "origin": "https://[::1]",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://api.example.com./",
+        "origin": "https://api.example.com.",
+        "admitted": false
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "HTTPS://api.example.com",
+        "origin": "https://api.example.com",
+        "admitted": true
+      },
+      {
+        "origins": [
+          "https://api.example.com"
+        ],
+        "url": "https://api.example.com:/",
+        "origin": "https://api.example.com",
+        "admitted": true
+      }
+    ]
+  }
 }

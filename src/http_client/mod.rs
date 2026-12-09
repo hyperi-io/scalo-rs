@@ -53,6 +53,10 @@
 //! the token exchanges in the `auth` module (`auth` feature) do for
 //! themselves.
 //!
+//! A client with a `tls.exception` names its `origins`, and a request or
+//! redirect to any other origin fails with [`HttpError::Origin`] before it
+//! connects, so the widened handshake reaches only the hosts it was set for.
+//!
 //! # Config Cascade
 //!
 //! When the `config` feature is enabled, config is auto-loaded from the
@@ -67,6 +71,7 @@
 //!   max_retry_interval_ms: 30000
 //!   retry_non_idempotent: false
 //!   user_agent: "my-app/1.0"
+//!   origins: ["https://api.example.com"]
 //!   tls:
 //!     profile: cnsa2
 //! ```
@@ -96,7 +101,8 @@ pub enum HttpClientError {
     Config(#[from] crate::cascade::CascadeError),
 
     /// The `tls` section names a file that can't be read, trusts nothing, sets
-    /// `server_name` or has refused profile settings.
+    /// `server_name` or has refused profile settings, or its exception has no
+    /// `origins` or one that isn't an http or https URL.
     #[error("HTTP client TLS: {0}")]
     Tls(String),
 }
@@ -126,6 +132,10 @@ pub enum HttpError {
     /// when the signer says another attempt could succeed.
     #[error("signing failed: {0}")]
     Sign(#[from] SignError),
+
+    /// The request's origin is not in `origins`. Never sent, never retried.
+    #[error("{0} is not one of the client's origins")]
+    Origin(String),
 }
 
 impl HttpError {
@@ -140,9 +150,9 @@ impl HttpError {
             Self::Transport(e) => replayable && (e.is_timeout() || e.is_connect()),
             // A retryable status was only constructed for the retryable set.
             Self::Status(_) => replayable,
-            // A body that will not serialise is unchanged by sending the
-            // request again.
-            Self::Serialize(_) => false,
+            // A body that will not serialise, or an origin outside the
+            // client's, is unchanged by sending the request again.
+            Self::Serialize(_) | Self::Origin(_) => false,
             // A credential endpoint that could not be reached, or answered
             // 408, 429 or 5xx, may answer the next attempt. Any other refusal
             // will not.
@@ -167,6 +177,8 @@ impl HttpError {
             Self::Serialize(e) => Self::Serialize(e),
             // The signer names its own endpoint, never the request it signed.
             Self::Sign(e) => Self::Sign(e),
+            // An origin has no path or query.
+            Self::Origin(origin) => Self::Origin(origin),
         }
     }
 
@@ -232,6 +244,7 @@ fn is_idempotent(method: &Method) -> bool {
 pub struct HttpClient {
     inner: Client,
     config: HttpClientConfig,
+    origins: Option<crate::tls::origins::Origins>,
 }
 
 impl HttpClient {
@@ -252,7 +265,8 @@ impl HttpClient {
     /// reqwest carries the body and any custom header across a cross-origin
     /// redirect, so a client whose calls are signed with a header or a query
     /// parameter should refuse the hop ([`reqwest::redirect::Policy::none`])
-    /// or allow only the same origin through a custom policy.
+    /// or allow only the same origin through a custom policy. With `origins`
+    /// set, a hop to any other origin fails before `redirects` is asked.
     ///
     /// # Errors
     ///
@@ -264,6 +278,21 @@ impl HttpClient {
         config: HttpClientConfig,
         redirects: reqwest::redirect::Policy,
     ) -> Result<Self, HttpClientError> {
+        if let (Some(exception), true) = (&config.tls.exception, config.origins.is_empty()) {
+            return Err(HttpClientError::Tls(format!(
+                "tls.exception `{}` needs `origins`, the URLs this client reaches, so the \
+                 exception widens no other host's handshake",
+                exception.name()
+            )));
+        }
+        let origins = (!config.origins.is_empty())
+            .then(|| crate::tls::origins::Origins::parse(config.origins.iter().map(String::as_str)))
+            .transpose()
+            .map_err(HttpClientError::Tls)?;
+        let redirects = match &origins {
+            Some(origins) => origins.redirects(redirects),
+            None => redirects,
+        };
         let mut builder = Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs))
             .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
@@ -291,6 +320,7 @@ impl HttpClient {
         Ok(Self {
             inner: builder.build()?,
             config,
+            origins,
         })
     }
 
@@ -348,6 +378,11 @@ impl HttpClient {
     ) -> Result<Response, HttpError> {
         let attempt = || async {
             let mut request = make()?;
+            if let Some(origins) = &self.origins {
+                origins
+                    .check(request.url())
+                    .map_err(|refused| HttpError::Origin(refused.0))?;
+            }
             signer.sign(&mut request).await?;
             let resp = self.inner.execute(request).await?;
             if is_retryable_status(resp.status()) {
@@ -587,7 +622,8 @@ impl HttpClient {
     /// Access the underlying reqwest client for custom requests.
     ///
     /// Requests made directly through this handle bypass the retry/backoff
-    /// wrapper -- use the typed methods for retried delivery.
+    /// wrapper and the `origins` check on the request -- use the typed methods
+    /// for retried delivery. Its redirects still stop at `origins`.
     #[must_use]
     pub fn client(&self) -> &Client {
         &self.inner
@@ -679,6 +715,7 @@ mod tests {
                     ca_paths: vec![ca_file.clone()],
                     ..ClientTlsConfig::default()
                 },
+                origins: vec![url.clone()],
                 ..HttpClientConfig::default()
             })
             .unwrap()
@@ -714,6 +751,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.pem");
         std::fs::write(&empty, "").unwrap();
+        let ca = TestCa::new("unknown ca");
+        let url = format!(
+            "https://localhost:{}/",
+            tls12_https_server(&ca).await.port()
+        );
         let client = temp_env::with_vars(
             [
                 ("SSL_CERT_FILE", Some(empty.as_os_str())),
@@ -730,17 +772,13 @@ mod tests {
                         ),
                         ..ClientTlsConfig::default()
                     },
+                    origins: vec![url.clone()],
                     ..HttpClientConfig::default()
                 })
             },
         )
         .expect("built with no roots");
 
-        let ca = TestCa::new("unknown ca");
-        let url = format!(
-            "https://localhost:{}/",
-            tls12_https_server(&ca).await.port()
-        );
         let refused = client.get(&url).await.expect_err("an untrusted server");
         assert!(
             format!("{refused:?}").contains("UnknownIssuer"),
@@ -847,10 +885,11 @@ mod tests {
         }
     }
 
-    /// A listener answering `GET /down` with 503 and anything else with 200,
-    /// and the count of requests it has answered.
-    #[cfg(feature = "metrics")]
-    fn status_server() -> (
+    /// A listener answering each request with the status line and headers
+    /// `answer` gives for its first bytes, and the count it has answered.
+    fn serve(
+        answer: impl Fn(&[u8]) -> String + Send + 'static,
+    ) -> (
         std::net::SocketAddr,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
@@ -866,18 +905,107 @@ mod tests {
                 let mut request = [0u8; 4096];
                 let read = stream.read(&mut request).unwrap_or(0);
                 served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let status = if request[..read].starts_with(b"GET /down ") {
-                    "503 Service Unavailable"
-                } else {
-                    "200 OK"
-                };
+                let head = answer(&request[..read]);
                 let _ = stream.write_all(
-                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    format!("HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                         .as_bytes(),
                 );
             }
         });
         (addr, hits)
+    }
+
+    /// A listener answering `GET /down` with 503 and anything else with 200.
+    #[cfg(feature = "metrics")]
+    fn status_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        serve(|request| {
+            if request.starts_with(b"GET /down ") {
+                "503 Service Unavailable".to_string()
+            } else {
+                "200 OK".to_string()
+            }
+        })
+    }
+
+    /// A client with `origins` reaches only them: a request elsewhere fails
+    /// unsent, a redirect elsewhere fails unfollowed, a same-origin redirect
+    /// is followed, and an exception without `origins` fails the build.
+    #[tokio::test]
+    async fn origins_bound_requests_and_redirects() {
+        use crate::tls::{ClientTlsConfig, TlsException};
+
+        let (other, other_hits) = serve(|_| "200 OK".to_string());
+        let (home, _) = serve(move |request| {
+            if request.starts_with(b"GET /away ") {
+                format!("302 Found\r\nlocation: http://{other}/")
+            } else if request.starts_with(b"GET /stay ") {
+                "302 Found\r\nlocation: /".to_string()
+            } else {
+                "200 OK".to_string()
+            }
+        });
+        let client = HttpClient::new(HttpClientConfig {
+            max_retries: 0,
+            origins: vec![format!("http://{home}")],
+            ..HttpClientConfig::default()
+        })
+        .unwrap();
+
+        let refused = client.get(&format!("http://{other}/?token=t")).await;
+        assert!(
+            matches!(&refused, Err(HttpError::Origin(o)) if *o == format!("http://{other}")),
+            "{refused:?}"
+        );
+        let hopped = client
+            .get(&format!("http://{home}/away"))
+            .await
+            .expect_err("a redirect to another origin");
+        let mut chain = Vec::new();
+        let mut link: Option<&dyn std::error::Error> = Some(&hopped);
+        while let Some(error) = link {
+            chain.push(error.to_string());
+            link = error.source();
+        }
+        assert!(
+            chain.contains(&format!(
+                "http://{other} is not one of the client's origins"
+            )),
+            "{chain:?}"
+        );
+        assert_eq!(
+            other_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing reached the other origin"
+        );
+        let stayed = client.get(&format!("http://{home}/stay")).await.unwrap();
+        assert_eq!(stayed.status(), StatusCode::OK);
+
+        let exception = TlsException::new("old-api", "TLS 1.2 only").versions(["tls12"]);
+        let config = |origins: Vec<String>| HttpClientConfig {
+            tls: ClientTlsConfig {
+                exception: Some(exception.clone()),
+                ..ClientTlsConfig::default()
+            },
+            origins,
+            ..HttpClientConfig::default()
+        };
+        for (origins, names) in [
+            (vec![], "tls.exception `old-api` needs `origins`"),
+            (
+                vec!["api.example.com".to_string()],
+                "origins: `api.example.com` is not an http or https URL",
+            ),
+        ] {
+            let built = HttpClient::new(config(origins));
+            assert!(
+                matches!(&built, Err(HttpClientError::Tls(m)) if m.contains(names)),
+                "{:?}",
+                built.err()
+            );
+        }
     }
 
     #[cfg(feature = "metrics")]

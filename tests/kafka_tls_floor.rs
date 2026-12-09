@@ -257,13 +257,13 @@ async fn the_floor_holds_on_each_row() {
             "OPENSSL_CONF is unset",
         ),
         (
-            "tls12 with OPENSSL_CONF unset against TLS 1.2 only",
+            "tls12 with OPENSSL_CONF unset",
             &broker.tls12_only,
             &ca,
             None,
             Some("tls12"),
-            "delivered",
-            "",
+            "load refused",
+            "enables TLS 1.2, but OPENSSL_CONF is unset",
         ),
         (
             "cnsa2 with OPENSSL_CONF empty",
@@ -275,13 +275,13 @@ async fn the_floor_holds_on_each_row() {
             "OPENSSL_CONF is unset",
         ),
         (
-            "tls12 with OPENSSL_CONF empty against TLS 1.2 only",
+            "tls12 with OPENSSL_CONF empty",
             &broker.tls12_only,
             &ca,
             Some(empty),
             Some("tls12"),
-            "delivered",
-            "",
+            "load refused",
+            "enables TLS 1.2, but OPENSSL_CONF is unset",
         ),
         (
             "tls12 under a floor scalo wrote",
@@ -290,7 +290,7 @@ async fn the_floor_holds_on_each_row() {
             written,
             Some("tls12"),
             "load refused",
-            "turn the floor off",
+            "holds every Kafka client in the process to TLS 1.3",
         ),
         (
             "tls12 under an operator's file against TLS 1.2 only",

@@ -48,6 +48,13 @@ pub struct HttpClientConfig {
     /// The URL's host is the name checked, so `server_name` is refused.
     #[serde(default)]
     pub tls: crate::tls::ClientTlsConfig,
+
+    /// The origins the client reaches, as URLs (`https://api.example.com`).
+    /// A request or redirect to any other fails before it connects. Required
+    /// with `tls.exception`, so the exception widens no other host's
+    /// handshake. Empty: any origin.
+    #[serde(default)]
+    pub origins: Vec<String>,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -77,6 +84,7 @@ impl Default for HttpClientConfig {
             retry_non_idempotent: false,
             user_agent: None,
             tls: crate::tls::ClientTlsConfig::default(),
+            origins: Vec::new(),
         }
     }
 }

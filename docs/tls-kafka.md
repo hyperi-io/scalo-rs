@@ -30,19 +30,19 @@ Each Kafka TLS client is admitted on the file and on whether its exception enabl
 
 | `OPENSSL_CONF` | No TLS 1.2 exception | `versions: tls12` |
 | --- | --- | --- |
-| unset, or set but empty | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | loads, and warns that OpenSSL also takes its default TLS 1.3 suites, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` beside `TLS_AES_256_GCM_SHA384` |
-| missing, or a file scalo wrote | loads on the profile's floor, sure to hold when `config::setup` or `set_openssl_conf()` ran first in `main` | fails the load, naming how to turn the floor off |
+| unset, or set but empty | fails the load, naming `OPENSSL_CONF` and `set_openssl_conf` | fails the load, naming the TLS 1.3 suites OpenSSL would add, `TLS_CHACHA20_POLY1305_SHA256` and `TLS_AES_128_GCM_SHA256` |
+| missing, or a file scalo wrote | loads on the profile's floor, sure to hold when `config::setup` or `set_openssl_conf()` ran first in `main` | fails the load, naming an operator's file as the way through |
 | an operator's file, owned by this user or root and closed to others | loads on that file | loads, logged at info, and the file decides |
 | a file scalo can't read, owns and can't write, or another user's | fails the load, naming the path and why | the same |
 
 The gauge `kafka_tls_floor{state}` is 1 on the floor's state, `written`, `operator`, `unset` or `failed`, so a process running with the floor off shows on a dashboard.
 
-With `OPENSSL_CONF` unset, every Kafka TLS client in the process carries a TLS 1.2 exception or fails, so no client gets TLS 1.2 without one. To turn the floor off for a TLS 1.2 broker, set `openssl_conf: ""` in the deployment contract, so the image and the chart set no `OPENSSL_CONF`, set `OPENSSL_CONF` empty in the pod, which reads as unset, or point `extraEnv.OPENSSL_CONF` at an OpenSSL config of your own. Either way the floor is off for every Kafka client in the process.
+A TLS 1.2 broker needs `openssl_conf` or `extraEnv.OPENSSL_CONF` pointed at an OpenSSL config of your own, mounted into the pod. That config sets the TLS 1.3 suites for every Kafka client in the process.
 
 A broker with only TLS 1.2 under the floor fails with `TlsFailure::BrokerNeedsTls13`:
 
 ```text
-the broker has no TLS 1.3, which profile cnsa2 needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF unset or naming an OpenSSL config of your own
+the broker has no TLS 1.3, which profile cnsa2 needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF naming an OpenSSL config of your own
 ```
 
 ## Exceptions on Kafka
@@ -51,7 +51,7 @@ A Kafka connection takes `tls.exception` with the names, presets and load errors
 
 | Axis | On Kafka |
 | --- | --- |
-| `versions` | `tls12`, only where no floor file of scalo's is in force |
+| `versions` | `tls12`, only under an operator's file at `OPENSSL_CONF` |
 | `ciphers` | TLS 1.2 suites by IANA name, as on rustls (`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`), which scalo maps to OpenSSL's names. They replace the two default suites. A TLS 1.3 suite fails the load, because only the floor file sets those |
 | `groups` | appended to `ssl.curves.list` |
 | `signatures` | appended to `ssl.sigalgs.list`, `public_pki` included |
@@ -91,7 +91,7 @@ MSK and Confluent Cloud don't name their groups. A broker on X25519 or P-256 alo
 
 An MSK cluster moves one policy at a time, so a default cluster goes to `MSK-TLSv1.3-2026` before `MSK-TLSv1.3-Only-2026`.
 
-A cluster that stays TLS 1.2 only is the fallback, not the setup: `versions: tls12` beside `public_pki`, with the floor off as above. That takes TLS 1.2 and OpenSSL's default TLS 1.3 suites for every Kafka client in the process.
+A cluster that stays TLS 1.2 only is the fallback, not the setup: `versions: tls12` beside `public_pki`, under an operator's OpenSSL config as above. That config holds every Kafka client in the process.
 
 1. <https://docs.aws.amazon.com/msk/latest/developerguide/msk-tls-security-policies.html>
 2. <https://docs.aws.amazon.com/msk/latest/developerguide/msk-encryption.html>
@@ -113,7 +113,7 @@ let properties = librdkafka_tls_settings(profile, None)?; // ssl.cipher.suites, 
 let floor = write_openssl_floor(profile, None)?; // set OPENSSL_CONF to this in the child
 ```
 
-Pass the connection's `tls.exception` in place of `None` for its widened lists. An exception that enables TLS 1.2 runs the child with no floor file, `OPENSSL_CONF` unset or empty. The file is byte for byte the floor file they write. With a path, `write_openssl_floor` rewrites that path in one rename, and leaves alone a file scalo didn't write or can't read. With `None` it creates a new file in the temp directory and never writes through one that exists. scalo removes neither, so the app removes the file once the child exits.
+Pass the connection's `tls.exception` in place of `None` for its widened lists. An exception that enables TLS 1.2 runs the child on an OpenSSL config of your own in place of the floor file. The file is byte for byte the floor file they write. With a path, `write_openssl_floor` rewrites that path in one rename, and leaves alone a file scalo didn't write or can't read. With `None` it creates a new file in the temp directory and never writes through one that exists. scalo removes neither, so the app removes the file once the child exits.
 
 A tool that configures OpenSSL for another program, such as the librdkafka settings of a Vector sink, maps a profile name through `CryptoProfile::openssl_lists()` rather than copying the lists. It is in `scalo::crypto`, re-exported at `scalo::tls`, and needs no `tls` feature:
 
