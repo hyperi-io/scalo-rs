@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.75](https://github.com/hyperi-io/scalo-rs/compare/v2.14.74...v2.14.75) (2026-12-09)
+
+### Bug Fixes
+
+* scope TLS exceptions to their origins, update dependencies ([6c44c9a](https://github.com/hyperi-io/scalo-rs/commit/6c44c9aaf6a41e16fdc988d407fb702b31aaff74))
+
 ## [2.14.74](https://github.com/hyperi-io/scalo-rs/compare/v2.14.73...v2.14.74) (2026-12-08)
 
 ### Bug Fixes
