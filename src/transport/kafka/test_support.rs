@@ -141,13 +141,17 @@ pub fn kafka_spec(host_port: Option<u16>) -> ServiceSpec {
 
 /// The broker advertises the published port, which only exists once the
 /// container runs, so the entrypoint waits for this script.
+///
+/// The script lands by rename: the entrypoint runs it as soon as it exists,
+/// and a half-written one exits the container under this exec.
 fn write_kafka_start_script(container: &SharedContainer) {
     let host = &container.host;
     let port = container.port(KAFKA_PORT);
     let script = format!(
         "printf '#!/usr/bin/env bash\\nexport \
          KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://{host}:{port},BROKER://localhost:9093\\n\
-         /etc/kafka/docker/run\\n' > {KAFKA_START_SCRIPT}"
+         /etc/kafka/docker/run\\n' > {KAFKA_START_SCRIPT}.part && \
+         mv {KAFKA_START_SCRIPT}.part {KAFKA_START_SCRIPT}"
     );
     let _ = container.exec(&["sh", "-c", &script]);
 }
