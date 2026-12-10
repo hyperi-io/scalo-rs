@@ -247,12 +247,28 @@ impl SharedContainer {
         let mut command = vec!["exec", self.name.as_str()];
         command.extend_from_slice(argv);
         let out = docker(&command);
-        assert!(
-            out.status.success(),
-            "{argv:?} in {}: {}",
-            self.name,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        if !out.status.success() {
+            // An exec cut short by the container stopping prints nothing, so
+            // the container's own state says why.
+            let state = docker(&[
+                "inspect",
+                "--format",
+                "{{.State.Status}} exit {{.State.ExitCode}} oom {{.State.OOMKilled}} {{.State.Error}}",
+                &self.name,
+            ]);
+            let logs = docker(&["logs", "--tail", "20", &self.name]);
+            panic!(
+                "{argv:?} in {} ended {}: stderr {:?}, stdout {:?}; container {} {}; last log lines:\n{}{}",
+                self.name,
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&state.stdout).trim(),
+                String::from_utf8_lossy(&state.stderr).trim(),
+                String::from_utf8_lossy(&logs.stdout),
+                String::from_utf8_lossy(&logs.stderr),
+            );
+        }
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 }
