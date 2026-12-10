@@ -67,13 +67,14 @@ jobs:
   # A change to behaviour scalo-py mirrors moves its shared corpus, or says why not.
   parity-corpus:
     if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.GH_RUNNER_DEFAULT || 'ubuntu-26.04' }}
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
       - run: python3 -I scripts/parity_corpus_check.py
 
@@ -82,7 +83,7 @@ jobs:
   notify-scalo-py:
     needs: ci
     if: needs.ci.outputs.will-release == 'true'
-    runs-on: ${{ vars.GH_RUNNER_DEFAULT || 'ubuntu-26.04' }}
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
     permissions: {}
     steps:
       - name: App token for scalo-py
