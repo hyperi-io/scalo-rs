@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.78](https://github.com/hyperi-io/scalo-rs/compare/v2.14.77...v2.14.78) (2026-12-10)
+
+### Bug Fixes
+
+* **kafka:** self-test the OpenSSL config librdkafka runs on ([9740705](https://github.com/hyperi-io/scalo-rs/commit/974070520230c66e913f9af0341bebd4b0ff47f6))
+
 ## [2.14.77](https://github.com/hyperi-io/scalo-rs/compare/v2.14.76...v2.14.77) (2026-12-09)
 
 ### Bug Fixes
