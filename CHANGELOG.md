@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.79](https://github.com/hyperi-io/scalo-rs/compare/v2.14.78...v2.14.79) (2026-12-10)
+
+### Bug Fixes
+
+* **ci:** pick runners by repo visibility ([dc07068](https://github.com/hyperi-io/scalo-rs/commit/dc07068c9a1141dd32aa5a2a10adb931dd02d654))
+* **deps:** update Rust crate windows to >=0.101.0, <0.102 ([965bb2c](https://github.com/hyperi-io/scalo-rs/commit/965bb2ce5c24f0cb9ecd0c96595916bab763be2e))
+* **test:** rename the Kafka start script into place ([fd0f442](https://github.com/hyperi-io/scalo-rs/commit/fd0f44247422c344fdd4455b3fae1c64c54141c6))
+
 ## [2.14.78](https://github.com/hyperi-io/scalo-rs/compare/v2.14.77...v2.14.78) (2026-12-10)
 
 ### Bug Fixes
