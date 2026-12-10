@@ -454,7 +454,7 @@ windows-registry = { version = ">=0.101.0, <0.102", optional = true }
 # The process working set for the memory guard, and the machine WinHTTP proxy for
 # `proxy: system`. Held to the 0.62 line sysinfo builds with these features, so
 # `memory` compiles one copy.
-windows = { version = ">=0.62.2, <0.63", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"], optional = true }
+windows = { version = ">=0.101.0, <0.102", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"], optional = true }
 
 [build-dependencies]
 tonic-prost-build = { version = ">=0.14.9, <0.15", optional = true }
