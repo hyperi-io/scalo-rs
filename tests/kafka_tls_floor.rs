@@ -18,7 +18,9 @@
 //!   enables TLS 1.2. Then it reaches the TLS 1.2-only listener: the floor,
 //!   and nothing else, refused row one.
 //! - A TLS 1.2 exception under a floor scalo wrote fails to load, and under
-//!   an operator's file reaches the TLS 1.2-only listener.
+//!   an operator's file that lets TLS 1.2 through reaches the TLS 1.2-only
+//!   listener. A client with no exception fails to load under that file, and
+//!   every client under a file leaving OpenSSL's default TLS 1.3 suites.
 //! - `config::setup` writes the floor file before any Kafka client.
 //! - A `public_pki` exception reaches a TLS 1.3 listener on an RSA-2048 chain
 //!   with AES-128 and AES-256 suites, which the profile alone is refused.
@@ -194,14 +196,18 @@ async fn create_topic(broker: &str, ca: &str) {
         .expect("create the topic");
 }
 
-/// An operator's OpenSSL config in `dir`, which only this user may change,
-/// whatever the umask.
-fn operator_file(dir: &std::path::Path) -> std::path::PathBuf {
+/// An operator's OpenSSL config `name` in `dir`, which only this user may
+/// change whatever the umask, setting `tls` as the system default.
+fn operator_file(dir: &std::path::Path, name: &str, tls: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .expect("the temp dir's mode");
-    let operator = dir.join("operator.cnf");
-    std::fs::write(&operator, "# the operator's OpenSSL config\n").expect("the operator's file");
+    let operator = dir.join(name);
+    let text = format!(
+        "openssl_conf = site\n[site]\nssl_conf = site_ssl\n[site_ssl]\n\
+         system_default = site_tls\n[site_tls]\n{tls}"
+    );
+    std::fs::write(&operator, text).expect("the operator's file");
     std::fs::set_permissions(&operator, std::fs::Permissions::from_mode(0o600))
         .expect("the operator's file mode");
     operator
@@ -225,10 +231,16 @@ async fn the_floor_holds_on_each_row() {
     let dir = tempfile::tempdir().expect("temp dir");
     let floor = dir.path().join("openssl.cnf");
     let written = Some(floor.as_path());
-    let operator = operator_file(dir.path());
+    // TLS 1.2 beside the profile's one TLS 1.3 suite, and OpenSSL's default suites.
+    let operator = operator_file(
+        dir.path(),
+        "tls12.cnf",
+        "MinProtocol = TLSv1.2\nCiphersuites = TLS_AES_256_GCM_SHA384\n",
+    );
+    let defaults = operator_file(dir.path(), "defaults.cnf", "MinProtocol = TLSv1.3\n");
     // A pod can override an image's OPENSSL_CONF but not remove it.
     let empty = std::path::Path::new("");
-    let rows: [Row<'_>; 10] = [
+    let rows: [Row<'_>; 12] = [
         (
             "cnsa2 against TLS 1.2 only",
             &broker.tls12_only,
@@ -302,6 +314,24 @@ async fn the_floor_holds_on_each_row() {
             "",
         ),
         (
+            "cnsa2 under an operator's file that lets TLS 1.2 through",
+            &broker.tls13_only,
+            &ca,
+            Some(operator.as_path()),
+            None,
+            "load refused",
+            "librdkafka's OpenSSL offers TLS 1.2",
+        ),
+        (
+            "tls12 under an operator's file with OpenSSL's default TLS 1.3 suites",
+            &broker.tls12_only,
+            &ca,
+            Some(defaults.as_path()),
+            Some("tls12"),
+            "load refused",
+            "offers TLS 1.3 suites TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256",
+        ),
+        (
             "cnsa2 and public_pki against an RSA chain on TLS 1.3",
             &broker.rsa_tls13,
             &rsa_ca,
@@ -320,9 +350,14 @@ async fn the_floor_holds_on_each_row() {
             "",
         ),
     ];
+    each_row_holds(&rows, &floor);
+}
+
+/// Probe each row with no floor file left from the row before.
+fn each_row_holds(rows: &[Row<'_>], floor: &std::path::Path) {
     let mut failures = Vec::new();
-    for (row, listener, ca, openssl_conf, exception, starts, names) in rows {
-        let _ = std::fs::remove_file(&floor);
+    for &(row, listener, ca, openssl_conf, exception, starts, names) in rows {
+        let _ = std::fs::remove_file(floor);
         let outcome = probe(&Probe {
             broker: listener,
             ca,

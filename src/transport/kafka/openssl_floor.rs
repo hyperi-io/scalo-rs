@@ -27,11 +27,18 @@
 //! is scalo's and can't be written, or is neither scalo's nor an operator's,
 //! when `OPENSSL_CONF` is unset and its exception doesn't enable TLS 1.2, and
 //! when its exception enables TLS 1.2 under a floor scalo wrote.
+//!
+//! Under a file, scalo's or an operator's, the process's first Kafka TLS
+//! client reads what librdkafka's OpenSSL offers a loopback listener (see
+//! `floor_probe`). A TLS 1.3 suite outside the profile refuses every client,
+//! TLS 1.2 refuses a client with no exception enabling it, and no ClientHello
+//! read refuses every client.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
+use super::floor_probe::{Offered, probe};
 #[cfg(test)]
 use super::types::tls_settings::FIRST_LINE;
 use super::types::tls_settings::{
@@ -73,6 +80,9 @@ static FLOOR: OnceLock<Held> = OnceLock::new();
 /// The profile of the process's first Kafka TLS client, which names a
 /// version mismatch.
 static PROFILE: OnceLock<CryptoProfile> = OnceLock::new();
+
+/// What librdkafka's OpenSSL offered the probe, or why it read nothing.
+static OFFERED: OnceLock<Result<Offered, String>> = OnceLock::new();
 
 /// OpenSSL's TLS 1.3 suites when no config sets them.
 const OPENSSL_TLS13_DEFAULT: &str =
@@ -137,14 +147,33 @@ fn at_start(held: &Held) -> Result<(), String> {
 ///
 /// `TransportError::Config` when the file `OPENSSL_CONF` names can't be read,
 /// is scalo's and can't be written, or is another user's, for every client in
-/// the process. Also for any client while `OPENSSL_CONF` is unset, and one
-/// with a TLS 1.2 exception under a floor scalo wrote.
+/// the process. Also for any client while `OPENSSL_CONF` is unset, one with a
+/// TLS 1.2 exception under a floor scalo wrote, and as [`held_by`] refuses.
 pub(super) fn apply(profile: CryptoProfile, tls12: Option<&str>) -> TransportResult<()> {
     let held = held();
     let _ = PROFILE.set(profile);
     // Again on each client, since a gauge set before the recorder existed is lost.
     publish(held);
-    admit(held, profile, tls12)
+    admit(held, profile, tls12)?;
+    let offered = crate::off_worker::off_worker(|| OFFERED.get_or_init(|| offered(profile)));
+    held_by(
+        held,
+        offered.as_ref().map_err(String::as_str),
+        profile,
+        tls12,
+    )
+}
+
+/// What librdkafka's OpenSSL offers a client on `profile`'s own lists, logged
+/// once.
+fn offered(profile: CryptoProfile) -> Result<Offered, String> {
+    let offered = KafkaLists::resolve(profile, None).and_then(|lists| probe(&lists))?;
+    tracing::info!(
+        tls12 = offered.tls12,
+        tls13 = %offered.tls13.join(":"),
+        "kafka: librdkafka's OpenSSL offers these TLS versions and TLS 1.3 suites"
+    );
+    Ok(offered)
 }
 
 /// The floor for `OPENSSL_CONF` naming `conf`, writing the file when it is
@@ -277,16 +306,85 @@ fn admit(held: &Held, profile: CryptoProfile, tls12: Option<&str>) -> TransportR
              wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point \
              OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
         ))),
-        (Held::Operator(path), Some(exception)) => {
+        (Held::Operator(_), _) | (Held::Written, None) => Ok(()),
+    }
+}
+
+/// Admit a Kafka TLS client on `profile`, whose exception `tls12` enables
+/// TLS 1.2, on what librdkafka's OpenSSL `offered` under `held`, a floor
+/// [`admit`] took.
+///
+/// # Errors
+///
+/// `TransportError::Config` when the probe read no ClientHello, when OpenSSL
+/// offers a TLS 1.3 suite outside the profile, and when it offers TLS 1.2 to
+/// a client with no TLS 1.2 exception.
+fn held_by(
+    held: &Held,
+    offered: Result<&Offered, &str>,
+    profile: CryptoProfile,
+    tls12: Option<&str>,
+) -> TransportResult<()> {
+    let offered = offered.map_err(|why| {
+        TransportError::Config(format!(
+            "kafka: the TLS floor self-test read no ClientHello from librdkafka on loopback \
+             ({why}), so profile {profile}'s floor can't be shown to hold"
+        ))
+    })?;
+    let fix = |setting: &str| match held {
+        Held::Operator(path) => {
+            format!("set {setting} in the OpenSSL config at {}", path.display())
+        }
+        _ => "OpenSSL started before scalo wrote the floor file at OPENSSL_CONF: build Kafka \
+              clients after config::setup, or call scalo::transport::kafka::set_openssl_conf \
+              first thing in main"
+            .to_string(),
+    };
+    let allowed = profile.openssl_lists().tls13_ciphersuites;
+    let outside: Vec<&str> = offered
+        .tls13
+        .iter()
+        .map(String::as_str)
+        .filter(|suite| !allowed.split(':').any(|ok| ok == *suite))
+        .collect();
+    if !outside.is_empty() {
+        return Err(TransportError::Config(format!(
+            "kafka: librdkafka's OpenSSL offers TLS 1.3 suites {}, where profile {profile} allows \
+             {allowed}: {}",
+            outside.join(":"),
+            fix(&format!("Ciphersuites = {allowed}"))
+        )));
+    }
+    match (offered.tls12, tls12) {
+        (true, None) => {
+            let or = if matches!(held, Held::Operator(_)) {
+                ", or give the client tls.exception `versions: tls12`"
+            } else {
+                ""
+            };
+            Err(TransportError::Config(format!(
+                "kafka: librdkafka's OpenSSL offers TLS 1.2, which profile {profile} takes only \
+                 with a tls.exception enabling it: {}{or}",
+                fix("MinProtocol = TLSv1.3")
+            )))
+        }
+        (true, Some(exception)) => {
             tracing::info!(
-                path = %path.display(),
                 exception,
-                "kafka: a TLS exception enables TLS 1.2, which the operator's OpenSSL config \
-                 at OPENSSL_CONF allows or refuses"
+                "kafka: a TLS exception enables TLS 1.2, which the operator's OpenSSL config at \
+                 OPENSSL_CONF allows"
             );
             Ok(())
         }
-        (Held::Written | Held::Operator(_), None) => Ok(()),
+        (false, Some(exception)) => {
+            tracing::warn!(
+                exception,
+                "kafka: a TLS exception enables TLS 1.2, which the operator's OpenSSL config at \
+                 OPENSSL_CONF refuses, so a broker with no TLS 1.3 fails the handshake"
+            );
+            Ok(())
+        }
+        (false, None) => Ok(()),
     }
 }
 
@@ -653,6 +751,58 @@ mod tests {
         json!(rows)
     }
 
+    /// Whether a `cnsa2` client with and without a TLS 1.2 exception is
+    /// admitted on what librdkafka's OpenSSL offers the probe under each floor
+    /// it runs on, and the refusal, as the shared fixture writes them. A null
+    /// offer is a probe that read no ClientHello.
+    #[cfg(feature = "tls")]
+    fn kafka_probe_admission() -> serde_json::Value {
+        use serde_json::json;
+
+        let floors = [
+            ("written", Held::Written),
+            ("operator", Held::Operator(PathBuf::from("<path>"))),
+        ];
+        let offer = |tls12: bool, tls13: &[&str]| {
+            Some(Offered {
+                tls12,
+                tls13: tls13.iter().map(ToString::to_string).collect(),
+            })
+        };
+        let offers = [
+            offer(false, &["TLS_AES_256_GCM_SHA384"]),
+            offer(true, &["TLS_AES_256_GCM_SHA384"]),
+            offer(
+                false,
+                &[
+                    "TLS_AES_256_GCM_SHA384",
+                    "TLS_CHACHA20_POLY1305_SHA256",
+                    "TLS_AES_128_GCM_SHA256",
+                ],
+            ),
+            None,
+        ];
+        let mut rows = Vec::new();
+        for (floor, held) in &floors {
+            for offered in &offers {
+                for tls12 in [None, Some("<exception>")] {
+                    let read = offered.as_ref().ok_or("<why>");
+                    let refusal = super::super::client_gate::config_refusal(
+                        admit(held, CryptoProfile::Cnsa2, tls12)
+                            .and_then(|()| held_by(held, read, CryptoProfile::Cnsa2, tls12)),
+                    );
+                    rows.push(json!({
+                        "floor": floor,
+                        "offered": offered.as_ref().map(|o| json!({ "tls12": o.tls12, "tls13": o.tls13 })),
+                        "tls12": tls12.is_some(),
+                        "refusal": refusal,
+                    }));
+                }
+            }
+        }
+        json!(rows)
+    }
+
     /// Each profile's lists, OpenSSL lists, Kafka lists and floor file, the
     /// Kafka lists an exception gives, the rules for profile names and the
     /// exception's shape, built from the code here and in `scalo::tls`, match
@@ -686,18 +836,20 @@ mod tests {
             "cases": cases,
             "kafka_exceptions": kafka_exception_cases(),
             "kafka_floor_admission": kafka_floor_admission(),
+            "kafka_probe_admission": kafka_probe_admission(),
         });
         assert!(
             [
                 "rules",
                 "cases",
                 "kafka_exceptions",
-                "kafka_floor_admission"
+                "kafka_floor_admission",
+                "kafka_probe_admission"
             ]
             .iter()
             .all(|key| fixture[key] == generated[key]),
-            "the fixture's rules, cases, kafka_exceptions and kafka_floor_admission differ from \
-             the code's:\n{}",
+            "the fixture's rules, cases, kafka_exceptions, kafka_floor_admission and \
+             kafka_probe_admission differ from the code's:\n{}",
             serde_json::to_string_pretty(&generated).unwrap()
         );
         let exception = &fixture["exception"];
@@ -1083,9 +1235,8 @@ mod tests {
     }
 
     /// Each floor admits or refuses a client by whether its exception enables
-    /// TLS 1.2: unset refuses both, a file scalo wrote refuses the TLS 1.2
-    /// one, and an operator's file takes either, logging the TLS 1.2 one at
-    /// info.
+    /// TLS 1.2, logging nothing: unset refuses both, a file scalo wrote
+    /// refuses the TLS 1.2 one, and an operator's file takes either.
     #[test]
     fn each_floor_admits_a_client_by_its_tls12_exception() {
         let operator = || Held::Operator(PathBuf::from("/etc/ssl/site.cnf"));
@@ -1106,43 +1257,27 @@ mod tests {
                                wrote at OPENSSL_CONF holds every Kafka client in the process to \
                                TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, \
                                which scalo leaves alone";
-        let operator_info = "kafka: a TLS exception enables TLS 1.2, which the operator's \
-                             OpenSSL config at OPENSSL_CONF allows or refuses";
         // (case, floor, the client's TLS 1.2 exception, what the refusal
-        // names or None when admitted, what it logs or "" for nothing)
-        let cases: [(&str, Held, Option<&str>, Option<&str>, &str); 6] = [
-            (
-                "unset, no TLS 1.2",
-                Held::Unset,
-                None,
-                Some(unset_refused),
-                "",
-            ),
+        // names or None when admitted)
+        let cases: [(&str, Held, Option<&str>, Option<&str>); 6] = [
+            ("unset, no TLS 1.2", Held::Unset, None, Some(unset_refused)),
             (
                 "unset, TLS 1.2",
                 Held::Unset,
                 Some("old"),
                 Some(unset_tls12_refused),
-                "",
             ),
-            ("written, no TLS 1.2", Held::Written, None, None, ""),
+            ("written, no TLS 1.2", Held::Written, None, None),
             (
                 "written, TLS 1.2",
                 Held::Written,
                 Some("old"),
                 Some(written_refused),
-                "",
             ),
-            ("operator's, no TLS 1.2", operator(), None, None, ""),
-            (
-                "operator's, TLS 1.2",
-                operator(),
-                Some("old"),
-                None,
-                operator_info,
-            ),
+            ("operator's, no TLS 1.2", operator(), None, None),
+            ("operator's, TLS 1.2", operator(), Some("old"), None),
         ];
-        for (case, held, tls12, want, logs) in cases {
+        for (case, held, tls12, want) in cases {
             let (admitted, text) = logged(|| admit(&held, CryptoProfile::Cnsa2, tls12));
             match (super::super::client_gate::config_refusal(admitted), want) {
                 (None, None) => {}
@@ -1150,13 +1285,117 @@ mod tests {
                 (got, want) => panic!("{case}: wanted {want:?}, got {got:?}"),
             }
             if let Some(text) = text {
-                if logs.is_empty() {
-                    assert!(text.is_empty(), "{case} logged: {text}");
-                } else {
-                    assert_eq!(text.matches(logs).count(), 1, "{case}: {text}");
-                }
+                assert!(text.is_empty(), "{case} logged: {text}");
             }
         }
+    }
+
+    /// A TLS 1.2 exception under an operator's file logs whether the file
+    /// lets TLS 1.2 through: info when it does, warn when it doesn't.
+    #[test]
+    fn a_tls12_exception_logs_what_the_operators_file_offers() {
+        let held = Held::Operator(PathBuf::from("/etc/ssl/site.cnf"));
+        // (OpenSSL offers TLS 1.2, the level and what the log names)
+        let cases = [(true, "INFO", "allows"), (false, "WARN", "refuses")];
+        for (tls12, level, names) in cases {
+            let offered = Offered {
+                tls12,
+                tls13: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+            };
+            let (admitted, text) =
+                logged(|| held_by(&held, Ok(&offered), CryptoProfile::Cnsa2, Some("old")));
+            assert!(admitted.is_ok(), "{level}: {admitted:?}");
+            if let Some(text) = text {
+                assert!(
+                    text.contains(level)
+                        && text.contains(&format!("OPENSSL_CONF {names}"))
+                        && text.contains("exception=\"old\""),
+                    "{level}: {text}"
+                );
+            }
+        }
+    }
+
+    /// An OpenSSL config at `OPENSSL_CONF` in a directory only this user can
+    /// change, and the private directory holding it.
+    #[cfg(unix)]
+    fn operator_file(tls: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_dir();
+        let path = dir.path().join("site.cnf");
+        let text = format!(
+            "openssl_conf = site\n[site]\nssl_conf = site_ssl\n[site_ssl]\n\
+             system_default = site_tls\n[site_tls]\n{tls}"
+        );
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (dir, path)
+    }
+
+    // The tests below start librdkafka's OpenSSL on the config they name, which
+    // OpenSSL reads once a process, so each needs a process of its own, as
+    // nextest gives every test.
+
+    /// librdkafka's OpenSSL offers TLS 1.3 alone and the profile's suite
+    /// under the floor scalo writes, so a client on the profile is admitted.
+    #[test]
+    fn the_probe_reads_scalos_floor_from_librdkafka() {
+        let dir = tempfile::tempdir().unwrap();
+        temp_env::with_var("OPENSSL_CONF", Some(dir.path().join("openssl.cnf")), || {
+            apply(CryptoProfile::Cnsa2, None).unwrap();
+            assert_eq!(FLOOR.get(), Some(&Held::Written));
+            assert_eq!(
+                OFFERED.get(),
+                Some(&Ok(Offered {
+                    tls12: false,
+                    tls13: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                }))
+            );
+        });
+    }
+
+    /// An operator's file that lets TLS 1.2 through admits only a client
+    /// with a TLS 1.2 exception.
+    #[cfg(unix)]
+    #[test]
+    fn an_operator_file_offering_tls12_admits_only_a_tls12_client() {
+        let (_dir, path) =
+            operator_file("MinProtocol = TLSv1.2\nCiphersuites = TLS_AES_256_GCM_SHA384\n");
+        temp_env::with_var("OPENSSL_CONF", Some(&path), || {
+            let refused =
+                super::super::client_gate::config_refusal(apply(CryptoProfile::Cnsa2, None))
+                    .unwrap();
+            assert!(
+                refused.starts_with("kafka: librdkafka's OpenSSL offers TLS 1.2,")
+                    && refused.contains(&*path.to_string_lossy()),
+                "{refused}"
+            );
+            apply(CryptoProfile::Cnsa2, Some("old")).unwrap();
+        });
+    }
+
+    /// An operator's file that leaves OpenSSL's default TLS 1.3 suites refuses
+    /// every client, naming the two the profile lacks.
+    #[cfg(unix)]
+    #[test]
+    fn an_operator_file_offering_weaker_tls13_suites_refuses_every_client() {
+        let (_dir, path) = operator_file("MinProtocol = TLSv1.3\n");
+        temp_env::with_var("OPENSSL_CONF", Some(&path), || {
+            for tls12 in [None, Some("old")] {
+                let refused =
+                    super::super::client_gate::config_refusal(apply(CryptoProfile::Cnsa2, tls12))
+                        .unwrap();
+                assert!(
+                    refused.starts_with(
+                        "kafka: librdkafka's OpenSSL offers TLS 1.3 suites \
+                         TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where profile \
+                         cnsa2 allows TLS_AES_256_GCM_SHA384"
+                    ),
+                    "{tls12:?}: {refused}"
+                );
+            }
+        });
     }
 
     /// The floor's state labels `kafka_tls_floor` with one of four values.

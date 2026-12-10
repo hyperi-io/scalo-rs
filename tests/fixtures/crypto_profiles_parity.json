@@ -1,5 +1,5 @@
 {
-  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file. kafka_floor_admission holds whether each OPENSSL_CONF floor (unset or empty, a file scalo wrote, an operator's file, a file scalo can't use) admits a cnsa2 client with and without a TLS 1.2 exception, and the refusal, null when admitted. A TLS 1.2 exception loads only under an operator's file. http_origins holds the origins an HTTP client with a TLS exception reaches: an origin is scheme://host[:port], the host in lower case and the scheme's default port left out. A request or redirect to an origin outside the configured list fails with refused, and a configured entry that isn't an http or https URL fails the load with invalid. The host is IDNA-encoded to punycode, an IPv6 host keeps its brackets, a trailing dot stays part of the host, the scheme is lower-cased and an empty port reads as the default. catalogue holds the entries an exception names in extends: mozilla-modern and mozilla-intermediate from the TLSRef 6.0 guidelines file (tlsref), mapped through tlsref_versions and tlsref_groups, ciphers being ciphersuites then ciphers.iana, and signatures tlsref_ecdsa per certificate curve when certificate_types has ecdsa, then tlsref_rsa when it has rsa. iana-recommended takes every row whose Recommended column is Y in the stored IANA registries, with the versions the entry writes. cases hold each entry's items by IANA name before a TLS stack drops the ones it lacks.",
+  "description": "Each TLS profile scalo has and the TLS exception that widens one. rules hold the default profile, every profile name, the retired names and their load error, the load errors for an unknown name, for fips and for a client-only profile on a server or Kafka connection, and that tls.profiles.<name>.allow_tls12: true fails the load. exception holds the axes, the name rule (the names reserved in any case included), and the presets: each is a name on one axis, the versions it adds by code point, and a rule over IANA registry names (an item matches when its IANA name is one of prefixes followed by one of suffixes, case ignored and - matching _), with in and out vectors the rule must and must not match. only_if_none_named means the rule's items are added only when the exception names none of that axis's items for the preset's versions. The presets are the hand-written input both libraries read. cases hold each profile's lists by IANA name (versions by rustls name), whether it takes an exception, whether it is client-only, CryptoProfile::openssl_lists in OpenSSL 3.5's names, the lists Kafka sets, and the OPENSSL_CONF floor file byte for byte, both null on a client-only profile, which Kafka rejects. public-web's signatures are cnsa2's, then what the public_pki preset adds to them. A Kafka exception appends its groups and signatures to the Kafka lists, and its TLS 1.2 suites replace ssl.cipher.suites: the preset's two ECDHE AES-256-GCM suites for tls12 alone, or the ones it names. A TLS 1.3 suite fails the load. kafka_exceptions holds those cases on cnsa2. An exception never changes the floor file. kafka_floor_admission holds whether each OPENSSL_CONF floor (unset or empty, a file scalo wrote, an operator's file, a file scalo can't use) admits a cnsa2 client with and without a TLS 1.2 exception, and the refusal, null when admitted. A TLS 1.2 exception loads only under an operator's file. kafka_probe_admission holds whether a cnsa2 client with and without a TLS 1.2 exception is admitted under a file scalo wrote and an operator's file on what librdkafka's OpenSSL offered the self-test: offered.tls12 when its ClientHello lists TLS 1.2 or below, offered.tls13 its TLS 1.3 suites by IANA name, and a null offer when no ClientHello was read. A TLS 1.3 suite outside the profile refuses every client, TLS 1.2 refuses a client with no TLS 1.2 exception, and no ClientHello refuses every client. http_origins holds the origins an HTTP client with a TLS exception reaches: an origin is scheme://host[:port], the host in lower case and the scheme's default port left out. A request or redirect to an origin outside the configured list fails with refused, and a configured entry that isn't an http or https URL fails the load with invalid. The host is IDNA-encoded to punycode, an IPv6 host keeps its brackets, a trailing dot stays part of the host, the scheme is lower-cased and an empty port reads as the default. catalogue holds the entries an exception names in extends: mozilla-modern and mozilla-intermediate from the TLSRef 6.0 guidelines file (tlsref), mapped through tlsref_versions and tlsref_groups, ciphers being ciphersuites then ciphers.iana, and signatures tlsref_ecdsa per certificate curve when certificate_types has ecdsa, then tlsref_rsa when it has rsa. iana-recommended takes every row whose Recommended column is Y in the stored IANA registries, with the versions the entry writes. cases hold each entry's items by IANA name before a TLS stack drops the ones it lacks.",
   "rules": {
     "default": "cnsa2",
     "profiles": [
@@ -336,6 +336,172 @@
       "floor": "failed",
       "tls12": true,
       "refusal": "kafka: OPENSSL_CONF names a TLS floor file scalo can't use (<why>), so librdkafka's OpenSSL would run without profile cnsa2's floor: point OPENSSL_CONF at a path scalo can write, or at an OpenSSL config of your own"
+    }
+  ],
+  "kafka_probe_admission": [
+    {
+      "floor": "written",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": false,
+      "refusal": null
+    },
+    {
+      "floor": "written",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": true,
+      "refusal": "kafka: tls.exception `<exception>` enables TLS 1.2, but the floor file scalo wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
+    },
+    {
+      "floor": "written",
+      "offered": {
+        "tls12": true,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": false,
+      "refusal": "kafka: librdkafka's OpenSSL offers TLS 1.2, which profile cnsa2 takes only with a tls.exception enabling it: OpenSSL started before scalo wrote the floor file at OPENSSL_CONF: build Kafka clients after config::setup, or call scalo::transport::kafka::set_openssl_conf first thing in main"
+    },
+    {
+      "floor": "written",
+      "offered": {
+        "tls12": true,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": true,
+      "refusal": "kafka: tls.exception `<exception>` enables TLS 1.2, but the floor file scalo wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
+    },
+    {
+      "floor": "written",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256",
+          "TLS_AES_128_GCM_SHA256"
+        ]
+      },
+      "tls12": false,
+      "refusal": "kafka: librdkafka's OpenSSL offers TLS 1.3 suites TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where profile cnsa2 allows TLS_AES_256_GCM_SHA384: OpenSSL started before scalo wrote the floor file at OPENSSL_CONF: build Kafka clients after config::setup, or call scalo::transport::kafka::set_openssl_conf first thing in main"
+    },
+    {
+      "floor": "written",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256",
+          "TLS_AES_128_GCM_SHA256"
+        ]
+      },
+      "tls12": true,
+      "refusal": "kafka: tls.exception `<exception>` enables TLS 1.2, but the floor file scalo wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
+    },
+    {
+      "floor": "written",
+      "offered": null,
+      "tls12": false,
+      "refusal": "kafka: the TLS floor self-test read no ClientHello from librdkafka on loopback (<why>), so profile cnsa2's floor can't be shown to hold"
+    },
+    {
+      "floor": "written",
+      "offered": null,
+      "tls12": true,
+      "refusal": "kafka: tls.exception `<exception>` enables TLS 1.2, but the floor file scalo wrote at OPENSSL_CONF holds every Kafka client in the process to TLS 1.3: point OPENSSL_CONF at an OpenSSL config of your own, which scalo leaves alone"
+    },
+    {
+      "floor": "operator",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": false,
+      "refusal": null
+    },
+    {
+      "floor": "operator",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": true,
+      "refusal": null
+    },
+    {
+      "floor": "operator",
+      "offered": {
+        "tls12": true,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": false,
+      "refusal": "kafka: librdkafka's OpenSSL offers TLS 1.2, which profile cnsa2 takes only with a tls.exception enabling it: set MinProtocol = TLSv1.3 in the OpenSSL config at <path>, or give the client tls.exception `versions: tls12`"
+    },
+    {
+      "floor": "operator",
+      "offered": {
+        "tls12": true,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384"
+        ]
+      },
+      "tls12": true,
+      "refusal": null
+    },
+    {
+      "floor": "operator",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256",
+          "TLS_AES_128_GCM_SHA256"
+        ]
+      },
+      "tls12": false,
+      "refusal": "kafka: librdkafka's OpenSSL offers TLS 1.3 suites TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where profile cnsa2 allows TLS_AES_256_GCM_SHA384: set Ciphersuites = TLS_AES_256_GCM_SHA384 in the OpenSSL config at <path>"
+    },
+    {
+      "floor": "operator",
+      "offered": {
+        "tls12": false,
+        "tls13": [
+          "TLS_AES_256_GCM_SHA384",
+          "TLS_CHACHA20_POLY1305_SHA256",
+          "TLS_AES_128_GCM_SHA256"
+        ]
+      },
+      "tls12": true,
+      "refusal": "kafka: librdkafka's OpenSSL offers TLS 1.3 suites TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256, where profile cnsa2 allows TLS_AES_256_GCM_SHA384: set Ciphersuites = TLS_AES_256_GCM_SHA384 in the OpenSSL config at <path>"
+    },
+    {
+      "floor": "operator",
+      "offered": null,
+      "tls12": false,
+      "refusal": "kafka: the TLS floor self-test read no ClientHello from librdkafka on loopback (<why>), so profile cnsa2's floor can't be shown to hold"
+    },
+    {
+      "floor": "operator",
+      "offered": null,
+      "tls12": true,
+      "refusal": "kafka: the TLS floor self-test read no ClientHello from librdkafka on loopback (<why>), so profile cnsa2's floor can't be shown to hold"
     }
   ],
   "http_origins": {
