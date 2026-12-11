@@ -10,9 +10,9 @@ On the bench host, in order:
 
 1. Run each step with `hyperi-ai remote run --quiet -- <command>`, which takes the exclusive `bench-desktop-ubuntu` lease for the job and drops it after.
 2. Check the 1-minute load is under 0.1 (`uptime`).
-3. Build unpinned: `hyperi-ci bench install-runner`, then `cargo bench --bench instr --features transport-memory,transport-grpc,compression --no-run`.
+3. Build unpinned: `hyperi-ci bench install-runner`, then `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq --no-run`.
 4. Warm CPU 0 for 45 s (`taskset -c 0 timeout 45 sh -c 'while :; do :; done'`), then run pinned:
-   `taskset -c 0 cargo bench --bench instr --features transport-memory,transport-grpc,compression -- --default-tool=perf --nocapture`.
+   `taskset -c 0 cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq -- --default-tool=perf --nocapture`.
 
 Each arm's teardown prints a `BENCH_ROW` JSON line: its fixture fingerprint, records completed, output digest, allocator and threads. A count that isn't N x B, a digest that differs from the fixture's or a thread that appeared during the run fails the bench.
 
@@ -23,12 +23,12 @@ The target compiles on Windows and macOS to an empty `main`, because Gungraun is
 ## Techniques
 
 | Technique | What it does | Where it won | Measured gain | Code it needs |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 
 Techniques tried and lost:
 
 | Technique | Where | What it cost |
-|---|---|---|
+| --- | --- | --- |
 
 ## Workloads
 
@@ -37,7 +37,7 @@ Every workload reads `benches/instr/fixtures/records.ndjson`: 64 JSON log lines 
 W1 is the memory transport. Code it enters: `src/transport/memory/mod.rs`, the `send_batch` default in `src/transport/traits.rs`, `src/transport/filter/mod.rs` (the empty filter engine).
 
 | Arm | Adds | Path | Unit | Instructions a record |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `copy_b64` | the owned batch | copy | batch | |
 | `send_recv_b64` | `send_batch`, then `recv` of the whole batch | memory | batch | |
 | `commit_b64` | `commit` of the batch's tokens | memory | batch | |
@@ -45,7 +45,7 @@ W1 is the memory transport. Code it enters: `src/transport/memory/mod.rs`, the `
 W2 is the routed sender over two memory transports as custom routes `a` and `b`. Code it enters: `src/transport/routed.rs`, `src/transport/custom.rs`, and W1's memory paths.
 
 | Arm | Adds | Path | Unit | Instructions a record |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `copy_b64` | the owned batch | copy | batch | |
 | `one_route_b64` | every record to `a`: one sender, one call | routed one sender | batch | |
 | `two_routes_b64` | A/B against `one_route_b64`: records alternate `a` and `b`, grouped by sender first | routed grouped | batch | |
@@ -53,7 +53,7 @@ W2 is the routed sender over two memory transports as custom routes `a` and `b`.
 W3 is the gRPC wire, what the gRPC sender does to a batch before the wire. Code it enters: `src/transport/grpc/batch.rs`, the prost encode, `src/compression/engine.rs`.
 
 | Arm | Adds | Path | Unit | Instructions a record |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `copy_b64` | the owned batch | copy | batch | |
 | `to_proto_b64` | `records_to_proto` | grpc batch | batch | |
 | `encode_b64` | the protobuf encode | grpc batch | batch | |
@@ -61,5 +61,27 @@ W3 is the gRPC wire, what the gRPC sender does to a batch before the wire. Code 
 | `zstd_b64` | zstd at its default level | grpc batch zstd | batch | |
 
 The encoded arms decode their last output with prost, flate2 and zstd in teardown and compare it with the fixture.
+
+W4 is the DLQ entry, what a service does to dead-letter a batch up to the NDJSON a backend writes. Code it enters: `src/dlq/entry.rs` (`DlqEntry::new`, `truncate_to`, the `Serialize` impl that files a JSON payload under `_json`).
+
+| Arm | Adds | Path | Unit | Instructions a record |
+| --- | --- | --- | --- | --- |
+| `copy_b64` | each payload as an owned Vec | copy | batch | |
+| `entry_b64` | `DlqEntry::new`, then `truncate_to` at the default 512 KiB cap | dlq entry | batch | |
+| `write_b64` | each entry serialised as an NDJSON line | dlq write | batch | |
+| `capped_b64` | A/B against `write_b64` at a 1 KiB cap: the longer records have their header read and their payload cut | dlq write capped | batch | |
+
+The written arms parse their last buffer back into entries in teardown. Their digest weighs each record's original length and first byte, which a cut payload keeps.
+
+W5 is ingest framing and the spill codec: an NDJSON body framed into records, then each spilled and replayed as the tiered sink does. Code it enters: `src/framing.rs` (`Ndjson`), `WorkBatch::from_ndjson`, `Record::encode` and `Record::decode` in `src/transport/work_batch.rs`.
+
+| Arm | Adds | Path | Unit | Instructions a record |
+| --- | --- | --- | --- | --- |
+| `copy_b64` | the blob as an owned buffer | copy | batch | |
+| `frame_b64` | `WorkBatch::from_ndjson`, one zero-copy record a line | ndjson framing | batch | |
+| `encode_b64` | each record encoded as a spill frame | spill encode | batch | |
+| `decode_b64` | each frame decoded back to a record | spill decode | batch | |
+
+`encode_b64` decodes its last frames in teardown and compares them with the fixture.
 
 No baseline is recorded yet: the counts come once `hyperi-ci bench table` builds both revisions the same way.

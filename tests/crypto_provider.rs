@@ -85,6 +85,10 @@ impl ServiceApp for ProbeApp {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certified.signing_key.serialize_der(),
         ));
+        #[allow(
+            deprecated,
+            reason = "the probe tests builder()'s provider auto-detection, which rustls exposes nowhere else"
+        )]
         let built = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![certified.cert.der().clone()], key)

@@ -604,7 +604,7 @@ required-features = ["tls"]
 name = "instr"
 path = "benches/instr/main.rs"
 harness = false
-required-features = ["transport-memory", "transport-grpc", "compression"]
+required-features = ["transport-memory", "transport-grpc", "compression", "dlq"]
 
 # Memory backpressure operational-test harness (not a product binary).
 # Driven under a cgroup --memory limit by scripts/operational-mem-test.sh.
