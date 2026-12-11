@@ -171,6 +171,7 @@ such a client, and a client that only downloads keeps the default.
 | A credential on the request | `.get_signed` / `.send_signed` with a placement from [auth.md](auth.md) |
 | A signature over the body or query | A `RequestSigner`, whose hook runs after the request is built |
 | Streaming download | `.get(...)` then `response.chunk()` in a loop -- the body streams, the retry still applies to the request |
+| A whole body from a peer you don't trust | `.get(...)` then `scalo::response_body::read_capped(response, limit)`, which refuses a body that declares or reads past `limit` bytes |
 | Webhook receiver | Different concern -- that's [HTTP-SERVER](http-server.md) |
 | gRPC | Different concern -- see [../transport/backends.md](../transport/backends.md) |
 
