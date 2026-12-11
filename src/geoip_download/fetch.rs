@@ -298,7 +298,6 @@ fn with_extension(path: &Path, extension: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn temp_names_append_rather_than_replace() {
@@ -485,7 +484,7 @@ mod tests {
             package(archive, &database, &part);
 
             let err = materialise(&part, &staged, &dest, archive, cap).unwrap_err();
-            assert_matches!(err, GeoIpDownloadError::TooLarge { what: "database", limit } if limit == cap,
+            std::assert_matches!(err, GeoIpDownloadError::TooLarge { what: "database", limit } if limit == cap,
                 "{archive:?}: {err:?}");
             assert_eq!(fs::read(&dest).unwrap(), b"the working database");
         }
@@ -512,7 +511,7 @@ mod tests {
             package(archive, b"<html>rate limited</html>", &part);
 
             let err = materialise(&part, &staged, &dest, archive, ROOM).unwrap_err();
-            assert_matches!(
+            std::assert_matches!(
                 err,
                 GeoIpDownloadError::NotMmdb { .. },
                 "{archive:?}: {err:?}"
@@ -556,7 +555,7 @@ mod tests {
             .run(1024)
             .await
             .unwrap_err();
-        assert_matches!(
+        std::assert_matches!(
             err,
             GeoIpDownloadError::TooLarge {
                 what: "download",
@@ -592,7 +591,7 @@ mod tests {
             .run(ROOM)
             .await
             .unwrap_err();
-        assert_matches!(err, GeoIpDownloadError::NotMmdb { .. }, "{err:?}");
+        std::assert_matches!(err, GeoIpDownloadError::NotMmdb { .. }, "{err:?}");
         assert_eq!(
             fs::read(&dest).unwrap(),
             database,
@@ -625,7 +624,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_matches!(err, GeoIpDownloadError::ArchiveMemberMissing { member } if member == "GeoLite2-ASN.mmdb",
+        std::assert_matches!(err, GeoIpDownloadError::ArchiveMemberMissing { member } if member == "GeoLite2-ASN.mmdb",
             "{err:?}");
         assert!(!dest.exists());
     }

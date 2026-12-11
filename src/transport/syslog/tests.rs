@@ -6,7 +6,6 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::assert_matches;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -508,7 +507,7 @@ async fn sends_go_through_a_connect_proxy() {
         cfg.proxy = ProxyConfig::Url(crate::sensitive::SensitiveString::new(squid.open()));
         let sender = SyslogTransport::new(&cfg).unwrap();
         let result = sender.send_batch(&records(&["through"])).await;
-        assert_matches!(result, SendResult::Ok, "{case}: got {result:?}");
+        std::assert_matches!(result, SendResult::Ok, "{case}: got {result:?}");
         let until = Instant::now() + Duration::from_secs(5);
         while check().is_empty() && Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -705,7 +704,7 @@ async fn tls_dials_where_the_resolver_says_and_checks_the_name() {
     let refused = sender_to(other.addr.port())
         .send_batch(&records(&["x"]))
         .await;
-    assert_matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS refused"),
+    std::assert_matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS refused"),
         "other.example's certificate fails the check against named.example: {refused:?}");
 }
 
@@ -941,7 +940,7 @@ async fn an_oversize_record_is_dead_lettered_and_the_rest_sent() {
     let sender = SyslogTransport::new(&config(peer.addr, SyslogProtocol::Tcp)).unwrap();
     let big = "q".repeat(9_000);
     let reason = sender.dead_letter_reason(&record(&big));
-    assert_matches!(
+    std::assert_matches!(
         reason,
         Some(DeadLetterReason::TooLarge { limit: 8192, .. }),
         "{reason:?}"

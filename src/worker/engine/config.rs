@@ -157,7 +157,6 @@ impl BatchProcessingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn default_config_values() {
@@ -192,7 +191,7 @@ mod tests {
         .unwrap();
 
         let invalid = BatchProcessingConfig::from_cascade("batch_processing");
-        assert_matches!(
+        std::assert_matches!(
             invalid,
             Err(crate::config::ConfigError::ExtractError(_)),
             "an unknown filter type must fail the load, got {invalid:?}"
@@ -228,7 +227,7 @@ mod tests {
     #[test]
     fn parse_error_action_default_is_dlq() {
         let action = ParseErrorAction::default();
-        assert_matches!(action, ParseErrorAction::Dlq);
+        std::assert_matches!(action, ParseErrorAction::Dlq);
     }
 
     #[test]
@@ -246,7 +245,7 @@ mod tests {
         };
         let json = serde_json::to_string(&filter).unwrap();
         let back: PreRouteFilterConfig = serde_json::from_str(&json).unwrap();
-        assert_matches!(back, PreRouteFilterConfig::DropFieldMissing { .. });
+        std::assert_matches!(back, PreRouteFilterConfig::DropFieldMissing { .. });
     }
 
     #[test]

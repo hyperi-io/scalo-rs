@@ -363,7 +363,6 @@ mod push_server {
     use super::*;
     use scalo::deployment::test_support::conformance::{marked_payloads, marker_of};
     use scalo::transport::{PayloadFormat, RecordMeta};
-    use std::assert_matches;
     use std::future::Future;
     use std::sync::Mutex;
 
@@ -478,7 +477,7 @@ mod push_server {
     {
         let block = records(&marked_payloads(3));
         let answered = client.send_batch(&block).await;
-        assert_matches!(
+        std::assert_matches!(
             answered,
             SendResult::Ok,
             "answered at enqueue: {answered:?}"

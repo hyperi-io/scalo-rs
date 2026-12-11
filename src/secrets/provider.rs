@@ -102,14 +102,13 @@ impl SecretProvider for FileProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[tokio::test]
     async fn test_file_provider_missing_file() {
         let provider = FileProvider::new();
         let result = provider.get("/nonexistent/path/secret.txt").await;
         assert!(result.is_err());
-        assert_matches!(result, Err(SecretsError::NotFound(_)));
+        std::assert_matches!(result, Err(SecretsError::NotFound(_)));
     }
 
     #[tokio::test]

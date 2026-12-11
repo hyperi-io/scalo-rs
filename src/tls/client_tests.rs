@@ -6,7 +6,6 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -469,7 +468,7 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
         ],
         || {
             let tls = ClientTls::new(TrustChoice::Native);
-            assert_matches!(build_client_tls(&tls), Err(TlsError::EmptyTrustStore));
+            std::assert_matches!(build_client_tls(&tls), Err(TlsError::EmptyTrustStore));
             let config = super::build_client_tls_with(&tls, super::NoRoots::RefuseEveryServer)
                 .expect("built with no roots");
             let mut client =

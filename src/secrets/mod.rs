@@ -805,7 +805,6 @@ fn source_cache_key(config: &SecretsConfig, name: &str, source: &SecretSource) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn test_secrets_config_default() {
@@ -925,14 +924,14 @@ mod tests {
             .get("api_key")
             .await
             .expect_err("a missing secret is an error");
-        assert_matches!(missing, SecretsError::NotFound(_), "{missing}");
+        std::assert_matches!(missing, SecretsError::NotFound(_), "{missing}");
 
         std::fs::create_dir(&secret_path).unwrap();
         let after = manager
             .get("api_key")
             .await
             .expect_err("no stale copy is left");
-        assert_matches!(after, SecretsError::IoError(_), "{after}");
+        std::assert_matches!(after, SecretsError::IoError(_), "{after}");
     }
 
     #[tokio::test]
@@ -983,7 +982,7 @@ mod tests {
     async fn test_unknown_source() {
         let manager = SecretsManager::new(SecretsConfig::default()).unwrap();
         let result = manager.get("nonexistent").await;
-        assert_matches!(result, Err(SecretsError::NotFound(_)));
+        std::assert_matches!(result, Err(SecretsError::NotFound(_)));
     }
 
     #[tokio::test]
@@ -1096,9 +1095,9 @@ mod tests {
         });
         let unstalled = tokio::time::timeout(Duration::from_secs(5), stalled).await;
 
-        assert_matches!(&other, Ok(Ok(Ok(value))) if value.as_bytes() == b"b",
+        std::assert_matches!(&other, Ok(Ok(Ok(value))) if value.as_bytes() == b"b",
             "a stalled cache read for one secret held up another: {other:?}");
-        assert_matches!(&unstalled, Ok(Ok(Ok(value))) if value.as_bytes() == b"a",
+        std::assert_matches!(&unstalled, Ok(Ok(Ok(value))) if value.as_bytes() == b"a",
             "the stalled lookup completes once its read returns: {unstalled:?}");
     }
 

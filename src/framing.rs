@@ -1465,7 +1465,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "bytes")]
     use bytes::Bytes;
-    use std::assert_matches;
 
     fn wrapped() -> JsonWrapped {
         JsonWrapped::new("records")
@@ -1985,7 +1984,7 @@ mod tests {
         assert_eq!(skipping.next_frame(), Ok(None));
         assert!(skipping.mid_frame(), "an oversize frame read past");
         skipping.push(b"ef");
-        assert_matches!(skipping.next_frame(), Ok(Some(Frame::Oversize { .. })));
+        std::assert_matches!(skipping.next_frame(), Ok(Some(Frame::Oversize { .. })));
         assert!(!skipping.mid_frame());
     }
 
@@ -2054,7 +2053,7 @@ mod tests {
             framing_type: name.to_string(),
             ..FramingConfig::default()
         };
-        assert_matches!(
+        std::assert_matches!(
             named("framing_test_reversed").build(),
             Err(FramingError::Unknown { .. })
         );
@@ -2064,7 +2063,7 @@ mod tests {
         assert_eq!(framing.encode(&[b"a", b"b"], &mut unit), 2);
         assert_eq!(unit, b"ba");
 
-        assert_matches!(
+        std::assert_matches!(
             register_framing("ndjson", Arc::new(Reversed)),
             Err(RegistryError::Reserved { .. })
         );

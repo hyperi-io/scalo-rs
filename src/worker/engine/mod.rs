@@ -722,7 +722,6 @@ mod engine_tests {
     use super::*;
     use crate::transport::{PayloadFormat as TPayloadFormat, Record, RecordMeta};
     use bytes::Bytes;
-    use std::assert_matches;
 
     fn make_json_messages(n: usize) -> Vec<Record> {
         (0..n)
@@ -772,7 +771,7 @@ mod engine_tests {
 
         // Reject (default): any DLQ entries -> fail fast, not silent drop.
         let eng = default_engine();
-        assert_matches!(
+        std::assert_matches!(
             eng.apply_workbatch_dlq_policy(batch_with(1)),
             Err(EngineError::FilterDlqUnrouted(1))
         );
@@ -1216,7 +1215,6 @@ mod engine_tests {
         use super::*;
         use crate::transport::WorkBatch;
         use crate::worker::engine::CommitMode;
-        use std::assert_matches;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         fn json_payload(table: &str, id: usize) -> Vec<u8> {
@@ -1455,7 +1453,7 @@ mod engine_tests {
                 )
                 .await;
 
-            assert_matches!(
+            std::assert_matches!(
                 result,
                 Err(EngineError::Sink(_)),
                 "sink error returns terminally without crashing: {result:?}"

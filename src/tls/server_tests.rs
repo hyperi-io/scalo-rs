@@ -6,7 +6,6 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -409,7 +408,7 @@ async fn client_auth_modes_admit_the_clients_they_should() {
         let outcome = handshake(&tls, &client).await;
         assert_eq!(outcome.server.is_ok(), admitted, "{name}");
         if !admitted {
-            assert_matches!(outcome.server, Err(HandshakeError::Failed(_)), "{name}");
+            std::assert_matches!(outcome.server, Err(HandshakeError::Failed(_)), "{name}");
         }
     }
 }
@@ -456,7 +455,7 @@ async fn a_silent_client_times_out() {
         .unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
     let result = tls.accept(stream, Some(peer)).await;
-    assert_matches!(result, Err(HandshakeError::Timeout(t)) if t == Duration::from_millis(200),
+    std::assert_matches!(result, Err(HandshakeError::Timeout(t)) if t == Duration::from_millis(200),
         "{result:?}");
     drop(silent);
 }

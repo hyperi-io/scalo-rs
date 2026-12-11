@@ -181,7 +181,6 @@ fn report_drops(counts: &Counts, reported: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
     use std::collections::HashSet;
     use std::sync::mpsc::Sender;
 
@@ -286,7 +285,7 @@ mod tests {
                         tokio::time::timeout(Duration::from_secs(5), task).await
                     })
                 });
-            assert_matches!(finished, Ok(Ok(())), "the task finished, json {is_json}");
+            std::assert_matches!(finished, Ok(Ok(())), "the task finished, json {is_json}");
             let dropped = queue.dropped() - before;
             assert!(dropped >= 95, "dropped {dropped}, json {is_json}");
         }

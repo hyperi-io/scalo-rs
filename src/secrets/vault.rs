@@ -665,7 +665,6 @@ impl SecretProvider for OpenBaoProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     /// Each OpenBao row of the shared table forgets or serves stale as scalo-py does.
     #[test]
@@ -703,7 +702,7 @@ mod tests {
             provider.get("kv/x", "k"),
         )
         .await;
-        assert_matches!(got, Ok(Err(_)), "the lookup hung or succeeded");
+        std::assert_matches!(got, Ok(Err(_)), "the lookup hung or succeeded");
     }
 
     /// A fake OpenBao: an AppRole login that issues `token-<n>` and counts
@@ -838,7 +837,7 @@ mod tests {
         let provider = OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "stale")).unwrap();
 
         let err = provider.get("kv/app", "password").await.unwrap_err();
-        assert_matches!(err, SecretsError::AuthError(_), "{err}");
+        std::assert_matches!(err, SecretsError::AuthError(_), "{err}");
         let builds = CLIENT_BUILDS
             .lock()
             .iter()
@@ -855,7 +854,7 @@ mod tests {
             OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "policy-denied")).unwrap();
 
         let err = provider.get("kv/app", "password").await.unwrap_err();
-        assert_matches!(err, SecretsError::Forbidden(_), "{err}");
+        std::assert_matches!(err, SecretsError::Forbidden(_), "{err}");
     }
 
     /// The token `from_env` resolved, with every other source of one cleared and
@@ -1048,7 +1047,7 @@ mod tests {
         for method in ["approle", "app_role"] {
             let text = format!(r#"{{"method":"{method}","role_id":"r","secret_id":"s"}}"#);
             let read: OpenBaoAuth = serde_json::from_str(&text).unwrap();
-            assert_matches!(read, OpenBaoAuth::AppRole { .. }, "{method}");
+            std::assert_matches!(read, OpenBaoAuth::AppRole { .. }, "{method}");
         }
     }
 

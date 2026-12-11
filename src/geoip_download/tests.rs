@@ -14,7 +14,6 @@
 //! override, existing-file reuse, auto-download disabled, freshness, missing
 //! credentials, and providers that do not publish a given database kind.
 
-use std::assert_matches;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -295,7 +294,7 @@ fn missing_credentials_name_the_config_field() {
     let dir = PathBuf::from("/var/lib/geoip");
 
     let err = plan(Kind::City, &config_in(&dir, GeoIpProvider::MaxMindGeoLite2)).unwrap_err();
-    assert_matches!(
+    std::assert_matches!(
         err,
         GeoIpDownloadError::MissingCredential {
             provider: "MaxMindGeoLite2",
@@ -306,7 +305,7 @@ fn missing_credentials_name_the_config_field() {
     let mut config = config_in(&dir, GeoIpProvider::MaxMindGeoLite2);
     config.auto_download.maxmind_account_id = Some("account".into());
     let err = plan(Kind::Asn, &config).unwrap_err();
-    assert_matches!(
+    std::assert_matches!(
         err,
         GeoIpDownloadError::MissingCredential {
             field: "auto_download.maxmind_license_key",
@@ -315,7 +314,7 @@ fn missing_credentials_name_the_config_field() {
     );
 
     let err = plan(Kind::City, &config_in(&dir, GeoIpProvider::IpInfoLite)).unwrap_err();
-    assert_matches!(
+    std::assert_matches!(
         err,
         GeoIpDownloadError::MissingCredential {
             provider: "IpInfoLite",

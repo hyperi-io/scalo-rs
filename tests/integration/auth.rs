@@ -14,7 +14,6 @@
 //! exchange, every form it was posted and every header it was called with, so
 //! an assertion is what went over the wire.
 
-use std::assert_matches;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -761,7 +760,7 @@ async fn a_render_that_never_finishes_is_bounded_by_the_exchange_deadline() {
         .await
         .expect_err("the signer never answers");
 
-    assert_matches!(error, AuthError::TimedOut { .. }, "{error:?}");
+    std::assert_matches!(error, AuthError::TimedOut { .. }, "{error:?}");
     assert_eq!(
         state.lock().unwrap().token_exchanges,
         0,
@@ -785,7 +784,7 @@ async fn a_form_that_cannot_be_minted_is_an_error_and_posts_nothing() {
 
     let error = source.credential().await.expect_err("nothing to post");
 
-    assert_matches!(
+    std::assert_matches!(
         error,
         AuthError::Unavailable { .. },
         "the render's own failure: {error:?}"
@@ -847,7 +846,7 @@ async fn a_minted_post_refused_with_503_mints_afresh_on_the_next_acquisition() {
         .credential()
         .await
         .expect_err("the first answer is a 503");
-    assert_matches!(error, AuthError::Refused { status: 503, .. }, "{error:?}");
+    std::assert_matches!(error, AuthError::Refused { status: 503, .. }, "{error:?}");
     assert!(error.is_transient(), "a 503 says come back");
 
     let credential = source
@@ -916,7 +915,7 @@ async fn a_minted_post_is_posted_once_per_acquisition_whatever_the_template() {
         .credential()
         .await
         .expect_err("the one post met a 503");
-    assert_matches!(error, AuthError::Refused { status: 503, .. }, "{error:?}");
+    std::assert_matches!(error, AuthError::Refused { status: 503, .. }, "{error:?}");
     assert_eq!(
         posted_assertions(&state),
         ["header.jti-1.signature"],
@@ -1152,7 +1151,7 @@ async fn a_lifetime_shorter_than_the_margin_is_still_held() {
     }
 
     let exchanges = state.lock().unwrap().token_exchanges;
-    assert_matches!(
+    std::assert_matches!(
         exchanges,
         1 | 2,
         "five calls over a 30s credential cost one exchange, not five: {exchanges}"
@@ -1224,7 +1223,7 @@ async fn a_token_post_is_not_replayed_when_the_template_says_not_to() {
         "the assertion was posted once, not replayed"
     );
     let error = result.expect_err("the only answer was a 503");
-    assert_matches!(error, AuthError::Refused { status: 503, .. }, "{error:?}");
+    std::assert_matches!(error, AuthError::Refused { status: 503, .. }, "{error:?}");
 }
 
 /// A consumer whose rendered form is safe to resend opts in on the template,
@@ -1433,7 +1432,7 @@ async fn a_refused_exchange_reaches_the_signed_call_with_its_status() {
         .await
         .expect_err("the token endpoint refused");
 
-    assert_matches!(
+    std::assert_matches!(
         error,
         HttpError::Sign(SignError::Auth(AuthError::Refused { status: 401, .. })),
         "{error:?}"

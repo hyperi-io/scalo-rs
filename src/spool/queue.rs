@@ -648,7 +648,6 @@ impl std::fmt::Debug for Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -703,7 +702,7 @@ mod tests {
         for _ in 1..pushed {
             reopened.push(&record).await.expect("room for the rest");
         }
-        assert_matches!(
+        std::assert_matches!(
             reopened.push(&record).await,
             Err(SpoolError::MaxSizeReached { .. }),
             "the reopened spool counts the record it already holds"
@@ -768,7 +767,7 @@ mod tests {
         spool.push(b"two").await.unwrap();
 
         let result = spool.push(b"three").await;
-        assert_matches!(result, Err(SpoolError::MaxItemsReached { max: 2 }));
+        std::assert_matches!(result, Err(SpoolError::MaxItemsReached { max: 2 }));
     }
 
     #[tokio::test]
@@ -964,7 +963,7 @@ mod tests {
             let mut spool = Spool::open(config).await.unwrap();
             assert_eq!(spool.pop_front().await.unwrap(), Some(records[0].to_vec()));
             if policy == CorruptionPolicy::Fail {
-                assert_matches!(
+                std::assert_matches!(
                     spool.pop_front().await,
                     Err(SpoolError::Corrupted(_)),
                     "Fail returns the damage once"
@@ -1108,7 +1107,7 @@ mod tests {
         assert_eq!(spool.pop_front().await.unwrap(), None, "recovered to empty");
         assert!(path.join("send.lock").exists(), "fresh sender lock held");
         assert!(path.join("recv.lock").exists(), "fresh receiver lock held");
-        assert_matches!(
+        std::assert_matches!(
             Spool::open(config.clone()).await,
             Err(SpoolError::Locked { .. }),
             "a second open of the recovered queue is refused"
@@ -1238,13 +1237,13 @@ mod tests {
             let failed = Spool::open(SpoolConfig::new(&path).on_corruption(CorruptionPolicy::Fail))
                 .await
                 .expect_err(name);
-            assert_matches!(&failed, SpoolError::Open { message, .. } if message.contains(named),
+            std::assert_matches!(&failed, SpoolError::Open { message, .. } if message.contains(named),
                 "{name}: {failed}");
 
             let opened = Spool::open(SpoolConfig::new(&path)).await;
             if version_text.is_some_and(|text| text.starts_with("0.")) {
                 // Another spool format is refused under quarantine too, and nothing moves.
-                assert_matches!(&opened, Err(SpoolError::Open { message, .. }) if message.contains("spool format"),
+                std::assert_matches!(&opened, Err(SpoolError::Open { message, .. }) if message.contains("spool format"),
                     "{name}: {opened:?}");
                 assert!(path.join("0.q").exists(), "{name}: records left in place");
                 continue;

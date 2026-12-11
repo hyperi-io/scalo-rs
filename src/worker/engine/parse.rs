@@ -212,7 +212,6 @@ fn msgpack_key_to_string(key: &rmpv::Value) -> String {
 #[cfg(test)]
 mod tests {
     use sonic_rs::JsonValueTrait as _;
-    use std::assert_matches;
 
     use super::*;
 
@@ -240,7 +239,7 @@ mod tests {
     fn parse_invalid_json_returns_error() {
         let payload = b"this is not json {";
         let result = parse_payload(payload, PayloadFormat::Json);
-        assert_matches!(
+        std::assert_matches!(
             result,
             Err(ParseError::Json(_)),
             "expected Json error, got {result:?}"
@@ -250,7 +249,7 @@ mod tests {
     #[test]
     fn parse_empty_payload_returns_empty_error() {
         let result = parse_payload(b"", PayloadFormat::Json);
-        assert_matches!(
+        std::assert_matches!(
             result,
             Err(ParseError::Empty),
             "expected Empty error, got {result:?}"
@@ -260,7 +259,7 @@ mod tests {
     #[test]
     fn parse_empty_payload_auto_returns_empty_error() {
         let result = parse_payload(b"", PayloadFormat::Auto);
-        assert_matches!(result, Err(ParseError::Empty));
+        std::assert_matches!(result, Err(ParseError::Empty));
     }
 
     #[test]
@@ -295,7 +294,7 @@ mod tests {
             // Construct a minimal fixmap: 0x81 = fixmap with 1 entry.
             let payload: &[u8] = &[0x81, 0xa3, b'k', b'e', b'y', 0x01];
             let result = parse_payload(payload, PayloadFormat::MsgPack);
-            assert_matches!(
+            std::assert_matches!(
                 result,
                 Err(ParseError::UnsupportedFormat(_)),
                 "expected UnsupportedFormat, got {result:?}"
@@ -317,7 +316,6 @@ mod tests {
     #[cfg(feature = "worker-msgpack")]
     mod msgpack_native {
         use super::*;
-        use std::assert_matches;
 
         /// fixstr: 0xa0 | len, then the UTF-8 bytes (len < 32).
         fn fixstr(s: &str) -> Vec<u8> {
@@ -397,7 +395,7 @@ mod tests {
         fn malformed_msgpack_returns_msgpack_error() {
             // 0x81 declares a 1-entry fixmap but supplies no key/value.
             let result = parse_payload(&[0x81], PayloadFormat::MsgPack);
-            assert_matches!(
+            std::assert_matches!(
                 result,
                 Err(ParseError::MsgPack(_)),
                 "expected MsgPack error, got {result:?}"

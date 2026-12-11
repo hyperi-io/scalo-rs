@@ -220,7 +220,6 @@ pub(super) fn sample() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
     use std::io;
 
     use super::*;
@@ -333,7 +332,7 @@ mod tests {
     fn a_truncated_database_is_refused() {
         let file = database(100, &metadata(2, 100));
         let cut = &file[..file.len() - 20];
-        assert_matches!(check(cut, 0), Err(GeoIpDownloadError::NotMmdb { .. }));
+        std::assert_matches!(check(cut, 0), Err(GeoIpDownloadError::NotMmdb { .. }));
     }
 
     #[test]
@@ -373,7 +372,7 @@ mod tests {
         }
         let mut bytes = MARKER.to_vec();
         encode(&Encode::Map(vec![("languages", nested)]), &mut bytes);
-        assert_matches!(
+        std::assert_matches!(
             check(&bytes, 0),
             Err(GeoIpDownloadError::NotMmdb { reason }) if reason.contains("decode"));
     }
@@ -416,13 +415,13 @@ mod tests {
         assert!(verify(&path).is_ok(), "{:?}", verify(&path));
 
         fs::write(&path, b"not a database").unwrap();
-        assert_matches!(verify(&path), Err(GeoIpDownloadError::NotMmdb { .. }));
+        std::assert_matches!(verify(&path), Err(GeoIpDownloadError::NotMmdb { .. }));
     }
 
     #[test]
     fn a_missing_file_is_an_io_error() {
         let err = verify(Path::new("/nonexistent/db.mmdb")).unwrap_err();
-        assert_matches!(&err, GeoIpDownloadError::Io(e) if e.kind() == io::ErrorKind::NotFound,
+        std::assert_matches!(&err, GeoIpDownloadError::Io(e) if e.kind() == io::ErrorKind::NotFound,
             "{err:?}");
     }
 }

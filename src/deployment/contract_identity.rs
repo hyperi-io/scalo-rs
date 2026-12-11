@@ -244,7 +244,6 @@ fn detect_source_commit() -> Result<String, IdentityError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     const VALID_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -261,41 +260,41 @@ mod tests {
     #[test]
     fn new_rejects_short_source_commit() {
         let err = ContractIdentity::new("abc123", "ghcr.io/x/y:v1").unwrap_err();
-        assert_matches!(err, IdentityError::InvalidSourceCommit { .. });
+        std::assert_matches!(err, IdentityError::InvalidSourceCommit { .. });
     }
 
     #[test]
     fn new_rejects_uppercase_source_commit() {
         let upper = "0123456789ABCDEF0123456789ABCDEF01234567";
         let err = ContractIdentity::new(upper, "ghcr.io/x/y:v1").unwrap_err();
-        assert_matches!(err, IdentityError::InvalidSourceCommit { .. });
+        std::assert_matches!(err, IdentityError::InvalidSourceCommit { .. });
     }
 
     #[test]
     fn new_rejects_source_commit_with_sha256_prefix() {
         let prefixed = format!("sha256:{VALID_SHA}");
         let err = ContractIdentity::new(prefixed, "ghcr.io/x/y:v1").unwrap_err();
-        assert_matches!(err, IdentityError::InvalidSourceCommit { .. });
+        std::assert_matches!(err, IdentityError::InvalidSourceCommit { .. });
     }
 
     #[test]
     fn new_rejects_empty_image_ref() {
         let err = ContractIdentity::new(VALID_SHA, "").unwrap_err();
-        assert_matches!(err, IdentityError::InvalidImageRef { .. });
+        std::assert_matches!(err, IdentityError::InvalidImageRef { .. });
     }
 
     #[test]
     fn new_rejects_bare_docker_hub_shortcut() {
         // No registry host -- this would mean implicit docker.io/library/.
         let err = ContractIdentity::new(VALID_SHA, "nginx:1.25").unwrap_err();
-        assert_matches!(err, IdentityError::InvalidImageRef { .. });
+        std::assert_matches!(err, IdentityError::InvalidImageRef { .. });
     }
 
     #[test]
     fn new_rejects_bare_repo_path_without_host() {
         // "library/nginx" has a '/' but the prefix isn't a hostname.
         let err = ContractIdentity::new(VALID_SHA, "library/nginx:1.25").unwrap_err();
-        assert_matches!(err, IdentityError::InvalidImageRef { .. });
+        std::assert_matches!(err, IdentityError::InvalidImageRef { .. });
     }
 
     #[test]

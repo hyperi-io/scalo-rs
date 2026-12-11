@@ -1563,7 +1563,6 @@ mod tests {
     use super::*;
     use crate::transport::memory::{MemoryConfig, MemoryTransport};
     use crate::transport::traits::TransportReceiver;
-    use std::assert_matches;
 
     /// End-to-end round-trip: inject a message, recv via `AnyReceiver`,
     /// assert token wrapping, then commit and verify the memory transport's
@@ -1598,7 +1597,7 @@ mod tests {
 
         // Token must be wrapped in the Memory variant.
         let token = &batch.commit_tokens[0];
-        assert_matches!(
+        std::assert_matches!(
             token,
             AnyToken::Memory(_),
             "token variant must be AnyToken::Memory, got {token}"
@@ -1677,7 +1676,6 @@ mod governor_tests {
         feature = "transport-memory"
     ))]
     use super::*;
-    use std::assert_matches;
 
     /// Build a [`SelfRegulationGovernor`] whose single HARD memory source is
     /// pinned ABOVE / BELOW `pause_above` (default 0.80) by sizing the guard.
@@ -1807,7 +1805,7 @@ mod governor_tests {
         let result = client
             .send("events", bytes::Bytes::from_static(b"{\"x\":1}"))
             .await;
-        assert_matches!(
+        std::assert_matches!(
             result,
             SendResult::Backpressured,
             "push under pressure must surface as backpressure, got {result:?}"

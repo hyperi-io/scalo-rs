@@ -208,7 +208,6 @@ pub(super) fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn a_digest_parses_only_as_64_hex_digits() {
@@ -290,6 +289,6 @@ signers:
 ";
         let policy: TrustPolicy = serde_saphyr::from_str(yaml).unwrap();
         assert_eq!(policy.signers.len(), 2);
-        assert_matches!(policy.signers[1], Signer::Key { .. });
+        std::assert_matches!(policy.signers[1], Signer::Key { .. });
     }
 }

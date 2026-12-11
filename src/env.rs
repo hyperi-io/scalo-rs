@@ -576,7 +576,6 @@ fn is_ci() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     /// A value that isn't UTF-8 reads as unset on every path: the reader, the
     /// cascade's env check, a flat override and a standard name with a legacy
@@ -1168,7 +1167,7 @@ mod tests {
     fn test_environment_detect_returns_valid() {
         // Just ensure detect() doesn't panic and returns a valid variant
         let env = Environment::detect();
-        assert_matches!(
+        std::assert_matches!(
             env,
             Environment::Kubernetes
                 | Environment::Docker
@@ -1183,7 +1182,7 @@ mod tests {
     fn test_runtime_context_detect_does_not_panic() {
         let ctx = RuntimeContext::detect();
         // Environment is always set
-        assert_matches!(
+        std::assert_matches!(
             ctx.environment,
             Environment::Kubernetes
                 | Environment::Docker

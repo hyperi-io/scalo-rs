@@ -535,7 +535,6 @@ fn single_threaded() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     /// A temp dir only this user can change, as an operator's file needs,
     /// whatever the umask.
@@ -1042,7 +1041,7 @@ mod tests {
         }
         for (case, path, names) in cases {
             let held = resolve(Some(path.clone()));
-            assert_matches!(&held, Held::Failed(why) if why.starts_with(&*path.to_string_lossy()),
+            std::assert_matches!(&held, Held::Failed(why) if why.starts_with(&*path.to_string_lossy()),
                 "{case}: {held:?}");
             for (profile, tls12) in CryptoProfile::ALL.into_iter().zip([None, Some("old")]) {
                 let refusal =

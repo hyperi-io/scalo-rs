@@ -15,7 +15,6 @@ use crate::transport::memory::{MemoryConfig, MemoryTransport};
 use crate::transport::{CommitToken, PayloadFormat, RecordMeta};
 use crate::worker::engine::BatchProcessingConfig;
 use bytes::Bytes;
-use std::assert_matches;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -148,7 +147,7 @@ async fn sink_error_does_not_commit() {
             )>,
         )
         .await;
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(EngineError::Sink(_)),
         "sink error is terminal: the run returns the sink error, got {result:?}"
@@ -1436,7 +1435,7 @@ async fn streaming_mid_sub_block_sink_error_skips_commit() {
         .await;
 
     // The sink error is TERMINAL (ack barrier): the run returns the error.
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(EngineError::Sink(_)),
         "mid sub-block sink error is terminal, got {result:?}"
@@ -1543,7 +1542,7 @@ async fn streaming_rejects_sink_managed_commit() {
         )
         .await;
 
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(EngineError::SinkManagedUnsupported),
         "SinkManaged on the streaming path must fail fast, got {result:?}"
@@ -2639,7 +2638,7 @@ async fn parsed_parse_error_fail_batch_skips_commit() {
         )
         .await;
 
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(EngineError::ParseBatchFailed(_)),
         "FailBatch: a parse failure is a terminal engine error, got {result:?}"
@@ -3422,7 +3421,7 @@ async fn the_drain_stops_at_once_on_a_permanent_sink_failure() {
 
     let (result, offered, _accepted) = drain_with_script(&source, &[Accept, Broken], Accept).await;
 
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(EngineError::Sink(_)),
         "a permanent sink failure ends the run with its error, got {result:?}"
@@ -3823,7 +3822,7 @@ async fn one_errored_piece_withholds_the_source_ack() {
         )
         .await;
 
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(EngineError::Sink(_)),
         "a pull source's errored block stops the loop so it is read again: {result:?}"
@@ -4869,7 +4868,7 @@ async fn a_grpc_block_with_a_record_left_out_answers_filtered_dlq_and_counts_it_
     let sent = client
         .send_batch(&[record(10), record(LIMIT), record(10)])
         .await;
-    assert_matches!(sent, SendResult::FilteredDlq, "{sent:?}");
+    std::assert_matches!(sent, SendResult::FilteredDlq, "{sent:?}");
     let received = server.recv(10).await.expect("recv").records.len();
     assert_eq!(received, 2, "the two records within the ceiling arrive");
     assert_eq!(dropped(), 1, "the one left out is counted dropped");
@@ -4927,7 +4926,7 @@ async fn a_held_push_refused_by_a_full_queue_is_counted() {
     let refused = client
         .send("main", Bytes::from_static(b"{\"second\":1}"))
         .await;
-    assert_matches!(refused, SendResult::Backpressured, "{refused:?}");
+    std::assert_matches!(refused, SendResult::Backpressured, "{refused:?}");
     assert_eq!(
         capture.counter(
             "transport_ack_refused_total",

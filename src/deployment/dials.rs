@@ -202,7 +202,6 @@ fn inline(root: &Value, node: &Value, seen: &BTreeSet<String>) -> Result<Value, 
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::assert_matches;
 
     fn schema() -> Value {
         json!({
@@ -285,7 +284,7 @@ mod tests {
     fn a_broken_or_remote_ref_is_refused() {
         for reference in ["#/$defs/Missing", "https://example.com/schema.json"] {
             let schema = json!({ "properties": { "a": { "$ref": reference } } });
-            assert_matches!(
+            std::assert_matches!(
                 dials(&schema),
                 Err(DialError::BadRef { .. }),
                 "{reference} passed"
@@ -299,7 +298,7 @@ mod tests {
             "properties": { "a": { "$ref": "#/$defs/Loop", "x-scalo-dial": "big" } },
             "$defs": { "Loop": { "properties": { "next": { "$ref": "#/$defs/Loop" } } } }
         });
-        assert_matches!(dials(&schema), Err(DialError::BadRef { .. }));
+        std::assert_matches!(dials(&schema), Err(DialError::BadRef { .. }));
     }
 
     #[test]

@@ -560,7 +560,6 @@ pub enum OrderingMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn kubernetes_quantities_read_as_bytes_or_refuse() {
@@ -632,7 +631,7 @@ mod tests {
         assert_eq!(config.send_timeout_ms, 1000);
         assert_eq!(config.compression, Compression::new(Codec::Zstd));
         assert_eq!(config.compression.effective_level(), Some(3));
-        assert_matches!(config.drain_strategy, DrainStrategy::Adaptive { .. });
+        std::assert_matches!(config.drain_strategy, DrainStrategy::Adaptive { .. });
         assert_eq!(config.ordering, OrderingMode::Interleaved);
         assert_eq!(config.circuit_failure_threshold, 5);
         assert!(config.disk_aware.is_none());
@@ -649,7 +648,7 @@ mod tests {
 
         assert_eq!(config.send_timeout_ms, 5000);
         assert_eq!(config.compression, Compression::new(Codec::Lz4));
-        assert_matches!(config.drain_strategy, DrainStrategy::Greedy);
+        std::assert_matches!(config.drain_strategy, DrainStrategy::Greedy);
         assert_eq!(config.ordering, OrderingMode::StrictFifo);
         assert_eq!(config.max_spool_bytes, Some(100 * 1024 * 1024));
     }
@@ -657,7 +656,7 @@ mod tests {
     #[test]
     fn test_drain_strategy_constructors() {
         let adaptive = DrainStrategy::adaptive(50, 5000);
-        assert_matches!(
+        std::assert_matches!(
             adaptive,
             DrainStrategy::Adaptive {
                 initial_rate: 50,
@@ -666,7 +665,7 @@ mod tests {
         );
 
         let rate_limited = DrainStrategy::rate_limited(1000);
-        assert_matches!(
+        std::assert_matches!(
             rate_limited,
             DrainStrategy::RateLimited { msgs_per_sec: 1000 }
         );

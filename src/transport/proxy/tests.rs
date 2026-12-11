@@ -6,7 +6,6 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::assert_matches;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::system::{Settings, from_winhttp, wildcard_to_rule};
@@ -117,7 +116,7 @@ fn udp_refuses_any_proxy() {
         let result = setting.refuse_for_udp("syslog udp");
         assert_eq!(result.is_ok(), ok, "{setting:?}");
         if let Err(error) = result {
-            assert_matches!(error, TransportError::Config(_), "{error}");
+            std::assert_matches!(error, TransportError::Config(_), "{error}");
             assert!(error.to_string().contains("syslog udp"), "{error}");
         }
     }
@@ -301,7 +300,7 @@ async fn none_and_an_unreachable_proxy() {
         .connect(Scheme::Tls, "127.0.0.1", target.port())
         .await
         .unwrap_err();
-    assert_matches!(error, ProxyError::Proxy { .. }, "{error:?}");
+    std::assert_matches!(error, ProxyError::Proxy { .. }, "{error:?}");
     assert!(refusal(&error).is_none());
     assert!(!error.to_string().contains("pw-secret"), "{error}");
 }
@@ -365,7 +364,7 @@ fn a_refusal_holds_the_records_until_a_send_goes_through() {
     assert!(!shared.is_refused());
 
     for _ in 0..2 {
-        assert_matches!(refusals.hold(&refused, "test"), SendResult::Backpressured);
+        std::assert_matches!(refusals.hold(&refused, "test"), SendResult::Backpressured);
         assert!(shared.is_refused());
     }
 

@@ -341,7 +341,6 @@ impl CacheEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn cache_config_validate_rejects_plaintext_disk_in_prod() {
@@ -416,7 +415,7 @@ mod tests {
         for provider in ["openbao", "open_bao"] {
             let text = format!(r#"{{"provider":"{provider}","path":"secret/app","key":"k"}}"#);
             let read: SecretSource = serde_json::from_str(&text).unwrap();
-            assert_matches!(read, SecretSource::OpenBao { .. }, "{provider}");
+            std::assert_matches!(read, SecretSource::OpenBao { .. }, "{provider}");
             let written = serde_json::to_string(&read).unwrap();
             assert!(written.contains(r#""provider":"openbao""#), "{written}");
         }

@@ -755,7 +755,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
@@ -1138,7 +1137,7 @@ mod tests {
         let (sink, _handle) = BackgroundSink::spawn(FailingDrain, fast_config(), shutdown.clone());
         sink.try_push(1).unwrap();
         let err = sink.flush().await.unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         shutdown.cancel();
     }
 
@@ -1160,7 +1159,7 @@ mod tests {
             BackgroundSink::spawn(WriteOkFlushFail, fast_config(), shutdown.clone());
         sink.try_push(1).unwrap();
         let err = sink.flush().await.unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         shutdown.cancel();
     }
 
@@ -1208,7 +1207,7 @@ mod tests {
         wait_for_attempts(&attempts, 1).await;
 
         let err = sink.flush().await.unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         sink.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1237,7 +1236,7 @@ mod tests {
         wait_for_attempts(&attempts, 1).await;
 
         let err = sink.flush().await.unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         sink.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1295,7 +1294,7 @@ mod tests {
         gate.notify_one();
 
         let err = barrier.await.expect("flush task").unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         handle.join().await.expect("clean exit");
     }
 
@@ -1349,7 +1348,7 @@ mod tests {
         gate.notify_one();
 
         let err = sink.flush().await.unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         shutdown.cancel();
     }
 
@@ -1393,7 +1392,7 @@ mod tests {
             });
             let (refused, taken) = (refused.await, taken.await);
             let refused = refused.expect("refused task");
-            assert_matches!(
+            std::assert_matches!(
                 refused,
                 Err(SinkError::Drain(_)),
                 "round {round}: the refused caller was told {refused:?}"
@@ -1418,7 +1417,7 @@ mod tests {
             .await
             .expect("the confirmed caller's own write was taken");
         let err = sink.flush().await.unwrap_err();
-        assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
+        std::assert_matches!(err, SinkError::Drain(_), "got: {err:?}");
         sink.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1491,7 +1490,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let (sink, _handle) = BackgroundSink::spawn(Unsettled, quiet_config(), shutdown.clone());
         let confirmed = sink.write_confirmed(vec![1]).await;
-        assert_matches!(confirmed, Err(SinkError::Drain(_)), "{confirmed:?}");
+        std::assert_matches!(confirmed, Err(SinkError::Drain(_)), "{confirmed:?}");
         assert_eq!(
             sink.pending(),
             0,

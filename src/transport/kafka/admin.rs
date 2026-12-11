@@ -653,7 +653,6 @@ mod tests {
     use super::super::client_gate;
     use super::super::config::KafkaProfile;
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn the_admin_refuses_the_configs_the_transport_refuses() {
@@ -865,7 +864,7 @@ mod tests {
         // The rest of the request is unchanged.
         assert_eq!(requests[0].name, "events");
         assert_eq!(requests[0].num_partitions, 3);
-        assert_matches!(requests[0].replication, TopicReplication::Fixed(2));
-        assert_matches!(requests[1].replication, TopicReplication::Fixed(1));
+        std::assert_matches!(requests[0].replication, TopicReplication::Fixed(2));
+        std::assert_matches!(requests[1].replication, TopicReplication::Fixed(1));
     }
 }

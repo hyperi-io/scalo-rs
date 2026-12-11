@@ -6,7 +6,6 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::assert_matches;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -71,7 +70,7 @@ async fn test_new_with_nonexistent_directory() {
     };
     let result = DirectoryConfigStore::new(config).await;
     assert!(result.is_err());
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::DirectoryNotFound(_)
     );
@@ -129,7 +128,7 @@ async fn test_get_table_not_found() {
         .await
         .unwrap();
     let result = store.get("missing").await;
-    assert_matches!(result.unwrap_err(), DirectoryConfigError::TableNotFound(_));
+    std::assert_matches!(result.unwrap_err(), DirectoryConfigError::TableNotFound(_));
 }
 
 #[tokio::test]
@@ -169,7 +168,7 @@ async fn test_get_key_not_found() {
         .await
         .unwrap();
     let result = store.get_key("app", "missing.key").await;
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::KeyNotFound { .. }
     );
@@ -300,7 +299,7 @@ async fn test_delete_key() {
 
     // Key should be gone
     let err = store.get_key("app", "debug").await.unwrap_err();
-    assert_matches!(err, DirectoryConfigError::KeyNotFound { .. });
+    std::assert_matches!(err, DirectoryConfigError::KeyNotFound { .. });
 
     // Other keys remain
     let host = store.get_key("app", "host").await.unwrap();
@@ -316,7 +315,7 @@ async fn test_delete_key_not_found() {
         .await
         .unwrap();
     let result = store.delete_key("app", "missing", None).await;
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::KeyNotFound { .. }
     );
@@ -329,7 +328,7 @@ async fn test_delete_table_not_found() {
         .await
         .unwrap();
     let result = store.delete_key("missing", "key", None).await;
-    assert_matches!(result.unwrap_err(), DirectoryConfigError::TableNotFound(_));
+    std::assert_matches!(result.unwrap_err(), DirectoryConfigError::TableNotFound(_));
 }
 
 // --- Write mode ---
@@ -365,7 +364,7 @@ async fn test_read_only_rejects_writes() {
             None,
         )
         .await;
-    assert_matches!(result.unwrap_err(), DirectoryConfigError::ReadOnly);
+    std::assert_matches!(result.unwrap_err(), DirectoryConfigError::ReadOnly);
 
     // Restore permissions so tempdir cleanup works
     #[cfg(unix)]
@@ -397,7 +396,7 @@ async fn test_double_start_error() {
 
     store.start().await.unwrap();
     let result = store.start().await;
-    assert_matches!(result.unwrap_err(), DirectoryConfigError::AlreadyRunning);
+    std::assert_matches!(result.unwrap_err(), DirectoryConfigError::AlreadyRunning);
 
     store.stop().await.unwrap();
 }
@@ -409,7 +408,7 @@ async fn test_stop_without_start_error() {
         .await
         .unwrap();
     let result = store.stop().await;
-    assert_matches!(result.unwrap_err(), DirectoryConfigError::NotStarted);
+    std::assert_matches!(result.unwrap_err(), DirectoryConfigError::NotStarted);
 }
 
 // --- Background refresh ---
@@ -702,7 +701,7 @@ async fn test_subdirectory_delete_key() {
 
     // Key should be gone
     let result = store.get_key("loaders/event-loader", "port").await;
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::KeyNotFound { .. }
     );
@@ -756,21 +755,21 @@ async fn test_invalid_table_name_rejected() {
 
     // Path traversal
     let result = store.get("../etc/passwd").await;
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::InvalidTableName(_)
     );
 
     // Backslash
     let result = store.get("foo\\bar").await;
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::InvalidTableName(_)
     );
 
     // Empty
     let result = store.get("").await;
-    assert_matches!(
+    std::assert_matches!(
         result.unwrap_err(),
         DirectoryConfigError::InvalidTableName(_)
     );
@@ -830,7 +829,6 @@ async fn test_subdirectory_background_refresh_new_subdir() {
 #[cfg(feature = "directory-config-git")]
 mod git_tests {
     use super::*;
-    use std::assert_matches;
 
     /// Helper: initialise a git repo in a temp dir with an initial commit.
     fn init_git_repo(dir: &std::path::Path) -> Repository {
@@ -1036,7 +1034,7 @@ mod git_tests {
         };
         let store = DirectoryConfigStore::new(config).await.unwrap();
         let result = store.list_branches();
-        assert_matches!(result.unwrap_err(), DirectoryConfigError::NotGitRepo);
+        std::assert_matches!(result.unwrap_err(), DirectoryConfigError::NotGitRepo);
     }
 
     #[tokio::test]

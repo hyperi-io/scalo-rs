@@ -8,7 +8,6 @@
 //
 // Run with: cargo test --test integration_tests --features expression
 
-use std::assert_matches;
 use std::collections::HashMap;
 
 use serde_json::json;
@@ -318,7 +317,7 @@ fn evaluate_contains_on_a_list_is_an_error() {
     let mut data = HashMap::new();
     data.insert("tags".into(), json!(["pii", "audit"]));
     let result = evaluate(r#"tags.contains("pii")"#, &data);
-    assert_matches!(result, Err(ExpressionError::Evaluation(_)), "{result:?}");
+    std::assert_matches!(result, Err(ExpressionError::Evaluation(_)), "{result:?}");
     assert!(!evaluate_condition(r#"tags.contains("pii")"#, &data));
 }
 
@@ -327,7 +326,7 @@ fn evaluate_contains_on_a_map_is_an_error() {
     let mut data = HashMap::new();
     data.insert("meta".into(), json!({"region": "au"}));
     let result = evaluate(r#"meta.contains("region")"#, &data);
-    assert_matches!(result, Err(ExpressionError::Evaluation(_)), "{result:?}");
+    std::assert_matches!(result, Err(ExpressionError::Evaluation(_)), "{result:?}");
 }
 
 #[test]
@@ -678,7 +677,7 @@ fn compile_refuses_a_restricted_call_after_any_literal_or_comment_form() {
 fn evaluate_refuses_a_regex_hidden_after_a_raw_literal() {
     let data: HashMap<String, serde_json::Value> = [("x".to_string(), json!("abc"))].into();
     let result = evaluate(r#"r"\" == "x" || x.matches("^a")"#, &data);
-    assert_matches!(result, Err(ExpressionError::Validation(_)), "{result:?}");
+    std::assert_matches!(result, Err(ExpressionError::Validation(_)), "{result:?}");
 }
 
 // -- ProfileConfig integration --------------------------------

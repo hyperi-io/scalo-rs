@@ -19,7 +19,6 @@
 
 mod common;
 
-use std::assert_matches;
 use std::path::{Path, PathBuf};
 
 use scalo::secrets::{CacheConfig, SecretSource, SecretsConfig, SecretsError, SecretsManager};
@@ -141,7 +140,7 @@ async fn caching_off_raises_a_provider_failure() {
     unreadable(&path);
 
     let result = manager.get(NAME).await;
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(SecretsError::IoError(_)),
         "caching off must not serve a value the source can't give: {result:?}"
@@ -176,7 +175,6 @@ mod openbao {
     use scalo::secrets::{
         CacheConfig, OpenBaoConfig, RotationEvent, SecretSource, SecretsConfig, SecretsManager,
     };
-    use std::assert_matches;
     use tempfile::TempDir;
     use tokio::sync::broadcast::Receiver;
     use tokio::sync::broadcast::error::TryRecvError;
@@ -206,7 +204,7 @@ mod openbao {
 
     fn assert_no_event(rx: &mut Receiver<RotationEvent>, after: &str) {
         let next = rx.try_recv();
-        assert_matches!(
+        std::assert_matches!(
             next,
             Err(TryRecvError::Empty),
             "no rotation event expected after {after}, got {next:?}"
@@ -404,7 +402,6 @@ mod openbao {
 #[cfg(all(feature = "config", feature = "secrets-vault", feature = "secrets-aws"))]
 mod documented_config {
     use scalo::secrets::{CacheConfig, OpenBaoAuth, SecretSource, SecretsConfig};
-    use std::assert_matches;
 
     #[derive(serde::Deserialize)]
     struct Root {
@@ -461,20 +458,20 @@ mod documented_config {
         assert!(secrets.cache.directory.is_some());
 
         let openbao = secrets.openbao.expect("the openbao block");
-        assert_matches!(openbao.auth, OpenBaoAuth::Kubernetes { .. });
+        std::assert_matches!(openbao.auth, OpenBaoAuth::Kubernetes { .. });
         assert!(openbao.ca_cert.is_some());
         let aws = secrets.aws.expect("the aws block");
         assert_eq!(aws.region.as_deref(), Some("ap-southeast-2"));
 
-        assert_matches!(
+        std::assert_matches!(
             secrets.sources.get("db_password"),
             Some(SecretSource::OpenBao { .. })
         );
-        assert_matches!(
+        std::assert_matches!(
             secrets.sources.get("tls_key"),
             Some(SecretSource::File { .. })
         );
-        assert_matches!(
+        std::assert_matches!(
             secrets.sources.get("api_token"),
             Some(SecretSource::Aws { key: Some(_), .. })
         );
@@ -490,14 +487,14 @@ mod documented_config {
             scalo::yaml::Profile::Config,
         )
         .unwrap();
-        assert_matches!(token, OpenBaoAuth::Token { .. });
+        std::assert_matches!(token, OpenBaoAuth::Token { .. });
         let approle: OpenBaoAuth = scalo::yaml::from_str(
             "method: app_role\nrole_id: r\nsecret_id: s\n",
             "test",
             scalo::yaml::Profile::Config,
         )
         .unwrap();
-        assert_matches!(approle, OpenBaoAuth::AppRole { ref mount, .. } if mount == "approle");
+        std::assert_matches!(approle, OpenBaoAuth::AppRole { ref mount, .. } if mount == "approle");
 
         let cache: CacheConfig =
             scalo::yaml::from_str("dir_mode: null\n", "test", scalo::yaml::Profile::Config)

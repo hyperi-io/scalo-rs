@@ -3996,7 +3996,6 @@ impl std::fmt::Debug for KafkaTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     /// The refusal `KafkaTransport::new` returned, `None` when it built.
     fn transport_refusal(config: &KafkaConfig) -> Option<String> {
@@ -4115,7 +4114,7 @@ mod tests {
             ..Default::default()
         };
         let refused = KafkaTransport::receiver(&config("")).await;
-        assert_matches!(refused, Err(TransportError::Config(ref m)) if m.contains("`group`"),
+        std::assert_matches!(refused, Err(TransportError::Config(ref m)) if m.contains("`group`"),
             "a receiver without a group: {refused:?}");
 
         let sender = KafkaTransport::sender(&config("consumer-a"))
@@ -4128,7 +4127,7 @@ mod tests {
             recv.err()
         );
         let commit = sender.commit_weak_async(&[KafkaToken::new(Arc::from("t"), 0, 1)]);
-        assert_matches!(commit, Err(TransportError::Config(_)), "{commit:?}");
+        std::assert_matches!(commit, Err(TransportError::Config(_)), "{commit:?}");
         assert_eq!(sender.total_position_lag(), 0);
 
         let receiver = KafkaTransport::receiver(&config("consumer-a"))
@@ -4142,7 +4141,7 @@ mod tests {
             ),
             ("send_batch", receiver.send_batch(&records).await),
         ] {
-            assert_matches!(result, SendResult::Fatal(TransportError::Config(ref m)) if m.contains("only receives"),
+            std::assert_matches!(result, SendResult::Fatal(TransportError::Config(ref m)) if m.contains("only receives"),
                 "{name} on a receiver: {result:?}");
         }
     }
@@ -4406,7 +4405,7 @@ mod tests {
             "Timed out waiting for 2 background thread(s) to initialize",
         ] {
             let error = client_build_error("producer", &KafkaError::ClientCreation(reason.into()));
-            assert_matches!(
+            std::assert_matches!(
                 error,
                 TransportError::Connection(_),
                 "{reason} became {error}"
@@ -4416,9 +4415,9 @@ mod tests {
             "consumer",
             &KafkaError::ClientCreation("`acks` must be set to `all`".into()),
         );
-        assert_matches!(error, TransportError::Config(_), "{error}");
+        std::assert_matches!(error, TransportError::Config(_), "{error}");
         let error = client_build_error("consumer", &KafkaError::Global(RDKafkaErrorCode::Fail));
-        assert_matches!(error, TransportError::Connection(_), "{error}");
+        std::assert_matches!(error, TransportError::Connection(_), "{error}");
         let error = client_build_error(
             "producer",
             &KafkaError::ClientCreation(
@@ -6036,7 +6035,7 @@ mod tests {
 
         let before = classes(&transport);
         assert!(before[0].is_backpressured() && before[1].is_backpressured());
-        assert_matches!(
+        std::assert_matches!(
             before[2],
             SendResult::Fatal(_),
             "an unclassified failure of an accepted client stays Fatal"
@@ -6552,7 +6551,7 @@ mod tests {
 
         transport.close().await.expect("close");
         let result = transport.send_batch(&[batch_record(b"{\"a\":1}")]).await;
-        assert_matches!(
+        std::assert_matches!(
             result,
             SendResult::Fatal(TransportError::Closed),
             "a closed transport must refuse the block, got {result:?}"

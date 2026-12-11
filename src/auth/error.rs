@@ -155,7 +155,6 @@ pub(crate) fn endpoint_name(url: &str) -> String {
 mod tests {
     use super::*;
     use crate::http_client::SignError;
-    use std::assert_matches;
 
     #[test]
     fn a_refusal_names_the_endpoint_and_the_status() {
@@ -193,7 +192,7 @@ mod tests {
             detail: "error=invalid_client".to_owned(),
         }
         .into();
-        assert_matches!(
+        std::assert_matches!(
             sign,
             SignError::Auth(AuthError::Refused { status: 401, .. }),
             "the status is there to match on, not boxed away: {sign:?}"

@@ -167,7 +167,6 @@ pub enum PreRouteResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn parsed_message_field_access() {
@@ -230,11 +229,11 @@ mod tests {
     fn pre_route_result_variants() {
         assert_eq!(PreRouteResult::Continue, PreRouteResult::Continue);
         assert_eq!(PreRouteResult::Filtered, PreRouteResult::Filtered);
-        assert_matches!(
+        std::assert_matches!(
             PreRouteResult::Dlq("bad record".into()),
             PreRouteResult::Dlq(_)
         );
-        assert_matches!(
+        std::assert_matches!(
             PreRouteResult::FieldError("missing _table".into()),
             PreRouteResult::FieldError(_)
         );

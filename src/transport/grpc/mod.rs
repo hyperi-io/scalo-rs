@@ -2194,7 +2194,6 @@ pub(crate) mod test_peers {
 mod tests {
     use super::*;
     use crate::compression::{Codec, Compression};
-    use std::assert_matches;
 
     #[tokio::test]
     async fn the_receive_server_sets_tcp_nodelay_on_an_accepted_connection() {
@@ -2519,7 +2518,7 @@ mod tests {
         let result = client
             .send("events", bytes::Bytes::from_static(b"{\"x\":1}"))
             .await;
-        assert_matches!(
+        std::assert_matches!(
             result,
             SendResult::Backpressured,
             "push under pressure must surface as backpressure, got {result:?}"
@@ -3045,7 +3044,7 @@ mod tests {
                     assert!(got.contains(text), "{name}: {got}");
                 }
                 Outcome::Backpressured => {
-                    assert_matches!(result, SendResult::Backpressured, "{name}: {result:?}");
+                    std::assert_matches!(result, SendResult::Backpressured, "{name}: {result:?}");
                 }
             }
             client.close().await.unwrap();

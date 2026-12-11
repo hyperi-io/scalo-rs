@@ -370,7 +370,6 @@ impl TopicResolver {
 mod tests {
     use super::super::client_gate;
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn the_resolver_refuses_the_configs_the_transport_refuses() {
@@ -389,7 +388,7 @@ mod tests {
         }
         .with_override("no.such.property", "1");
         let refused = TopicResolver::new(&config).err();
-        assert_matches!(refused, Some(TransportError::Config(ref m)) if m.contains("no.such.property"),
+        std::assert_matches!(refused, Some(TransportError::Config(ref m)) if m.contains("no.such.property"),
             "{refused:?}");
     }
 

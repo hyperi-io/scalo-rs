@@ -238,7 +238,6 @@ impl FieldSource for serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     fn path(text: &str) -> FieldPath {
         FieldPath::parse(text).unwrap()
@@ -309,7 +308,7 @@ mod tests {
     fn an_unescaped_string_is_borrowed_from_the_payload() {
         let text = br#"{"host":"web-1"}"#;
         let payload = JsonPayload::new(text).unwrap();
-        assert_matches!(
+        std::assert_matches!(
             payload.lookup(&path("host")),
             Lookup::Text(Cow::Borrowed("web-1"))
         );

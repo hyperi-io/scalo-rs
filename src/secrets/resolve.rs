@@ -607,7 +607,6 @@ async fn resolve_aws(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[tokio::test]
     async fn resolve_literal() {
@@ -692,7 +691,7 @@ mod tests {
     #[cfg(not(feature = "secrets-vault"))]
     async fn vault_without_feature_returns_clear_error() {
         let err = resolve("vault:secret/x:k").await.unwrap_err();
-        assert_matches!(err, CredentialError::VaultUnsupported);
+        std::assert_matches!(err, CredentialError::VaultUnsupported);
     }
 
     /// A `vault:` spec with no address configured must say which variables to
@@ -748,7 +747,7 @@ mod tests {
             async { resolve("vault:kv/x:k").await.unwrap_err() },
         )
         .await;
-        assert_matches!(err, CredentialError::Vault(_), "{err:?}");
+        std::assert_matches!(err, CredentialError::Vault(_), "{err:?}");
     }
 
     /// The file's contents, without a leading byte-order mark.
@@ -889,7 +888,7 @@ mod tests {
     #[tokio::test]
     async fn file_spec_with_no_path_is_refused() {
         let err = resolve("file:").await.unwrap_err();
-        assert_matches!(
+        std::assert_matches!(
             err,
             CredentialError::BadSpec(_),
             "expected BadSpec, got {err:?}"
@@ -902,7 +901,7 @@ mod tests {
     #[tokio::test]
     async fn aws_spec_with_no_secret_id_is_refused() {
         let err = resolve("aws:").await.unwrap_err();
-        assert_matches!(
+        std::assert_matches!(
             err,
             CredentialError::BadSpec(_),
             "expected BadSpec, got {err:?}"
@@ -930,7 +929,7 @@ mod tests {
     #[tokio::test]
     async fn aws_spec_with_an_empty_key_is_refused() {
         let err = resolve("aws:name:").await.unwrap_err();
-        assert_matches!(
+        std::assert_matches!(
             err,
             CredentialError::BadSpec(_),
             "expected BadSpec, got {err:?}"
@@ -949,7 +948,7 @@ mod tests {
     async fn vault_spec_with_no_key_is_refused() {
         for spec in ["vault:secret/x:", "vault:secret/x"] {
             let err = resolve(spec).await.unwrap_err();
-            assert_matches!(
+            std::assert_matches!(
                 err,
                 CredentialError::BadSpec(_),
                 "{spec} must be refused as malformed, got {err:?}"
@@ -1051,7 +1050,7 @@ mod tests {
     async fn bao_aliases_share_the_vault_feature_refusal() {
         for spec in ["bao:secret/x:k", "openbao:secret/x:k"] {
             let err = resolve(spec).await.unwrap_err();
-            assert_matches!(
+            std::assert_matches!(
                 err,
                 CredentialError::VaultUnsupported,
                 "{spec} must be refused as vault: is, got {err:?}"

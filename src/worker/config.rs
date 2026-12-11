@@ -238,7 +238,6 @@ fn detected_parallelism() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     /// `async_concurrency: 0` must fail validation, because `fan_out_async`
     /// panics at `step_by(0)`.
@@ -249,7 +248,7 @@ mod tests {
             ..Default::default()
         };
         let err = cfg.validate().unwrap_err();
-        assert_matches!(err, crate::config::ConfigError::InvalidValue { .. });
+        std::assert_matches!(err, crate::config::ConfigError::InvalidValue { .. });
     }
 
     #[test]
@@ -284,7 +283,7 @@ mod tests {
         };
         cfg.max_threads = cfg.effective_max(1);
         let err = cfg.validate().unwrap_err();
-        assert_matches!(err, crate::config::ConfigError::InvalidValue { .. });
+        std::assert_matches!(err, crate::config::ConfigError::InvalidValue { .. });
     }
 
     /// The clamp is a no-op when the ceiling already accommodates the default.
@@ -304,6 +303,6 @@ mod tests {
             ..Default::default()
         };
         let err = cfg.validate().unwrap_err();
-        assert_matches!(err, crate::config::ConfigError::InvalidValue { .. });
+        std::assert_matches!(err, crate::config::ConfigError::InvalidValue { .. });
     }
 }

@@ -576,7 +576,6 @@ impl KafkaSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn merge_user_overrides_win() {
@@ -697,7 +696,7 @@ sasl.mechanism=SCRAM-SHA-512
     #[test]
     fn config_from_file_not_found() {
         let result = config_from_file("/nonexistent/kafka.properties");
-        assert_matches!(result, Err(KafkaConfigError::FileNotFound { .. }));
+        std::assert_matches!(result, Err(KafkaConfigError::FileNotFound { .. }));
     }
 
     // ===================================================================
@@ -936,6 +935,6 @@ sasl.mechanism=SCRAM-SHA-512
         std::fs::write(&path, "key = value\n").unwrap();
 
         let result = config_from_file(&path);
-        assert_matches!(result, Err(KafkaConfigError::UnsupportedFormat { .. }));
+        std::assert_matches!(result, Err(KafkaConfigError::UnsupportedFormat { .. }));
     }
 }

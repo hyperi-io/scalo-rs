@@ -23,7 +23,6 @@
 
 mod common;
 
-use std::assert_matches;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -378,7 +377,7 @@ async fn a_flush_with_the_broker_down_fails_within_its_bound_and_counts_the_loss
     let result = dlq.flush().await;
     let took = started.elapsed();
     eprintln!("flush with the broker down returned {result:?} after {took:?}");
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(DlqError::Kafka(_)),
         "a flush the broker never acked must fail, got {result:?}"
@@ -538,7 +537,7 @@ async fn a_delivery_the_broker_refuses_fails_the_flush_and_is_counted_once() {
         "flush over refused records returned {result:?} after {:?}",
         started.elapsed()
     );
-    assert_matches!(&result, Err(DlqError::Refused(refused)) if refused.len() == 2,
+    std::assert_matches!(&result, Err(DlqError::Refused(refused)) if refused.len() == 2,
         "a refused delivery must fail the flush as refused for good, got {result:?}");
     assert_eq!(dlq.dropped(), 2, "each refused record counted");
 
@@ -589,7 +588,7 @@ async fn fan_out_counts_a_kafka_loss_only_where_no_other_backend_holds_the_entry
             .expect("queued");
     }
     let result = dlq.flush().await;
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(DlqError::Kafka(_)),
         "Kafka was the only backend to take these, and lost them: {result:?}"

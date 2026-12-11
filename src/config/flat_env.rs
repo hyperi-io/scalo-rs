@@ -323,7 +323,6 @@ fn single_underscore_misses(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     /// A single underscore after a section is a miss unless a flat lookup
     /// reads that name or it nests under a longer section.
@@ -677,7 +676,7 @@ mod tests {
     fn load_config_refuses_a_path_that_names_no_file() {
         let err =
             load_config::<Loaded>(Some("/nonexistent/loader.yaml"), "FLATLOADTEST").unwrap_err();
-        assert_matches!(err, super::super::ConfigError::LoadError { .. }, "{err:?}");
+        std::assert_matches!(err, super::super::ConfigError::LoadError { .. }, "{err:?}");
     }
 
     /// Flat env wins over the file.

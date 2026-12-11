@@ -20,7 +20,6 @@
 #![allow(clippy::await_holding_lock)]
 
 #[cfg(feature = "scaling")]
-use std::assert_matches;
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -198,7 +197,7 @@ async fn test_02_server_already_running_error() {
 
     // Attempt to start again
     let result = manager.start_server(&addr).await;
-    assert_matches!(result, Err(MetricsError::AlreadyRunning));
+    std::assert_matches!(result, Err(MetricsError::AlreadyRunning));
 
     // Cleanup
     let _ = manager.stop_server().await;
@@ -217,7 +216,7 @@ async fn test_03_server_not_running_error() {
 
     // Attempt to stop without running server
     let result = manager.stop_server().await;
-    assert_matches!(result, Err(MetricsError::NotRunning));
+    std::assert_matches!(result, Err(MetricsError::NotRunning));
 }
 
 #[tokio::test]
@@ -531,7 +530,7 @@ async fn test_14_invalid_address_error() {
 
     // Attempt to bind to invalid address
     let result = manager.start_server("invalid:address:format").await;
-    assert_matches!(
+    std::assert_matches!(
         result,
         Err(MetricsError::ServerError(_)),
         "expected ServerError for invalid address, got: {result:?}"

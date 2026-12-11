@@ -925,7 +925,6 @@ mod tests {
     use super::*;
     use crate::dlq::config::{FileDlqConfig, RotationPeriod};
     use crate::dlq::entry::DlqSource;
-    use std::assert_matches;
 
     fn tmp_config(dir: &std::path::Path) -> DlqConfig {
         DlqConfig {
@@ -1130,7 +1129,7 @@ mod tests {
         assert!(dlq.is_enabled(), "the config enables it");
 
         let written = dlq.write_confirmed(vec![test_entry("held")]).await;
-        assert_matches!(written, Err(DlqError::AllBackendsFailed(_)), "{written:?}");
+        std::assert_matches!(written, Err(DlqError::AllBackendsFailed(_)), "{written:?}");
         assert_eq!(dlq.dropped(), 0, "a held entry is not a dropped one");
 
         dlq.send(test_entry("a")).await.expect("noop send");
@@ -1152,7 +1151,7 @@ mod tests {
         dlq.send(test_entry("theirs")).await.expect("queued");
 
         let refused = dlq.write_confirmed(vec![test_entry("mine")]).await;
-        assert_matches!(refused, Err(DlqError::File(_)), "got: {refused:?}");
+        std::assert_matches!(refused, Err(DlqError::File(_)), "got: {refused:?}");
         assert_eq!(
             dlq.dropped(),
             1,
@@ -1196,7 +1195,7 @@ mod tests {
             .expect("a backend holds this caller's entry");
         assert_eq!(dlq_lines(dir.path()), 1);
         let flush = dlq.flush().await;
-        assert_matches!(
+        std::assert_matches!(
             flush,
             Err(DlqError::File(_)),
             "the writer whose entry was refused still hears of it: {flush:?}"
@@ -1242,7 +1241,7 @@ mod tests {
         wait_until("tick write refused", || dlq.dropped() >= 1).await;
 
         let flush = dlq.flush().await;
-        assert_matches!(flush, Err(DlqError::File(_)), "got: {flush:?}");
+        std::assert_matches!(flush, Err(DlqError::File(_)), "got: {flush:?}");
         dlq.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1267,7 +1266,7 @@ mod tests {
         wait_until("size write refused", || dlq.dropped() >= 2).await;
 
         let flush = dlq.flush().await;
-        assert_matches!(flush, Err(DlqError::File(_)), "got: {flush:?}");
+        std::assert_matches!(flush, Err(DlqError::File(_)), "got: {flush:?}");
         dlq.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1495,7 +1494,6 @@ mod tests {
         use super::*;
         use crate::dlq::config::{DlqRouting, KafkaDlqConfig};
         use crate::dlq::kafka::unreachable_broker;
-        use std::assert_matches;
 
         /// Kafka alone, with only the barrier and shutdown writing.
         fn kafka_only(send_timeout_ms: u64) -> DlqConfig {
@@ -1568,7 +1566,7 @@ mod tests {
             )
             .expect("spawn");
             let refused = alone.refusal(&over);
-            assert_matches!(
+            std::assert_matches!(
                     refused,
                     Some(crate::transport::DeadLetterReason::TooLarge { bytes, limit })
                         if limit == 1_000_000 - 128 && bytes > limit,
@@ -1660,7 +1658,7 @@ mod tests {
             let dlq = spawn(300);
             dlq.send(test_entry("err")).await.expect("queued");
             let flush = dlq.flush().await;
-            assert_matches!(flush, Err(DlqError::Kafka(_)), "got: {flush:?}");
+            std::assert_matches!(flush, Err(DlqError::Kafka(_)), "got: {flush:?}");
             assert_eq!(dlq.dropped(), 1);
             dlq.shutdown().await.expect("shutdown");
         }
@@ -1748,7 +1746,7 @@ mod tests {
 
             break_file_backend(dir.path());
             let refused = dlq.write_confirmed(vec![test_entry("nowhere")]).await;
-            assert_matches!(
+            std::assert_matches!(
                 refused,
                 Err(DlqError::File(_)),
                 "no backend holds it: {refused:?}"

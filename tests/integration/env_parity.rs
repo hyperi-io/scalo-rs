@@ -12,13 +12,12 @@
 //! to scalo-py's env handling.
 
 use scalo::env::{Environment, get_app_env};
-use std::assert_matches;
 
 /// Test that Environment::detect() returns valid enum.
 #[test]
 fn test_detect_returns_valid_environment() {
     let env = Environment::detect();
-    assert_matches!(
+    std::assert_matches!(
         env,
         Environment::Kubernetes
             | Environment::Docker

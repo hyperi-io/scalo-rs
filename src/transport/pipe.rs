@@ -427,7 +427,6 @@ impl super::traits::FromCascade for PipeTransportConfig {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
 
     #[test]
     fn token_display() {
@@ -636,7 +635,7 @@ mod tests {
         assert_eq!(seqs, [0, 1]);
 
         drop(tx);
-        assert_matches!(
+        std::assert_matches!(
             recv_now(&transport, 10).await,
             Err(TransportError::Closed),
             "nothing further arrives before EOF"
@@ -713,7 +712,7 @@ mod tests {
         let batch = transport.recv(10).await.unwrap();
         let payloads: Vec<&[u8]> = batch.records.iter().map(|r| r.payload.as_ref()).collect();
         assert_eq!(payloads, [&b"a"[..], b"b", b" c ", b"last"]);
-        assert_matches!(transport.recv(10).await, Err(TransportError::Closed));
+        std::assert_matches!(transport.recv(10).await, Err(TransportError::Closed));
     }
 
     #[tokio::test]

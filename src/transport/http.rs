@@ -1678,7 +1678,6 @@ impl super::traits::FromCascade for HttpTransportConfig {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::assert_matches;
     #[cfg(feature = "http-server")]
     use std::sync::atomic::AtomicBool;
 
@@ -2788,7 +2787,7 @@ mod tests {
                 "recv_timeout_ms={recv_timeout_ms}: the server acked 3 records and recv \
                  returned {delivered:?} of them after close()"
             );
-            assert_matches!(
+            std::assert_matches!(
                 receiver.recv(10).await,
                 Err(TransportError::Closed),
                 "Closed must stay terminal once drained"
@@ -3139,7 +3138,7 @@ mod tests {
         let closing =
             tokio::time::timeout(std::time::Duration::from_secs(5), receiver.close()).await;
         let took = started.elapsed();
-        assert_matches!(
+        std::assert_matches!(
             closing,
             Ok(Ok(())),
             "close() waited on the stalled client, got {closing:?}"
