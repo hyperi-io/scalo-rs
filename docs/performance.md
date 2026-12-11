@@ -10,9 +10,10 @@ On the bench host, in order:
 
 1. Run each step with `hyperi-ai remote run --quiet -- <command>`, which takes the exclusive `bench-desktop-ubuntu` lease for the job and drops it after.
 2. Check the 1-minute load is under 0.1 (`uptime`).
-3. Build unpinned: `hyperi-ci bench install-runner`, then `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq --no-run`.
+3. Build unpinned: `hyperi-ci bench install-runner`, then `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack --no-run`.
 4. Warm CPU 0 for 45 s (`taskset -c 0 timeout 45 sh -c 'while :; do :; done'`), then run pinned:
-   `taskset -c 0 cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq -- --default-tool=perf --nocapture`.
+   `taskset -c 0 cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack -- --default-tool=perf --nocapture`.
+   To run one workload, append a filter. It matches the whole `FILE::GROUP::FUNCTION::ID` path, so W4 is `'*::dlq_entry::*'`.
 
 Each arm's teardown prints a `BENCH_ROW` JSON line: its fixture fingerprint, records completed, output digest, allocator and threads. A count that isn't N x B, a digest that differs from the fixture's or a thread that appeared during the run fails the bench.
 
@@ -95,5 +96,17 @@ W6 is the outbound filter engine: what a sender does to a batch when outbound fi
 | `dlq_b64` | one `dlq` rule, `level == "error"`, matching 15 records | filter tier 1 | batch | |
 
 The expected kept set comes from the fixture text, not the engine, and each arm checks the sender's answer: `Ok`, or `FilteredDlq` for `dlq_b64`.
+
+W7 is the outbound sink wrappers: a batch sent through `TieredSink` or `SinkStack` into a memory transport and received back. Code it enters: `src/tiered_sink/tiered.rs` (`send_batch`), `src/sink_stack/mod.rs` (`send_batch`), `src/sink_stack/adaptive.rs`.
+
+| Arm | Adds | Path | Unit | Instructions a record |
+| --- | --- | --- | --- | --- |
+| `copy_b64` | the owned batch | copy | batch | |
+| `direct_b64` | sent to the memory transport and received | memory send recv | batch | |
+| `tiered_b64` | A/B with `direct_b64`: through `TieredSink`'s hot path | tiered hot path | batch | |
+| `stack_b64` | A/B with `direct_b64`: through `SinkStack` with its default fixed gate | sink stack fixed | batch | |
+| `adaptive_b64` | A/B with `direct_b64`: through `SinkStack` with the adaptive gate | sink stack adaptive | batch | |
+
+The drain and sync timers are set to an hour, so neither fires inside a count.
 
 No baseline is recorded yet: the counts come once `hyperi-ci bench table` builds both revisions the same way.

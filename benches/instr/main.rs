@@ -6,14 +6,14 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq
+//! `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack
 //! -- --default-tool=perf` counts each arm's batches. Ids are written by name,
 //! so a new arm never moves another's baseline. docs/performance.md has the
 //! workloads, how to run them on the bench host and the tables.
 //!
 //! W1 the memory transport, W2 the routed sender, W3 the gRPC wire, W4 the
 //! DLQ entry, W5 ingest framing and the spill codec, W6 the outbound filter
-//! engine.
+//! engine, W7 the outbound sink wrappers.
 
 #![cfg_attr(
     target_os = "linux",
@@ -50,6 +50,8 @@ mod w4;
 mod w5;
 #[cfg(target_os = "linux")]
 mod w6;
+#[cfg(target_os = "linux")]
+mod w7;
 
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
@@ -86,6 +88,10 @@ fn setup_w5(name: &str) -> Case {
 #[cfg(target_os = "linux")]
 fn setup_w6(name: &str) -> Case {
     case(&w6::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w7(name: &str) -> Case {
+    case(&w7::arms(), name)
 }
 
 #[cfg(target_os = "linux")]
@@ -149,6 +155,17 @@ fn outbound_filter(one: Case) -> Ran {
 }
 
 #[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w7, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::direct_b64("direct_b64")]
+#[bench::tiered_b64("tiered_b64")]
+#[bench::stack_b64("stack_b64")]
+#[bench::adaptive_b64("adaptive_b64")]
+fn sink_wrappers(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
 library_benchmark_group!(
     name = transport,
     benchmarks = [
@@ -157,7 +174,8 @@ library_benchmark_group!(
         grpc_wire,
         dlq_entry,
         ingest_spill,
-        outbound_filter
+        outbound_filter,
+        sink_wrappers
     ]
 );
 
