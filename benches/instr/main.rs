@@ -1,0 +1,107 @@
+// Project:   scalo
+// File:      benches/instr/main.rs
+// Purpose:   The instr target: scalo's transport workloads counted under Gungraun
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! `cargo bench --bench instr --features transport-memory,transport-grpc,compression
+//! -- --default-tool=perf` counts each arm's batches. Ids are written by name,
+//! so a new arm never moves another's baseline. docs/performance.md has the
+//! workloads, how to run them on the bench host and the tables.
+//!
+//! W1 the memory transport, W2 the routed sender, W3 the gRPC wire.
+
+#![cfg_attr(
+    target_os = "linux",
+    allow(missing_docs, reason = "the bench macros generate the items")
+)]
+#![cfg_attr(
+    target_os = "linux",
+    allow(
+        clippy::significant_drop_tightening,
+        reason = "Gungraun's library_benchmark macro holds a lock to its end"
+    )
+)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::missing_panics_doc,
+    clippy::cast_possible_truncation,
+    reason = "a case that fails to build is a bench bug, and counts fit in u64"
+)]
+
+#[cfg(target_os = "linux")]
+mod harness;
+#[cfg(target_os = "linux")]
+mod records;
+#[cfg(target_os = "linux")]
+mod w1;
+#[cfg(target_os = "linux")]
+mod w2;
+#[cfg(target_os = "linux")]
+mod w3;
+
+#[cfg(target_os = "linux")]
+use std::hint::black_box;
+
+#[cfg(target_os = "linux")]
+use gungraun::{library_benchmark, library_benchmark_group, main};
+#[cfg(target_os = "linux")]
+use harness::{Case, Ran, case, check, config, run};
+
+/// Iterations a bench: the cheapest arm, `copy_b64`, counts past 1e8 instructions.
+#[cfg(target_os = "linux")]
+const N: usize = 30_000;
+
+#[cfg(target_os = "linux")]
+fn setup_w1(name: &str) -> Case {
+    case(&w1::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w2(name: &str) -> Case {
+    case(&w2::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w3(name: &str) -> Case {
+    case(&w3::arms(), name)
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w1, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::send_recv_b64("send_recv_b64")]
+#[bench::commit_b64("commit_b64")]
+fn memory(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w2, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::one_route_b64("one_route_b64")]
+#[bench::two_routes_b64("two_routes_b64")]
+fn routed(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w3, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::to_proto_b64("to_proto_b64")]
+#[bench::encode_b64("encode_b64")]
+#[bench::gzip_b64("gzip_b64")]
+#[bench::zstd_b64("zstd_b64")]
+fn grpc_wire(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
+library_benchmark_group!(name = transport, benchmarks = [memory, routed, grpc_wire]);
+
+#[cfg(target_os = "linux")]
+main!(config = config(), library_benchmark_groups = transport);
+
+#[cfg(not(target_os = "linux"))]
+fn main() {}

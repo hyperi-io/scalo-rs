@@ -147,6 +147,7 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Reference | [dependency-duplication.md](dependency-duplication.md) | Duplicate crate versions in the dependency tree |
 | Reference | [dts-rust-memory-tier-list.md](dts-rust-memory-tier-list.md) | Rust memory structures, tier list |
 | Reference | [vector-baselining.md](vector-baselining.md) | The `baseline` benches |
+| Reference | [performance.md](performance.md) | Instruction counts for the transport hot paths: the `instr` bench, how to run it on the bench host, its workloads and tables |
 
 ---
 
