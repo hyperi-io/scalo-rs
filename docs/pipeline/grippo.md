@@ -8,7 +8,7 @@ Each `grippo-<name>` feature turns on grippo's feature of that name:
 | --- | --- | --- |
 | `grippo-json` | `json` | `grippo::json`: many field paths read from raw JSON in one pass (`Paths`, `Slots`, `LiteralIndex`), top-level keys found, stripped and set on raw bytes, and the nesting-depth check |
 | `grippo-compare-number` | `compare-number` | `json::Compare::Number`: a literal row compared as a number. Pulls `serde_json` |
-| `grippo-record` | `record` | `grippo::record`: a record read by field path |
+| `grippo-record` | `record` | `grippo::record`: a record read by field path. With `parse`, `Fields::write_json` writes parsed fields as one JSON object |
 | `grippo-expr` | `expr` | `grippo::expr::Program`: a CEL filter lowered to native tests |
 | `grippo-field` | `field` | `grippo::field`: the grok field scanners and their checks, with no parser |
 | `grippo-time` | `time` | `grippo::time`: timestamp text in Java and strftime formats |
