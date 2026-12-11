@@ -6,12 +6,13 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `cargo bench --bench instr --features transport-memory,transport-grpc,compression
+//! `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq
 //! -- --default-tool=perf` counts each arm's batches. Ids are written by name,
 //! so a new arm never moves another's baseline. docs/performance.md has the
 //! workloads, how to run them on the bench host and the tables.
 //!
-//! W1 the memory transport, W2 the routed sender, W3 the gRPC wire.
+//! W1 the memory transport, W2 the routed sender, W3 the gRPC wire, W4 the
+//! DLQ entry, W5 ingest framing and the spill codec.
 
 #![cfg_attr(
     target_os = "linux",
@@ -42,6 +43,10 @@ mod w1;
 mod w2;
 #[cfg(target_os = "linux")]
 mod w3;
+#[cfg(target_os = "linux")]
+mod w4;
+#[cfg(target_os = "linux")]
+mod w5;
 
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
@@ -66,6 +71,14 @@ fn setup_w2(name: &str) -> Case {
 #[cfg(target_os = "linux")]
 fn setup_w3(name: &str) -> Case {
     case(&w3::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w4(name: &str) -> Case {
+    case(&w4::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w5(name: &str) -> Case {
+    case(&w5::arms(), name)
 }
 
 #[cfg(target_os = "linux")]
@@ -98,7 +111,30 @@ fn grpc_wire(one: Case) -> Ran {
 }
 
 #[cfg(target_os = "linux")]
-library_benchmark_group!(name = transport, benchmarks = [memory, routed, grpc_wire]);
+#[library_benchmark(setup = setup_w4, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::entry_b64("entry_b64")]
+#[bench::write_b64("write_b64")]
+#[bench::capped_b64("capped_b64")]
+fn dlq_entry(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w5, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::frame_b64("frame_b64")]
+#[bench::encode_b64("encode_b64")]
+#[bench::decode_b64("decode_b64")]
+fn ingest_spill(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
+library_benchmark_group!(
+    name = transport,
+    benchmarks = [memory, routed, grpc_wire, dlq_entry, ingest_spill]
+);
 
 #[cfg(target_os = "linux")]
 main!(config = config(), library_benchmark_groups = transport);
