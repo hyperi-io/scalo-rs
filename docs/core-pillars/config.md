@@ -213,6 +213,8 @@ Reloads are at least `debounce` (500 ms) apart. A trigger inside that window rel
 
 The poll reloads on any change to the file's resolved target, device, inode, length or mtime, so a k8s ConfigMap swap to an older file reloads too. A reload that fails keeps the last good config live and retries the same change, first after twice the poll interval, doubling to a minute, until one succeeds.
 
+`with_sources(sources)` polls more files beside the config file, such as a directory of rules it points at. `WatchSource::dir(path, &["yaml", "yml"])` lists the directory again on every poll, and `WatchSource::File(path)` names one file. A source file added, edited or removed reloads, where a missing config file keeps the last good config. A service driving `ConfigWatch` itself uses the same `with_sources`, and after a reload that moves the sources it calls `set_sources` and then `prime`.
+
 `with_registry_update(key)` makes the reloader call `registry::update(key)` after a
 successful reload, firing any `registry::on_change(key, cb)` subscribers:
 
@@ -264,6 +266,7 @@ inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs)
 | `config::registry::sections() -> Vec<...>` | Dump the registry (powers `/config`) |
 | `scalo::SensitiveString` | Redacted-on-serialise wrapper, `.expose()` to read |
 | `ConfigReloader::new(...).start() -> JoinHandle<()>` | Hot-reload driver (builder-style) |
+| `ConfigReloader::with_sources(sources)` / `ConfigWatch::with_sources` / `set_sources` | Poll more files or directories (`WatchSource`) beside the config file |
 | `SharedConfig<T>::get()` / `read()` | Reader for the reloader's current value, behind a `parking_lot` read lock |
 | `SharedConfig<T>::snapshot()` | The version and a clone of the config, read under one lock, so the pair never straddles a reload |
 
