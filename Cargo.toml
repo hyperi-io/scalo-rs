@@ -395,7 +395,7 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 memchr = { version = ">=2.8.4, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
-grippo = { git = "https://github.com/hyperi-io/grippo-rs", rev = "f3af880ab2f8cd310b3f506fdc4ce273bda5d098", default-features = false, features = ["framing"] }
+grippo = { git = "https://github.com/hyperi-io/grippo-rs", rev = "bb3d4e1a0c2ff246d077f46654c07a6e5bd2e825", default-features = false, features = ["framing"] }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 # The per-process key for `logger.hash_redaction` when LOG_SCRUB_HASH_KEY is unset.
