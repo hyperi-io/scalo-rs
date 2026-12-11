@@ -86,7 +86,7 @@ pub struct KafkaConfig {
     pub password: Option<scalo::SensitiveString>,
 }
 
-// Flat K8s spellings (`DFE_LOADER_KAFKA_BROKERS`) the struct accepts.
+// Flat K8s spellings (`MY_APP_KAFKA_BROKERS`) the struct accepts.
 impl ApplyFlatEnv for LoaderConfig {
     fn apply_flat_env(&mut self, prefix: &str) {
         if let Some(brokers) = flat_env_list(prefix, "KAFKA_BROKERS") {
@@ -107,7 +107,7 @@ the `/config` admin endpoint. See
 
 YAML config files (`defaults.yaml`, `settings.yaml`,
 `settings.{env}.yaml`), or the one file `--config` names, populate these
-structs. ENV vars override (`DFE_LOADER__KAFKA__BROKERS=...`, double
+structs. ENV vars override (`MY_APP__KAFKA__BROKERS=...`, double
 underscore for nesting). YAML follows scalo's rules -- `yes` is text, a
 repeated key is an error, a null into a `String` field is an error -- see
 [core-pillars/config.md](core-pillars/config.md#yaml-parsing-rules).
@@ -137,7 +137,7 @@ impl ServiceApp for LoaderCli {
     type Config = LoaderConfig;
 
     fn name(&self) -> &str { "my-loader" }
-    fn env_prefix(&self) -> &str { "DFE_LOADER" }
+    fn env_prefix(&self) -> &str { "MY_APP" }
     fn version_info(&self) -> VersionInfo {
         VersionInfo::new("my-loader", env!("CARGO_PKG_VERSION"))
     }
