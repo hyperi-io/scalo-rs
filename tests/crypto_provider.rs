@@ -85,13 +85,23 @@ impl ServiceApp for ProbeApp {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certified.signing_key.serialize_der(),
         ));
-        let built = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], key)
+        let server_config = |e: rustls::Error| CliError::Service(format!("server config: {e}"));
+        let built = rustls::crypto::CryptoProvider::get_default()
+            .ok_or_else(|| CliError::Service("no process-default crypto provider".to_owned()))
+            .and_then(|provider| {
+                rustls::ServerConfig::builder_with_provider(std::sync::Arc::clone(provider))
+                    .with_safe_default_protocol_versions()
+                    .map_err(server_config)
+            })
+            .and_then(|builder| {
+                builder
+                    .with_no_client_auth()
+                    .with_single_cert(vec![certified.cert.der().clone()], key)
+                    .map_err(server_config)
+            })
             .map(|config| {
                 println!("{MARKER}{:?}", config.crypto_provider().key_provider);
-            })
-            .map_err(|e| CliError::Service(format!("server config: {e}")));
+            });
         std::future::ready(built)
     }
 }
