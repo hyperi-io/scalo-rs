@@ -16,7 +16,7 @@ The cascade is **7 layers** -- one typed view assembled from CLI args, env vars,
 | # | Source | Notes |
 | --- | -------- | ------- |
 | 1 | CLI args | `Config::merge_cli(args)` after `Config::new` |
-| 2 | Environment variables | Prefix from `ConfigOptions::env_prefix`, double-underscore for nesting (`DFE_LOADER__KAFKA__BROKERS`). An empty prefix reads no env var and logs a warning, so `PATH`, `HOME` and the rest never reach config. A value is parsed: `8080` is a number, `true` a bool, `[a, b]` a list. A field that refuses the parsed value gets the text as set, trimmed, so `0123` reaches a `String` field as `0123` and a `u16` as 123 |
+| 2 | Environment variables | Prefix from `ConfigOptions::env_prefix`, double-underscore for nesting (`MY_APP__KAFKA__BROKERS`). An empty prefix reads no env var and logs a warning, so `PATH`, `HOME` and the rest never reach config. A value is parsed: `8080` is a number, `true` a bool, `[a, b]` a list. A field that refuses the parsed value gets the text as set, trimmed, so `0123` reaches a `String` field as `0123` and a `u16` as 123 |
 | 3 | `.env` file | `./.env` (plus `~/.env` beneath it with `load_home_dotenv`), loaded by `dotenvy` into env vars -- same precedence as layer 2. Parent directories are not searched. Not read at all when a file is named: `--config`, or a path given to `load_typed` or `flat_env::load_config` |
 | - | Managed policy | Opt-in: Group Policy on Windows, MDM managed preferences on macOS, when `ConfigOptions::managed` or `load_typed_managed` names the store. See [managed-config.md](managed-config.md) |
 | 4 | `settings.{env}.yaml` | `{env}` from `APP_ENV` / `ENVIRONMENT` / `ENV`, else the `app_env` key the other layers give, else `ConfigOptions::app_env` (default `development`) |
@@ -73,7 +73,7 @@ An env var's text is typed by its own rule, shared with scalo-py: `true`, `false
 ```rust
 use scalo::config::{self, ConfigOptions};
 
-config::setup(ConfigOptions { env_prefix: "DFE_LOADER".into(), ..Default::default() })?;
+config::setup(ConfigOptions { env_prefix: "MY_APP".into(), ..Default::default() })?;
 
 let cfg = config::get();
 let brokers = cfg.get_string_list("kafka.brokers").unwrap();
@@ -166,8 +166,8 @@ See [sensitive.rs](../../src/config/sensitive.rs).
 
 ## Flat-env bridge (Kubernetes)
 
-K8s `ConfigMap` / `env:` blocks emit flat env vars (`DFE_LOADER_KAFKA_BROKERS=...`),
-but Figment's nested convention is double-underscore (`DFE_LOADER__KAFKA__BROKERS`).
+K8s `ConfigMap` / `env:` blocks emit flat env vars (`MY_APP_KAFKA_BROKERS=...`),
+but Figment's nested convention is double-underscore (`MY_APP__KAFKA__BROKERS`).
 Without bridging, K8s overrides silently fail to apply.
 
 `ApplyFlatEnv` is implemented on the config struct, and names each flat variable
@@ -185,12 +185,14 @@ impl ApplyFlatEnv for LoaderConfig {
 }
 
 let mut cfg: LoaderConfig = config::get().unmarshal()?;
-cfg.apply_flat_env("DFE_LOADER");
+cfg.apply_flat_env("MY_APP");
 ```
 
-This reads `DFE_LOADER_KAFKA_BROKERS` into `kafka.brokers`, so apps accept both
+This reads `MY_APP_KAFKA_BROKERS` into `kafka.brokers`, so apps accept both
 flat (K8s) and nested (double-underscore) forms. `config::load_typed` and
 `flat_env::load_config` call it for you. See [flat_env.rs](../../src/config/flat_env.rs).
+
+The sections scalo reads for itself (`metrics`, `memory`, `version_check` and the rest of the registry) have no flat bridge beyond the names their code reads, so `MY_APP_METRICS_ADDRESS` sets nothing. Once the service runtime has started, `flat_env::warn_single_underscore_env(prefix)` logs a WARN for each prefixed env var with one underscore after a registered section, unless a flat lookup read that name or it nests under a longer section. A `ServiceApp` gets it from `start_service`.
 
 ---
 

@@ -46,7 +46,7 @@ VersionCheck::new(config).check_on_startup();
 
 All settings live under the `version_check` cascade key. The env form
 nests with a double underscore through the app's prefix, e.g.
-`DFE_LOADER_VERSION_CHECK__ENABLED=false`.
+`MY_APP_VERSION_CHECK__ENABLED=false`.
 
 ```yaml
 version_check:

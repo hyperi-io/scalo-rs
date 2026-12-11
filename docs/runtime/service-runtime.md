@@ -185,7 +185,7 @@ pub trait ServiceApp: Sized {
 | Method | Required? | Purpose |
 | -------- | ----------- | --------- |
 | `name` | yes | Service name -- log tags, OTel `service.name`, the manifest's `app`. The metric prefix is `metrics.namespace`, bare by default |
-| `env_prefix` | yes | Prefix for env-var config overrides (`DFE_LOADER_*`) |
+| `env_prefix` | yes | Prefix for env-var config overrides (`MY_APP_*`) |
 | `version_info` | yes | Version + commit + build timestamp |
 | `common_args` | yes | Returns the embedded `CommonArgs` clap struct |
 | `load_config` | yes | App-specific config load (typically one `config::load_typed` call) |
