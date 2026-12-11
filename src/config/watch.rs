@@ -32,6 +32,7 @@
 //! # }
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -53,6 +54,35 @@ pub enum ConfigTrigger {
     Sighup,
 }
 
+/// A file or directory a [`ConfigWatch`] polls beside its main path.
+///
+/// Unlike the main path, a source counts a file that goes away as a change:
+/// a transform file deleted from a directory is an edit to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchSource {
+    /// One file, which may be absent.
+    File(PathBuf),
+    /// The files directly in `path` with one of `extensions` (any file when
+    /// empty), listed again on every poll. An unreadable directory holds none.
+    Dir {
+        /// The directory.
+        path: PathBuf,
+        /// Extensions matched without their dot, ignoring case.
+        extensions: Vec<String>,
+    },
+}
+
+impl WatchSource {
+    /// The files in `path` with one of `extensions`, such as `&["yaml", "yml"]`.
+    #[must_use]
+    pub fn dir(path: impl Into<PathBuf>, extensions: &[&str]) -> Self {
+        Self::Dir {
+            path: path.into(),
+            extensions: extensions.iter().map(|e| (*e).to_string()).collect(),
+        }
+    }
+}
+
 /// Trigger source for config changes: file mtime polling, a periodic tick and
 /// SIGHUP, in any combination.
 ///
@@ -63,10 +93,11 @@ pub enum ConfigTrigger {
 /// twice the poll interval and doubles to a minute.
 pub struct ConfigWatch {
     path: Option<PathBuf>,
-    /// The file as last applied.
-    last: Option<Fingerprint>,
+    sources: Vec<WatchSource>,
+    /// The files as last applied.
+    last: Option<Snapshot>,
     /// A change handed out and not yet applied, and when to hand it out again.
-    pending: Option<(Fingerprint, Instant)>,
+    pending: Option<(Snapshot, Instant)>,
     retry_delay: Duration,
     poll_interval: Duration,
     poll_timer: Option<tokio::time::Interval>,
@@ -84,12 +115,10 @@ impl ConfigWatch {
     /// never blocks and never touches the filesystem.
     #[must_use]
     pub fn new(path: Option<PathBuf>, poll_interval: Duration) -> Self {
-        let poll_timer = path
-            .as_ref()
-            .filter(|_| poll_interval > Duration::ZERO)
-            .map(|_| tokio::time::interval(poll_interval));
+        let poll_timer = poll_timer(path.is_some(), poll_interval);
         Self {
             path,
+            sources: Vec::new(),
             last: None,
             pending: None,
             retry_delay: poll_interval * 2,
@@ -101,12 +130,28 @@ impl ConfigWatch {
         }
     }
 
-    /// Seed the baseline so the first change AFTER now is the first trigger.
-    /// Without this the first poll of an existing file counts as a change.
-    pub async fn prime(&mut self) {
-        if let Some(ref path) = self.path {
-            self.last = fingerprint(path).await;
+    /// Also poll `sources`, under the same interval as the main path.
+    #[must_use]
+    pub fn with_sources(mut self, sources: impl IntoIterator<Item = WatchSource>) -> Self {
+        self.set_sources(sources);
+        self
+    }
+
+    /// Replace the sources, for a reload that moved them. Call
+    /// [`prime`](Self::prime) after, or the move itself fires as a change.
+    pub fn set_sources(&mut self, sources: impl IntoIterator<Item = WatchSource>) {
+        self.sources = sources.into_iter().collect();
+        if self.poll_timer.is_none() {
+            self.poll_timer = poll_timer(!self.sources.is_empty(), self.poll_interval);
         }
+    }
+
+    /// Take the files as they are now as applied, so the first change AFTER
+    /// now is the first trigger. Without this the first poll of an existing
+    /// file counts as a change. A pending change is dropped.
+    pub async fn prime(&mut self) {
+        self.last = Some(self.snapshot().await);
+        self.pending = None;
     }
 
     /// Record that the change [`next_trigger`](Self::next_trigger) last
@@ -178,13 +223,12 @@ impl ConfigWatch {
     /// Whether a poll should hand out a change: one not seen before, or a
     /// pending one whose retry time has come.
     async fn file_changed(&mut self) -> bool {
-        let Some(ref path) = self.path else {
-            return false;
-        };
-        let Some(current) = fingerprint(path).await else {
-            return false;
-        };
-        if self.last.as_ref() == Some(&current) {
+        let current = self.snapshot().await;
+        let unchanged = self
+            .last
+            .as_ref()
+            .map_or(current == Snapshot::default(), |last| *last == current);
+        if unchanged {
             self.pending = None;
             return false;
         }
@@ -225,6 +269,70 @@ impl ConfigWatch {
             }
         }
     }
+
+    /// The watched files now. A main path that cannot be read keeps its last
+    /// fingerprint, so the last good config stays.
+    async fn snapshot(&self) -> Snapshot {
+        let main = match &self.path {
+            Some(path) => match fingerprint(path).await {
+                Some(found) => Some(found),
+                None => self.last.as_ref().and_then(|last| last.main.clone()),
+            },
+            None => None,
+        };
+        let mut sources = BTreeMap::new();
+        for source in &self.sources {
+            match source {
+                WatchSource::File(path) => {
+                    if let Some(found) = fingerprint(path).await {
+                        sources.insert(path.clone(), found);
+                    }
+                }
+                WatchSource::Dir { path, extensions } => {
+                    for file in list_dir(path, extensions).await {
+                        if let Some(found) = fingerprint(&file).await {
+                            sources.insert(file, found);
+                        }
+                    }
+                }
+            }
+        }
+        Snapshot { main, sources }
+    }
+}
+
+/// A poll timer for `interval` when there is something to poll and the
+/// interval is not zero.
+fn poll_timer(watched: bool, interval: Duration) -> Option<tokio::time::Interval> {
+    (watched && interval > Duration::ZERO).then(|| tokio::time::interval(interval))
+}
+
+/// The entries of `dir` whose extension is in `extensions`, or every entry
+/// when it is empty.
+async fn list_dir(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return files;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let wanted = extensions.is_empty()
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| extensions.iter().any(|want| want.eq_ignore_ascii_case(ext)));
+        if wanted {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// Every watched file's fingerprint at one poll.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Snapshot {
+    main: Option<Fingerprint>,
+    sources: BTreeMap<PathBuf, Fingerprint>,
 }
 
 /// Await one tick of an optional timer. `None` parks forever.
@@ -367,6 +475,87 @@ mod tests {
 
         assert!(fingerprint(&path).await.is_some());
         assert!(fingerprint(&dir.path().join("absent.txt")).await.is_none());
+    }
+
+    /// Whether no trigger comes within 150 ms.
+    async fn quiet(watch: &mut ConfigWatch) -> bool {
+        tokio::time::timeout(Duration::from_millis(150), watch.next_trigger())
+            .await
+            .is_err()
+    }
+
+    /// Whether a file change comes within 5 s.
+    async fn fires(watch: &mut ConfigWatch) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), watch.next_trigger())
+            .await
+            .is_ok_and(|trigger| trigger == ConfigTrigger::FileChanged)
+    }
+
+    /// A directory source fires on a matching file added, edited or removed,
+    /// and ignores files without a listed extension.
+    #[tokio::test]
+    async fn a_dir_source_fires_on_add_edit_and_remove() {
+        let dir = TempDir::new().expect("tempdir");
+        let kept = dir.path().join("a.yaml");
+        std::fs::write(&kept, "a: 1").expect("write");
+        std::fs::write(dir.path().join("notes.txt"), "x").expect("write");
+
+        let source = WatchSource::dir(dir.path(), &["yaml", "yml"]);
+        assert!(
+            !ConfigWatch::new(None, Duration::ZERO)
+                .with_sources([source.clone()])
+                .is_armed(),
+            "a zero interval arms nothing"
+        );
+        let mut watch = ConfigWatch::new(None, Duration::from_millis(10)).with_sources([source]);
+        assert!(watch.is_armed());
+        watch.prime().await;
+
+        std::fs::write(dir.path().join("notes.txt"), "longer text").expect("edit");
+        assert!(
+            quiet(&mut watch).await,
+            "an unlisted extension is not watched"
+        );
+
+        let steps: [(&str, Box<dyn Fn()>); 3] = [
+            (
+                "added",
+                Box::new(|| std::fs::write(dir.path().join("b.YML"), "b: 1").expect("add")),
+            ),
+            (
+                "edited",
+                Box::new(|| std::fs::write(&kept, "a: 2, longer").expect("edit")),
+            ),
+            (
+                "removed",
+                Box::new(|| std::fs::remove_file(&kept).expect("remove")),
+            ),
+        ];
+        for (name, step) in steps {
+            step();
+            assert!(fires(&mut watch).await, "{name}");
+            watch.applied();
+            assert!(quiet(&mut watch).await, "{name}: applied, then quiet");
+        }
+    }
+
+    /// Moving the sources and priming takes the new files as applied.
+    #[tokio::test]
+    async fn set_sources_then_prime_is_quiet() {
+        let first = TempDir::new().expect("tempdir");
+        let second = TempDir::new().expect("tempdir");
+        std::fs::write(second.path().join("t.yaml"), "t: 1").expect("write");
+
+        let mut watch = ConfigWatch::new(None, Duration::from_millis(10))
+            .with_sources([WatchSource::dir(first.path(), &["yaml"])]);
+        watch.prime().await;
+        watch.set_sources([WatchSource::File(second.path().join("t.yaml"))]);
+        watch.prime().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), watch.next_trigger())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

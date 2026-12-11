@@ -79,7 +79,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use super::shared::SharedConfig;
-use super::watch::{ConfigTrigger, ConfigWatch};
+use super::watch::{ConfigTrigger, ConfigWatch, WatchSource};
 
 /// Boxed error type for reload/validate callbacks.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -90,7 +90,7 @@ pub struct ReloaderConfig {
     /// Path to config file to watch for changes (None = no file watching).
     pub config_path: Option<PathBuf>,
 
-    /// File polling interval. Only used when `config_path` is Some.
+    /// File polling interval, for `config_path` and any `with_sources`.
     /// `Duration::ZERO` turns the poll off. Default: 5 seconds.
     pub poll_interval: Duration,
 
@@ -137,6 +137,7 @@ pub struct ConfigReloader<T: Clone + Send + Sync + 'static> {
     reload_fn: Arc<dyn Fn() -> Result<T, BoxError> + Send + Sync>,
     validate_fn: Arc<dyn Fn(&T) -> Result<(), BoxError> + Send + Sync>,
     post_reload_hooks: Vec<PostReloadHook<T>>,
+    sources: Vec<WatchSource>,
 }
 
 impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
@@ -158,7 +159,17 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
             reload_fn: Arc::new(reload_fn),
             validate_fn: Arc::new(validate_fn),
             post_reload_hooks: Vec::new(),
+            sources: Vec::new(),
         }
+    }
+
+    /// Also reload when a file in `sources` is added, edited or removed, such
+    /// as a directory of rules the config points at. Polled every
+    /// `poll_interval`, and fixed for the life of the reloader.
+    #[must_use]
+    pub fn with_sources(mut self, sources: impl IntoIterator<Item = WatchSource>) -> Self {
+        self.sources.extend(sources);
+        self
     }
 
     /// Add a hook that runs after each successful reload.
@@ -197,7 +208,7 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
     /// Returns a `JoinHandle` that can be used to abort the reloader.
     /// The task runs until cancelled or the process exits.
     pub fn start(self) -> JoinHandle<()> {
-        let has_file = self.config.config_path.is_some();
+        let has_file = self.config.config_path.is_some() || !self.sources.is_empty();
         let has_periodic = self.config.periodic_interval > Duration::ZERO;
         let has_sighup = self.config.enable_sighup;
 
@@ -220,6 +231,7 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
 
         let mut watch =
             ConfigWatch::new(self.config.config_path.clone(), self.config.poll_interval)
+                .with_sources(self.sources.clone())
                 .with_periodic(self.config.periodic_interval)
                 .with_sighup(self.config.enable_sighup);
         watch.prime().await;
