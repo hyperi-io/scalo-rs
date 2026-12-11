@@ -30,7 +30,6 @@ coverage/
 
 # Rust build artefacts
 target/
-Cargo.lock
 **/*.rs.bk
 *.pdb
 *.profraw
