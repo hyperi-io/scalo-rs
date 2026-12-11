@@ -464,6 +464,8 @@ pub(super) async fn start_service<A: ServiceApp>(
         app.version_check_defaults(),
     )
     .await?;
+    #[cfg(feature = "config")]
+    crate::config::flat_env::warn_single_underscore_env(app.env_prefix());
     Ok((config, runtime))
 }
 

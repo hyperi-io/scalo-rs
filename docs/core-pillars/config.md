@@ -192,6 +192,8 @@ This reads `MY_APP_KAFKA_BROKERS` into `kafka.brokers`, so apps accept both
 flat (K8s) and nested (double-underscore) forms. `config::load_typed` and
 `flat_env::load_config` call it for you. See [flat_env.rs](../../src/config/flat_env.rs).
 
+The sections scalo reads for itself (`metrics`, `memory`, `version_check` and the rest of the registry) have no flat bridge beyond the names their code reads, so `MY_APP_METRICS_ADDRESS` sets nothing. Once the service runtime has started, `flat_env::warn_single_underscore_env(prefix)` logs a WARN for each prefixed env var with one underscore after a registered section, unless a flat lookup read that name or it nests under a longer section. A `ServiceApp` gets it from `start_service`.
+
 ---
 
 ## Hot-reload

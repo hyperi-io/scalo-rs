@@ -34,7 +34,20 @@
 //! }
 //! ```
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
+
+/// Every `{PREFIX}_{SUFFIX}` name a flat lookup has asked for, set or not.
+static LOOKED_UP: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Remember that `key` is a flat name something reads.
+fn note_lookup(key: &str) {
+    LOOKED_UP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.to_string());
+}
 
 // ---------------------------------------------------------------------------
 // Runtime helper functions
@@ -47,6 +60,7 @@ use std::str::FromStr;
 #[must_use]
 pub fn flat_env_string(prefix: &str, suffix: &str) -> Option<String> {
     let key = format!("{prefix}_{suffix}");
+    note_lookup(&key);
     match crate::env::var(&key) {
         Some(v) if !v.is_empty() => {
             tracing::debug!(env_var = %key, "flat env override applied");
@@ -109,6 +123,7 @@ pub fn flat_env_parsed<T: FromStr>(prefix: &str, suffix: &str) -> Option<T> {
 #[must_use]
 pub fn flat_env_string_sensitive(prefix: &str, suffix: &str) -> Option<String> {
     let key = format!("{prefix}_{suffix}");
+    note_lookup(&key);
     match crate::env::var(&key) {
         Some(v) if !v.is_empty() => {
             tracing::debug!(env_var = %key, "flat env override applied (sensitive, value masked)");
@@ -237,9 +252,115 @@ where
 // Tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Misspelt nesting
+// ---------------------------------------------------------------------------
+
+/// Warn once for each env var that aims at a registered config section with
+/// one underscore where the cascade nests on two, such as
+/// `APP_METRICS_ADDRESS` for `APP_METRICS__ADDRESS`. As spelt, it sets a flat
+/// key no section reads.
+///
+/// Run it once the sections and their flat names have been read: the service
+/// runtime does after it starts. A flat name scalo has looked up is left out.
+pub fn warn_single_underscore_env(prefix: &str) {
+    if prefix.is_empty() {
+        return;
+    }
+    let sections: Vec<String> = super::registry::sections()
+        .into_iter()
+        .map(|section| section.key)
+        .collect();
+    let looked_up = LOOKED_UP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    for name in single_underscore_misses(names, prefix, &sections, &looked_up) {
+        tracing::warn!(
+            env_var = %name,
+            "env var needs a double underscore after its config section -- \
+             as spelt it is not applied"
+        );
+    }
+}
+
+/// The names in `names` that spell `{prefix}_{SECTION}_{KEY}` for one of
+/// `sections`, or the `__` spelling after the prefix, that nest under no
+/// section and that no flat lookup in `looked_up` asked for.
+fn single_underscore_misses(
+    names: impl Iterator<Item = String>,
+    prefix: &str,
+    sections: &[String],
+    looked_up: &BTreeSet<String>,
+) -> Vec<String> {
+    let lead = format!("{prefix}_");
+    let heads: Vec<String> = sections
+        .iter()
+        .map(|section| section.to_ascii_uppercase().replace('.', "__"))
+        .collect();
+    let mut misses: Vec<String> = names
+        .filter(|name| !looked_up.contains(name))
+        .filter(|name| {
+            let Some(rest) = name.strip_prefix(&lead) else {
+                return false;
+            };
+            let rest = rest.trim_start_matches('_').to_ascii_uppercase();
+            let tails = || {
+                heads
+                    .iter()
+                    .filter_map(|head| rest.strip_prefix(head.as_str()))
+            };
+            // `APP_KAFKA_DLQ__X` nests under `kafka_dlq` even though `kafka` is a section too.
+            let nests = tails().any(|tail| tail.starts_with("__"));
+            !nests && tails().any(|tail| tail.starts_with('_'))
+        })
+        .collect();
+    misses.sort();
+    misses
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A single underscore after a section is a miss unless a flat lookup
+    /// reads that name or it nests under a longer section.
+    #[test]
+    fn single_underscore_misses_cases() {
+        let sections: Vec<String> = ["metrics", "memory", "kafka", "kafka_dlq", "transport.kafka"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let looked_up: BTreeSet<String> = ["APP_MEMORY_LIMIT_BYTES".to_string()].into();
+        // (name, miss)
+        let cases = [
+            ("APP_METRICS_ADDRESS", true),
+            ("APP__METRICS_ADDRESS", true),
+            ("APP_metrics_address", true),
+            ("APP_METRICS__ADDRESS", false),
+            ("APP__METRICS__ADDRESS", false),
+            ("APP_METRICS", false),
+            ("APP_MEMORY_LIMIT_BYTES", false),
+            ("APP_MEMORY_HEADROOM", true),
+            ("APP_KAFKA_DLQ__TOPIC", false),
+            ("APP_KAFKA_BROKERS", true),
+            ("APP_TRANSPORT__KAFKA_BROKERS", true),
+            ("APP_TRANSPORT__KAFKA__BROKERS", false),
+            ("APP_LOG_LEVEL", false),
+            ("OTHER_METRICS_ADDRESS", false),
+            ("APPX_METRICS_ADDRESS", false),
+        ];
+        for (name, miss) in cases {
+            let found = single_underscore_misses(
+                [name.to_string()].into_iter(),
+                "APP",
+                &sections,
+                &looked_up,
+            );
+            assert_eq!(!found.is_empty(), miss, "{name}");
+        }
+    }
 
     #[test]
     fn test_flat_env_string() {
