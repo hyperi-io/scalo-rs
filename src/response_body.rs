@@ -11,7 +11,7 @@
 
 /// Why a capped body read stopped.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum CappedReadError {
+pub enum CappedReadError {
     /// The body declared or ran past the cap.
     #[error("response body over {limit} bytes")]
     TooLarge {
@@ -25,7 +25,12 @@ pub(crate) enum CappedReadError {
 
 /// `response`'s body, refused once it declares or reads more than `limit`
 /// bytes.
-pub(crate) async fn read_capped(
+///
+/// # Errors
+///
+/// [`CappedReadError::TooLarge`] past `limit`, and [`CappedReadError::Read`] when the
+/// connection fails mid-body.
+pub async fn read_capped(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>, CappedReadError> {
@@ -46,4 +51,52 @@ pub(crate) async fn read_capped(
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listener answering one request with `reply`, written as is.
+    fn serve_once(reply: &'static str) -> std::net::SocketAddr {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        addr
+    }
+
+    /// A body is read whole under the cap, decoded when chunked, and refused
+    /// past it whether its length is declared or only read.
+    #[tokio::test]
+    async fn read_capped_cases() {
+        const LENGTH: &str =
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello";
+        const CHUNKED: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n";
+        let cases: [(&str, &'static str, usize, Option<&[u8]>); 4] = [
+            ("declared, under the cap", LENGTH, 5, Some(b"hello")),
+            ("declared, over the cap", LENGTH, 4, None),
+            ("chunked, under the cap", CHUNKED, 5, Some(b"hello")),
+            ("chunked, over the cap", CHUNKED, 4, None),
+        ];
+        for (name, reply, limit, want) in cases {
+            let addr = serve_once(reply);
+            let response = reqwest::get(format!("http://{addr}/")).await.unwrap();
+            let got = read_capped(response, limit).await;
+            match want {
+                Some(body) => assert_eq!(got.unwrap(), body, "{name}"),
+                None => assert!(
+                    matches!(got, Err(CappedReadError::TooLarge { limit: l }) if l == limit),
+                    "{name}: {got:?}"
+                ),
+            }
+        }
+    }
 }
