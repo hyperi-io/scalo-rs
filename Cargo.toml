@@ -494,6 +494,8 @@ jsonschema = { version = ">=0.65.0, <0.66", default-features = false }
 # Pins the delivery_path bench to a CPU set. Already in the graph through tempfile.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = ">=1.1.6, <2", features = ["thread"] }
+# The instr bench's counter. The runner on each bench host is the version this resolves to.
+gungraun = ">=0.20.1, <0.21"
 
 [lints.rust]
 unsafe_code = "deny"
@@ -596,6 +598,13 @@ required-features = ["tiered-sink", "metrics"]
 name = "tls_profiles"
 harness = false
 required-features = ["tls"]
+
+# Instruction counts under Gungraun, Linux only: docs/performance.md.
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["transport-memory", "transport-grpc", "compression"]
 
 # Memory backpressure operational-test harness (not a product binary).
 # Driven under a cgroup --memory limit by scripts/operational-mem-test.sh.
