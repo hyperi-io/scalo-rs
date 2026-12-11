@@ -43,6 +43,26 @@ on:
         default: "core"
         options: [core, full]
         description: "full runs the full test tier on this run. core never lowers a tier."
+      skip-optimize:
+        type: string
+        required: false
+        default: ""
+        description: "'true' to skip PGO and BOLT for this run. Empty = optimisation on."
+      release-unoptimized:
+        type: string
+        required: false
+        default: ""
+        description: "'true' to ship a skip-optimize build under a release tag, this run only."
+      optimize-tier:
+        type: string
+        required: false
+        default: ""
+        description: "'release' to build PGO + BOLT on a run that publishes nothing. Empty = follows whether the run ships."
+      bolt-optimize-args:
+        type: string
+        required: false
+        default: ""
+        description: "Debug only: llvm-bolt flags replacing the defaults. Needs optimize-tier=release, and a run that ships refuses it."
 
 permissions:
   contents: write
@@ -60,6 +80,10 @@ jobs:
       from-head: ${{ inputs.from-head || '' }}
       bump: ${{ inputs.bump || 'auto' }}
       test-tier: ${{ inputs.test-tier || 'core' }}
+      skip-optimize: ${{ inputs.skip-optimize || '' }}
+      release-unoptimized: ${{ inputs.release-unoptimized || '' }}
+      optimize-tier: ${{ inputs.optimize-tier || '' }}
+      bolt-optimize-args: ${{ inputs.bolt-optimize-args || '' }}
       # A timed-out PR run keeps its log, which a lost runner drops (#548). PR runs are always core.
       test-timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 360 }}
     secrets: inherit
