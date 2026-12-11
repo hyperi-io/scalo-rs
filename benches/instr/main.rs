@@ -12,7 +12,8 @@
 //! workloads, how to run them on the bench host and the tables.
 //!
 //! W1 the memory transport, W2 the routed sender, W3 the gRPC wire, W4 the
-//! DLQ entry, W5 ingest framing and the spill codec.
+//! DLQ entry, W5 ingest framing and the spill codec, W6 the outbound filter
+//! engine.
 
 #![cfg_attr(
     target_os = "linux",
@@ -47,6 +48,8 @@ mod w3;
 mod w4;
 #[cfg(target_os = "linux")]
 mod w5;
+#[cfg(target_os = "linux")]
+mod w6;
 
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
@@ -79,6 +82,10 @@ fn setup_w4(name: &str) -> Case {
 #[cfg(target_os = "linux")]
 fn setup_w5(name: &str) -> Case {
     case(&w5::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w6(name: &str) -> Case {
+    case(&w6::arms(), name)
 }
 
 #[cfg(target_os = "linux")]
@@ -131,9 +138,27 @@ fn ingest_spill(one: Case) -> Ran {
 }
 
 #[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w6, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::none_b64("none_b64")]
+#[bench::miss_b64("miss_b64")]
+#[bench::drop_b64("drop_b64")]
+#[bench::dlq_b64("dlq_b64")]
+fn outbound_filter(one: Case) -> Ran {
+    black_box(run(one, N))
+}
+
+#[cfg(target_os = "linux")]
 library_benchmark_group!(
     name = transport,
-    benchmarks = [memory, routed, grpc_wire, dlq_entry, ingest_spill]
+    benchmarks = [
+        memory,
+        routed,
+        grpc_wire,
+        dlq_entry,
+        ingest_spill,
+        outbound_filter
+    ]
 );
 
 #[cfg(target_os = "linux")]

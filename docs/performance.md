@@ -84,4 +84,16 @@ W5 is ingest framing and the spill codec: an NDJSON body framed into records, th
 
 `encode_b64` decodes its last frames in teardown and compares them with the fixture.
 
+W6 is the outbound filter engine: what a sender does to a batch when outbound filters are configured, before the wire. Code it enters: `src/transport/filter/mod.rs` (`partition_outbound`), `src/transport/filter/compiled.rs` (tier-1 rules).
+
+| Arm | Adds | Path | Unit | Instructions a record |
+| --- | --- | --- | --- | --- |
+| `copy_b64` | the owned batch | copy | batch | |
+| `none_b64` | `partition_outbound` with no rules | filter none | batch | |
+| `miss_b64` | one rule, `level == "fatal"`, that no record matches | filter tier 1 | batch | |
+| `drop_b64` | one `drop` rule, `level == "debug"`, matching 5 records | filter tier 1 | batch | |
+| `dlq_b64` | one `dlq` rule, `level == "error"`, matching 15 records | filter tier 1 | batch | |
+
+The expected kept set comes from the fixture text, not the engine, and each arm checks the sender's answer: `Ok`, or `FilteredDlq` for `dlq_b64`.
+
 No baseline is recorded yet: the counts come once `hyperi-ci bench table` builds both revisions the same way.
