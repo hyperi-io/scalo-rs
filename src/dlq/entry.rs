@@ -111,9 +111,9 @@ enum RawReason {
 }
 
 /// Where an entry files a payload it holds whole.
-enum Filed {
-    /// One whole JSON object, under `_json` with its header beside it.
-    Json(Header, Box<RawValue>),
+enum Filed<'a> {
+    /// One whole JSON object's text, under `_json` with its header beside it. Text that fails to parse goes under `_raw`.
+    Json(Header, Cow<'a, str>),
     /// A JSON object nested deeper than [`JSON_DEPTH`], under `_raw` with its header beside it.
     TooDeep(Header),
     /// Anything else, under `_raw`.
@@ -336,7 +336,11 @@ impl Serialize for DlqEntry {
             file(&self.payload)
         };
         let (read, json, raw_reason) = match &filed {
-            Filed::Json(header, json) => (Some(header), Some(json.as_ref()), None),
+            // Borrowed from the payload's text, so the object is not copied.
+            Filed::Json(header, text) => match serde_json::from_str::<&RawValue>(text) {
+                Ok(json) => (Some(header), Some(json), None),
+                Err(_) => (None, None, None),
+            },
             Filed::TooDeep(header) => (Some(header), None, Some(RawReason::Depth)),
             Filed::Raw => (None, None, None),
         };
@@ -417,7 +421,7 @@ impl<'de> Deserialize<'de> for DlqEntry {
 }
 
 /// Where a whole payload goes.
-fn file(payload: &[u8]) -> Filed {
+fn file(payload: &[u8]) -> Filed<'_> {
     let Some(text) = object_text(payload) else {
         return Filed::Raw;
     };
@@ -428,7 +432,7 @@ fn file(payload: &[u8]) -> Filed {
     if !json_depth_within(text.as_bytes(), JSON_DEPTH) {
         return Filed::TooDeep(header);
     }
-    RawValue::from_string(text.into_owned()).map_or(Filed::Raw, |json| Filed::Json(header, json))
+    Filed::Json(header, text)
 }
 
 /// The payload's text when it opens a JSON object, trimmed, with its line breaks as spaces so a file line holds one entry.
