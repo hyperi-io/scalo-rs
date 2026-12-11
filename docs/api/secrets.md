@@ -77,6 +77,8 @@ string, otherwise resolves the inner spec. Failures surface as
 lookup failure, malformed spec, or a spec naming a provider whose
 feature is off.
 
+`resolve` passes any spec it can't read through as a literal, so `Vault:kv/db:pw` reaches a driver as a password. Call `check_spec(spec)` at config load to catch that first: it rejects a malformed spec, a provider this build lacks, and a prefix wrong only in case or leading space, without reading any provider. Its messages never quote more than the prefix. `is_reference(spec)` says whether a spec names a provider rather than carrying the value.
+
 ---
 
 ## Caching
@@ -275,6 +277,8 @@ openbao:
 | `SecretValue::as_bytes() -> &[u8]` | Reveal the raw value as bytes |
 | `resolve(spec) -> String` | Resolve a `vault:<mount>/<path>:<key>`, `bao:`, `openbao:`, `file:`, `aws:`, `env:` or literal credential spec |
 | `resolve_optional(Option<spec>) -> Option<String>` | As `resolve`, but `None`/empty in -> `None` out |
+| `check_spec(spec) -> Result<(), CredentialError>` | Load-time check of a spec's shape, prefix spelling and provider feature, with no provider call |
+| `is_reference(spec) -> bool` | Whether a spec names a provider, near misses included |
 | `CredentialError` | Failure modes for `resolve` / `resolve_optional` |
 | `SecretsError::is_authoritative()` | True for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused, so no cached copy is served. OpenBao: a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token, served stale. AWS: `ResourceNotFoundException`, `AccessDeniedException`, or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../tests/fixtures/secrets_stale_parity.json) |
 

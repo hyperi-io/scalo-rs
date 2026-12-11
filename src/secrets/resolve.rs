@@ -80,19 +80,107 @@ pub enum CredentialError {
 /// cannot be read, a `vault:` or `aws:` lookup fails, the spec is malformed, or
 /// the spec names a provider whose feature is not enabled.
 pub async fn resolve(spec: &str) -> Result<String, CredentialError> {
-    match spec.split_once(':') {
+    match parse(spec)? {
+        Spec::Vault { path, key } => resolve_vault(spec, path, key).await,
+        Spec::File(path) => resolve_file(spec, path).await,
+        Spec::Aws { secret_id, key } => resolve_aws(spec, secret_id, key).await,
+        Spec::Env(var_name) => resolve_env(var_name),
+        Spec::Literal => Ok(spec.to_string()),
+    }
+}
+
+/// The provider prefixes [`resolve`] matches, each exactly as written.
+const PREFIXES: [&str; 6] = ["vault", "bao", "openbao", "file", "aws", "env"];
+
+/// A credential spec split by provider.
+enum Spec<'a> {
+    Vault {
+        path: &'a str,
+        key: &'a str,
+    },
+    File(&'a str),
+    Aws {
+        secret_id: &'a str,
+        key: Option<&'a str>,
+    },
+    Env(&'a str),
+    Literal,
+}
+
+/// Split `spec` the way [`resolve`] reads it.
+fn parse(spec: &str) -> Result<Spec<'_>, CredentialError> {
+    Ok(match spec.split_once(':') {
         Some(("vault" | "bao" | "openbao", rest)) => {
             let (path, key) = parse_vault_spec(rest)?;
-            resolve_vault(spec, path, key).await
+            Spec::Vault { path, key }
         }
-        Some(("file", path)) => resolve_file(spec, parse_file_spec(path)?).await,
+        Some(("file", path)) => Spec::File(parse_file_spec(path)?),
         Some(("aws", rest)) => {
             let (secret_id, key) = parse_aws_spec(rest)?;
-            resolve_aws(spec, secret_id, key).await
+            Spec::Aws { secret_id, key }
         }
-        Some(("env", var_name)) => resolve_env(var_name),
-        _ => Ok(spec.to_string()),
+        Some(("env", var_name)) => Spec::Env(var_name),
+        _ => Spec::Literal,
+    })
+}
+
+/// Whether `spec` names a provider, so its text is a reference and never the
+/// credential itself. A near miss such as `Vault:` or ` env:` counts.
+#[must_use]
+pub fn is_reference(spec: &str) -> bool {
+    near_miss(spec).is_some() || !matches!(parse(spec), Ok(Spec::Literal))
+}
+
+/// The provider prefix `spec` was meant to carry but [`resolve`] will not
+/// match, because of its case or leading whitespace.
+fn near_miss(spec: &str) -> Option<&'static str> {
+    let (head, _) = spec.trim_start().split_once(':')?;
+    PREFIXES.into_iter().find(|prefix| {
+        head.eq_ignore_ascii_case(prefix) && !spec.starts_with(&format!("{prefix}:"))
+    })
+}
+
+/// Check `spec` at config load, without reading any provider.
+///
+/// [`resolve`] passes a spec it cannot read through as a literal, so a typo
+/// reaches a driver as a password and fails there. This rejects the shapes
+/// `resolve` would reject, a provider this build lacks the feature for, and a
+/// prefix that is right but for its case or leading whitespace. A literal
+/// passes. No message quotes more of the spec than its prefix.
+///
+/// # Errors
+/// [`CredentialError::BadSpec`] for a malformed spec or a near-miss prefix,
+/// [`CredentialError::VaultUnsupported`] or
+/// [`CredentialError::AwsUnsupported`] when the feature is not compiled in.
+pub fn check_spec(spec: &str) -> Result<(), CredentialError> {
+    if let Some(prefix) = near_miss(spec) {
+        return Err(CredentialError::BadSpec(format!(
+            "a `{prefix}:` spec is matched exactly -- write it in lower case with no \
+             leading space"
+        )));
     }
+    match parse(spec).map_err(|_| shape_error(spec))? {
+        Spec::Vault { .. } if !cfg!(feature = "secrets-vault") => {
+            Err(CredentialError::VaultUnsupported)
+        }
+        Spec::Aws { .. } if !cfg!(feature = "secrets-aws") => Err(CredentialError::AwsUnsupported),
+        _ => Ok(()),
+    }
+}
+
+/// The parse error for `spec` with its path and key left out.
+fn shape_error(spec: &str) -> CredentialError {
+    let expected = match spec.split_once(':').map(|(prefix, _)| prefix) {
+        Some("aws") => "aws:secret_id or aws:secret_id:key, not an ARN",
+        Some("file") => "file:path",
+        Some(prefix @ ("vault" | "bao" | "openbao")) => {
+            return CredentialError::BadSpec(format!(
+                "a {prefix}: spec is {prefix}:mount/path:key and this one is missing a part"
+            ));
+        }
+        _ => "a known shape",
+    };
+    CredentialError::BadSpec(format!("expected {expected}"))
 }
 
 /// Split the path and key out of a `vault:` spec.
@@ -544,6 +632,49 @@ mod tests {
                 other => panic!("expected MissingEnvVar, got {other:?}"),
             }
         });
+    }
+
+    /// `check_spec` agrees with `resolve` on shape, flags near-miss prefixes
+    /// and missing features, never echoes a path or key, and passes literals.
+    #[test]
+    fn check_spec_cases() {
+        let vault_ok = cfg!(feature = "secrets-vault");
+        let aws_ok = cfg!(feature = "secrets-aws");
+        // (spec, ok, is_reference)
+        let cases: &[(&str, bool, bool)] = &[
+            ("hunter2", true, false),
+            ("", true, false),
+            ("postgres://u:p@h/db", true, false),
+            ("env:DB_PASSWORD", true, true),
+            ("file:/run/secrets/db", true, true),
+            ("vault:kv/data/db:password", vault_ok, true),
+            ("openbao:kv/db:password", vault_ok, true),
+            ("aws:db-secret:password", aws_ok, true),
+            ("vault:kv/data/db", false, true),
+            ("bao:kv/db:", false, true),
+            ("file:", false, true),
+            ("aws:arn:aws:secretsmanager:x", false, true),
+            ("Vault:kv/db:password", false, true),
+            (" env:DB_PASSWORD", false, true),
+            ("FILE:/run/secrets/db", false, true),
+        ];
+        for (spec, ok, reference) in cases {
+            let checked = check_spec(spec);
+            assert_eq!(checked.is_ok(), *ok, "{spec:?}: {checked:?}");
+            assert_eq!(is_reference(spec), *reference, "{spec:?}");
+            if let Err(err) = checked {
+                let text = err.to_string();
+                for secret_part in [
+                    "kv/",
+                    "db-secret",
+                    "password",
+                    "/run/secrets",
+                    "DB_PASSWORD",
+                ] {
+                    assert!(!text.contains(secret_part), "{spec:?} leaked: {text}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
