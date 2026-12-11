@@ -136,6 +136,8 @@ pipeline's `with_dlq` writes each block's dead letters this way.
 
 An error from `write_confirmed` does not say whether a retry can land the entries, and a caller holding a source acknowledgement needs to know. `refusal(&entry)` answers it before the write, per entry: `Some(DeadLetterReason::TooLarge { bytes, limit })` when no backend can ever hold the entry, `None` otherwise. Only a Kafka backend has a ceiling, its producer's `message.max.bytes` less 128 bytes of framing, measured against the entry as written, where a binary or truncated payload grows by a third as base64. A file or HTTP backend beside Kafka takes what Kafka rejects, so such a DLQ rejects nothing.
 
+`screen(entries)` runs `cap` and `refusal` over `(entry, tag)` pairs and splits them into `writable` and `refused`, each entry kept with its tag. Pass `writable` to `write_confirmed`, and settle or count each `Refused { entry, reason, tag }` your own way.
+
 A broker or topic ceiling below the producer's `message.max.bytes` is not seen by `refusal`: the broker rejects the entry after the write. Where Kafka is the only backend, `write_confirmed` then returns `Err(DlqError::Refused(refused))` when that is the only loss the barrier found ([The Kafka barrier](#the-kafka-barrier)). `refused.contains(&entry)` names the caller's entries among them, given each as it was written, so passed through `cap`. A backend holds every other entry of the write. Keep the three ceilings in step all the same ([../transport/backends.md](../transport/backends.md)).
 
 So a caller holding a source acknowledgement:
@@ -266,6 +268,7 @@ dlq:
 | `write_confirmed(entries).await` | Write these entries as a batch of their own and answer whether a backend holds them, to this caller alone. `Err(Refused(refused))` names the entries no backend will ever hold (see [Queue-admission semantics](#queue-admission-semantics)) |
 | `cap(entry)` | The entry as the DLQ writes it: payload and copied header held within `max_payload_bytes`. Every send applies it, so call it only before `refusal` |
 | `refusal(&entry)` | Why no backend can ever hold this entry, or `None`: the permanent refusal a held source releases `Dropped` (needs `transport`). It judges the entry it is given, so pass it through `cap` first |
+| `screen(entries)` | `cap` then `refusal` over `(entry, tag)` pairs, split into `Screened { writable, refused }` with each tag kept (needs `transport`) |
 | `shutdown().await` | Stop the drain and join it. The drain first waits for Kafka acks and counts what none confirmed in `dropped()` (see [Shutdown](#shutdown)) |
 | `is_enabled() / mode() / pending() / dropped()` | Introspection -- `dropped()` totals queue overflow (`dlq_dropped_total{reason="overflow"}`) + disabled-DLQ sends + batches every backend refused + Kafka entries a barrier or the shutdown found lost (`dlq_dropped_total{reason="backends_failed"}` + rate-limited ERROR). A loss `write_confirmed` returns to its caller is in none of them |
 | `DlqEntry::new(service, reason, payload)` + `.with_destination(...)`, `.with_source(...)`, `.with_attempts(...)`, `.truncate_to(max_bytes)` | Entry builder |

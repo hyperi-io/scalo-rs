@@ -73,6 +73,8 @@ pub use config::{DEFAULT_MAX_PAYLOAD_BYTES, DlqConfig, DlqMode, FileDlqConfig, R
 pub use entry::{DlqEntry, DlqSource};
 pub use error::{DlqError, RefusedEntries};
 pub use orchestrator::Dlq;
+#[cfg(feature = "transport")]
+pub use orchestrator::{Refused, Screened};
 
 // Kafka types (only with `dlq-kafka` feature)
 #[cfg(feature = "dlq-kafka")]
