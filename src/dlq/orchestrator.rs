@@ -111,6 +111,29 @@ impl std::io::Write for ByteCount {
     }
 }
 
+/// Dead letters split by [`Dlq::screen`], each with the tag it came in with.
+#[cfg(feature = "transport")]
+#[derive(Debug)]
+pub struct Screened<T> {
+    /// Capped entries some backend can hold, ready for
+    /// [`Dlq::write_confirmed`].
+    pub writable: Vec<(DlqEntry, T)>,
+    /// Entries no backend can ever hold, so no retry lands them.
+    pub refused: Vec<Refused<T>>,
+}
+
+/// A capped dead letter no backend of the DLQ can hold, and why.
+#[cfg(feature = "transport")]
+#[derive(Debug)]
+pub struct Refused<T> {
+    /// The entry after [`Dlq::cap`].
+    pub entry: DlqEntry,
+    /// Why every backend refuses it.
+    pub reason: crate::transport::DeadLetterReason,
+    /// The caller's tag.
+    pub tag: T,
+}
+
 /// Minimum interval between dead-letter-drop ERROR logs. The counters
 /// still move for every dropped entry.
 const DROP_LOG_INTERVAL_MS: u64 = 5_000;
@@ -477,6 +500,27 @@ impl Dlq {
             bytes: size.0,
             limit,
         })
+    }
+
+    /// Each entry passed through [`cap`](Self::cap) and then
+    /// [`refusal`](Self::refusal), split into those a backend can hold and
+    /// those none ever can. The tag rides with its entry, so a caller can
+    /// settle a source offset or count a refusal its own way.
+    #[cfg(feature = "transport")]
+    #[must_use]
+    pub fn screen<T>(&self, entries: impl IntoIterator<Item = (DlqEntry, T)>) -> Screened<T> {
+        let mut screened = Screened {
+            writable: Vec::new(),
+            refused: Vec::new(),
+        };
+        for (entry, tag) in entries {
+            let entry = self.cap(entry);
+            match self.refusal(&entry) {
+                Some(reason) => screened.refused.push(Refused { entry, reason, tag }),
+                None => screened.writable.push((entry, tag)),
+            }
+        }
+        screened
     }
 
     /// Cancel the internal child token (drain flushes its batch and
@@ -1566,6 +1610,54 @@ mod tests {
             let written = serde_json::to_value(&capped).expect("json");
             assert_eq!(written["header_dropped"], serde_json::json!(["_tags"]));
             assert!(written.get("_json").is_some() && written.get("truncated").is_none());
+        }
+
+        /// `screen` caps each entry before judging it and keeps each tag with
+        /// its entry.
+        #[tokio::test]
+        async fn screen_caps_then_splits_on_refusal() {
+            let spawn_with_ceiling = |max: i32| {
+                let mut kafka = unreachable_broker();
+                kafka.sizing.producer.message_max_bytes = Some(max);
+                Dlq::spawn(
+                    &kafka_only(300),
+                    "svc",
+                    Some(&kafka),
+                    CancellationToken::new(),
+                )
+                .expect("spawn")
+            };
+            let entries = || {
+                vec![
+                    // Over a 1 MB ceiling as written, under it once capped.
+                    (DlqEntry::new("svc", "err", vec![0xff; 800_000]), 1),
+                    (DlqEntry::new("svc", "err", vec![b'x'; 100]), 2),
+                    (DlqEntry::new("svc", "err", vec![b'x'; 4_000]), 3),
+                ]
+            };
+            let tags = |s: &Screened<i32>| -> (Vec<i32>, Vec<i32>) {
+                (
+                    s.writable.iter().map(|(_, t)| *t).collect(),
+                    s.refused.iter().map(|r| r.tag).collect(),
+                )
+            };
+
+            let roomy = spawn_with_ceiling(1_000_000).screen(entries());
+            assert_eq!(tags(&roomy), (vec![1, 2, 3], vec![]));
+            assert!(
+                roomy.writable[0].0.payload.len() < 800_000,
+                "writable entries come back capped"
+            );
+
+            let tight = spawn_with_ceiling(2_000).screen(entries());
+            assert_eq!(tags(&tight), (vec![2], vec![1, 3]));
+            assert!(tight.refused.iter().all(|r| matches!(
+                r.reason,
+                crate::transport::DeadLetterReason::TooLarge { limit, .. } if limit == 2_000 - 128
+            )));
+
+            let off = Dlq::disabled().screen(entries());
+            assert_eq!(tags(&off), (vec![1, 2, 3], vec![]));
         }
 
         #[tokio::test]
