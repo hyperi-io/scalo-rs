@@ -162,6 +162,7 @@ mod kafka_env {
 #[cfg(all(feature = "secrets-vault", feature = "config"))]
 mod vault_env {
     use scalo::secrets::{OpenBaoAuth, OpenBaoConfig};
+    use std::assert_matches;
 
     /// All vault/openbao env vars that could interfere with tests.
     const VAULT_ENV_VARS: &[&str] = &[
@@ -213,9 +214,7 @@ mod vault_env {
                 let config = OpenBaoConfig::from_env().expect("Should load from env");
 
                 assert_eq!(config.address, "https://vault.example.com:8200");
-                assert!(
-                    matches!(config.auth, OpenBaoAuth::Token { token } if token.expose() == "s.test-token")
-                );
+                assert_matches!(config.auth, OpenBaoAuth::Token { token } if token.expose() == "s.test-token");
             },
         );
     }
@@ -231,14 +230,13 @@ mod vault_env {
             || {
                 let config = OpenBaoConfig::from_env().expect("Should load from env");
 
-                assert!(matches!(
+                assert_matches!(
                     config.auth,
                     OpenBaoAuth::AppRole {
                         role_id,
                         secret_id,
                         ..
-                    } if role_id == "role-123" && secret_id.expose() == "secret-456"
-                ));
+                    } if role_id == "role-123" && secret_id.expose() == "secret-456");
             },
         );
     }
@@ -253,10 +251,9 @@ mod vault_env {
             || {
                 let config = OpenBaoConfig::from_env().expect("Should load from env");
 
-                assert!(matches!(
+                assert_matches!(
                     config.auth,
-                    OpenBaoAuth::Kubernetes { role, .. } if role == "my-k8s-role"
-                ));
+                    OpenBaoAuth::Kubernetes { role, .. } if role == "my-k8s-role");
             },
         );
     }
@@ -272,9 +269,7 @@ mod vault_env {
                 let config = OpenBaoConfig::from_env().expect("Should load from env");
 
                 assert_eq!(config.address, "https://openbao:8200");
-                assert!(
-                    matches!(config.auth, OpenBaoAuth::Token { token } if token.expose() == "s.openbao-token")
-                );
+                assert_matches!(config.auth, OpenBaoAuth::Token { token } if token.expose() == "s.openbao-token");
             },
         );
     }
@@ -293,9 +288,7 @@ mod vault_env {
 
                 // VAULT_* should win
                 assert_eq!(config.address, "https://vault-wins:8200");
-                assert!(
-                    matches!(config.auth, OpenBaoAuth::Token { token } if token.expose() == "vault-token")
-                );
+                assert_matches!(config.auth, OpenBaoAuth::Token { token } if token.expose() == "vault-token");
             },
         );
     }

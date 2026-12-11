@@ -155,8 +155,8 @@ impl Formatter {
 
 /// `payload` without one trailing `\n` or `\r\n`.
 fn trim_line_end(payload: &[u8]) -> &[u8] {
-    let payload = payload.strip_suffix(b"\n").unwrap_or(payload);
-    payload.strip_suffix(b"\r").unwrap_or(payload)
+    let payload = payload.trim_suffix(b"\n");
+    payload.trim_suffix(b"\r")
 }
 
 /// Whether `payload` starts with a valid `<PRI>`: 1 to 3 digits, 0 to 191.

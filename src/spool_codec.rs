@@ -112,9 +112,7 @@ pub(crate) struct Counted {
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
+        .map_or_default(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The prefix of an entry whose `body` holds `counted` and was compressed with
@@ -239,7 +237,7 @@ pub(crate) enum Unreadable {
 pub(crate) fn written_ms(raw: &[u8]) -> u64 {
     raw.get(5..PREVIOUS_PREFIX_LEN)
         .and_then(|time| time.try_into().ok())
-        .map_or(0, u64::from_le_bytes)
+        .map_or_default(u64::from_le_bytes)
 }
 
 /// Reads an entry's prefix and checks its CRC, borrowing the body.

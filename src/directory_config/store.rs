@@ -756,6 +756,7 @@ fn remove_yaml_key(doc: &mut serde_json::Value, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn table(text: &str) -> DirectoryConfigResult<serde_json::Value> {
         parse_table(text, Path::new("test.yaml"))
@@ -940,8 +941,9 @@ mod tests {
             )
             .await;
 
-        assert!(
-            matches!(result, Err(DirectoryConfigError::KeyPathConflict { .. })),
+        assert_matches!(
+            result,
+            Err(DirectoryConfigError::KeyPathConflict { .. }),
             "expected a refusal, got {result:?}"
         );
         assert_eq!(

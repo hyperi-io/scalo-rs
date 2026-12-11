@@ -179,6 +179,7 @@ fn default_port(uri: &http::Uri) -> u16 {
 
 #[cfg(all(test, any(feature = "transport-http", feature = "transport-grpc")))]
 mod tests {
+    use std::assert_matches;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -387,17 +388,12 @@ mod tests {
 
         slot.point(None);
         let unanswered = send().await;
-        assert!(
-            matches!(unanswered, SendResult::Backpressured),
-            "{unanswered:?}"
-        );
+        assert_matches!(unanswered, SendResult::Backpressured, "{unanswered:?}");
 
         slot.point(Some(wrong.addr));
         let refused = send().await;
-        assert!(
-            matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS")),
-            "the certificate is checked against named.example: {refused:?}"
-        );
+        assert_matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS"),
+            "the certificate is checked against named.example: {refused:?}");
 
         // The endpoint's port wins: the answer's IP at b's port reaches b.
         slot.point(Some(a.addr));
@@ -485,17 +481,12 @@ mod tests {
 
         slot.point(None);
         let unanswered = client.send_batch(&block).await;
-        assert!(
-            matches!(unanswered, SendResult::Backpressured),
-            "{unanswered:?}"
-        );
+        assert_matches!(unanswered, SendResult::Backpressured, "{unanswered:?}");
 
         slot.point(Some(wrong.addr));
         let refused = client.send_batch(&block).await;
-        assert!(
-            matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS")),
-            "the certificate is checked against named.example: {refused:?}"
-        );
+        assert_matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS"),
+            "the certificate is checked against named.example: {refused:?}");
 
         config.proxy = ProxyConfig::System;
         let error = GrpcTransport::builder(&config)

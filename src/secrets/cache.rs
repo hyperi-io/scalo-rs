@@ -261,7 +261,7 @@ impl SecretCache {
             .disk
             .as_ref()
             .and_then(|disk| std::fs::read_dir(&disk.dir).ok())
-            .map_or(0, |entries| entries.count());
+            .map_or_default(|entries| entries.count());
 
         CacheStats {
             memory_entries: self.memory.len(),

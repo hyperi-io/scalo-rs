@@ -372,6 +372,7 @@ impl TransportReceiver for MemoryTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[tokio::test]
     async fn send_and_receive() {
@@ -554,18 +555,16 @@ mod tests {
                 }
             }
 
-            assert!(
-                matches!(ended, Some(TransportError::Closed)),
+            assert_matches!(
+                ended,
+                Some(TransportError::Closed),
                 "recv_timeout_ms={recv_timeout_ms}: expected Closed, got {ended:?}"
             );
             assert_eq!(
                 delivered, 3,
                 "recv_timeout_ms={recv_timeout_ms}: send acked 3 records, recv returned {delivered}"
             );
-            assert!(matches!(
-                transport.recv(2).await,
-                Err(TransportError::Closed)
-            ));
+            assert_matches!(transport.recv(2).await, Err(TransportError::Closed));
         }
     }
 

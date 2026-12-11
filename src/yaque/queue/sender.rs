@@ -63,7 +63,7 @@ impl Sender {
                 (state, open_segment(base, state.segment)?)
             }
             found => {
-                let end = found.map_or(0, |f| f.end);
+                let end = found.map_or_default(|f| f.end);
                 let file = open_segment(base, newest)?;
                 if let Some(found) = found.filter(|f| f.len > f.end) {
                     if let Some(keep) = options.damaged_tail.filter(|_| found.damaged) {

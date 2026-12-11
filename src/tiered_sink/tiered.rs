@@ -1376,7 +1376,7 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
         Some(max) => config.segment_bytes.min(max / 4).max(1),
         None => config.segment_bytes,
     };
-    let segment_reserve = config.max_spool_bytes.map_or(0, |_| segment_bytes);
+    let segment_reserve = config.max_spool_bytes.map_or_default(|_| segment_bytes);
     let options = yaque::Options {
         segment_bytes,
         read_buffer_bytes: config.read_buffer_bytes,
@@ -1565,6 +1565,7 @@ mod tests {
     use crate::transport::{
         PayloadFormat, RecordMeta, TransportBase, TransportError, TransportResult,
     };
+    use std::assert_matches;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
@@ -2624,10 +2625,7 @@ mod tests {
                     "{case}"
                 );
             } else {
-                assert!(
-                    matches!(sent, Err(TieredSinkError::SpoolFull(_))),
-                    "{case}: {sent:?}"
-                );
+                assert_matches!(sent, Err(TieredSinkError::SpoolFull(_)), "{case}: {sent:?}");
                 assert!(
                     started.elapsed() >= Duration::from_millis(wait_ms),
                     "{case}"
@@ -2855,7 +2853,7 @@ mod tests {
         tiered.disk_available.store(false, AtomicOrdering::Relaxed);
 
         let result = tiered.send(&rec(b"should fail")).await;
-        assert!(matches!(result, Err(TieredSinkError::DiskUnavailable)));
+        assert_matches!(result, Err(TieredSinkError::DiskUnavailable));
 
         tiered.shutdown().await;
     }
@@ -2920,8 +2918,9 @@ mod tests {
 
         for payload in [&b"screened"[..], b"refused"] {
             let sent = tiered.send(&rec(payload)).await;
-            assert!(
-                matches!(sent, Err(TieredSinkError::DeadLetter(_))),
+            assert_matches!(
+                sent,
+                Err(TieredSinkError::DeadLetter(_)),
                 "{payload:?}: {sent:?}"
             );
         }
@@ -2936,10 +2935,8 @@ mod tests {
             .inner()
             .answer_fatal(Some(|| TransportError::Send("poison".into())));
         let fatal = tiered.send(&rec(b"other")).await;
-        assert!(
-            matches!(&fatal, Err(TieredSinkError::Sink(cause)) if cause.contains("poison")),
-            "{fatal:?}"
-        );
+        assert_matches!(&fatal, Err(TieredSinkError::Sink(cause)) if cause.contains("poison"),
+            "{fatal:?}");
         tiered.shutdown().await;
     }
 
@@ -3060,8 +3057,9 @@ mod tests {
                 assert!(overflow.is_ok(), "{case}: {overflow:?}");
                 assert_eq!(dlq_reasons(&dir.path().join("dlq")).await.len(), 1);
             } else {
-                assert!(
-                    matches!(overflow, Err(TieredSinkError::SpoolFull(_))),
+                assert_matches!(
+                    overflow,
+                    Err(TieredSinkError::SpoolFull(_)),
                     "{case}: {overflow:?}"
                 );
             }
@@ -3098,10 +3096,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let (tiered, overflow) =
             overflow_into(dir.path(), Some(Arc::clone(&dlq)), &[b'x'; 8_192]).await;
-        assert!(
-            matches!(overflow, Err(TieredSinkError::SpoolFull(_))),
-            "{overflow:?}"
-        );
+        assert_matches!(overflow, Err(TieredSinkError::SpoolFull(_)), "{overflow:?}");
         assert_eq!(tiered.spool_len().await, 1);
         tiered.shutdown().await;
         shutdown.cancel();
@@ -3406,7 +3401,7 @@ mod tests {
                 .render()
                 .lines()
                 .find_map(|line| line.strip_prefix("spool_dropped_without_shutdown_total "))
-                .map_or(0, |value| value.trim().parse().unwrap())
+                .map_or_default(|value| value.trim().parse().unwrap())
         }
 
         fn warned(&self) -> bool {
@@ -3925,8 +3920,9 @@ mod tests {
                 accepted,
                 "sync_on_spill {sync_on_spill}: {second:?}"
             );
-            assert!(
-                matches!(tiered.sync().await, Err(TieredSinkError::Spool(_))),
+            assert_matches!(
+                tiered.sync().await,
+                Err(TieredSinkError::Spool(_)),
                 "sync_on_spill {sync_on_spill}: an explicit sync reports it"
             );
             tiered.shutdown().await;
@@ -4193,10 +4189,7 @@ mod tests {
         tiered.send(&rec(b"fills it")).await.unwrap();
         let (piece, rx) = watched();
         let refused = tiered.send_acked(&rec(b"refused"), piece).await;
-        assert!(
-            matches!(refused, Err(TieredSinkError::SpoolFull(_))),
-            "{refused:?}"
-        );
+        assert_matches!(refused, Err(TieredSinkError::SpoolFull(_)), "{refused:?}");
         assert_eq!(reported(rx).await, DeliveryStatus::Errored, "full spool");
         tiered.shutdown().await;
 
@@ -4218,10 +4211,7 @@ mod tests {
         }
         let (piece, rx) = watched();
         let refused = tiered.send_acked(&rec(b"refused"), piece).await;
-        assert!(
-            matches!(refused, Err(TieredSinkError::SpoolFull(_))),
-            "{refused:?}"
-        );
+        assert_matches!(refused, Err(TieredSinkError::SpoolFull(_)), "{refused:?}");
         assert_eq!(reported(rx).await, DeliveryStatus::Errored, "full disk");
         tiered.shutdown().await;
 
@@ -4260,16 +4250,11 @@ mod tests {
         tiered.send_acked(&rec(b"first"), first).await.unwrap();
         // The open segment is gone from under its handle, as a failing disk leaves it.
         std::fs::remove_file(path.join("0.q")).unwrap();
-        assert!(matches!(
-            tiered.sync().await,
-            Err(TieredSinkError::Spool(_))
-        ));
+        assert_matches!(tiered.sync().await, Err(TieredSinkError::Spool(_)));
         assert_eq!(reported(first_rx).await, DeliveryStatus::Errored);
         let again = tiered.sync().await;
-        assert!(
-            matches!(&again, Err(TieredSinkError::Spool(m)) if m.contains("last sync failed")),
-            "reported again, not flushed again: {again:?}"
-        );
+        assert_matches!(&again, Err(TieredSinkError::Spool(m)) if m.contains("last sync failed"),
+            "reported again, not flushed again: {again:?}");
 
         let (second, second_rx) = watched();
         tiered.send_acked(&rec(b"second"), second).await.unwrap();

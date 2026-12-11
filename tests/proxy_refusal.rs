@@ -46,6 +46,7 @@ use scalo::transport::syslog::{SyslogConfig, SyslogProtocol, SyslogTransport};
 use scalo::transport::{
     PayloadFormat, ProxyConfig, ProxyError, Record, RecordMeta, SendResult, TransportSender,
 };
+use std::assert_matches;
 
 /// The port every transport sends to, which the proxy refuses a tunnel to.
 const TARGET_PORT: u16 = 8443;
@@ -259,13 +260,15 @@ async fn a_refused_connect_holds_the_records() {
             let before = refused_total(&handle.render(), case.label());
             let got = send_through(case, &proxy).await;
 
-            assert!(
-                matches!(got.single, SendResult::Backpressured),
+            assert_matches!(
+                got.single,
+                SendResult::Backpressured,
                 "{name}: send is {:?}",
                 got.single
             );
-            assert!(
-                matches!(got.batch, SendResult::Backpressured),
+            assert_matches!(
+                got.batch,
+                SendResult::Backpressured,
                 "{name}: send_batch is {:?}",
                 got.batch
             );

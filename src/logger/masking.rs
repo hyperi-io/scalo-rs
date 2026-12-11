@@ -426,7 +426,7 @@ fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
     let masked = with_scratch(scrubber, |scratch, report| {
         scrubber.scrub_text_with(text.as_bytes(), scratch, report)
     })?;
-    Some(String::from_utf8_lossy(&masked).into_owned())
+    Some(String::from_utf8_lossy_owned(masked))
 }
 
 thread_local! {

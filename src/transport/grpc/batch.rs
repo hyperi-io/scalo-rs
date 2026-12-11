@@ -153,7 +153,7 @@ fn record_body_len(record: &Record) -> usize {
         key_len(6) + encoded_len_varint(format)
     };
     delimited_len(1, record.payload.len())
-        + delimited_len(2, record.key.as_deref().map_or(0, str::len))
+        + delimited_len(2, record.key.as_deref().map_or_default(str::len))
         + headers
         + timestamp
         + format

@@ -500,6 +500,9 @@ gungraun = ">=0.20.1, <0.21"
 [lints.rust]
 unsafe_code = "deny"
 
+[lints.cargo]
+unused_dependencies = "deny"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 

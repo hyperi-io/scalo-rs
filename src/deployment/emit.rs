@@ -547,6 +547,7 @@ mod tests {
     use crate::deployment::{
         Capability, FieldSpec, HealthContract, ImageProfile, NativeDepsContract, OciLabels,
     };
+    use std::assert_matches;
 
     fn contract_with_catalog() -> DeploymentContract {
         DeploymentContract {
@@ -649,7 +650,7 @@ mod tests {
         // Corrupt one committed file.
         std::fs::write(dir.path().join("capability-catalog.json"), "[]\n").unwrap();
         let err = check_config_artifact_drift(&contract, dir.path()).unwrap_err();
-        assert!(matches!(err, DeploymentError::Drift { .. }), "got {err:?}");
+        assert_matches!(err, DeploymentError::Drift { .. }, "got {err:?}");
     }
 
     #[test]
@@ -658,7 +659,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Never emitted -> files missing -> drift.
         let err = check_config_artifact_drift(&contract, dir.path()).unwrap_err();
-        assert!(matches!(err, DeploymentError::Drift { .. }), "got {err:?}");
+        assert_matches!(err, DeploymentError::Drift { .. }, "got {err:?}");
     }
 
     /// A contract carrying `schema` and one `store` capability holding `field`.

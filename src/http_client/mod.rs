@@ -639,6 +639,7 @@ impl HttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn retryable_status_set() {
@@ -955,10 +956,8 @@ mod tests {
         .unwrap();
 
         let refused = client.get(&format!("http://{other}/?token=t")).await;
-        assert!(
-            matches!(&refused, Err(HttpError::Origin(o)) if *o == format!("http://{other}")),
-            "{refused:?}"
-        );
+        assert_matches!(&refused, Err(HttpError::Origin(o)) if *o == format!("http://{other}"),
+            "{refused:?}");
         let hopped = client
             .get(&format!("http://{home}/away"))
             .await

@@ -181,7 +181,7 @@ fn http_date_wait(_value: &str, _now: std::time::SystemTime) -> Option<Duration>
 pub(crate) fn clock_seed() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::from(d.subsec_nanos()))
+        .map_or_default(|d| u64::from(d.subsec_nanos()))
 }
 
 /// Spread a wait by +/-[`JITTER_PCT`].

@@ -141,9 +141,8 @@ fn parses(json: &[u8]) -> bool {
 /// `record` as a slice of `body`, or a copy when a framing handed back bytes
 /// it did not borrow from the body.
 pub(super) fn slice_of(body: &Bytes, record: &[u8]) -> Bytes {
-    let start = record.as_ptr().addr().wrapping_sub(body.as_ptr().addr());
-    match start.checked_add(record.len()) {
-        Some(end) if end <= body.len() => body.slice(start..end),
-        _ => Bytes::copy_from_slice(record),
+    match body.subslice_range(record) {
+        Some(range) => body.slice(range),
+        None => Bytes::copy_from_slice(record),
     }
 }

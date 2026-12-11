@@ -202,6 +202,7 @@ fn walk_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn defaults_are_permissive_for_typical_filters() {
@@ -224,7 +225,7 @@ mod tests {
             ..Default::default()
         };
         let err = check_payload_budget(101, &b).unwrap_err();
-        assert!(matches!(err, BudgetError::PayloadTooLarge { .. }));
+        assert_matches!(err, BudgetError::PayloadTooLarge { .. });
     }
 
     #[cfg(feature = "expression")]
@@ -245,7 +246,7 @@ mod tests {
         };
         // `a + b + c` parses to 5+ nodes (3 idents, 2 calls).
         let err = check_static_budget("a + b + c", &b).unwrap_err();
-        assert!(matches!(err, BudgetError::TooManyNodes { .. }));
+        assert_matches!(err, BudgetError::TooManyNodes { .. });
     }
 
     #[cfg(feature = "expression")]
@@ -261,7 +262,7 @@ mod tests {
             &b,
         )
         .unwrap_err();
-        assert!(matches!(err, BudgetError::IterationTooDeep { .. }));
+        assert_matches!(err, BudgetError::IterationTooDeep { .. });
     }
 
     #[cfg(feature = "expression")]
@@ -276,7 +277,7 @@ mod tests {
     fn static_budget_surfaces_parse_errors() {
         let b = FilterBudget::default();
         let err = check_static_budget("(((", &b).unwrap_err();
-        assert!(matches!(err, BudgetError::Parse(_)));
+        assert_matches!(err, BudgetError::Parse(_));
     }
 
     /// A parse failure reads as one line with its position, never cel's Debug.

@@ -57,11 +57,13 @@ const RESTRICTED_FUNCTIONS: &[&str] = &[
 /// # Examples
 ///
 /// ```rust,ignore
+/// use std::assert_matches;
+///
 /// let result = classify("has(_table)");
-/// assert!(matches!(result, Ok(ClassifyResult::Tier1)));
+/// assert_matches!(result, Ok(ClassifyResult::Tier1));
 ///
 /// let result = classify("size(tags) > 3");
-/// assert!(matches!(result, Ok(ClassifyResult::Tier2 { .. })));
+/// assert_matches!(result, Ok(ClassifyResult::Tier2 { .. }));
 /// ```
 pub fn classify(expr: &str) -> Result<ClassifyResult, String> {
     classify_compiled(expr).map(|(result, _)| result)

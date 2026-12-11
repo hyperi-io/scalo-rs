@@ -40,6 +40,7 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::mem::DropGuard;
 
 use serde::de::Deserializer;
 use serde::ser::Serializer;
@@ -76,32 +77,6 @@ thread_local! {
     /// instead of `***REDACTED***`. Default: `false` -- every other call
     /// site continues to redact.
     static EXPOSE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Drop-guard for the thread-local exposure flag.
-///
-/// Using a guard (rather than a try/finally pair) ensures the flag is
-/// restored even if the closure passed to [`expose_during`] panics. Held
-/// for the duration of the `expose_during` body, dropped at scope-exit.
-struct ExposeGuard {
-    prev: bool,
-}
-
-impl ExposeGuard {
-    fn enter() -> Self {
-        EXPOSE.with(|e| {
-            let prev = e.get();
-            e.set(true);
-            Self { prev }
-        })
-    }
-}
-
-impl Drop for ExposeGuard {
-    fn drop(&mut self) {
-        let prev = self.prev;
-        EXPOSE.with(|e| e.set(prev));
-    }
 }
 
 /// Run `f` with [`SensitiveString`]'s `Serialize` impl exposing inner values.
@@ -158,7 +133,9 @@ pub fn expose_during<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
-    let _guard = ExposeGuard::enter();
+    // Restores the flag even when `f` panics.
+    let prev = EXPOSE.replace(true);
+    let _restore = DropGuard::new(prev, |prev| EXPOSE.set(prev));
     f()
 }
 

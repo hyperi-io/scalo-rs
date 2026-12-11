@@ -6,6 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
+use std::assert_matches;
 use std::sync::Arc;
 
 use sha2::Digest;
@@ -215,10 +216,7 @@ fn a_stack_overflow_reports_its_trap_code() {
     });
     let mut instance = plugin.instance(()).unwrap();
     let got = run(&mut instance, 4, 0);
-    assert!(
-        matches!(got, Err(CallError::Trap(Trap::StackOverflow))),
-        "{got:?}"
-    );
+    assert_matches!(got, Err(CallError::Trap(Trap::StackOverflow)), "{got:?}");
     assert_eq!(
         run(&mut instance, 0, 1).ok(),
         Some(1),
@@ -270,10 +268,7 @@ fn traps_in_a_row_mark_the_plugin_unhealthy_and_a_success_resets_the_count() {
         assert!(run(&mut instance, 5, 0).is_err());
     }
     assert!(!plugin.is_healthy());
-    assert!(matches!(
-        run(&mut instance, 0, 1),
-        Err(CallError::Unhealthy(3))
-    ));
+    assert_matches!(run(&mut instance, 0, 1), Err(CallError::Unhealthy(3)));
     assert!(matches!(plugin.instance(()), Err(CallError::Unhealthy(3))));
 }
 
@@ -718,6 +713,7 @@ fn a_plugin_loads_from_a_path_named_after_its_file() {
 /// A pull from a real registry, through the shared test containers.
 #[cfg(all(feature = "wasm-oci", feature = "deployment-test-support"))]
 mod registry {
+    use std::assert_matches;
     use std::time::Duration;
 
     use oci_client::client::{ClientConfig, ClientProtocol, Config, ImageLayer};
@@ -843,8 +839,9 @@ mod registry {
         assert_eq!(refused.err().map(|e| e.outcome()), Some("untrusted_signer"));
 
         let capped = pull_insecure_http(&reference, OciAuth::Anonymous, 16).await;
-        assert!(
-            matches!(capped, Err(PullError::TooLarge { .. })),
+        assert_matches!(
+            capped,
+            Err(PullError::TooLarge { .. }),
             "a layer over the cap is refused"
         );
     }

@@ -15,6 +15,7 @@
 //! awaited. A receiver closing the session sends `serverclose` on txnr 0.
 
 use std::collections::VecDeque;
+use std::fmt::NumBuffer;
 use std::io;
 use std::time::Duration;
 
@@ -242,11 +243,11 @@ impl RelpSession {
 
 /// Append one frame to `out`.
 pub(crate) fn encode_frame(txnr: u32, command: &str, data: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(txnr.to_string().as_bytes());
+    out.extend_from_slice(txnr.format_into(&mut NumBuffer::new()).as_bytes());
     out.push(b' ');
     out.extend_from_slice(command.as_bytes());
     out.push(b' ');
-    out.extend_from_slice(data.len().to_string().as_bytes());
+    out.extend_from_slice(data.len().format_into(&mut NumBuffer::new()).as_bytes());
     if !data.is_empty() {
         out.push(b' ');
         out.extend_from_slice(data);

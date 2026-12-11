@@ -27,8 +27,8 @@ pub const FIXTURE: &str = "records.ndjson";
 /// One record's share of the digest, from its place, payload and key.
 #[must_use]
 pub fn weigh(place: usize, payload: &[u8], key: &str) -> u64 {
-    let first = payload.first().copied().map_or(0, u64::from);
-    let last = payload.last().copied().map_or(0, u64::from);
+    let first = payload.first().copied().map_or_default(u64::from);
+    let last = payload.last().copied().map_or_default(u64::from);
     let key = key
         .bytes()
         .fold(0_u64, |h, b| h.wrapping_mul(31) ^ u64::from(b));

@@ -213,6 +213,7 @@ pub(super) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     const AAD: &[u8] = b"test-aad";
 
@@ -229,7 +230,7 @@ mod tests {
     fn wrong_key_fails_authentication() {
         let env = seal("right-key", b"data", AAD).unwrap();
         let err = open("wrong-key", env.as_bytes(), AAD).unwrap_err();
-        assert!(matches!(err, OpenError::Invalid(_)));
+        assert_matches!(err, OpenError::Invalid(_));
     }
 
     #[test]
@@ -242,7 +243,7 @@ mod tests {
         bytes[start] = if bytes[start] == b'A' { b'B' } else { b'A' };
         env = String::from_utf8(bytes).unwrap();
         let err = open("k", env.as_bytes(), AAD).unwrap_err();
-        assert!(matches!(err, OpenError::Invalid(_)));
+        assert_matches!(err, OpenError::Invalid(_));
     }
 
     /// AAD prevents cross-slot file swaps.
@@ -250,7 +251,7 @@ mod tests {
     fn aad_mismatch_fails_authentication() {
         let env = seal("k", b"db-password", b"db_password").unwrap();
         let err = open("k", env.as_bytes(), b"kafka_password").unwrap_err();
-        assert!(matches!(err, OpenError::Invalid(_)));
+        assert_matches!(err, OpenError::Invalid(_));
     }
 
     /// Domain-separated AAD. A future caller using the
@@ -260,7 +261,7 @@ mod tests {
         let env = seal("k", b"db-password", &aad_for("db_password")).unwrap();
         // Same cache_key bytes, no domain prefix -> must fail.
         let err = open("k", env.as_bytes(), b"db_password").unwrap_err();
-        assert!(matches!(err, OpenError::Invalid(_)));
+        assert_matches!(err, OpenError::Invalid(_));
     }
 
     #[test]
@@ -321,7 +322,7 @@ mod tests {
         let aad = aad_for("kat_slot");
         let v1 =
             br#"{"v":1,"nonce":"e6lzvA4Se6gKh6aj","ct":"3YO8ohZ66vGVtcUY3Tv9tgEgzuCFLCA3le_fTcM"}"#;
-        assert!(matches!(open("kat-key", v1, &aad), Err(OpenError::Retired)));
+        assert_matches!(open("kat-key", v1, &aad), Err(OpenError::Retired));
 
         for (sealed, reason) in [
             (
@@ -343,6 +344,6 @@ mod tests {
     #[test]
     fn malformed_envelope_returns_error() {
         let err = open("k", b"not json", AAD).unwrap_err();
-        assert!(matches!(err, OpenError::Invalid(_)));
+        assert_matches!(err, OpenError::Invalid(_));
     }
 }

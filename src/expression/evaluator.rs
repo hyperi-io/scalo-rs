@@ -342,6 +342,7 @@ fn to_json(value: &grippo::Value<'_>) -> ExpressionResult<JsonValue> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
 
     use serde_json::json;
@@ -401,10 +402,7 @@ mod tests {
         }
         let stamp = compile_with_config(r#"timestamp("2024-01-01T00:00:00Z")"#, &time)
             .and_then(|e| e.evaluate(&data));
-        assert!(
-            matches!(stamp, Err(ExpressionError::Evaluation(_))),
-            "{stamp:?}"
-        );
+        assert_matches!(stamp, Err(ExpressionError::Evaluation(_)), "{stamp:?}");
     }
 
     /// `allow_time` lets timestamp() and duration() run inside a condition.

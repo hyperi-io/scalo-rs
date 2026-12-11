@@ -865,6 +865,7 @@ fn is_no_color() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use tracing_subscriber::filter::LevelFilter;
 
     /// The lines `json_layer` prints through the masking writer while `body` runs.
@@ -978,10 +979,8 @@ mod tests {
                 ..LoggerOptions::default()
             };
             let err = setup_with_layers(opts, Vec::new()).unwrap_err();
-            assert!(
-                matches!(&err, LoggerError::SensitiveField(f) if f == field),
-                "{field}: {err}"
-            );
+            assert_matches!(&err, LoggerError::SensitiveField(f) if f == field,
+                "{field}: {err}");
         }
     }
 
@@ -993,10 +992,10 @@ mod tests {
         assert_eq!("Console".parse::<LogFormat>().unwrap(), LogFormat::Text);
         assert_eq!("auto".parse::<LogFormat>().unwrap(), LogFormat::Auto);
         // A bad format string reports InvalidFormat, not InvalidLevel.
-        assert!(matches!(
+        assert_matches!(
             "yaml".parse::<LogFormat>(),
             Err(LoggerError::InvalidFormat(_))
-        ));
+        );
     }
 
     #[test]
@@ -1007,7 +1006,7 @@ mod tests {
 
         // Auto resolves based on environment
         let resolved = LogFormat::Auto.resolve();
-        assert!(matches!(resolved, LogFormat::Json | LogFormat::Text));
+        assert_matches!(resolved, LogFormat::Json | LogFormat::Text);
     }
 
     #[test]
@@ -1414,8 +1413,9 @@ mod tests {
                 tracing::debug!("second debug line");
                 tracing::info!(target: "rdkafka", "rdkafka info line");
                 for bad in ["loud", "", "debug,my_app=trace"] {
-                    assert!(
-                        matches!(handle.set(bad), Err(LoggerError::InvalidLevel(_))),
+                    assert_matches!(
+                        handle.set(bad),
+                        Err(LoggerError::InvalidLevel(_)),
                         "{bad:?} must not parse"
                     );
                 }

@@ -122,6 +122,7 @@ fn bounded_channel(
     feature = "transport-http"
 ))]
 mod tests {
+    use std::assert_matches;
     use std::net::SocketAddr;
     use std::time::Instant;
 
@@ -230,7 +231,7 @@ mod tests {
         )
         .await;
         let elapsed = started.elapsed();
-        assert!(matches!(result, Ok(Err(_))), "{result:?}");
+        assert_matches!(result, Ok(Err(_)), "{result:?}");
         assert!(
             elapsed < Duration::from_secs(1),
             "a 270 ms dial took {elapsed:?}"

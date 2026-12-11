@@ -13,6 +13,7 @@
 
 #![cfg(all(feature = "transport-grpc", feature = "config"))]
 
+use std::assert_matches;
 use std::time::Duration;
 
 use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
@@ -69,7 +70,7 @@ async fn a_factory_built_grpc_receiver_honours_its_acknowledgements_section() {
         .await
         .expect("answered at enqueue")
         .expect("push task");
-    assert!(matches!(answered, SendResult::Ok), "{answered:?}");
+    assert_matches!(answered, SendResult::Ok, "{answered:?}");
 
     // No section: acknowledgements default on, and built armed the server
     // holds the very first push, with no `arm` call after construction.
@@ -90,7 +91,7 @@ async fn a_factory_built_grpc_receiver_honours_its_acknowledgements_section() {
         .await
         .expect("release");
     let answered = pushing.await.expect("push task");
-    assert!(matches!(answered, SendResult::Ok), "{answered:?}");
+    assert_matches!(answered, SendResult::Ok, "{answered:?}");
 
     // Built the plain way, the same key is unarmed until a caller arms it.
     let plain = AnyReceiver::from_config("transport.held")

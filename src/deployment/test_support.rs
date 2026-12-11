@@ -710,6 +710,7 @@ fn mib(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::deployment::{ResourceList, ResourcesContract};
+    use std::assert_matches;
 
     #[test]
     fn docker_hub_references_go_through_the_mirror_and_others_do_not() {
@@ -852,10 +853,7 @@ mod tests {
             &resources("128Mi", "512Mi"),
             Some(&summary),
         );
-        assert!(
-            matches!(got, Ok(MemoryVerdict::OverRequest { .. })),
-            "{got:?}"
-        );
+        assert_matches!(got, Ok(MemoryVerdict::OverRequest { .. }), "{got:?}");
         let text = std::fs::read_to_string(&summary).expect("the summary was written");
         assert!(
             text.starts_with("- WARNING: summarised: peak resident set 200.0 MiB"),

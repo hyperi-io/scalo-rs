@@ -1015,6 +1015,7 @@ fn far_future() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn response(raw: &str) -> Value {
         serde_json::from_str(raw).unwrap()
@@ -1200,7 +1201,7 @@ mod tests {
 
         let error = source.credential().await.expect_err("nothing ever answers");
 
-        assert!(matches!(error, AuthError::TimedOut { .. }), "{error}");
+        assert_matches!(error, AuthError::TimedOut { .. }, "{error}");
         assert!(error.is_transient());
         assert!(source.held().is_none());
     }

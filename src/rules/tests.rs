@@ -6,6 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
+use std::assert_matches;
 use std::collections::HashSet;
 
 use super::*;
@@ -546,10 +547,10 @@ fn the_clamp_holds_the_records_own_value_too() {
     let other = json(r#"{"_org_id":"other-corp"}"#);
     let foreign = set.evaluate_clamped(&other, &clamp);
     assert_eq!(foreign.value(org), Some("default"));
-    assert!(matches!(
+    assert_matches!(
         foreign.clamp(),
         Some(ClampOutcome::Replaced { rule: None, .. })
-    ));
+    );
 
     let acme = json(r#"{"_org_id":"acme"}"#);
     let own = set.evaluate_clamped(&acme, &clamp);

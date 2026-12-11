@@ -56,6 +56,7 @@ pub async fn read_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     /// A listener answering one request with `reply`, written as is.
     fn serve_once(reply: &'static str) -> std::net::SocketAddr {
@@ -92,10 +93,13 @@ mod tests {
             let got = read_capped(response, limit).await;
             match want {
                 Some(body) => assert_eq!(got.unwrap(), body, "{name}"),
-                None => assert!(
-                    matches!(got, Err(CappedReadError::TooLarge { limit: l }) if l == limit),
-                    "{name}: {got:?}"
-                ),
+                None => {
+                    assert_matches!(
+                        got,
+                        Err(CappedReadError::TooLarge { limit: l }) if l == limit,
+                        "{name}"
+                    );
+                }
             }
         }
     }

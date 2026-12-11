@@ -900,6 +900,7 @@ mod tests {
     use super::*;
     use crate::cli::ServiceRuntime;
     use crate::metrics::{ManifestResponse, MetricsManager, ServiceMetrics};
+    use std::assert_matches;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -907,7 +908,7 @@ mod tests {
     fn test_standard_command_default_is_run() {
         // When command() returns None, run_app defaults to Run
         let cmd = StandardCommand::Run;
-        assert!(matches!(cmd, StandardCommand::Run));
+        assert_matches!(cmd, StandardCommand::Run);
     }
 
     /// A service whose `load_config` reports the path it is given and the
@@ -1401,7 +1402,7 @@ mod tests {
         let err = generate_into(&push_gated_app(vec![]), out.path())
             .expect_err("an undeclared listener is refused");
 
-        assert!(matches!(err, CliError::Service(_)), "{err:?}");
+        assert_matches!(err, CliError::Service(_), "{err:?}");
         let message = err.to_string();
         for part in [
             "listener grpc.listen",

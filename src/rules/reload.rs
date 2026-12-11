@@ -102,6 +102,7 @@ pub fn reloader(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn write(dir: &tempfile::TempDir, text: &str) -> std::path::PathBuf {
         let path = dir.path().join("config.yaml");
@@ -136,14 +137,14 @@ routing:
         let dir = tempfile::tempdir().unwrap();
         let path = write(&dir, GOOD);
         let options = CompileOptions::default();
-        assert!(matches!(
+        assert_matches!(
             RuleSet::from_file_section(&path, "routing.absent", &options),
             Err(RulesError::Load { .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             RuleSet::from_file_section(dir.path().join("none.yaml"), "routing.rules", &options),
             Err(RulesError::Load { .. })
-        ));
+        );
     }
 
     #[test]

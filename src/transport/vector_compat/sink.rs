@@ -265,6 +265,7 @@ impl VectorCompatClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -356,8 +357,9 @@ mod tests {
         .await;
         let elapsed = started.elapsed();
 
-        assert!(
-            matches!(sent, Ok(Err(TransportError::Send(_)))),
+        assert_matches!(
+            sent,
+            Ok(Err(TransportError::Send(_))),
             "send_events must end at the dial limit as an error, got {sent:?}"
         );
         assert!(
@@ -378,8 +380,9 @@ mod tests {
         let health = tokio::time::timeout(Duration::from_secs(5), client.health_check()).await;
         let elapsed = started.elapsed();
 
-        assert!(
-            matches!(health, Ok(Err(TransportError::Connection(_)))),
+        assert_matches!(
+            health,
+            Ok(Err(TransportError::Connection(_))),
             "health_check must end at the send limit as an error, got {health:?}"
         );
         assert!(
@@ -467,8 +470,9 @@ mod tests {
             client.send_events(&[serde_json::json!({ "seq": 2 })]),
         )
         .await;
-        assert!(
-            matches!(stalled, Ok(Err(TransportError::Send(_)))),
+        assert_matches!(
+            stalled,
+            Ok(Err(TransportError::Send(_))),
             "a send on a connection whose peer stopped answering must end as an error, \
              got {stalled:?}"
         );
@@ -478,8 +482,9 @@ mod tests {
             client.send_events(&[serde_json::json!({ "seq": 3 })]),
         )
         .await;
-        assert!(
-            matches!(fresh, Ok(Ok(()))),
+        assert_matches!(
+            fresh,
+            Ok(Ok(())),
             "the next send dials afresh, got {fresh:?}"
         );
         assert_eq!(
@@ -556,11 +561,9 @@ mod tests {
                 permanent,
                 "{code:?}"
             );
-            assert!(
-                matches!(
-                    client.send_events(&[serde_json::json!({ "seq": 2 })]).await,
-                    Err(TransportError::Send(_))
-                ),
+            assert_matches!(
+                client.send_events(&[serde_json::json!({ "seq": 2 })]).await,
+                Err(TransportError::Send(_)),
                 "send_events keeps its error for every code"
             );
         }
@@ -626,8 +629,9 @@ mod tests {
             client.send_events(&[serde_json::json!({ "seq": 1 })]),
         )
         .await;
-        assert!(
-            matches!(first, Ok(Err(_))),
+        assert_matches!(
+            first,
+            Ok(Err(_)),
             "a send to a server that never completes the connect must end at the send \
              limit as an error, got {first:?}"
         );

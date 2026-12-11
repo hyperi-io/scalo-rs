@@ -131,6 +131,7 @@ pub fn filters_from_config(configs: &[PreRouteFilterConfig]) -> Vec<PreRouteFilt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     // ---- extraction tests ---------------------------------------------------
 
@@ -179,8 +180,9 @@ mod tests {
             let got = extract_routing_field(payload, "_table");
             match want {
                 Some(want) => assert_eq!(&got, want, "{name}"),
-                None => assert!(
-                    matches!(got, PreRouteExtraction::ParseError(_)),
+                None => assert_matches!(
+                    got,
+                    PreRouteExtraction::ParseError(_),
                     "{name}: expected ParseError, got {got:?}"
                 ),
             }
@@ -278,7 +280,7 @@ mod tests {
         ];
         let filters = filters_from_config(&configs);
         assert_eq!(filters.len(), 2);
-        assert!(matches!(filters[0], PreRouteFilter::DropFieldMissing(_)));
-        assert!(matches!(filters[1], PreRouteFilter::DlqFieldValue { .. }));
+        assert_matches!(filters[0], PreRouteFilter::DropFieldMissing(_));
+        assert_matches!(filters[1], PreRouteFilter::DlqFieldValue { .. });
     }
 }

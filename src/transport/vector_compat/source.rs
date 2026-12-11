@@ -249,6 +249,7 @@ mod tests {
     use super::super::convert::json_to_event_wrapper;
     use super::*;
     use crate::transport::vector_compat::proto::vector::vector_server::Vector as _;
+    use std::assert_matches;
 
     /// A `PushEvents` request carrying `n` log events.
     fn push_request(n: usize) -> Request<vector::PushEventsRequest> {
@@ -371,10 +372,8 @@ mod tests {
         let client = VectorCompatClient::connect_lazy(&format!("http://{addr}")).expect("client");
 
         let pushed = client.send_events(&[serde_json::json!({ "seq": 1 })]).await;
-        assert!(
-            matches!(pushed, Err(TransportError::Send(ref message)) if message.contains("under pressure")),
-            "a push under pressure must be refused as held, got {pushed:?}"
-        );
+        assert_matches!(pushed, Err(TransportError::Send(ref message)) if message.contains("under pressure"),
+            "a push under pressure must be refused as held, got {pushed:?}");
         assert!(
             server.recv(10).await.expect("recv").records.is_empty(),
             "a refused push queues nothing"

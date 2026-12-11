@@ -186,6 +186,7 @@ fn lines(entries: &[&[u8]]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::io::RotationPeriod;
+    use std::assert_matches;
 
     fn test_config(dir: &std::path::Path) -> FileOutputConfig {
         FileOutputConfig {
@@ -204,8 +205,9 @@ mod tests {
         let config = FileOutputConfig::default(); // enabled: false
         let result = FileOutput::new(&config, "test");
         assert!(result.is_err());
-        assert!(
-            matches!(result.unwrap_err(), OutputError::Disabled),
+        assert_matches!(
+            result.unwrap_err(),
+            OutputError::Disabled,
             "expected Disabled error"
         );
     }

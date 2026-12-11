@@ -168,10 +168,7 @@ fn records(csv: &'static str) -> impl Iterator<Item = [&'static str; FIELDS]> {
 
 fn unquote(field: &str) -> &str {
     let field = field.trim_end_matches('\r');
-    field
-        .strip_prefix('"')
-        .and_then(|f| f.strip_suffix('"'))
-        .unwrap_or(field)
+    field.strip_circumfix('"', '"').unwrap_or(field)
 }
 
 #[cfg(test)]

@@ -1449,6 +1449,7 @@ mod lag {
 /// so a KIP-848 member is refused with a fatal `GroupIdNotFound`.
 #[cfg(feature = "testcontainers")]
 mod group_protocol {
+    use std::assert_matches;
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1845,8 +1846,9 @@ mod group_protocol {
         let record = || bytes::Bytes::from_static(br#"{"seq":0}"#);
 
         let refused = sender.send(topic, record()).await;
-        assert!(
-            matches!(refused, SendResult::Backpressured),
+        assert_matches!(
+            refused,
+            SendResult::Backpressured,
             "a missing topic backpressures: {refused:?}"
         );
         assert!(!sender.is_healthy(), "not ready while the topic is missing");
@@ -1855,9 +1857,9 @@ mod group_protocol {
         create_topic(&bootstrap, present).await;
         let mixed = KafkaTransport::sender(&config).await.expect("kafka sender");
         let delivered = mixed.send(present, record()).await;
-        assert!(matches!(delivered, SendResult::Ok), "{delivered:?}");
+        assert_matches!(delivered, SendResult::Ok, "{delivered:?}");
         let refused = mixed.send(topic, record()).await;
-        assert!(matches!(refused, SendResult::Backpressured), "{refused:?}");
+        assert_matches!(refused, SendResult::Backpressured, "{refused:?}");
         assert!(mixed.is_healthy(), "another topic delivers, so still ready");
         assert_eq!(mixed.missing_destinations(), [topic]);
 
@@ -2267,6 +2269,7 @@ mod revoked_mid_buffer {
 /// The per-partition fetch every sizing profile sets against a real broker.
 #[cfg(feature = "testcontainers")]
 mod partition_fetch {
+    use std::assert_matches;
     use std::time::{Duration, Instant};
 
     use rdkafka::ClientConfig;
@@ -2367,8 +2370,9 @@ mod partition_fetch {
             })
             .collect();
         let refused = sender.send(topic, bytes::Bytes::from(noise)).await;
-        assert!(
-            matches!(refused, SendResult::FilteredDlq),
+        assert_matches!(
+            refused,
+            SendResult::FilteredDlq,
             "the broker's refusal dead-letters the record: {refused:?}"
         );
         let next = sender

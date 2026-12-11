@@ -519,8 +519,8 @@ macro_rules! test_name {
             ::std::any::type_name::<T>()
         }
         let mut name = path_of(probe);
-        name = name.strip_suffix("::probe").unwrap_or(name);
-        name = name.strip_suffix("::{{closure}}").unwrap_or(name);
+        name = name.trim_suffix("::probe");
+        name = name.trim_suffix("::{{closure}}");
         name.rsplit("::").next().unwrap_or(name)
     }};
 }
@@ -763,7 +763,7 @@ pub fn process_start(pid: u32) -> Option<String> {
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or_default(|d| d.as_secs())
 }
 
 /// Labels on every container: suite, repo, service, run, owner and lease.

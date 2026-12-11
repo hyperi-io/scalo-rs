@@ -1660,6 +1660,7 @@ pub fn size_buckets() -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
 
     /// The listener serves at most `MAX_CONNECTIONS` at once: with that many
     /// idle clients connected, the next is closed at once rather than given a
@@ -1695,8 +1696,9 @@ mod tests {
         let mut over = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut buf = [0_u8; 16];
         let read = tokio::time::timeout(Duration::from_secs(3), over.read(&mut buf)).await;
-        assert!(
-            matches!(read, Ok(Ok(0) | Err(_))),
+        assert_matches!(
+            read,
+            Ok(Ok(0) | Err(_)),
             "connection {} past the cap was held open: {read:?}",
             CAP + 1
         );

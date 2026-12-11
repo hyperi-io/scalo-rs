@@ -6,6 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
+use std::assert_matches;
 use std::time::Instant;
 
 use tokio::io::AsyncWriteExt;
@@ -534,10 +535,7 @@ async fn tcp_and_udp_records_arrive_as_sent() {
     receiver.close().await.unwrap();
     let queued = receiver.recv(10).await.unwrap();
     assert_eq!(queued.records.len(), 1, "queued before close, handed over");
-    assert!(matches!(
-        receiver.recv(10).await,
-        Err(TransportError::Closed)
-    ));
+    assert_matches!(receiver.recv(10).await, Err(TransportError::Closed));
     assert!(!receiver.is_healthy());
 }
 

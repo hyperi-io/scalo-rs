@@ -387,7 +387,7 @@ fn rename_stamped(live: &Path) -> io::Result<PathBuf> {
     let mut number = existing
         .first()
         .filter(|newest| newest.stamp == now)
-        .map_or(0, |newest| newest.number + 1);
+        .map_or_default(|newest| newest.number + 1);
     loop {
         let target = rotated_name(live, &now, number);
         let taken = Codec::ALL

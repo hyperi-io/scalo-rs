@@ -31,10 +31,7 @@ impl ConnectTo {
                 port: Some(addr.port()),
             });
         }
-        let bare = text
-            .strip_prefix('[')
-            .and_then(|t| t.strip_suffix(']'))
-            .unwrap_or(text);
+        let bare = text.strip_circumfix('[', ']').unwrap_or(text);
         bare.parse::<IpAddr>()
             .map(|ip| Self { ip, port: None })
             .map_err(|_| format!("connect_to {text:?} is not an IP address or IP:port"))

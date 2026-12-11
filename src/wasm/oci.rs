@@ -343,6 +343,7 @@ fn expected_digest(layer: &OciDescriptor) -> Result<[u8; 32], PullError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -367,14 +368,14 @@ mod tests {
             collect_checked(stream, WASM_MEDIA_TYPE, max, expected)
         };
         assert_eq!(collect(7, digest).await.unwrap(), b"abcdefg");
-        assert!(matches!(
+        assert_matches!(
             collect(6, digest).await,
             Err(PullError::TooLarge { limit: 6, .. })
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             collect(7, [0; 32]).await,
             Err(PullError::DigestMismatch { .. })
-        ));
+        );
     }
 
     fn label(error: &PullError) -> &'static str {

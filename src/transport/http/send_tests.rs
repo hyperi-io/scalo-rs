@@ -715,7 +715,7 @@ async fn failover_tries_each_endpoint_in_order() {
         assert_eq!(got(&result), want, "{urls:?}: {result:?}");
         let seen: Vec<usize> = servers
             .iter()
-            .map(|s| s.as_ref().map_or(0, |s| s.seen().len()))
+            .map(|s| s.as_ref().map_or_default(|s| s.seen().len()))
             .collect();
         assert_eq!(seen, hits, "{urls:?}");
 

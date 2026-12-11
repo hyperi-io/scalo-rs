@@ -196,10 +196,7 @@ fn parse_labels(label_str: &str) -> HashMap<String, String> {
         if let Some((key, value)) = pair.split_once('=') {
             let key = key.trim();
             let value = value.trim();
-            let quoted = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(value);
+            let quoted = value.strip_circumfix('"', '"').unwrap_or(value);
             if !key.is_empty() {
                 labels.insert(key.to_string(), unescape(quoted));
             }

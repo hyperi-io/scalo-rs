@@ -25,6 +25,7 @@
 
 mod common;
 
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -256,8 +257,9 @@ async fn a_commit_during_an_outage_reports_instead_of_hanging() {
     let result = consumer.commit(&tokens).await;
     let took = started.elapsed();
     eprintln!("commit during the outage returned {result:?} after {took:?}");
-    assert!(
-        matches!(result, Err(TransportError::Commit(_))),
+    assert_matches!(
+        result,
+        Err(TransportError::Commit(_)),
         "a commit the broker never answered must be reported, got {result:?}"
     );
     // The 60 s retry window plus one synchronous attempt still in flight.
@@ -363,8 +365,9 @@ async fn a_missing_topic_fails_readiness_not_the_consumer() {
         assert_eq!(batch.records, [] as [scalo::Record; 0]);
     }
     let healthcheck = consumer.healthcheck().await;
-    assert!(
-        matches!(healthcheck, Err(TransportError::Connection(_))),
+    assert_matches!(
+        healthcheck,
+        Err(TransportError::Connection(_)),
         "{healthcheck:?}"
     );
 }
