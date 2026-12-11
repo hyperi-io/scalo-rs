@@ -156,7 +156,7 @@ scaling = ["parking_lot", "tracing"]
 
 # docs/feature-flags.md#worker-pool
 worker-pool = ["rayon", "config", "metrics", "concurrency", "tokio", "tokio-util", "sysinfo", "parking_lot", "tracing"]
-worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "json-depth"]
+worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "json-depth", "grippo/record"]
 worker = ["worker-batch"]
 
 worker-msgpack = ["worker", "rmpv"]

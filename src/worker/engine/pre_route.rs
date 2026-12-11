@@ -6,13 +6,11 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Pre-route phase: each filter extracts the field it names from raw JSON
-//! bytes using `sonic_rs::get_from_slice` (SIMD-accelerated) and decides
-//! whether the message continues, is dropped, or goes to DLQ.
-//!
-//! Hot path: ~50-100 ns per message.
+//! Pre-route phase: each filter reads the root field it names from the raw
+//! JSON bytes with grippo's [`Json`] record and decides whether the message
+//! continues, is dropped, or goes to DLQ.
 
-use sonic_rs::JsonValueTrait as _;
+use grippo::record::{Json, Miss, Record as _};
 
 use super::config::PreRouteFilterConfig;
 
@@ -47,31 +45,28 @@ pub enum PreRouteFilter {
     DlqFieldValue { field: String, value: String },
 }
 
-/// Extract a routing field from raw JSON bytes using SIMD.
+/// Read the root field `field_name` from raw JSON bytes.
 ///
-/// Uses `sonic_rs::get_from_slice` for zero-copy extraction. The error path
-/// (distinguishing a missing field from invalid JSON) requires a full
-/// validity check and is intentionally cold.
-///
-/// # Behaviour
-/// - `Ok` string value -> `Found(string)`
-/// - `Ok` non-string value -> `Found(raw_str)` (raw JSON)
-/// - `Err` with `is_not_found()` -> `Missing`
-/// - `Err` other -> `ParseError`
+/// A string is `Found` decoded, any other value as the payload writes it
+/// (`42`, `true`, an object's JSON). An absent key, or a root that isn't an
+/// object, is `Missing` when the payload is valid JSON and `ParseError`
+/// otherwise. That validity check reads the whole payload, so it runs only
+/// on a miss.
 #[inline]
+#[must_use]
 pub fn extract_routing_field(payload: &[u8], field_name: &str) -> PreRouteExtraction {
-    match sonic_rs::get_from_slice(payload, &[field_name]) {
-        Ok(lv) => {
-            // Extract the string value if it is a JSON string, otherwise
-            // fall back to the raw representation (e.g. a number or bool
-            // used as a routing key).
-            let value = lv
-                .as_str()
-                .map_or_else(|| lv.as_raw_str().to_owned(), str::to_owned);
-            PreRouteExtraction::Found(value)
+    let json = Json::new(payload);
+    match json.find(&[field_name]).and_then(|at| json.text(at)) {
+        Ok(value) => PreRouteExtraction::Found(value.into_owned()),
+        Err(Miss::MissingRoot | Miss::MissingField | Miss::WrongParentType)
+            if Json::is_valid(payload) =>
+        {
+            PreRouteExtraction::Missing
         }
-        Err(e) if e.is_not_found() => PreRouteExtraction::Missing,
-        Err(e) => PreRouteExtraction::ParseError(e.to_string()),
+        Err(Miss::MissingRoot | Miss::MissingField | Miss::WrongParentType) => {
+            PreRouteExtraction::ParseError("payload is not valid JSON".to_owned())
+        }
+        Err(miss) => PreRouteExtraction::ParseError(miss.to_string()),
     }
 }
 
@@ -139,44 +134,57 @@ mod tests {
 
     // ---- extraction tests ---------------------------------------------------
 
+    /// `None` wants a `ParseError` of any text.
     #[test]
-    fn extract_routing_field_found() {
-        let payload = br#"{"_table": "events", "host": "web1"}"#;
-        let result = extract_routing_field(payload, "_table");
-        assert_eq!(result, PreRouteExtraction::Found("events".to_string()));
-    }
-
-    #[test]
-    fn extract_routing_field_missing() {
-        let payload = br#"{"host": "web1"}"#;
-        let result = extract_routing_field(payload, "_table");
-        assert_eq!(result, PreRouteExtraction::Missing);
-    }
-
-    #[test]
-    fn extract_routing_field_invalid_json() {
-        let payload = b"not json at all {{{";
-        let result = extract_routing_field(payload, "_table");
-        assert!(
-            matches!(result, PreRouteExtraction::ParseError(_)),
-            "expected ParseError, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn extract_routing_field_numeric_value_returns_raw() {
-        // Routing fields are sometimes integers in practice (e.g. a table ID).
-        // The extractor should return the raw representation rather than panic.
-        let payload = br#"{"_table": 42}"#;
-        let result = extract_routing_field(payload, "_table");
-        assert_eq!(result, PreRouteExtraction::Found("42".to_string()));
-    }
-
-    #[test]
-    fn extract_routing_field_nested_object() {
-        let payload = br#"{"meta": {"source": "kafka"}, "_table": "logs"}"#;
-        let result = extract_routing_field(payload, "_table");
-        assert_eq!(result, PreRouteExtraction::Found("logs".to_string()));
+    fn extract_routing_field_cases() {
+        let found = |v: &str| Some(PreRouteExtraction::Found(v.to_string()));
+        let cases: &[(&str, &[u8], Option<PreRouteExtraction>)] = &[
+            (
+                "string",
+                br#"{"_table": "events", "host": "web1"}"#,
+                found("events"),
+            ),
+            (
+                "missing",
+                br#"{"host": "web1"}"#,
+                Some(PreRouteExtraction::Missing),
+            ),
+            ("number as written", br#"{"_table": 42}"#, found("42")),
+            ("bool as written", br#"{"_table": true}"#, found("true")),
+            (
+                "escaped string decoded",
+                br#"{"_table": "a\"bA"}"#,
+                found("a\"bA"),
+            ),
+            (
+                "after a nested object",
+                br#"{"meta": {"source": "kafka"}, "_table": "logs"}"#,
+                found("logs"),
+            ),
+            (
+                "nested key is not the root's",
+                br#"{"meta": {"_table": "inner"}}"#,
+                Some(PreRouteExtraction::Missing),
+            ),
+            ("not json", b"not json at all {{{", None),
+            ("empty payload", b"", None),
+            (
+                "root is a list",
+                br#"["_table"]"#,
+                Some(PreRouteExtraction::Missing),
+            ),
+            ("broken without the field", br#"{"host": "web1","#, None),
+        ];
+        for (name, payload, want) in cases {
+            let got = extract_routing_field(payload, "_table");
+            match want {
+                Some(want) => assert_eq!(&got, want, "{name}"),
+                None => assert!(
+                    matches!(got, PreRouteExtraction::ParseError(_)),
+                    "{name}: expected ParseError, got {got:?}"
+                ),
+            }
+        }
     }
 
     // ---- filter tests -------------------------------------------------------
