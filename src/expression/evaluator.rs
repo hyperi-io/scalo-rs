@@ -247,7 +247,7 @@ pub fn compile_with_config(expr: &str, config: &ProfileConfig) -> ExpressionResu
     options.fallback = Fallback::Cel;
     ValueProgram::compile_with(expr, &options)
         .map(|program| Expression { program })
-        .map_err(|refusal| ExpressionError::Compilation(refusal.why.into_owned()))
+        .map_err(|refusal| ExpressionError::Compilation(refusal.why().to_owned()))
 }
 
 // -- Evaluate ------------------------------------------------------
