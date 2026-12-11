@@ -591,8 +591,11 @@ impl<'o> Builder<'o> {
                 Err(refusal) => {
                     found = crate::expression::diagnose_with_config(when, &self.options.profile);
                     if found.is_empty() {
-                        let span = Span::new(refusal.span.start, refusal.span.end);
-                        found.push(Diagnostic::new(refusal.why, Some(span)));
+                        let at = refusal.span();
+                        found.push(Diagnostic::new(
+                            refusal.why(),
+                            Some(Span::new(at.start, at.end)),
+                        ));
                     }
                 }
             }

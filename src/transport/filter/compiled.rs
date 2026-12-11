@@ -133,7 +133,7 @@ impl CompiledFilter {
                 let mut options = lowering(complex);
                 options.fallback = grippo::expr::Fallback::Cel;
                 let program = Program::compile_with(expr, &options)
-                    .map_err(|e| format!("CEL compilation failed: {}", e.why))?;
+                    .map_err(|e| format!("CEL compilation failed: {}", e.why()))?;
                 Ok(Self::CelExpression {
                     program,
                     expression_text,
