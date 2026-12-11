@@ -1047,24 +1047,28 @@ mod tests {
         shutdown.cancel();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn flush_completes_quickly_when_queue_is_already_empty() {
+        const TICK: Duration = Duration::from_mins(1);
         let count = Arc::new(AtomicU64::new(0));
         let shutdown = CancellationToken::new();
         let (sink, _handle) = BackgroundSink::spawn(
             CountingDrain {
                 count: count.clone(),
             },
-            fast_config(),
+            BackgroundSinkConfig {
+                flush_interval: TICK,
+                ..fast_config()
+            },
             shutdown.clone(),
         );
-        // Empty-queue flush should return in well under one flush_interval.
-        let start = Instant::now();
+        // Paused time jumps straight to the next timer, so a flush that waited for the tick reads a whole TICK.
+        let start = tokio::time::Instant::now();
         sink.flush().await.expect("flush ok");
         let elapsed = start.elapsed();
         assert!(
-            elapsed < Duration::from_millis(50),
-            "empty flush took {elapsed:?} (expected <50ms)",
+            elapsed < TICK,
+            "empty flush waited {elapsed:?} for the tick"
         );
         shutdown.cancel();
     }
