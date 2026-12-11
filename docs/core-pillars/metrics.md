@@ -56,7 +56,7 @@ let lag = mgr.histogram("send_latency_seconds", "Send latency");
 mgr.counter_with_labels("events_routed_total", "Events routed",
     &["route", "topic"], "routing");
 // Apply label values at recording time, under the bare name:
-metrics::counter!("events_routed_total",
+scalo::metrics::counter!("events_routed_total",
     "route" => "default", "topic" => "events").increment(1);
 
 mgr.start_server("0.0.0.0:9090").await?;
@@ -304,6 +304,7 @@ The OTLP resource names the replica, so each pod of a service writes its own ser
 | `ServiceMetrics::register(&mgr)` | Canonical data-plane metric set (feature `metrics` or `otel-metrics`) |
 | `groups::UsageMetrics::record(org, bytes)` | `usage_ingested_bytes_total{org_id}`, once per org per settled batch (feature `service-metrics`, group `usage`) |
 | `latency_buckets()` / `size_buckets()` | Standard histogram bucket presets |
+| `Counter`, `Gauge`, `Histogram`, `Key`, `Label`, `SharedString`, `Unit`, `counter!`, `gauge!`, `histogram!` | Re-exported from the `metrics` crate, so an app needs no `metrics` dependency |
 
 ---
 
