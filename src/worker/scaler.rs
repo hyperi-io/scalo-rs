@@ -300,7 +300,7 @@ mod tests {
     }
 
     fn pool_with_target_at_max() -> AdaptiveWorkerPool {
-        let pool = AdaptiveWorkerPool::new(WorkerPoolConfig {
+        let pool = AdaptiveWorkerPool::with_exact_max(WorkerPoolConfig {
             max_threads: 4,
             min_threads: 1,
             ..WorkerPoolConfig::default()
