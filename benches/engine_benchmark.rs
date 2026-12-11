@@ -12,7 +12,7 @@ use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use scalo::transport::{PayloadFormat, Record, RecordMeta};
-use scalo::worker::engine::{BatchEngine, BatchProcessingConfig};
+use scalo::worker::engine::{BatchEngine, BatchProcessingConfig, PreRouteFilterConfig};
 use scalo::worker::{AdaptiveWorkerPool, WorkerPoolConfig};
 
 fn make_messages(n: usize) -> Vec<Record> {
@@ -68,22 +68,28 @@ fn bench_engine(c: &mut Criterion) {
         });
     });
 
-    // Benchmark 2: with vs without pre-route
-    group.bench_function("engine_with_pre_route_10k", |b| {
-        let config = BatchProcessingConfig {
-            routing_field: Some("_table".into()),
-            ..BatchProcessingConfig::default()
-        };
-        let engine = BatchEngine::new(config);
-        b.iter(|| {
-            let results: Vec<Result<(), String>> =
-                engine.process_mid_tier(&messages_10k, |_| Ok(()));
-            assert_ne!(
-                results,
-                [] as [std::result::Result<(), std::string::String>; 0]
-            );
+    // Benchmark 2: a pre-route filter whose field every message has, then
+    // one whose field none has, which filters the whole batch.
+    for (name, field, kept) in [
+        ("engine_with_pre_route_10k", "_table", true),
+        ("engine_pre_route_miss_10k", "tenant", false),
+    ] {
+        group.bench_function(name, |b| {
+            let config = BatchProcessingConfig {
+                routing_field: Some("_table".into()),
+                pre_route_filters: vec![PreRouteFilterConfig::DropFieldMissing {
+                    field: field.into(),
+                }],
+                ..BatchProcessingConfig::default()
+            };
+            let engine = BatchEngine::new(config);
+            b.iter(|| {
+                let results: Vec<Result<(), String>> =
+                    engine.process_mid_tier(&messages_10k, |_| Ok(()));
+                assert_eq!(results.is_empty(), !kept, "{name}");
+            });
         });
-    });
+    }
 
     // Benchmark 3: throughput scaling
     for size in [1_000, 5_000, 10_000, 20_000] {

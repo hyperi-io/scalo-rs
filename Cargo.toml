@@ -156,7 +156,7 @@ scaling = ["parking_lot", "tracing"]
 
 # docs/feature-flags.md#worker-pool
 worker-pool = ["rayon", "config", "metrics", "concurrency", "tokio", "tokio-util", "sysinfo", "parking_lot", "tracing"]
-worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "json-depth"]
+worker-batch = ["worker-pool", "sonic-rs", "dashmap", "bytes", "json-depth", "grippo/record"]
 worker = ["worker-batch"]
 
 worker-msgpack = ["worker", "rmpv"]
@@ -384,7 +384,7 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 memchr = { version = ">=2.8.4, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
-grippo = { version = ">=0.4.2, <0.5", default-features = false, features = ["framing"] }
+grippo = { version = ">=0.4.4, <0.5", default-features = false, features = ["framing"] }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 tempfile = { version = ">=3.27.0, <4", optional = true }

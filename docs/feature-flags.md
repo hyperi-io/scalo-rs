@@ -61,7 +61,7 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 | Feature | Adds |
 | --------- | ------ |
 | `worker-pool` | `AdaptiveWorkerPool` (rayon + tokio) with pressure-based scaling |
-| `worker-batch` | Above + `BatchEngine` (SIMD JSON via `sonic-rs`, field interning via `dashmap`) and the `parse_guard` JSON depth pre-check (grippo `json`) |
+| `worker-batch` | Above + `BatchEngine` (SIMD JSON via `sonic-rs`, field interning via `dashmap`), pre-route field reads (grippo `record`) and the `parse_guard` JSON depth pre-check (grippo `json`) |
 | `worker` | Alias for `worker-batch` -- back-compat |
 
 ### CLI

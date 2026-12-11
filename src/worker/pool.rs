@@ -196,6 +196,13 @@ impl AdaptiveWorkerPool {
         Self::try_new(config).expect("invalid WorkerPoolConfig (use try_new to handle the error)")
     }
 
+    /// A pool of exactly `config.max_threads`, not capped at the host's CPU
+    /// count, so a test's permit count doesn't depend on the cores it was given.
+    #[cfg(test)]
+    pub(crate) fn with_exact_max(config: WorkerPoolConfig) -> Self {
+        Self::build(config)
+    }
+
     /// Build the pool from an already-resolved, validated config.
     fn build(resolved: WorkerPoolConfig) -> Self {
         let max_threads = resolved.max_threads;
