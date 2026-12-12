@@ -81,7 +81,7 @@ Every test but `exists` reads the field's text: a string as written, a boolean a
 | `exists` | none | is present and not empty, or the field is an object or array |
 | `regex` | `value` | matches the pattern, compiled by `strmatch`. Refused unless the CEL Fast profile sets `allow_regex` |
 
-`negate: true` inverts any test. `all: [...]` holds when every part does, and takes `negate` too. A test given an operand it does not take is refused.
+`negate: true` inverts any test. `all: [...]` holds when every part does, takes `negate` too, and nests at most 16 deep. A test given an operand it does not take is refused.
 
 Four or more `equals` rows in a row on one field, none negated, are answered with one read and one hash lookup, so a large catalogue of literals costs about the same as a few.
 
