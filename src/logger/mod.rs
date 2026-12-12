@@ -41,6 +41,7 @@ mod masking;
 mod queue;
 pub mod security;
 
+use grippo::scrub::AllowlistConfig;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use thiserror::Error;
@@ -261,6 +262,10 @@ pub enum LoggerError {
     /// `logger.hash_redaction` is on and no usable key was found.
     #[error("hash redaction key: {0}")]
     HashKey(String),
+
+    /// A `logger.scrub` option is invalid, or its rules file doesn't load.
+    #[error("log scrubber: {0}")]
+    Scrub(String),
 }
 
 /// Log output format.
@@ -416,6 +421,134 @@ pub struct LoggerSettings {
     /// field name keeps the plain token. Read as `color` is.
     #[serde(default, deserialize_with = "deserialize_flag")]
     pub hash_redaction: Option<bool>,
+
+    /// What the log scrubber checks beyond its defaults, under `logger.scrub`.
+    #[serde(default)]
+    pub scrub: ScrubSettings,
+}
+
+/// Log scrubber options, named as grippo and scalo-py name them. Each is
+/// off or empty by default, which runs the bundled secret rules, credential
+/// field names, credential pairs in text and PII by value. A bad option fails
+/// setup.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScrubSettings {
+    /// PII checks beyond the defaults.
+    #[serde(default)]
+    pub pii: ScrubPii,
+
+    /// Secret rules beyond the bundled ones.
+    #[serde(default)]
+    pub secrets: ScrubSecrets,
+
+    /// Allowlists for every check: a find one matches is left alone.
+    #[serde(default)]
+    pub allow: Vec<AllowlistConfig>,
+
+    /// Allowlists for the checks named in each entry's `rules`, by rule id.
+    #[serde(default)]
+    pub allow_rules: Vec<ScrubAllowRules>,
+
+    /// What a `gitleaks:allow` in a log line does: `ignore`, or `honour` to
+    /// spare the line from the secret rules. Whoever writes part of a line
+    /// can write the marker, hence the default.
+    #[serde(default)]
+    pub allow_marker: ScrubAllowMarker,
+
+    /// Rule ids whose finds are counted and left in place.
+    #[serde(default)]
+    pub observe_rules: Vec<String>,
+
+    /// JSON field paths left alone, exact or everything below a `.*`, such
+    /// as `fields.request_digest` or `span.*`. A find there is still counted.
+    #[serde(default)]
+    pub except_fields: Vec<String>,
+
+    /// Values common in logs that are left alone by default, to check as any
+    /// other value, such as `epoch_ms`, or `all`.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub log_fp: Vec<String>,
+
+    /// Log false positives to leave alone, such as `digit_columns`, the one
+    /// checked by default, or `all`.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub skip_log_fp: Vec<String>,
+}
+
+/// PII checks beyond the defaults, under `logger.scrub.pii`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScrubPii {
+    /// Regions whose national ids are masked, such as `au` for the ABN, ACN,
+    /// Medicare and TFN. Each id needs its check digit and a keyword before
+    /// it. An unknown region fails setup and lists the known ones.
+    #[serde(default)]
+    pub regions: Vec<String>,
+}
+
+/// Secret rules beyond the bundled ones, under `logger.scrub.secrets`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScrubSecrets {
+    /// A gitleaks-format TOML file whose rules run beside the bundled ones.
+    /// Its global allowlist spares a find of any check.
+    #[serde(default)]
+    pub config_file: Option<std::path::PathBuf>,
+}
+
+/// An allowlist for some checks only: `rules` beside the allowlist's keys.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct ScrubAllowRules {
+    /// The rule ids it applies to.
+    pub rules: Vec<String>,
+    /// What it spares.
+    #[serde(flatten)]
+    pub allowlist: AllowlistConfig,
+}
+
+// serde's `flatten` drops the allowlist's unknown-key check, so a typo'd key would load.
+impl<'de> serde::Deserialize<'de> for ScrubAllowRules {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut entry: serde_json::Map<String, serde_json::Value> =
+            serde::Deserialize::deserialize(deserializer)?;
+        let rules = entry
+            .remove("rules")
+            .ok_or_else(|| D::Error::missing_field("rules"))?;
+        Ok(Self {
+            rules: serde_json::from_value(rules).map_err(D::Error::custom)?,
+            allowlist: serde_json::from_value(serde_json::Value::Object(entry))
+                .map_err(D::Error::custom)?,
+        })
+    }
+}
+
+/// What a `gitleaks:allow` in a log line does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrubAllowMarker {
+    /// Nothing.
+    #[default]
+    Ignore,
+    /// The secret rules skip the line.
+    Honour,
+}
+
+/// One string or a list of them, as a list.
+fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(
+        match <OneOrMany as serde::Deserialize>::deserialize(deserializer)? {
+            OneOrMany::One(one) => vec![one],
+            OneOrMany::Many(many) => many,
+        },
+    )
 }
 
 /// Read a bool, number or string as on or off, the way scalo-py reads `logging.color`.
@@ -559,24 +692,26 @@ pub fn setup_with_layers(
         LogFormat::Json => {
             let writer = masking::make_masking_writer(
                 || queue.line(),
-                sensitive,
+                &sensitive,
                 &redaction,
+                &settings.scrub,
                 true,
                 opts.service_name.clone(),
                 opts.service_version.clone(),
-            );
+            )?;
             let printed = json_layer(opts.add_source, span_events, writer);
             layer_stack(printed, throttle_filter, otel, layers, &mut level_handle)
         }
         LogFormat::Text => {
             let writer = masking::make_masking_writer(
                 || queue.line(),
-                sensitive,
+                &sensitive,
                 &redaction,
+                &settings.scrub,
                 false,
                 None,
                 None,
-            );
+            )?;
             let ansi = colour_enabled(
                 std::env::var("LOG_COLOR").ok().as_deref(),
                 is_no_color(),
@@ -887,12 +1022,14 @@ mod tests {
             .collect();
         let writer = masking::make_masking_writer(
             move || Sink(Arc::clone(&out)),
-            sensitive,
+            &sensitive,
             &grippo::scrub::Redaction::Mask,
+            &ScrubSettings::default(),
             true,
             Some("svc".into()),
             Some("1.2.3".into()),
-        );
+        )
+        .unwrap();
         let subscriber = tracing_subscriber::registry()
             .with(LevelFilter::TRACE)
             .with(json_layer(true, FmtSpan::NONE, writer));

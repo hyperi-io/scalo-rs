@@ -122,9 +122,47 @@ impl<T, K> FilteredBatch<T, K> {
 /// Zero-cost when no filters are configured (`filters_in` and `filters_out`
 /// are empty vecs -> `has_inbound_filters()` returns false, branch predicted).
 pub struct TransportFilterEngine {
-    filters_in: Vec<CompiledFilter>,
-    filters_out: Vec<CompiledFilter>,
+    filters_in: Filters,
+    filters_out: Filters,
     metrics: FilterMetrics,
+}
+
+/// One direction's filters in order. The lowered filters that pass a payload
+/// they can't judge also form one set, so a single read answers them all.
+#[derive(Default)]
+struct Filters {
+    list: Vec<CompiledFilter>,
+    /// The set, and each filter's position in it.
+    set: Option<(grippo::expr::ProgramSet, Box<[Option<usize>]>)>,
+}
+
+impl Filters {
+    fn new(list: Vec<CompiledFilter>) -> Self {
+        let members: Vec<usize> = (0..list.len()).filter(|&i| list[i].joins_set()).collect();
+        let texts: Vec<&str> = members.iter().map(|&i| list[i].expression_text()).collect();
+        // Past grippo's field cap each filter keeps its own program.
+        let set = (members.len() > 1)
+            .then(|| grippo::expr::ProgramSet::compile(&texts, &compiled::lowering(true)).ok())
+            .flatten()
+            .map(|set| {
+                let mut place = vec![None; list.len()];
+                for (pos, &i) in members.iter().enumerate() {
+                    if !set.refused().iter().any(|(refused, _)| *refused == pos) {
+                        place[i] = Some(pos);
+                    }
+                }
+                (set, place.into_boxed_slice())
+            });
+        Self { list, set }
+    }
+}
+
+impl std::ops::Deref for Filters {
+    type Target = [CompiledFilter];
+
+    fn deref(&self) -> &[CompiledFilter] {
+        &self.list
+    }
 }
 
 impl std::fmt::Debug for TransportFilterEngine {
@@ -204,8 +242,8 @@ impl TransportFilterEngine {
         }
 
         Ok(Self {
-            filters_in: compiled_in,
-            filters_out: compiled_out,
+            filters_in: Filters::new(compiled_in),
+            filters_out: Filters::new(compiled_out),
             metrics: FilterMetrics::new(),
         })
     }
@@ -214,8 +252,8 @@ impl TransportFilterEngine {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            filters_in: Vec::new(),
-            filters_out: Vec::new(),
+            filters_in: Filters::default(),
+            filters_out: Filters::default(),
             metrics: FilterMetrics::new(),
         }
     }
@@ -420,7 +458,7 @@ impl TransportFilterEngine {
     fn apply_filters(
         &self,
         payload: &[u8],
-        filters: &[CompiledFilter],
+        filters: &Filters,
         direction: FilterDirection,
     ) -> FilterDisposition {
         let mut tally = Tally::default();
@@ -433,7 +471,7 @@ impl TransportFilterEngine {
     fn apply_tallied(
         &self,
         payload: &[u8],
-        filters: &[CompiledFilter],
+        filters: &Filters,
         direction: FilterDirection,
         tally: &mut Tally,
     ) -> FilterDisposition {
@@ -510,14 +548,22 @@ impl TransportFilterEngine {
 
 /// The action of the first of `filters` that `payload` matches. Each rule it
 /// runs is added to `tally`, and nothing else is counted.
-fn first_match(
-    payload: &[u8],
-    filters: &[CompiledFilter],
-    tally: &mut Tally,
-) -> Option<FilterAction> {
-    filters.iter().find_map(|filter| {
+fn first_match(payload: &[u8], filters: &Filters, tally: &mut Tally) -> Option<FilterAction> {
+    // The set's first true filter, read at the first of its filters reached.
+    let mut first: Option<Option<usize>> = None;
+    filters.list.iter().enumerate().find_map(|(i, filter)| {
         tally[filter.tier() as usize] += 1;
-        filter.evaluate(payload)
+        match filters
+            .set
+            .as_ref()
+            .and_then(|(set, place)| Some((set, place[i]?)))
+        {
+            Some((set, pos)) => {
+                let hit = *first.get_or_insert_with(|| set.first(payload));
+                (hit == Some(pos)).then(|| filter.action())
+            }
+            None => filter.evaluate(payload),
+        }
     })
 }
 
@@ -804,6 +850,61 @@ mod tests {
             engine.apply_inbound(br#"{"status":"drop_me"}"#),
             FilterDisposition::Drop
         );
+    }
+
+    /// Lowered filters answered by one set still win in order around a
+    /// filter cel runs on its own, and a set never forms under
+    /// `cel_on_error: match`, where an error takes the action.
+    #[test]
+    fn set_filters_win_in_order_around_a_cel_filter() {
+        let rule = |expression: &str, action| FilterRule {
+            expression: expression.into(),
+            action,
+        };
+        let rules = vec![
+            rule(r#"status == "drop_me""#, FilterAction::Drop),
+            rule(
+                r#"tags == owner && source != "internal""#,
+                FilterAction::Dlq,
+            ),
+            rule(r#"level == "debug""#, FilterAction::Drop),
+            rule("severity > 3", FilterAction::Dlq),
+        ];
+        let tiers = TransportFilterTierConfig {
+            allow_cel_filters_in: true,
+            ..Default::default()
+        };
+        let engine = TransportFilterEngine::new(&rules, &[], &tiers).unwrap();
+        let place = engine.filters_in.set.as_ref().map(|(_, place)| &place[..]);
+        assert_eq!(place, Some(&[Some(0), None, Some(1), Some(2)][..]));
+        let cases: [(&[u8], FilterDisposition); 6] = [
+            (
+                br#"{"status":"drop_me","severity":9}"#,
+                FilterDisposition::Drop,
+            ),
+            (
+                br#"{"tags":"a","owner":"a","source":"ext","level":"debug"}"#,
+                FilterDisposition::Dlq,
+            ),
+            (
+                br#"{"level":"debug","severity":9}"#,
+                FilterDisposition::Drop,
+            ),
+            (br#"{"severity":9}"#, FilterDisposition::Dlq),
+            (br#"{"severity":1}"#, FilterDisposition::Pass),
+            (br#"{"status":5,"severity":"x"}"#, FilterDisposition::Pass),
+        ];
+        for (payload, want) in cases {
+            let text = String::from_utf8_lossy(payload);
+            assert_eq!(engine.apply_inbound(payload), want, "{text}");
+        }
+
+        let matching = TransportFilterTierConfig {
+            cel_on_error: CelOnError::Match,
+            ..tiers
+        };
+        let engine = TransportFilterEngine::new(&rules, &[], &matching).unwrap();
+        assert!(engine.filters_in.set.is_none());
     }
 
     #[test]

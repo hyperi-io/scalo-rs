@@ -186,6 +186,9 @@ pub mod metrics;
 ))]
 mod accept;
 
+#[cfg(any(feature = "logger", feature = "rules"))]
+mod spare;
+
 #[cfg(any(
     feature = "wasm",
     feature = "yaml",

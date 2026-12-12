@@ -231,7 +231,7 @@ transport-file = ["transport", "io"]
 transport-pipe = ["transport"]
 transport-http = ["transport", "transport-proxy", "http", "tls", "compression"]
 # RFC 5424 and 3164 over TCP, TLS, UDP and RELP: docs/transport/syslog.md
-transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:ipnet", "dep:ipnet-trie", "dep:quinn-udp"]
+transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:quinn-udp", "grippo/field"]
 # OTLP log records and metrics over gRPC or HTTP/protobuf, with no protoc to build: docs/transport/otlp.md
 transport-otlp = ["transport", "transport-proxy", "tls", "reqwest", "dep:httpdate", "bytes", "tokio", "dep:tonic", "tonic/default", "dep:hyper-util", "dep:prost", "dep:tonic-types", "dep:opentelemetry-proto", "dep:opentelemetry", "opentelemetry_sdk", "dep:opentelemetry-resource-detectors", "dep:flate2", "tonic/gzip"]
 # One egress proxy setting for the stream transports: src/transport/proxy.rs
@@ -324,8 +324,6 @@ socket2 = { version = ">=0.6.5, <0.7", optional = true }
 # recvmmsg batching for the syslog UDP listener, one read per datagram where the OS has no batch call.
 quinn-udp = { version = ">=0.6.3, <0.7", default-features = false, optional = true }
 # The syslog listeners' IP filter: CIDRs in a prefix trie.
-ipnet = { version = ">=2.12.3, <3", optional = true }
-ipnet-trie = { version = ">=0.3.1, <0.4", optional = true }
 
 # `default-features = false` drops native-tls and OpenSSL, and `rustls-tls` keeps HTTPS.
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["json", "rustls"], optional = true }
@@ -395,7 +393,7 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 memchr = { version = ">=2.8.4, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
-grippo = { git = "https://github.com/hyperi-io/grippo-rs", rev = "bb3d4e1a0c2ff246d077f46654c07a6e5bd2e825", default-features = false, features = ["framing"] }
+grippo = { git = "https://github.com/hyperi-io/grippo-rs", rev = "0abda38031210209cadca2a9b2126231c5bc9adf", default-features = false, features = ["framing"] }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 # The per-process key for `logger.hash_redaction` when LOG_SCRUB_HASH_KEY is unset.

@@ -179,6 +179,19 @@ impl CompiledFilter {
         }
     }
 
+    /// Whether a set answers this filter: a lowered filter that passes a
+    /// payload it can't judge, so an error and a miss agree.
+    #[must_use]
+    pub(super) fn joins_set(&self) -> bool {
+        matches!(
+            self,
+            Self::Lowered {
+                on_error: CelOnError::Pass,
+                ..
+            }
+        )
+    }
+
     /// The action this filter takes on a payload it can't read at all: its
     /// own under `cel_on_error: match`, otherwise none.
     #[must_use]

@@ -61,6 +61,53 @@ pub(crate) struct Target {
     pub(crate) rules: Range<usize>,
     /// Its equals runs, in row order.
     pub(crate) runs: Box<[EqualsRun]>,
+    /// Its `when` sets, in row order, each read once a pass.
+    pub(crate) sets: Box<[grippo::expr::ProgramSet]>,
+}
+
+/// Group the lowered `when` rows within `rows` into sets in row order, and
+/// point each row that shares a set at it. A set starts afresh where the
+/// next text takes it past grippo's field cap.
+fn when_sets(
+    rules: &mut [CompiledRule],
+    rows: Range<usize>,
+    options: &grippo::expr::Options,
+) -> Box<[grippo::expr::ProgramSet]> {
+    let lowered: Vec<(usize, Box<str>)> = rows
+        .filter_map(|row| match &rules[row].condition {
+            Condition::Lowered(_, text) => Some((row, text.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut sets = Vec::new();
+    let mut start = 0;
+    while start < lowered.len() {
+        let texts: Vec<&str> = lowered[start..].iter().map(|(_, text)| &**text).collect();
+        let (set, len) = match grippo::expr::ProgramSet::compile(&texts, options) {
+            Ok(set) => (Some(set), texts.len()),
+            Err(over) if over.index > 0 => (
+                grippo::expr::ProgramSet::compile(&texts[..over.index], options).ok(),
+                over.index,
+            ),
+            // A text alone past the cap keeps its own program.
+            Err(_) => (None, 1),
+        };
+        let chunk = &lowered[start..start + len];
+        start += len;
+        let Some(set) = set.filter(|_| chunk.len() > 1) else {
+            continue;
+        };
+        for (pos, (row, _)) in chunk.iter().enumerate() {
+            if !set.refused().iter().any(|(refused, _)| *refused == pos) {
+                rules[*row].condition = Condition::InSet {
+                    set: sets.len(),
+                    pos,
+                };
+            }
+        }
+        sets.push(set);
+    }
+    sets.into()
 }
 
 /// The fewest consecutive `equals` rows on one field that get an index.
@@ -152,8 +199,13 @@ pub(crate) enum Condition {
     Always,
     Native(Matcher),
     /// A `when` grippo runs on the record's JSON: lowered, or on cel-rust for
-    /// text the lowering refuses.
-    Lowered(Box<grippo::expr::Program>),
+    /// text the lowering refuses. Its text builds the target's sets.
+    Lowered(Box<grippo::expr::Program>, Box<str>),
+    /// A `when` at `pos` in the target's `sets[set]`.
+    InSet {
+        set: usize,
+        pos: usize,
+    },
 }
 
 pub(crate) enum Matcher {
@@ -375,12 +427,14 @@ impl<'o> Builder<'o> {
             *range = start..start + len;
             start += len;
         }
+        let options = self.when_options(grippo::expr::Fallback::Cel);
         let targets: Box<[Target]> = targets
             .into_iter()
             .zip(ranges)
             .map(|(field, rules)| Target {
                 field,
                 runs: equals_runs(&compiled, rules.clone()),
+                sets: when_sets(&mut compiled, rules.clone(), &options),
                 rules,
             })
             .collect();
@@ -575,19 +629,28 @@ impl<'o> Builder<'o> {
         }
     }
 
+    /// The options every `when` lowers with. A text the lowering refuses
+    /// runs on cel-rust under [`grippo::expr::Fallback::Cel`], which
+    /// [`Builder::when`] allows only inside scalo's profile.
+    fn when_options(&self, fallback: grippo::expr::Fallback) -> grippo::expr::Options {
+        let mut options = grippo::expr::Options::default();
+        options.allow_regex = self.options.profile.allow_regex;
+        options.missing_parent_false = true;
+        options.fallback = fallback;
+        options
+    }
+
     fn when(&mut self, id: &str, at: &str, when: &str) -> Option<Condition> {
-        let mut lowering = grippo::expr::Options::default();
-        lowering.allow_regex = self.options.profile.allow_regex;
-        lowering.missing_parent_false = true;
+        let lowered = |program| Some(Condition::Lowered(Box::new(program), when.into()));
+        let lowering = self.when_options(grippo::expr::Fallback::Refuse);
         if let Ok(program) = grippo::expr::Program::compile_with(when, &lowering) {
-            return Some(Condition::Lowered(Box::new(program)));
+            return lowered(program);
         }
-        // Text the lowering refuses runs on cel-rust, inside scalo's profile.
         let mut found = crate::expression::scan_profile(when, &self.options.profile);
         if found.is_empty() {
-            lowering.fallback = grippo::expr::Fallback::Cel;
+            let lowering = self.when_options(grippo::expr::Fallback::Cel);
             match grippo::expr::Program::compile_with(when, &lowering) {
-                Ok(program) => return Some(Condition::Lowered(Box::new(program))),
+                Ok(program) => return lowered(program),
                 Err(refusal) => {
                     found = crate::expression::diagnose_with_config(when, &self.options.profile);
                     if found.is_empty() {
