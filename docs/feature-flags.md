@@ -237,7 +237,7 @@ Across the service stack:
 
 - `cli-service` reaches across the stack -- `health + metrics + memory + scaling + shutdown + governor + lifecycle`. It pulls no transport, so a control or admin service built on it compiles none, and `ServiceRuntime::outbound_sink_stack` needs `sink-stack` declared. It does not pull `worker-pool` either, so rayon is compiled only by a service that asks for `worker-pool` or `worker-batch`.
 - `top` pulls `cli-service` (and through that, the full L2 runtime).
-- `expression` pulls the `cel` crate. A transport filter needs it for
+- `expression` pulls grippo's `expr-cel`, which brings the `cel` crate as its fallback engine. A transport filter needs it for
   Tier 2 or Tier 3 CEL (see
   [transport/filter-engine.md](transport/filter-engine.md)), and `rules`
   pulls it for its CEL conditions.

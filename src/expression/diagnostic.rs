@@ -64,59 +64,18 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 
-/// The byte span of the character at a parser position: `line` from 1, `column`
-/// from 1, counted in characters. `None` for a position the parser left unset.
-pub(crate) fn span_at(expr: &str, line: isize, column: isize) -> Option<Span> {
-    let line = usize::try_from(line).ok().filter(|&l| l >= 1)?;
-    let column = usize::try_from(column).ok().filter(|&c| c >= 1)?;
-    let mut line_start = 0usize;
-    for (index, text) in expr.split_inclusive('\n').enumerate() {
-        if index + 1 == line {
-            let found = text.char_indices().nth(column - 1);
-            return Some(match found {
-                Some((offset, ch)) => {
-                    Span::new(line_start + offset, line_start + offset + ch.len_utf8())
-                }
-                None => Span::new(line_start + text.len(), line_start + text.len()),
-            });
-        }
-        line_start += text.len();
+/// A parse error of grippo's [`check`](grippo::expr::check), at the character
+/// the parser stopped on.
+impl From<grippo::expr::Diag> for Diagnostic {
+    fn from(diag: grippo::expr::Diag) -> Self {
+        let span = diag.span.map(|range| Span::new(range.start, range.end));
+        Self::new(diag.msg, span)
     }
-    None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_position_on_the_first_line_maps_to_its_byte() {
-        assert_eq!(span_at("abc def", 1, 5), Some(Span::new(4, 5)));
-    }
-
-    #[test]
-    fn a_position_on_a_later_line_counts_the_lines_before_it() {
-        let expr = "a ==\n  b &&";
-        assert_eq!(span_at(expr, 2, 3), Some(Span::new(7, 8)));
-        assert_eq!(&expr[7..8], "b");
-    }
-
-    #[test]
-    fn a_column_counts_characters_not_bytes() {
-        let expr = "x == \"\u{e9}\" &&";
-        let span = span_at(expr, 1, 10).expect("in range");
-        assert_eq!(span, Span::new(10, 11));
-        assert_eq!(&expr[span.start..span.end], "&");
-    }
-
-    #[test]
-    fn a_position_past_the_line_points_at_its_end() {
-        assert_eq!(span_at("ab", 1, 9), Some(Span::new(2, 2)));
-    }
-
-    #[test]
-    fn an_unset_position_has_no_span() {
-        assert_eq!(span_at("ab", 0, 0), None);
-        assert_eq!(span_at("ab", 3, 1), None);
-    }
+/// A parse error on one line, as `at <line>:<column>: <message>`.
+pub(crate) fn one_line(diag: &grippo::expr::Diag) -> String {
+    let message = diag.msg.strip_prefix("Syntax error: ").unwrap_or(&diag.msg);
+    let message = message.replace("'<EOF>'", "end of input");
+    format!("at {}:{}: {message}", diag.line, diag.col)
 }

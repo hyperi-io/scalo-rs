@@ -78,13 +78,18 @@ pub enum BudgetError {
 /// `max_iteration_depth`. Called once per filter at config-load.
 #[cfg(feature = "expression")]
 pub fn check_static_budget(expression: &str, budget: &FilterBudget) -> Result<(), BudgetError> {
-    // The compiled grippo program holds no CEL AST, so the budget walk parses its own.
-    let program = cel::Program::compile(expression)
-        .map_err(|errors| BudgetError::Parse(parse_failure(&errors)))?;
-
-    let mut nodes = 0usize;
-    let mut max_depth = 0u8;
-    walk(&program.expression().expr, 0, &mut nodes, &mut max_depth);
+    // Tier 3's options, the widest, so only a parse error fails here: the
+    // filter's own compile refuses what its tier does not allow.
+    let mut options = super::compiled::lowering(true);
+    options.fallback = grippo::expr::Fallback::Cel;
+    let stats = grippo::expr::check(expression, &options).map_err(|diags| {
+        let lines: Vec<String> = diags
+            .iter()
+            .map(crate::expression::diagnostic::one_line)
+            .collect();
+        BudgetError::Parse(lines.join("; "))
+    })?;
+    let (nodes, max_depth) = (stats.nodes, stats.max_comprehension_depth);
 
     if nodes > budget.max_ast_nodes {
         return Err(BudgetError::TooManyNodes {
@@ -101,28 +106,6 @@ pub fn check_static_budget(expression: &str, budget: &FilterBudget) -> Result<()
     Ok(())
 }
 
-/// Each parse error on one line as `at <line>:<column>: <message>`. cel's own
-/// `Display` adds a multi-line source snippet, and its `Debug` dumps the AST.
-#[cfg(feature = "expression")]
-fn parse_failure(errors: &cel::ParseErrors) -> String {
-    errors
-        .errors
-        .iter()
-        .map(|e| {
-            let message = match (&e.source, e.msg.as_str()) {
-                (Some(source), "UNKNOWN") => source.to_string(),
-                _ => e.msg.clone(),
-            };
-            let message = message
-                .strip_prefix("Syntax error: ")
-                .unwrap_or(&message)
-                .replace("'<EOF>'", "end of input");
-            format!("at {}:{}: {message}", e.pos.0, e.pos.1)
-        })
-        .collect::<Vec<String>>()
-        .join("; ")
-}
-
 /// Payload-size guard at evaluation time.
 #[inline]
 #[must_use]
@@ -134,68 +117,6 @@ pub fn check_payload_budget(size: usize, budget: &FilterBudget) -> Result<(), Bu
         })
     } else {
         Ok(())
-    }
-}
-
-#[cfg(feature = "expression")]
-fn walk(expr: &cel::common::ast::Expr, depth: u8, nodes: &mut usize, max_depth: &mut u8) {
-    use cel::common::ast::Expr;
-    *nodes += 1;
-    match expr {
-        Expr::Call(c) => {
-            if let Some(t) = &c.target {
-                walk(&t.expr, depth, nodes, max_depth);
-            }
-            for a in &c.args {
-                walk(&a.expr, depth, nodes, max_depth);
-            }
-        }
-        Expr::Comprehension(c) => {
-            let d = depth.saturating_add(1);
-            if d > *max_depth {
-                *max_depth = d;
-            }
-            walk(&c.iter_range.expr, d, nodes, max_depth);
-            walk(&c.accu_init.expr, d, nodes, max_depth);
-            walk(&c.loop_cond.expr, d, nodes, max_depth);
-            walk(&c.loop_step.expr, d, nodes, max_depth);
-            walk(&c.result.expr, d, nodes, max_depth);
-        }
-        Expr::List(l) => {
-            for e in &l.elements {
-                walk(&e.expr, depth, nodes, max_depth);
-            }
-        }
-        Expr::Map(m) => {
-            for entry in &m.entries {
-                walk_entry(entry, depth, nodes, max_depth);
-            }
-        }
-        Expr::Select(s) => walk(&s.operand.expr, depth, nodes, max_depth),
-        Expr::Struct(s) => {
-            for entry in &s.entries {
-                walk_entry(entry, depth, nodes, max_depth);
-            }
-        }
-        Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
-    }
-}
-
-#[cfg(feature = "expression")]
-fn walk_entry(
-    entry: &cel::common::ast::IdedEntryExpr,
-    depth: u8,
-    nodes: &mut usize,
-    max_depth: &mut u8,
-) {
-    use cel::common::ast::EntryExpr;
-    *nodes += 1;
-    match &entry.expr {
-        EntryExpr::StructField(f) => walk(&f.value.expr, depth, nodes, max_depth),
-        EntryExpr::MapEntry(m) => {
-            walk(&m.key.expr, depth, nodes, max_depth);
-            walk(&m.value.expr, depth, nodes, max_depth);
-        }
     }
 }
 
