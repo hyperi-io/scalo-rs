@@ -285,6 +285,43 @@ fn filter_evaluate_bounds_hostile_json() {
     }
 }
 
+/// A rule set reads fields of each JSON case through native matches, a
+/// condition grippo lowers and one left to CEL, from the bytes when they pass
+/// the depth check and from the value tree when they parse.
+#[cfg(feature = "rules")]
+#[test]
+fn rules_evaluate_bounds_hostile_json() {
+    use std::sync::Arc;
+
+    use scalo::rules::{JsonPayload, MatchConfig, RuleConfig, RuleSet, RuleSetConfig, SetAction};
+
+    let config = RuleSetConfig::new("hostile", ["_source"])
+        .rule(
+            RuleConfig::new("native", "_source", SetAction::value("n")).matching(MatchConfig::all(
+                vec![MatchConfig::exists("a.b"), MatchConfig::equals("a", "x")],
+            )),
+        )
+        .rule(RuleConfig::new("lowered", "_source", SetAction::value("l")).when(r#"a.b == "x""#))
+        .rule(
+            RuleConfig::new("cel", "_source", SetAction::value("c"))
+                .when(r#"size(a.b) > 2 || has(a.c) && a.c.startsWith("x")"#),
+        )
+        .rule(RuleConfig::new("from", "_source", SetAction::from("a.b.c")));
+    let set = Arc::new(RuleSet::compile(&config).unwrap_or_else(|e| panic!("{e}")));
+    for (name, input) in json_cases() {
+        let len = input.len();
+        let set = Arc::clone(&set);
+        hostile(&format!("rules evaluate {name}"), len, move || {
+            if let Some(payload) = JsonPayload::new(&input) {
+                std::hint::black_box(set.evaluate(&payload));
+            }
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&input) {
+                std::hint::black_box(set.evaluate(&value));
+            }
+        });
+    }
+}
+
 #[test]
 fn record_decode_bounds_hostile_frames() {
     // Version 1, empty payload, no key.
