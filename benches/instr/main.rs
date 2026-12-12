@@ -7,9 +7,11 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack
-//! -- --default-tool=perf` counts each arm's batches. Ids are written by name,
-//! so a new arm never moves another's baseline. docs/performance.md has the
-//! workloads, how to run them on the bench host and the tables.
+//! -- --default-tool=perf` counts each arm's batches. Ids go by name so adding
+//! an arm doesn't shift a baseline. The target is ported from Derek's Gungraun
+//! bench automation framework.
+//! docs/performance.md has the workloads, how to run them on the bench host
+//! and the tables.
 //!
 //! W1 the memory transport, W2 the routed sender, W3 the gRPC wire, W4 the
 //! DLQ entry, W5 ingest framing and the spill codec, W6 the outbound filter
