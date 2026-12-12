@@ -142,7 +142,7 @@ All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line ho
 | `token_count=5` | unchanged |
 | `partition_key=order_id` | unchanged |
 
-Beyond URL passwords and bearer tokens, masking reads names, not values. gitleaks' secret rules also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
+Beyond URL passwords and bearer tokens, masking reads names, not values. grippo's bundled secret rules (gitleaks' set and grippo's own) also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
 
 ---
 
@@ -151,6 +151,32 @@ Beyond URL passwords and bearer tokens, masking reads names, not values. gitleak
 With `logger.hash_redaction: true` a secret or personal value becomes `[<RULE>_<32 hex>]`, the first 16 bytes of HMAC-SHA384 over it, so one address logs as one `[EMAIL_...]` token a search can follow. The key is `LOG_SCRUB_HASH_KEY` (16 bytes or more, else `setup` fails with `LoggerError::HashKey`), or a random key per process when unset. Share the key with scalo-py and both hash alike. A value masked for its field name keeps `[CREDENTIAL_FIELD_REDACTED]`.
 
 ---
+
+`logger.scrub` adds to what masking checks. Every option is off or empty by default, and one that names nothing fails `setup` with `LoggerError::Scrub`.
+
+| Key | Does |
+| --- | --- |
+| `pii.regions` | Masks national ids for these regions. `au` masks the ABN, ACN, Medicare and TFN, each confirmed by its check digit and a keyword before it, as in `TFN 123 456 782` |
+| `secrets.config_file` | A gitleaks-format TOML whose rules run beside the bundled ones |
+| `allow` | Allowlists in gitleaks' shape (`regexes`, `stopwords`, `regexTarget`, `condition`) that spare a find of any check |
+| `allow_rules` | The same, each with `rules` naming the rule ids it spares |
+| `allow_marker` | `honour` lets a `gitleaks:allow` in a line spare it from the secret rules. `ignore` by default, since whoever writes part of a line can write the marker |
+| `observe_rules` | Rule ids whose finds are counted and left in place |
+| `except_fields` | JSON field paths left in clear, exact or everything below a `.*`, such as `fields.request_digest` |
+| `log_fp` | Log values left alone by default to check like any other, such as `epoch_ms`, or `all` |
+| `skip_log_fp` | Log values to leave alone, such as `digit_columns`, the one checked by default |
+
+The keys and their shapes are scalo-py's, so one `logger.scrub` block serves both.
+
+With `metrics` on, each masked value adds to `log_redactions_total`, labelled by the rule that found it.
+
+```yaml
+logger:
+  scrub:
+    pii:
+      regions: [au]
+    except_fields: [fields.request_digest]
+```
 
 ## Authorization and schemes
 

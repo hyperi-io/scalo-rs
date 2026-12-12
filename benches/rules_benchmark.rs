@@ -181,6 +181,42 @@ fn bench_cel(c: &mut Criterion) {
     group.finish();
 }
 
+/// Twenty `when` rows on one target, the 19th the first to match: the
+/// rows a set reads in one pass.
+fn bench_cel_twenty(c: &mut Criterion) {
+    let mut config = RuleSetConfig::new("bench", ["_source"]);
+    for i in 0..18 {
+        config = config.rule(
+            RuleConfig::new(format!("miss-{i}"), "_source", SetAction::value("miss")).when(
+                format!(r#"severity > {} && host.startsWith("app-{i}")"#, i % 5),
+            ),
+        );
+    }
+    config = config
+        .rule(
+            RuleConfig::new("hit", "_source", SetAction::value("hit"))
+                .when(r#"severity > 2 && host.startsWith("db-")"#),
+        )
+        .rule(RuleConfig::new("last", "_source", SetAction::value("last")).when("severity > 0"));
+    let set = compile(&config);
+    let source = set.target("_source").expect("target");
+    let payload = JsonPayload::new(PAYLOAD).expect("depth");
+    let value: serde_json::Value = serde_json::from_slice(PAYLOAD).expect("JSON");
+    assert_eq!(set.evaluate(&payload).value(source), Some("hit"));
+
+    let mut group = c.benchmark_group("rules_cel_twenty");
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("json_payload", |b| {
+        let mut batch = set.batch();
+        b.iter(|| std::hint::black_box(batch.evaluate(&payload).is_empty()));
+    });
+    group.bench_function("serde_value", |b| {
+        let mut batch = set.batch();
+        b.iter(|| std::hint::black_box(batch.evaluate(&value).is_empty()));
+    });
+    group.finish();
+}
+
 fn bench_regex_threads(c: &mut Criterion) {
     let options = CompileOptions::default().with_profile(ProfileConfig {
         allow_regex: true,
@@ -229,6 +265,7 @@ criterion_group!(
     bench_equals_catalogue,
     bench_two_targets,
     bench_cel,
+    bench_cel_twenty,
     bench_regex_threads
 );
 criterion_main!(benches);
