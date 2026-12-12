@@ -100,6 +100,15 @@ grippo-format-dissect = ["grippo/format-dissect"]
 grippo-format-prometheus = ["grippo/format-prometheus"]
 grippo-format-http = ["grippo/format-http"]
 grippo-decode-text = ["grippo/decode-text"]
+grippo-format-cef = ["grippo/format-cef"]
+grippo-format-xml = ["grippo/format-xml"]
+grippo-format-leef = ["grippo/format-leef"]
+grippo-format-ndjson = ["grippo/format-ndjson"]
+grippo-format-gelf = ["grippo/format-gelf"]
+grippo-format-msgpack = ["grippo/format-msgpack"]
+grippo-format-otlp = ["grippo/format-otlp"]
+grippo-decode-gzip = ["grippo/decode-gzip"]
+grippo-decode-zlib = ["grippo/decode-zlib"]
 grippo-scrub = ["grippo/scrub"]
 grippo-scrub-json = ["grippo/scrub-json"]
 
@@ -180,7 +189,7 @@ dlq-http = ["dlq", "reqwest", "tls"]
 
 output-file = ["io", "serde_json", "tracing"]
 
-expression = ["dep:cel", "serde_json", "grippo/expr", "grippo/expr-cel"]
+expression = ["serde_json", "grippo/expr", "grippo/expr-cel"]
 
 # docs/pipeline/rules.md
 rules = ["expression", "strmatch", "memchr", "serde_json", "json-depth", "grippo/compare-number", "grippo/expr", "grippo/parse", "tracing"]
@@ -222,7 +231,7 @@ transport-file = ["transport", "io"]
 transport-pipe = ["transport"]
 transport-http = ["transport", "transport-proxy", "http", "tls", "compression"]
 # RFC 5424 and 3164 over TCP, TLS, UDP and RELP: docs/transport/syslog.md
-transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:ipnet", "dep:ipnet-trie", "dep:quinn-udp"]
+transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:quinn-udp", "grippo/field"]
 # OTLP log records and metrics over gRPC or HTTP/protobuf, with no protoc to build: docs/transport/otlp.md
 transport-otlp = ["transport", "transport-proxy", "tls", "reqwest", "dep:httpdate", "bytes", "tokio", "dep:tonic", "tonic/default", "dep:hyper-util", "dep:prost", "dep:tonic-types", "dep:opentelemetry-proto", "dep:opentelemetry", "opentelemetry_sdk", "dep:opentelemetry-resource-detectors", "dep:flate2", "tonic/gzip"]
 # One egress proxy setting for the stream transports: src/transport/proxy.rs
@@ -249,7 +258,7 @@ wasm-oci = ["wasm", "dep:oci-client", "dep:futures-util"]
 # Can leak secrets: not in `full`, off in every shipping build.
 dangerous-diagnostics = []
 
-full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "parse", "parse-stock", "grippo-json", "grippo-compare-number", "grippo-record", "grippo-expr", "grippo-field", "grippo-time", "grippo-time-tz", "grippo-convert", "grippo-uri", "grippo-domain", "grippo-ua", "grippo-xml", "grippo-glob", "grippo-grok", "grippo-framing", "grippo-backtracking", "grippo-format-syslog", "grippo-format-kv", "grippo-format-csv", "grippo-format-w3c", "grippo-format-dissect", "grippo-decode-text", "grippo-scrub", "grippo-scrub-json", "tls", "geoip-download", "auth"]
+full = ["compression", "compression-snappy", "config", "config-reload", "lifecycle", "logger", "metrics", "service-metrics", "otel", "otel-metrics", "otel-tracing", "runtime", "shutdown", "health", "http", "http-server", "spool", "tiered-sink", "sink-stack", "transport-all", "transport-trace", "transport-grpc-vector-compat", "secrets-all", "directory-config", "directory-config-git", "deployment", "config-schema", "version-check", "scaling", "memory", "worker", "cli-service", "bench-memory", "io", "dlq", "dlq-kafka", "dlq-http", "output-file", "expression", "rules", "parse", "parse-stock", "grippo-json", "grippo-compare-number", "grippo-record", "grippo-expr", "grippo-field", "grippo-time", "grippo-time-tz", "grippo-convert", "grippo-uri", "grippo-domain", "grippo-ua", "grippo-xml", "grippo-glob", "grippo-grok", "grippo-framing", "grippo-backtracking", "grippo-format-syslog", "grippo-format-kv", "grippo-format-csv", "grippo-format-w3c", "grippo-format-dissect", "grippo-decode-text", "grippo-format-cef", "grippo-format-xml", "grippo-format-leef", "grippo-format-ndjson", "grippo-format-gelf", "grippo-format-msgpack", "grippo-format-otlp", "grippo-decode-gzip", "grippo-decode-zlib", "grippo-scrub", "grippo-scrub-json", "tls", "geoip-download", "auth"]
 
 [dependencies]
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
@@ -275,8 +284,6 @@ serde_json = { version = ">=1.0.157, <2", optional = true }
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"], optional = true }
 
 git2 = { version = ">=0.21.0, <0.22", optional = true }
-
-cel = { version = ">=0.16.1, <0.17", default-features = false, optional = true }
 
 clap = { version = ">=4.6.10, <5", features = ["derive", "env"], optional = true }
 
@@ -315,8 +322,6 @@ socket2 = { version = ">=0.6.5, <0.7", optional = true }
 # recvmmsg batching for the syslog UDP listener, one read per datagram where the OS has no batch call.
 quinn-udp = { version = ">=0.6.3, <0.7", default-features = false, optional = true }
 # The syslog listeners' IP filter: CIDRs in a prefix trie.
-ipnet = { version = ">=2.12.3, <3", optional = true }
-ipnet-trie = { version = ">=0.3.1, <0.4", optional = true }
 
 # `default-features = false` drops native-tls and OpenSSL, and `rustls-tls` keeps HTTPS.
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["json", "rustls"], optional = true }
@@ -386,7 +391,7 @@ sonic-rs = { version = ">=0.5.12, <1", optional = true }
 memchr = { version = ">=2.8.4, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
-grippo = { version = ">=0.4.5, <0.5", default-features = false, features = ["framing"] }
+grippo = { git = "https://github.com/hyperi-io/grippo-rs", rev = "5ea8a4cdfc885afa8c4faf795b8e49365765e1d1", default-features = false, features = ["framing"] }
 
 parking_lot = { version = ">=0.13.0, <0.14", optional = true }
 # The per-process key for `logger.hash_redaction` when LOG_SCRUB_HASH_KEY is unset.
@@ -464,6 +469,8 @@ tonic-prost-build = { version = ">=0.14.9, <0.15", optional = true }
 prost-build = { version = ">=0.14.6, <0.15", optional = true }
 
 [dev-dependencies]
+# An independent CEL parser the expression tests check scalo's profile scan against.
+cel = { version = ">=0.16.1, <0.17", default-features = false }
 # `testing` carries InMemoryMetricExporter, which proves what the OTel recorder exports.
 opentelemetry_sdk = { version = ">=0.33.1, <0.34", features = ["testing"] }
 tokio = { version = ">=1.54.1, <2", features = ["full", "test-util"] }

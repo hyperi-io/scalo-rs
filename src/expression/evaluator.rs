@@ -61,7 +61,7 @@ use std::sync::OnceLock;
 use grippo::expr::{Fallback, Options, ValueProgram};
 use serde_json::Value as JsonValue;
 
-use super::diagnostic::{Diagnostic, span_at};
+use super::diagnostic::{Diagnostic, one_line};
 use super::error::{ExpressionError, ExpressionResult};
 use super::profile::{self, ProfileConfig};
 
@@ -134,10 +134,19 @@ pub fn validate_with_config(expr: &str, config: &ProfileConfig) -> Vec<String> {
         return profile_errors;
     }
 
-    match cel::Program::compile(expr) {
-        Ok(_) => vec![],
-        Err(e) => vec![format!("{e}")],
+    match grippo::expr::check(expr, &options(config)) {
+        Ok(_) => Vec::new(),
+        Err(diags) => diags.iter().map(one_line).collect(),
     }
+}
+
+/// The options [`compile_with_config`] compiles with, so validating agrees
+/// with compiling.
+fn options(config: &ProfileConfig) -> Options {
+    let mut options = Options::default();
+    options.allow_regex = config.allow_regex;
+    options.fallback = Fallback::Cel;
+    options
 }
 
 // -- Diagnose ------------------------------------------------------
@@ -161,21 +170,10 @@ pub fn diagnose_with_config(expr: &str, config: &ProfileConfig) -> Vec<Diagnosti
     if !profile_errors.is_empty() {
         return profile_errors;
     }
-    let Err(errors) = cel::Program::compile(expr) else {
-        return Vec::new();
-    };
-    errors
-        .errors
-        .iter()
-        .map(|e| {
-            // The parser's top-level failure carries its cause in `source`.
-            let message = match (&e.source, e.msg.as_str()) {
-                (Some(source), "UNKNOWN") => source.to_string(),
-                _ => e.msg.clone(),
-            };
-            Diagnostic::new(message, span_at(expr, e.pos.0, e.pos.1))
-        })
-        .collect()
+    match grippo::expr::check(expr, &options(config)) {
+        Ok(_) => Vec::new(),
+        Err(diags) => diags.into_iter().map(Diagnostic::from).collect(),
+    }
 }
 
 // -- Compile -------------------------------------------------------
@@ -242,12 +240,9 @@ pub fn compile_with_config(expr: &str, config: &ProfileConfig) -> ExpressionResu
     if !errors.is_empty() {
         return Err(ExpressionError::Validation(errors));
     }
-    let mut options = Options::default();
-    options.allow_regex = config.allow_regex;
-    options.fallback = Fallback::Cel;
-    ValueProgram::compile_with(expr, &options)
+    ValueProgram::compile_with(expr, &options(config))
         .map(|program| Expression { program })
-        .map_err(|refusal| ExpressionError::Compilation(refusal.why.into_owned()))
+        .map_err(|refusal| ExpressionError::Compilation(refusal.why().to_owned()))
 }
 
 // -- Evaluate ------------------------------------------------------

@@ -8,8 +8,7 @@
 
 use std::net::IpAddr;
 
-use ipnet::IpNet;
-use ipnet_trie::IpnetTrie;
+use grippo::ip::{IpSet, IpSetError};
 use serde::{Deserialize, Serialize};
 
 use crate::transport::error::{TransportError, TransportResult};
@@ -19,7 +18,7 @@ use crate::transport::error::{TransportError, TransportResult};
 /// ```yaml
 /// ip_filter:
 ///   mode: allowlist
-///   cidrs: ["10.0.0.0/8", "fd00::/8"]
+///   cidrs: ["10.0.0.0/8", "fd00::/8", "192.0.2.7", "loopback"]
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
@@ -27,7 +26,8 @@ use crate::transport::error::{TransportError, TransportResult};
 pub struct IpFilterConfig {
     /// `disabled` (default), `allowlist` or `denylist`.
     pub mode: IpFilterMode,
-    /// IPv4 and IPv6 CIDRs, such as `10.0.0.0/8` or `fd00::/8`.
+    /// IPv4 and IPv6 CIDRs such as `10.0.0.0/8`, bare addresses, and range
+    /// names such as `private` or `loopback` (grippo's `IpSet` lists them).
     pub cidrs: Vec<String>,
 }
 
@@ -45,11 +45,11 @@ pub enum IpFilterMode {
     Denylist,
 }
 
-/// [`IpFilterConfig`] compiled into a prefix trie, one lookup per connection
-/// or datagram.
+/// [`IpFilterConfig`] compiled into a sorted range set, one lookup per
+/// connection or datagram.
 pub(super) struct IpFilter {
     /// The mode and its CIDRs, `None` when disabled.
-    rule: Option<(IpFilterMode, IpnetTrie<()>)>,
+    rule: Option<(IpFilterMode, IpSet)>,
 }
 
 impl IpFilter {
@@ -57,19 +57,20 @@ impl IpFilter {
     ///
     /// # Errors
     ///
-    /// `TransportError::Config` for an entry that is not a CIDR, and for an
-    /// allowlist with none, which would take no sender.
+    /// `TransportError::Config` for an entry that is not a CIDR, an address or
+    /// a range name, for a prefix length on an IPv4-mapped IPv6 address, and
+    /// for an allowlist with none, which would take no sender.
     pub(super) fn new(config: &IpFilterConfig) -> TransportResult<Self> {
         let fail =
             |what: String| TransportError::Config(format!("syslog listen: ip_filter: {what}"));
-        let mut trie = IpnetTrie::new();
-        for cidr in &config.cidrs {
-            let net: IpNet = cidr
-                .trim()
-                .parse()
-                .map_err(|e| fail(format!("`{cidr}` is not a CIDR: {e}")))?;
-            trie.insert(net, ());
-        }
+        let set = IpSet::new(config.cidrs.iter().map(|cidr| cidr.trim())).map_err(|e| {
+            let index = match e {
+                IpSetError::Entry { index, .. } | IpSetError::MappedPrefix { index } => index,
+                _ => 0,
+            };
+            let cidr = config.cidrs.get(index).map_or("", String::as_str);
+            fail(format!("`{cidr}`: {e}"))
+        })?;
         let rule = match config.mode {
             IpFilterMode::Disabled => None,
             IpFilterMode::Allowlist if config.cidrs.is_empty() => {
@@ -78,7 +79,7 @@ impl IpFilter {
                         .into(),
                 ));
             }
-            mode => Some((mode, trie)),
+            mode => Some((mode, set)),
         };
         Ok(Self { rule })
     }
@@ -87,13 +88,10 @@ impl IpFilter {
     /// dual-stack listener sees an IPv4 sender, is checked as the IPv4 one.
     #[must_use]
     pub(super) fn admits(&self, ip: IpAddr) -> bool {
-        let Some((mode, trie)) = &self.rule else {
+        let Some((mode, set)) = &self.rule else {
             return true;
         };
-        let listed = trie
-            .longest_match(&IpNet::from(ip.to_canonical()))
-            .is_some();
-        listed == (*mode == IpFilterMode::Allowlist)
+        set.contains(ip) == (*mode == IpFilterMode::Allowlist)
     }
 }
 
@@ -112,7 +110,13 @@ mod tests {
     /// IPv6 sender checked as its IPv4 address.
     #[test]
     fn each_mode_takes_the_senders_it_lists() {
-        let cidrs = ["10.0.0.0/8", "fd00::/8", " 192.0.2.7/32 "];
+        let cidrs = [
+            "10.0.0.0/8",
+            "fd00::/8",
+            " 192.0.2.7/32 ",
+            "198.51.100.9",
+            "loopback",
+        ];
         // (sender, taken by allowlist)
         let senders = [
             ("10.1.2.3", true),
@@ -122,7 +126,10 @@ mod tests {
             ("::ffff:11.0.0.1", false),
             ("fd12::1", true),
             ("2001:db8::1", false),
-            ("127.0.0.1", false),
+            ("198.51.100.9", true),
+            ("198.51.100.10", false),
+            ("127.0.0.1", true),
+            ("::1", true),
         ];
         let allow = filter(IpFilterMode::Allowlist, &cidrs).unwrap();
         let deny = filter(IpFilterMode::Denylist, &cidrs).unwrap();
@@ -137,12 +144,13 @@ mod tests {
         }
     }
 
-    /// An entry that is not a CIDR, and an allowlist with none, are refused
-    /// naming the fault. A disabled filter with no CIDRs is fine.
+    /// An entry that is no CIDR, address or range name, a prefix on an
+    /// IPv4-mapped address, and an allowlist with none, are refused naming the
+    /// fault. A disabled filter with no CIDRs is fine.
     #[test]
     fn a_filter_that_cannot_work_is_refused() {
         // (mode, cidrs, error text, or None when it builds)
-        let cases: [(IpFilterMode, &[&str], Option<&str>); 5] = [
+        let cases: [(IpFilterMode, &[&str], Option<&str>); 6] = [
             (
                 IpFilterMode::Allowlist,
                 &[],
@@ -151,13 +159,14 @@ mod tests {
             (
                 IpFilterMode::Allowlist,
                 &["10.0.0/8"],
-                Some("`10.0.0/8` is not a CIDR"),
+                Some("`10.0.0/8`: entry 0 is not a range name, an address or a network"),
             ),
             (
                 IpFilterMode::Denylist,
-                &["10.0.0.1"],
-                Some("`10.0.0.1` is not a CIDR"),
+                &["10.0.0.0/8", "::ffff:10.0.0.0/104"],
+                Some("`::ffff:10.0.0.0/104`: entry 1 puts a prefix length"),
             ),
+            (IpFilterMode::Denylist, &["10.0.0.1"], None),
             (IpFilterMode::Denylist, &[], None),
             (IpFilterMode::Disabled, &[], None),
         ];

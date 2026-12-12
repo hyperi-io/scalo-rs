@@ -133,7 +133,7 @@ impl CompiledFilter {
                 let mut options = lowering(complex);
                 options.fallback = grippo::expr::Fallback::Cel;
                 let program = Program::compile_with(expr, &options)
-                    .map_err(|e| format!("CEL compilation failed: {}", e.why))?;
+                    .map_err(|e| format!("CEL compilation failed: {}", e.why()))?;
                 Ok(Self::CelExpression {
                     program,
                     expression_text,
@@ -177,6 +177,19 @@ impl CompiledFilter {
                 ..
             } => evaluate_cel(payload, program, *action, *max_payload_bytes, *on_error),
         }
+    }
+
+    /// Whether a set answers this filter: a lowered filter that passes a
+    /// payload it can't judge, so an error and a miss agree.
+    #[must_use]
+    pub(super) fn joins_set(&self) -> bool {
+        matches!(
+            self,
+            Self::Lowered {
+                on_error: CelOnError::Pass,
+                ..
+            }
+        )
     }
 
     /// The action this filter takes on a payload it can't read at all: its

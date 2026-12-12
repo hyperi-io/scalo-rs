@@ -12,6 +12,7 @@
 //! later target reads an earlier target's new value. The clamp runs last.
 
 use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -22,6 +23,7 @@ use grippo::record::{Json, Kind, Miss, Record};
 use super::MAX_TARGETS;
 use super::compile::{Action, Condition, FieldId, Matcher, RuleSet, Test};
 use super::field::{FieldSource, Lookup};
+use crate::spare::{self, Spare};
 
 /// A target field of one rule set, from [`RuleSet::target`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -346,25 +348,28 @@ impl RuleSet {
     ) -> Outcome<'a> {
         let mut slots: [Option<Assignment<'a>>; MAX_TARGETS] = [const { None }; MAX_TARGETS];
         let mut cache = Cache::default();
+        let mut whens = Whens::default();
         for (t, target) in self.targets.iter().enumerate() {
             let pass = Pass {
                 set: self,
                 target: t,
                 record,
             };
+            whens.set = None;
             let mut runs = target.runs.iter().peekable();
             let mut index = target.rules.start;
             while index < target.rules.end {
                 // Candidate rows as offsets from `base`, then the next row to try.
-                let (candidates, base, next): (&[usize], usize, usize) =
-                    if let Some(run) = runs.next_if(|run| run.rules.start == index) {
-                        let found = pass.read(run.field, &slots, &mut cache);
-                        (run.rows(&found), run.rules.start, run.rules.end)
-                    } else if pass.holds(&self.rules[index].condition, &slots, &mut cache) {
-                        (&[0], index, index + 1)
-                    } else {
-                        (&[], index, index + 1)
-                    };
+                let (candidates, base, next): (&[usize], usize, usize) = if let Some(run) =
+                    runs.next_if(|run| run.rules.start == index)
+                {
+                    let found = pass.read(run.field, &slots, &mut cache);
+                    (run.rows(&found), run.rules.start, run.rules.end)
+                } else if pass.holds(&self.rules[index].condition, &slots, &mut cache, &mut whens) {
+                    (&[0], index, index + 1)
+                } else {
+                    (&[], index, index + 1)
+                };
                 let assigned = candidates.iter().find_map(|&offset| {
                     let row = base + offset;
                     let rule = &self.rules[row];
@@ -384,6 +389,7 @@ impl RuleSet {
                 index = next;
             }
         }
+        spare::give_back(&SPARE_MATCHED, whens.matched);
         let clamp = clamp.and_then(|clamp| self.clamp(record, clamp, &mut slots));
         Outcome {
             set: self,
@@ -466,6 +472,22 @@ impl<'a> Cache<'a> {
     }
 }
 
+thread_local! {
+    /// This thread's spare list of the `when` rows a set matched.
+    static SPARE_MATCHED: Spare<usize> = const { Cell::new(Vec::new()) };
+}
+
+/// A record's `when` state across its targets' passes.
+#[derive(Default)]
+struct Whens<'a> {
+    /// The record's JSON, read at the first `when`.
+    json: OnceCell<Option<Cow<'a, [u8]>>>,
+    /// The set of this pass's target `matched` holds, from `cursor` on.
+    set: Option<usize>,
+    matched: Vec<usize>,
+    cursor: usize,
+}
+
 /// One target's pass over its rows.
 struct Pass<'a, R: ?Sized> {
     set: &'a RuleSet,
@@ -501,11 +523,13 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
         condition: &'a Condition,
         slots: &[Option<Assignment<'a>>],
         cache: &mut Cache<'a>,
+        whens: &mut Whens<'a>,
     ) -> bool {
         match condition {
             Condition::Always => true,
             Condition::Native(matcher) => self.matches(matcher, slots, cache),
-            Condition::Lowered(program) => self.lowered_holds(program, slots),
+            Condition::Lowered(program, _) => self.lowered_holds(program, slots, whens),
+            Condition::InSet { set, pos } => self.in_set(*set, *pos, slots, whens),
         }
     }
 
@@ -555,15 +579,55 @@ impl<'a, R: FieldSource + ?Sized> Pass<'a, R> {
         &self,
         program: &grippo::expr::Program,
         slots: &[Option<Assignment<'a>>],
+        whens: &mut Whens<'a>,
     ) -> bool {
-        let Some(json) = self.record.json() else {
+        let record: &'a R = self.record;
+        let Some(json) = whens.json.get_or_init(|| record.json()) else {
             return false;
         };
         let targets = self.other_targets(slots);
         program.matches_record(Overlay {
-            json: Json::new(&json),
+            json: Json::new(json),
             targets: &targets,
         })
+    }
+
+    /// Whether the `when` at `pos` in this target's `sets[set]` holds. The
+    /// set runs once a pass, and its rows are asked in position order.
+    fn in_set(
+        &self,
+        set: usize,
+        pos: usize,
+        slots: &[Option<Assignment<'a>>],
+        whens: &mut Whens<'a>,
+    ) -> bool {
+        let Whens {
+            json,
+            set: held,
+            matched,
+            cursor,
+        } = whens;
+        if *held != Some(set) {
+            *held = Some(set);
+            *cursor = 0;
+            if matched.capacity() == 0 {
+                *matched = spare::take(&SPARE_MATCHED);
+            }
+            matched.clear();
+            let record: &'a R = self.record;
+            if let Some(json) = json.get_or_init(|| record.json()) {
+                let targets = self.other_targets(slots);
+                self.set.targets[self.target].sets[set].matching_record(
+                    Overlay {
+                        json: Json::new(json),
+                        targets: &targets,
+                    },
+                    matched,
+                );
+            }
+        }
+        *cursor += matched[*cursor..].partition_point(|&found| found < pos);
+        matched.get(*cursor) == Some(&pos)
     }
 
     fn resolve(
