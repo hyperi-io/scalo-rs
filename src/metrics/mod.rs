@@ -102,7 +102,10 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
 
-use metrics::{Counter, Gauge, Histogram};
+/// The `metrics` crate items an app names, so it needs no `metrics` dependency of its own.
+pub use metrics::{
+    Counter, Gauge, Histogram, Key, Label, SharedString, Unit, counter, gauge, histogram,
+};
 use thiserror::Error;
 #[cfg(feature = "metrics")]
 use tokio::net::TcpListener;
