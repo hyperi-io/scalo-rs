@@ -76,9 +76,12 @@ fn vector_value_to_json(value: &event::Value) -> serde_json::Value {
             }
         }
         Some(Kind::Timestamp(ts)) => {
-            // Convert protobuf Timestamp to RFC 3339 string
-            // Our pipeline's TimestampValidator handles both epoch ms and ISO strings
-            let millis = ts.seconds * 1000 + i64::from(ts.nanos) / 1_000_000;
+            // Epoch milliseconds, saturating so a timestamp past the i64 range
+            // can't wrap to a plausible wrong time.
+            let millis = ts
+                .seconds
+                .saturating_mul(1000)
+                .saturating_add(i64::from(ts.nanos) / 1_000_000);
             serde_json::Value::Number(serde_json::Number::from(millis))
         }
         Some(Kind::Integer(i)) => serde_json::json!(*i),
@@ -192,17 +195,30 @@ mod tests {
 
     #[test]
     fn convert_timestamp_to_millis() {
-        let v = event::Value {
-            kind: Some(event::value::Kind::Timestamp(prost_types::Timestamp {
-                seconds: 1_700_000_000,
-                nanos: 500_000_000,
-            })),
-        };
-        // 1700000000 * 1000 + 500 = 1700000000500
-        assert_eq!(
-            vector_value_to_json(&v),
-            serde_json::json!(1_700_000_000_500_i64)
-        );
+        const EDGE: i64 = i64::MAX / 1000;
+        let cases: [(i64, i32, i64); 8] = [
+            (1_700_000_000, 500_000_000, 1_700_000_000_500),
+            (-1, 500_000_000, -500),
+            (EDGE, 0, EDGE * 1000),
+            (EDGE, 999_999_999, i64::MAX),
+            (EDGE + 1, 0, i64::MAX),
+            (i64::MAX, 999_999_999, i64::MAX),
+            (-EDGE - 1, 0, i64::MIN),
+            (i64::MIN, -999_999_999, i64::MIN),
+        ];
+        for (seconds, nanos, millis) in cases {
+            let v = event::Value {
+                kind: Some(event::value::Kind::Timestamp(prost_types::Timestamp {
+                    seconds,
+                    nanos,
+                })),
+            };
+            assert_eq!(
+                vector_value_to_json(&v),
+                serde_json::json!(millis),
+                "seconds={seconds} nanos={nanos}"
+            );
+        }
     }
 
     #[test]
