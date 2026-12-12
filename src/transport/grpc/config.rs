@@ -93,6 +93,13 @@ pub struct GrpcConfig {
     /// Maximum message size in bytes (both send and receive).
     pub max_message_size: usize,
 
+    /// Records and headers one `RouteBatch` may hold, a header counting as
+    /// one. The receiver refuses a message past it with `ResourceExhausted`
+    /// before decoding it, and the sender splits a block to stay within it.
+    /// Every gRPC receiver in a process decodes with the lowest set. `0` is
+    /// no limit. Default 1,000,000, about 100 MiB decoded.
+    pub max_batch_records: usize,
+
     /// Payload bytes the receive queue holds before a push is refused with
     /// `ResourceExhausted`, or `Unavailable` for a Vector push, which senders
     /// retry. A push into an empty queue is always taken. `0` turns it off.
@@ -247,6 +254,7 @@ impl Default for GrpcConfig {
             recv_timeout_ms: 100,
             send_timeout_ms: DEFAULT_SEND_TIMEOUT_MS,
             max_message_size: 16 * 1024 * 1024, // 16 MB
+            max_batch_records: super::bounded::DEFAULT_MAX_BATCH_RECORDS,
             max_queued_bytes: 64 * 1024 * 1024,
             max_concurrent_streams: 64,
             max_requests_per_connection: 64,
