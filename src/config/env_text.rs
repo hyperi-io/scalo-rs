@@ -51,13 +51,20 @@ impl EnvText {
             env.iter()
                 .map(|(key, text)| (key.as_str().to_owned(), text)),
         );
-        // figment 0.10.19 unescapes a quoted value by slicing bytes at a char
-        // count, which cuts or panics on non-ASCII before the first backslash.
-        // Those values go in as strings decoded here.
+        // figment 0.10.19 cuts or panics on an escape after non-ASCII and
+        // overflows the stack on deep nesting, so those values go in as strings.
         let unsafe_values: HashMap<String, String> = env
             .iter()
-            .filter(|(_, text)| trips_figment_unescape(text))
-            .map(|(key, text)| (key.as_str().to_owned(), unescape(&text)))
+            .filter_map(|(key, text)| {
+                let text = if nests_deeper_than(&text, MAX_NESTING) {
+                    text
+                } else if trips_figment_unescape(&text) {
+                    unescape(&text)
+                } else {
+                    return None;
+                };
+                Some((key.as_str().to_owned(), text))
+            })
             .collect();
         let skip: Vec<String> = unsafe_values.keys().cloned().collect();
         // figment lowercases a key after its filters run, so match case-insensitively.
@@ -127,6 +134,24 @@ impl EnvText {
 ///
 /// figment's `extract_inner` appends its key to the error's path after the
 /// path inside the key.
+/// The deepest array and table nesting an env value is parsed with, as
+/// serde_json allows.
+const MAX_NESTING: usize = 128;
+
+/// Whether `text` opens more than `max` arrays or tables at once. Brackets
+/// inside quotes count too, which only sends such a value in as a string.
+fn nests_deeper_than(text: &str, max: usize) -> bool {
+    let mut depth = 0usize;
+    text.bytes().any(|b| {
+        match b {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth > max
+    })
+}
+
 /// Whether `text` is a quoted value with a non-ASCII char before its first
 /// backslash, which figment 0.10.19's unescape cuts short or panics on.
 fn trips_figment_unescape(text: &str) -> bool {
