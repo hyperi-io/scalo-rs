@@ -182,6 +182,28 @@
         { "severity": "warning", "location": "rules[1]", "rule": "web", "span": null, "contains": "has-host" },
         { "severity": "warning", "location": "rules[3]", "rule": "late", "span": null, "contains": "catch-all" }
       ]
+    },
+    {
+      "name": "all nests 16 deep",
+      "config": {
+        "targets": ["_source"],
+        "rules": [
+          { "id": "r", "match": { "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "field": "host", "op": "exists" }] }] }] }] }] }] }] }] }] }] }] }] }] }] }] }] }, "set": { "_source": { "value": "x" } } }
+        ]
+      },
+      "findings": []
+    },
+    {
+      "name": "all nested 17 deep is refused at the level past the cap",
+      "config": {
+        "targets": ["_source"],
+        "rules": [
+          { "id": "r", "match": { "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "all": [{ "field": "host", "op": "exists" }] }] }] }] }] }] }] }] }] }] }] }] }] }] }] }] }] }, "set": { "_source": { "value": "x" } } }
+        ]
+      },
+      "findings": [
+        { "severity": "error", "location": "rules[0].match.all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0].all[0]", "rule": "r", "span": null, "contains": "more than 16 deep" }
+      ]
     }
   ],
   "evaluate": [

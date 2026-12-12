@@ -23,6 +23,10 @@ use crate::strmatch::StrMatcher;
 /// Longest rule id, rule set name or lookup table name.
 const MAX_ID_LEN: usize = 128;
 
+/// Most `all` levels a match nests, which bounds the recursion of its compile
+/// and its evaluation.
+const MAX_ALL_DEPTH: usize = 16;
+
 /// Index into [`RuleSet::fields`].
 pub(crate) type FieldId = usize;
 
@@ -508,7 +512,7 @@ impl<'o> Builder<'o> {
                 None
             }
             (Some(matcher), None) => self
-                .matcher(id, &format!("{at}.match"), matcher)
+                .matcher(id, &format!("{at}.match"), matcher, MAX_ALL_DEPTH)
                 .map(Condition::Native),
             (None, Some(when)) => self.when(id, &format!("{at}.when"), when),
             (None, None) => Some(Condition::Always),
@@ -604,8 +608,16 @@ impl<'o> Builder<'o> {
         None
     }
 
-    fn matcher(&mut self, id: &str, at: &str, m: &MatchConfig) -> Option<Matcher> {
+    fn matcher(&mut self, id: &str, at: &str, m: &MatchConfig, depth: usize) -> Option<Matcher> {
         if !m.all.is_empty() {
+            let Some(depth) = depth.checked_sub(1) else {
+                self.rule_error(
+                    id,
+                    at,
+                    format!("nests `all` more than {MAX_ALL_DEPTH} deep"),
+                );
+                return None;
+            };
             let own = [
                 ("field", m.field.is_some()),
                 ("op", m.op.is_some()),
@@ -624,7 +636,7 @@ impl<'o> Builder<'o> {
                 .all
                 .iter()
                 .enumerate()
-                .map(|(i, part)| self.matcher(id, &format!("{at}.all[{i}]"), part))
+                .map(|(i, part)| self.matcher(id, &format!("{at}.all[{i}]"), part, depth))
                 .collect();
             let parts: Option<Vec<Matcher>> = parts.into_iter().collect();
             return Some(Matcher::All {
@@ -1001,6 +1013,32 @@ mod tests {
                 RuleConfig::new("r", "_source", SetAction::value("x")).matching(matcher.clone()),
             );
             assert_eq!(locations(&errors(&config)), expected, "{matcher:?}");
+        }
+    }
+
+    /// `all` compiles to its depth cap and is refused one level past it, at
+    /// the level that passed it, however deep the config goes.
+    #[test]
+    fn all_nests_to_its_depth_cap() {
+        for (depth, refused) in [
+            (1, false),
+            (MAX_ALL_DEPTH, false),
+            (MAX_ALL_DEPTH + 1, true),
+            (1000, true),
+        ] {
+            let mut matcher = MatchConfig::exists("host");
+            for _ in 0..depth {
+                matcher = MatchConfig::all(vec![matcher]);
+            }
+            let config = base()
+                .rule(RuleConfig::new("r", "_source", SetAction::value("x")).matching(matcher));
+            let expected =
+                refused.then(|| format!("rules[0].match{}", ".all[0]".repeat(MAX_ALL_DEPTH)));
+            assert_eq!(
+                locations(&errors(&config)),
+                expected.as_slice(),
+                "{depth} levels"
+            );
         }
     }
 
