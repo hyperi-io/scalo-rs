@@ -90,21 +90,21 @@ pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord 
         ..LogRecord::default()
     };
     for (name, value) in &record.headers {
-        if name == SEVERITY_HEADER
+        if &**name == SEVERITY_HEADER
             && let Ok(text) = std::str::from_utf8(value)
         {
             log.severity_number = i32::from(severity(text));
             log.severity_text = text.to_string();
             continue;
         }
-        if name == TIME_UNIX_NANO_HEADER
+        if &**name == TIME_UNIX_NANO_HEADER
             && let Some(nanos) = parse_time_unix_nano(value)
         {
             log.time_unix_nano = nanos;
             continue;
         }
         log.attributes.push(KeyValue {
-            key: name.clone(),
+            key: name.to_string(),
             value: Some(any_value(value)),
             ..KeyValue::default()
         });
@@ -174,7 +174,7 @@ mod tests {
             key: Some("routing-key".into()),
             headers: headers
                 .iter()
-                .map(|(k, v)| ((*k).to_string(), v.to_vec()))
+                .map(|(k, v)| (std::sync::Arc::from(*k), bytes::Bytes::copy_from_slice(v)))
                 .collect(),
             metadata: RecordMeta {
                 timestamp_ms: ts,

@@ -78,11 +78,14 @@ async fn engine_pipeline_via<R, S>(
         .pipeline(&*source)
         .shutdown(shutdown)
         .sender(&*sink)
-        .run(Ok, |out: &WorkBatch<R::Token>| {
-            let sink = Arc::clone(&sink);
-            let records = out.records.clone();
-            async move { deliver(&*sink, &records).await }
-        })
+        .run(
+            |batch, _scope| Ok(batch),
+            |out: &WorkBatch<R::Token>| {
+                let sink = Arc::clone(&sink);
+                let records = out.records.clone();
+                async move { deliver(&*sink, &records).await }
+            },
+        )
         .await;
 }
 

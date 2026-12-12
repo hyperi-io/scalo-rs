@@ -141,7 +141,7 @@ engine
     .pipeline(&receiver)
     .shutdown(shutdown)
     .sender(&sender) // what the sink confirms, and what it would refuse
-    .run(|batch| Ok(batch), |out| send(out))
+    .run(|batch, _scope| Ok(batch), |out| send(out))
     .await?;
 ```
 
@@ -222,6 +222,8 @@ pause inside the engine. See [self-regulation.md](../self-regulation.md).
 | `stats() -> &Arc<PipelineStats>` | Atomic counters (received, processed, errors, filtered, dlq, bytes) |
 | `pool() -> &Arc<AdaptiveWorkerPool>` | Underlying rayon pool |
 | `config() -> &BatchProcessingConfig` | Active config |
+
+`process` takes the block and a `&BatchScope<'_>`, the per-batch context the driver lends for that call. It holds nothing yet, so `|batch, _scope|` is the usual shape.
 
 The transform closure is `Fn(...) -> Result<O, E>` with
 `E: Send + From<String>` -- DLQ and parse-error reasons are surfaced as

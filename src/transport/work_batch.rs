@@ -85,11 +85,16 @@ pub struct Record {
     pub key: Option<Arc<str>>,
 
     /// Transport / application headers.
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<Header>,
 
     /// Lean per-record metadata.
     pub metadata: RecordMeta,
 }
+
+/// One record header. A producer that reuses its name `Arc`s and slices values
+/// out of a shared buffer adds no allocation a header, and cloning a record
+/// copies no header bytes.
+pub type Header = (Arc<str>, Bytes);
 
 /// Header name carrying an optional idempotency / dedup key.
 ///
@@ -102,23 +107,32 @@ pub struct Record {
 /// touch the zero-copy record layout.
 pub const DEDUP_KEY_HEADER: &str = "x-scalo-dedup-key";
 
+static DEDUP_KEY_NAME: std::sync::LazyLock<Arc<str>> =
+    std::sync::LazyLock::new(|| Arc::from(DEDUP_KEY_HEADER));
+
 impl Record {
+    /// The value of the first header called `name`, or `None` when the record
+    /// has none. A source can repeat a header name, and only the first is read.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&Bytes> {
+        self.headers
+            .iter()
+            .find(|(k, _)| &**k == name)
+            .map(|(_, v)| v)
+    }
+
     /// The idempotency / dedup key for this record, if an upstream set one (via
     /// the `DEDUP_KEY_HEADER` header). `None` when no key was attached.
     #[must_use]
     pub fn dedup_key(&self) -> Option<&[u8]> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.as_str() == DEDUP_KEY_HEADER)
-            .map(|(_, v)| v.as_slice())
+        self.header(DEDUP_KEY_HEADER).map(Bytes::as_ref)
     }
 
     /// Attach (or replace) the dedup key header, builder-style.
     #[must_use]
-    pub fn with_dedup_key(mut self, key: impl Into<Vec<u8>>) -> Self {
-        self.headers.retain(|(k, _)| k.as_str() != DEDUP_KEY_HEADER);
-        self.headers
-            .push((DEDUP_KEY_HEADER.to_string(), key.into()));
+    pub fn with_dedup_key(mut self, key: impl Into<Bytes>) -> Self {
+        self.headers.retain(|(k, _)| &**k != DEDUP_KEY_HEADER);
+        self.headers.push((Arc::clone(&DEDUP_KEY_NAME), key.into()));
         self
     }
 
@@ -208,11 +222,9 @@ impl Record {
         // The per-header reads are still bounds-checked and fail fast on EOF.
         let mut headers = Vec::with_capacity(n_headers.min(64));
         for _ in 0..n_headers {
-            let k = std::str::from_utf8(r.bytes()?)
-                .map_err(|_| RecordCodecError::Utf8)?
-                .to_string();
-            let v = r.bytes()?.to_vec();
-            headers.push((k, v));
+            let k = std::str::from_utf8(r.bytes()?).map_err(|_| RecordCodecError::Utf8)?;
+            let v = Bytes::copy_from_slice(r.bytes()?);
+            headers.push((Arc::from(k), v));
         }
         let timestamp_ms = if r.u8()? == 1 { Some(r.i64()?) } else { None };
         let format = match r.u8()? {
@@ -584,7 +596,7 @@ mod tests {
         Record {
             payload: Bytes::from_static(payload),
             key: Some(Arc::from("events")),
-            headers: vec![("h".to_string(), b"v".to_vec())],
+            headers: vec![(Arc::from("h"), Bytes::from_static(b"v"))],
             metadata: RecordMeta {
                 timestamp_ms: Some(42),
                 format: PayloadFormat::Json,
@@ -620,10 +632,7 @@ mod tests {
         let decoded = Record::decode(&original.encode()).unwrap();
         assert_eq!(decoded.payload, original.payload);
         assert!(decoded.key.is_none());
-        assert_eq!(
-            decoded.headers,
-            [] as [(std::string::String, std::vec::Vec<u8>); 0]
-        );
+        assert_eq!(decoded.headers, [] as [Header; 0]);
         assert_eq!(decoded.metadata, original.metadata);
     }
 
@@ -632,7 +641,7 @@ mod tests {
         let original = Record {
             payload: Bytes::new(),
             key: Some(Arc::from("k")),
-            headers: vec![("bin".to_string(), vec![0, 255, 1, 254])],
+            headers: vec![(Arc::from("bin"), Bytes::from_static(&[0, 255, 1, 254]))],
             metadata: RecordMeta {
                 timestamp_ms: Some(-5),
                 format: PayloadFormat::Auto,
@@ -679,13 +688,27 @@ mod tests {
         assert_eq!(
             r2.headers
                 .iter()
-                .filter(|(k, _)| k == DEDUP_KEY_HEADER)
+                .filter(|(k, _)| &**k == DEDUP_KEY_HEADER)
                 .count(),
             1,
             "dedup key header must be unique"
         );
         // Pre-existing unrelated headers are preserved.
-        assert!(r2.headers.iter().any(|(k, _)| k == "h"));
+        assert!(r2.headers.iter().any(|(k, _)| &**k == "h"));
+    }
+
+    #[test]
+    fn header_reads_the_first_value_of_a_name() {
+        let mut r = record(b"x");
+        r.headers = vec![
+            (Arc::from("dup"), Bytes::from_static(b"first")),
+            (Arc::from("dup"), Bytes::from_static(b"second")),
+        ];
+        let cases: [(&str, Option<&[u8]>); 3] =
+            [("dup", Some(b"first")), ("missing", None), ("", None)];
+        for (name, want) in cases {
+            assert_eq!(r.header(name).map(Bytes::as_ref), want, "{name}");
+        }
     }
 
     #[test]
@@ -999,10 +1022,7 @@ mod tests {
         assert!(b.dlq_entries.is_empty());
         assert_eq!(b.records[0].payload, blob);
         assert_eq!(b.records[0].key, None);
-        assert_eq!(
-            b.records[0].headers,
-            [] as [(std::string::String, std::vec::Vec<u8>); 0]
-        );
+        assert_eq!(b.records[0].headers, [] as [Header; 0]);
         // whole blob is the same allocation (zero-copy)
         assert_eq!(b.records[0].payload.as_ptr(), blob.as_ptr());
     }

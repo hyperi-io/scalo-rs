@@ -1079,7 +1079,7 @@ mod held_acknowledgements {
             let result: Result<(), EngineError> = engine
                 .pipeline(&transport)
                 .run(
-                    |batch| Ok(batch),
+                    |batch, _scope| Ok(batch),
                     move |out: &WorkBatch<KafkaToken>| {
                         let _ = took.send(out.records.len());
                         std::future::pending::<Result<(), EngineError>>()
@@ -1122,7 +1122,7 @@ mod held_acknowledgements {
         let sink_seen = std::sync::Arc::clone(&seen);
         let engine = BatchEngine::new(BatchProcessingConfig::default());
         let run = engine.pipeline(&restarted).shutdown(shutdown.clone()).run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<KafkaToken>| {
                 let mut seen = sink_seen.lock();
                 seen.extend(out.records.iter().map(|r| seq_of(&r.payload)));

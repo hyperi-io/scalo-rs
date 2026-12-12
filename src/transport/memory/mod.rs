@@ -80,7 +80,7 @@ impl Default for MemoryConfig {
 struct InternalMessage {
     key: Option<Arc<str>>,
     payload: bytes::Bytes,
-    headers: Vec<(String, Vec<u8>)>,
+    headers: Vec<super::work_batch::Header>,
     seq: u64,
     timestamp_ms: i64,
 }
@@ -264,7 +264,7 @@ impl MemoryTransport {
         &self,
         destination: &str,
         payload: bytes::Bytes,
-        headers: Vec<(String, Vec<u8>)>,
+        headers: Vec<super::work_batch::Header>,
     ) -> SendResult {
         if self.closed.load(Ordering::Relaxed) {
             return SendResult::Fatal(TransportError::Closed);
@@ -407,7 +407,7 @@ mod tests {
                 Record {
                     payload: bytes::Bytes::from(format!(r#"{{"id":{i}}}"#)),
                     key: Some(Arc::from(format!("k{i}").as_str())),
-                    headers: vec![("tenant".to_string(), format!("t{i}").into_bytes())],
+                    headers: vec![(Arc::from("tenant"), bytes::Bytes::from(format!("t{i}")))],
                     metadata: RecordMeta {
                         timestamp_ms: None,
                         format: PayloadFormat::Json,

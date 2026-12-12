@@ -194,8 +194,8 @@ fn header_value<'a>(record: &'a Record, name: &str) -> &'a [u8] {
     record
         .headers
         .iter()
-        .find(|(key, _)| key == name)
-        .map_or_default(|(_, value)| value.as_slice())
+        .find(|(key, _)| &**key == name)
+        .map_or_default(|(_, value)| value.as_ref())
 }
 
 /// Append `value` as a header field: its printable ASCII with no spaces, at
@@ -327,7 +327,12 @@ mod tests {
             key: key.map(std::sync::Arc::from),
             headers: headers
                 .iter()
-                .map(|(name, value)| ((*name).to_string(), value.to_vec()))
+                .map(|(name, value)| {
+                    (
+                        std::sync::Arc::from(*name),
+                        bytes::Bytes::copy_from_slice(value),
+                    )
+                })
                 .collect(),
             metadata: crate::transport::work_batch::RecordMeta {
                 timestamp_ms: Some(WHEN),

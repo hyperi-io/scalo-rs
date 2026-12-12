@@ -72,7 +72,7 @@ async fn run_workbatch_processes_injected_records_then_shuts_down() {
             &transport,
             shutdown,
             // On-demand process: parse each record's payload to read `_table`.
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |out: &WorkBatch<_>| {
                 let collected = Arc::clone(&collected_clone);
                 let tables: Vec<String> = out
@@ -118,7 +118,7 @@ async fn run_workbatch_shuts_down_immediately_when_empty() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             no_ticker(),
@@ -150,7 +150,7 @@ async fn run_workbatch_sink_error_skips_commit() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Err(EngineError::Sink("intentional".into())) },
             CommitMode::Auto,
             no_ticker(),
@@ -194,7 +194,7 @@ async fn run_workbatch_processes_records_as_bytes() {
             &transport,
             shutdown,
             // Pass-through process pays no parse cost (raw byte handling).
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |out: &WorkBatch<_>| {
                 let lengths = Arc::clone(&lengths_clone);
                 let lens: Vec<usize> = out.records.iter().map(|r| r.payload.len()).collect();
@@ -229,7 +229,7 @@ async fn run_workbatch_raw_shuts_down_immediately_when_empty() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             no_ticker(),

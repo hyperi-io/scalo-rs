@@ -26,6 +26,7 @@
 
 mod common;
 
+use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -394,7 +395,7 @@ async fn record_headers_survive_a_hop_through_the_broker() {
         .expect("kafka transport");
 
     let key: Arc<str> = Arc::from(topic.as_str());
-    let with_headers = |payload: &str, headers: Vec<(String, Vec<u8>)>| Record {
+    let with_headers = |payload: &str, headers: Vec<scalo::transport::Header>| Record {
         headers,
         ..record(&key, payload.to_string())
     };
@@ -404,19 +405,19 @@ async fn record_headers_survive_a_hop_through_the_broker() {
             "several",
             vec![
                 (
-                    "time_unix_nano".to_string(),
-                    b"1791756855003000000".to_vec(),
+                    "time_unix_nano".into(),
+                    Bytes::from_static(b"1791756855003000000"),
                 ),
-                ("hostname".to_string(), b"web-1".to_vec()),
-                ("bin".to_string(), vec![0xff, 0xfe, 0x00, 0x80]),
-                ("empty".to_string(), Vec::new()),
-                ("hostname".to_string(), b"web-2".to_vec()),
+                ("hostname".into(), Bytes::from_static(b"web-1")),
+                ("bin".into(), Bytes::from_static(&[0xff, 0xfe, 0x00, 0x80])),
+                ("empty".into(), Bytes::new()),
+                ("hostname".into(), Bytes::from_static(b"web-2")),
             ],
         ),
     ];
     let result = transport.send_batch(&sent).await;
     assert!(result.is_ok(), "block failed: {result:?}");
-    let one_by_one = with_headers("alone", vec![("tenant".to_string(), b"t9".to_vec())]);
+    let one_by_one = with_headers("alone", vec![("tenant".into(), Bytes::from_static(b"t9"))]);
     let result = transport.send_record(&one_by_one).await;
     assert!(result.is_ok(), "send_record failed: {result:?}");
 
@@ -428,12 +429,12 @@ async fn record_headers_survive_a_hop_through_the_broker() {
     })
     .await
     .expect("kafka receiver");
-    let want: HashMap<Vec<u8>, Vec<(String, Vec<u8>)>> = sent
+    let want: HashMap<Vec<u8>, Vec<scalo::transport::Header>> = sent
         .iter()
         .chain([&one_by_one])
         .map(|r| (r.payload.to_vec(), r.headers.clone()))
         .collect();
-    let mut got: HashMap<Vec<u8>, Vec<(String, Vec<u8>)>> = HashMap::new();
+    let mut got: HashMap<Vec<u8>, Vec<scalo::transport::Header>> = HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     while got.len() < want.len() && Instant::now() < deadline {
         for record in receiver.recv(100).await.expect("receive").records {

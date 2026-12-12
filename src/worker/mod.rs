@@ -62,7 +62,7 @@ pub use engine::{
     PreRouteFilterConfig,
 };
 #[cfg(all(feature = "worker-batch", feature = "transport"))]
-pub use engine::{CommitMode, EngineError, FilterDlqPolicy, ParsedBatch};
+pub use engine::{BatchScope, CommitMode, EngineError, FilterDlqPolicy, ParsedBatch};
 pub use pool::{AdaptiveWorkerPool, FanOutPolicy, FanOutResult};
 pub use scaler::{ScalingDecision, ScalingInput};
 pub use stats::{PipelineStats, PipelineStatsSnapshot};

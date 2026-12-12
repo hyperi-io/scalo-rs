@@ -55,6 +55,7 @@
 //! server acknowledges a record once it is queued, so a loop that stopped at the
 //! token lost what the source had acknowledged.
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -83,6 +84,22 @@ pub enum CommitMode {
     /// acknowledge (e.g. after a downstream flush). The deferred-commit shape of
     /// the former async run loop, lifted onto the block.
     SinkManaged,
+}
+
+/// Per-batch context the driver lends the process closure for one call.
+///
+/// Holds nothing yet. The batch arena lands here, reset after each batch, so
+/// a closure that takes `|batch, _scope|` today needs no edit when it does.
+#[non_exhaustive]
+#[derive(Debug, Default)]
+pub struct BatchScope<'a> {
+    _batch: PhantomData<&'a ()>,
+}
+
+impl BatchScope<'_> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// A pre-parsed block for the opt-in
@@ -569,7 +586,7 @@ impl BatchEngine {
     ) -> Result<(), EngineError>
     where
         R: TransportReceiver,
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
         Ticker: FnMut() -> TickerFut,
@@ -676,7 +693,7 @@ impl BatchEngine {
     ) -> Result<(), EngineError>
     where
         R: TransportReceiver,
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
         Ticker: FnMut() -> TickerFut,
@@ -796,7 +813,7 @@ impl BatchEngine {
     ) -> Result<(), EngineError>
     where
         R: TransportReceiver,
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
         Ticker: FnMut() -> TickerFut,
@@ -957,7 +974,10 @@ impl BatchEngine {
     ) -> Result<(), EngineError>
     where
         R: TransportReceiver,
-        P: Fn(ParsedBatch<'_, R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(
+            ParsedBatch<'_, R::Token>,
+            &BatchScope<'_>,
+        ) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
         Ticker: FnMut() -> TickerFut,
@@ -979,9 +999,11 @@ impl BatchEngine {
         // parse_block honours ParseErrorAction: FailBatch surfaces a terminal
         // EngineError here (no commit), Dlq carries entries forward for the
         // driver to route, Skip drops silently+counted.
-        let parse = |b: WorkBatch<R::Token>| -> Result<WorkBatch<R::Token>, EngineError> {
+        let parse = |b: WorkBatch<R::Token>,
+                     scope: &BatchScope<'_>|
+         -> Result<WorkBatch<R::Token>, EngineError> {
             let parsed = self.parse_block(b)?;
-            process_parsed(parsed)
+            process_parsed(parsed, scope)
         };
 
         loop {
@@ -1080,7 +1102,7 @@ impl BatchEngine {
     ) -> Result<(), EngineError>
     where
         R: TransportReceiver,
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -1172,7 +1194,7 @@ impl BatchEngine {
     ) -> Result<Delivery, EngineError>
     where
         R: TransportReceiver,
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -1191,7 +1213,7 @@ impl BatchEngine {
         // record) -- nil hot-path cost.
         let input_token_count = batch.commit_tokens.len();
 
-        let mut out_batch = off_worker(|| process(batch))?;
+        let mut out_batch = off_worker(|| process(batch, &BatchScope::new()))?;
 
         if out_batch.commit_tokens.len() != input_token_count {
             tracing::warn!(
@@ -1293,7 +1315,7 @@ impl BatchEngine {
     ) -> Result<Delivery, EngineError>
     where
         R: TransportReceiver,
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -1326,7 +1348,7 @@ impl BatchEngine {
 
             // process() may fan out / fan in within the sub-block. It preserves
             // the (empty) commit_tokens of the sub-block view.
-            let mut out_sub = off_worker(|| process(sub_block))?;
+            let mut out_sub = off_worker(|| process(sub_block, &BatchScope::new()))?;
 
             // Route any parse/process-generated DLQ entries this sub-block
             // carries BEFORE its sink -- same single policy + route point as the

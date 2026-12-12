@@ -69,16 +69,16 @@ fn format_from_proto(format: i32) -> PayloadFormat {
 
 /// Map one scalo [`Record`] onto a proto [`Record`](proto::Record).
 ///
-/// The payload `Bytes` handle and the headers are MOVED onto the proto fields
-/// (no copy). `key` `None` becomes the empty string. `Some(k)` carries the key
+/// The payload and header value `Bytes` handles are MOVED onto the proto
+/// fields (no copy). Each header name is copied into the proto's `String`. `key` `None` becomes the empty string. `Some(k)` carries the key
 /// text.
 pub(crate) fn record_to_proto(record: Record) -> proto::Record {
     let headers = record
         .headers
         .into_iter()
         .map(|(key, value)| proto::Header {
-            key,
-            value: Bytes::from(value),
+            key: key.to_string(),
+            value,
         })
         .collect();
     proto_record(
@@ -97,8 +97,8 @@ pub(crate) fn record_ref_to_proto(record: &Record) -> proto::Record {
         .headers
         .iter()
         .map(|(key, value)| proto::Header {
-            key: key.clone(),
-            value: Bytes::copy_from_slice(value),
+            key: key.to_string(),
+            value: value.clone(),
         })
         .collect();
     proto_record(
@@ -370,7 +370,7 @@ fn record_from_proto(record: proto::Record) -> Record {
         headers: record
             .headers
             .into_iter()
-            .map(|h| (h.key, h.value.to_vec()))
+            .map(|h| (Arc::from(h.key), h.value))
             .collect(),
         metadata: RecordMeta {
             timestamp_ms: if record.has_timestamp_ms {
@@ -417,8 +417,8 @@ mod tests {
             payload: Bytes::from_static(&[0x00, 0xff, 0xfe, b'{', 0x80, b'a']),
             key: Some(Arc::from("events.land")),
             headers: vec![
-                ("trace".to_string(), vec![0x01, 0x02, 0x03]),
-                ("source".to_string(), b"loader".to_vec()),
+                (Arc::from("trace"), Bytes::from_static(&[0x01, 0x02, 0x03])),
+                (Arc::from("source"), Bytes::from_static(b"loader")),
             ],
             metadata: RecordMeta {
                 timestamp_ms: Some(1_717_000_000_123),
@@ -470,7 +470,12 @@ mod tests {
             ("empty key", with(&|r| r.key = Some(Arc::from("")))),
             (
                 "empty header parts",
-                with(&|r| r.headers = vec![(String::new(), Vec::new()), ("k".into(), Vec::new())]),
+                with(&|r| {
+                    r.headers = vec![
+                        (Arc::from(""), Bytes::new()),
+                        (Arc::from("k"), Bytes::new()),
+                    ];
+                }),
             ),
             (
                 "large payload",
@@ -547,7 +552,7 @@ mod tests {
                 // MsgPack fixmap byte lead.
                 payload: Bytes::from_static(&[0x81, 0xa1, b'a', 0x01]),
                 key: Some(Arc::from("metrics")),
-                headers: vec![("k".to_string(), Vec::new())],
+                headers: vec![(Arc::from("k"), Bytes::new())],
                 metadata: RecordMeta {
                     timestamp_ms: Some(0), // genuine zero, must survive as Some(0)
                     format: PayloadFormat::MsgPack,
@@ -618,7 +623,7 @@ mod tests {
             .map(|i| Record {
                 payload: Bytes::from(format!("{{\"i\":{i}}}").into_bytes()),
                 key: Some(Arc::from("bulk")),
-                headers: vec![("seq".to_string(), i.to_le_bytes().to_vec())],
+                headers: vec![(Arc::from("seq"), Bytes::copy_from_slice(&i.to_le_bytes()))],
                 metadata: RecordMeta {
                     timestamp_ms: Some(i64::from(i)),
                     format: PayloadFormat::Json,

@@ -36,7 +36,10 @@ fn small_record() -> Record {
             r#"{"_table":"events","host":"web-01","source_type":"syslog","id":42,"level":"info","ts":"2026-04-02T12:00:00Z","message":"request completed in 12ms with status 200"}"#,
         ),
         key: Some(Arc::from("events")),
-        headers: vec![("x-scalo-dedup-key".to_string(), b"req-0000000042".to_vec())],
+        headers: vec![(
+            "x-scalo-dedup-key".into(),
+            Bytes::from_static(b"req-0000000042"),
+        )],
         metadata: RecordMeta {
             timestamp_ms: Some(1_743_580_800_000),
             format: PayloadFormat::Json,
