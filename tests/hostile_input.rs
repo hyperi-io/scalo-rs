@@ -351,6 +351,27 @@ fn decompress_refuses_bombs_and_length_lies_within_its_limit() {
             }
         });
     }
+    // A zstd frame header claiming 60 MiB over one empty block, under a
+    // limit above the claim, bare and behind a 2 KiB skippable frame.
+    let claim = [
+        0x28, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0xc0, 0x03, 0x01, 0x00, 0x00,
+    ];
+    let mut padded = vec![0x50, 0x2a, 0x4d, 0x18];
+    padded.extend_from_slice(&2048_u32.to_le_bytes());
+    padded.resize(padded.len() + 2048, 0);
+    padded.extend_from_slice(&claim);
+    for (name, input) in [("bare", claim.to_vec()), ("padded", padded)] {
+        let len = input.len();
+        hostile(
+            &format!("decompress zstd size claim {name}"),
+            len,
+            move || {
+                if let Ok(bytes) = Compression::new(Codec::Zstd).decompress(&input, 64 << 20) {
+                    assert!(bytes.is_empty(), "an empty frame decoded to bytes");
+                }
+            },
+        );
+    }
 }
 
 /// Units a framing has to refuse, cut or read past: count and length lies,
