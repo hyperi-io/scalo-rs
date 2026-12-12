@@ -72,12 +72,12 @@ test:
   # Stops the tests on a memory stall, so the job fails with its log before the
   # runner agent starves and GitHub drops the log (#548). Swap can keep
   # "available" high while the box thrashes, so the available-memory gate is off.
-  # Linking stalls on page-cache reclaim for a minute or more, so the stall has
-  # to last four 30 s heartbeats.
+  # A stalled heartbeat counts only when anonymous pages refaulted, so
+  # page-cache reclaim while linking doesn't trip it.
   memory_watch:
     enabled: true
     abort_stall_percent: 30
-    abort_after_samples: 4
+    abort_after_samples: 2
     abort_below_available_percent: 100
   rust:
     # Process-per-test isolation.
