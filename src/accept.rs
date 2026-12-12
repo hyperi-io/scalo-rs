@@ -8,6 +8,12 @@
 
 //! Accept-error handling and connection caps shared by the crate's TCP listeners.
 
+#[cfg(any(
+    feature = "metrics",
+    all(feature = "http-server", feature = "tls"),
+    feature = "transport-grpc",
+    feature = "transport-syslog"
+))]
 use std::io;
 #[cfg(any(
     feature = "http-server",
@@ -21,11 +27,29 @@ use std::sync::Arc;
     feature = "transport-syslog"
 ))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(
+    feature = "metrics",
+    all(feature = "http-server", feature = "tls"),
+    feature = "transport-grpc",
+    feature = "transport-syslog"
+))]
 use std::time::Duration;
 
+#[cfg(any(
+    feature = "metrics",
+    all(feature = "http-server", feature = "tls"),
+    feature = "transport-grpc",
+    feature = "transport-syslog"
+))]
 /// How long a listener waits after an accept error that is not the client's.
 const PAUSE: Duration = Duration::from_secs(1);
 
+#[cfg(any(
+    feature = "metrics",
+    all(feature = "http-server", feature = "tls"),
+    feature = "transport-grpc",
+    feature = "transport-syslog"
+))]
 /// The pause after a failed accept. A connection-level error is the client's
 /// and costs nothing. Anything else, out of file descriptors say, comes back
 /// on the next accept, so the loop would spin.
@@ -133,6 +157,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        feature = "metrics",
+        all(feature = "http-server", feature = "tls"),
+        feature = "transport-grpc",
+        feature = "transport-syslog"
+    ))]
     #[test]
     fn only_a_client_error_skips_the_pause() {
         for (kind, pause) in [
@@ -147,6 +177,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        feature = "metrics",
+        all(feature = "http-server", feature = "tls"),
+        feature = "transport-grpc",
+        feature = "transport-syslog"
+    ))]
     /// EMFILE has no `ErrorKind` of its own, so it lands in the pausing arm.
     #[cfg(unix)]
     #[test]
