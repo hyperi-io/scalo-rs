@@ -268,7 +268,7 @@ fn traps_in_a_row_mark_the_plugin_unhealthy_and_a_success_resets_the_count() {
     }
     assert!(!plugin.is_healthy());
     std::assert_matches!(run(&mut instance, 0, 1), Err(CallError::Unhealthy(3)));
-    assert!(matches!(plugin.instance(()), Err(CallError::Unhealthy(3))));
+    std::assert_matches!(plugin.instance(()).err(), Some(CallError::Unhealthy(3)));
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn a_full_pool_refuses_an_instance_as_capacity() {
     };
     let plugin = load(config);
     let first = plugin.instance(()).unwrap();
-    assert!(matches!(plugin.instance(()), Err(CallError::Capacity)));
+    std::assert_matches!(plugin.instance(()).err(), Some(CallError::Capacity));
     drop(first);
     assert!(
         plugin.instance(()).is_ok(),
@@ -658,10 +658,10 @@ fn a_guest_that_traps_at_start_up_counts_toward_unhealthy() {
         .load::<FixtureWorld>(unsigned("boom", &bytes), &UNSIGNED_OK)
         .unwrap();
     for _ in 0..3 {
-        assert!(matches!(plugin.instance(()), Err(CallError::Trap(_))));
+        std::assert_matches!(plugin.instance(()).err(), Some(CallError::Trap(_)));
     }
     assert!(!plugin.is_healthy());
-    assert!(matches!(plugin.instance(()), Err(CallError::Unhealthy(3))));
+    std::assert_matches!(plugin.instance(()).err(), Some(CallError::Unhealthy(3)));
 }
 
 #[test]

@@ -252,9 +252,7 @@ fn an_empty_os_store_leaves_extra_roots_trusted() {
             let os_store_alone = trusting(TrustChoice::Native, Vec::new());
             let refused =
                 VectorCompatClient::connect_lazy_tls(&source.endpoint(), 5000, &os_store_alone);
-            assert!(matches!(&refused, Err(crate::transport::TransportError::Config(m)) if m.contains("OS root store is empty")),
-                "{:?}",
-                refused.err());
+            std::assert_matches!(refused.err(), Some(crate::transport::TransportError::Config(m)) if m.contains("OS root store is empty"));
 
             let beside = trusting(TrustChoice::Native, vec![ca_path]);
             assert!(push(&client(&source, &beside), &mut source, 1).await);

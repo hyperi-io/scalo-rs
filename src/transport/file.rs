@@ -2110,7 +2110,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-            assert!(matches!(result, Err(TransportError::Config(_))), "{path}");
+            std::assert_matches!(result.err(), Some(TransportError::Config(_)), "{path}");
         }
     }
 
