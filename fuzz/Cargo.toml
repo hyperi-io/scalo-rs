@@ -1,0 +1,45 @@
+# Project:   scalo
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets over the entry points that read untrusted bytes
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "scalo-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+scalo = { path = "..", default-features = false, features = [
+    "transport",
+    "worker-batch",
+    "compression",
+    "compression-snappy",
+    "rules",
+    "dlq",
+] }
+bytes = ">=1.12.2, <2"
+libfuzzer-sys = ">=0.4.13, <0.5"
+serde_json = ">=1.0.157, <2"
+
+[[bin]]
+name = "entry_points"
+path = "fuzz_targets/entry_points.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seed"
+path = "src/bin/seed.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of scalo never pulls the fuzzer in.
+[workspace]

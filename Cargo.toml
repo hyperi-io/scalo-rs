@@ -21,7 +21,7 @@ readme = "docs/crate.md"
 publish = true
 keywords = ["data-plane", "backpressure", "observability", "kafka", "autoscaling"]
 categories = ["asynchronous", "config", "network-programming", "concurrency", "development-tools"]
-exclude = [".claude/", ".github/", "ci/", "ai/", "docs/", "examples/", "benches/", "scripts/", "charts/"]
+exclude = [".claude/", ".github/", "ci/", "ai/", "docs/", "examples/", "benches/", "scripts/", "charts/", "fuzz/"]
 
 [package.metadata.docs.rs]
 # docs.rs has no librdkafka, libgit2, cmake or Docker, so list the features that build without them.
