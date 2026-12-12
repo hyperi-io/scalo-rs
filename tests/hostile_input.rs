@@ -353,6 +353,88 @@ fn decompress_refuses_bombs_and_length_lies_within_its_limit() {
     }
 }
 
+/// Units a framing has to refuse, cut or read past: count and length lies,
+/// floods of tiny records, a record past its limit, nesting and bytes that
+/// are not text.
+fn framing_cases() -> Vec<(&'static str, Vec<u8>)> {
+    let mut closed = repeat(b"", b"[", DEEP);
+    closed.extend(std::iter::repeat_n(b']', DEEP));
+    vec![
+        ("empty lines", repeat(b"", b"\n", 1 << 20)),
+        (
+            "tiny records past max_records",
+            repeat(b"", b"{}\n", 200_000),
+        ),
+        ("one line past max_record_bytes", repeat(b"", b"a", 2 << 20)),
+        ("carriage returns", repeat(b"", b"\r", 1 << 20)),
+        (
+            "octet count past u64",
+            b"99999999999999999999999 x".to_vec(),
+        ),
+        (
+            "octet count past max_frame_bytes, cut short",
+            b"4294967295 abc".to_vec(),
+        ),
+        ("counted 1-byte frames", repeat(b"", b"1 x", 200_000)),
+        ("count with no space", repeat(b"", b"7", 1 << 20)),
+        ("open brackets", repeat(b"", b"[", DEEP)),
+        ("closed nesting", closed),
+        ("unterminated string", repeat(b"[\"", b"a", 1 << 20)),
+        (
+            "wrapped key over open brackets",
+            repeat(b"{\"records\":", b"[", DEEP),
+        ),
+        (
+            "NUL and invalid UTF-8 lines",
+            repeat(b"", &[0, 0xff, 0xfe, b'\n'], 100_000),
+        ),
+    ]
+}
+
+/// Every built-in framing decodes each case as a whole unit, and each that
+/// streams takes it off a `StreamDecoder` in 64 KiB reads, drained after each
+/// as a reader does, under the limits a receiver sets.
+#[test]
+fn framing_decode_bounds_hostile_units() {
+    use scalo::framing::{BUILT_IN, DecodeLimits, FramingConfig, StreamDecoder};
+
+    let limits = DecodeLimits {
+        max_decoded_bytes: 16 << 20,
+        max_record_bytes: 1 << 20,
+        max_frame_bytes: 1 << 20,
+        max_records: DecodeLimits::DEFAULT_MAX_RECORDS,
+    };
+    for &name in BUILT_IN {
+        let config = FramingConfig {
+            framing_type: name.to_string(),
+            ..FramingConfig::default()
+        };
+        for (case, input) in framing_cases() {
+            let len = input.len();
+            let framing = config.build().expect("a built-in framing builds");
+            hostile(&format!("{name} decode {case}"), len, move || {
+                let decoded = framing.decode(&input, &limits);
+                std::hint::black_box(decoded.map(|d| d.records.len()).ok());
+                if !framing.streams() {
+                    return;
+                }
+                let mut stream = StreamDecoder::new(framing, limits);
+                let drain = |stream: &mut StreamDecoder| {
+                    while let Ok(Some(frame)) = stream.next_frame() {
+                        std::hint::black_box(frame);
+                    }
+                };
+                for read in input.chunks(64 * 1024) {
+                    stream.push(read);
+                    drain(&mut stream);
+                }
+                stream.finish();
+                drain(&mut stream);
+            });
+        }
+    }
+}
+
 #[cfg(feature = "config")]
 #[test]
 fn env_values_bound_hostile_nesting() {
