@@ -371,3 +371,59 @@ fn a_refusal_holds_the_records_until_a_send_goes_through() {
     shared.clear("test");
     assert!(!refusals.is_refused());
 }
+
+/// A proxy whose reply to CONNECT is hostile fails the tunnel with the
+/// error that names it, after reading at most its capped head.
+#[tokio::test]
+async fn a_hostile_proxy_reply_fails_the_tunnel() {
+    type Case = (&'static str, Vec<u8>, fn(&ProxyError) -> bool);
+    let endless = vec![b'a'; 4 * super::MAX_RESPONSE_HEAD];
+    let cases: [Case; 6] = [
+        ("head past the cap", endless, |e| {
+            matches!(e, ProxyError::NotHttp { .. })
+        }),
+        ("not HTTP", b"SSH-2.0-x\r\n\r\n".to_vec(), |e| {
+            matches!(e, ProxyError::NotHttp { .. })
+        }),
+        (
+            "status past u16",
+            b"HTTP/1.1 99999999999 x\r\n\r\n".to_vec(),
+            |e| matches!(e, ProxyError::NotHttp { .. }),
+        ),
+        ("no status", b"HTTP/1.1\r\n\r\n".to_vec(), |e| {
+            matches!(e, ProxyError::NotHttp { .. })
+        }),
+        ("closed mid head", b"HTTP/1.1 200".to_vec(), |e| {
+            matches!(e, ProxyError::Proxy { .. })
+        }),
+        (
+            "refused",
+            b"HTTP/1.1 407 auth\r\n\r\n".to_vec(),
+            |e| matches!(e, ProxyError::Refused(refused) if refused.status == 407),
+        ),
+    ];
+    for (case, reply, expected) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            // The client stops reading at its cap, so a write past it can fail.
+            let _ = stream.write_all(&reply).await;
+        });
+        let dialer = ProxyConfig::Url(SensitiveString::new(format!("http://127.0.0.1:{port}")))
+            .dialer()
+            .unwrap();
+        let error = dialer
+            .connect(Scheme::Tls, "upstream.test", 443)
+            .await
+            .expect_err(case);
+        assert!(expected(&error), "{case}: {error:?}");
+        proxy.await.unwrap();
+    }
+}
