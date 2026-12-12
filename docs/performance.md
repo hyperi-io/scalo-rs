@@ -109,4 +109,11 @@ W7 is the outbound sink wrappers: a batch sent through `TieredSink` or `SinkStac
 
 The drain and sync timers are set to an hour, so neither fires inside a count.
 
+W8 is the tiered sink's spill: a batch into `TieredSink` over a sender answering `Backpressured`, encoded and written to the spool, for 1,000 batches. Code it enters: `src/tiered_sink/tiered.rs` (`spill_records`).
+
+| Arm | Adds | Path | Unit | Instructions a record |
+| --- | --- | --- | --- | --- |
+| `copy_b64` | the owned batch | copy | batch | |
+| `spill_b64` | spilled to the spool | tiered spill | batch | |
+
 No baseline is recorded yet: the counts come once `hyperi-ci bench table` builds both revisions the same way.

@@ -13,7 +13,7 @@
 //!
 //! W1 the memory transport, W2 the routed sender, W3 the gRPC wire, W4 the
 //! DLQ entry, W5 ingest framing and the spill codec, W6 the outbound filter
-//! engine, W7 the outbound sink wrappers.
+//! engine, W7 the outbound sink wrappers, W8 the tiered sink's spill.
 
 #![cfg_attr(
     target_os = "linux",
@@ -52,6 +52,8 @@ mod w5;
 mod w6;
 #[cfg(target_os = "linux")]
 mod w7;
+#[cfg(target_os = "linux")]
+mod w8;
 
 #[cfg(target_os = "linux")]
 use std::hint::black_box;
@@ -92,6 +94,10 @@ fn setup_w6(name: &str) -> Case {
 #[cfg(target_os = "linux")]
 fn setup_w7(name: &str) -> Case {
     case(&w7::arms(), name)
+}
+#[cfg(target_os = "linux")]
+fn setup_w8(name: &str) -> Case {
+    case(&w8::arms(), name)
 }
 
 #[cfg(target_os = "linux")]
@@ -166,6 +172,14 @@ fn sink_wrappers(one: Case) -> Ran {
 }
 
 #[cfg(target_os = "linux")]
+#[library_benchmark(setup = setup_w8, teardown = check)]
+#[bench::copy_b64("copy_b64")]
+#[bench::spill_b64("spill_b64")]
+fn tiered_spill(one: Case) -> Ran {
+    black_box(run(one, w8::N_SPILL))
+}
+
+#[cfg(target_os = "linux")]
 library_benchmark_group!(
     name = transport,
     benchmarks = [
@@ -175,7 +189,8 @@ library_benchmark_group!(
         dlq_entry,
         ingest_spill,
         outbound_filter,
-        sink_wrappers
+        sink_wrappers,
+        tiered_spill
     ]
 );
 
