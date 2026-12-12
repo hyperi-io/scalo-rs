@@ -185,6 +185,9 @@ pub(crate) struct Framed {
     payload: Bytes,
     /// The key, headers, timestamp and format fields.
     tail: Bytes,
+    /// The record and its headers, as the receiver counts them against
+    /// `max_batch_records`.
+    entries: usize,
 }
 
 impl Framed {
@@ -192,6 +195,17 @@ impl Framed {
     pub(crate) fn len(&self) -> usize {
         self.head.len() + self.payload.len() + self.tail.len()
     }
+
+    /// The record and its headers.
+    pub(crate) fn entries(&self) -> usize {
+        self.entries
+    }
+}
+
+/// `record` and its headers, as the receiver counts them against
+/// `max_batch_records`.
+pub(crate) fn record_entries(record: &Record) -> usize {
+    1 + record.headers.len()
 }
 
 /// `records` framed into one shared buffer. Each comes with its length as
@@ -237,6 +251,7 @@ pub(crate) fn frame_all(records: &[(&Record, usize)]) -> Vec<Framed> {
                 head,
                 payload: record.payload.clone(),
                 tail: buf.split().freeze(),
+                entries: record_entries(record),
             }
         })
         .collect()

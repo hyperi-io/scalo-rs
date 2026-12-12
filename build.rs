@@ -20,6 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // prost-build docs, the zero-copy path only fires when the decode
             // source is itself a `bytes::Bytes`, which tonic's ProstCodec uses.
             .bytes(".")
+            // Counts records and headers before prost decodes, so a message of
+            // empty records can't amplify into a large allocation.
+            .codec_path("crate::transport::grpc::bounded::BoundedCodec")
             .compile_protos(&["proto/scalo/transport/v1/transport.proto"], &["proto"])?;
     }
 

@@ -40,7 +40,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::config::CoalesceConfig;
-use super::{Framed, Wire, bodies_within};
+use super::{BodyLimit, Framed, Wire, bodies_within};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::types::SendResult;
 
@@ -110,7 +110,7 @@ struct Limits {
     /// Most bytes, encoded, one joined call carries: the least of
     /// `max_batch_bytes`, the room and `max_message_size`.
     cap: usize,
-    max_message_size: usize,
+    body: BodyLimit,
 }
 
 /// One caller's block, queued.
@@ -118,6 +118,8 @@ struct Item {
     records: Vec<Framed>,
     /// The records' encoded length as fields of a `Batch` body.
     framed: usize,
+    /// The records and their headers, as the receiver counts them.
+    entries: usize,
     /// Room in the queue the block holds: its encoded length, at least
     /// `MIN_BLOCK_BYTES`.
     charge: u64,
@@ -169,7 +171,7 @@ impl Coalescer {
     pub(super) fn spawn(
         wire: Wire,
         config: &CoalesceConfig,
-        max_message_size: usize,
+        body: BodyLimit,
     ) -> TransportResult<Self> {
         if config.in_flight == 0 || config.max_batch_bytes == 0 {
             return Err(TransportError::Config(format!(
@@ -187,8 +189,8 @@ impl Coalescer {
         let limits = Limits {
             cap: usize::try_from(config.max_batch_bytes.min(room_bytes))
                 .unwrap_or(usize::MAX)
-                .min(max_message_size),
-            max_message_size,
+                .min(body.bytes),
+            body,
         };
         let slots = Arc::new(Semaphore::new(config.in_flight.min(Semaphore::MAX_PERMITS)));
         let (queue, blocks) = mpsc::channel(QUEUED_BLOCKS);
@@ -215,11 +217,12 @@ impl Coalescer {
         })
     }
 
-    /// Whether the stage joins a block of `framed` encoded bytes: one under the
-    /// joining cap. A larger one goes out on its own, split within
-    /// `max_message_size`.
-    pub(super) fn joins(&self, framed: usize) -> bool {
-        framed < self.limits.cap
+    /// Whether the stage joins a block of `framed` encoded bytes and `entries`
+    /// records and headers: one under the joining cap and within
+    /// `max_batch_records`. Any other goes out on its own, split within both
+    /// limits.
+    pub(super) fn joins(&self, framed: usize, entries: usize) -> bool {
+        framed < self.limits.cap && entries <= self.limits.body.entries
     }
 
     /// Send the block `frame` builds, of `framed` encoded bytes, in the next
@@ -263,7 +266,7 @@ impl Coalescer {
             // Boxed, as it runs only here, so every send_batch future stays small.
             Box::pin(
                 self.wire
-                    .send_bodies(bodies_within(records, self.limits.max_message_size)),
+                    .send_bodies(bodies_within(records, self.limits.body)),
             )
             .await
         };
@@ -308,12 +311,14 @@ impl Coalescer {
             Some(Ok(slot)) => slot,
         };
         let records = frame();
+        let entries = records.iter().map(Framed::entries).sum();
         let (reply, mut answer) = oneshot::channel();
         let settled = Arc::new(AtomicBool::new(false));
         self.queued.fetch_add(charge, Ordering::AcqRel);
         slot.send(Item {
             records,
             framed,
+            entries,
             charge,
             reply,
             deadline,
@@ -367,24 +372,23 @@ async fn run(
         let Some(first) = leave_queue(first, &queued) else {
             continue;
         };
-        let mut framed = first.framed;
+        // Within both caps, so one joined call is one RouteBatch.
+        let (mut framed, mut entries) = (first.framed, first.entries);
         let mut taken = vec![first];
         while let Ok(item) = blocks.try_recv() {
-            if item.live() && framed + item.framed > limits.cap {
+            let over =
+                framed + item.framed > limits.cap || entries + item.entries > limits.body.entries;
+            if item.live() && over {
                 carried = Some(item);
                 break;
             }
             if let Some(item) = leave_queue(item, &queued) {
                 framed += item.framed;
+                entries += item.entries;
                 taken.push(item);
             }
         }
-        calls.spawn(send_taken(
-            wire.clone(),
-            slot,
-            taken,
-            limits.max_message_size,
-        ));
+        calls.spawn(send_taken(wire.clone(), slot, taken, limits.body));
     }
 }
 
@@ -434,12 +438,7 @@ fn settle(settled: &AtomicBool) -> bool {
 
 /// Send the taken blocks as one call, give its slot back, and answer every
 /// caller in it.
-async fn send_taken(
-    wire: Wire,
-    slot: OwnedSemaphorePermit,
-    taken: Vec<Item>,
-    max_message_size: usize,
-) {
+async fn send_taken(wire: Wire, slot: OwnedSemaphorePermit, taken: Vec<Item>, body: BodyLimit) {
     #[cfg(feature = "metrics")]
     count_call(&taken);
     #[cfg(feature = "transport-trace")]
@@ -451,10 +450,7 @@ async fn send_taken(
         blocks.push(item.records);
     }
     let several = blocks.len() > 1;
-    let call = wire.answer_to(bodies_within(
-        blocks.into_iter().flatten(),
-        max_message_size,
-    ));
+    let call = wire.answer_to(bodies_within(blocks.into_iter().flatten(), body));
     #[cfg(feature = "transport-trace")]
     let call = opentelemetry::context::FutureExt::with_context(call, context);
     let sent = call.await;
@@ -1533,6 +1529,7 @@ mod tests {
             let item = super::Item {
                 records: Vec::new(),
                 framed: 0,
+                entries: 0,
                 charge: super::MIN_BLOCK_BYTES,
                 reply,
                 deadline,

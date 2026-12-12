@@ -63,6 +63,7 @@
 //! ```
 
 pub mod batch;
+mod bounded;
 mod coalesce;
 pub mod config;
 pub(crate) use super::pending;
@@ -382,6 +383,9 @@ pub struct GrpcTransport {
     /// Largest encoded message `send` and `send_batch` put on the wire,
     /// measured uncompressed, as the receiver's decoder measures it.
     max_message_size: usize,
+
+    /// What one `RouteBatch` body `send_batch` puts on the wire may hold.
+    body_limit: BodyLimit,
 
     /// Address the receive server bound (None if client-only mode).
     local_addr: Option<std::net::SocketAddr>,
@@ -875,6 +879,7 @@ impl GrpcTransport {
                 pressure: pressure.clone(),
             };
 
+            bounded::lower_max_entries(config.max_batch_records);
             let transport_server = native_server(transport_svc, config.max_message_size);
 
             // Build server with optional Vector compat
@@ -976,6 +981,7 @@ impl GrpcTransport {
             recv_timeout_ms: config.recv_timeout_ms,
             send_timeout_ms: config.send_timeout_ms,
             max_message_size: config.max_message_size,
+            body_limit: BodyLimit::new(config),
             local_addr,
             #[cfg(feature = "metrics")]
             inflight,
@@ -1296,11 +1302,12 @@ impl TransportSender for GrpcTransport {
     ///
     /// ## Blocks over `max_message_size`
     ///
-    /// A block that encodes past `max_message_size` goes as several
-    /// `RouteBatch` RPCs, in order, each within the limit. Each is accepted
+    /// A block that encodes past `max_message_size`, or holds more records
+    /// and headers than `max_batch_records`, goes as several `RouteBatch`
+    /// RPCs, in order, each within both limits. Each is accepted
     /// whole or not at all, but a failure after the first leaves the earlier
     /// ones accepted, and the caller's retry of the whole block sends them
-    /// again (at-least-once). A record over the limit on its own is left out
+    /// again (at-least-once). A record over either limit on its own is left out
     /// and counted in `transport_message_too_large_total`, as
     /// [`send`](TransportSender::send) refuses it. The rest of the block is
     /// sent and the result is `FilteredDlq`, never `Ok`. The record left out is
@@ -1334,7 +1341,7 @@ impl TransportSender for GrpcTransport {
             self.send_joined(stage, wire, records, to_send).await
         } else {
             // A block over the ceiling goes as several requests in order.
-            let (batches, left_out) = batches_within(to_send, self.max_message_size);
+            let (batches, left_out) = batches_within(to_send, self.body_limit);
             (wire.send_bodies(batches).await, left_out)
         };
         if !result.is_ok() {
@@ -1366,6 +1373,9 @@ impl TransportSender for GrpcTransport {
                 limit: self.max_message_size,
             });
         }
+        if !self.body_limit.fits(framed, batch::record_entries(record)) {
+            return Some(DeadLetterReason::Rejected);
+        }
         self.filter_engine
             .outbound_dead_letter(&record.payload)
             .then_some(DeadLetterReason::OutboundFilter)
@@ -1379,20 +1389,46 @@ fn as_field(record: &Record) -> Framed {
     framed.remove(0)
 }
 
+/// What one `Batch` body may hold: `max_message_size` bytes encoded, and
+/// `max_batch_records` records and headers, a header counting as one.
+#[derive(Debug, Clone, Copy)]
+struct BodyLimit {
+    bytes: usize,
+    entries: usize,
+}
+
+impl BodyLimit {
+    fn new(config: &GrpcConfig) -> Self {
+        Self {
+            bytes: config.max_message_size,
+            entries: match config.max_batch_records {
+                0 => usize::MAX,
+                max => max,
+            },
+        }
+    }
+
+    /// Whether a record of `len` bytes encoded and `entries` records and
+    /// headers fits a body on its own.
+    fn fits(self, len: usize, entries: usize) -> bool {
+        len <= self.bytes && entries <= self.entries
+    }
+}
+
 /// `record`'s encoded length as a field of a `Batch` body, or `None`, warned
 /// and counted, when it is over `limit` on its own: the same bytes are refused
 /// on every retry.
-fn sized(record: &Record, limit: usize) -> Option<usize> {
+fn sized(record: &Record, limit: BodyLimit) -> Option<usize> {
     let len = batch::record_field_len(record);
-    if len > limit {
+    if !limit.fits(len, batch::record_entries(record)) {
         GrpcTransport::count_too_large();
         tracing::warn!(
             destination = record.key.as_deref().unwrap_or(""),
             encoded_len = len,
-            limit,
-            "gRPC send_batch: a record over max_message_size on its own is left out of the \
-             block; the block's other records are sent and this one is dropped. Screen the \
-             block with dead_letter_reason to dead-letter it instead"
+            headers = record.headers.len(),
+            "gRPC send_batch: a record over max_message_size or max_batch_records on its own \
+             is left out of the block; the block's other records are sent and this one is \
+             dropped. Screen the block with dead_letter_reason to dead-letter it instead"
         );
         return None;
     }
@@ -1401,30 +1437,31 @@ fn sized(record: &Record, limit: usize) -> Option<usize> {
 
 /// `records` framed for `limit` again, for a block framed once before: a record
 /// over it was warned of and counted then, so it is left out quietly.
-fn reframed(records: Vec<&Record>, limit: usize) -> Vec<Framed> {
+fn reframed(records: Vec<&Record>, limit: BodyLimit) -> Vec<Framed> {
     let sized: Vec<_> = records
         .into_iter()
         .map(|record| (record, batch::record_field_len(record)))
-        .filter(|&(_, len)| len <= limit)
+        .filter(|&(record, len)| limit.fits(len, batch::record_entries(record)))
         .collect();
     batch::frame_all(&sized)
 }
 
-/// Cut `records` into `Batch` bodies that each encode within `limit`, in
-/// order.
-fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: usize) -> Vec<Body> {
+/// Cut `records` into `Batch` bodies that each fit `limit`, in order.
+fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: BodyLimit) -> Vec<Body> {
     let mut bodies = Vec::new();
     let mut current = Vec::new();
-    let mut current_len = 0;
+    let (mut current_len, mut current_entries) = (0, 0);
     for record in records {
-        let len = record.len();
-        if current_len + len > limit {
+        let (len, entries) = (record.len(), record.entries());
+        let over = current_len + len > limit.bytes || current_entries + entries > limit.entries;
+        if over && !current.is_empty() {
             bodies.push(Body {
                 records: std::mem::take(&mut current),
             });
-            current_len = 0;
+            (current_len, current_entries) = (0, 0);
         }
         current_len += len;
+        current_entries += entries;
         current.push(record);
     }
     if !current.is_empty() {
@@ -1433,16 +1470,16 @@ fn bodies_within(records: impl IntoIterator<Item = Framed>, limit: usize) -> Vec
     bodies
 }
 
-/// Split `records` into `Batch` bodies that each encode within `limit`, in
-/// order, and count the records left out.
-fn batches_within(records: Vec<&Record>, limit: usize) -> (Vec<Body>, u64) {
+/// Split `records` into `Batch` bodies that each fit `limit`, in order, and
+/// count the records left out.
+fn batches_within(records: Vec<&Record>, limit: BodyLimit) -> (Vec<Body>, u64) {
     let (sized, left_out) = sized_within(records, limit);
     (bodies_within(batch::frame_all(&sized), limit), left_out)
 }
 
 /// `records` within `limit` with their encoded lengths, in order, and the
 /// count left out.
-fn sized_within(records: Vec<&Record>, limit: usize) -> (Vec<(&Record, usize)>, u64) {
+fn sized_within(records: Vec<&Record>, limit: BodyLimit) -> (Vec<(&Record, usize)>, u64) {
     let mut left_out = 0_u64;
     let sized = records
         .into_iter()
@@ -1493,23 +1530,21 @@ impl GrpcTransport {
     ) -> (SendResult, u64) {
         // Records over the ceiling on their own are left out here, so a joined
         // call carries only records within max_message_size.
-        let (sized, left_out) = sized_within(to_send, self.max_message_size);
+        let (sized, left_out) = sized_within(to_send, self.body_limit);
         let framed: usize = sized.iter().map(|&(_, len)| len).sum();
-        let result = if stage.joins(framed) {
+        let entries: usize = sized.iter().map(|&(r, _)| batch::record_entries(r)).sum();
+        let result = if stage.joins(framed, entries) {
             let deadline = coalesce::Deadline::after(wire.send_timeout_ms);
             // Runs only for a resend after a refused joined call, so no copy of
             // the block is kept.
-            let again = || reframed(self.outbound(records).0, self.max_message_size);
+            let again = || reframed(self.outbound(records).0, self.body_limit);
             stage
                 .send(framed, || batch::frame_all(&sized), deadline, again)
                 .await
         } else {
             // A block over the ceiling goes as several requests in order.
-            wire.send_bodies(bodies_within(
-                batch::frame_all(&sized),
-                self.max_message_size,
-            ))
-            .await
+            wire.send_bodies(bodies_within(batch::frame_all(&sized), self.body_limit))
+                .await
         };
         (result, left_out)
     }
@@ -1522,7 +1557,7 @@ fn coalescer(
 ) -> TransportResult<Option<Box<coalesce::Coalescer>>> {
     match wire {
         Some(wire) if config.coalesce.enabled => {
-            coalesce::Coalescer::spawn(wire.clone(), &config.coalesce, config.max_message_size)
+            coalesce::Coalescer::spawn(wire.clone(), &config.coalesce, BodyLimit::new(config))
                 .map(|stage| Some(Box::new(stage)))
         }
         _ => Ok(None),
@@ -3451,22 +3486,82 @@ mod tests {
         assert!(first.await.unwrap().is_ok());
     }
 
-    /// The parts `batches_within` adds up are the body's own encoded length,
-    /// so every split request fits the limit it was cut to.
+    /// The parts `batches_within` adds up are the body's own encoded length
+    /// and the entries the receiver's codec counts, so every split request
+    /// fits the limit it was cut to, in bytes and in records and headers. A
+    /// record over the entry cap on its own is left out.
     #[test]
-    fn split_batches_each_encode_within_the_limit() {
-        let records: Vec<Record> = (0..40).map(|_| json_record(b"0123456789abcdef")).collect();
-        let whole = prost::Message::encoded_len(&batch::records_to_proto(records.clone()));
-        let limit = whole / 3;
-        let (batches, left_out) = batches_within(records.iter().collect(), limit);
-        assert_eq!(left_out, 0);
-        assert!(batches.len() >= 3, "{} batches", batches.len());
-        let total: usize = batches.iter().map(|b| b.records.len()).sum();
-        assert_eq!(total, 40, "no record lost in the split");
-        for b in &batches {
-            let bytes = b.to_vec();
-            assert_eq!(bytes.len(), b.encoded_len());
-            assert!(bytes.len() <= limit);
+    fn split_batches_each_fit_the_limit() {
+        use bounded::Entries as _;
+        for (headers, by_bytes, entries, min_batches, left) in [
+            (0, true, usize::MAX, 3, 0),
+            (0, false, 10, 4, 0),
+            (2, false, 9, 14, 0),
+            (3, false, 3, 0, 40),
+        ] {
+            let mut records: Vec<Record> =
+                (0..40).map(|_| json_record(b"0123456789abcdef")).collect();
+            for record in &mut records {
+                record.headers = vec![("h".to_string(), b"v".to_vec()); headers];
+            }
+            let whole = prost::Message::encoded_len(&batch::records_to_proto(records.clone()));
+            let limit = BodyLimit {
+                bytes: if by_bytes { whole / 3 } else { whole },
+                entries,
+            };
+            let case = format!("{headers} headers, {limit:?}");
+            let (batches, left_out) = batches_within(records.iter().collect(), limit);
+            assert_eq!(left_out, left, "{case}");
+            assert!(
+                batches.len() >= min_batches,
+                "{case}: {} batches",
+                batches.len()
+            );
+            let total: usize = batches.iter().map(|b| b.records.len()).sum();
+            assert_eq!(
+                u64::try_from(total).ok(),
+                Some(40 - left),
+                "{case}: none lost"
+            );
+            for b in &batches {
+                let bytes = b.to_vec();
+                assert_eq!(bytes.len(), b.encoded_len());
+                assert!(bytes.len() <= limit.bytes, "{case}");
+                let counted = proto::Batch::entries(&bytes).expect("a framed body parses");
+                assert!(counted <= limit.entries, "{case}: {counted} entries");
+            }
+        }
+    }
+
+    /// A receiver refuses a `RouteBatch` past `max_batch_records`, headers
+    /// counted, before decoding it, and takes one at the cap. The cap is the
+    /// process's, so this relies on nextest's process per test.
+    #[tokio::test]
+    async fn a_route_batch_past_max_batch_records_is_refused() {
+        let mut config = GrpcConfig::server("127.0.0.1:0");
+        config.max_batch_records = 4;
+        let (_server, uri) = receiver(config).await;
+        let mut raw = proto::transport_client::TransportClient::connect(uri)
+            .await
+            .unwrap();
+        for (records, headers, refused) in
+            [(4, 0, false), (2, 1, false), (5, 0, true), (2, 2, true)]
+        {
+            let batch = proto::Batch {
+                records: (0..records)
+                    .map(|_| proto::Record {
+                        payload: bytes::Bytes::from_static(b"{}"),
+                        headers: vec![proto::Header::default(); headers],
+                        ..proto::Record::default()
+                    })
+                    .collect(),
+            };
+            let code = raw.route_batch(batch).await.err().map(|s| s.code());
+            assert_eq!(
+                code,
+                refused.then_some(tonic::Code::ResourceExhausted),
+                "{records} records x {headers} headers"
+            );
         }
     }
 
