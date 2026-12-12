@@ -1200,4 +1200,83 @@ mod tests {
         // Rate should have increased
         assert!(drainer.current_rate() > 100.0);
     }
+
+    /// A spool entry whose prefix lies about its records or decoded length, or
+    /// whose body doesn't match its codec, is refused without reserving more
+    /// than its codec could expand its bytes to.
+    #[test]
+    fn decode_entry_refuses_hostile_entries() {
+        use crate::compression::{Codec, Compression, Compressor};
+        use crate::spool_codec::{Counted, PREVIOUS_DECODE_CAP, previous_prefix, tagged};
+        use crate::transport::{PayloadFormat, RecordMeta};
+
+        let record: Vec<u8> = Record {
+            payload: bytes::Bytes::from_static(b"{\"a\":1}"),
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Json,
+            },
+        }
+        .encode();
+        let mut one = Vec::new();
+        frame(&record, &mut one);
+        let one_len = u32::try_from(one.len()).unwrap();
+        let mut length_lie = u32::MAX.to_le_bytes().to_vec();
+        length_lie.extend_from_slice(&record);
+        let lie_len = u32::try_from(length_lie.len()).unwrap();
+
+        let mut decoders = Decoders::default();
+        for codec in Codec::ALL {
+            let Ok(mut compressor) = Compressor::new(Compression::new(codec)) else {
+                continue;
+            };
+            let mut pack = |plain: &[u8]| {
+                let mut packed = Vec::new();
+                compressor.compress_into(plain, &mut packed).unwrap();
+                packed
+            };
+            let entry = |records: u32, decoded: u32, body: &[u8]| {
+                let counted = Counted { records, decoded };
+                [&tagged(codec.tag(), false, 1, counted, body)[..], body].concat()
+            };
+            let garbage = [0xff; 64];
+            let cases = [
+                ("decoded length lie", entry(1, u32::MAX, &pack(&one))),
+                ("record count lie", entry(u32::MAX, one_len, &pack(&one))),
+                ("no records named", entry(0, one_len, &pack(&one))),
+                ("record length lie", entry(1, lie_len, &pack(&length_lie))),
+                ("garbage body", entry(1, 1 << 20, &garbage)),
+                ("empty body", entry(1, 1 << 20, &[])),
+                (
+                    "format before, garbage body",
+                    [&previous_prefix(codec, false, 1, &garbage)[..], &garbage].concat(),
+                ),
+                ("prefix cut short", vec![codec.tag() | 0x40; 15]),
+            ];
+            for (case, raw) in cases {
+                let mut scratch = Vec::new();
+                let decoded = decode_entry(&raw, &mut decoders, &mut scratch, PREVIOUS_DECODE_CAP);
+                assert!(decoded.is_err(), "{codec} {case}: decoded {decoded:?}");
+                let bound = raw.len() * 256 + 4096;
+                assert!(
+                    scratch.capacity() <= bound,
+                    "{codec} {case}: {} bytes reserved from {} stored",
+                    scratch.capacity(),
+                    raw.len()
+                );
+            }
+        }
+        let counted = Counted {
+            records: 1,
+            decoded: 1,
+        };
+        let unknown = [&tagged(0x0F, false, 1, counted, b"x")[..], b"x"].concat();
+        let mut scratch = Vec::new();
+        assert!(matches!(
+            decode_entry(&unknown, &mut decoders, &mut scratch, PREVIOUS_DECODE_CAP),
+            Err(Unreadable::Codec(_))
+        ));
+    }
 }

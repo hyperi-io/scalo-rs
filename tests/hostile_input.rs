@@ -456,6 +456,49 @@ fn framing_decode_bounds_hostile_units() {
     }
 }
 
+/// A hostile payload goes into a DLQ entry, is held to a size cap and written
+/// as a line, and the line reads back. Each JSON case and each DLQ-shaped
+/// header bomb is also read as a line from a damaged file or topic.
+#[cfg(feature = "dlq")]
+#[test]
+fn dlq_entries_bound_hostile_payloads_and_lines() {
+    use scalo::dlq::DlqEntry;
+
+    let mut deep_tags = repeat(b"{\"_tags\":", b"[", 10_000);
+    deep_tags.extend(std::iter::repeat_n(b']', 10_000));
+    deep_tags.push(b'}');
+    let lines: Vec<(String, Vec<u8>)> = vec![
+        (
+            "org id over open brackets".into(),
+            repeat(b"{\"_org_id\":", b"[", DEEP),
+        ),
+        ("tags 10k deep".into(), deep_tags),
+        (
+            "raw base64 that isn't".into(),
+            br#"{"timestamp":1,"service":"s","reason":"r","attempts":0,"_raw":"!!!!","_raw_encoding":"base64"}"#.to_vec(),
+        ),
+        (
+            "raw and json both".into(),
+            br#"{"timestamp":1,"service":"s","reason":"r","attempts":0,"_raw":"a","_json":{}}"#.to_vec(),
+        ),
+    ];
+    for (name, input) in json_cases().into_iter().chain(lines) {
+        let len = input.len();
+        let line = input.clone();
+        hostile(&format!("DlqEntry line {name}"), len, move || {
+            let _ = std::hint::black_box(serde_json::from_slice::<DlqEntry>(&line));
+        });
+        hostile(&format!("DlqEntry payload {name}"), len, move || {
+            for cap in [usize::MAX, 4096] {
+                let entry = DlqEntry::new("svc", "hostile", input.clone()).truncate_to(cap);
+                let written = serde_json::to_vec(&entry).expect("an entry serialises");
+                let read: DlqEntry = serde_json::from_slice(&written).expect("its line reads back");
+                std::hint::black_box(read);
+            }
+        });
+    }
+}
+
 #[cfg(feature = "config")]
 #[test]
 fn env_values_bound_hostile_nesting() {
