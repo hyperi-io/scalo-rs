@@ -276,17 +276,13 @@ impl Config {
             probe = probe.merge(layer);
         }
         if !env_prefix.is_empty() {
-            probe = probe
-                .merge(
-                    Env::prefixed(&format!("{env_prefix}__"))
-                        .split("__")
-                        .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY)),
-                )
-                .merge(
-                    Env::prefixed(&format!("{env_prefix}_"))
-                        .split("__")
-                        .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY)),
-                );
+            let mut env_text = EnvText::default();
+            for prefix in [format!("{env_prefix}__"), format!("{env_prefix}_")] {
+                let env = Env::prefixed(&prefix)
+                    .split("__")
+                    .filter(|key| key.as_str().eq_ignore_ascii_case(crate::env::APP_ENV_KEY));
+                probe = env_text.merge(probe, env);
+            }
         }
         let app_env: String = probe.extract_inner(crate::env::APP_ENV_KEY).ok()?;
         crate::env::non_blank(&app_env)

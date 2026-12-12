@@ -1,0 +1,399 @@
+// Project:   scalo
+// File:      tests/hostile_input.rs
+// Purpose:   Hostile-input tables for the payload codecs, record frames and decompressors
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! Hostile input against the entry points that decode untrusted bytes.
+//!
+//! Each case runs on a 2 MiB stack, a runtime worker's, and must return
+//! without a panic, because release builds abort on one. Its peak live memory
+//! is bounded by a multiple of its input, so no length prefix or count can
+//! claim memory the input never carried. This test owns the global allocator,
+//! which is why it is its own binary.
+#![cfg(feature = "transport")]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bytes::Bytes;
+use scalo::transport::{PayloadFormat, Record};
+
+/// A runtime worker's stack.
+const WORKER_STACK: usize = 2 * 1024 * 1024;
+
+/// Nesting far past any parser's depth limit.
+const DEEP: usize = 100_000;
+
+/// Live bytes a case may hold per input byte, past [`ALLOWANCE`].
+const BYTES_PER_INPUT_BYTE: usize = 64;
+
+/// Live bytes a case may hold whatever its input.
+const ALLOWANCE: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// Set on the case's thread only.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn armed() -> bool {
+    ARMED.try_with(Cell::get).unwrap_or(false)
+}
+
+fn grew(by: usize) {
+    let live = LIVE.fetch_add(by, Ordering::Relaxed) + by;
+    PEAK.fetch_max(live, Ordering::Relaxed);
+}
+
+fn shrank(by: usize) {
+    // Memory allocated before arming can be freed while armed.
+    let _ = LIVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |live| {
+        Some(live.saturating_sub(by))
+    });
+}
+
+/// The system allocator, tracking the armed thread's live bytes and their peak.
+struct Tracking;
+
+// SAFETY: every call forwards its own layout and pointer to the system
+// allocator, and the counters never allocate, so they can't re-enter.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for Tracking {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if armed() {
+            grew(layout.size());
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if armed() {
+            shrank(layout.size());
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if armed() {
+            shrank(layout.size());
+            grew(new_size);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Tracking = Tracking;
+
+/// Run `case` on a worker-sized stack and check it neither panics nor holds
+/// more live memory than its `input_len` bytes allow.
+fn hostile(name: &str, input_len: usize, case: impl FnOnce() + Send + 'static) {
+    let worker = std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(move || {
+            LIVE.store(0, Ordering::Relaxed);
+            PEAK.store(0, Ordering::Relaxed);
+            ARMED.set(true);
+            case();
+            ARMED.set(false);
+            PEAK.load(Ordering::Relaxed)
+        })
+        .expect("spawn the case's thread");
+    let Ok(peak) = worker.join() else {
+        panic!("{name}: panicked on hostile input");
+    };
+    let bound = input_len * BYTES_PER_INPUT_BYTE + ALLOWANCE;
+    assert!(
+        peak <= bound,
+        "{name}: {peak} bytes live at once from {input_len} input bytes, over {bound}"
+    );
+}
+
+/// `prefix` then `unit` repeated `times`.
+fn repeat(prefix: &[u8], unit: &[u8], times: usize) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    for _ in 0..times {
+        out.extend_from_slice(unit);
+    }
+    out
+}
+
+/// JSON a parser has to refuse or bound: synthetic bombs, then the
+/// JSONTestSuite parsing cases.
+fn json_cases() -> Vec<(String, Vec<u8>)> {
+    let mut closed = repeat(b"", b"[", 10_000);
+    closed.extend(std::iter::repeat_n(b']', 10_000));
+    let synthetic: Vec<(&str, Vec<u8>)> = vec![
+        ("array nesting bomb", repeat(b"", b"[", DEEP)),
+        ("object nesting bomb", repeat(b"", b"{\"a\":", DEEP)),
+        ("closed nesting 10k", closed),
+        ("unterminated string", repeat(b"\"", b"a", 1 << 20)),
+        ("megabyte number", repeat(b"", b"9", 1 << 20)),
+        ("huge exponent", b"1e999999999999".to_vec()),
+        (
+            "invalid utf-8 in a string",
+            b"{\"a\":\"\xff\xfe\xc0\x80\xed\xa0\x80\"}".to_vec(),
+        ),
+        ("bom then nesting", repeat(b"\xef\xbb\xbf", b"[", DEEP)),
+        ("empty", Vec::new()),
+        ("lone nul", vec![0]),
+    ];
+    let mut cases: Vec<(String, Vec<u8>)> = synthetic
+        .into_iter()
+        .map(|(name, input)| (name.to_owned(), input))
+        .collect();
+    cases.extend(json_corpus());
+    cases
+}
+
+/// The vendored JSONTestSuite cases, by file name.
+fn json_corpus() -> Vec<(String, Vec<u8>)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hostile/jsontestsuite");
+    let mut cases: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .expect("read the JSON corpus directory")
+        .map(|entry| entry.expect("a corpus entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| {
+            let input = std::fs::read(&path).expect("read a corpus case");
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            (name, input)
+        })
+        .collect();
+    assert!(
+        cases.len() > 300,
+        "{} JSON corpus cases, expected over 300",
+        cases.len()
+    );
+    cases.sort();
+    cases
+}
+
+/// MessagePack whose nesting or length prefixes claim more than it carries.
+fn msgpack_cases() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("fixarray nesting bomb", vec![0x91; DEEP]),
+        (
+            "fixmap nesting bomb",
+            repeat(b"", &[0x81, 0xa1, b'a'], DEEP),
+        ),
+        ("array32 count lie", vec![0xdd, 0xff, 0xff, 0xff, 0xff]),
+        ("map32 count lie", vec![0xdf, 0xff, 0xff, 0xff, 0xff]),
+        (
+            "bin32 length lie",
+            vec![0xc6, 0xff, 0xff, 0xff, 0xff, 1, 2, 3],
+        ),
+        ("str32 length lie", vec![0xdb, 0xff, 0xff, 0xff, 0xff, b'a']),
+        ("ext32 length lie", vec![0xc9, 0xff, 0xff, 0xff, 0xff, 1]),
+        (
+            "1 Mi nils claimed, 16 sent",
+            repeat(&[0xdd, 0x00, 0x10, 0x00, 0x00], &[0xc0], 16),
+        ),
+        ("reserved byte", vec![0xc1]),
+        ("truncated float64", vec![0xcb, 0x40]),
+    ]
+}
+
+#[test]
+fn codec_parse_bounds_hostile_json_and_msgpack() {
+    let json = json_cases()
+        .into_iter()
+        .map(|(n, b)| (n, b, PayloadFormat::Json));
+    let auto = json_cases()
+        .into_iter()
+        .map(|(n, b)| (n, b, PayloadFormat::Auto));
+    let msgpack = msgpack_cases()
+        .into_iter()
+        .map(|(n, b)| (n.to_owned(), b, PayloadFormat::MsgPack));
+    for (name, input, format) in json.chain(auto).chain(msgpack) {
+        let len = input.len();
+        let payload = Bytes::from(input);
+        hostile(&format!("codec::parse {format:?} {name}"), len, move || {
+            let _ = std::hint::black_box(scalo::transport::parse(&payload, format));
+        });
+    }
+}
+
+#[cfg(feature = "worker-batch")]
+#[test]
+fn parse_payload_bounds_hostile_json_and_msgpack() {
+    use scalo::worker::engine::parse::parse_payload;
+
+    let json = json_cases()
+        .into_iter()
+        .map(|(n, b)| (n, b, PayloadFormat::Json));
+    let msgpack = msgpack_cases()
+        .into_iter()
+        .map(|(n, b)| (n.to_owned(), b, PayloadFormat::MsgPack));
+    for (name, input, format) in json.chain(msgpack) {
+        let len = input.len();
+        hostile(
+            &format!("parse_payload {format:?} {name}"),
+            len,
+            move || {
+                let _ = std::hint::black_box(parse_payload(&input, format.into()));
+            },
+        );
+    }
+}
+
+#[cfg(feature = "expression")]
+#[test]
+fn filter_evaluate_bounds_hostile_json() {
+    use std::sync::Arc;
+
+    use scalo::transport::filter::compiled::CompiledFilter;
+    use scalo::transport::filter::{FilterAction, FilterDirection, TransportFilterTierConfig};
+
+    let tiers = TransportFilterTierConfig {
+        allow_cel_filters_in: true,
+        allow_complex_filters_in: true,
+        ..TransportFilterTierConfig::default()
+    };
+    let expressions = [
+        "has(a)",
+        r#"a.b == "x""#,
+        r#"a.b.c.d == "x" && size(a) > 0"#,
+        r#"a.matches("^x+$")"#,
+    ];
+    for expression in expressions {
+        let filter: Arc<CompiledFilter> = Arc::new(
+            CompiledFilter::from_expression(
+                expression,
+                FilterAction::Drop,
+                FilterDirection::In,
+                &tiers,
+            )
+            .unwrap_or_else(|e| panic!("{expression}: {e}")),
+        );
+        for (name, input) in json_cases() {
+            let len = input.len();
+            let filter = Arc::clone(&filter);
+            hostile(&format!("filter `{expression}` {name}"), len, move || {
+                let _ = std::hint::black_box(filter.evaluate(&input));
+            });
+        }
+    }
+}
+
+#[test]
+fn record_decode_bounds_hostile_frames() {
+    // Version 1, empty payload, no key.
+    let head: &[u8] = &[1, 0, 0, 0, 0, 0];
+    let lie = u32::MAX.to_le_bytes();
+    let mut count_lie = head.to_vec();
+    count_lie.extend_from_slice(&lie);
+    let mut many_headers = head.to_vec();
+    many_headers.extend_from_slice(&(128_u32 * 1024).to_le_bytes());
+    many_headers.extend(std::iter::repeat_n(0_u8, 128 * 1024 * 8));
+    many_headers.extend_from_slice(&[0, 1]);
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("unknown version", vec![0xff]),
+        ("payload length lie", [&[1][..], &lie].concat()),
+        ("key length lie", [&[1, 0, 0, 0, 0, 1][..], &lie].concat()),
+        ("header count lie", count_lie),
+        ("128 Ki empty headers, all sent", many_headers),
+        ("truncated length", vec![1, 0xff, 0xff]),
+    ];
+    for (name, input) in cases {
+        let len = input.len();
+        hostile(&format!("Record::decode {name}"), len, move || {
+            let _ = std::hint::black_box(Record::decode(&input));
+        });
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn decompress_refuses_bombs_and_length_lies_within_its_limit() {
+    use scalo::compression::{Codec, Compression};
+
+    const LIMIT: usize = 1024 * 1024;
+    let codecs: &[Codec] = if cfg!(feature = "compression-snappy") {
+        &[Codec::Zstd, Codec::Lz4, Codec::Gzip, Codec::Snappy]
+    } else {
+        &[Codec::Zstd, Codec::Lz4, Codec::Gzip]
+    };
+    let zeros = vec![0_u8; 32 * 1024 * 1024];
+    let mut cases: Vec<(String, Codec, Vec<u8>)> = Vec::new();
+    for &codec in codecs {
+        let bomb = Compression::new(codec)
+            .compress(&zeros)
+            .expect("compress the bomb");
+        let half = bomb[..bomb.len() / 2].to_vec();
+        let twice = [&bomb[..], &bomb].concat();
+        cases.push((format!("{codec} 32 MiB bomb"), codec, bomb));
+        cases.push((format!("{codec} two bombs back to back"), codec, twice));
+        cases.push((format!("{codec} truncated"), codec, half));
+        cases.push((format!("{codec} garbage"), codec, vec![0xff; 64]));
+        cases.push((
+            format!("{codec} length lie"),
+            codec,
+            vec![0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0],
+        ));
+    }
+    drop(zeros);
+    for (name, codec, input) in cases {
+        let len = input.len();
+        hostile(&format!("decompress {name}"), len, move || {
+            if let Ok(bytes) = Compression::new(codec).decompress(&input, LIMIT) {
+                assert!(bytes.len() <= LIMIT, "decompressed past its limit");
+            }
+        });
+    }
+}
+
+#[cfg(feature = "config")]
+#[test]
+fn env_values_bound_hostile_nesting() {
+    use scalo::config::flat_env::{ApplyFlatEnv, Normalize};
+
+    #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+    struct Text {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        port: u16,
+    }
+    impl ApplyFlatEnv for Text {
+        fn apply_flat_env(&mut self, _prefix: &str) {}
+    }
+    impl Normalize for Text {}
+
+    // Linux holds one argument or environment string to 128 KiB.
+    const ENV_MAX: usize = 128 * 1024 - 1;
+    let cases: [(&str, String); 4] = [
+        ("array nesting", "[".repeat(ENV_MAX)),
+        ("table nesting", "{a=".repeat(ENV_MAX / 3)),
+        (
+            "closed nesting",
+            format!("{}{}", "[".repeat(ENV_MAX / 2), "]".repeat(ENV_MAX / 2)),
+        ),
+        ("long integer", "9".repeat(ENV_MAX)),
+    ];
+    // APP_ENV is read by its own probe before the cascade loads.
+    for field in ["TEXT", "PORT", "APP_ENV"] {
+        for (name, value) in &cases {
+            let len = value.len();
+            let value = value.clone();
+            let var = format!("HOSTILE_ENV__{field}");
+            hostile(&format!("env {field} {name}"), len, move || {
+                let _ = temp_env::with_var(&var, Some(&value), || {
+                    std::hint::black_box(
+                        scalo::config::load_typed::<Text>(None, "HOSTILE_ENV").is_ok(),
+                    )
+                });
+            });
+        }
+    }
+}
