@@ -92,10 +92,13 @@ mod tests {
             let got = read_capped(response, limit).await;
             match want {
                 Some(body) => assert_eq!(got.unwrap(), body, "{name}"),
-                None => assert!(
-                    matches!(got, Err(CappedReadError::TooLarge { limit: l }) if l == limit),
-                    "{name}: {got:?}"
-                ),
+                None => {
+                    std::assert_matches!(
+                        got,
+                        Err(CappedReadError::TooLarge { limit: l }) if l == limit,
+                        "{name}"
+                    );
+                }
             }
         }
     }

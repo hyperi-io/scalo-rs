@@ -193,8 +193,8 @@ fn rotation_by_size_time_and_both() {
             .map(|name| std::fs::read_to_string(dir.path().join(name)).expect("rotated"))
             .collect::<String>();
         let total = all.len() + live.len();
-        let written: usize =
-            case.writes.iter().map(|w| w.len()).sum::<usize>() + case.prior.map_or(0, str::len);
+        let written: usize = case.writes.iter().map(|w| w.len()).sum::<usize>()
+            + case.prior.map_or_default(str::len);
         assert_eq!(total, written, "{}: no byte lost or repeated", case.name);
     }
 }

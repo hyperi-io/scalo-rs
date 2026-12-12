@@ -93,10 +93,7 @@ async fn test_send_and_receive() {
     let result = client
         .send("test-topic", bytes::Bytes::from_static(b"hello world"))
         .await;
-    assert!(
-        matches!(result, SendResult::Ok),
-        "send should succeed: {result:?}"
-    );
+    std::assert_matches!(result, SendResult::Ok, "send should succeed: {result:?}");
 
     // Receive the message
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -120,8 +117,9 @@ async fn test_multiple_messages() {
     for i in 0..10u32 {
         let payload = format!("message-{i}");
         let result = client.send("topic", bytes::Bytes::from(payload)).await;
-        assert!(
-            matches!(result, SendResult::Ok),
+        std::assert_matches!(
+            result,
+            SendResult::Ok,
             "send {i} should succeed: {result:?}"
         );
     }
@@ -154,8 +152,9 @@ async fn test_large_payload() {
     // Send 1MB payload
     let payload = vec![0xABu8; 1024 * 1024];
     let result = client.send("large", bytes::Bytes::from(payload)).await;
-    assert!(
-        matches!(result, SendResult::Ok),
+    std::assert_matches!(
+        result,
+        SendResult::Ok,
         "large send should succeed: {result:?}"
     );
 
@@ -206,8 +205,9 @@ async fn test_close_prevents_operations() {
     let result = client
         .send("topic", bytes::Bytes::from_static(b"data"))
         .await;
-    assert!(
-        matches!(result, SendResult::Fatal(_)),
+    std::assert_matches!(
+        result,
+        SendResult::Fatal(_),
         "send after close should fail: {result:?}"
     );
 
@@ -260,8 +260,9 @@ async fn test_compression() {
     let result = client
         .send("compressed", bytes::Bytes::from_static(payload))
         .await;
-    assert!(
-        matches!(result, SendResult::Ok),
+    std::assert_matches!(
+        result,
+        SendResult::Ok,
         "compressed send should succeed: {result:?}"
     );
 
@@ -315,8 +316,9 @@ async fn test_route_batch_native_transport() {
     ];
 
     let result = client.send_batch(&records).await;
-    assert!(
-        matches!(result, SendResult::Ok),
+    std::assert_matches!(
+        result,
+        SendResult::Ok,
         "send_batch should succeed: {result:?}"
     );
 
@@ -379,7 +381,7 @@ async fn test_route_batch_is_atomic_under_capacity() {
     let ahead = client
         .send("events", bytes::Bytes::from_static(b"{\"ahead\":1}"))
         .await;
-    assert!(matches!(ahead, SendResult::Ok), "{ahead:?}");
+    std::assert_matches!(ahead, SendResult::Ok, "{ahead:?}");
 
     let records = vec![
         Record {
@@ -404,8 +406,9 @@ async fn test_route_batch_is_atomic_under_capacity() {
 
     // Batch of 2 with one slot free: cannot fit, must reject atomically.
     let result = client.send_batch(&records).await;
-    assert!(
-        matches!(result, SendResult::Backpressured),
+    std::assert_matches!(
+        result,
+        SendResult::Backpressured,
         "over-capacity batch must surface as backpressure, got {result:?}"
     );
 
@@ -454,8 +457,9 @@ async fn test_route_batch_fits_capacity_accepts_all() {
     ];
 
     let result = client.send_batch(&records).await;
-    assert!(
-        matches!(result, SendResult::Ok),
+    std::assert_matches!(
+        result,
+        SendResult::Ok,
         "in-capacity batch should succeed: {result:?}"
     );
 
@@ -526,8 +530,9 @@ async fn test_route_batch_pressure_hold_accepts_nothing() {
     ];
 
     let result = client.send_batch(&records).await;
-    assert!(
-        matches!(result, SendResult::Backpressured),
+    std::assert_matches!(
+        result,
+        SendResult::Backpressured,
         "batch under pressure must surface as backpressure, got {result:?}"
     );
 
@@ -551,8 +556,9 @@ async fn test_route_batch_empty() {
     let (server, client) = create_pair(port).await;
 
     let result = client.send_batch(&[]).await;
-    assert!(
-        matches!(result, SendResult::Ok),
+    std::assert_matches!(
+        result,
+        SendResult::Ok,
         "empty send_batch should succeed: {result:?}"
     );
 
@@ -605,11 +611,11 @@ async fn acked_records_reach_recv_after_close() {
         let batch = client
             .send_batch(&[json_record(162), json_record(163)])
             .await;
-        assert!(matches!(batch, SendResult::Ok), "{batch:?}");
+        std::assert_matches!(batch, SendResult::Ok, "{batch:?}");
         let single = client
             .send("main", bytes::Bytes::from_static(b"{\"seq\":164}"))
             .await;
-        assert!(matches!(single, SendResult::Ok), "{single:?}");
+        std::assert_matches!(single, SendResult::Ok, "{single:?}");
 
         server.close().await.expect("close");
         let delivered = drain_until_closed(&server).await;
@@ -619,8 +625,9 @@ async fn acked_records_reach_recv_after_close() {
             "recv_timeout_ms={recv_timeout_ms}: the server acked 3 records and recv \
              returned {delivered:?} of them after close()"
         );
-        assert!(
-            matches!(server.recv(100).await, Err(TransportError::Closed)),
+        std::assert_matches!(
+            server.recv(100).await,
+            Err(TransportError::Closed),
             "Closed must stay terminal once drained"
         );
         let _ = client.close().await;
@@ -699,7 +706,7 @@ async fn a_push_after_close_is_refused_not_acked() {
     let warm = client
         .send("main", bytes::Bytes::from_static(b"{\"warm\":1}"))
         .await;
-    assert!(matches!(warm, SendResult::Ok), "{warm:?}");
+    std::assert_matches!(warm, SendResult::Ok, "{warm:?}");
     assert_eq!(server.recv(10).await.expect("recv").records.len(), 1);
 
     server.close().await.expect("close");
@@ -787,20 +794,18 @@ async fn a_second_oversize_block_waits_for_the_first_to_be_taken() {
     let second: Vec<Record> = (100..105).map(json_record).collect();
 
     let landed = client.send_batch(&first).await;
-    assert!(matches!(landed, SendResult::Ok), "first block: {landed:?}");
+    std::assert_matches!(landed, SendResult::Ok, "first block: {landed:?}");
     let refused = client.send_batch(&second).await;
-    assert!(
-        matches!(refused, SendResult::Backpressured),
+    std::assert_matches!(
+        refused,
+        SendResult::Backpressured,
         "second block while the first is queued: {refused:?}"
     );
     // A single record still has the record buffer to itself.
     let single = client
         .send("main", bytes::Bytes::from_static(b"{\"single\":1}"))
         .await;
-    assert!(
-        matches!(single, SendResult::Ok),
-        "single record: {single:?}"
-    );
+    std::assert_matches!(single, SendResult::Ok, "single record: {single:?}");
 
     let taken = server.recv(100).await.expect("recv").records;
     assert_eq!(
@@ -809,8 +814,9 @@ async fn a_second_oversize_block_waits_for_the_first_to_be_taken() {
         "the first block and the single record, none of the refused block"
     );
     let landed = client.send_batch(&second).await;
-    assert!(
-        matches!(landed, SendResult::Ok),
+    std::assert_matches!(
+        landed,
+        SendResult::Ok,
         "second block once the first was taken: {landed:?}"
     );
     assert_eq!(server.recv(100).await.expect("recv").records.len(), 5);
@@ -879,8 +885,9 @@ async fn close_stops_the_server_while_a_client_holds_an_rpc_open() {
     let started = std::time::Instant::now();
     let closing = tokio::time::timeout(Duration::from_secs(5), server.close()).await;
     let took = started.elapsed();
-    assert!(
-        matches!(closing, Ok(Ok(()))),
+    std::assert_matches!(
+        closing,
+        Ok(Ok(())),
         "close() waited on the stalled client, got {closing:?}"
     );
     assert!(took < Duration::from_secs(1), "close() took {took:?}");
@@ -984,12 +991,14 @@ async fn a_send_to_a_server_that_never_answers_ends_at_send_timeout() {
         tokio::time::timeout(Duration::from_secs(5), client.send_batch(&[json_record(1)])).await;
     let elapsed = started.elapsed();
 
-    assert!(
-        matches!(single, Ok(SendResult::Backpressured)),
+    std::assert_matches!(
+        single,
+        Ok(SendResult::Backpressured),
         "send must end at send_timeout_ms as backpressure, got {single:?}"
     );
-    assert!(
-        matches!(batch, Ok(SendResult::Backpressured)),
+    std::assert_matches!(
+        batch,
+        Ok(SendResult::Backpressured),
         "send_batch must end at send_timeout_ms as backpressure, got {batch:?}"
     );
     assert!(
@@ -1020,8 +1029,9 @@ async fn each_send_after_a_stalled_tls_handshake_dials_afresh() {
         )
         .await;
         held.await.expect("clock hold");
-        assert!(
-            matches!(sent, Ok(SendResult::Backpressured)),
+        std::assert_matches!(
+            sent,
+            Ok(SendResult::Backpressured),
             "send must end at send_timeout_ms as backpressure, got {sent:?}"
         );
         assert_eq!(
@@ -1047,9 +1057,9 @@ async fn receipts_count_as_received_not_sent() {
     let single = client
         .send("main", bytes::Bytes::from_static(b"{\"seq\":1}"))
         .await;
-    assert!(matches!(single, SendResult::Ok), "{single:?}");
+    std::assert_matches!(single, SendResult::Ok, "{single:?}");
     let batch = client.send_batch(&[json_record(2), json_record(3)]).await;
-    assert!(matches!(batch, SendResult::Ok), "{batch:?}");
+    std::assert_matches!(batch, SendResult::Ok, "{batch:?}");
     assert_eq!(server.recv(10).await.expect("recv").records.len(), 3);
 
     let rendered = handle.render();
@@ -1175,7 +1185,7 @@ async fn held_push_waits_for_release() {
         .await
         .expect("answered once released")
         .expect("send task");
-    assert!(matches!(result, SendResult::Ok), "{result:?}");
+    std::assert_matches!(result, SendResult::Ok, "{result:?}");
     assert_eq!(server.ack_control().expect("held").held().count, 0);
 }
 
@@ -1194,8 +1204,9 @@ async fn held_push_answers_unavailable_on_errored_release() {
         .await
         .expect("release");
     let result = sending.await.expect("send task");
-    assert!(
-        matches!(result, SendResult::Backpressured),
+    std::assert_matches!(
+        result,
+        SendResult::Backpressured,
         "an Errored release must make the sender retry: {result:?}"
     );
 }
@@ -1212,7 +1223,7 @@ async fn held_push_answers_before_the_client_deadline() {
     let client = GrpcTransport::new(&config).await.expect("client");
     let started = std::time::Instant::now();
     let result = client.send("main", filled(8)).await;
-    assert!(matches!(result, SendResult::Backpressured), "{result:?}");
+    std::assert_matches!(result, SendResult::Backpressured, "{result:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
 
     // On the wire: Unavailable with the expiry trailer, never Cancelled or
@@ -1260,8 +1271,9 @@ async fn admission_refuses_past_the_held_byte_ceiling() {
     });
     let held = recv_all(&server, 1).await;
     let second = client.send("main", filled(800 << 10)).await;
-    assert!(
-        matches!(second, SendResult::Backpressured),
+    std::assert_matches!(
+        second,
+        SendResult::Backpressured,
         "past the ceiling: {second:?}"
     );
     let control = server.ack_control().expect("held");
@@ -1271,7 +1283,7 @@ async fn admission_refuses_past_the_held_byte_ceiling() {
         .release(&held.commit_tokens, DeliveryStatus::Delivered)
         .await
         .expect("release");
-    assert!(matches!(first.await.expect("send"), SendResult::Ok));
+    std::assert_matches!(first.await.expect("send"), SendResult::Ok);
 
     // Nothing held: one push over the ceiling on its own is admitted.
     let oversized = tokio::spawn({
@@ -1283,7 +1295,7 @@ async fn admission_refuses_past_the_held_byte_ceiling() {
         .release(&batch.commit_tokens, DeliveryStatus::Delivered)
         .await
         .expect("release");
-    assert!(matches!(oversized.await.expect("send"), SendResult::Ok));
+    std::assert_matches!(oversized.await.expect("send"), SendResult::Ok);
 }
 
 #[tokio::test]
@@ -1311,7 +1323,7 @@ async fn disabled_or_unarmed_push_is_answered_at_enqueue() {
             tokio::time::timeout(Duration::from_secs(2), client.send_batch(&[json_record(1)]))
                 .await
                 .expect("answered at enqueue, no release needed");
-        assert!(matches!(result, SendResult::Ok), "{result:?}");
+        std::assert_matches!(result, SendResult::Ok, "{result:?}");
         assert_eq!(server.recv(10).await.expect("recv").records.len(), 1);
         assert_eq!(server.ack_control().expect("control").held().count, 0);
     }
@@ -1342,7 +1354,7 @@ async fn oversize_block_is_split_by_encoded_size() {
 
     // Ten 300-byte records encode past 1 KiB, so they go as several requests.
     let result = client.send_batch(&records).await;
-    assert!(matches!(result, SendResult::Ok), "{result:?}");
+    std::assert_matches!(result, SendResult::Ok, "{result:?}");
     assert_eq!(recv_all(&server, 10).await.records.len(), 10);
 
     // A record over the limit on its own is named for the dead-letter queue.
@@ -1369,7 +1381,7 @@ async fn close_answers_held_pushes_unavailable_at_the_drain_deadline() {
         .await
         .expect("answered at the drain deadline, not after the 25 s hold budget")
         .expect("send task");
-    assert!(matches!(result, SendResult::Backpressured), "{result:?}");
+    std::assert_matches!(result, SendResult::Backpressured, "{result:?}");
     assert_eq!(server.ack_control().expect("held").held().count, 0);
 }
 
@@ -1519,18 +1531,15 @@ mod engine_driven {
         let running = run_pipeline(Arc::clone(&server), shutdown.clone());
         for task in [early, early_too] {
             let delivered = answer(task).await;
-            assert!(matches!(delivered, SendResult::Ok), "{delivered:?}");
+            std::assert_matches!(delivered, SendResult::Ok, "{delivered:?}");
         }
 
         // Once running, the pipeline's own arm changed nothing: later pushes
         // are held and answered the same way.
         let later = answer(pushing(&client, b"{\"later\":1}")).await;
-        assert!(matches!(later, SendResult::Ok), "{later:?}");
+        std::assert_matches!(later, SendResult::Ok, "{later:?}");
         let later_failed = answer(pushing(&client, FAIL)).await;
-        assert!(
-            matches!(later_failed, SendResult::Backpressured),
-            "{later_failed:?}"
-        );
+        std::assert_matches!(later_failed, SendResult::Backpressured, "{later_failed:?}");
 
         shutdown.cancel();
         running
@@ -1552,7 +1561,7 @@ mod engine_driven {
         let shutdown = CancellationToken::new();
         let running = run_pipeline(Arc::clone(&server), shutdown.clone());
         let failed = answer(early).await;
-        assert!(matches!(failed, SendResult::Backpressured), "{failed:?}");
+        std::assert_matches!(failed, SendResult::Backpressured, "{failed:?}");
 
         shutdown.cancel();
         running
@@ -1667,8 +1676,9 @@ mod engine_driven {
     async fn a_pipeline_stopped_mid_block_frees_what_its_push_held() {
         for stop in [Stop::Dropped, Stop::ProcessPanics, Stop::SinkPanics] {
             let (answered, held) = held_after(stop).await;
-            assert!(
-                matches!(answered, SendResult::Backpressured),
+            std::assert_matches!(
+                answered,
+                SendResult::Backpressured,
                 "{stop:?}: {answered:?}"
             );
             assert_eq!(
@@ -1698,8 +1708,9 @@ mod engine_driven {
             .expect("client");
 
         let result = client.send("main", bytes::Bytes::from_static(FAIL)).await;
-        assert!(
-            matches!(result, SendResult::Ok),
+        std::assert_matches!(
+            result,
+            SendResult::Ok,
             "answered at enqueue, before the sink failed it: {result:?}"
         );
 

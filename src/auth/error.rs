@@ -192,11 +192,9 @@ mod tests {
             detail: "error=invalid_client".to_owned(),
         }
         .into();
-        assert!(
-            matches!(
-                sign,
-                SignError::Auth(AuthError::Refused { status: 401, .. })
-            ),
+        std::assert_matches!(
+            sign,
+            SignError::Auth(AuthError::Refused { status: 401, .. }),
             "the status is there to match on, not boxed away: {sign:?}"
         );
     }

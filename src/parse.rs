@@ -58,7 +58,7 @@
 //! let plan = ParsePlan::compile(&scalo::parse::ParseConfig::from_chain("auto")?, &PARSERS)?;
 //! let mut out = Fields::new();
 //! plan.parse(b"tag:web", &mut out);
-//! assert_eq!(out.get("tag").map(|v| &*v.bytes), Some(&b"web"[..]));
+//! assert_eq!(out.get("tag").map(|v| v.bytes.into_owned()), Some(b"web".to_vec()));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 

@@ -93,7 +93,7 @@ impl FileMode {
 
     fn parse(text: &str) -> Result<Self, String> {
         let digits = text.trim();
-        let digits = digits.strip_prefix("0o").unwrap_or(digits);
+        let digits = digits.trim_prefix("0o");
         if digits.is_empty() {
             return Err("a mode needs octal digits, such as \"0600\"".into());
         }

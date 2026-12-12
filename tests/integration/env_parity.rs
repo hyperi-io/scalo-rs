@@ -17,13 +17,13 @@ use scalo::env::{Environment, get_app_env};
 #[test]
 fn test_detect_returns_valid_environment() {
     let env = Environment::detect();
-    assert!(matches!(
+    std::assert_matches!(
         env,
         Environment::Kubernetes
             | Environment::Docker
             | Environment::Container
             | Environment::BareMetal
-    ));
+    );
 }
 
 /// Test is_container() matches Go behaviour.

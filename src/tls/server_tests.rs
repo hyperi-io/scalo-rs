@@ -408,10 +408,7 @@ async fn client_auth_modes_admit_the_clients_they_should() {
         let outcome = handshake(&tls, &client).await;
         assert_eq!(outcome.server.is_ok(), admitted, "{name}");
         if !admitted {
-            assert!(
-                matches!(outcome.server, Err(HandshakeError::Failed(_))),
-                "{name}"
-            );
+            std::assert_matches!(outcome.server, Err(HandshakeError::Failed(_)), "{name}");
         }
     }
 }
@@ -458,10 +455,8 @@ async fn a_silent_client_times_out() {
         .unwrap();
     let (stream, peer) = listener.accept().await.unwrap();
     let result = tls.accept(stream, Some(peer)).await;
-    assert!(
-        matches!(result, Err(HandshakeError::Timeout(t)) if t == Duration::from_millis(200)),
-        "{result:?}"
-    );
+    std::assert_matches!(result, Err(HandshakeError::Timeout(t)) if t == Duration::from_millis(200),
+        "{result:?}");
     drop(silent);
 }
 

@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn a_missing_named_file_is_an_error() {
         let err = load_typed::<App>(Some("/nonexistent/app.yaml"), "LOADTEST").unwrap_err();
-        assert!(matches!(err, ConfigError::Yaml(_)), "{err:?}");
+        std::assert_matches!(err, ConfigError::Yaml(_), "{err:?}");
         assert!(err.to_string().contains("/nonexistent/app.yaml"), "{err}");
     }
 

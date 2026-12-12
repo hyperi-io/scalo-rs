@@ -1041,10 +1041,8 @@ mod tests {
         }
         for (case, path, names) in cases {
             let held = resolve(Some(path.clone()));
-            assert!(
-                matches!(&held, Held::Failed(why) if why.starts_with(&*path.to_string_lossy())),
-                "{case}: {held:?}"
-            );
+            std::assert_matches!(&held, Held::Failed(why) if why.starts_with(&*path.to_string_lossy()),
+                "{case}: {held:?}");
             for (profile, tls12) in CryptoProfile::ALL.into_iter().zip([None, Some("old")]) {
                 let refusal =
                     super::super::client_gate::config_refusal(admit(&held, profile, tls12))

@@ -1845,8 +1845,9 @@ mod group_protocol {
         let record = || bytes::Bytes::from_static(br#"{"seq":0}"#);
 
         let refused = sender.send(topic, record()).await;
-        assert!(
-            matches!(refused, SendResult::Backpressured),
+        std::assert_matches!(
+            refused,
+            SendResult::Backpressured,
             "a missing topic backpressures: {refused:?}"
         );
         assert!(!sender.is_healthy(), "not ready while the topic is missing");
@@ -1855,9 +1856,9 @@ mod group_protocol {
         create_topic(&bootstrap, present).await;
         let mixed = KafkaTransport::sender(&config).await.expect("kafka sender");
         let delivered = mixed.send(present, record()).await;
-        assert!(matches!(delivered, SendResult::Ok), "{delivered:?}");
+        std::assert_matches!(delivered, SendResult::Ok, "{delivered:?}");
         let refused = mixed.send(topic, record()).await;
-        assert!(matches!(refused, SendResult::Backpressured), "{refused:?}");
+        std::assert_matches!(refused, SendResult::Backpressured, "{refused:?}");
         assert!(mixed.is_healthy(), "another topic delivers, so still ready");
         assert_eq!(mixed.missing_destinations(), [topic]);
 
@@ -2367,8 +2368,9 @@ mod partition_fetch {
             })
             .collect();
         let refused = sender.send(topic, bytes::Bytes::from(noise)).await;
-        assert!(
-            matches!(refused, SendResult::FilteredDlq),
+        std::assert_matches!(
+            refused,
+            SendResult::FilteredDlq,
             "the broker's refusal dead-letters the record: {refused:?}"
         );
         let next = sender

@@ -1145,7 +1145,10 @@ fn note_hold(result: &DrainResult, held: &AtomicBool) {
 /// queue, 0 for none.
 pub(crate) fn front_written_ms(receiver: &mut Receiver) -> u64 {
     let front = match receiver.read(1, u64::MAX, None) {
-        Ok(taken) if taken.entries > 0 => receiver.taken().first().map_or(0, |raw| written_ms(raw)),
+        Ok(taken) if taken.entries > 0 => receiver
+            .taken()
+            .first()
+            .map_or_default(|raw| written_ms(raw)),
         _ => 0,
     };
     receiver.commit(0, None);

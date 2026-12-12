@@ -370,7 +370,7 @@ impl NdjsonWriter {
     /// reopens the live file to write on into, and holds rotation off with
     /// backoff.
     fn rotate(&self, target: &mut Target, trigger: Trigger) -> Result<(), std::io::Error> {
-        let from_len = target.file.as_ref().map_or(0, LiveFile::len);
+        let from_len = target.file.as_ref().map_or_default(LiveFile::len);
         target.file = None;
         let rotated = match rotating::rename_live(&self.file_path, self.config.write.naming) {
             Ok(rotated) => rotated,

@@ -940,8 +940,9 @@ mod tests {
             )
             .await;
 
-        assert!(
-            matches!(result, Err(DirectoryConfigError::KeyPathConflict { .. })),
+        std::assert_matches!(
+            result,
+            Err(DirectoryConfigError::KeyPathConflict { .. }),
             "expected a refusal, got {result:?}"
         );
         assert_eq!(

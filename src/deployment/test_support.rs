@@ -852,10 +852,7 @@ mod tests {
             &resources("128Mi", "512Mi"),
             Some(&summary),
         );
-        assert!(
-            matches!(got, Ok(MemoryVerdict::OverRequest { .. })),
-            "{got:?}"
-        );
+        std::assert_matches!(got, Ok(MemoryVerdict::OverRequest { .. }), "{got:?}");
         let text = std::fs::read_to_string(&summary).expect("the summary was written");
         assert!(
             text.starts_with("- WARNING: summarised: peak resident set 200.0 MiB"),

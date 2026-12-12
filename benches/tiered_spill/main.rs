@@ -206,7 +206,7 @@ fn peak_rss_mib() -> f64 {
 
 /// The bytes the `.q` segment files under `dir` hold.
 fn segment_bytes(dir: &Path) -> u64 {
-    std::fs::read_dir(dir).map_or(0, |entries| {
+    std::fs::read_dir(dir).map_or_default(|entries| {
         entries
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "q"))

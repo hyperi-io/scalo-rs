@@ -427,23 +427,15 @@ struct Answer {
 /// One RPC counted in flight until dropped, so an RPC dropped mid-call, as
 /// at a deadline or on close, is counted out too.
 #[cfg(feature = "metrics")]
-struct InFlight<'a>(&'a AtomicU64);
-
-#[cfg(feature = "metrics")]
-impl<'a> InFlight<'a> {
-    fn enter(count: &'a AtomicU64) -> Self {
-        count.fetch_add(1, Ordering::Relaxed);
-        Self(count)
-    }
-}
-
-#[cfg(feature = "metrics")]
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+fn in_flight<'a>(
+    count: &'a AtomicU64,
+) -> std::mem::DropGuard<&'a AtomicU64, impl FnOnce(&'a AtomicU64)> {
+    count.fetch_add(1, Ordering::Relaxed);
+    std::mem::DropGuard::new(count, |count| {
+        count.fetch_sub(1, Ordering::Relaxed);
         metrics::gauge!("transport_inflight", "transport" => "grpc")
-            .set(self.0.load(Ordering::Relaxed) as f64);
-    }
+            .set(count.load(Ordering::Relaxed) as f64);
+    })
 }
 
 /// The channel TLS for `endpoint` and its settings: the `tls` section, or the
@@ -1246,7 +1238,7 @@ impl TransportSender for GrpcTransport {
         let timer = Self::send_timer();
 
         #[cfg(feature = "metrics")]
-        let in_flight = InFlight::enter(&self.inflight);
+        let in_flight = in_flight(&self.inflight);
 
         let codec = tonic_prost::ProstCodec::<proto::PushRequest, proto::PushResponse>::default();
         let rpc = clients.unary(&PUSH, request, codec);
@@ -1610,7 +1602,7 @@ impl Wire {
 
         let timer = GrpcTransport::send_timer();
         #[cfg(feature = "metrics")]
-        let in_flight = InFlight::enter(&self.inflight);
+        let in_flight = in_flight(&self.inflight);
 
         let rpc = self.clients.unary(&ROUTE_BATCH, request, batch::BodyCodec);
         let mut code = None;
@@ -2526,8 +2518,9 @@ mod tests {
         let result = client
             .send("events", bytes::Bytes::from_static(b"{\"x\":1}"))
             .await;
-        assert!(
-            matches!(result, SendResult::Backpressured),
+        std::assert_matches!(
+            result,
+            SendResult::Backpressured,
             "push under pressure must surface as backpressure, got {result:?}"
         );
 
@@ -3051,10 +3044,7 @@ mod tests {
                     assert!(got.contains(text), "{name}: {got}");
                 }
                 Outcome::Backpressured => {
-                    assert!(
-                        matches!(result, SendResult::Backpressured),
-                        "{name}: {result:?}"
-                    );
+                    std::assert_matches!(result, SendResult::Backpressured, "{name}: {result:?}");
                 }
             }
             client.close().await.unwrap();

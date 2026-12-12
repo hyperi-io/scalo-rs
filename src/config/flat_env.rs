@@ -676,10 +676,7 @@ mod tests {
     fn load_config_refuses_a_path_that_names_no_file() {
         let err =
             load_config::<Loaded>(Some("/nonexistent/loader.yaml"), "FLATLOADTEST").unwrap_err();
-        assert!(
-            matches!(err, super::super::ConfigError::LoadError { .. }),
-            "{err:?}"
-        );
+        std::assert_matches!(err, super::super::ConfigError::LoadError { .. }, "{err:?}");
     }
 
     /// Flat env wins over the file.

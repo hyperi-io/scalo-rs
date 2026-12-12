@@ -633,7 +633,7 @@ impl StatsContext {
         for (name, broker) in &stats.brokers {
             let rtt_avg_ms = broker.rtt.as_ref().map_or(0.0, |w| w.avg as f64 / 1000.0);
             let rtt_p99_ms = broker.rtt.as_ref().map_or(0.0, |w| w.p99 as f64 / 1000.0);
-            let throttle_time_ms = broker.throttle.as_ref().map_or(0, |w| w.sum);
+            let throttle_time_ms = broker.throttle.as_ref().map_or_default(|w| w.sum);
 
             metrics.brokers.insert(
                 name.clone(),

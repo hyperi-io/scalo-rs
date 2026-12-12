@@ -289,6 +289,6 @@ signers:
 ";
         let policy: TrustPolicy = serde_saphyr::from_str(yaml).unwrap();
         assert_eq!(policy.signers.len(), 2);
-        assert!(matches!(policy.signers[1], Signer::Key { .. }));
+        std::assert_matches!(policy.signers[1], Signer::Key { .. });
     }
 }

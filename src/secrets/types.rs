@@ -315,7 +315,7 @@ impl CacheEntry {
             fetched_at_secs: value
                 .fetched_at
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
+                .map_or_default(|d| d.as_secs()),
             metadata: value.metadata.clone(),
         }
     }
@@ -415,7 +415,7 @@ mod tests {
         for provider in ["openbao", "open_bao"] {
             let text = format!(r#"{{"provider":"{provider}","path":"secret/app","key":"k"}}"#);
             let read: SecretSource = serde_json::from_str(&text).unwrap();
-            assert!(matches!(read, SecretSource::OpenBao { .. }), "{provider}");
+            std::assert_matches!(read, SecretSource::OpenBao { .. }, "{provider}");
             let written = serde_json::to_string(&read).unwrap();
             assert!(written.contains(r#""provider":"openbao""#), "{written}");
         }

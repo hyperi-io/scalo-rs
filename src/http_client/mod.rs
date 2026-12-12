@@ -955,10 +955,8 @@ mod tests {
         .unwrap();
 
         let refused = client.get(&format!("http://{other}/?token=t")).await;
-        assert!(
-            matches!(&refused, Err(HttpError::Origin(o)) if *o == format!("http://{other}")),
-            "{refused:?}"
-        );
+        std::assert_matches!(&refused, Err(HttpError::Origin(o)) if *o == format!("http://{other}"),
+            "{refused:?}");
         let hopped = client
             .get(&format!("http://{home}/away"))
             .await

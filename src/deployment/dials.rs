@@ -284,8 +284,9 @@ mod tests {
     fn a_broken_or_remote_ref_is_refused() {
         for reference in ["#/$defs/Missing", "https://example.com/schema.json"] {
             let schema = json!({ "properties": { "a": { "$ref": reference } } });
-            assert!(
-                matches!(dials(&schema), Err(DialError::BadRef { .. })),
+            std::assert_matches!(
+                dials(&schema),
+                Err(DialError::BadRef { .. }),
                 "{reference} passed"
             );
         }
@@ -297,7 +298,7 @@ mod tests {
             "properties": { "a": { "$ref": "#/$defs/Loop", "x-scalo-dial": "big" } },
             "$defs": { "Loop": { "properties": { "next": { "$ref": "#/$defs/Loop" } } } }
         });
-        assert!(matches!(dials(&schema), Err(DialError::BadRef { .. })));
+        std::assert_matches!(dials(&schema), Err(DialError::BadRef { .. }));
     }
 
     #[test]

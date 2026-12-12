@@ -41,7 +41,7 @@ fn resident_bytes() -> u64 {
         true,
         ProcessRefreshKind::nothing().with_memory(),
     );
-    sys.process(pid).map_or(0, sysinfo::Process::memory)
+    sys.process(pid).map_or_default(sysinfo::Process::memory)
 }
 
 #[tokio::test(flavor = "multi_thread")]

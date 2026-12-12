@@ -597,7 +597,7 @@ impl OpenBaoProvider {
     /// both otherwise reach OpenBao as a request that can only 404.
     fn parse_path(path: &str) -> SecretsResult<(String, String)> {
         let (mount, secret_path) = match path.split_once('/') {
-            Some((mount, rest)) => (mount, rest.strip_prefix("data/").unwrap_or(rest)),
+            Some((mount, rest)) => (mount, rest.trim_prefix("data/")),
             None => ("secret", path),
         };
         if mount.is_empty() || secret_path.is_empty() {
@@ -702,7 +702,7 @@ mod tests {
             provider.get("kv/x", "k"),
         )
         .await;
-        assert!(matches!(got, Ok(Err(_))), "the lookup hung or succeeded");
+        std::assert_matches!(got, Ok(Err(_)), "the lookup hung or succeeded");
     }
 
     /// A fake OpenBao: an AppRole login that issues `token-<n>` and counts
@@ -837,7 +837,7 @@ mod tests {
         let provider = OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "stale")).unwrap();
 
         let err = provider.get("kv/app", "password").await.unwrap_err();
-        assert!(matches!(err, SecretsError::AuthError(_)), "{err}");
+        std::assert_matches!(err, SecretsError::AuthError(_), "{err}");
         let builds = CLIENT_BUILDS
             .lock()
             .iter()
@@ -854,7 +854,7 @@ mod tests {
             OpenBaoProvider::new(&OpenBaoConfig::with_token(&address, "policy-denied")).unwrap();
 
         let err = provider.get("kv/app", "password").await.unwrap_err();
-        assert!(matches!(err, SecretsError::Forbidden(_)), "{err}");
+        std::assert_matches!(err, SecretsError::Forbidden(_), "{err}");
     }
 
     /// The token `from_env` resolved, with every other source of one cleared and
@@ -1047,7 +1047,7 @@ mod tests {
         for method in ["approle", "app_role"] {
             let text = format!(r#"{{"method":"{method}","role_id":"r","secret_id":"s"}}"#);
             let read: OpenBaoAuth = serde_json::from_str(&text).unwrap();
-            assert!(matches!(read, OpenBaoAuth::AppRole { .. }), "{method}");
+            std::assert_matches!(read, OpenBaoAuth::AppRole { .. }, "{method}");
         }
     }
 

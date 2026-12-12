@@ -2787,8 +2787,9 @@ mod tests {
                 "recv_timeout_ms={recv_timeout_ms}: the server acked 3 records and recv \
                  returned {delivered:?} of them after close()"
             );
-            assert!(
-                matches!(receiver.recv(10).await, Err(TransportError::Closed)),
+            std::assert_matches!(
+                receiver.recv(10).await,
+                Err(TransportError::Closed),
                 "Closed must stay terminal once drained"
             );
             let _ = sender.close().await;
@@ -2903,10 +2904,7 @@ mod tests {
             ..receiver_config(100)
         };
         assert!(
-            matches!(
-                HttpTransport::new(&config).await,
-                Err(TransportError::Config(m)) if m.contains("max_in_flight_bytes")
-            ),
+            matches!(HttpTransport::new(&config).await, Err(TransportError::Config(m)) if m.contains("max_in_flight_bytes")),
             "a budget under max_body_bytes must be refused"
         );
     }
@@ -3140,8 +3138,9 @@ mod tests {
         let closing =
             tokio::time::timeout(std::time::Duration::from_secs(5), receiver.close()).await;
         let took = started.elapsed();
-        assert!(
-            matches!(closing, Ok(Ok(()))),
+        std::assert_matches!(
+            closing,
+            Ok(Ok(())),
             "close() waited on the stalled client, got {closing:?}"
         );
         assert!(

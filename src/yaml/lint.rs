@@ -162,7 +162,7 @@ impl Shape {
 
 /// The shape of `scalar` when it is a number an untyped reader would change.
 fn number_shape(scalar: &str) -> Option<Shape> {
-    let body = scalar.strip_prefix(['+', '-']).unwrap_or(scalar);
+    let body = scalar.trim_prefix(['+', '-']);
     if !body.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }

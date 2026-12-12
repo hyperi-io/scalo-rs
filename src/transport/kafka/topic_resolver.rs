@@ -388,10 +388,8 @@ mod tests {
         }
         .with_override("no.such.property", "1");
         let refused = TopicResolver::new(&config).err();
-        assert!(
-            matches!(refused, Some(TransportError::Config(ref m)) if m.contains("no.such.property")),
-            "{refused:?}"
-        );
+        std::assert_matches!(refused, Some(TransportError::Config(ref m)) if m.contains("no.such.property"),
+            "{refused:?}");
     }
 
     #[test]

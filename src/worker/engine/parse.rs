@@ -239,8 +239,9 @@ mod tests {
     fn parse_invalid_json_returns_error() {
         let payload = b"this is not json {";
         let result = parse_payload(payload, PayloadFormat::Json);
-        assert!(
-            matches!(result, Err(ParseError::Json(_))),
+        std::assert_matches!(
+            result,
+            Err(ParseError::Json(_)),
             "expected Json error, got {result:?}"
         );
     }
@@ -248,8 +249,9 @@ mod tests {
     #[test]
     fn parse_empty_payload_returns_empty_error() {
         let result = parse_payload(b"", PayloadFormat::Json);
-        assert!(
-            matches!(result, Err(ParseError::Empty)),
+        std::assert_matches!(
+            result,
+            Err(ParseError::Empty),
             "expected Empty error, got {result:?}"
         );
     }
@@ -257,7 +259,7 @@ mod tests {
     #[test]
     fn parse_empty_payload_auto_returns_empty_error() {
         let result = parse_payload(b"", PayloadFormat::Auto);
-        assert!(matches!(result, Err(ParseError::Empty)));
+        std::assert_matches!(result, Err(ParseError::Empty));
     }
 
     #[test]
@@ -292,8 +294,9 @@ mod tests {
             // Construct a minimal fixmap: 0x81 = fixmap with 1 entry.
             let payload: &[u8] = &[0x81, 0xa3, b'k', b'e', b'y', 0x01];
             let result = parse_payload(payload, PayloadFormat::MsgPack);
-            assert!(
-                matches!(result, Err(ParseError::UnsupportedFormat(_))),
+            std::assert_matches!(
+                result,
+                Err(ParseError::UnsupportedFormat(_)),
                 "expected UnsupportedFormat, got {result:?}"
             );
         }
@@ -392,8 +395,9 @@ mod tests {
         fn malformed_msgpack_returns_msgpack_error() {
             // 0x81 declares a 1-entry fixmap but supplies no key/value.
             let result = parse_payload(&[0x81], PayloadFormat::MsgPack);
-            assert!(
-                matches!(result, Err(ParseError::MsgPack(_))),
+            std::assert_matches!(
+                result,
+                Err(ParseError::MsgPack(_)),
                 "expected MsgPack error, got {result:?}"
             );
         }

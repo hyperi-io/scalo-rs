@@ -371,10 +371,8 @@ mod tests {
         let client = VectorCompatClient::connect_lazy(&format!("http://{addr}")).expect("client");
 
         let pushed = client.send_events(&[serde_json::json!({ "seq": 1 })]).await;
-        assert!(
-            matches!(pushed, Err(TransportError::Send(ref message)) if message.contains("under pressure")),
-            "a push under pressure must be refused as held, got {pushed:?}"
-        );
+        std::assert_matches!(pushed, Err(TransportError::Send(ref message)) if message.contains("under pressure"),
+            "a push under pressure must be refused as held, got {pushed:?}");
         assert!(
             server.recv(10).await.expect("recv").records.is_empty(),
             "a refused push queues nothing"

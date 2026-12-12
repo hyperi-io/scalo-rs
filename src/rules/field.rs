@@ -197,7 +197,7 @@ impl FieldSource for JsonPayload<'_> {
 /// agree: `1.50` reads `1.5` and `1e2` reads `100.0`. A plain integer is
 /// already in that form and skips the parse.
 pub(crate) fn normalised_number(raw: Cow<'_, str>) -> Cow<'_, str> {
-    let digits = raw.strip_prefix('-').unwrap_or(&raw);
+    let digits = raw.trim_prefix('-');
     let plain_integer = (1..=18).contains(&digits.len())
         && digits.bytes().all(|b| b.is_ascii_digit())
         && (digits == "0" || !digits.starts_with('0'))
@@ -308,10 +308,10 @@ mod tests {
     fn an_unescaped_string_is_borrowed_from_the_payload() {
         let text = br#"{"host":"web-1"}"#;
         let payload = JsonPayload::new(text).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             payload.lookup(&path("host")),
             Lookup::Text(Cow::Borrowed("web-1"))
-        ));
+        );
     }
 
     #[test]

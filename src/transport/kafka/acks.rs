@@ -283,7 +283,7 @@ impl Run {
         let gone = self
             .merged
             .partition_point(|&(from, _)| i64::from(from) <= cut);
-        let base_ms = gone.checked_sub(1).map_or(0, |at| self.merged[at].1);
+        let base_ms = gone.checked_sub(1).map_or_default(|at| self.merged[at].1);
         self.merged.drain(..gone);
         for (from, ms) in &mut self.merged {
             *from = u32::try_from(i64::from(*from) - cut).unwrap_or(u32::MAX);

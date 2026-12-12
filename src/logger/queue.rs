@@ -285,10 +285,7 @@ mod tests {
                         tokio::time::timeout(Duration::from_secs(5), task).await
                     })
                 });
-            assert!(
-                matches!(finished, Ok(Ok(()))),
-                "the task finished, json {is_json}"
-            );
+            std::assert_matches!(finished, Ok(Ok(())), "the task finished, json {is_json}");
             let dropped = queue.dropped() - before;
             assert!(dropped >= 95, "dropped {dropped}, json {is_json}");
         }

@@ -164,7 +164,7 @@ impl std::fmt::Debug for Dlq {
             .field("mode", &self.mode)
             .field(
                 "pending",
-                &self.sink.as_ref().map_or(0, BackgroundSink::pending),
+                &self.sink.as_ref().map_or_default(BackgroundSink::pending),
             )
             .field("dropped", &self.dropped())
             .finish_non_exhaustive()
@@ -320,7 +320,7 @@ impl Dlq {
     /// Approximate queue depth (drain may be mid-recv).
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.sink.as_ref().map_or(0, BackgroundSink::pending)
+        self.sink.as_ref().map_or_default(BackgroundSink::pending)
     }
 
     /// Total entries dropped since spawn: queue overflow, sends into a
@@ -330,7 +330,8 @@ impl Dlq {
     /// counted: that caller still holds them.
     #[must_use]
     pub fn dropped(&self) -> u64 {
-        self.sink.as_ref().map_or(0, BackgroundSink::dropped) + self.lost.load(Ordering::Relaxed)
+        self.sink.as_ref().map_or_default(BackgroundSink::dropped)
+            + self.lost.load(Ordering::Relaxed)
     }
 
     /// Sync-shaped queue submission. Returns immediately. On a full
@@ -1128,10 +1129,7 @@ mod tests {
         assert!(dlq.is_enabled(), "the config enables it");
 
         let written = dlq.write_confirmed(vec![test_entry("held")]).await;
-        assert!(
-            matches!(written, Err(DlqError::AllBackendsFailed(_))),
-            "{written:?}"
-        );
+        std::assert_matches!(written, Err(DlqError::AllBackendsFailed(_)), "{written:?}");
         assert_eq!(dlq.dropped(), 0, "a held entry is not a dropped one");
 
         dlq.send(test_entry("a")).await.expect("noop send");
@@ -1153,10 +1151,7 @@ mod tests {
         dlq.send(test_entry("theirs")).await.expect("queued");
 
         let refused = dlq.write_confirmed(vec![test_entry("mine")]).await;
-        assert!(
-            matches!(refused, Err(DlqError::File(_))),
-            "got: {refused:?}"
-        );
+        std::assert_matches!(refused, Err(DlqError::File(_)), "got: {refused:?}");
         assert_eq!(
             dlq.dropped(),
             1,
@@ -1200,8 +1195,9 @@ mod tests {
             .expect("a backend holds this caller's entry");
         assert_eq!(dlq_lines(dir.path()), 1);
         let flush = dlq.flush().await;
-        assert!(
-            matches!(flush, Err(DlqError::File(_))),
+        std::assert_matches!(
+            flush,
+            Err(DlqError::File(_)),
             "the writer whose entry was refused still hears of it: {flush:?}"
         );
         shutdown.cancel();
@@ -1245,7 +1241,7 @@ mod tests {
         wait_until("tick write refused", || dlq.dropped() >= 1).await;
 
         let flush = dlq.flush().await;
-        assert!(matches!(flush, Err(DlqError::File(_))), "got: {flush:?}");
+        std::assert_matches!(flush, Err(DlqError::File(_)), "got: {flush:?}");
         dlq.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1270,7 +1266,7 @@ mod tests {
         wait_until("size write refused", || dlq.dropped() >= 2).await;
 
         let flush = dlq.flush().await;
-        assert!(matches!(flush, Err(DlqError::File(_))), "got: {flush:?}");
+        std::assert_matches!(flush, Err(DlqError::File(_)), "got: {flush:?}");
         dlq.flush()
             .await
             .expect("a loss is reported by one flush only");
@@ -1570,14 +1566,11 @@ mod tests {
             )
             .expect("spawn");
             let refused = alone.refusal(&over);
-            assert!(
-                matches!(
+            std::assert_matches!(
                     refused,
                     Some(crate::transport::DeadLetterReason::TooLarge { bytes, limit })
-                        if limit == 1_000_000 - 128 && bytes > limit
-                ),
-                "base64 grows the payload past the ceiling: {refused:?}"
-            );
+                        if limit == 1_000_000 - 128 && bytes > limit,
+                "base64 grows the payload past the ceiling: {refused:?}");
             assert_eq!(alone.refusal(&under), None);
 
             let dir = tempfile::tempdir().expect("tempdir");
@@ -1665,7 +1658,7 @@ mod tests {
             let dlq = spawn(300);
             dlq.send(test_entry("err")).await.expect("queued");
             let flush = dlq.flush().await;
-            assert!(matches!(flush, Err(DlqError::Kafka(_))), "got: {flush:?}");
+            std::assert_matches!(flush, Err(DlqError::Kafka(_)), "got: {flush:?}");
             assert_eq!(dlq.dropped(), 1);
             dlq.shutdown().await.expect("shutdown");
         }
@@ -1753,8 +1746,9 @@ mod tests {
 
             break_file_backend(dir.path());
             let refused = dlq.write_confirmed(vec![test_entry("nowhere")]).await;
-            assert!(
-                matches!(refused, Err(DlqError::File(_))),
+            std::assert_matches!(
+                refused,
+                Err(DlqError::File(_)),
                 "no backend holds it: {refused:?}"
             );
             assert_eq!(dlq.dropped(), 0, "the refused entry is still its caller's");

@@ -204,8 +204,9 @@ mod tests {
         let config = FileOutputConfig::default(); // enabled: false
         let result = FileOutput::new(&config, "test");
         assert!(result.is_err());
-        assert!(
-            matches!(result.unwrap_err(), OutputError::Disabled),
+        std::assert_matches!(
+            result.unwrap_err(),
+            OutputError::Disabled,
             "expected Disabled error"
         );
     }

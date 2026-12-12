@@ -434,7 +434,7 @@ impl Receiver {
     fn remove_segments(&mut self, from: u64, to: u64) {
         for number in from..to {
             let path = segment_filename(&self.base, number);
-            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let size = std::fs::metadata(&path).map_or_default(|m| m.len());
             match std::fs::remove_file(&path) {
                 Ok(()) => self.shared.remove_disk(size),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

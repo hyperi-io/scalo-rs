@@ -69,10 +69,7 @@ pub(crate) fn arguments(args: &str) -> Vec<String> {
 /// A metric site's first argument: a literal name, or an expression that
 /// names the series at run time.
 fn name_of(first: &str) -> Result<String, String> {
-    match first
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
+    match first.strip_circumfix('"', '"') {
         Some(literal) if !literal.contains('"') => Ok(literal.to_string()),
         _ => Err(first.to_string()),
     }

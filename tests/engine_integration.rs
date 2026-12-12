@@ -157,8 +157,9 @@ async fn run_workbatch_sink_error_skips_commit() {
         )
         .await;
 
-    assert!(
-        matches!(result, Err(EngineError::Sink(_))),
+    std::assert_matches!(
+        result,
+        Err(EngineError::Sink(_)),
         "sink error must be a terminal ack-barrier error: {result:?}"
     );
     // Commit was skipped because sink errored.
@@ -244,10 +245,10 @@ async fn run_workbatch_raw_shuts_down_immediately_when_empty() {
 #[test]
 fn engine_error_variants_constructable() {
     let sink_err = EngineError::Sink("test".into());
-    assert!(matches!(sink_err, EngineError::Sink(_)));
+    std::assert_matches!(sink_err, EngineError::Sink(_));
 
     let shutdown_err = EngineError::Shutdown;
-    assert!(matches!(shutdown_err, EngineError::Shutdown));
+    std::assert_matches!(shutdown_err, EngineError::Shutdown);
 }
 
 /// Verify EngineError is Debug + Display.

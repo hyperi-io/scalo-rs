@@ -1326,7 +1326,7 @@ mod tests {
         let tokens = reader.recv(2).await.unwrap().commit_tokens;
         let release = std::pin::pin!(reader.release(&tokens, DeliveryStatus::Errored));
         let polled = release.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
-        assert!(matches!(polled, std::task::Poll::Ready(Ok(()))));
+        std::assert_matches!(polled, std::task::Poll::Ready(Ok(())));
         assert_eq!(reader.ack_control().unwrap().held().count, 2);
     }
 
@@ -2095,10 +2095,7 @@ mod tests {
             record(br#"{"kind":"bad"}"#),
             record(br#"{"kind":"ok","n":2}"#),
         ];
-        assert!(matches!(
-            transport.send_batch(&block).await,
-            SendResult::FilteredDlq
-        ));
+        std::assert_matches!(transport.send_batch(&block).await, SendResult::FilteredDlq);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "{\"kind\":\"ok\",\"n\":1}\n{\"kind\":\"ok\",\"n\":2}\n"
@@ -2182,10 +2179,7 @@ mod tests {
             compress_rotated: Compression::new(Codec::Lz4),
             ..FileTransportConfig::default()
         };
-        assert!(matches!(
-            lz4.writer_config(),
-            Err(TransportError::Config(_))
-        ));
+        std::assert_matches!(lz4.writer_config(), Err(TransportError::Config(_)));
         assert_eq!(config.write, FileWriteOptions::default());
 
         let numbered = FileTransportConfig {
@@ -2201,10 +2195,8 @@ mod tests {
             max_age_days: Some(3),
             ..numbered
         };
-        assert!(
-            matches!(aged.writer_config(), Err(TransportError::Config(e)) if e.contains("max_age_days 3")),
-            "numbered refuses an age limit at build"
-        );
+        std::assert_matches!(aged.writer_config(), Err(TransportError::Config(e)) if e.contains("max_age_days 3"),
+            "numbered refuses an age limit at build");
     }
 
     /// The sent file and the folders made for it are private by default, and

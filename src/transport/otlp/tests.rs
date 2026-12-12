@@ -942,11 +942,9 @@ async fn a_bad_setting_fails_the_build_and_a_closed_transport_refuses() {
     transport.close().await.unwrap();
     assert!(!transport.is_healthy());
     let closed = transport.send_batch(&block()).await;
-    assert!(
-        matches!(
-            closed,
-            crate::transport::SendResult::Fatal(crate::transport::TransportError::Closed)
-        ),
+    std::assert_matches!(
+        closed,
+        crate::transport::SendResult::Fatal(crate::transport::TransportError::Closed),
         "{closed:?}"
     );
 }
@@ -1166,10 +1164,10 @@ async fn metrics_go_through_the_transport_to_its_collector() {
         "{closed:?}"
     );
     exporter.shutdown().unwrap();
-    assert!(matches!(
+    std::assert_matches!(
         exporter.export(&collected).await,
         Err(opentelemetry_sdk::error::OTelSdkError::AlreadyShutdown)
-    ));
+    );
     assert_eq!(seen.lock().unwrap().metrics, Vec::new());
 }
 
@@ -1286,10 +1284,7 @@ async fn exports_go_through_a_connect_proxy() {
         })
         .unwrap();
         let result = transport.send_batch(&block()).await;
-        assert!(
-            matches!(result, SendResult::Ok),
-            "{protocol:?}: got {result:?}"
-        );
+        std::assert_matches!(result, SendResult::Ok, "{protocol:?}: got {result:?}");
         let exporter = super::OtlpMetricExporter::new(Arc::new(transport)).unwrap();
         let metrics = exporter.export(&collected_metrics()).await;
         assert!(metrics.is_ok(), "{protocol:?}: metrics {metrics:?}");

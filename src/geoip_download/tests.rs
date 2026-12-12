@@ -294,33 +294,33 @@ fn missing_credentials_name_the_config_field() {
     let dir = PathBuf::from("/var/lib/geoip");
 
     let err = plan(Kind::City, &config_in(&dir, GeoIpProvider::MaxMindGeoLite2)).unwrap_err();
-    assert!(matches!(
+    std::assert_matches!(
         err,
         GeoIpDownloadError::MissingCredential {
             provider: "MaxMindGeoLite2",
             field: "auto_download.maxmind_account_id",
         }
-    ));
+    );
 
     let mut config = config_in(&dir, GeoIpProvider::MaxMindGeoLite2);
     config.auto_download.maxmind_account_id = Some("account".into());
     let err = plan(Kind::Asn, &config).unwrap_err();
-    assert!(matches!(
+    std::assert_matches!(
         err,
         GeoIpDownloadError::MissingCredential {
             field: "auto_download.maxmind_license_key",
             ..
         }
-    ));
+    );
 
     let err = plan(Kind::City, &config_in(&dir, GeoIpProvider::IpInfoLite)).unwrap_err();
-    assert!(matches!(
+    std::assert_matches!(
         err,
         GeoIpDownloadError::MissingCredential {
             provider: "IpInfoLite",
             field: "auto_download.ipinfo_token",
         }
-    ));
+    );
 }
 
 // ---------------------------------------------------------------------------

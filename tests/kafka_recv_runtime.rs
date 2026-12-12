@@ -274,7 +274,7 @@ fn probe_beside_recv_loop(
 
     Answered {
         timer: fired.map(|(took, _)| took),
-        received_at_timer: fired.map_or(0, |(_, received)| received),
+        received_at_timer: fired.map_or_default(|(_, received)| received),
         served_tcp,
     }
 }

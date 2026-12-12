@@ -567,7 +567,7 @@ impl KafkaAdmin {
         let replication_factor = topic_meta
             .partitions()
             .first()
-            .map_or(0, |p| p.replicas().len() as i32);
+            .map_or_default(|p| p.replicas().len() as i32);
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let partition_count = topic_meta.partitions().len() as i32;
@@ -864,13 +864,7 @@ mod tests {
         // The rest of the request is unchanged.
         assert_eq!(requests[0].name, "events");
         assert_eq!(requests[0].num_partitions, 3);
-        assert!(matches!(
-            requests[0].replication,
-            TopicReplication::Fixed(2)
-        ));
-        assert!(matches!(
-            requests[1].replication,
-            TopicReplication::Fixed(1)
-        ));
+        std::assert_matches!(requests[0].replication, TopicReplication::Fixed(2));
+        std::assert_matches!(requests[1].replication, TopicReplication::Fixed(1));
     }
 }

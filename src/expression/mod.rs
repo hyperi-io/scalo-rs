@@ -53,7 +53,7 @@
 //! let mut data = HashMap::new();
 //! data.insert("amount".into(), json!(15000));
 //! let result = evaluate("amount > 10000", &data).unwrap();
-//! assert_eq!(result, true.into());
+//! assert_eq!(result, json!(true));
 //!
 //! // Boolean condition (missing fields -> false)
 //! assert!(!evaluate_condition(r#"severity == "critical""#, &HashMap::new()));

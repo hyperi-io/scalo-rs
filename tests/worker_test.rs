@@ -679,9 +679,9 @@ async fn test_fan_out_async_mixed_success_failure_preserves_order() {
 
     assert_eq!(results.len(), 20);
     // Verify ordering: indices that are multiples of 3 should be Err
-    assert!(matches!(results[0], Some(Err(_)))); // 0 % 3 == 0
-    assert!(matches!(results[3], Some(Err(_)))); // 3 % 3 == 0
-    assert!(matches!(results[6], Some(Err(_)))); // 6 % 3 == 0
+    std::assert_matches!(results[0], Some(Err(_))); // 0 % 3 == 0
+    std::assert_matches!(results[3], Some(Err(_))); // 3 % 3 == 0
+    std::assert_matches!(results[6], Some(Err(_))); // 6 % 3 == 0
     assert_eq!(*results[1].as_ref().unwrap().as_ref().unwrap(), 10);
     assert_eq!(*results[2].as_ref().unwrap().as_ref().unwrap(), 20);
     assert_eq!(*results[4].as_ref().unwrap().as_ref().unwrap(), 40);
@@ -708,12 +708,9 @@ async fn fan_out_with_policy_times_out_slow_items_preserving_order() {
         .await;
 
     assert_eq!(results.len(), 3);
-    assert!(matches!(results[0], FanOutResult::Ok(0)));
-    assert!(
-        matches!(results[1], FanOutResult::TimedOut),
-        "slow item times out"
-    );
-    assert!(matches!(results[2], FanOutResult::Ok(20)));
+    std::assert_matches!(results[0], FanOutResult::Ok(0));
+    std::assert_matches!(results[1], FanOutResult::TimedOut, "slow item times out");
+    std::assert_matches!(results[2], FanOutResult::Ok(20));
 }
 
 #[tokio::test]

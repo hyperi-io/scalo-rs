@@ -84,7 +84,7 @@ impl OtlpResource {
 /// attribute. The key is not sent.
 pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord {
     let mut log = LogRecord {
-        time_unix_nano: record.metadata.timestamp_ms.map_or(0, unix_nano),
+        time_unix_nano: record.metadata.timestamp_ms.map_or_default(unix_nano),
         observed_time_unix_nano: observed_unix_nano,
         body: Some(any_value(&record.payload)),
         ..LogRecord::default()
@@ -129,14 +129,14 @@ fn any_value(bytes: &[u8]) -> AnyValue {
 
 /// Milliseconds since the epoch as nanoseconds, 0 (unknown) before it.
 fn unix_nano(timestamp_ms: i64) -> u64 {
-    u64::try_from(timestamp_ms).map_or(0, |ms| ms.saturating_mul(1_000_000))
+    u64::try_from(timestamp_ms).map_or_default(|ms| ms.saturating_mul(1_000_000))
 }
 
 /// Nanoseconds since the epoch now, the observed time of every record sent.
 pub(super) fn now_unix_nano() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .map_or_default(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// The severity number for a level name, as the OpenTelemetry log data

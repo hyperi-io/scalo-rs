@@ -771,10 +771,10 @@ mod engine_tests {
 
         // Reject (default): any DLQ entries -> fail fast, not silent drop.
         let eng = default_engine();
-        assert!(matches!(
+        std::assert_matches!(
             eng.apply_workbatch_dlq_policy(batch_with(1)),
             Err(EngineError::FilterDlqUnrouted(1))
-        ));
+        );
         // Reject + no entries -> ok (batch passes through with no DLQ entries).
         let passed = eng
             .apply_workbatch_dlq_policy(WorkBatch::<TestTok>::from_records(vec![]))
@@ -1453,8 +1453,9 @@ mod engine_tests {
                 )
                 .await;
 
-            assert!(
-                matches!(result, Err(EngineError::Sink(_))),
+            std::assert_matches!(
+                result,
+                Err(EngineError::Sink(_)),
                 "sink error returns terminally without crashing: {result:?}"
             );
         }

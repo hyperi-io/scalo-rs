@@ -40,7 +40,7 @@
 //! assert_eq!(decoded.records, records);
 //! ```
 
-use std::fmt::Write as _;
+use std::fmt::{NumBuffer, Write as _};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -418,8 +418,11 @@ impl Lines {
         {
             return &frame[at..];
         }
-        let line = frame.strip_suffix(b"\n").unwrap_or(frame);
-        let from = line.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let line = frame.trim_suffix(b"\n");
+        let from = line
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or_default(|i| i + 1);
         &line[from..]
     }
 }
@@ -604,8 +607,9 @@ impl Framing for OctetCounting {
     }
 
     fn encode(&self, records: &[&[u8]], out: &mut Vec<u8>) -> usize {
+        let mut digits = NumBuffer::new();
         for record in records {
-            out.extend_from_slice(record.len().to_string().as_bytes());
+            out.extend_from_slice(record.len().format_into(&mut digits).as_bytes());
             out.push(b' ');
             out.extend_from_slice(record);
         }
@@ -1282,7 +1286,7 @@ fn without_whitespace(line: &[u8]) -> Range<usize> {
     let end = line
         .iter()
         .rposition(|b| !b.is_ascii_whitespace())
-        .map_or(0, |i| i + 1);
+        .map_or_default(|i| i + 1);
     let start = line[..end]
         .iter()
         .position(|b| !b.is_ascii_whitespace())
@@ -1320,7 +1324,7 @@ fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
 /// `bytes` without a leading UTF-8 byte-order mark, which JSON parsers refuse
 /// and Windows tools write.
 pub(crate) fn without_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+    bytes.trim_prefix(b"\xEF\xBB\xBF")
 }
 
 /// Where a unit's first value starts, past a byte-order mark and whitespace.
@@ -1980,10 +1984,7 @@ mod tests {
         assert_eq!(skipping.next_frame(), Ok(None));
         assert!(skipping.mid_frame(), "an oversize frame read past");
         skipping.push(b"ef");
-        assert!(matches!(
-            skipping.next_frame(),
-            Ok(Some(Frame::Oversize { .. }))
-        ));
+        std::assert_matches!(skipping.next_frame(), Ok(Some(Frame::Oversize { .. })));
         assert!(!skipping.mid_frame());
     }
 
@@ -2052,20 +2053,20 @@ mod tests {
             framing_type: name.to_string(),
             ..FramingConfig::default()
         };
-        assert!(matches!(
+        std::assert_matches!(
             named("framing_test_reversed").build(),
             Err(FramingError::Unknown { .. })
-        ));
+        );
         register_framing("framing_test_reversed", Arc::new(Reversed)).unwrap();
         let framing = named("framing_test_reversed").build().unwrap();
         let mut unit = Vec::new();
         assert_eq!(framing.encode(&[b"a", b"b"], &mut unit), 2);
         assert_eq!(unit, b"ba");
 
-        assert!(matches!(
+        std::assert_matches!(
             register_framing("ndjson", Arc::new(Reversed)),
             Err(RegistryError::Reserved { .. })
-        ));
+        );
         let unknown = named("nope").build().unwrap_err().to_string();
         assert!(
             unknown.contains("ndjson") && unknown.contains("framing_test_reversed"),

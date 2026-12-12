@@ -241,5 +241,5 @@ pub fn fnv(mut hash: u64, bytes: &[u8]) -> u64 {
 /// Threads in this process, from `/proc/self/task`.
 #[must_use]
 pub fn threads() -> usize {
-    std::fs::read_dir("/proc/self/task").map_or(0, Iterator::count)
+    std::fs::read_dir("/proc/self/task").map_or_default(Iterator::count)
 }

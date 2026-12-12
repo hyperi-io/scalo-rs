@@ -367,14 +367,14 @@ mod tests {
             collect_checked(stream, WASM_MEDIA_TYPE, max, expected)
         };
         assert_eq!(collect(7, digest).await.unwrap(), b"abcdefg");
-        assert!(matches!(
+        std::assert_matches!(
             collect(6, digest).await,
             Err(PullError::TooLarge { limit: 6, .. })
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             collect(7, [0; 32]).await,
             Err(PullError::DigestMismatch { .. })
-        ));
+        );
     }
 
     fn label(error: &PullError) -> &'static str {

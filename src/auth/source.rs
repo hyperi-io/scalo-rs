@@ -1200,7 +1200,7 @@ mod tests {
 
         let error = source.credential().await.expect_err("nothing ever answers");
 
-        assert!(matches!(error, AuthError::TimedOut { .. }), "{error}");
+        std::assert_matches!(error, AuthError::TimedOut { .. }, "{error}");
         assert!(error.is_transient());
         assert!(source.held().is_none());
     }

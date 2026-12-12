@@ -259,13 +259,15 @@ async fn a_refused_connect_holds_the_records() {
             let before = refused_total(&handle.render(), case.label());
             let got = send_through(case, &proxy).await;
 
-            assert!(
-                matches!(got.single, SendResult::Backpressured),
+            std::assert_matches!(
+                got.single,
+                SendResult::Backpressured,
                 "{name}: send is {:?}",
                 got.single
             );
-            assert!(
-                matches!(got.batch, SendResult::Backpressured),
+            std::assert_matches!(
+                got.batch,
+                SendResult::Backpressured,
                 "{name}: send_batch is {:?}",
                 got.batch
             );

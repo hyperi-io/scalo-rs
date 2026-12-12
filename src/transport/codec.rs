@@ -420,8 +420,9 @@ mod tests {
         let mut buf = vec![0x91u8; 70];
         buf.push(0xc0);
         let result = parse(&Bytes::from(buf), PayloadFormat::MsgPack);
-        assert!(
-            matches!(result, Err(CodecError::MsgPack(_))),
+        std::assert_matches!(
+            result,
+            Err(CodecError::MsgPack(_)),
             "deeply nested msgpack must be rejected by the depth bound, got {result:?}"
         );
     }
@@ -587,7 +588,7 @@ mod tests {
     #[test]
     fn malformed_json_errors() {
         let err = parse(&Bytes::from_static(b"{not valid json"), PayloadFormat::Json).unwrap_err();
-        assert!(matches!(err, CodecError::Json(_)), "got {err:?}");
+        std::assert_matches!(err, CodecError::Json(_), "got {err:?}");
         assert_ne!(err.to_string(), "");
     }
 
@@ -595,14 +596,14 @@ mod tests {
     fn empty_blob_auto_errors_as_json() {
         // detect() maps empty -> Json. Empty is not valid JSON.
         let err = parse(&Bytes::new(), PayloadFormat::Auto).unwrap_err();
-        assert!(matches!(err, CodecError::Json(_)), "got {err:?}");
+        std::assert_matches!(err, CodecError::Json(_), "got {err:?}");
     }
 
     #[test]
     fn malformed_msgpack_errors() {
         // 0x81 declares a fixmap with one entry but supplies no key/value.
         let err = parse(&Bytes::from_static(&[0x81]), PayloadFormat::MsgPack).unwrap_err();
-        assert!(matches!(err, CodecError::MsgPack(_)), "got {err:?}");
+        std::assert_matches!(err, CodecError::MsgPack(_), "got {err:?}");
         assert_ne!(err.to_string(), "");
     }
 
@@ -614,7 +615,7 @@ mod tests {
         buf.push(0xcb);
         buf.extend_from_slice(&[0x00, 0x01, 0x02]); // short
         let err = parse(&Bytes::from(buf), PayloadFormat::MsgPack).unwrap_err();
-        assert!(matches!(err, CodecError::MsgPack(_)), "got {err:?}");
+        std::assert_matches!(err, CodecError::MsgPack(_), "got {err:?}");
     }
 
     // ---- Serialise-out (round-trips through real bytes) --------------------
@@ -806,8 +807,9 @@ mod tests {
         buf.extend_from_slice(b"garbage");
         let err = parse(&Bytes::from(buf), PayloadFormat::Json)
             .expect_err("trailing non-whitespace garbage must be rejected");
-        assert!(
-            matches!(err, CodecError::Json(_)),
+        std::assert_matches!(
+            err,
+            CodecError::Json(_),
             "expected CodecError::Json for trailing garbage, got {err:?}"
         );
     }
@@ -833,8 +835,9 @@ mod tests {
         // bytes, so this MUST error with TrailingBytes.
         let err = parse(&sample_json(), PayloadFormat::MsgPack)
             .expect_err("JSON fed to MsgPack path must error after trailing-bytes hardening");
-        assert!(
-            matches!(err, CodecError::TrailingBytes(_)),
+        std::assert_matches!(
+            err,
+            CodecError::TrailingBytes(_),
             "expected TrailingBytes, got {err:?}"
         );
     }

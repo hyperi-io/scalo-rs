@@ -191,8 +191,9 @@ mod tests {
         .unwrap();
 
         let invalid = BatchProcessingConfig::from_cascade("batch_processing");
-        assert!(
-            matches!(invalid, Err(crate::config::ConfigError::ExtractError(_))),
+        std::assert_matches!(
+            invalid,
+            Err(crate::config::ConfigError::ExtractError(_)),
             "an unknown filter type must fail the load, got {invalid:?}"
         );
         let absent = BatchProcessingConfig::from_cascade("no_such_section").unwrap();
@@ -226,7 +227,7 @@ mod tests {
     #[test]
     fn parse_error_action_default_is_dlq() {
         let action = ParseErrorAction::default();
-        assert!(matches!(action, ParseErrorAction::Dlq));
+        std::assert_matches!(action, ParseErrorAction::Dlq);
     }
 
     #[test]
@@ -244,10 +245,7 @@ mod tests {
         };
         let json = serde_json::to_string(&filter).unwrap();
         let back: PreRouteFilterConfig = serde_json::from_str(&json).unwrap();
-        assert!(matches!(
-            back,
-            PreRouteFilterConfig::DropFieldMissing { .. }
-        ));
+        std::assert_matches!(back, PreRouteFilterConfig::DropFieldMissing { .. });
     }
 
     #[test]

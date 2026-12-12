@@ -108,7 +108,7 @@ mod tests {
         let provider = FileProvider::new();
         let result = provider.get("/nonexistent/path/secret.txt").await;
         assert!(result.is_err());
-        assert!(matches!(result, Err(SecretsError::NotFound(_))));
+        std::assert_matches!(result, Err(SecretsError::NotFound(_)));
     }
 
     #[tokio::test]

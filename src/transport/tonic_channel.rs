@@ -230,7 +230,7 @@ mod tests {
         )
         .await;
         let elapsed = started.elapsed();
-        assert!(matches!(result, Ok(Err(_))), "{result:?}");
+        std::assert_matches!(result, Ok(Err(_)), "{result:?}");
         assert!(
             elapsed < Duration::from_secs(1),
             "a 270 ms dial took {elapsed:?}"

@@ -150,7 +150,7 @@ impl CellResult {
             let routes = group.routes.len() as u64;
             expected += tally.count(Outcome::Sent) * routes
                 + tally.count(Outcome::DeadLettered) * routes.saturating_sub(1);
-            let per_batch = group.batches.first().map_or(0, |b| b.len()) as u64;
+            let per_batch = group.batches.first().map_or_default(|b| b.len()) as u64;
             offered_records += tally.offers * per_batch;
             results.push(GroupResult {
                 group: group.label.to_string(),

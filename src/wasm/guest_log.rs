@@ -92,8 +92,7 @@ impl Lines {
         }
         if self.logged < MAX_LINES_PER_SECOND {
             self.logged += 1;
-            let text =
-                String::from_utf8_lossy(self.pending.strip_suffix(b"\r").unwrap_or(&self.pending));
+            let text = String::from_utf8_lossy(self.pending.trim_suffix(b"\r"));
             out(Event::Line {
                 text: text.into_owned(),
                 truncated: self.truncated,

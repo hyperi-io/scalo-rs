@@ -215,10 +215,7 @@ fn a_stack_overflow_reports_its_trap_code() {
     });
     let mut instance = plugin.instance(()).unwrap();
     let got = run(&mut instance, 4, 0);
-    assert!(
-        matches!(got, Err(CallError::Trap(Trap::StackOverflow))),
-        "{got:?}"
-    );
+    std::assert_matches!(got, Err(CallError::Trap(Trap::StackOverflow)), "{got:?}");
     assert_eq!(
         run(&mut instance, 0, 1).ok(),
         Some(1),
@@ -270,10 +267,7 @@ fn traps_in_a_row_mark_the_plugin_unhealthy_and_a_success_resets_the_count() {
         assert!(run(&mut instance, 5, 0).is_err());
     }
     assert!(!plugin.is_healthy());
-    assert!(matches!(
-        run(&mut instance, 0, 1),
-        Err(CallError::Unhealthy(3))
-    ));
+    std::assert_matches!(run(&mut instance, 0, 1), Err(CallError::Unhealthy(3)));
     assert!(matches!(plugin.instance(()), Err(CallError::Unhealthy(3))));
 }
 
@@ -843,8 +837,9 @@ mod registry {
         assert_eq!(refused.err().map(|e| e.outcome()), Some("untrusted_signer"));
 
         let capped = pull_insecure_http(&reference, OciAuth::Anonymous, 16).await;
-        assert!(
-            matches!(capped, Err(PullError::TooLarge { .. })),
+        std::assert_matches!(
+            capped,
+            Err(PullError::TooLarge { .. }),
             "a layer over the cap is refused"
         );
     }
