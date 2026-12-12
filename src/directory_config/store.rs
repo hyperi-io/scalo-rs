@@ -588,7 +588,7 @@ async fn load_tables_recursive(
             .and_then(|m| m.modified().ok())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
 
-        match tokio::fs::read_to_string(&path).await {
+        match read_table(&path).await {
             Ok(contents) => match parse_table(&contents, &path) {
                 Ok(value) => {
                     new_cache.insert(table_name.clone(), value);
@@ -637,8 +637,29 @@ fn parse_table(contents: &str, path: &Path) -> DirectoryConfigResult<serde_json:
 
 /// Load a single YAML file (blocking, for write operations).
 fn load_yaml_file(path: &Path) -> DirectoryConfigResult<serde_json::Value> {
-    let contents = std::fs::read_to_string(path)?;
+    let contents = table_text(path, crate::capped_read::read(path, table_limit())?)?;
     parse_table(&contents, path)
+}
+
+/// [`load_yaml_file`]'s read on the async runtime.
+async fn read_table(path: &Path) -> std::io::Result<String> {
+    table_text(
+        path,
+        crate::capped_read::read_async(path, table_limit()).await?,
+    )
+}
+
+/// The largest table file read, the YAML data profile's limit.
+fn table_limit() -> usize {
+    crate::yaml::Profile::Data
+        .max_input_bytes()
+        .unwrap_or(usize::MAX)
+}
+
+/// A table file's text from a read capped at [`table_limit`].
+fn table_text(path: &Path, read: Option<Vec<u8>>) -> std::io::Result<String> {
+    let bytes = read.ok_or_else(|| crate::capped_read::too_large(path, table_limit()))?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Write YAML to file with advisory file lock.

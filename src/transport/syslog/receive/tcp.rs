@@ -8,7 +8,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
@@ -20,13 +19,10 @@ use tokio_util::sync::CancellationToken;
 use super::config::millis;
 use super::ip_filter::IpFilter;
 use super::{Inbox, LogEvery, SyslogListenConfig, SyslogReceiver};
+use crate::accept::{ConnectionCap, ConnectionSlot, pause_after_error};
 use crate::framing::{DecodeLimits, Frame, Framing, OctetCounting, StreamDecoder};
 use crate::tls::ServerTls;
 use crate::transport::core::Meter;
-
-/// The wait after an accept that failed on this side, such as out of file
-/// descriptors.
-const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
 /// The least time between two logged refusals on one listener.
 const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(5);
@@ -60,41 +56,24 @@ impl Connection {
 /// connection cap.
 pub(super) struct Gate {
     filter: Arc<IpFilter>,
-    open: Arc<AtomicUsize>,
-    /// 0 holds no limit.
-    max: usize,
+    cap: ConnectionCap,
 }
 
 impl Gate {
     pub(super) fn new(filter: Arc<IpFilter>, max: usize) -> Self {
         Self {
             filter,
-            open: Arc::default(),
-            max,
+            cap: ConnectionCap::new(max),
         }
     }
 
     /// A place for a connection from `peer`, held until it drops, or why
-    /// there is none. Only the listener's accept loop calls it, so a check
-    /// then an add cannot overshoot the cap.
-    pub(super) fn admit(&self, peer: SocketAddr) -> Result<Slot, Closed> {
+    /// there is none.
+    pub(super) fn admit(&self, peer: SocketAddr) -> Result<ConnectionSlot, Closed> {
         if !self.filter.admits(peer.ip()) {
             return Err(Closed::IpFilter);
         }
-        if self.max > 0 && self.open.load(Ordering::Acquire) >= self.max {
-            return Err(Closed::OverLimit);
-        }
-        self.open.fetch_add(1, Ordering::AcqRel);
-        Ok(Slot(Arc::clone(&self.open)))
-    }
-}
-
-/// One connection's place under its listener's cap, given back on drop.
-pub(super) struct Slot(Arc<AtomicUsize>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.cap.admit().ok_or(Closed::OverLimit)
     }
 }
 
@@ -154,7 +133,7 @@ pub(super) async fn accept(
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(e) => {
-                    pause_after_error(&e).await;
+                    pause_after_error("syslog", &e).await;
                     continue;
                 }
             },
@@ -228,21 +207,6 @@ async fn first_byte(
             false
         }
     }
-}
-
-/// A connection-level error is the client's and costs nothing. Anything
-/// else, such as out of file descriptors, backs off so the loop does not spin.
-async fn pause_after_error(e: &std::io::Error) {
-    if matches!(
-        e.kind(),
-        std::io::ErrorKind::ConnectionRefused
-            | std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
-    ) {
-        return;
-    }
-    tracing::error!(error = %e, "syslog: accept failed");
-    tokio::time::sleep(ACCEPT_RETRY).await;
 }
 
 /// Turn on keepalive for `stream`: probes start after `idle` with no traffic

@@ -181,9 +181,18 @@ pub mod metrics;
 #[cfg(any(
     feature = "metrics",
     all(feature = "http-server", feature = "tls"),
-    feature = "transport-grpc"
+    feature = "transport-grpc",
+    feature = "transport-syslog"
 ))]
 mod accept;
+
+#[cfg(any(
+    feature = "wasm",
+    feature = "yaml",
+    feature = "secrets",
+    feature = "directory-config"
+))]
+mod capped_read;
 
 #[cfg(any(
     all(feature = "worker-batch", feature = "transport"),
@@ -235,7 +244,12 @@ pub mod transport;
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 pub mod http_client;
 
-#[cfg(any(feature = "http", feature = "auth", feature = "transport-otlp"))]
+#[cfg(any(
+    feature = "http",
+    feature = "auth",
+    feature = "transport-otlp",
+    feature = "version-check"
+))]
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 pub mod response_body;
 

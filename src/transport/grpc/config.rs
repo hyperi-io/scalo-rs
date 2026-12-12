@@ -108,6 +108,12 @@ pub struct GrpcConfig {
     /// Default 64.
     pub max_requests_per_connection: usize,
 
+    /// Connections the receive server holds open at once. One past it is
+    /// closed as it is accepted and counted in
+    /// `transport_connections_closed_total{reason="over_limit"}`. `0` is no
+    /// limit. Default 10,000.
+    pub max_connections: usize,
+
     /// How often the server PINGs an idle connection, in milliseconds. `0`
     /// turns the PING off. Default 60 s.
     pub http2_keepalive_interval_ms: u64,
@@ -244,6 +250,7 @@ impl Default for GrpcConfig {
             max_queued_bytes: 64 * 1024 * 1024,
             max_concurrent_streams: 64,
             max_requests_per_connection: 64,
+            max_connections: 10_000,
             http2_keepalive_interval_ms: 60_000,
             http2_keepalive_timeout_ms: 20_000,
             request_timeout_ms: 0,

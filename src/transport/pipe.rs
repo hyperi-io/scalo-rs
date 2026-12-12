@@ -69,10 +69,20 @@ pub struct PipeTransportConfig {
     /// Outbound message filters (applied on send before transport dispatches).
     #[serde(default)]
     pub filters_out: Vec<super::filter::FilterRule>,
+
+    /// Longest line read into memory, not counting its newline. Default
+    /// 16 MiB. A longer line is read past without being held and returned as
+    /// a dead letter carrying its first `max_line_bytes`.
+    #[serde(default = "default_max_line_bytes")]
+    pub max_line_bytes: usize,
 }
 
 fn default_recv_timeout_ms() -> u64 {
     100
+}
+
+fn default_max_line_bytes() -> usize {
+    16 * 1024 * 1024
 }
 
 impl Default for PipeTransportConfig {
@@ -81,6 +91,7 @@ impl Default for PipeTransportConfig {
             recv_timeout_ms: default_recv_timeout_ms(),
             filters_in: Vec::new(),
             filters_out: Vec::new(),
+            max_line_bytes: default_max_line_bytes(),
         }
     }
 }
@@ -104,6 +115,8 @@ struct ReadState {
     decoder: StreamDecoder,
     /// Records read but not yet returned.
     pending: Vec<Message<PipeToken>>,
+    /// Heads of lines over `max_line_bytes`, not yet returned as dead letters.
+    too_long: Vec<super::filter::FilteredDlqEntry>,
 }
 
 /// Unix pipe transport (stdin/stdout).
@@ -206,8 +219,15 @@ impl PipeTransport {
         Self {
             stdin: tokio::sync::Mutex::new(ReadState {
                 reader: BufReader::new(input),
-                decoder: StreamDecoder::new(Arc::new(Lf), DecodeLimits::UNBOUNDED),
+                decoder: StreamDecoder::new(
+                    Arc::new(Lf),
+                    DecodeLimits {
+                        max_record_bytes: config.max_line_bytes,
+                        ..DecodeLimits::UNBOUNDED
+                    },
+                ),
                 pending: Vec::new(),
+                too_long: Vec::new(),
             }),
             stdout: tokio::sync::Mutex::new(output),
             sequence: AtomicU64::new(0),
@@ -321,6 +341,7 @@ impl TransportReceiver for PipeTransport {
             reader,
             decoder,
             pending,
+            too_long,
         } = &mut *stdin;
 
         for _ in pending.len()..max {
@@ -363,8 +384,25 @@ impl TransportReceiver for PipeTransport {
                 }
                 Err(e) => return Err(TransportError::Recv(format!("stdin read failed: {e}"))),
             };
-            let Frame::Record(payload_bytes) = frame else {
-                unreachable!("invariant: no line is oversize under unbounded limits");
+            let payload_bytes = match frame {
+                Frame::Record(payload) => payload,
+                Frame::Oversize { head, len } => {
+                    #[cfg(feature = "logger")]
+                    tracing::warn!(
+                        line_bytes = len,
+                        "Pipe transport: a line over max_line_bytes is returned as a dead letter"
+                    );
+                    too_long.push(super::filter::FilteredDlqEntry {
+                        reason: format!(
+                            "line of {len} bytes exceeds max_line_bytes; the first {} bytes \
+                             are kept",
+                            head.len()
+                        ),
+                        payload: head,
+                        key: None,
+                    });
+                    continue;
+                }
             };
 
             let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
@@ -383,6 +421,7 @@ impl TransportReceiver for PipeTransport {
         // A call with a smaller `max` than the dropped one leaves the rest queued.
         let rest = pending.split_off(pending.len().min(max));
         let messages = std::mem::replace(pending, rest);
+        let too_long = std::mem::take(too_long);
         drop(stdin);
 
         // Apply inbound filters via the shared partition helper. DLQ entries
@@ -394,7 +433,8 @@ impl TransportReceiver for PipeTransport {
             |m| m.token,
         );
         let messages = batch.messages;
-        let dlq_entries = batch.dlq_entries;
+        let mut dlq_entries = batch.dlq_entries;
+        dlq_entries.extend(too_long);
         let filtered_tokens = batch.filtered_tokens;
 
         #[cfg(feature = "logger")]
@@ -713,6 +753,24 @@ mod tests {
         let payloads: Vec<&[u8]> = batch.records.iter().map(|r| r.payload.as_ref()).collect();
         assert_eq!(payloads, [&b"a"[..], b"b", b" c ", b"last"]);
         std::assert_matches!(transport.recv(10).await, Err(TransportError::Closed));
+    }
+
+    /// A line past `max_line_bytes` is never held whole: its head comes back
+    /// as a dead letter and the lines around it still arrive.
+    #[tokio::test]
+    async fn a_line_over_max_line_bytes_is_a_dead_letter_of_its_head() {
+        let config = PipeTransportConfig {
+            recv_timeout_ms: 0,
+            max_line_bytes: 4,
+            ..PipeTransportConfig::default()
+        };
+        let input: &'static [u8] = b"ok\nthis line is too long\nfine\n";
+        let transport = PipeTransport::with_io(&config, input, tokio::io::sink()).unwrap();
+        let batch = transport.recv(10).await.unwrap();
+        let payloads: Vec<&[u8]> = batch.records.iter().map(|r| r.payload.as_ref()).collect();
+        assert_eq!(payloads, [&b"ok"[..], b"fine"]);
+        assert_eq!(batch.dlq_entries.len(), 1, "the long line is a dead letter");
+        assert_eq!(batch.dlq_entries[0].payload, b"this");
     }
 
     #[tokio::test]

@@ -14,6 +14,9 @@ use std::path::Path;
 use super::error::{SecretsError, SecretsResult};
 use super::types::{SecretMetadata, SecretValue};
 
+/// Largest secret file read, past which the read is refused.
+const MAX_SECRET_FILE_BYTES: usize = 1024 * 1024;
+
 /// Trait for secret providers.
 pub trait SecretProvider: Send + Sync {
     /// Get a secret by path/key.
@@ -67,12 +70,17 @@ impl FileProvider {
             )));
         }
 
-        let data = tokio::fs::read(path).await.map_err(|e| {
-            SecretsError::IoError(std::io::Error::new(
-                e.kind(),
-                format!("failed to read secret file {}: {e}", path.display()),
-            ))
-        })?;
+        let data = crate::capped_read::read_async(path, MAX_SECRET_FILE_BYTES)
+            .await
+            .and_then(|read| {
+                read.ok_or_else(|| crate::capped_read::too_large(path, MAX_SECRET_FILE_BYTES))
+            })
+            .map_err(|e| {
+                SecretsError::IoError(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to read secret file {}: {e}", path.display()),
+                ))
+            })?;
 
         let metadata = SecretMetadata {
             version: None,

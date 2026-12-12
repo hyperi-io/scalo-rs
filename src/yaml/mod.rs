@@ -90,7 +90,7 @@ pub enum Profile {
 
 impl Profile {
     /// Largest input this profile parses, `None` for no limit.
-    fn max_input_bytes(self) -> Option<usize> {
+    pub(crate) fn max_input_bytes(self) -> Option<usize> {
         match self {
             Self::Config => Some(CONFIG_MAX_INPUT_BYTES),
             Self::Data => Some(DATA_MAX_INPUT_BYTES),
@@ -293,7 +293,19 @@ pub(crate) fn read_capped(path: &Path, profile: Profile) -> Result<String, YamlE
         .map_err(|e| YamlError::io(&origin, e))?
         .len();
     check_size(usize::try_from(len).unwrap_or(usize::MAX), &origin, profile)?;
-    std::fs::read_to_string(path).map_err(|e| YamlError::io(&origin, e))
+    let Some(max) = profile.max_input_bytes() else {
+        return std::fs::read_to_string(path).map_err(|e| YamlError::io(&origin, e));
+    };
+    // The size above can be stale or zero (a FIFO), so the read stops at the limit too.
+    let bytes = crate::capped_read::read(path, max)
+        .map_err(|e| YamlError::io(&origin, e))?
+        .ok_or_else(|| YamlError::too_large(&origin, max.saturating_add(1), max))?;
+    String::from_utf8(bytes).map_err(|e| {
+        YamlError::io(
+            &origin,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+        )
+    })
 }
 
 /// Empty every line that holds only spaces or tabs, keeping the line breaks.
