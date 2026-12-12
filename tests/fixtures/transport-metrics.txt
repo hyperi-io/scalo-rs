@@ -21,6 +21,7 @@ counter transport_coalesced_blocks_total transport="grpc"
 counter transport_coalesced_calls_total transport="grpc"
 counter transport_coalesced_records_total transport="grpc"
 counter transport_coalesced_timeouts_total transport="grpc"
+counter transport_connections_closed_total transport="grpc" reason="over_limit"
 counter transport_connections_closed_total transport="syslog" reason=<self.as_str()>
 counter transport_consumer_rebuilds_total transport="kafka" protocol=<protocol.as_str()>
 counter transport_dropped_total transport="kafka" reason="header_key_not_utf8"

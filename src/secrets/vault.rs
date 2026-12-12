@@ -24,6 +24,9 @@ use super::types::{SecretMetadata, SecretValue};
 use crate::sensitive::SensitiveString;
 use crate::tls::ClientTlsConfig;
 
+/// Largest token or service account JWT file read.
+const MAX_TOKEN_FILE_BYTES: usize = 1024 * 1024;
+
 /// OpenBao/Vault connection configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenBaoConfig {
@@ -121,7 +124,8 @@ fn token_from_file() -> Option<String> {
         .filter(|p| !p.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".vault-token")))?;
-    let text = std::fs::read_to_string(&path).ok()?;
+    let bytes = crate::capped_read::read(&path, MAX_TOKEN_FILE_BYTES).ok()??;
+    let text = String::from_utf8(bytes).ok()?;
     let token = text.trim();
     if token.is_empty() {
         return None;
@@ -495,11 +499,21 @@ impl OpenBaoProvider {
         token_path: &str,
         mount: &str,
     ) -> SecretsResult<()> {
-        let jwt = tokio::fs::read_to_string(token_path).await.map_err(|e| {
-            SecretsError::AuthError(format!(
-                "failed to read K8s service account token from {token_path}: {e}"
-            ))
-        })?;
+        let path = std::path::Path::new(token_path);
+        let jwt = crate::capped_read::read_async(path, MAX_TOKEN_FILE_BYTES)
+            .await
+            .and_then(|read| {
+                read.ok_or_else(|| crate::capped_read::too_large(path, MAX_TOKEN_FILE_BYTES))
+            })
+            .and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })
+            .map_err(|e| {
+                SecretsError::AuthError(format!(
+                    "failed to read K8s service account token from {token_path}: {e}"
+                ))
+            })?;
 
         let auth_info = vaultrs::auth::kubernetes::login(client, mount, role, jwt.trim())
             .await

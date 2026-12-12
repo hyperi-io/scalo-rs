@@ -159,24 +159,8 @@ impl AwsProvider {
 
         // Get the secret string (most common) or binary
         let secret_data = if let Some(secret_string) = response.secret_string() {
-            // If a key is specified, parse as JSON and extract
             if let Some(key) = key {
-                let json: serde_json::Value = serde_json::from_str(secret_string).map_err(|e| {
-                    SecretsError::InvalidData(format!(
-                        "secret is not JSON, cannot extract key '{key}': {e}"
-                    ))
-                })?;
-
-                let value = json.get(key).ok_or_else(|| {
-                    SecretsError::NotFound(format!("key '{key}' not found in secret '{secret_id}'"))
-                })?;
-
-                match value {
-                    serde_json::Value::String(s) => s.as_bytes().to_vec(),
-                    _ => serde_json::to_vec(value).map_err(|e| {
-                        SecretsError::InvalidData(format!("failed to serialize value: {e}"))
-                    })?,
-                }
+                key_from_json(secret_id, secret_string, key)?
             } else {
                 secret_string.as_bytes().to_vec()
             }
@@ -255,12 +239,56 @@ impl SecretProvider for AwsProvider {
     }
 }
 
+/// The value at `key` in a JSON-object secret: a string's text, any other
+/// value as JSON.
+fn key_from_json(secret_id: &str, secret: &str, key: &str) -> SecretsResult<Vec<u8>> {
+    let json: serde_json::Value = serde_json::from_str(secret).map_err(|e| {
+        SecretsError::InvalidData(format!(
+            "secret '{secret_id}' is not JSON, cannot extract key '{key}': {e}"
+        ))
+    })?;
+    let Some(object) = json.as_object() else {
+        return Err(SecretsError::InvalidData(format!(
+            "secret '{secret_id}' is not a JSON object, cannot extract key '{key}'"
+        )));
+    };
+    let value = object.get(key).ok_or_else(|| {
+        SecretsError::NotFound(format!("key '{key}' not found in secret '{secret_id}'"))
+    })?;
+    match value {
+        serde_json::Value::String(s) => Ok(s.as_bytes().to_vec()),
+        _ => serde_json::to_vec(value)
+            .map_err(|e| SecretsError::InvalidData(format!("failed to serialize value: {e}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// An unset region is the SDK's job to resolve, so the default must not
     /// pin one.
+    #[test]
+    fn a_key_is_read_from_a_json_object_secret_only() {
+        let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        let cases: [(&str, &str, Result<&[u8], &str>); 7] = [
+            ("text", r#"{"k":"v"}"#, Ok(b"v")),
+            ("number", r#"{"k":42}"#, Ok(b"42")),
+            ("object", r#"{"k":{"a":1}}"#, Ok(br#"{"a":1}"#)),
+            ("absent", r#"{"j":"v"}"#, Err("not found")),
+            ("array", r#"["k"]"#, Err("not a JSON object")),
+            ("string", r#""k""#, Err("not a JSON object")),
+            ("deep", &deep, Err("is not JSON")),
+        ];
+        for (name, secret, want) in cases {
+            match (key_from_json("s", secret, "k"), want) {
+                (Ok(got), Ok(want)) => assert_eq!(got, want, "{name}"),
+                (Err(e), Err(want)) => assert!(e.to_string().contains(want), "{name}: {e}"),
+                (got, want) => panic!("{name}: {got:?}, wanted {want:?}"),
+            }
+        }
+    }
+
     #[test]
     fn test_aws_config_default() {
         let config = AwsConfig::default();

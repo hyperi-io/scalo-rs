@@ -523,6 +523,9 @@ fn announcement(config: &VersionCheckConfig) -> String {
     )
 }
 
+/// Largest version check answer read. A real one is a few hundred bytes.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Perform the HTTP version check.
 async fn do_version_check(
     config: &VersionCheckConfig,
@@ -573,9 +576,10 @@ async fn do_version_check(
         return Err(VersionCheckError::Http(format!("HTTP {}", resp.status())));
     }
 
-    resp.json::<VersionCheckResponse>()
+    let body = crate::response_body::read_capped(resp, MAX_RESPONSE_BYTES)
         .await
-        .map_err(|e| VersionCheckError::Parse(e.to_string()))
+        .map_err(|e| VersionCheckError::Http(e.to_string()))?;
+    serde_json::from_slice(&body).map_err(|e| VersionCheckError::Parse(e.to_string()))
 }
 
 /// Log the version check response at the appropriate level.

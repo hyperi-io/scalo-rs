@@ -41,6 +41,9 @@ use super::crypto;
 use super::error::{SecretsError, SecretsResult};
 use super::types::{CacheConfig, CacheEntry, SecretValue};
 
+/// Largest cache file loaded, past which it is ignored like a corrupt one.
+const MAX_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Secret cache with memory and disk tiers.
 ///
 /// The methods here read and write the disk tier synchronously.
@@ -300,7 +303,7 @@ impl DiskTier {
             return None;
         }
 
-        let raw = std::fs::read(&cache_file).ok()?;
+        let raw = crate::capped_read::read(&cache_file, MAX_CACHE_FILE_BYTES).ok()??;
 
         // Pick the load path based on (a) whether the file looks like
         // an encrypted envelope, and (b) whether an encryption key is

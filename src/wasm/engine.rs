@@ -9,7 +9,6 @@
 //! The process-wide engine and the plugin loader.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -623,17 +622,12 @@ fn read_capped(path: &Path, limit: usize) -> Result<Vec<u8>, LoadError> {
         path: path.to_path_buf(),
         source,
     };
-    let file = std::fs::File::open(path).map_err(read_error)?;
-    let mut bytes = Vec::new();
-    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    file.take(cap).read_to_end(&mut bytes).map_err(read_error)?;
-    if bytes.len() > limit {
-        return Err(LoadError::TooLarge {
+    crate::capped_read::read(path, limit)
+        .map_err(read_error)?
+        .ok_or_else(|| LoadError::TooLarge {
             name: plugin_name(path),
             limit,
-        });
-    }
-    Ok(bytes)
+        })
 }
 
 /// The file beside `path` with `suffix` added, or `None` when there is none.

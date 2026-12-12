@@ -66,9 +66,9 @@ pub mod batch;
 mod coalesce;
 pub mod config;
 pub(crate) use super::pending;
+mod incoming;
 pub mod proto;
 pub(crate) mod queue_bytes;
-mod tls_incoming;
 pub mod token;
 
 pub use super::hold::{HoldLadder, HoldLadderError, Rung, hold_budget};
@@ -328,13 +328,6 @@ async fn load_listen_tls(config: &GrpcConfig) -> TransportResult<Option<crate::t
         .await
         .map(Some)
         .map_err(|e| TransportError::Config(format!("gRPC listen_tls: {e}")))
-}
-
-/// The connections the receive server accepts, each with TCP_NODELAY on as the
-/// client sets it, so a small HTTP/2 frame is not held back waiting for a
-/// delayed ACK.
-fn accepting(listener: tokio::net::TcpListener) -> tonic::transport::server::TcpIncoming {
-    tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true))
 }
 
 /// gRPC transport for inter-service communication.
@@ -944,15 +937,8 @@ impl GrpcTransport {
             let shutdown = async move {
                 sd_rx.await.ok();
             };
-            let handle = match listen_tls {
-                Some(tls) => tokio::spawn(router.serve_with_incoming_shutdown(
-                    tls_incoming::TlsIncoming::new(listener, tls),
-                    shutdown,
-                )),
-                None => {
-                    tokio::spawn(router.serve_with_incoming_shutdown(accepting(listener), shutdown))
-                }
-            };
+            let incoming = incoming::Incoming::new(listener, listen_tls, config.max_connections);
+            let handle = tokio::spawn(router.serve_with_incoming_shutdown(incoming, shutdown));
 
             receiver = Some(tokio::sync::Mutex::new(rx));
             shutdown_tx = Some(sd_tx);
@@ -2194,29 +2180,6 @@ pub(crate) mod test_peers {
 mod tests {
     use super::*;
     use crate::compression::{Codec, Compression};
-
-    #[tokio::test]
-    async fn the_receive_server_sets_tcp_nodelay_on_an_accepted_connection() {
-        use tokio_stream::StreamExt as _;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind a loopback port");
-        let addr = listener.local_addr().expect("the bound address");
-        let mut incoming = accepting(listener);
-        let _client = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("connect to the listener");
-        let accepted = incoming
-            .next()
-            .await
-            .expect("a connection is accepted")
-            .expect("the accept succeeds");
-        assert!(
-            accepted.nodelay().expect("read TCP_NODELAY"),
-            "Nagle is on for an accepted connection"
-        );
-    }
 
     #[test]
     fn grpc_token_display() {
