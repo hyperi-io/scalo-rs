@@ -166,6 +166,6 @@ routing:
             "rules",
             CompileOptions::default(),
         );
-        assert!(matches!(result, Err(RulesError::Load { .. })));
+        std::assert_matches!(result.err(), Some(RulesError::Load { .. }));
     }
 }

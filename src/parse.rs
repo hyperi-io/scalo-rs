@@ -356,10 +356,10 @@ mod tests {
         assert_eq!(parser.name(), "syslog_nopri");
         // A factory-only format registers too, and wants settings.
         #[cfg(feature = "grippo-format-dissect")]
-        assert!(matches!(
-            PARSERS.resolve("dissect", None),
-            Err(ResolveError::Settings { .. })
-        ));
+        std::assert_matches!(
+            PARSERS.resolve("dissect", None).err(),
+            Some(ResolveError::Settings { .. })
+        );
         assert!(
             register_stock().is_err(),
             "a second call finds them registered"

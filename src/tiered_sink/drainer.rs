@@ -1274,9 +1274,9 @@ mod tests {
         };
         let unknown = [&tagged(0x0F, false, 1, counted, b"x")[..], b"x"].concat();
         let mut scratch = Vec::new();
-        assert!(matches!(
+        std::assert_matches!(
             decode_entry(&unknown, &mut decoders, &mut scratch, PREVIOUS_DECODE_CAP),
             Err(Unreadable::Codec(_))
-        ));
+        );
     }
 }
