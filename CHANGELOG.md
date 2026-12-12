@@ -3,6 +3,28 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.80](https://github.com/hyperi-io/scalo-rs/compare/v2.14.79...v2.14.80) (2026-12-12)
+
+### Bug Fixes
+
+* **bench:** count DLQ and spill codec instructions ([f289cdb](https://github.com/hyperi-io/scalo-rs/commit/f289cdb6082df10d4623b91cb25ae3cd8b367d45))
+* **bench:** count transport instructions with Gungraun ([fac22a5](https://github.com/hyperi-io/scalo-rs/commit/fac22a50d292167b0b44e1372a6ac8c53a3f7e02))
+* **ci:** forward the optimisation dispatch inputs ([fcfcc31](https://github.com/hyperi-io/scalo-rs/commit/fcfcc31b1b4d62192b59595f0032d02ee26103b0))
+* **concurrency:** test empty flush with paused time ([8006c74](https://github.com/hyperi-io/scalo-rs/commit/8006c74577016cb6c5bf41d77efecf5f3c619f0a))
+* **config:** warn on a single-underscore env name for a config section ([0195f05](https://github.com/hyperi-io/scalo-rs/commit/0195f0531808739dfa674ea4f08ceb0ebe1a24ff))
+* **config:** watch extra files and directories for a reload ([8026d97](https://github.com/hyperi-io/scalo-rs/commit/8026d9741597dab369977daa82908b4d49a17d2d))
+* **deps:** commit Cargo.lock and refresh it weekly ([d6feb72](https://github.com/hyperi-io/scalo-rs/commit/d6feb72d52a41eaace41df0438f93f766719ced0))
+* **deps:** raise the grippo floor to 0.4.5 ([2878cc2](https://github.com/hyperi-io/scalo-rs/commit/2878cc2e1c2c471f55b8159be8cf00bd6c135213))
+* **dlq:** screen entries before a DLQ write ([541e78d](https://github.com/hyperi-io/scalo-rs/commit/541e78d0b64bc787eaeda0b38a8494c2d2b79fa4))
+* **http:** make capped body reads public ([7202fad](https://github.com/hyperi-io/scalo-rs/commit/7202fad411fdd4356a971f8730dbfdf981fcd178))
+* **metrics:** re-export metrics types and macros ([f1e0965](https://github.com/hyperi-io/scalo-rs/commit/f1e0965a5a358283a5151657d1c9df3e22369866))
+* **secrets:** check a credential reference without resolving it ([ffe1590](https://github.com/hyperi-io/scalo-rs/commit/ffe1590dfffcb0f5032ae8f7bbad603a6cba513d))
+* **worker:** read pre-route fields with grippo's Json record ([d1ff530](https://github.com/hyperi-io/scalo-rs/commit/d1ff53058c110ffa7a081b583179fb5c44b3e62d))
+
+### Performance Improvements
+
+* **dlq:** borrow JSON text when writing entries ([f379e16](https://github.com/hyperi-io/scalo-rs/commit/f379e16287e940ad4fbc40dd9b96ae3cad09f115))
+
 ## [2.14.79](https://github.com/hyperi-io/scalo-rs/compare/v2.14.78...v2.14.79) (2026-12-10)
 
 ### Bug Fixes
