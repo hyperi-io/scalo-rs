@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use super::source::UnifiedPressure;
 
-/// Default [`ByteBudgetConfig::ema_alpha`], a field with no effect on the budget.
+/// Default [`ByteBudgetConfig::ema_alpha`], the smoothing of saturation's byte term.
 const DEFAULT_EMA_ALPHA: f64 = 0.3;
 
 /// Default [`ByteBudgetConfig::target_rho`], a field with no effect on the budget.
@@ -72,8 +72,10 @@ pub struct ByteBudgetConfig {
     /// Multiplicative-decrease factor in `(0, 1)`, applied per block folded in
     /// while the pressure latch holds. Default `0.5`.
     pub md_factor: f64,
-    /// Has no effect on the budget, which reads no timing signal. Accepted so
-    /// a config that sets it still builds. Default `0.3`.
+    /// Smoothing factor in `(0, 1]` for the byte term of
+    /// [`saturation`](ByteBudgetController::saturation): each receive moves it
+    /// this fraction of the way to that receive's byte fill. `1` is no
+    /// smoothing. It has no effect on the budget. Default `0.3`.
     pub ema_alpha: f64,
     /// Poll-safety cap on record count, independent of the byte budget.
     /// A tiny-record flood cannot blow the count even within budget.
@@ -109,11 +111,15 @@ impl ByteBudgetConfig {
     }
 
     /// Sanitise the config so the budget cannot misbehave: force `md_factor`
-    /// into `(0, 1)`, and ensure `record_cap >= 1`, `max_bytes >= min_bytes`,
-    /// and `start_bytes` inside `[min, max]`.
+    /// into `(0, 1)` and `ema_alpha` into `(0, 1]`, and keep
+    /// `record_cap >= 1`, `max_bytes >= min_bytes`, and `start_bytes` inside
+    /// `[min, max]`.
     fn sanitised(mut self) -> Self {
         if !self.md_factor.is_finite() || self.md_factor <= 0.0 || self.md_factor >= 1.0 {
             self.md_factor = 0.5;
+        }
+        if !self.ema_alpha.is_finite() || self.ema_alpha <= 0.0 || self.ema_alpha > 1.0 {
+            self.ema_alpha = DEFAULT_EMA_ALPHA;
         }
         self.record_cap = self.record_cap.max(1);
         let min = self.min_bytes();
@@ -131,6 +137,14 @@ fn publish_budget(bytes: u64) {
     let _ = bytes;
 }
 
+/// Write the saturation to `self_regulation_receive_saturation`, on every receive.
+fn publish_saturation(saturation: f64) {
+    #[cfg(feature = "metrics")]
+    ::metrics::gauge!("self_regulation_receive_saturation").set(saturation);
+    #[cfg(not(feature = "metrics"))]
+    let _ = saturation;
+}
+
 /// Byte-budget lever: shrinks while the memory pressure latch holds, grows
 /// otherwise.
 ///
@@ -144,6 +158,10 @@ pub struct ByteBudgetController {
     budget: AtomicU64,
     /// The latch's expired-hold count when a block last brought records in.
     windows_served: AtomicU64,
+    /// Saturation's smoothed byte term as `f64` bits, NaN before the first receive.
+    byte_fill: AtomicU64,
+    /// The latest [`saturation`](Self::saturation) as `f64` bits.
+    saturation: AtomicU64,
 }
 
 impl ByteBudgetController {
@@ -158,6 +176,8 @@ impl ByteBudgetController {
         Self {
             budget: AtomicU64::new(cfg.start_bytes),
             windows_served: AtomicU64::new(pressure.expired_holds()),
+            byte_fill: AtomicU64::new(f64::NAN.to_bits()),
+            saturation: AtomicU64::new(0.0_f64.to_bits()),
             cfg,
             pressure,
         }
@@ -235,6 +255,44 @@ impl ByteBudgetController {
     #[must_use]
     pub fn record_cap(&self) -> usize {
         self.cfg.record_cap
+    }
+
+    /// How full the latest governed receive came back, in `[0, 1]`: the larger
+    /// of its record fill and its smoothed byte fill, each measured against the
+    /// limits that bounded that receive. `0` before the first receive.
+    ///
+    /// The byte term is an EMA (`ema_alpha`), so byte-bound receives whose
+    /// sizes vary around the budget read a steady value. The record term is not
+    /// smoothed.
+    #[must_use]
+    pub fn saturation(&self) -> f64 {
+        f64::from_bits(self.saturation.load(Ordering::Relaxed))
+    }
+
+    /// Fold one receive into [`saturation`](Self::saturation): the `records`
+    /// and `bytes` it returned, against the `max_records` and `max_bytes` it
+    /// was called with. The batch engine calls it on every governed receive.
+    /// An app that runs its receive loop outside the engine calls it after
+    /// each receive.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "counts and budgets are far below 2^52, so the casts are exact"
+    )]
+    pub fn note_receive(&self, records: usize, bytes: u64, max_records: usize, max_bytes: u64) {
+        let by_records = records as f64 / max_records.max(1) as f64;
+        // A receive keeps the record that crosses the budget, so bytes can pass it.
+        let by_bytes = (bytes as f64 / max_bytes.max(1) as f64).min(1.0);
+        let prev = f64::from_bits(self.byte_fill.load(Ordering::Relaxed));
+        let byte_fill = if prev.is_nan() {
+            by_bytes
+        } else {
+            self.cfg.ema_alpha.mul_add(by_bytes - prev, prev)
+        };
+        self.byte_fill.store(byte_fill.to_bits(), Ordering::Relaxed);
+        let saturation = by_records.max(byte_fill).min(1.0);
+        self.saturation
+            .store(saturation.to_bits(), Ordering::Relaxed);
+        publish_saturation(saturation);
     }
 
     /// The shared pressure governor this controller drives off, so a caller
@@ -609,5 +667,102 @@ mod tests {
         let (ctl, _p) = controller(bad, &src);
         assert_eq!(ctl.byte_budget(), 1_000, "start clamped up to min_bytes");
         assert!(ctl.record_cap() >= 1);
+    }
+
+    fn near(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() < 1e-9
+    }
+
+    /// Each receive is measured against the limits it was called with, and
+    /// reads the larger of its record and byte fill. `ema_alpha` 1 leaves the
+    /// byte term unsmoothed, so every row stands alone.
+    #[test]
+    fn saturation_measures_each_receive_against_its_own_limits() {
+        let src = Arc::new(MockSource::new(0.0));
+        let (ctl, _p) = controller(test_cfg(), &src);
+        assert!(near(ctl.saturation(), 0.0), "before the first receive");
+
+        // (records, bytes, max_records, max_bytes, saturation)
+        let cases: [(usize, u64, usize, u64, f64); 8] = [
+            (100, 0, 100, 10_000, 1.0),
+            (50, 0, 100, 10_000, 0.5),
+            (1, 10_000, 100, 10_000, 1.0),
+            (1, 5_000, 100, 10_000, 0.5),
+            // The record that crosses the budget is kept, so bytes pass it.
+            (2, 20_000, 100, 10_000, 1.0),
+            (0, 0, 100, 10_000, 0.0),
+            // A budget that grew after the receive doesn't change its reading.
+            (1, 5_000, 100, 20_000, 0.25),
+            // Zero limits read as 1, never a division by zero.
+            (0, 0, 0, 0, 0.0),
+        ];
+        for (records, bytes, max_records, max_bytes, want) in cases {
+            ctl.note_receive(records, bytes, max_records, max_bytes);
+            assert!(
+                near(ctl.saturation(), want),
+                "{records} records, {bytes} B against {max_records}, {max_bytes} B: \
+                 got {}, want {want}",
+                ctl.saturation()
+            );
+        }
+    }
+
+    /// Byte-bound receives alternating between a full and a 40% fill read a
+    /// steady value: the default `ema_alpha` cuts a 0.6 swing to about 0.11.
+    /// An out-of-range `ema_alpha` falls back to that default.
+    #[test]
+    fn saturation_damps_a_flapping_byte_fill() {
+        let src = Arc::new(MockSource::new(0.0));
+        let cfg = ByteBudgetConfig {
+            ema_alpha: f64::NAN,
+            ..test_cfg()
+        };
+        let (ctl, _p) = controller(cfg, &src);
+
+        ctl.note_receive(1, 10_000, 100, 10_000);
+        assert!(
+            near(ctl.saturation(), 1.0),
+            "the first receive seeds the EMA"
+        );
+
+        let mut readings = Vec::new();
+        for i in 0..60 {
+            let bytes = if i % 2 == 0 { 4_000 } else { 10_000 };
+            ctl.note_receive(1, bytes, 100, 10_000);
+            readings.push(ctl.saturation());
+        }
+        let settled = &readings[40..];
+        let low = settled.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = settled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(high - low < 0.12, "settled swing {low}..{high}");
+        assert!(
+            (0.6..0.8).contains(&low),
+            "settles near the mean fill, got {low}"
+        );
+
+        // A record-bound receive is not smoothed: it reads full at once.
+        ctl.note_receive(100, 0, 100, 10_000);
+        assert!(near(ctl.saturation(), 1.0));
+    }
+
+    /// The gauge holds the value `saturation()` returns.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn the_saturation_gauge_follows_every_receive() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let gauge = || {
+            handle.render().lines().find_map(|line| {
+                line.strip_prefix("self_regulation_receive_saturation ")?
+                    .parse::<f64>()
+                    .ok()
+            })
+        };
+
+        let src = Arc::new(MockSource::new(0.0));
+        let (ctl, _p) = controller(test_cfg(), &src);
+        ctl.note_receive(25, 0, 100, 10_000);
+        assert_eq!(gauge(), Some(0.25));
     }
 }

@@ -885,6 +885,12 @@ impl BatchEngine {
                         continue;
                     };
                     let block_bytes = work_batch.total_payload_bytes() as u64;
+                    budget.note_receive(
+                        work_batch.records.len(),
+                        block_bytes,
+                        recv_limits.max_records,
+                        recv_limits.max_bytes,
+                    );
                     let Some(batch) = self.ingest_workbatch(work_batch)? else {
                         // An empty block still counts, so a quiet source grows the
                         // budget back once memory pressure clears.
