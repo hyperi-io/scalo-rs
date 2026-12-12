@@ -96,6 +96,8 @@ pub struct GrpcConfig {
     /// Records and headers one `RouteBatch` may hold, a header counting as
     /// one. The receiver refuses a message past it with `ResourceExhausted`
     /// before decoding it, and the sender splits a block to stay within it.
+    /// A Vector push counts its events, log fields, map entries, list items
+    /// and metric tags against it the same way.
     /// Every gRPC receiver in a process decodes with the lowest set. `0` is
     /// no limit. Default 1,000,000, about 100 MiB decoded.
     pub max_batch_records: usize,

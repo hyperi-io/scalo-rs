@@ -462,6 +462,8 @@ windows = { version = ">=0.101.0, <0.102", features = ["Win32_Foundation", "Win3
 [build-dependencies]
 tonic-prost-build = { version = ">=0.14.9, <0.15", optional = true }
 prost-build = { version = ">=0.14.6, <0.15", optional = true }
+# Reads the message descriptors build.rs turns into the gRPC decode entry table.
+prost-types = { version = ">=0.14.6, <0.15", optional = true }
 
 [dev-dependencies]
 # `testing` carries InMemoryMetricExporter, which proves what the OTel recorder exports.

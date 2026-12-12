@@ -1,32 +1,41 @@
 // Project:   scalo
 // File:      src/transport/grpc/bounded.rs
-// Purpose:   The native gRPC service's codec: prost, behind an entry count
+// Purpose:   The gRPC services' codec: prost, behind an entry count
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The codec the native gRPC service decodes with.
+//! The codec the native and Vector-compat gRPC services decode with.
 //!
 //! prost builds a struct of about 100 bytes for a record that takes 2 bytes on
 //! the wire, so a 16 MiB `Batch` of empty records decodes to about 800 MiB.
 //! This codec walks the wire format first and refuses a message holding more
-//! records and headers than `max_batch_records`, before prost allocates.
+//! repeated entries than `max_batch_records`, before prost allocates. An entry
+//! is an element prost puts in a `Vec` or map: a record, a header, a metadata
+//! entry, a Vector event, a log field, a list item or a metric tag.
 
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Buf;
-use prost::Message;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+use prost::{Message, Name};
 use tonic::Status;
 use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
 use tonic_prost::{ProstDecoder, ProstEncoder};
 
-use super::proto;
+/// The fields of every message the services carry, written by build.rs from
+/// the proto descriptors.
+mod schema {
+    include!(concat!(env!("OUT_DIR"), "/wire_schema.rs"));
+}
 
 /// The `max_batch_records` default.
 pub(crate) const DEFAULT_MAX_BATCH_RECORDS: usize = 1_000_000;
+
+/// prost's nesting limit below the root, past which it refuses a message anyway.
+const MAX_DEPTH: u32 = 100;
 
 /// The cap every receiver in the process decodes with: the lowest any has
 /// set, 0 until one starts.
@@ -53,49 +62,38 @@ fn max_entries() -> usize {
     }
 }
 
-/// The structs prost builds for a message beyond the message itself, counted
-/// from its wire bytes. `None` when the bytes don't parse.
-pub(crate) trait Entries {
-    fn entries(_wire: &[u8]) -> Option<usize> {
-        Some(0)
-    }
-}
-
-impl Entries for proto::Batch {
-    /// Each record, and each header in it.
-    fn entries(wire: &[u8]) -> Option<usize> {
-        count(wire, 1, |record| count(record, 3, |_| Some(0)))
-    }
-}
-
-impl Entries for proto::PushRequest {
-    /// Each metadata entry.
-    fn entries(wire: &[u8]) -> Option<usize> {
-        count(wire, 3, |_| Some(0))
-    }
-}
-
-impl Entries for proto::PushResponse {}
-impl Entries for proto::BatchAck {}
-impl Entries for proto::HealthCheckRequest {}
-impl Entries for proto::HealthCheckResponse {}
-
-/// The length-delimited `field`s in a message's `wire` bytes, each with the
-/// entries `inner` counts in its bytes.
-fn count(mut wire: &[u8], field: u32, inner: impl Fn(&[u8]) -> Option<usize>) -> Option<usize> {
-    let mut entries = 0usize;
+/// The repeated entries in the `wire` bytes of `schema::MESSAGES[message]`,
+/// nested messages included. `None` when the bytes don't parse or nest more
+/// than `depth` levels below it.
+fn entries(message: usize, mut wire: &[u8], depth: u32) -> Option<usize> {
+    let fields = schema::MESSAGES.get(message)?;
+    let mut total = 0usize;
     while wire.has_remaining() {
         let (tag, wire_type) = decode_key(&mut wire).ok()?;
-        if tag == field && wire_type == WireType::LengthDelimited {
-            let len = usize::try_from(decode_varint(&mut wire).ok()?).ok()?;
-            let body = wire.get(..len)?;
-            wire.advance(len);
-            entries = entries.checked_add(1)?.checked_add(inner(body)?)?;
-        } else {
+        let field = fields
+            .binary_search_by_key(&tag, |&(number, _, _)| number)
+            .ok()
+            .and_then(|at| fields.get(at))
+            .filter(|_| wire_type == WireType::LengthDelimited);
+        let Some(&(_, counted, nested)) = field else {
             skip_field(wire_type, tag, &mut wire, DecodeContext::default()).ok()?;
+            continue;
+        };
+        let len = usize::try_from(decode_varint(&mut wire).ok()?).ok()?;
+        let body = wire.get(..len)?;
+        wire.advance(len);
+        total = total.checked_add(usize::from(counted))?;
+        if let Some(nested) = nested {
+            total = total.checked_add(entries(nested, body, depth.checked_sub(1)?)?)?;
         }
     }
-    Some(entries)
+    Some(total)
+}
+
+/// The repeated entries in `wire`, a message of type `M`.
+#[cfg(test)]
+pub(crate) fn entries_of<M: Name>(wire: &[u8]) -> Option<usize> {
+    entries(schema::message_index(M::PACKAGE, M::NAME)?, wire, MAX_DEPTH)
 }
 
 /// prost's codec, decoding through [`BoundedDecoder`].
@@ -111,7 +109,7 @@ impl<T, U> Default for BoundedCodec<T, U> {
 impl<T, U> Codec for BoundedCodec<T, U>
 where
     T: Message + Send + 'static,
-    U: Message + Default + Entries + Send + 'static,
+    U: Message + Default + Name + Send + 'static,
 {
     type Encode = T;
     type Decode = U;
@@ -123,44 +121,48 @@ where
     }
 
     fn decoder(&mut self) -> BoundedDecoder<U> {
-        BoundedDecoder(ProstDecoder::default())
+        BoundedDecoder {
+            prost: ProstDecoder::default(),
+            message: schema::message_index(U::PACKAGE, U::NAME),
+        }
     }
 }
 
 /// prost's decoder, run once a message's entries are counted within the cap.
 #[derive(Debug, Clone)]
-pub(crate) struct BoundedDecoder<U>(ProstDecoder<U>);
+pub(crate) struct BoundedDecoder<U> {
+    prost: ProstDecoder<U>,
+    /// `U` in `schema::MESSAGES`, which holds every message the services carry.
+    message: Option<usize>,
+}
 
-impl<U: Message + Default + Entries> Decoder for BoundedDecoder<U> {
+impl<U: Message + Default> Decoder for BoundedDecoder<U> {
     type Item = U;
     type Error = Status;
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<U>, Status> {
-        refuse_over(U::entries, buf.chunk(), buf.remaining(), max_entries())?;
-        self.0.decode(buf)
+        if let Some(message) = self.message {
+            refuse_over(message, buf.chunk(), buf.remaining(), max_entries())?;
+        }
+        self.prost.decode(buf)
     }
 
     fn buffer_settings(&self) -> BufferSettings {
-        self.0.buffer_settings()
+        self.prost.buffer_settings()
     }
 }
 
 /// `ResourceExhausted` for a message of more than `max` entries, `Internal`
 /// (prost's code) for one that doesn't parse. `chunk` is the whole message,
 /// as tonic decodes from one contiguous buffer.
-fn refuse_over(
-    entries: fn(&[u8]) -> Option<usize>,
-    chunk: &[u8],
-    len: usize,
-    max: usize,
-) -> Result<(), Status> {
+fn refuse_over(message: usize, chunk: &[u8], len: usize, max: usize) -> Result<(), Status> {
     if chunk.len() < len {
         return Err(Status::internal("gRPC message split across buffers"));
     }
-    match entries(chunk) {
+    match entries(message, chunk, MAX_DEPTH) {
         None => Err(Status::internal("failed to decode gRPC message")),
         Some(n) if n > max => Err(Status::resource_exhausted(format!(
-            "gRPC message holds {n} records and headers, over max_batch_records ({max})"
+            "gRPC message holds {n} repeated entries, over max_batch_records ({max})"
         ))),
         Some(_) => Ok(()),
     }
@@ -168,7 +170,17 @@ fn refuse_over(
 
 #[cfg(test)]
 mod tests {
+    use super::super::proto;
     use super::*;
+
+    fn index<M: Name>() -> usize {
+        schema::message_index(M::PACKAGE, M::NAME).unwrap()
+    }
+
+    /// Whether `M` has a row, without which it would go uncounted.
+    fn has_row<M: Name>() -> bool {
+        schema::message_index(M::PACKAGE, M::NAME).is_some()
+    }
 
     fn batch(records: usize, headers: usize) -> Vec<u8> {
         proto::Batch {
@@ -196,23 +208,43 @@ mod tests {
         let mut with_group = batch(2, 0);
         with_group.extend([0x7b, 0x7c]);
         for (what, entries, want) in [
-            ("empty batch", proto::Batch::entries(&[]), Some(0)),
-            ("3 records", proto::Batch::entries(&batch(3, 0)), Some(3)),
+            ("empty batch", entries_of::<proto::Batch>(&[]), Some(0)),
+            (
+                "3 records",
+                entries_of::<proto::Batch>(&batch(3, 0)),
+                Some(3),
+            ),
             (
                 "2 records x 4 headers",
-                proto::Batch::entries(&batch(2, 4)),
+                entries_of::<proto::Batch>(&batch(2, 4)),
                 Some(10),
             ),
-            ("group skipped", proto::Batch::entries(&with_group), Some(2)),
-            ("push metadata", proto::PushRequest::entries(&push), Some(2)),
-            ("ack", proto::BatchAck::entries(&[0xff]), Some(0)),
+            (
+                "group skipped",
+                entries_of::<proto::Batch>(&with_group),
+                Some(2),
+            ),
+            (
+                "push metadata",
+                entries_of::<proto::PushRequest>(&push),
+                Some(2),
+            ),
+            ("ack", entries_of::<proto::BatchAck>(&[0x08, 0x05]), Some(0)),
             (
                 "truncated record",
-                proto::Batch::entries(&[0x0a, 0x05, 0x00]),
+                entries_of::<proto::Batch>(&[0x0a, 0x05, 0x00]),
                 None,
             ),
-            ("bad varint", proto::Batch::entries(&[0x0a, 0xff]), None),
-            ("unmatched group end", proto::Batch::entries(&[0x7c]), None),
+            (
+                "bad varint",
+                entries_of::<proto::Batch>(&[0x0a, 0xff]),
+                None,
+            ),
+            (
+                "unmatched group end",
+                entries_of::<proto::Batch>(&[0x7c]),
+                None,
+            ),
         ] {
             assert_eq!(entries, want, "{what}");
         }
@@ -231,18 +263,18 @@ mod tests {
     #[test]
     fn refuses_past_the_cap_before_decoding() {
         let wire = batch(4, 1);
-        let entries: fn(&[u8]) -> Option<usize> = proto::Batch::entries;
+        let batch = index::<proto::Batch>();
         for (max, code) in [
             (8, None),
             (7, Some(tonic::Code::ResourceExhausted)),
             (usize::MAX, None),
         ] {
-            let got = refuse_over(entries, &wire, wire.len(), max).err();
+            let got = refuse_over(batch, &wire, wire.len(), max).err();
             assert_eq!(got.map(|s| s.code()), code, "max {max}");
         }
-        let split = refuse_over(entries, &wire[..2], wire.len(), 100).err();
+        let split = refuse_over(batch, &wire[..2], wire.len(), 100).err();
         assert_eq!(split.map(|s| s.code()), Some(tonic::Code::Internal));
-        let bad = refuse_over(entries, &[0x0a, 0xff], 2, 100).err();
+        let bad = refuse_over(batch, &[0x0a, 0xff], 2, 100).err();
         assert_eq!(bad.map(|s| s.code()), Some(tonic::Code::Internal));
     }
 
@@ -251,9 +283,9 @@ mod tests {
     #[test]
     fn a_message_of_empty_records_is_refused_at_the_default() {
         let wire = [0x0a, 0x00].repeat(8 * 1024 * 1024);
-        assert_eq!(proto::Batch::entries(&wire), Some(8 * 1024 * 1024));
+        assert_eq!(entries_of::<proto::Batch>(&wire), Some(8 * 1024 * 1024));
         let refused = refuse_over(
-            proto::Batch::entries,
+            index::<proto::Batch>(),
             &wire,
             wire.len(),
             DEFAULT_MAX_BATCH_RECORDS,
@@ -262,5 +294,141 @@ mod tests {
             refused.err().map(|s| s.code()),
             Some(tonic::Code::ResourceExhausted)
         );
+    }
+
+    #[test]
+    fn every_native_message_has_a_row() {
+        for (what, found) in [
+            ("Batch", has_row::<proto::Batch>()),
+            ("BatchAck", has_row::<proto::BatchAck>()),
+            ("PushRequest", has_row::<proto::PushRequest>()),
+            ("PushResponse", has_row::<proto::PushResponse>()),
+            ("HealthCheckRequest", has_row::<proto::HealthCheckRequest>()),
+            (
+                "HealthCheckResponse",
+                has_row::<proto::HealthCheckResponse>(),
+            ),
+        ] {
+            assert!(found, "{what}");
+        }
+    }
+
+    #[cfg(feature = "transport-grpc-vector-compat")]
+    mod vector_compat {
+        use std::collections::HashMap;
+
+        use super::*;
+        use crate::transport::vector_compat::proto::event;
+        use crate::transport::vector_compat::proto::vector::{
+            HealthCheckRequest, HealthCheckResponse, PushEventsRequest, PushEventsResponse,
+        };
+
+        /// Field `tag` holding `body`, length-delimited.
+        fn len_field(tag: u32, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 10);
+            prost::encoding::encode_key(tag, WireType::LengthDelimited, &mut out);
+            prost::encoding::encode_varint(u64::try_from(body.len()).unwrap(), &mut out);
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn value(kind: event::value::Kind) -> event::Value {
+            event::Value { kind: Some(kind) }
+        }
+
+        /// A log of 3 fields: an integer, a map of 2 and a list of 4.
+        fn log() -> event::EventWrapper {
+            let map: HashMap<String, event::Value> = ["a", "b"]
+                .map(|k| (k.to_string(), value(event::value::Kind::Integer(1))))
+                .into();
+            let items = vec![value(event::value::Kind::Boolean(true)); 4];
+            let fields: HashMap<String, event::Value> = [
+                ("n", value(event::value::Kind::Integer(7))),
+                (
+                    "m",
+                    value(event::value::Kind::Map(event::ValueMap { fields: map })),
+                ),
+                (
+                    "l",
+                    value(event::value::Kind::Array(event::ValueArray { items })),
+                ),
+            ]
+            .map(|(k, v)| (k.to_string(), v))
+            .into();
+            event::EventWrapper {
+                event: Some(event::event_wrapper::Event::Log(event::Log {
+                    fields,
+                    ..event::Log::default()
+                })),
+            }
+        }
+
+        #[test]
+        fn every_vector_message_has_a_row() {
+            for (what, found) in [
+                ("PushEventsRequest", has_row::<PushEventsRequest>()),
+                ("PushEventsResponse", has_row::<PushEventsResponse>()),
+                ("HealthCheckRequest", has_row::<HealthCheckRequest>()),
+                ("HealthCheckResponse", has_row::<HealthCheckResponse>()),
+            ] {
+                assert!(found, "{what}");
+            }
+        }
+
+        /// Each event, log field, map entry and list item, at any depth.
+        #[test]
+        fn counts_events_fields_and_nested_values() {
+            let two = PushEventsRequest {
+                events: vec![log(), log()],
+            }
+            .encode_to_vec();
+            assert_eq!(
+                entries_of::<PushEventsRequest>(&two),
+                Some(2 * (1 + 3 + 2 + 4))
+            );
+            assert_eq!(entries_of::<PushEventsRequest>(&[]), Some(0));
+        }
+
+        /// One event of empty log fields is counted field by field, so it's
+        /// refused at the cap however few events carry them.
+        #[test]
+        fn one_event_of_empty_fields_is_refused_past_the_cap() {
+            let fields = [0x0a, 0x00].repeat(600_000);
+            let wire = len_field(1, &len_field(1, &fields));
+            assert_eq!(entries_of::<PushEventsRequest>(&wire), Some(600_001));
+            let request = index::<PushEventsRequest>();
+            let refused = refuse_over(request, &wire, wire.len(), 600_000);
+            assert_eq!(
+                refused.err().map(|s| s.code()),
+                Some(tonic::Code::ResourceExhausted)
+            );
+            assert!(refuse_over(request, &wire, wire.len(), 600_001).is_ok());
+        }
+
+        /// Lists nested past prost's limit fail to parse, not overflow the stack.
+        #[test]
+        fn values_nested_past_the_limit_do_not_parse() {
+            let nest = |levels: usize| {
+                // Value.array (8) holding ValueArray.items (1), `levels` deep.
+                let mut value = Vec::new();
+                for _ in 0..levels {
+                    value = len_field(8, &len_field(1, &value));
+                }
+                let entry = [len_field(1, b"k"), len_field(2, &value)].concat();
+                let wrapper = len_field(1, &len_field(1, &entry));
+                len_field(1, &wrapper)
+            };
+            assert_eq!(entries_of::<PushEventsRequest>(&nest(20)), Some(1 + 1 + 20));
+            assert_eq!(entries_of::<PushEventsRequest>(&nest(200)), None);
+            // The innermost value sits 4 + 2 x levels deep: the walk and prost
+            // agree on either side of prost's limit.
+            for levels in 47..=50 {
+                let wire = nest(levels);
+                let decodes = PushEventsRequest::decode(wire.as_slice()).is_ok();
+                assert_eq!(decodes, levels <= 48, "{levels} levels");
+                let counted = entries_of::<PushEventsRequest>(&wire);
+                assert_eq!(counted.is_some(), decodes, "{levels} levels");
+            }
+        }
     }
 }

@@ -63,7 +63,7 @@
 //! ```
 
 pub mod batch;
-mod bounded;
+pub(crate) mod bounded;
 mod coalesce;
 pub mod config;
 pub(crate) use super::pending;
@@ -3492,7 +3492,6 @@ mod tests {
     /// record over the entry cap on its own is left out.
     #[test]
     fn split_batches_each_fit_the_limit() {
-        use bounded::Entries as _;
         for (headers, by_bytes, entries, min_batches, left) in [
             (0, true, usize::MAX, 3, 0),
             (0, false, 10, 4, 0),
@@ -3527,7 +3526,8 @@ mod tests {
                 let bytes = b.to_vec();
                 assert_eq!(bytes.len(), b.encoded_len());
                 assert!(bytes.len() <= limit.bytes, "{case}");
-                let counted = proto::Batch::entries(&bytes).expect("a framed body parses");
+                let counted =
+                    bounded::entries_of::<proto::Batch>(&bytes).expect("a framed body parses");
                 assert!(counted <= limit.entries, "{case}: {counted} entries");
             }
         }
