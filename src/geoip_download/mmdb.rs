@@ -14,6 +14,7 @@
 //! or a file of another format before it replaces a working database. It does
 //! not prove the provider published those bytes.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -43,6 +44,7 @@ struct Metadata {
 }
 
 /// A decoded metadata value, reduced to what the check needs.
+#[derive(Clone, Copy)]
 enum Field<'a> {
     Uint(u64),
     Text(&'a str),
@@ -104,11 +106,12 @@ fn read_metadata(bytes: &[u8]) -> Option<Metadata> {
         return None;
     }
     let mut metadata = Metadata::default();
+    let mut seen = HashMap::new();
     for _ in 0..entries {
-        let (Field::Text(key), after_key) = value(bytes, at, 1)? else {
+        let (Field::Text(key), after_key) = value(bytes, at, 1, &mut seen)? else {
             return None;
         };
-        let (field, after_value) = value(bytes, after_key, 1)?;
+        let (field, after_value) = value(bytes, after_key, 1, &mut seen)?;
         let uint = match field {
             Field::Uint(n) => Some(n),
             _ => None,
@@ -148,8 +151,15 @@ fn header(bytes: &[u8], at: usize) -> Option<(u8, usize, usize)> {
     Some((kind, size, next + extra))
 }
 
-/// Decode the value at `at`, returning it and the offset after it.
-fn value(bytes: &[u8], at: usize, depth: usize) -> Option<(Field<'_>, usize)> {
+/// Decode the value at `at`, returning it and the offset after it. A pointer
+/// target is decoded once and kept in `seen`, so pointers that fan out to
+/// shared values can't make the walk exponential.
+fn value<'a>(
+    bytes: &'a [u8],
+    at: usize,
+    depth: usize,
+    seen: &mut HashMap<usize, Field<'a>>,
+) -> Option<(Field<'a>, usize)> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -165,7 +175,13 @@ fn value(bytes: &[u8], at: usize, depth: usize) -> Option<(Field<'_>, usize)> {
         };
         let bias = [0, 2_048, 526_336, 0][width - 1];
         let target = (high << (8 * width)) + be_uint(raw) + bias;
-        let (field, _) = value(bytes, target, depth + 1)?;
+        let field = if let Some(&field) = seen.get(&target) {
+            field
+        } else {
+            let (field, _) = value(bytes, target, depth + 1, seen)?;
+            seen.insert(target, field);
+            field
+        };
         return Some((field, at + 1 + width));
     }
     let (kind, size, payload) = header(bytes, at)?;
@@ -181,7 +197,7 @@ fn value(bytes: &[u8], at: usize, depth: usize) -> Option<(Field<'_>, usize)> {
         7 => {
             let mut next = payload;
             for _ in 0..size.checked_mul(2)? {
-                next = value(bytes, next, depth + 1)?.1;
+                next = value(bytes, next, depth + 1, seen)?.1;
             }
             return Some((Field::Other, next));
         }
@@ -189,7 +205,7 @@ fn value(bytes: &[u8], at: usize, depth: usize) -> Option<(Field<'_>, usize)> {
         11 => {
             let mut next = payload;
             for _ in 0..size {
-                next = value(bytes, next, depth + 1)?.1;
+                next = value(bytes, next, depth + 1, seen)?.1;
             }
             return Some((Field::Other, next));
         }
@@ -375,6 +391,39 @@ mod tests {
         std::assert_matches!(
             check(&bytes, 0),
             Err(GeoIpDownloadError::NotMmdb { reason }) if reason.contains("decode"));
+    }
+
+    /// Pointers that fan out to shared arrays decode each target once: three
+    /// levels of 4,000 pointers would be 6.4e10 reads walked in full.
+    #[test]
+    fn pointer_fan_out_decodes_each_target_once() {
+        const WIDE: usize = 4_000;
+        let mut body = vec![(7 << 5) | 1];
+        encode(&Encode::Text("languages"), &mut body);
+        let start = body.len();
+        // An array header of WIDE entries: size 285 plus two bytes, type 11.
+        let extra = u16::try_from(WIDE - 285).expect("two bytes").to_be_bytes();
+        let array_header = [30, 11 - 7, extra[0], extra[1]];
+        let array_len = array_header.len() + WIDE * 3;
+        for level in 1..4 {
+            body.extend_from_slice(&array_header);
+            // A 3-byte pointer holds its target less 2,048.
+            let next = start + level * array_len - 2_048;
+            let high = u8::try_from(next >> 16).expect("under 2^19");
+            assert!(high < 8, "a 3-byte pointer reaches 526,335");
+            let low = u16::try_from(next & 0xffff)
+                .expect("two bytes")
+                .to_be_bytes();
+            for _ in 0..WIDE {
+                body.extend_from_slice(&[(1 << 5) | (1 << 3) | high, low[0], low[1]]);
+            }
+        }
+        encode(&Encode::Text("x"), &mut body);
+        let mut bytes = MARKER.to_vec();
+        bytes.extend_from_slice(&body);
+        std::assert_matches!(
+            check(&bytes, 0),
+            Err(GeoIpDownloadError::NotMmdb { reason }) if reason.contains("major_version"));
     }
 
     /// A pointer in the metadata resolves against the metadata section.
