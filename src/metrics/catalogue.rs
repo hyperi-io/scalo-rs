@@ -106,8 +106,24 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
     transport_filter(registry);
     #[cfg(feature = "transport-kafka")]
     kafka(registry);
-    #[cfg(feature = "transport-syslog")]
-    syslog(registry);
+    #[cfg(any(feature = "transport-grpc", feature = "transport-syslog"))]
+    registry.describe(
+        "platform",
+        &[Series::counter(
+            "transport_connections_closed_total",
+            "Connections a transport's listener closed, by transport and reason",
+        )
+        .labels(&["transport", "reason"])],
+    );
+    #[cfg(feature = "http-server")]
+    registry.describe(
+        "platform",
+        &[Series::counter(
+            "http_server_connections_closed_total",
+            "HTTP connections closed at accept, by server and reason",
+        )
+        .labels(&["server", "reason"])],
+    );
     #[cfg(any(feature = "transport-kafka", feature = "transport-syslog"))]
     registry.describe(
         "platform",
@@ -594,18 +610,6 @@ fn kafka(registry: &MetricRegistry) {
     );
     #[cfg(all(feature = "service-metrics", feature = "metrics"))]
     registry.describe("consumer", &super::groups::consumer_series());
-}
-
-#[cfg(feature = "transport-syslog")]
-fn syslog(registry: &MetricRegistry) {
-    registry.describe(
-        "platform",
-        &[Series::counter(
-            "transport_connections_closed_total",
-            "Syslog connections closed, by transport and reason",
-        )
-        .labels(&["transport", "reason"])],
-    );
 }
 
 #[cfg(feature = "wasm")]

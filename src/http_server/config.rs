@@ -37,6 +37,19 @@ pub struct HttpServerConfig {
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
 
+    /// Most connections held open at once. Default 10,000, `0` for no limit.
+    /// A connection over the cap is closed at accept and counted in
+    /// `http_server_connections_closed_total{reason="over_limit"}`. With TLS,
+    /// as many again may be mid-handshake.
+    #[serde(default = "default_max_connections")]
+    pub max_open_connections: usize,
+
+    /// How long a client has to send a request's headers, in ms, the next
+    /// request's on a kept-alive connection included. Default 30 s. Past it
+    /// the connection closes. Applies to HTTP/1. `0` sets none.
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+
     /// Largest request body any route accepts, in bytes. Default 16 MiB, the
     /// same as the HTTP transport's `max_body_bytes`. A larger declared
     /// `Content-Length` is answered 413 before the handler runs, and a chunked
@@ -61,10 +74,8 @@ pub struct HttpServerConfig {
     #[serde(default)]
     pub enable_config_endpoint: bool,
 
-    /// HTTP/2 (also required for gRPC).
-    ///
-    /// **Not wired.** axum 0.8 `serve()` always negotiates HTTP/1
-    /// and HTTP/2 on cleartext. Disabling needs hyper builder.
+    /// Serve HTTP/2 as well as HTTP/1. Default true. False serves HTTP/1
+    /// only.
     #[serde(default = "default_true")]
     pub enable_http2: bool,
 
@@ -108,6 +119,10 @@ fn default_max_connections() -> usize {
     10_000
 }
 
+fn default_header_read_timeout_ms() -> u64 {
+    30_000
+}
+
 fn default_max_body_bytes() -> usize {
     16 * 1024 * 1024
 }
@@ -127,6 +142,8 @@ impl Default for HttpServerConfig {
             request_timeout_ms: default_request_timeout_ms(),
             keep_alive_timeout_ms: default_keep_alive_timeout_ms(),
             max_connections: default_max_connections(),
+            max_open_connections: default_max_connections(),
+            header_read_timeout_ms: default_header_read_timeout_ms(),
             max_body_bytes: default_max_body_bytes(),
             enable_health_endpoints: true,
             enable_metrics_endpoint: false,
@@ -160,6 +177,12 @@ impl HttpServerConfig {
     #[must_use]
     pub fn keep_alive_timeout(&self) -> Duration {
         Duration::from_millis(self.keep_alive_timeout_ms)
+    }
+
+    /// The header read timeout as a Duration.
+    #[must_use]
+    pub fn header_read_timeout(&self) -> Duration {
+        Duration::from_millis(self.header_read_timeout_ms)
     }
 
     /// Get shutdown timeout as Duration.
