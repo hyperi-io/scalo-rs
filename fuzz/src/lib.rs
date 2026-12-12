@@ -1,0 +1,212 @@
+// Project:   scalo
+// File:      fuzz/src/lib.rs
+// Purpose:   The entry points the fuzz target dispatches to, and their seeds
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! Each [`Entry`] is one scalo entry point that reads untrusted bytes. A seed's
+//! first byte is the index of the entry it feeds, so the target and the seed
+//! writer share [`entries`] and can't drift apart.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use scalo::compression::{Codec, Compression};
+use scalo::dlq::DlqEntry;
+use scalo::framing::{BUILT_IN, DecodeLimits, FramingConfig, StreamDecoder};
+use scalo::rules::{JsonPayload, MatchConfig, RuleConfig, RuleSet, RuleSetConfig, SetAction};
+use scalo::transport::filter::compiled::CompiledFilter;
+use scalo::transport::filter::{FilterAction, FilterDirection, TransportFilterTierConfig};
+use scalo::transport::{PayloadFormat, Record};
+use scalo::worker::engine::parse::parse_payload;
+
+/// The decompression limit, which no output may pass.
+const LIMIT: usize = 1 << 20;
+
+/// What an entry reads, which picks its seeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Feed {
+    Json,
+    MsgPack,
+    RecordFrame,
+    Compressed(Codec),
+    Units,
+}
+
+/// One entry point, called with the input after the pick byte.
+pub struct Entry {
+    pub feed: Feed,
+    pub run: Box<dyn Fn(&[u8]) + Send + Sync>,
+}
+
+fn entry(feed: Feed, run: impl Fn(&[u8]) + Send + Sync + 'static) -> Entry {
+    Entry {
+        feed,
+        run: Box::new(run),
+    }
+}
+
+/// Every entry point, in the order seeds index them.
+#[must_use]
+pub fn entries() -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for (feed, format) in [
+        (Feed::Json, PayloadFormat::Json),
+        (Feed::Json, PayloadFormat::Auto),
+        (Feed::MsgPack, PayloadFormat::MsgPack),
+    ] {
+        entries.push(entry(feed, move |input| {
+            let _ = scalo::transport::parse(&Bytes::copy_from_slice(input), format);
+        }));
+        if format != PayloadFormat::Auto {
+            entries.push(entry(feed, move |input| {
+                let _ = parse_payload(input, format.into());
+            }));
+        }
+    }
+    entries.push(entry(Feed::RecordFrame, |input| {
+        let _ = Record::decode(input);
+    }));
+    for codec in [Codec::Zstd, Codec::Lz4, Codec::Gzip, Codec::Snappy] {
+        entries.push(entry(Feed::Compressed(codec), move |input| {
+            if let Ok(bytes) = Compression::new(codec).decompress(input, LIMIT) {
+                assert!(bytes.len() <= LIMIT, "{codec} decompressed past its limit");
+            }
+        }));
+    }
+    entries.extend(BUILT_IN.iter().map(|&name| framing(name)));
+    entries.extend(filters());
+    entries.push(rules());
+    entries.push(entry(Feed::Json, |input| {
+        let _ = serde_json::from_slice::<DlqEntry>(input);
+    }));
+    entries
+}
+
+/// A built-in framing decoding a whole unit, then the same unit pushed to a
+/// `StreamDecoder` in 4 KiB reads where it streams.
+fn framing(name: &str) -> Entry {
+    let limits = DecodeLimits {
+        max_decoded_bytes: 16 << 20,
+        max_record_bytes: 1 << 20,
+        max_frame_bytes: 1 << 20,
+        max_records: DecodeLimits::DEFAULT_MAX_RECORDS,
+    };
+    let config = FramingConfig {
+        framing_type: name.to_string(),
+        ..FramingConfig::default()
+    };
+    let framing = config.build().expect("a built-in framing builds");
+    entry(Feed::Units, move |input| {
+        let _ = framing.decode(input, &limits);
+        if !framing.streams() {
+            return;
+        }
+        let mut stream = StreamDecoder::new(Arc::clone(&framing), limits);
+        for read in input.chunks(4096) {
+            stream.push(read);
+            while let Ok(Some(_)) = stream.next_frame() {}
+        }
+        stream.finish();
+        while let Ok(Some(_)) = stream.next_frame() {}
+    })
+}
+
+/// A CEL filter per tier, each evaluated over the input.
+fn filters() -> Vec<Entry> {
+    let tiers = TransportFilterTierConfig {
+        allow_cel_filters_in: true,
+        allow_complex_filters_in: true,
+        ..TransportFilterTierConfig::default()
+    };
+    [
+        "has(a)",
+        r#"a.b == "x""#,
+        r#"a.b.c.d == "x" && size(a) > 0"#,
+        r#"a.matches("^x+$")"#,
+    ]
+    .into_iter()
+    .map(|expression| {
+        let filter = CompiledFilter::from_expression(
+            expression,
+            FilterAction::Drop,
+            FilterDirection::In,
+            &tiers,
+        )
+        .expect("each filter expression compiles");
+        entry(Feed::Json, move |input| {
+            let _ = filter.evaluate(input);
+        })
+    })
+    .collect()
+}
+
+/// A rule set with a native match, a condition grippo lowers, one left to CEL
+/// and a field copy, over the bytes and over the parsed value.
+fn rules() -> Entry {
+    let config = RuleSetConfig::new("fuzz", ["_source"])
+        .rule(
+            RuleConfig::new("native", "_source", SetAction::value("n")).matching(MatchConfig::all(
+                vec![MatchConfig::exists("a.b"), MatchConfig::equals("a", "x")],
+            )),
+        )
+        .rule(RuleConfig::new("lowered", "_source", SetAction::value("l")).when(r#"a.b == "x""#))
+        .rule(
+            RuleConfig::new("cel", "_source", SetAction::value("c"))
+                .when(r#"size(a.b) > 2 || has(a.c) && a.c.startsWith("x")"#),
+        )
+        .rule(RuleConfig::new("from", "_source", SetAction::from("a.b.c")));
+    let set = RuleSet::compile(&config).expect("the rule set compiles");
+    entry(Feed::Json, move |input| {
+        if let Some(payload) = JsonPayload::new(input) {
+            let _ = set.evaluate(&payload);
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(input) {
+            let _ = set.evaluate(&value);
+        }
+    })
+}
+
+/// Seed inputs for `feed`: the vendored JSONTestSuite for JSON and units, and
+/// small length and count lies for the binary feeds.
+#[must_use]
+pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
+    let lie = u32::MAX.to_le_bytes();
+    match feed {
+        Feed::Json | Feed::Units => json_corpus(root),
+        Feed::MsgPack => vec![
+            vec![0x91; 64],
+            vec![0xdd, 0xff, 0xff, 0xff, 0xff],
+            vec![0xdf, 0xff, 0xff, 0xff, 0xff],
+            vec![0xc6, 0xff, 0xff, 0xff, 0xff, 1, 2, 3],
+            vec![0x82, 0xa1, b'a', 0x01, 0xa1, b'b', 0x92, 0xc0, 0xc3],
+        ],
+        Feed::RecordFrame => vec![
+            vec![1, 0, 0, 0, 0, 0],
+            [&[1][..], &lie].concat(),
+            [&[1, 0, 0, 0, 0, 1][..], &lie].concat(),
+            [&[1, 0, 0, 0, 0, 0][..], &lie].concat(),
+        ],
+        Feed::Compressed(codec) => {
+            let compression = Compression::new(codec);
+            [&b"{\"a\":\"b\"}\n"[..], &[0; 64 * 1024]]
+                .into_iter()
+                .map(|plain| compression.compress(plain).expect("seed input compresses"))
+                .collect()
+        }
+    }
+}
+
+/// The JSONTestSuite cases under `root`, the scalo checkout.
+fn json_corpus(root: &Path) -> Vec<Vec<u8>> {
+    let dir = root.join("tests/fixtures/hostile/jsontestsuite");
+    let read = std::fs::read_dir(&dir).expect("read the JSON corpus directory");
+    read.filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| std::fs::read(path).ok())
+        .collect()
+}
