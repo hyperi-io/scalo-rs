@@ -196,6 +196,7 @@ live in [backpressure.md](backpressure.md).
 | `self_regulation_inbound_paused` | gauge (0/1) | The inbound gate is holding (1) or open (0). Carries a `source` label (e.g. `kafka`, `http`) so two governed receivers on one pod are told apart |
 | `self_regulation_inbound_pauses_total` | counter | Number of pause EDGES (rising transitions), not per-evaluate noise. Carries the same `source` label |
 | `self_regulation_byte_budget` | gauge | Current AIMD byte budget (the inbound block-size lever), written by the controller at start and on every change |
+| `self_regulation_receive_saturation` | gauge | How full the latest governed receive came back, 0 to 1: the larger of records over the receive's record limit and an EMA (`ema_alpha`, default 0.3) of bytes over its byte limit. Apps read the same value from `ByteBudgetController::saturation()` |
 | `self_regulation_recv_block_bytes` | gauge | Actual bytes of the most recent received block (reality, against which the budget is the intent) |
 | `self_regulation_pressure_ratio` | gauge | Combined `UnifiedPressure.level()` in `[0, 1]`, written by the latch on any evaluation that moves it by 0.001 or more, paused or not |
 | `self_regulation_max_hold_releases_total` | counter | Holds ended by `max_hold_secs` with the level still above `resume_below`, `signal` label = the source setting the level (`memory`, `ack_held`). A steady rate means memory the brake cannot free is holding the level up |

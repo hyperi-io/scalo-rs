@@ -393,6 +393,10 @@ fn governor(registry: &MetricRegistry) {
                 "Current AIMD byte budget (inbound block size lever)",
             ),
             Series::gauge(
+                "self_regulation_receive_saturation",
+                "How full the latest governed receive came back against its limits, 0 to 1",
+            ),
+            Series::gauge(
                 "self_regulation_inbound_paused",
                 "1 while the inbound gate is holding under pressure, else 0 (per source)",
             )

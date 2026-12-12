@@ -397,6 +397,15 @@ where
                     #[cfg(feature = "governor")]
                     let block_bytes = batch.total_payload_bytes() as u64;
                     #[cfg(feature = "governor")]
+                    if let (Some(budget), RecvCap::Limits(limits)) = (&budget, cap) {
+                        budget.note_receive(
+                            batch.records.len(),
+                            block_bytes,
+                            limits.max_records,
+                            limits.max_bytes,
+                        );
+                    }
+                    #[cfg(feature = "governor")]
                     let started = std::time::Instant::now();
 
                     let driven = !is_empty_block(&batch);
