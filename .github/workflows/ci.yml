@@ -84,8 +84,8 @@ jobs:
       release-unoptimized: ${{ inputs.release-unoptimized || '' }}
       optimize-tier: ${{ inputs.optimize-tier || '' }}
       bolt-optimize-args: ${{ inputs.bolt-optimize-args || '' }}
-      # A timed-out PR run keeps its log, which a lost runner drops (#548). PR runs are always core.
-      test-timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || 360 }}
+      # A timed-out run keeps its log, which a lost runner drops (#548). PR runs are always core. A push to main runs well inside 40 min.
+      test-timeout-minutes: ${{ github.event_name == 'pull_request' && 25 || github.event_name == 'push' && 40 || 360 }}
     secrets: inherit
 
   # A change to behaviour scalo-py mirrors moves its shared corpus, or says why not.
