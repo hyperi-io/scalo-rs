@@ -21,6 +21,10 @@ Two back-to-back runs on the bench host differed by at most 0.0007% on any arm, 
 
 The target compiles on Windows and macOS to an empty `main`, because Gungraun is Linux only.
 
+A base-vs-head comparison uses `hyperi-ci bench table`, which reads the `bench:` block in `.hyperi-ci.yaml`. `--before <rev> --after <rev> --build-only --out <dir>` builds both revisions in one directory path. `--wait-load <dir> --cpus 0,2` waits for a quiet host and warms the CPUs. `--reuse <dir> --cpus 0,2` runs the ABBA blocks and writes the table. `--reuse` reads grippo-bench-harness's inventory file (ported from Derek's Gungraun bench automation framework) and the rows it writes to `BENCH_ROWS_FILE`. The local harness copy writes no inventory and prints its rows to stdout, so until scalo takes the harness a comparison is two pinned runs read by hand. Per-function attribution uses Gungraun's callgrind tool (`--default-tool=callgrind`) to diagnose a count, and its counts never enter a table.
+
+`scripts/gen_instr_fixture.py` regenerates `benches/instr/fixtures/records.ndjson` from a fixed seed, and `--check` fails when the committed fixture differs.
+
 ## Techniques
 
 | Technique | What it does | Where it won | Measured gain | Code it needs |

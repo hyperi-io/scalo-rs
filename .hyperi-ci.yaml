@@ -121,3 +121,15 @@ release:
     enabled: true
     charts:
       - charts/scalo-service
+# What `hyperi-ci bench table` builds and runs: the instr target's W workloads under
+# Gungraun. docs/performance.md has the run steps.
+bench:
+  version: 1
+  profile: bench
+  fixtures: benches/instr/fixtures
+  sources:
+    - kind: gungraun
+      package: scalo
+      target: instr
+      # The instr target's required-features, as Cargo.toml declares them.
+      features: [transport-memory, transport-grpc, compression, dlq, tiered-sink, sink-stack]

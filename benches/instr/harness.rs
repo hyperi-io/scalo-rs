@@ -7,6 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 // SHORTCUT: until grippo-bench-harness lands, then take it as a git-rev dev-dependency.
+// Ported from Derek's Gungraun bench automation framework, by way of grippo.
 
 //! An arm's setup reads the fixture and builds its state outside the count, and
 //! returns a [`Case`] whose iteration the bench calls N times. [`run`] hands the
