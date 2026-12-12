@@ -443,25 +443,30 @@ mod tests {
 
             let handle = reloader.start();
 
-            // Past the watcher's priming read. Too short fails the test, never
-            // passes it: the change then reads as the baseline.
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            {
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&config_path)
-                    .unwrap();
-                file.write_all(b"updated content").unwrap();
-                file.sync_all().unwrap();
-            }
-
-            let result = tokio::time::timeout(Duration::from_secs(5), rx.changed()).await;
+            // A write before the watcher's priming read becomes its baseline,
+            // so write again until a change is applied.
+            let applied = tokio::time::timeout(Duration::from_secs(10), async {
+                for n in 0_u32.. {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&config_path)
+                        .unwrap();
+                    file.write_all(format!("updated content {n}").as_bytes())
+                        .unwrap();
+                    file.sync_all().unwrap();
+                    let wait = Duration::from_millis(200 + debounce_ms);
+                    if tokio::time::timeout(wait, rx.changed()).await.is_ok() {
+                        return;
+                    }
+                }
+            })
+            .await;
             assert!(
-                result.is_ok(),
+                applied.is_ok(),
                 "debounce {debounce_ms} ms: the change was never applied"
             );
-            assert_eq!(shared.read().value, "updated content");
+            assert!(shared.read().value.starts_with("updated content "));
 
             handle.abort();
         }
