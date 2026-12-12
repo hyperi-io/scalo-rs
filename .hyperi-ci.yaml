@@ -72,13 +72,14 @@ test:
   # Stops the tests on a memory stall, so the job fails with its log before the
   # runner agent starves and GitHub drops the log (#548). Swap can keep
   # "available" high while the box thrashes, so the available-memory gate is off.
-  # A stalled heartbeat counts only when anonymous pages refaulted, so
-  # page-cache reclaim while linking doesn't trip it.
+  # A stalled heartbeat counts only when 64 MiB or more of anonymous pages
+  # refaulted in it. A rust-lld link refaults up to about 10 MiB a heartbeat.
   memory_watch:
     enabled: true
     abort_stall_percent: 30
     abort_after_samples: 2
     abort_below_available_percent: 100
+    abort_min_anon_refault_mib: 64
   rust:
     # Process-per-test isolation.
     nextest: true
