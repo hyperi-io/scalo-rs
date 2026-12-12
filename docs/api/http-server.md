@@ -40,7 +40,7 @@ NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
 see [../core-pillars/metrics.md](../core-pillars/metrics.md).
 
-Three `HttpServerConfig` fields parse and do nothing. `enable_metrics_endpoint` is never read by `build_router`. `keep_alive_timeout_ms` (75 s) and `enable_http2` (`true`) are not wired: axum's `serve()` sets no keep-alive and always negotiates HTTP/1 and HTTP/2 on cleartext, so `false` does not turn HTTP/2 off.
+Two `HttpServerConfig` fields parse and do nothing. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive. `enable_http2: false` serves HTTP/1 only.
 
 ---
 
@@ -125,14 +125,18 @@ For test wiring or programmatic shutdown, `serve_with_handle` returns a
 http_server:
   bind_address: "0.0.0.0:8080"
   request_timeout_ms: 30000
-  max_connections: 10000          # in-flight cap; excess requests queue
-  max_body_bytes: 16777216        # 413 past this; 0 turns the cap off
+  max_connections: 10000          # in-flight requests, excess requests queue
+  max_open_connections: 10000     # open sockets, excess closed at accept, 0 none
+  header_read_timeout_ms: 30000   # time to send a request's headers (HTTP/1), 0 none
+  max_body_bytes: 16777216        # 413 past this, 0 turns the cap off
   enable_health_endpoints: true
   enable_config_endpoint: false   # opt-in -- exposes redacted /config
   shutdown_timeout_ms: 30000
 ```
 
 `max_body_bytes` applies to every route, so a handler that takes the body through a custom extractor or streams it is capped too. A declared `Content-Length` over the limit is answered 413 before the handler runs. A `tls` section turns on TLS, see [TLS](#tls).
+
+A connection over `max_open_connections` is closed at accept and counted in `http_server_connections_closed_total{server, reason="over_limit"}`. With TLS, up to as many again may be mid-handshake, and one past that counts `reason="handshakes_over_limit"`. A client that hasn't sent its headers within `header_read_timeout_ms`, the next request's on a kept-alive connection included, is closed.
 
 ---
 

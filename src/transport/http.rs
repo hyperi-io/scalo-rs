@@ -175,6 +175,14 @@ fn default_max_body_bytes() -> usize {
     16 * 1024 * 1024
 }
 
+fn default_header_read_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_max_connections() -> usize {
+    10_000
+}
+
 fn default_max_in_flight_bytes() -> usize {
     64 * 1024 * 1024
 }
@@ -309,6 +317,18 @@ pub struct HttpTransportConfig {
     #[serde(default = "default_body_timeout_ms")]
     pub body_timeout_ms: u64,
 
+    /// Longest a client may take to send a request's headers, in ms (receive
+    /// side), the next request's on a kept-alive connection included. Past it
+    /// the connection closes. Default 30000. `0` sets none.
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+
+    /// Most connections the receive side holds open at once. Default 10,000,
+    /// `0` for no limit. A connection over it is closed at accept and counted
+    /// in `http_server_connections_closed_total{server="transport",reason="over_limit"}`.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+
     /// Longest a response is held for its records' delivery, in ms, once
     /// acknowledgements hold it, after which it is answered 503. Default
     /// 25000. A sender's own timeout must be longer.
@@ -395,6 +415,8 @@ impl Default for HttpTransportConfig {
             send_timeout_ms: default_send_timeout_ms(),
             max_body_bytes: default_max_body_bytes(),
             body_timeout_ms: default_body_timeout_ms(),
+            header_read_timeout_ms: default_header_read_timeout_ms(),
+            max_connections: default_max_connections(),
             max_in_flight_bytes: default_max_in_flight_bytes(),
             max_hold_ms: default_max_hold_ms(),
             max_held_bytes: default_max_held_bytes(),
@@ -775,15 +797,18 @@ impl HttpTransport {
                 TransportError::Connection(format!("failed to read bound address for {addr}: {e}"))
             })?;
 
+            let limits = crate::http_server::serve::Limits {
+                max_open_connections: config.max_connections,
+                header_read_timeout: (config.header_read_timeout_ms > 0)
+                    .then(|| std::time::Duration::from_millis(config.header_read_timeout_ms)),
+                http2: true,
+            };
             let handle = tokio::spawn(async move {
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .with_graceful_shutdown(async {
+                crate::http_server::serve::serve(listener, app, limits, "transport", async {
                     sd_rx.await.ok();
                 })
-                .await
+                .await;
+                Ok::<(), std::io::Error>(())
             });
 
             (

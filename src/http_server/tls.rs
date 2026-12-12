@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::server::TlsStream;
 
+use crate::accept::ConnectionCap;
 use crate::tls::ServerTls;
 
 /// Finished handshakes waiting for axum to take them.
@@ -39,9 +40,25 @@ impl TlsListener {
     ///
     /// The listener's local address cannot be read.
     pub fn new(listener: TcpListener, tls: ServerTls) -> io::Result<Self> {
+        Self::with_max_handshakes(listener, tls, 0)
+    }
+
+    /// [`new`](Self::new), with at most `max_handshakes` in flight (0 for no
+    /// limit). A connection past it is closed at accept and counted in
+    /// `http_server_connections_closed_total{reason="handshakes_over_limit"}`.
+    ///
+    /// # Errors
+    ///
+    /// The listener's local address cannot be read.
+    pub fn with_max_handshakes(
+        listener: TcpListener,
+        tls: ServerTls,
+        max_handshakes: usize,
+    ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (sender, connections) = mpsc::channel(HANDSHAKED_BACKLOG);
-        let accept_loop = tokio::spawn(accept_loop(listener, tls, sender));
+        let cap = ConnectionCap::new(max_handshakes);
+        let accept_loop = tokio::spawn(accept_loop(listener, tls, cap, sender));
         Ok(Self {
             connections,
             local_addr,
@@ -76,6 +93,7 @@ impl axum::serve::Listener for TlsListener {
 async fn accept_loop(
     listener: TcpListener,
     tls: ServerTls,
+    cap: ConnectionCap,
     sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 ) {
     loop {
@@ -86,11 +104,24 @@ async fn accept_loop(
                 continue;
             }
         };
+        let Some(slot) = cap.admit() else {
+            #[cfg(feature = "metrics-core")]
+            metrics::counter!(
+                "http_server_connections_closed_total",
+                "server" => "http",
+                "reason" => "handshakes_over_limit"
+            )
+            .increment(1);
+            tracing::debug!(%peer, "HTTP connection closed over the TLS handshake limit");
+            continue;
+        };
         let tls = tls.clone();
         let sender = sender.clone();
         tokio::spawn(async move {
             // accept counts and logs a failed handshake.
-            if let Ok(stream) = tls.accept(stream, Some(peer)).await {
+            let handshake = tls.accept(stream, Some(peer)).await;
+            drop(slot);
+            if let Ok(stream) = handshake {
                 let _ = sender.send((stream, peer)).await;
             }
         });

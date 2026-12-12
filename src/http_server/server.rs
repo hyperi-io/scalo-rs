@@ -8,13 +8,13 @@
 
 //! HTTP server implementation using axum.
 
+use crate::http_server::serve::{Limits, serve};
 #[cfg(feature = "tls")]
 use crate::http_server::tls::TlsListener;
 use crate::http_server::{HttpServerConfig, HttpServerError, Result};
 #[cfg(feature = "tls")]
 use crate::tls::{ServerTls, ServerTlsOptions};
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -206,6 +206,12 @@ impl HttpServer {
             listener,
             ready: Arc::clone(&self.ready),
             shutdown_timeout: self.config.shutdown_timeout(),
+            limits: Limits {
+                max_open_connections: self.config.max_open_connections,
+                header_read_timeout: (self.config.header_read_timeout_ms > 0)
+                    .then(|| self.config.header_read_timeout()),
+                http2: self.config.enable_http2,
+            },
             #[cfg(feature = "tls")]
             tls,
             #[cfg(feature = "health")]
@@ -270,6 +276,7 @@ struct Prepared {
     app: Router,
     ready: Arc<AtomicBool>,
     shutdown_timeout: Duration,
+    limits: Limits,
     #[cfg(feature = "tls")]
     tls: Option<ServerTls>,
     #[cfg(feature = "health")]
@@ -293,12 +300,17 @@ impl Prepared {
         }
         #[cfg(feature = "tls")]
         if let Some(tls) = self.tls {
-            let listener = TlsListener::new(self.listener, tls)?;
+            let listener = TlsListener::with_max_handshakes(
+                self.listener,
+                tls,
+                self.limits.max_open_connections,
+            )?;
             return drive(
                 listener,
                 self.app,
                 self.ready,
                 self.shutdown_timeout,
+                self.limits,
                 shutdown,
             )
             .await;
@@ -308,6 +320,7 @@ impl Prepared {
             self.app,
             self.ready,
             self.shutdown_timeout,
+            self.limits,
             shutdown,
         )
         .await
@@ -326,11 +339,12 @@ async fn drive<L, F>(
     app: Router,
     ready: Arc<AtomicBool>,
     shutdown_timeout: Duration,
+    limits: Limits,
     shutdown: F,
 ) -> Result<()>
 where
     L: axum::serve::Listener,
-    L::Addr: std::fmt::Debug,
+    L::Addr: Clone + Send + Sync + 'static,
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel();
@@ -339,14 +353,11 @@ where
         ready.store(false, Ordering::SeqCst);
         let _ = drain_started_tx.send(());
     };
-    // WithGracefulShutdown is IntoFuture, not Future.
-    let serve = axum::serve(listener, app)
-        .with_graceful_shutdown(signal)
-        .into_future();
+    let serve = serve(listener, app, limits, "http", signal);
     tokio::pin!(serve);
 
     tokio::select! {
-        result = &mut serve => result.map_err(HttpServerError::Io)?,
+        () = &mut serve => {}
         () = async {
             let _ = drain_started_rx.await;
             tokio::time::sleep(shutdown_timeout).await;

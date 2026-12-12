@@ -42,6 +42,7 @@
 
 mod config;
 mod error;
+pub(crate) mod serve;
 mod server;
 #[cfg(feature = "tls")]
 mod tls;

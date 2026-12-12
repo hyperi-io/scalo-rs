@@ -134,7 +134,7 @@ auth = [
     "reqwest/query",
     "reqwest/form",
 ]
-http-server = ["axum", "tower", "tower-http", "tokio", "tracing"]
+http-server = ["axum", "tower", "tower-http", "tokio", "tracing", "dep:hyper", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/server-graceful", "hyper-util/service"]
 
 # The zstd, LZ4 and gzip engines behind scalo::compression, and tonic's gzip and zstd: docs/compression.md
 compression = ["zstd", "lz4_flex", "dep:flate2", "tonic?/gzip", "tonic?/zstd"]
@@ -359,6 +359,8 @@ prost-types = { version = ">=0.14.6, <0.15", optional = true }
 tokio-stream = { version = ">=0.1.19, <0.2", features = ["net"], optional = true }
 # Endpoint::connect_with_connector_lazy takes it, so the connect timeout covers the TLS handshake.
 hyper-util = { version = ">=0.1.21, <0.2", features = ["client-legacy", "tokio"], optional = true }
+# The request body type the HTTP server's connections hand to axum. Already in the graph through axum.
+hyper = { version = ">=1.13.1, <2", default-features = false, optional = true }
 # The `Uri` the proxy matcher and tonic's connector take. Already in the graph through hyper.
 http = { version = ">=1.6.0, <2", optional = true }
 

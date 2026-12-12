@@ -6123,6 +6123,7 @@ dependencies = [
  "hkdf",
  "http",
  "httpdate",
+ "hyper",
  "hyper-util",
  "ipnet",
  "ipnet-trie",

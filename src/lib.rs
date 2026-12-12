@@ -180,7 +180,7 @@ pub mod metrics;
 
 #[cfg(any(
     feature = "metrics",
-    all(feature = "http-server", feature = "tls"),
+    feature = "http-server",
     feature = "transport-grpc",
     feature = "transport-syslog"
 ))]

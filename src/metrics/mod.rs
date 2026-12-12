@@ -1631,13 +1631,15 @@ async fn run_axum_server(
 ) {
     let _upkeep = spawn_upkeep(handle);
 
-    // Run axum server with graceful shutdown
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.await;
-        })
-        .await
-        .unwrap_or_else(|e| tracing::error!(error = %e, "Metrics axum server error"));
+    let limits = crate::http_server::serve::Limits {
+        max_open_connections: MAX_CONNECTIONS,
+        header_read_timeout: Some(REQUEST_READ_TIMEOUT),
+        http2: true,
+    };
+    crate::http_server::serve::serve(listener, app, limits, "metrics", async move {
+        let _ = shutdown_rx.await;
+    })
+    .await;
 }
 
 /// Standard latency histogram buckets.
