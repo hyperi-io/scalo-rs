@@ -16,16 +16,16 @@
 //! - `dlq_b64`: one `dlq` rule matching the 15 error records.
 //!
 //! The digest weighs each kept record at its place in the fixture, so a record
-//! kept or removed wrongly changes it. The expected set is chosen from the
-//! fixture text, not by the engine.
+//! kept or removed wrongly changes it.
 
+use bench_harness::{Arm, BatchIteration};
 use scalo::transport::filter::{
     FilterAction, FilterRule, TransportFilterEngine, TransportFilterTierConfig,
 };
 use scalo::transport::{Record, SendResult};
 
-use crate::harness::{Arm, Case, threads};
-use crate::records::{B, fixture, records, weigh};
+use crate::digests::{UNKEYED, WITHOUT_DEBUG, WITHOUT_ERROR};
+use crate::records::{B, N, fixture, records, weigh};
 
 /// A rule, the fixture text its matches hold, and the action it takes.
 #[derive(Clone, Copy)]
@@ -54,35 +54,29 @@ fn engine(rule: Option<Rule>) -> TransportFilterEngine {
         .expect("tier-1 rule")
 }
 
-fn arm(name: &'static str, step: Step) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
+fn arm(name: &'static str, step: Step, expect: u64) -> Arm {
+    let arm = Arm::batch(name, N, B, move || {
+        let lines = fixture();
         let batch: Vec<Record> = records(&lines, |_| "");
         let rule = match step {
             Step::Filter(rule) => rule,
             Step::Copy => None,
         };
-        let kept = |line: &[u8]| {
-            rule.is_none_or(|rule| {
-                !line
-                    .windows(rule.holds.len())
-                    .any(|w| w == rule.holds.as_bytes())
-            })
-        };
-        let want = lines
+        let removed = lines
             .iter()
-            .enumerate()
-            .filter(|(_, line)| kept(line))
-            .fold(0_u64, |sum, (place, line)| {
-                sum.wrapping_add(weigh(place, line, ""))
-            });
-        let removed = lines.iter().filter(|line| !kept(line)).count() as u64;
+            .filter(|line| {
+                rule.is_some_and(|rule| {
+                    line.windows(rule.holds.len())
+                        .any(|w| w == rule.holds.as_bytes())
+                })
+            })
+            .count() as u64;
         let answer = match rule.map(|rule| rule.action) {
             Some(FilterAction::Dlq) => "FilteredDlq",
             Some(FilterAction::Drop) | None => "Ok",
         };
         let engine = engine(rule);
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let iteration: BatchIteration = Box::new(move |_: usize| {
             let copy: Vec<Record> = batch.clone();
             let (kept, result): (Vec<(usize, Record)>, SendResult) = match step {
                 Step::Copy => (copy.into_iter().enumerate().collect(), SendResult::Ok),
@@ -101,60 +95,57 @@ fn arm(name: &'static str, step: Step) -> Arm {
             let sum = kept.iter().fold(0_u64, |sum, (place, record)| {
                 sum.wrapping_add(weigh(*place, &record.payload, ""))
             });
-            (kept.len() as u64 + removed, sum)
+            (sum, kept.len() as u64 + removed)
         });
-        Case {
-            name,
-            b: B,
-            path: match step {
-                Step::Copy => "copy",
-                Step::Filter(None) => "filter none",
-                Step::Filter(Some(_)) => "filter tier 1",
-            },
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify: None,
-        }
+        iteration
     })
+    .expect(expect)
+    .interference_sensitive(false);
+    match step {
+        Step::Copy => arm.path("copy").control(),
+        Step::Filter(None) => arm.path("filter none"),
+        Step::Filter(Some(_)) => arm.path("filter tier 1"),
+    }
 }
 
 /// W6's arms.
 pub fn arms() -> Vec<Arm> {
     let rule = |expression, holds, action| {
-        Some(Rule {
+        Step::Filter(Some(Rule {
             expression,
             holds,
             action,
-        })
+        }))
     };
     vec![
-        arm("copy_b64", Step::Copy),
-        arm("none_b64", Step::Filter(None)),
+        arm("copy_b64", Step::Copy, UNKEYED),
+        arm("none_b64", Step::Filter(None), UNKEYED),
         arm(
             "miss_b64",
-            Step::Filter(rule(
+            rule(
                 r#"level == "fatal""#,
                 r#""level":"fatal""#,
                 FilterAction::Drop,
-            )),
+            ),
+            UNKEYED,
         ),
         arm(
             "drop_b64",
-            Step::Filter(rule(
+            rule(
                 r#"level == "debug""#,
                 r#""level":"debug""#,
                 FilterAction::Drop,
-            )),
+            ),
+            WITHOUT_DEBUG,
         ),
         arm(
             "dlq_b64",
-            Step::Filter(rule(
+            rule(
                 r#"level == "error""#,
                 r#""level":"error""#,
                 FilterAction::Dlq,
-            )),
+            ),
+            WITHOUT_ERROR,
         ),
     ]
 }

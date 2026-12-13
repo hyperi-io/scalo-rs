@@ -15,17 +15,19 @@
 //!   whole block in one call.
 //! - `two_routes_b64`: A/B against `one_route_b64`, not cumulative: records
 //!   alternate between `a` and `b`, so the block is grouped by sender first.
+//!   Route `a`'s records come back first, then `b`'s.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bench_harness::{Arm, BatchIteration};
 use scalo::transport::{
     AnySender, DynTransportSender, MemoryConfig, MemoryTransport, Record, RoutedSender,
     TransportReceiver, TransportSender,
 };
 
-use crate::harness::{Arm, Case, threads};
-use crate::records::{B, digest, expected, fixture, records};
+use crate::digests::{ROUTE_A, ROUTES_AB};
+use crate::records::{B, N, digest, fixture, records};
 
 /// Which keys the batch carries.
 #[derive(Clone, Copy)]
@@ -53,26 +55,9 @@ fn route() -> Arc<MemoryTransport> {
     Arc::new(MemoryTransport::new(&config).expect("memory transport"))
 }
 
-/// The digest of the batch as the routes hand it back: route `a`'s records in
-/// order, then `b`'s.
-fn want(lines: &[Vec<u8>], split: Split) -> u64 {
-    let Split::Two = split else {
-        return expected(lines, |_| "a");
-    };
-    let order: Vec<Vec<u8>> = lines
-        .iter()
-        .step_by(2)
-        .chain(lines.iter().skip(1).step_by(2))
-        .cloned()
-        .collect();
-    expected(&order, |place| if place < B / 2 { "a" } else { "b" })
-}
-
 fn arm(name: &'static str, split: Split) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
-        let batch: Vec<Record> = records(&lines, key(split));
-        let want = want(&lines, split);
+    let arm = Arm::batch(name, N, B, move || {
+        let batch: Vec<Record> = records(&fixture(), key(split));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("current-thread runtime");
@@ -88,10 +73,10 @@ fn arm(name: &'static str, split: Split) -> Arm {
             ),
         ]);
         let sender = RoutedSender::new(routes, None);
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let iteration: BatchIteration = Box::new(move |_: usize| {
             let copy: Vec<Record> = batch.clone();
             if let Split::Copy = split {
-                return (copy.len() as u64, digest(&copy));
+                return (digest(&copy), copy.len() as u64);
             }
             runtime.block_on(async {
                 let sent = sender.send_batch(&copy).await;
@@ -100,24 +85,16 @@ fn arm(name: &'static str, split: Split) -> Arm {
                 if let Split::Two = split {
                     out.extend(b.recv(B).await.expect("recv b").records);
                 }
-                (out.len() as u64, digest(&out))
+                (digest(&out), out.len() as u64)
             })
         });
-        Case {
-            name,
-            b: B,
-            path: match split {
-                Split::Copy => "copy",
-                Split::One => "routed one sender",
-                Split::Two => "routed grouped",
-            },
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify: None,
-        }
-    })
+        iteration
+    });
+    match split {
+        Split::Copy => arm.expect(ROUTE_A).path("copy").control(),
+        Split::One => arm.expect(ROUTE_A).path("routed one sender"),
+        Split::Two => arm.expect(ROUTES_AB).path("routed grouped"),
+    }
 }
 
 /// W2's arms.

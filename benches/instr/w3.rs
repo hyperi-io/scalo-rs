@@ -15,20 +15,21 @@
 //! - `gzip_b64`, `zstd_b64`: then that buffer compressed at the codec's
 //!   default level. A/B against each other, each cumulative on `encode_b64`.
 //!
-//! The encoded arms are checked by decoding their last output with prost,
-//! flate2 and zstd directly.
+//! Setup runs an encoding arm once and decodes its output with prost, flate2
+//! and zstd directly, before the count.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use bench_harness::{Arm, BatchIteration};
 use prost::Message;
 use scalo::compression::{Codec, Compression, Compressor};
 use scalo::transport::Record;
 use scalo::transport::grpc::batch::records_to_proto;
 use scalo::transport::grpc::proto;
 
-use crate::harness::{Arm, Case, Verify, threads};
-use crate::records::{B, digest, expected, fixture, records, weigh};
+use crate::digests::EVENTS;
+use crate::records::{B, N, digest, fixture, records, weigh};
 
 /// How far each arm runs.
 #[derive(Clone, Copy)]
@@ -66,10 +67,8 @@ fn decode(bytes: &[u8], codec: Option<Codec>) -> proto::Batch {
 }
 
 fn arm(name: &'static str, step: Step) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
-        let batch: Vec<Record> = records(&lines, |_| "events");
-        let want = expected(&lines, |_| "events");
+    let arm = Arm::batch(name, N, B, move || {
+        let batch: Vec<Record> = records(&fixture(), |_| "events");
         let last: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
         let out = Rc::clone(&last);
         let mut compressor = match step {
@@ -79,13 +78,13 @@ fn arm(name: &'static str, step: Step) -> Arm {
             Step::Copy | Step::ToProto | Step::Encode => None,
         };
         let mut encoded: Vec<u8> = Vec::new();
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let mut iteration: BatchIteration = Box::new(move |_: usize| {
             let copy: Vec<Record> = batch.clone();
             if let Step::Copy = step {
-                return (copy.len() as u64, digest(&copy));
+                return (digest(&copy), copy.len() as u64);
             }
             let message = records_to_proto(copy);
-            let done = (message.records.len() as u64, proto_digest(&message));
+            let done = (proto_digest(&message), message.records.len() as u64);
             if let Step::ToProto = step {
                 return done;
             }
@@ -101,31 +100,27 @@ fn arm(name: &'static str, step: Step) -> Arm {
             }
             done
         });
-        let verify: Option<Verify> = match step {
-            Step::Copy | Step::ToProto => None,
-            Step::Encode => Some(Box::new(move || {
-                proto_digest(&decode(&last.borrow(), None))
-            })),
-            Step::Compress(codec) => Some(Box::new(move || {
-                proto_digest(&decode(&last.borrow(), Some(codec)))
-            })),
+        let codec = match step {
+            Step::Copy | Step::ToProto => return iteration,
+            Step::Encode => None,
+            Step::Compress(codec) => Some(codec),
         };
-        Case {
-            name,
-            b: B,
-            path: match step {
-                Step::Copy => "copy",
-                Step::ToProto | Step::Encode => "grpc batch",
-                Step::Compress(Codec::Gzip) => "grpc batch gzip",
-                Step::Compress(_) => "grpc batch zstd",
-            },
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify,
-        }
+        iteration(0);
+        let decoded = proto_digest(&decode(&last.borrow(), codec));
+        assert_eq!(
+            decoded, EVENTS,
+            "{name}: decoded output differs from the fixture"
+        );
+        iteration
     })
+    .expect(EVENTS)
+    .interference_sensitive(false);
+    match step {
+        Step::Copy => arm.path("copy").control(),
+        Step::ToProto | Step::Encode => arm.path("grpc batch"),
+        Step::Compress(Codec::Gzip) => arm.path("grpc batch gzip"),
+        Step::Compress(_) => arm.path("grpc batch zstd"),
+    }
 }
 
 /// W3's arms.

@@ -14,11 +14,11 @@
 //!   completion boundary is the receive.
 //! - `commit_b64`: then a `commit` of the batch's tokens.
 
+use bench_harness::{Arm, BatchIteration};
 use scalo::transport::{MemoryConfig, MemoryTransport, Record, TransportReceiver, TransportSender};
-use tokio::runtime::Runtime;
 
-use crate::harness::{Arm, Case, threads};
-use crate::records::{B, digest, expected, fixture, records};
+use crate::digests::EVENTS;
+use crate::records::{B, N, digest, fixture, records};
 
 /// How far each arm runs.
 #[derive(Clone, Copy)]
@@ -28,27 +28,21 @@ enum Step {
     Commit,
 }
 
-fn runtime() -> Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("current-thread runtime")
-}
-
 fn arm(name: &'static str, step: Step) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
-        let batch: Vec<Record> = records(&lines, |_| "events");
-        let want = expected(&lines, |_| "events");
-        let runtime = runtime();
+    let arm = Arm::batch(name, N, B, move || {
+        let batch: Vec<Record> = records(&fixture(), |_| "events");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime");
         let config = MemoryConfig {
             buffer_size: B,
             ..MemoryConfig::default()
         };
         let transport = MemoryTransport::new(&config).expect("memory transport");
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let iteration: BatchIteration = Box::new(move |_: usize| {
             let copy: Vec<Record> = batch.clone();
             if let Step::Copy = step {
-                return (copy.len() as u64, digest(&copy));
+                return (digest(&copy), copy.len() as u64);
             }
             runtime.block_on(async {
                 let sent = transport.send_batch(&copy).await;
@@ -60,20 +54,17 @@ fn arm(name: &'static str, step: Step) -> Arm {
                         .await
                         .expect("commit");
                 }
-                (received.records.len() as u64, digest(&received.records))
+                (digest(&received.records), received.records.len() as u64)
             })
         });
-        Case {
-            name,
-            b: B,
-            path: "memory",
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify: None,
-        }
+        iteration
     })
+    .expect(EVENTS)
+    .path("memory");
+    match step {
+        Step::Copy => arm.control(),
+        Step::SendRecv | Step::Commit => arm,
+    }
 }
 
 /// W1's arms.

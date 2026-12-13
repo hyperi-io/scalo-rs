@@ -17,12 +17,13 @@
 //!   with its default fixed gate, and `SinkStack` with the adaptive gate.
 //!
 //! The drain and sync intervals are an hour, so neither timer fires inside a
-//! count, and blocking-pool threads are kept for an hour, so the spool's open
-//! thread is still there at teardown.
+//! count, and blocking-pool threads are kept for an hour, so the thread the
+//! spool opened on is still there at teardown.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use bench_harness::{Arm, BatchIteration};
 use scalo::sink_stack::{AdaptiveConfig, SinkStack, SinkStackConfig};
 use scalo::tiered_sink::{TieredSink, TieredSinkConfig};
 use scalo::transport::{
@@ -31,8 +32,11 @@ use scalo::transport::{
 };
 use tokio::runtime::Runtime;
 
-use crate::harness::{Arm, Case, threads};
-use crate::records::{B, digest, expected, fixture, records};
+use crate::digests::ROUTE_A;
+use crate::records::{B, N, digest, fixture, records};
+
+/// The threads setup leaves running: the blocking-pool thread the spool opened on.
+pub const THREADS: [&str; 1] = ["tokio-rt-worker"];
 
 /// How far each arm runs.
 #[derive(Clone, Copy)]
@@ -57,6 +61,7 @@ struct Held {
 fn held() -> Held {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .on_thread_start(bench_harness::worker_started)
         .thread_keep_alive(Duration::from_secs(3600))
         .build()
         .expect("current-thread runtime");
@@ -92,15 +97,13 @@ fn held() -> Held {
 }
 
 fn arm(name: &'static str, step: Step) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
-        let batch: Vec<Record> = records(&lines, |_| "a");
-        let want = expected(&lines, |_| "a");
+    let arm = Arm::batch(name, N, B, move || {
+        let batch: Vec<Record> = records(&fixture(), |_| "a");
         let held = held();
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let iteration: BatchIteration = Box::new(move |_: usize| {
             let copy: Vec<Record> = batch.clone();
             if let Step::Copy = step {
-                return (copy.len() as u64, digest(&copy));
+                return (digest(&copy), copy.len() as u64);
             }
             held.runtime.block_on(async {
                 match step {
@@ -124,26 +127,20 @@ fn arm(name: &'static str, step: Step) -> Arm {
                     }
                 }
                 let out: Vec<Record> = held.memory.recv(B).await.expect("recv").records;
-                (out.len() as u64, digest(&out))
+                (digest(&out), out.len() as u64)
             })
         });
-        Case {
-            name,
-            b: B,
-            path: match step {
-                Step::Copy => "copy",
-                Step::Direct => "memory send recv",
-                Step::Tiered => "tiered hot path",
-                Step::Stack => "sink stack fixed",
-                Step::Adaptive => "sink stack adaptive",
-            },
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify: None,
-        }
+        iteration
     })
+    .expect(ROUTE_A)
+    .threads(THREADS);
+    match step {
+        Step::Copy => arm.path("copy").control(),
+        Step::Direct => arm.path("memory send recv"),
+        Step::Tiered => arm.path("tiered hot path"),
+        Step::Stack => arm.path("sink stack fixed"),
+        Step::Adaptive => arm.path("sink stack adaptive"),
+    }
 }
 
 /// W7's arms.

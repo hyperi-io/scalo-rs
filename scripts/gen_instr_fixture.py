@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 # Project:   scalo
 # File:      scripts/gen_instr_fixture.py
-# Purpose:   Write or check the instr bench's fixed-seed record fixture
+# Purpose:   Write or check the instr bench's fixed-seed record fixture and its committed digests
 #
 # License:   Apache-2.0
 # Copyright: (c) 2026 HYPERI PTY LIMITED
-"""Write benches/instr/fixtures/records.ndjson: 64 JSON log lines, 136 B to 2.6 KiB.
+"""Write benches/instr/fixtures/records.ndjson and benches/instr/digests.rs.
 
-The seed is fixed, so every run writes the same bytes. Changing the output changes
-every arm's input fingerprint, which restarts every W row's baseline.
+The fixture is 64 JSON log lines, 136 B to 2.6 KiB. The seed is fixed, so every run
+writes the same bytes. Changing the output changes every arm's input fingerprint,
+which restarts every W row's baseline.
 
-    scripts/gen_instr_fixture.py            # rewrite the fixture
-    scripts/gen_instr_fixture.py --check    # fail when the committed fixture differs
+digests.rs holds each arm's one-batch digest, worked out here rather than by the
+bench, so a bench that gets its answer wrong can't agree with itself.
+
+    scripts/gen_instr_fixture.py            # rewrite both files
+    scripts/gen_instr_fixture.py --check    # fail when either committed file differs
 """
 
 import json
 import random
 import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
-FIXTURE = (
-    Path(__file__).resolve().parent.parent / "benches/instr/fixtures/records.ndjson"
-)
+INSTR = Path(__file__).resolve().parent.parent / "benches/instr"
+FIXTURE = INSTR / "fixtures/records.ndjson"
+DIGESTS = INSTR / "digests.rs"
+MASK = (1 << 64) - 1
 WORDS = [
     *("request", "completed", "upstream", "timeout", "retry", "backoff", "session"),
     *("login", "failure", "accepted", "rejected", "cache", "miss", "hit", "write"),
@@ -59,8 +65,89 @@ def records() -> str:
     return "\n".join(lines) + "\n"
 
 
+def weigh(place: int, payload: bytes, key: str) -> int:
+    """Return one record's share of a digest, as records.rs `weigh` computes it."""
+    first = payload[0] if payload else 0
+    last = payload[-1] if payload else 0
+    folded = 0
+    for byte in key.encode():
+        folded = ((folded * 31) & MASK) ^ byte
+    mixed = len(payload) ^ first << 16 ^ last << 24 ^ (folded << 32) & MASK
+    return (place + 1) * mixed & MASK
+
+
+def keyed(lines: Sequence[bytes], key: Callable[[int], str]) -> int:
+    """Return the digest of `lines` in order, each keyed by `key(place)`."""
+    total = 0
+    for place, line in enumerate(lines):
+        total = (total + weigh(place, line, key(place))) & MASK
+    return total
+
+
+def dlq_share(lines: Sequence[bytes]) -> int:
+    """Return W4's digest: each record's first byte and original length."""
+    total = 0
+    for place, line in enumerate(lines):
+        length = ((place + 1) * len(line) & MASK) << 8 & MASK
+        total = (total + weigh(place, line[:1], "") + length) & MASK
+    return total
+
+
+def kept_without(lines: Sequence[bytes], holds: bytes) -> int:
+    """Return W6's digest of the lines a filter keeps, at their fixture places."""
+    total = 0
+    for place, line in enumerate(lines):
+        if holds not in line:
+            total = (total + weigh(place, line, "")) & MASK
+    return total
+
+
+def digests(text: str) -> str:
+    """Return digests.rs for the fixture `text`."""
+    lines = [line.encode() for line in text.splitlines() if line]
+    half = len(lines) // 2
+    routed = lines[0::2] + lines[1::2]
+    values = [
+        ("EVENTS", "Every record keyed `events`.", keyed(lines, lambda _: "events")),
+        ("ROUTE_A", "Every record keyed `a`.", keyed(lines, lambda _: "a")),
+        (
+            "ROUTES_AB",
+            "Route `a`'s records (the even places), then route `b`'s.",
+            keyed(routed, lambda place: "a" if place < half else "b"),
+        ),
+        ("UNKEYED", "Every record with no key.", keyed(lines, lambda _: "")),
+        ("DLQ_SHARE", "Each record's first byte and length.", dlq_share(lines)),
+        (
+            "WITHOUT_DEBUG",
+            "The records a debug-level drop keeps.",
+            kept_without(lines, b'"level":"debug"'),
+        ),
+        (
+            "WITHOUT_ERROR",
+            "The records an error-level dead-letter keeps.",
+            kept_without(lines, b'"level":"error"'),
+        ),
+    ]
+    out = [
+        "// Project:   scalo",
+        "// File:      benches/instr/digests.rs",
+        "// Purpose:   Each arm's committed one-batch digest, from the fixture alone",
+        "// Language:  Rust",
+        "//",
+        "// License:   Apache-2.0",
+        "// Copyright: (c) 2026 HYPERI PTY LIMITED",
+        "",
+        "//! Written by `scripts/gen_instr_fixture.py`, never by hand.",
+    ]
+    for name, doc, value in values:
+        digits = f"{value:016x}"
+        grouped = "_".join(digits[at : at + 4] for at in range(0, 16, 4))
+        out += ["", f"/// {doc}", f"pub const {name}: u64 = 0x{grouped};"]
+    return "\n".join(out) + "\n"
+
+
 def main(argv: list[str]) -> int:
-    """Rewrite the fixture, or with --check compare it with the generator's output.
+    """Rewrite the fixture and digests, or with --check compare them with the output.
 
     Args:
         argv: The arguments after the program name.
@@ -69,15 +156,21 @@ def main(argv: list[str]) -> int:
         0 on success, 1 when --check finds a difference, 2 on a usage error.
     """
     text = records()
+    files = {FIXTURE: text, DIGESTS: digests(text)}
     if argv == ["--check"]:
-        if FIXTURE.read_text(encoding="utf-8") != text:
-            sys.stderr.write(f"{FIXTURE} differs from the generator's output\n")
-            return 1
-        return 0
+        stale = [
+            path
+            for path, want in files.items()
+            if not path.is_file() or path.read_text(encoding="utf-8") != want
+        ]
+        for path in stale:
+            sys.stderr.write(f"{path} differs from the generator's output\n")
+        return 1 if stale else 0
     if argv:
         sys.stderr.write("usage: gen_instr_fixture.py [--check]\n")
         return 2
-    FIXTURE.write_text(text, encoding="utf-8", newline="\n")
+    for path, want in files.items():
+        path.write_text(want, encoding="utf-8", newline="\n")
     sizes = sorted(len(line) for line in text.splitlines())
     median = sizes[len(sizes) // 2]
     sys.stdout.write(
