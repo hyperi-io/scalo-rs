@@ -113,6 +113,7 @@ fn json_to_vector_value(value: &serde_json::Value) -> event::Value {
             if let Some(i) = n.as_i64() {
                 Some(Kind::Integer(i))
             } else {
+                // Vector's wire Value has int64 and double and no u64, so a u64 above i64::MAX becomes Float.
                 Some(Kind::Float(n.as_f64().unwrap_or(0.0)))
             }
         }
