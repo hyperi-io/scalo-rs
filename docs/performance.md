@@ -12,18 +12,18 @@ On the bench host, in order:
 2. Check the 1-minute load is under 0.1 (`uptime`).
 3. Build unpinned: `hyperi-ci bench install-runner`, then `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack --no-run`.
 4. Warm CPU 0 for 45 s (`taskset -c 0 timeout 45 sh -c 'while :; do :; done'`), then run pinned:
-   `taskset -c 0 cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack -- --default-tool=perf --nocapture`.
+   `taskset -c 0 cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack -- --default-tool=perf`.
    To run one workload, append a filter. It matches the whole `FILE::GROUP::FUNCTION::ID` path, so W4 is `'*::dlq_entry::*'`.
 
-Each arm's teardown prints a `BENCH_ROW` JSON line: its fixture fingerprint, records completed, output digest, allocator and threads. A count that isn't N x B, a digest that differs from the fixture's or a thread that appeared during the run fails the bench.
+A count that isn't N x B, a batch digest other than the arm's in `benches/instr/digests.rs` or a thread that started or ended during the run fails the bench. With `BENCH_ROWS_FILE` set, each arm's teardown appends one `BENCH_ROW` JSON line to it. A plain `cargo bench` runs the checks and records no row.
 
 Two back-to-back runs on the bench host differed by at most 0.0007% on any arm, so a smaller change is noise.
 
 The target compiles on Windows and macOS to an empty `main`, because Gungraun is Linux only.
 
-A base-vs-head comparison uses `hyperi-ci bench table`, which reads the `bench:` block in `.hyperi-ci.yaml`. `--before <rev> --after <rev> --build-only --out <dir>` builds both revisions in one directory path. `--wait-load <dir> --cpus 0,2` waits for a quiet host and warms the CPUs. `--reuse <dir> --cpus 0,2` runs the ABBA blocks and writes the table. `--reuse` reads grippo-bench-harness's inventory file (ported from Derek's Gungraun bench automation framework) and the rows it writes to `BENCH_ROWS_FILE`. The local harness copy writes no inventory and prints its rows to stdout, so until scalo takes the harness a comparison is two pinned runs read by hand. Per-function attribution uses Gungraun's callgrind tool (`--default-tool=callgrind`) to diagnose a count, and its counts never enter a table.
+A base-vs-head comparison uses `hyperi-ci bench table`, which reads the `bench:` block in `.hyperi-ci.yaml`. `--before <rev> --after <rev> --build-only --out <dir>` builds both revisions in one directory path. `--wait-load <dir> --cpus 0,2` waits for a quiet host and warms the CPUs. `--reuse <dir> --cpus 0,2` runs the ABBA blocks and writes the table. `--reuse` reads bench-harness's inventory file (ported from Derek's Gungraun bench automation framework) and the rows it writes to `BENCH_ROWS_FILE`. Per-function attribution uses Gungraun's callgrind tool (`--default-tool=callgrind`) to diagnose a count, and its counts never enter a table.
 
-`scripts/gen_instr_fixture.py` regenerates `benches/instr/fixtures/records.ndjson` from a fixed seed, and `--check` fails when the committed fixture differs.
+`scripts/gen_instr_fixture.py` regenerates `benches/instr/fixtures/records.ndjson` from a fixed seed and works out each arm's digest into `benches/instr/digests.rs`. `--check` fails when either committed file differs.
 
 ## Techniques
 
@@ -65,7 +65,7 @@ W3 is the gRPC wire, what the gRPC sender does to a batch before the wire. Code 
 | `gzip_b64` | gzip at its default level, A/B with `zstd_b64` | grpc batch gzip | batch | |
 | `zstd_b64` | zstd at its default level | grpc batch zstd | batch | |
 
-The encoded arms decode their last output with prost, flate2 and zstd in teardown and compare it with the fixture.
+Setup checks each encoded arm's output decodes to the fixture with prost, flate2 and zstd.
 
 W4 is the DLQ entry, what a service does to dead-letter a batch up to the NDJSON a backend writes. Code it enters: `src/dlq/entry.rs` (`DlqEntry::new`, `truncate_to`, the `Serialize` impl that files a JSON payload under `_json`).
 
@@ -76,7 +76,7 @@ W4 is the DLQ entry, what a service does to dead-letter a batch up to the NDJSON
 | `write_b64` | each entry serialised as an NDJSON line | dlq write | batch | |
 | `capped_b64` | A/B against `write_b64` at a 1 KiB cap: the longer records have their header read and their payload cut | dlq write capped | batch | |
 
-The written arms parse their last buffer back into entries in teardown. Their digest weighs each record's original length and first byte, which a cut payload keeps.
+Setup checks each written arm's buffer parses back into the fixture's entries. Their digest weighs each record's original length and first byte, which a cut payload keeps.
 
 W5 is ingest framing and the spill codec: an NDJSON body framed into records, then each spilled and replayed as the tiered sink does. Code it enters: `src/framing.rs` (`Ndjson`), `WorkBatch::from_ndjson`, `Record::encode` and `Record::decode` in `src/transport/work_batch.rs`.
 
@@ -87,7 +87,7 @@ W5 is ingest framing and the spill codec: an NDJSON body framed into records, th
 | `encode_b64` | each record encoded as a spill frame | spill encode | batch | |
 | `decode_b64` | each frame decoded back to a record | spill decode | batch | |
 
-`encode_b64` decodes its last frames in teardown and compares them with the fixture.
+Setup checks `encode_b64`'s frames decode to the fixture.
 
 W6 is the outbound filter engine: what a sender does to a batch when outbound filters are configured, before the wire. Code it enters: `src/transport/filter/mod.rs` (`partition_outbound`), `src/transport/filter/compiled.rs` (tier-1 rules).
 
@@ -119,5 +119,7 @@ W8 is the tiered sink's spill: a batch into `TieredSink` over a sender answering
 | --- | --- | --- | --- | --- |
 | `copy_b64` | the owned batch | copy | batch | |
 | `spill_b64` | spilled to the spool | tiered spill | batch | |
+
+The spool keeps every batch, so `spill_b64` warms on a throwaway batch. Setup first checks a batch drains from a second spool.
 
 No baseline is recorded yet: the counts come once `hyperi-ci bench table` builds both revisions the same way.

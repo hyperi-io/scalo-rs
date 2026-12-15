@@ -17,16 +17,17 @@
 //!   records have their header read and their payload cut.
 //!
 //! The digest weighs each record's original length and first byte, which a
-//! cut payload keeps. The written arms are checked by parsing their last
-//! buffer back into entries.
+//! cut payload keeps. Setup runs a written arm once and parses its buffer
+//! back into entries, before the count.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use bench_harness::{Arm, BatchIteration};
 use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, DlqEntry};
 
-use crate::harness::{Arm, Case, Verify, threads};
-use crate::records::{B, fixture, weigh};
+use crate::digests::DLQ_SHARE;
+use crate::records::{B, N, fixture, weigh};
 
 /// The cap `capped_b64` holds each entry to.
 const SMALL_CAP: usize = 1024;
@@ -51,27 +52,35 @@ fn entry_share(place: usize, entry: &DlqEntry) -> u64 {
     share(place, original, &entry.payload)
 }
 
+/// The digest of the entries in an NDJSON buffer.
+fn parsed(ndjson: &[u8]) -> u64 {
+    ndjson
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .enumerate()
+        .fold(0_u64, |sum, (place, line)| {
+            let entry: DlqEntry = serde_json::from_slice(line).expect("entry");
+            sum.wrapping_add(entry_share(place, &entry))
+        })
+}
+
 fn arm(name: &'static str, step: Step) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
-        let want = lines.iter().enumerate().fold(0_u64, |sum, (place, line)| {
-            sum.wrapping_add(share(place, line.len(), line))
-        });
-        let batch = lines.clone();
+    let arm = Arm::batch(name, N, B, move || {
+        let batch = fixture();
         let last: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
         let out = Rc::clone(&last);
         let cap = match step {
             Step::Write(cap) => cap,
             Step::Copy | Step::Entry => DEFAULT_MAX_PAYLOAD_BYTES,
         };
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let mut iteration: BatchIteration = Box::new(move |_: usize| {
             let mut sum = 0_u64;
             if let Step::Copy = step {
                 for (place, line) in batch.iter().enumerate() {
                     let copy: Vec<u8> = line.clone();
                     sum = sum.wrapping_add(share(place, copy.len(), &copy));
                 }
-                return (B as u64, sum);
+                return (sum, B as u64);
             }
             let mut out = out.borrow_mut();
             out.clear();
@@ -83,37 +92,26 @@ fn arm(name: &'static str, step: Step) -> Arm {
                     out.push(b'\n');
                 }
             }
-            (B as u64, sum)
+            (sum, B as u64)
         });
-        let verify: Option<Verify> = match step {
-            Step::Copy | Step::Entry => None,
-            Step::Write(_) => Some(Box::new(move || {
-                last.borrow()
-                    .split(|&b| b == b'\n')
-                    .filter(|line| !line.is_empty())
-                    .enumerate()
-                    .fold(0_u64, |sum, (place, line)| {
-                        let entry: DlqEntry = serde_json::from_slice(line).expect("entry");
-                        sum.wrapping_add(entry_share(place, &entry))
-                    })
-            })),
-        };
-        Case {
-            name,
-            b: B,
-            path: match step {
-                Step::Copy => "copy",
-                Step::Entry => "dlq entry",
-                Step::Write(SMALL_CAP) => "dlq write capped",
-                Step::Write(_) => "dlq write",
-            },
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify,
+        if let Step::Write(_) = step {
+            iteration(0);
+            let decoded = parsed(&last.borrow());
+            assert_eq!(
+                decoded, DLQ_SHARE,
+                "{name}: parsed entries differ from the fixture"
+            );
         }
+        iteration
     })
+    .expect(DLQ_SHARE)
+    .interference_sensitive(false);
+    match step {
+        Step::Copy => arm.path("copy").control(),
+        Step::Entry => arm.path("dlq entry"),
+        Step::Write(SMALL_CAP) => arm.path("dlq write capped"),
+        Step::Write(_) => arm.path("dlq write"),
+    }
 }
 
 /// W4's arms.

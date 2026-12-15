@@ -15,18 +15,19 @@
 //! - `encode_b64`: then each record encoded as a spill frame.
 //! - `decode_b64`: then each frame decoded back to a record.
 //!
-//! `encode_b64` is checked by decoding its last frames.
+//! Setup runs `encode_b64` once and decodes its frames, before the count.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use bench_harness::{Arm, BatchIteration};
 use bytes::Bytes;
 use scalo::framing::DecodeLimits;
 use scalo::transport::memory::MemoryToken;
 use scalo::transport::{Record, WorkBatch};
 
-use crate::harness::{Arm, Case, Verify, threads};
-use crate::records::{B, digest, expected, fixture, weigh};
+use crate::digests::UNKEYED;
+use crate::records::{B, N, digest, fixture, weigh};
 
 /// How far each arm runs.
 #[derive(Clone, Copy)]
@@ -43,15 +44,22 @@ const LIMITS: DecodeLimits = DecodeLimits {
     ..DecodeLimits::UNBOUNDED
 };
 
+/// The records `frames` decode to.
+fn replay(frames: &[Vec<u8>]) -> Vec<Record> {
+    frames
+        .iter()
+        .map(|frame| Record::decode(frame).expect("spill frame"))
+        .collect()
+}
+
 fn arm(name: &'static str, step: Step) -> Arm {
-    Arm::new(name, move || {
-        let (lines, fingerprint) = fixture();
-        let want = expected(&lines, |_| "");
+    let arm = Arm::batch(name, N, B, move || {
+        let lines = fixture();
         let blob: Vec<u8> = lines.join(&b'\n');
         let line_lens: Vec<usize> = lines.iter().map(Vec::len).collect();
         let last: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::with_capacity(B)));
         let out = Rc::clone(&last);
-        let iteration = Box::new(move |_: usize| -> (u64, u64) {
+        let mut iteration: BatchIteration = Box::new(move |_: usize| {
             let copy = Bytes::copy_from_slice(&blob);
             if let Step::Copy = step {
                 let mut at = 0;
@@ -60,52 +68,40 @@ fn arm(name: &'static str, step: Step) -> Arm {
                     sum = sum.wrapping_add(weigh(place, &copy[at..at + len], ""));
                     at += len + 1;
                 }
-                return (B as u64, sum);
+                return (sum, B as u64);
             }
             let batch: WorkBatch<MemoryToken> =
                 WorkBatch::from_ndjson(copy, &LIMITS).expect("frame");
             if let Step::Frame = step {
-                return (batch.records.len() as u64, digest(&batch.records));
+                return (digest(&batch.records), batch.records.len() as u64);
             }
             let mut frames = out.borrow_mut();
             frames.clear();
             frames.extend(batch.records.iter().map(Record::encode));
             if let Step::Encode = step {
-                return (batch.records.len() as u64, digest(&batch.records));
+                return (digest(&batch.records), batch.records.len() as u64);
             }
-            let replayed: Vec<Record> = frames
-                .iter()
-                .map(|frame| Record::decode(frame).expect("spill frame"))
-                .collect();
-            (replayed.len() as u64, digest(&replayed))
+            let replayed = replay(&frames);
+            (digest(&replayed), replayed.len() as u64)
         });
-        let verify: Option<Verify> = match step {
-            Step::Encode => Some(Box::new(move || {
-                let replayed: Vec<Record> = last
-                    .borrow()
-                    .iter()
-                    .map(|frame| Record::decode(frame).expect("spill frame"))
-                    .collect();
-                digest(&replayed)
-            })),
-            Step::Copy | Step::Frame | Step::Decode => None,
-        };
-        Case {
-            name,
-            b: B,
-            path: match step {
-                Step::Copy => "copy",
-                Step::Frame => "ndjson framing",
-                Step::Encode => "spill encode",
-                Step::Decode => "spill decode",
-            },
-            iteration,
-            expect: Box::new(move |_| (B as u64, want)),
-            fingerprint,
-            threads: threads(),
-            verify,
+        if let Step::Encode = step {
+            iteration(0);
+            let decoded = digest(&replay(&last.borrow()));
+            assert_eq!(
+                decoded, UNKEYED,
+                "{name}: decoded frames differ from the fixture"
+            );
         }
+        iteration
     })
+    .expect(UNKEYED)
+    .interference_sensitive(false);
+    match step {
+        Step::Copy => arm.path("copy").control(),
+        Step::Frame => arm.path("ndjson framing"),
+        Step::Encode => arm.path("spill encode"),
+        Step::Decode => arm.path("spill decode"),
+    }
 }
 
 /// W5's arms.

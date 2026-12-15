@@ -39,9 +39,13 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Lets the versionless git dev-dependency on bench-harness through. A git or path normal dependency still fails.
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# bench-harness, an instr bench dev-dependency pinned by rev.
+allow-git = ["https://github.com/hyperi-io/bench-harness-rs"]

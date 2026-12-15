@@ -8,8 +8,9 @@
 
 //! `cargo bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack
 //! -- --default-tool=perf` counts each arm's batches. Ids go by name so adding
-//! an arm doesn't shift a baseline. The target is ported from Derek's Gungraun
-//! bench automation framework.
+//! an arm doesn't shift a baseline. The arms, counted loop and teardown checks
+//! come from bench-harness, ported from Derek's Gungraun bench
+//! automation framework.
 //! docs/performance.md has the workloads, how to run them on the bench host
 //! and the tables.
 //!
@@ -37,7 +38,7 @@
 )]
 
 #[cfg(target_os = "linux")]
-mod harness;
+mod digests;
 #[cfg(target_os = "linux")]
 mod records;
 #[cfg(target_os = "linux")]
@@ -61,124 +62,163 @@ mod w8;
 use std::hint::black_box;
 
 #[cfg(target_os = "linux")]
-use gungraun::{library_benchmark, library_benchmark_group, main};
+use bench_harness::{Allocator, Arm, Case, Done, Workload, case, gungraun, run, teardown};
 #[cfg(target_os = "linux")]
-use harness::{Case, Ran, case, check, config, run};
+use gungraun::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group, main};
 
-/// Iterations a bench: the cheapest arm, `copy_b64`, counts past 1e8 instructions.
+/// The target and group names as Gungraun prints them, the front of each arm's `bench_key`.
 #[cfg(target_os = "linux")]
-const N: usize = 30_000;
+const MODULE: &str = "instr::transport";
+
+/// Each workload, the bench function that runs it, and its arms.
+#[cfg(target_os = "linux")]
+const WORKLOADS: [(&str, &str, fn() -> Vec<Arm>); 8] = [
+    ("W1", "memory", w1::arms),
+    ("W2", "routed", w2::arms),
+    ("W3", "grpc_wire", w3::arms),
+    ("W4", "dlq_entry", w4::arms),
+    ("W5", "ingest_spill", w5::arms),
+    ("W6", "outbound_filter", w6::arms),
+    ("W7", "sink_wrappers", w7::arms),
+    ("W8", "tiered_spill", w8::arms),
+];
+
+#[cfg(target_os = "linux")]
+fn workloads() -> Vec<Workload<'static>> {
+    WORKLOADS
+        .into_iter()
+        .map(|(label, function, arms)| (label, function, arms()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn setup(workload: &str, name: &str) -> Case {
+    let Some((_, _, arms)) = WORKLOADS.iter().find(|(label, _, _)| *label == workload) else {
+        unreachable!("invariant: every setup below names a workload in WORKLOADS");
+    };
+    case(workload, &arms(), name)
+}
 
 #[cfg(target_os = "linux")]
 fn setup_w1(name: &str) -> Case {
-    case(&w1::arms(), name)
+    setup("W1", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w2(name: &str) -> Case {
-    case(&w2::arms(), name)
+    setup("W2", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w3(name: &str) -> Case {
-    case(&w3::arms(), name)
+    setup("W3", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w4(name: &str) -> Case {
-    case(&w4::arms(), name)
+    setup("W4", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w5(name: &str) -> Case {
-    case(&w5::arms(), name)
+    setup("W5", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w6(name: &str) -> Case {
-    case(&w6::arms(), name)
+    setup("W6", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w7(name: &str) -> Case {
-    case(&w7::arms(), name)
+    setup("W7", name)
 }
 #[cfg(target_os = "linux")]
 fn setup_w8(name: &str) -> Case {
-    case(&w8::arms(), name)
+    setup("W8", name)
+}
+
+/// The harness's config, with this checkout's fixtures as the cargo fallback.
+#[cfg(target_os = "linux")]
+fn config() -> LibraryBenchmarkConfig {
+    let checkout = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/instr/fixtures"
+    ));
+    bench_harness::config(Allocator::glibc(), MODULE, &workloads(), checkout)
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w1, teardown = check)]
+#[library_benchmark(setup = setup_w1, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::send_recv_b64("send_recv_b64")]
 #[bench::commit_b64("commit_b64")]
-fn memory(one: Case) -> Ran {
-    black_box(run(one, N))
+fn memory(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w2, teardown = check)]
+#[library_benchmark(setup = setup_w2, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::one_route_b64("one_route_b64")]
 #[bench::two_routes_b64("two_routes_b64")]
-fn routed(one: Case) -> Ran {
-    black_box(run(one, N))
+fn routed(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w3, teardown = check)]
+#[library_benchmark(setup = setup_w3, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::to_proto_b64("to_proto_b64")]
 #[bench::encode_b64("encode_b64")]
 #[bench::gzip_b64("gzip_b64")]
 #[bench::zstd_b64("zstd_b64")]
-fn grpc_wire(one: Case) -> Ran {
-    black_box(run(one, N))
+fn grpc_wire(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w4, teardown = check)]
+#[library_benchmark(setup = setup_w4, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::entry_b64("entry_b64")]
 #[bench::write_b64("write_b64")]
 #[bench::capped_b64("capped_b64")]
-fn dlq_entry(one: Case) -> Ran {
-    black_box(run(one, N))
+fn dlq_entry(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w5, teardown = check)]
+#[library_benchmark(setup = setup_w5, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::frame_b64("frame_b64")]
 #[bench::encode_b64("encode_b64")]
 #[bench::decode_b64("decode_b64")]
-fn ingest_spill(one: Case) -> Ran {
-    black_box(run(one, N))
+fn ingest_spill(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w6, teardown = check)]
+#[library_benchmark(setup = setup_w6, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::none_b64("none_b64")]
 #[bench::miss_b64("miss_b64")]
 #[bench::drop_b64("drop_b64")]
 #[bench::dlq_b64("dlq_b64")]
-fn outbound_filter(one: Case) -> Ran {
-    black_box(run(one, N))
+fn outbound_filter(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w7, teardown = check)]
+#[library_benchmark(setup = setup_w7, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::direct_b64("direct_b64")]
 #[bench::tiered_b64("tiered_b64")]
 #[bench::stack_b64("stack_b64")]
 #[bench::adaptive_b64("adaptive_b64")]
-fn sink_wrappers(one: Case) -> Ran {
-    black_box(run(one, N))
+fn sink_wrappers(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]
-#[library_benchmark(setup = setup_w8, teardown = check)]
+#[library_benchmark(setup = setup_w8, teardown = teardown)]
 #[bench::copy_b64("copy_b64")]
 #[bench::spill_b64("spill_b64")]
-fn tiered_spill(one: Case) -> Ran {
-    black_box(run(one, w8::N_SPILL))
+fn tiered_spill(arm: Case) -> Done {
+    black_box(run(arm))
 }
 
 #[cfg(target_os = "linux")]

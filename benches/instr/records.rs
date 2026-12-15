@@ -9,20 +9,23 @@
 //! Every workload reads `records.ndjson`, 64 JSON log lines from 136 B to
 //! 2.6 KiB, as one batch. The digest weighs each record by its place, so a
 //! dropped, duplicated or reordered record changes it. It reads a few bytes a
-//! record, so it adds little to any count.
+//! record, so it adds little to any count. Each arm commits its digest from
+//! `digests.rs`.
 
 use std::sync::Arc;
 
+use bench_harness::select_all;
 use bytes::Bytes;
 use scalo::transport::{PayloadFormat, Record, RecordMeta};
-
-use crate::harness::{FNV, fnv, lines};
 
 /// Records a batch: the whole fixture.
 pub const B: usize = 64;
 
+/// Batches an arm counts: the cheapest arm, `copy_b64`, counts past 1e8 instructions.
+pub const N: usize = 30_000;
+
 /// The fixture file every workload reads.
-pub const FIXTURE: &str = "records.ndjson";
+const FIXTURE: &str = "records.ndjson";
 
 /// One record's share of the digest, from its place, payload and key.
 #[must_use]
@@ -35,18 +38,23 @@ pub fn weigh(place: usize, payload: &[u8], key: &str) -> u64 {
     (place as u64 + 1).wrapping_mul(payload.len() as u64 ^ first << 16 ^ last << 24 ^ key << 32)
 }
 
-/// The fixture's lines and their fingerprint.
+/// The fixture's lines, each selected for the row's fingerprint.
 #[must_use]
-pub fn fixture() -> (Vec<Vec<u8>>, u64) {
-    let lines = lines(FIXTURE);
+pub fn fixture() -> Vec<Vec<u8>> {
+    let text = bench_harness::fixture(FIXTURE);
+    let lines: Vec<Vec<u8>> = text
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
     assert_eq!(
         lines.len(),
         B,
         "{FIXTURE} holds {} records, not {B}",
         lines.len()
     );
-    let fingerprint = lines.iter().fold(FNV, |h, line| fnv(fnv(h, line), b"\n"));
-    (lines, fingerprint)
+    select_all(&lines);
+    lines
 }
 
 /// The fixture's lines as Records, each keyed by `key(place)`.
@@ -65,14 +73,6 @@ pub fn records(lines: &[Vec<u8>], key: impl Fn(usize) -> &'static str) -> Vec<Re
             },
         })
         .collect()
-}
-
-/// The digest of a batch of `lines` keyed by `key(place)`, from the fixture alone.
-#[must_use]
-pub fn expected(lines: &[Vec<u8>], key: impl Fn(usize) -> &'static str) -> u64 {
-    lines.iter().enumerate().fold(0_u64, |sum, (place, line)| {
-        sum.wrapping_add(weigh(place, line, key(place)))
-    })
 }
 
 /// The digest of Records as they came out.

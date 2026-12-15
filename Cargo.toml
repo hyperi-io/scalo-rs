@@ -499,8 +499,9 @@ jsonschema = { version = ">=0.65.0, <0.66", default-features = false }
 # Pins the delivery_path bench to a CPU set. Already in the graph through tempfile.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = ">=1.1.6, <2", features = ["thread"] }
-# The instr bench's counter. The runner on each bench host is the version this resolves to.
-gungraun = ">=0.20.1, <0.21"
+# The instr bench's arms, counted loop, teardown checks and Gungraun, which it re-exports.
+# A git dependency, so packaging drops it.
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "0987e00d00a635d6a6d6a2ca2933805bde08663e" }
 
 [lints.rust]
 unsafe_code = "deny"
