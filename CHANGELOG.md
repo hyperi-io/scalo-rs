@@ -3,6 +3,32 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.81](https://github.com/hyperi-io/scalo-rs/compare/v2.14.80...v2.14.81) (2026-12-17)
+
+### Bug Fixes
+
+* **bench:** count outbound filter and sink wrapper instructions ([d9ac224](https://github.com/hyperi-io/scalo-rs/commit/d9ac224a8a612fa282f1f78b4821fca86dee48e2))
+* **bench:** count tiered spill instructions ([f680c90](https://github.com/hyperi-io/scalo-rs/commit/f680c90ec530cdae3a90df62b35dc321b6a1dec5))
+* **build:** deny lint warnings with build.warnings ([ef125a5](https://github.com/hyperi-io/scalo-rs/commit/ef125a5610b311c4ed98e64fd366e8550149c9ec))
+* **ci:** abort tests after two stalled heartbeats ([ee15f0f](https://github.com/hyperi-io/scalo-rs/commit/ee15f0f1932038c4bfdf7d70718b32e891c54849))
+* **ci:** count memory stalls at 64 MiB of anon refaults ([1c0686d](https://github.com/hyperi-io/scalo-rs/commit/1c0686dd30943f94384a33178042e0d1ee1e1ea0))
+* **ci:** hold the memory-watch abort for four stalled heartbeats ([2ec6ee7](https://github.com/hyperi-io/scalo-rs/commit/2ec6ee7355460f648496527ee703361aa67858e6)), closes [#548](https://github.com/hyperi-io/scalo-rs/issues/548)
+* **ci:** stop stalled tests before runner loss ([2c07d93](https://github.com/hyperi-io/scalo-rs/commit/2c07d934616d70b0e8bc6fed14c48b2a756e37b9)), closes [#548](https://github.com/hyperi-io/scalo-rs/issues/548) [#548](https://github.com/hyperi-io/scalo-rs/issues/548) [#548](https://github.com/hyperi-io/scalo-rs/issues/548)
+* **deps:** move to grippo 0.5.0 ([3023d30](https://github.com/hyperi-io/scalo-rs/commit/3023d30765960a6635b093f2444a43b1e21f68f4))
+* **deps:** raise minimum grippo version to 0.4.6 ([fd313db](https://github.com/hyperi-io/scalo-rs/commit/fd313db7c5012e760cc45670555caf376aa8a196))
+* **governor:** expose per-receive saturation ([b79f3e9](https://github.com/hyperi-io/scalo-rs/commit/b79f3e9b7de7e3e4318f43082a5d6b5f22f155c7)), closes [#224](https://github.com/hyperi-io/scalo-rs/issues/224)
+* **grpc:** cap entries per Vector PushEvents ([70da8ee](https://github.com/hyperi-io/scalo-rs/commit/70da8ee8569a4ba9011dbcbf20dba23b51ae1a9f))
+* **grpc:** cap records and headers per RouteBatch ([0c8ec9a](https://github.com/hyperi-io/scalo-rs/commit/0c8ec9a47b956f0fdd6348f6dbec476ad0f58246))
+* **grpc:** saturate Vector timestamp millis at the i64 bounds ([10bc6bf](https://github.com/hyperi-io/scalo-rs/commit/10bc6bfbb32ab348aa5e377ed105b064a631d2f6))
+* **http:** cap open connections and header read timeouts ([776d577](https://github.com/hyperi-io/scalo-rs/commit/776d577dcf2ccd1be6770a142017d11e28ff08fa))
+* limit gRPC connections, pipe lines and file reads ([8350698](https://github.com/hyperi-io/scalo-rs/commit/8350698f0e26efdf9f47daaa0da9a3cd0fec9f5d))
+* prevent stack overflow on nested env values ([11822fc](https://github.com/hyperi-io/scalo-rs/commit/11822fc715029a23035b68f648dad4bfc10999bc))
+* record the MIT JSONTestSuite cases in NOTICE ([18370ea](https://github.com/hyperi-io/scalo-rs/commit/18370ead33ec1a1c5120aa2d6c7fb5a3df519184))
+* **rules:** cap all nesting at 16 levels ([3bf0b9b](https://github.com/hyperi-io/scalo-rs/commit/3bf0b9bb8f9f3e3ed76e9fb64ea8e53058b3f483))
+* **security:** bound zstd size claims and MMDB metadata walks ([2cc8219](https://github.com/hyperi-io/scalo-rs/commit/2cc8219451a8359395bb9ea4b01073bcc9cfba36))
+* share headers and pass BatchScope to process ([cdbdcc8](https://github.com/hyperi-io/scalo-rs/commit/cdbdcc8eac1c9703caa13bbbd19e519373ab1666)), closes [#798](https://github.com/hyperi-io/scalo-rs/issues/798)
+* use std APIs stabilised in Rust 1.96 to 1.100 ([1c97c01](https://github.com/hyperi-io/scalo-rs/commit/1c97c019fdec28f48970ee07ef90dc75df922c0c))
+
 ## [2.14.80](https://github.com/hyperi-io/scalo-rs/compare/v2.14.79...v2.14.80) (2026-12-12)
 
 ### Bug Fixes
