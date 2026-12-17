@@ -13,7 +13,13 @@ metal. They are set on the line's bytes after its own members, which keep their 
 
 scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Control chars, C1 controls and U+2028/U+2029 are written as `\uXXXX` escapes, so no reader splits a line on them, and other text stays raw UTF-8. Both are tested against [`tests/fixtures/json_log_line_parity.json`](../../tests/fixtures/json_log_line_parity.json).
 
-One writer thread writes every line to stderr. A logging thread formats and masks its line, hands it to a queue of 16,384 lines and carries on, so a stalled stderr pipe never blocks it. When the queue is full the line is dropped and counted: `log_lines_dropped_total` with `metrics` on, and a WARN line naming the count at most every 10 seconds once the writer catches up. At process exit and before a panic message the logger waits up to 1 second for the queue to empty. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+One writer thread writes every line to stderr. A logging thread formats and masks its line, hands it to a queue and carries on, so a stalled stderr pipe never blocks it. Buffered log writes are on by default: the writer thread writes every line queued since its last write in one go, at most `logger.buffer.max_records` (128) lines or `logger.buffer.max_bytes` (65,536) bytes and never splitting a line. Nothing waits on a timer, so a quiet service writes each line as it comes. When stderr is a pipe, each write is cut at a line end to at most 4,096 bytes, which a pipe takes whole. `logger.buffer.enabled: false` writes each line on its own.
+
+The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_bytes` (8 MiB). With a fifth of it or less free, TRACE, DEBUG and INFO lines are dropped. WARN and ERROR wait up to 10 ms for room, then drop. A `security` event or one with an `audit` field is always queued. Drops are counted in `log_lines_dropped_total{level}` with `metrics` on, and failed writes in `log_write_errors_total`. The writer thread writes a WARN line with the drops per level at most every 10 seconds, straight to stderr so a full queue can't drop it.
+
+A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut, because container runtimes split a line past 16 KiB. A JSON line keeps its framing: the end of `fields.message` goes and `"truncated":true` follows it. A text line loses its colour and ends `truncated=true`.
+
+At process exit the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Before a panic message it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
 
 ---
 
