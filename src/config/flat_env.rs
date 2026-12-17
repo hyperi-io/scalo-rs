@@ -21,8 +21,8 @@
 //!
 //! ## Usage
 //!
-//! The helper functions are designed to be called by `#[derive(FlatEnvOverrides)]`
-//! generated code, but are also usable standalone:
+//! An [`ApplyFlatEnv`] impl calls the helper functions, and they work
+//! standalone too:
 //!
 //! ```rust,no_run
 //! use scalo::config::flat_env::*;
@@ -139,7 +139,7 @@ pub fn flat_env_string_sensitive(prefix: &str, suffix: &str) -> Option<String> {
 
 /// Trait for flat environment variable override application.
 ///
-/// Implemented by the `#[derive(FlatEnvOverrides)]` macro, or manually.
+/// Implemented by hand for each config struct.
 /// Each implementation reads `{prefix}_{FIELD_NAME}` env vars and applies
 /// them to the struct fields, overriding values from YAML/figment.
 pub trait ApplyFlatEnv {

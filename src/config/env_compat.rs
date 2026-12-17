@@ -123,13 +123,20 @@ impl EnvVar {
 
     /// Get the value as a boolean.
     ///
-    /// Accepts: "true", "1", "yes", "on" (case-insensitive) as true.
+    /// "true", "1", "yes" and "on" are true, "false", "0", "no", "off" and
+    /// blank are false, case-insensitive. Any other value is logged at warn
+    /// and read as unset, so a typo takes the caller's default.
     #[must_use]
     pub fn get_bool(&self) -> Option<bool> {
-        self.get().map(|v| {
-            let v = v.to_lowercase();
-            v == "true" || v == "1" || v == "yes" || v == "on"
-        })
+        let value = self.get()?;
+        match value.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" | "" => Some(false),
+            _ => {
+                warn!(var = %self.standard, value = %value, "not a boolean, read as unset");
+                None
+            }
+        }
     }
 
     /// Get the value as a comma-separated list.
@@ -583,12 +590,16 @@ mod tests {
                 ("TEST_BOOL_ONE", Some("1")),
                 ("TEST_BOOL_YES", Some("YES")),
                 ("TEST_BOOL_FALSE", Some("false")),
+                ("TEST_BOOL_OFF", Some(" Off ")),
+                ("TEST_BOOL_TYPO", Some("ture")),
             ],
             || {
                 assert_eq!(EnvVar::new("TEST_BOOL_TRUE").get_bool(), Some(true));
                 assert_eq!(EnvVar::new("TEST_BOOL_ONE").get_bool(), Some(true));
                 assert_eq!(EnvVar::new("TEST_BOOL_YES").get_bool(), Some(true));
                 assert_eq!(EnvVar::new("TEST_BOOL_FALSE").get_bool(), Some(false));
+                assert_eq!(EnvVar::new("TEST_BOOL_OFF").get_bool(), Some(false));
+                assert_eq!(EnvVar::new("TEST_BOOL_TYPO").get_bool(), None);
             },
         );
     }

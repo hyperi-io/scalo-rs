@@ -57,9 +57,10 @@
 //!
 //! ## No `InsecureSkipVerify`
 //!
-//! This module offers no certificate-verification bypass. Transports that still
-//! expose a dev-only `skip_verify` flag gate it to non-production (see
-//! `KafkaConfig::validate` / `OpenBaoConfig::validate`).
+//! This module offers no certificate-verification bypass. OpenBao's dev-only
+//! `skip_verify` fails `OpenBaoConfig::validate` in production. A Kafka config
+//! that sets `ssl_skip_verify` fails to load, naming `tls.ca_paths` as the way
+//! to trust a broker's CA.
 
 use rustls::crypto::CryptoProvider;
 use rustls::{NamedGroup, ProtocolVersion};

@@ -104,21 +104,8 @@ pub mod sensitive;
 // Parse-path depth guard, shared by the transport codec (JSON/MsgPack), the
 // worker engine parse stage, the DLQ entry and any consumer that parses
 // untrusted JSON itself.
-#[cfg(any(
-    feature = "transport",
-    feature = "worker-batch",
-    feature = "rules",
-    feature = "dlq"
-))]
-#[cfg_attr(
-    docsrs,
-    doc(cfg(any(
-        feature = "transport",
-        feature = "worker-batch",
-        feature = "rules",
-        feature = "dlq"
-    )))
-)]
+#[cfg(feature = "json-depth")]
+#[cfg_attr(docsrs, doc(cfg(feature = "json-depth")))]
 pub mod parse_guard;
 
 // Retry backoff with jitter and Retry-After hints, std only.
