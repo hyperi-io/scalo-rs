@@ -1,0 +1,13 @@
+{
+  "description": "Which env vars reach the config cascade. The settings file sets database.host to file-host. Each case sets env under env_prefix and reads database.host.",
+  "cases": [
+    {"name": "single underscore after the prefix", "env_prefix": "P", "env": {"P_DATABASE__HOST": "env-host"}, "value": "env-host"},
+    {"name": "double underscore after the prefix", "env_prefix": "P", "env": {"P__DATABASE__HOST": "env-host"}, "value": "env-host"},
+    {"name": "empty value is unset", "env_prefix": "P", "env": {"P_DATABASE__HOST": ""}, "value": "file-host"},
+    {"name": "empty value under the double underscore is unset", "env_prefix": "P", "env": {"P__DATABASE__HOST": ""}, "value": "file-host"},
+    {"name": "another prefix is not read", "env_prefix": "P", "env": {"Q_DATABASE__HOST": "env-host"}, "value": "file-host"},
+    {"name": "the prefix must end at an underscore", "env_prefix": "P", "env": {"PX_DATABASE__HOST": "env-host"}, "value": "file-host"},
+    {"name": "no prefix reads no bare name", "env_prefix": "", "env": {"DATABASE__HOST": "env-host"}, "value": "file-host"},
+    {"name": "no prefix reads no prefixed name", "env_prefix": "", "env": {"P_DATABASE__HOST": "env-host"}, "value": "file-host"}
+  ]
+}
