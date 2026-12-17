@@ -1910,19 +1910,6 @@ dependencies = [
 
 [[package]]
 name = "dashmap"
-version = "5.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
-dependencies = [
- "cfg-if",
- "hashbrown 0.14.5",
- "lock_api 0.4.14",
- "once_cell",
- "parking_lot_core 0.9.12",
-]
-
-[[package]]
-name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
@@ -2284,6 +2271,17 @@ name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -2695,7 +2693,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9efcab3c1958580ff1f25a2a41be1668f7603d849bb63af523b208a3cc1223b8"
 dependencies = [
  "cfg-if",
- "dashmap 6.2.1",
+ "dashmap",
  "futures-sink",
  "futures-timer",
  "futures-util",
@@ -2723,19 +2721,22 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.4.6"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63f60707eef0b96fe59044e3509e43c87a9f53daf809abd9609121445f96f260"
+checksum = "88f1b5b0e0d9e9f1f6c884ab36d76863668d381bb273a19b3408b9b0ab5bff10"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "base64 0.23.1",
  "bytes",
  "cel",
  "encoding_rs",
- "fancy-regex 0.20.2",
+ "fancy-regex 0.21.0",
+ "flate2",
  "futures-core",
  "futures-sink",
  "globset",
+ "hashbrown 0.17.2",
  "hmac",
  "httparse",
  "iban_validate",
@@ -2744,11 +2745,15 @@ dependencies = [
  "jiff-tzdb 1.0.0",
  "memchr",
  "metrics",
+ "prost",
+ "prost-reflect",
  "psl",
  "quick-xml",
  "regex-automata",
  "regex-syntax",
  "rlibphonenumber",
+ "rmp",
+ "rmpv",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3349,16 +3354,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
-name = "ipnet-trie"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cb57916213e04ad56f36e59f27cf13a874615dcf7e6f0a7a5708581cc84080d"
-dependencies = [
- "ipnet",
- "prefix-trie",
-]
-
-[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3421,6 +3416,7 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core 1.1.1",
  "jiff-static 1.1.1",
+ "jiff-tzdb 1.0.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
  "portable-atomic",
@@ -4976,16 +4972,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prefix-trie"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb5f930995ba4986bd239ba8d8fded67cad82d1db329c4f316f312847cba16aa"
-dependencies = [
- "ipnet",
- "num-traits",
-]
-
-[[package]]
 name = "pretty_assertions"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5133,6 +5119,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "prost-reflect"
+version = "0.16.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
+dependencies = [
+ "prost",
+ "prost-types",
+]
+
+[[package]]
 name = "prost-types"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5143,9 +5139,9 @@ dependencies = [
 
 [[package]]
 name = "psl"
-version = "2.1.276"
+version = "2.1.280"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ba9e896b2b7fc423fa1a62cd6445ff72757bb8aae68aaa27f5ae93624a175a1"
+checksum = "81994f2abe983e828d924803ec8acc3b2067d080b48315f7a636315b127075c4"
 dependencies = [
  "psl-types",
 ]
@@ -5851,11 +5847,10 @@ dependencies = [
 
 [[package]]
 name = "rlibphonenumber"
-version = "2.2.18"
+version = "2.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07ccc4f1c2198122276dd8fd8a754f0f274049bd08ef5af260b6d2db2dc00b0b"
+checksum = "23d1c2e44862f5462f77e5d525bb859520cf4f74067acbfe0efc322aa7d68757"
 dependencies = [
- "dashmap 5.5.3",
  "fast-cat",
  "itoa",
  "log",
@@ -6106,15 +6101,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
-name = "safe_arch"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42c6efa15875e6ecb39ca61fb0b0c1a40b84fac5a5ffe71eef7d1000c8eb3f5f"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6142,7 +6128,7 @@ dependencies = [
  "crc32c",
  "criterion",
  "crossbeam-epoch",
- "dashmap 6.2.1",
+ "dashmap",
  "dirs",
  "dotenvy",
  "figment",
@@ -6157,8 +6143,6 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "ipnet",
- "ipnet-trie",
  "jiff 1.1.1",
  "jsonschema",
  "libc",
@@ -7377,9 +7361,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -7682,9 +7666,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "log",
  "pin-project-lite",
@@ -7778,7 +7762,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e793598d143e1f9443db49e2a39d97579b35d877415d50c4d95b4d3aead9248e"
 dependencies = [
  "ahash",
- "dashmap 6.2.1",
+ "dashmap",
  "tracing",
  "tracing-subscriber",
 ]
@@ -8598,12 +8582,11 @@ dependencies = [
 
 [[package]]
 name = "wide"
-version = "1.7.1"
+version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d920ac99c3c8edce110cb8d07dbb324d6d026011dce85b1e9355b70f0adacc4f"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
 dependencies = [
  "bytemuck",
- "safe_arch",
 ]
 
 [[package]]

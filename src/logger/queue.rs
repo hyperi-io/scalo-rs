@@ -184,6 +184,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::mpsc::Sender;
 
+    use super::super::ScrubSettings;
     use super::super::masking::make_masking_writer;
     use grippo::scrub::Redaction;
 
@@ -237,12 +238,14 @@ mod tests {
         if is_json {
             let writer = make_masking_writer(
                 inner,
-                fields,
+                &fields,
                 &Redaction::Mask,
+                &ScrubSettings::default(),
                 true,
                 Some("svc".into()),
                 Some("1.0".into()),
-            );
+            )
+            .unwrap();
             Box::new(
                 tracing_subscriber::fmt()
                     .json()
@@ -251,7 +254,16 @@ mod tests {
                     .finish(),
             )
         } else {
-            let writer = make_masking_writer(inner, fields, &Redaction::Mask, false, None, None);
+            let writer = make_masking_writer(
+                inner,
+                &fields,
+                &Redaction::Mask,
+                &ScrubSettings::default(),
+                false,
+                None,
+                None,
+            )
+            .unwrap();
             Box::new(
                 tracing_subscriber::fmt()
                     .with_ansi(false)

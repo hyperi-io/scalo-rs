@@ -67,10 +67,17 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
     #[cfg(all(feature = "logger", feature = "metrics"))]
     registry.describe(
         "platform",
-        &[Series::counter(
-            "log_lines_dropped_total",
-            "Log lines dropped because the log writer's queue was full",
-        )],
+        &[
+            Series::counter(
+                "log_lines_dropped_total",
+                "Log lines dropped because the log writer's queue was full",
+            ),
+            Series::counter(
+                "log_redactions_total",
+                "Values the log scrubber masked, by the rule that found them",
+            )
+            .labels(&["rule"]),
+        ],
     );
     #[cfg(feature = "dlq")]
     dlq(registry);

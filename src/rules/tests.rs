@@ -702,3 +702,95 @@ fn an_indexed_equals_run_agrees_with_row_by_row() {
         }
     }
 }
+
+/// A target's `when` rows share one set, read once a pass, and still win
+/// in row order: a native row between them, a matched row whose action finds
+/// nothing, a cel-run row reading another target's new value.
+#[test]
+fn when_rows_in_a_set_win_in_row_order() {
+    let set = compile(
+        &two_targets()
+            .rule(
+                RuleConfig::new("src", "_source", SetAction::value("web"))
+                    .matching(MatchConfig::starts_with("host", "web-")),
+            )
+            .rule(RuleConfig::new("a", "_org_id", SetAction::value("A")).when(r#"kind == "alpha""#))
+            .rule(
+                RuleConfig::new("b", "_org_id", SetAction::value("B"))
+                    .when(r#"size(host) > 5 && _source == "web""#),
+            )
+            .rule(
+                RuleConfig::new("n", "_org_id", SetAction::value("N"))
+                    .matching(MatchConfig::equals("level", "x")),
+            )
+            .rule(
+                RuleConfig::new("c", "_org_id", SetAction::from("absent"))
+                    .when(r#"kind == "gamma""#),
+            )
+            .rule(
+                RuleConfig::new("d", "_org_id", SetAction::value("D"))
+                    .when(r#"kind == "gamma" || level == "y""#),
+            )
+            .rule(RuleConfig::new("e", "_org_id", SetAction::value("E")).when("count > 3")),
+    );
+    let org = set.target("_org_id").unwrap();
+    assert_eq!(set.targets[1].sets.len(), 1);
+    let in_set = set.rules[set.targets[1].rules.clone()]
+        .iter()
+        .filter(|rule| matches!(rule.condition, compile::Condition::InSet { .. }))
+        .count();
+    assert_eq!(in_set, 5);
+    // (record, the row id that sets `_org_id`)
+    let cases = [
+        (r#"{"kind":"alpha"}"#, Some("a")),
+        (r#"{"host":"web-12345"}"#, Some("b")),
+        (r#"{"host":"db-123456","_source":"web"}"#, Some("b")),
+        (r#"{"host":"web-1"}"#, None),
+        (r#"{"level":"x","kind":"gamma"}"#, Some("n")),
+        (r#"{"kind":"gamma"}"#, Some("d")),
+        (r#"{"level":"y","count":9}"#, Some("d")),
+        (r#"{"count":4}"#, Some("e")),
+        (r#"{"count":2}"#, None),
+        ("{}", None),
+    ];
+    for (text, winner) in cases {
+        let payload = JsonPayload::new(text.as_bytes()).unwrap();
+        let value = json(text);
+        for outcome in [set.evaluate(&payload), set.evaluate(&value)] {
+            let got = outcome.get(org).and_then(|a| a.rule()).map(|r| r.id());
+            assert_eq!(got, winner, "{text}");
+        }
+    }
+}
+
+/// Rows past grippo's field cap start a second set, and the first match
+/// across both still wins.
+#[test]
+fn when_rows_past_the_field_cap_split_into_sets() {
+    let mut config = RuleSetConfig::new("t", ["_source"]);
+    for i in 0..70 {
+        config = config.rule(
+            RuleConfig::new(format!("r{i}"), "_source", SetAction::value(format!("{i}")))
+                .when(format!(r#"f{i} == "v""#)),
+        );
+    }
+    let set = compile(&config);
+    assert_eq!(set.targets[0].sets.len(), 2);
+    let source = set.target("_source").unwrap();
+    // (record, the row id that wins)
+    let cases = [
+        (r#"{"f69":"v"}"#, Some("r69")),
+        (r#"{"f0":"v","f69":"v"}"#, Some("r0")),
+        (r#"{"f63":"v","f64":"v"}"#, Some("r63")),
+        (r#"{"f64":"v"}"#, Some("r64")),
+        (r#"{"f64":"w"}"#, None),
+    ];
+    for (text, winner) in cases {
+        let got = set
+            .evaluate(&json(text))
+            .get(source)
+            .and_then(|a| a.rule())
+            .map(|r| r.id().to_owned());
+        assert_eq!(got.as_deref(), winner, "{text}");
+    }
+}

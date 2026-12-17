@@ -158,7 +158,7 @@ async fn parent(mut args: Args) -> ExitCode {
 
     let outcome = match args.tier {
         Tier::One => cells(&args).await,
-        Tier::Two => tier_two(&mut args).await,
+        Tier::Two => Box::pin(tier_two(&mut args)).await,
     };
     let Some(collected) = outcome else {
         return ExitCode::from(2);
@@ -324,7 +324,7 @@ async fn tier_two(args: &mut Args) -> Option<Collected> {
         stopped: false,
     };
     let outcome = if args.calibrate {
-        tier2::calibrate(&stack).await;
+        Box::pin(tier2::calibrate(&stack)).await;
         Some(empty())
     } else if args.order_check {
         tier2::order_check(&stack).await;

@@ -12,32 +12,38 @@
 //! redacts sensitive field values before writing to the underlying
 //! destination, through a grippo [`Scrubber`].
 
-use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
+#[cfg(feature = "metrics")]
+use grippo::scrub::FindKind;
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
 use grippo::scrub::{
-    GITLEAKS, HashKey, Layers, MIN_HASH_KEY, Redaction, Report, RuleConfig, ScrubRules,
-    ScrubScratch, Scrubber,
+    AllowMarker, HashKey, JsonBytes, Layers, LogFp, MIN_HASH_KEY, Redaction, Report, RuleConfig,
+    Scrub, ScrubRules, Scrubber, TextBytes, UnknownLogFp,
 };
+
+use super::{LoggerError, ScrubAllowMarker, ScrubSettings};
+use crate::spare::{self, Spare};
 
 /// The variable [`hash_key`] reads, as scalo-py does.
 const HASH_KEY_VAR: &str = "LOG_SCRUB_HASH_KEY";
 
 /// The token a credential field or a credential pair in text becomes. A
-/// gitleaks rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
+/// secret rule writes its own, such as `[AWS_ACCESS_TOKEN_REDACTED]`.
 pub const REDACTED: &str = "[CREDENTIAL_FIELD_REDACTED]";
 
 /// The root key of a JSON line that holds the event's module path.
 const TARGET_KEY: &str = "target";
 
-/// gitleaks' secret rules, credential field names, PII by value (emails,
-/// cards, IBANs, and phones with `logger-phone`) and credential pairs
-/// in text.
+/// grippo's bundled secret rules (gitleaks' and grippo's own), credential
+/// field names, PII by value (emails, cards, IBANs, and phones with
+/// `logger-phone`) and credential pairs in text.
 const LOG_LAYERS: Layers = Layers::ALL;
 
 /// Default list of sensitive field names to mask.
@@ -84,9 +90,9 @@ fn credential_matcher<'t>(terms: impl IntoIterator<Item = &'t str>) -> Credentia
 ///
 /// # Errors
 ///
-/// [`LoggerError::HashKey`](super::LoggerError::HashKey) when the variable
+/// [`LoggerError::HashKey`](LoggerError::HashKey) when the variable
 /// holds fewer than [`MIN_HASH_KEY`] bytes, or no random key could be drawn.
-pub(crate) fn hash_key() -> Result<HashKey, super::LoggerError> {
+pub(crate) fn hash_key() -> Result<HashKey, LoggerError> {
     static RANDOM: LazyLock<Option<HashKey>> = LazyLock::new(|| {
         let mut key = vec![0; 32];
         getrandom::fill(&mut key).ok()?;
@@ -96,65 +102,113 @@ pub(crate) fn hash_key() -> Result<HashKey, super::LoggerError> {
         Some(key) if !key.is_empty() => {
             let len = key.len();
             HashKey::new(key).ok_or_else(|| {
-                super::LoggerError::HashKey(format!(
+                LoggerError::HashKey(format!(
                     "{HASH_KEY_VAR} is {len} bytes, and hash redaction needs at least {MIN_HASH_KEY}"
                 ))
             })
         }
         _ => RANDOM.clone().ok_or_else(|| {
-            super::LoggerError::HashKey("the OS gave no random bytes for a hash key".into())
+            LoggerError::HashKey("the OS gave no random bytes for a hash key".into())
         }),
     }
 }
 
-/// The log scrubber for `fields`. `None` when `fields` is empty, which turns
-/// masking off. A masking scrubber is built once per distinct set.
+/// The log scrubber for `fields` with `settings`. `None` when `fields` is
+/// empty, which turns masking off. A masking scrubber with default settings
+/// is built once per distinct set.
 fn log_scrubber<'f>(
     fields: impl IntoIterator<Item = &'f String>,
     redaction: &Redaction,
-) -> Option<Arc<Scrubber>> {
+    settings: &ScrubSettings,
+) -> Result<Option<Arc<Scrubber>>, LoggerError> {
     static BUILT: LazyLock<Mutex<HashMap<Vec<String>, Arc<Scrubber>>>> =
         LazyLock::new(Mutex::default);
 
     let mut key: Vec<String> = fields.into_iter().cloned().collect();
     if key.is_empty() {
-        return None;
+        return Ok(None);
     }
     key.sort_unstable();
     key.dedup();
-    if !matches!(redaction, Redaction::Mask) {
-        return build_log_scrubber(&key, redaction).map(Arc::new);
+    if !matches!(redaction, Redaction::Mask) || *settings != ScrubSettings::default() {
+        return build_log_scrubber(&key, redaction, settings).map(|built| Some(Arc::new(built)));
     }
     let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(scrubber) = built.get(&key) {
-        return Some(Arc::clone(scrubber));
+        return Ok(Some(Arc::clone(scrubber)));
     }
-    let scrubber = Arc::new(build_log_scrubber(&key, redaction)?);
+    let scrubber = Arc::new(build_log_scrubber(&key, redaction, settings)?);
     built.insert(key, Arc::clone(&scrubber));
-    Some(scrubber)
+    Ok(Some(scrubber))
 }
 
-fn build_log_scrubber(fields: &[String], redaction: &Redaction) -> Option<Scrubber> {
-    static RULES: LazyLock<Option<RuleConfig>> =
-        LazyLock::new(|| RuleConfig::from_toml(GITLEAKS).ok());
+fn build_log_scrubber(
+    fields: &[String],
+    redaction: &Redaction,
+    settings: &ScrubSettings,
+) -> Result<Scrubber, LoggerError> {
+    static BUNDLED: LazyLock<Option<RuleConfig>> = LazyLock::new(|| RuleConfig::bundled().ok());
+    let failed = |e: &dyn std::fmt::Display| LoggerError::Scrub(e.to_string());
 
-    let make = |layers: Layers, rules: &RuleConfig| {
-        ScrubRules::builder()
-            .layers(layers)
-            .build(rules)
-            .ok()?
-            .policy()
-            .credential_terms(credential_matcher(fields.iter().map(String::as_str)))
-            .except_fields([TARGET_KEY])
-            .redaction(redaction.clone())
-            .build()
-            .ok()
+    // Without the bundled secret rules a log line still gets the other layers.
+    let mut config: RuleConfig = BUNDLED.clone().unwrap_or_default();
+    let mut allow = None;
+    if let Some(path) = &settings.secrets.config_file {
+        let in_file =
+            |e: &dyn std::fmt::Display| LoggerError::Scrub(format!("{}: {e}", path.display()));
+        let text = std::fs::read_to_string(path).map_err(|e| in_file(&e))?;
+        let extra = RuleConfig::from_toml(&text).map_err(|e| in_file(&e))?;
+        config.rules.extend(extra.rules);
+        config.pii.regions.extend(extra.pii.regions);
+        allow = extra.allowlist;
+    }
+    let layers = if config.rules.is_empty() {
+        LOG_LAYERS.without(Layers::SECRET)
+    } else {
+        LOG_LAYERS
     };
-    // Without gitleaks' rules a log line still gets the field and text layers.
-    RULES
-        .as_ref()
-        .and_then(|rules| make(LOG_LAYERS, rules))
-        .or_else(|| make(LOG_LAYERS.without(Layers::SECRET), &RuleConfig::default()))
+    let marker = match settings.allow_marker {
+        ScrubAllowMarker::Ignore => AllowMarker::Ignore,
+        ScrubAllowMarker::Honour => AllowMarker::Honour,
+    };
+    let mut policy = ScrubRules::builder()
+        .layers(layers)
+        .regions(&settings.pii.regions)
+        .build(&config)
+        .map_err(|e| failed(&e))?
+        .policy()
+        .credential_terms(credential_matcher(fields.iter().map(String::as_str)))
+        .except_fields(
+            std::iter::once(TARGET_KEY).chain(settings.except_fields.iter().map(String::as_str)),
+        )
+        .log_fp(log_fp_members(&settings.log_fp)?)
+        .skip_log_fp(log_fp_members(&settings.skip_log_fp)?)
+        .observe_rules(&settings.observe_rules)
+        .allow_marker(marker)
+        .redaction(redaction.clone());
+    for allowlist in allow.into_iter().chain(settings.allow.iter().cloned()) {
+        policy = policy.allow(allowlist);
+    }
+    for scoped in &settings.allow_rules {
+        policy = policy.allow_rules(&scoped.rules, scoped.allowlist.clone());
+    }
+    policy.build().map_err(|e| failed(&e))
+}
+
+/// The [`LogFp`] members `names` spell, `all` for every one.
+fn log_fp_members(names: &[String]) -> Result<Vec<LogFp>, LoggerError> {
+    let mut members: Vec<LogFp> = Vec::with_capacity(names.len());
+    for name in names {
+        if name == "all" {
+            members.extend(LogFp::ALL);
+        } else {
+            let member: LogFp = name
+                .parse()
+                .map_err(|e: UnknownLogFp| LoggerError::Scrub(e.to_string()))?;
+            members.push(member);
+        }
+    }
+    Ok(members)
 }
 
 /// Configuration for sensitive field detection.
@@ -219,46 +273,53 @@ impl Default for MaskingLayer {
 /// Returns a closure that produces [`MaskingWriter`] instances wrapping what
 /// `inner` makes. When the sensitive fields set is empty and no service fields
 /// are set, the writer passes through without buffering or redaction.
+///
+/// # Errors
+///
+/// [`LoggerError::Scrub`] when a `settings` option is invalid or the
+/// scrubber doesn't build.
 pub(crate) fn make_masking_writer<W, F>(
     inner: F,
-    sensitive_fields: HashSet<String>,
+    sensitive_fields: &HashSet<String>,
     redaction: &Redaction,
+    settings: &ScrubSettings,
     is_json: bool,
     service_name: Option<String>,
     service_version: Option<String>,
-) -> impl Fn() -> MaskingWriter<W> + Send + Sync + use<W, F>
+) -> Result<impl Fn() -> MaskingWriter<W> + Send + Sync + use<W, F>, LoggerError>
 where
     W: io::Write,
     F: Fn() -> W + Send + Sync,
 {
-    let scrubber = log_scrubber(&sensitive_fields, redaction);
+    let scrubber = log_scrubber(sensitive_fields, redaction, settings)?;
     let name = service_name.map(Arc::from);
     let version = service_version.map(Arc::from);
-    move || MaskingWriter {
+    Ok(move || MaskingWriter {
         inner: inner(),
-        buffer: Vec::with_capacity(512),
+        line: spare::take(&SPARE_LINE),
         scrubber: scrubber.clone(),
         is_json,
         service_name: name.clone(),
         service_version: version.clone(),
-    }
+    })
 }
 
 /// A writer that redacts sensitive field values from formatted log output.
 ///
 /// Buffers each log line (tracing-subscriber writes complete lines via
-/// `write_all`), applies field-level redaction, then flushes to the inner
-/// writer. When the sensitive fields set is empty and no service fields are
-/// set, writes pass through directly with no buffering overhead.
+/// `write_all`), scrubs it in place, then writes it to the inner writer. The
+/// buffer is the last line's on this thread, so a line allocates nothing once
+/// a longer one has been written. When the sensitive fields set is empty and
+/// no service fields are set, writes pass through directly.
 ///
 /// JSON mode masks the value of every key that names a credential at any
-/// depth, and every string with gitleaks' rules and the text rules, except the
+/// depth, and every string with the secret rules and the text rules, except the
 /// root `target`, the module path tracing writes. Text mode masks the line
-/// with gitleaks' rules and the text rules: URL passwords, signed URL query
+/// with the secret rules and the text rules: URL passwords, signed URL query
 /// parameters, bearer tokens, `key: value` and `key=value`.
 pub struct MaskingWriter<W: io::Write> {
     inner: W,
-    buffer: Vec<u8>,
+    line: Vec<u8>,
     /// `None` when masking is off.
     scrubber: Option<Arc<Scrubber>>,
     is_json: bool,
@@ -275,10 +336,15 @@ impl<W: io::Write> MaskingWriter<W> {
     /// Set `is_json` to `true` for JSON-format redaction, `false` for text.
     #[must_use]
     pub fn new(inner: W, sensitive_fields: Arc<HashSet<String>>, is_json: bool) -> Self {
+        let scrubber = log_scrubber(
+            sensitive_fields.iter(),
+            &Redaction::Mask,
+            &ScrubSettings::default(),
+        );
         Self {
             inner,
-            buffer: Vec::with_capacity(512),
-            scrubber: log_scrubber(sensitive_fields.iter(), &Redaction::Mask),
+            line: spare::take(&SPARE_LINE),
+            scrubber: scrubber.ok().flatten(),
             is_json,
             service_name: None,
             service_version: None,
@@ -286,29 +352,22 @@ impl<W: io::Write> MaskingWriter<W> {
     }
 
     fn flush_buffer(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() {
+        if self.line.is_empty() {
             return Ok(());
         }
-        {
-            let line = String::from_utf8_lossy(&self.buffer);
-            let redacted: Cow<'_, str> = if self.is_json {
-                escape_line_breaks(inject_and_redact_json_line(
-                    &line,
-                    self.scrubber.as_deref(),
-                    self.service_name.as_deref(),
-                    self.service_version.as_deref(),
-                ))
-            } else {
-                // A coloured `name=value` only reads as a pair with its escapes gone, so a line holding a credential is written without colour.
-                let masked = self
-                    .scrubber
-                    .as_deref()
-                    .and_then(|scrubber| scrub_text(scrubber, &strip_ansi(&line)));
-                masked.map_or(Cow::Borrowed(&*line), Cow::Owned)
-            };
-            self.inner.write_all(redacted.as_bytes())?;
+        if self.is_json {
+            redact_json_line(
+                &mut self.line,
+                self.scrubber.as_deref(),
+                self.service_name.as_deref(),
+                self.service_version.as_deref(),
+            );
+            escape_line_breaks(&mut self.line);
+        } else if let Some(scrubber) = self.scrubber.as_deref() {
+            redact_text_line(&mut self.line, scrubber);
         }
-        self.buffer.clear();
+        self.inner.write_all(&self.line)?;
+        self.line.clear();
         Ok(())
     }
 
@@ -326,7 +385,7 @@ impl<W: io::Write> io::Write for MaskingWriter<W> {
         if !self.needs_buffering() {
             return self.inner.write(buf);
         }
-        self.buffer.extend_from_slice(buf);
+        self.line.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -343,6 +402,7 @@ impl<W: io::Write> Drop for MaskingWriter<W> {
         if self.needs_buffering() {
             let _ = self.flush_buffer();
         }
+        spare::give_back(&SPARE_LINE, std::mem::take(&mut self.line));
     }
 }
 
@@ -350,104 +410,125 @@ impl<W: io::Write> Drop for MaskingWriter<W> {
 // Redaction functions
 // ---------------------------------------------------------------------------
 
-/// `line` without its ANSI control sequences (`ESC [` ... final byte).
+thread_local! {
+    /// This thread's spare log line buffer.
+    static SPARE_LINE: Spare<u8> = const { Cell::new(Vec::new()) };
+    /// This thread's spare buffer for a text line with its colour stripped.
+    static SPARE_PLAIN: Spare<u8> = const { Cell::new(Vec::new()) };
+    /// This thread's key index and splice buffer for JSON lines.
+    static KEYS: std::cell::RefCell<(KeyIndex, Vec<u8>)> =
+        const { std::cell::RefCell::new((KeyIndex::new(), Vec::new())) };
+}
+
 /// Whether `c` is a C1 control or a line or paragraph separator, which some
 /// readers split a line on.
 fn breaks_lines(c: char) -> bool {
     matches!(c, '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
 }
 
-/// `line` with each [`breaks_lines`] char written as a `\uXXXX` escape. In a
-/// JSON line they sit only inside strings, where the escape is the same char.
-fn escape_line_breaks(line: Cow<'_, str>) -> Cow<'_, str> {
+/// Write each [`breaks_lines`] char in `line` as a `\uXXXX` escape. In a JSON
+/// line they sit only inside strings, where the escape is the same char.
+fn escape_line_breaks(line: &mut Vec<u8>) -> bool {
     // Their UTF-8 encodings open with 0xC2 or 0xE2.
-    if !line.bytes().any(|b| b == 0xc2 || b == 0xe2) || !line.chars().any(breaks_lines) {
-        return line;
+    if !line.iter().any(|&b| b == 0xc2 || b == 0xe2) {
+        return false;
     }
-    let mut out = String::with_capacity(line.len() + 12);
-    for c in line.chars() {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    if !text.chars().any(breaks_lines) {
+        return false;
+    }
+    let mut out = String::with_capacity(text.len() + 12);
+    for c in text.chars() {
         if breaks_lines(c) {
             let _ = write!(out, "\\u{:04x}", u32::from(c));
         } else {
             out.push(c);
         }
     }
-    Cow::Owned(out)
+    *line = out.into_bytes();
+    true
 }
 
-fn strip_ansi(line: &str) -> Cow<'_, str> {
-    if !line.contains('\x1b') {
-        return Cow::Borrowed(line);
-    }
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('\u{40}'..='\u{7e}').contains(&c) {
-                    break;
-                }
-            }
+/// Append `line` to `out` without its ANSI control sequences (`ESC [` ...
+/// final byte).
+fn strip_ansi(line: &[u8], out: &mut Vec<u8>) {
+    let mut bytes = line.iter().copied().peekable();
+    while let Some(b) = bytes.next() {
+        if b == 0x1b && bytes.peek() == Some(&b'[') {
+            bytes.next();
+            let _ = bytes.by_ref().find(|b| (0x40..=0x7e).contains(b));
             continue;
         }
-        out.push(c);
+        out.push(b);
     }
-    Cow::Owned(out)
 }
 
-thread_local! {
-    /// Each scrubber's buffers on this thread, which take a capture set per
-    /// gitleaks rule to build. Scrubbers live for the process, so the
-    /// address names one.
-    static SCRATCH: std::cell::RefCell<Vec<(usize, ScrubScratch, Report)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+/// Scrub `line` in place, read as the record `wrap` makes of it, and count
+/// each redaction. Returns whether the line changed.
+fn scrub_line<T: Scrub<Error = Infallible>>(
+    scrubber: &Scrubber,
+    line: &mut Vec<u8>,
+    wrap: fn(Vec<u8>) -> T,
+    unwrap: fn(T) -> Vec<u8>,
+) -> bool {
+    let mut record = wrap(std::mem::take(line));
+    let changed = scrubber.with_buffers(|scratch, report| {
+        let changed = scrubber.scrub_in_place_with(&mut record, scratch, report);
+        count_redactions(report);
+        changed
+    });
+    *line = unwrap(record);
+    changed
 }
 
-/// Run `f` with this thread's buffers for `scrubber`.
-fn with_scratch<R>(scrubber: &Scrubber, f: impl FnOnce(&mut ScrubScratch, &mut Report) -> R) -> R {
-    let key = std::ptr::from_ref(scrubber) as usize;
-    SCRATCH.with_borrow_mut(|held| {
-        let at = held
-            .iter()
-            .position(|(k, _, _)| *k == key)
-            .unwrap_or_else(|| {
-                held.push((key, scrubber.scratch(), scrubber.report()));
-                held.len() - 1
-            });
-        let (_, scratch, report) = &mut held[at];
-        report.clear();
-        f(scratch, report)
-    })
+/// Add each redaction in `report` to `log_redactions_total`, by rule.
+fn count_redactions(report: &Report) {
+    #[cfg(feature = "metrics")]
+    for entry in report
+        .entries()
+        .filter(|entry| entry.kind == FindKind::Redacted)
+    {
+        ::metrics::counter!("log_redactions_total", "rule" => entry.rule.to_owned())
+            .increment(u64::from(entry.count));
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = report;
 }
 
-/// `text` scrubbed, or `None` when nothing in it is masked.
-fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
-    let masked = with_scratch(scrubber, |scratch, report| {
-        scrubber.scrub_text_with(text.as_bytes(), scratch, report)
-    })?;
-    Some(String::from_utf8_lossy_owned(masked))
+/// Scrub a text log line in place. A coloured `name=value` only reads as a
+/// pair with its escapes gone, so a line holding a find is written without
+/// colour. Returns whether the line changed.
+fn redact_text_line(line: &mut Vec<u8>, scrubber: &Scrubber) -> bool {
+    if !line.contains(&0x1b) {
+        return scrub_line(scrubber, line, TextBytes, |text| text.0);
+    }
+    let mut plain = spare::take(&SPARE_PLAIN);
+    strip_ansi(line, &mut plain);
+    let changed = scrub_line(scrubber, &mut plain, TextBytes, |text| text.0);
+    if changed {
+        std::mem::swap(line, &mut plain);
+    }
+    spare::give_back(&SPARE_PLAIN, plain);
+    changed
 }
 
-thread_local! {
-    /// This thread's key index and splice buffer for JSON lines.
-    static KEYS: std::cell::RefCell<(KeyIndex, Vec<u8>)> =
-        const { std::cell::RefCell::new((KeyIndex::new(), Vec::new())) };
-}
-
-/// Inject service fields and redact sensitive fields in a JSON log line.
+/// Inject service fields and redact sensitive fields in a JSON log line, in
+/// place.
 ///
 /// Sets `service`, `version` and the pod's fields as root members on the
-/// line's bytes, then scrubs every value but the root `target` in place, so
-/// every other byte keeps its spelling and a line with nothing to change comes
-/// back as it was. A line that isn't a JSON object is scrubbed as text.
-fn inject_and_redact_json_line<'l>(
-    line: &'l str,
+/// line's bytes, then scrubs every value but the root `target`, so every
+/// other byte keeps its spelling. A line that isn't a JSON object is scrubbed
+/// as text. Returns whether the line changed.
+fn redact_json_line(
+    line: &mut Vec<u8>,
     scrubber: Option<&Scrubber>,
     service_name: Option<&str>,
     service_version: Option<&str>,
-) -> Cow<'l, str> {
-    let body = line.trim_end_matches('\n');
+) -> bool {
+    let newlines = line.iter().rev().take_while(|&&b| b == b'\n').count();
+    line.truncate(line.len() - newlines);
     let ctx = crate::env::runtime_context();
     let edits: Vec<Edit<'_>> = [
         ("service", service_name),
@@ -459,40 +540,34 @@ fn inject_and_redact_json_line<'l>(
     .into_iter()
     .filter_map(|(key, value)| Some(Edit::set(key, Text::string(value?), Park::Never)))
     .collect();
-    let as_text = || {
-        scrubber
-            .and_then(|scrubber| scrub_text(scrubber, line))
-            .map_or(Cow::Borrowed(line), Cow::Owned)
-    };
-    KEYS.with_borrow_mut(|(index, spliced)| {
+    let (object, mut changed) = KEYS.with_borrow_mut(|(index, spliced)| {
         spliced.clear();
-        let Ok(mut members) = index.read(body.as_bytes()) else {
-            return as_text();
-        };
-        // Two edits never name one key and the read is whole, so a splice can't fail.
-        let record: Option<&[u8]> = match members.splice(&edits, spliced) {
-            Ok(Spliced::Written(bytes)) => Some(bytes),
-            Ok(Spliced::Unchanged(_)) | Err(_) => None,
-        };
-        let masked: Option<Vec<u8>> = match scrubber {
-            Some(scrubber) => {
-                let read = record.unwrap_or(body.as_bytes());
-                with_scratch(scrubber, |scratch, report| {
-                    scrubber.scrub_json_with(read, scratch, report)
-                })
+        // `Spliced::Written` is the tail of `spliced`, so its length places it.
+        let written: Option<usize> = {
+            let Ok(mut members) = index.read(line) else {
+                return (false, false);
+            };
+            // Two edits never name one key and the read is whole, so a splice can't fail.
+            match members.splice(&edits, spliced) {
+                Ok(Spliced::Written(bytes)) => Some(bytes.len()),
+                Ok(Spliced::Unchanged(_)) | Err(_) => None,
             }
-            None => None,
         };
-        let out: Vec<u8> = match (masked, record) {
-            (Some(bytes), _) => bytes,
-            (None, Some(bytes)) => bytes.to_vec(),
-            (None, None) => return Cow::Borrowed(line),
+        if let Some(len) = written {
+            line.clear();
+            line.extend_from_slice(&spliced[spliced.len() - len..]);
+        }
+        (true, written.is_some())
+    });
+    if let Some(scrubber) = scrubber {
+        changed |= if object {
+            scrub_line(scrubber, line, JsonBytes, |json| json.0)
+        } else {
+            scrub_line(scrubber, line, TextBytes, |text| text.0)
         };
-        let mut out = String::from_utf8(out)
-            .unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned());
-        out.push_str(&line[body.len()..]);
-        Cow::Owned(out)
-    })
+    }
+    line.extend(std::iter::repeat_n(b'\n', newlines));
+    changed
 }
 
 /// Mask sensitive values in a string.
@@ -537,7 +612,11 @@ pub fn mask_sensitive_string(input: &str, patterns: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grippo::scrub::AllowlistConfig;
+
+    use super::super::{ScrubAllowRules, ScrubPii, ScrubSecrets};
     use grippo::scrub::field::{is_credential_name, mask_url_userinfo};
+    use std::borrow::Cow;
     use std::sync::Mutex;
 
     // Shared buffer for testing MaskingWriter (survives writer drop)
@@ -558,13 +637,46 @@ mod tests {
         credential_matcher(fields.iter().copied())
     }
 
+    /// The scrubber over `fields` with default settings.
     fn scrubber(fields: &[&str]) -> Option<Arc<Scrubber>> {
         let fields: Vec<String> = fields.iter().map(|f| (*f).to_owned()).collect();
-        log_scrubber(&fields, &Redaction::Mask)
+        log_scrubber(&fields, &Redaction::Mask, &ScrubSettings::default()).unwrap()
     }
 
     fn defaults() -> Option<Arc<Scrubber>> {
-        log_scrubber(&default_sensitive_fields(), &Redaction::Mask)
+        scrubber_with(&ScrubSettings::default())
+    }
+
+    fn scrubber_with(settings: &ScrubSettings) -> Option<Arc<Scrubber>> {
+        log_scrubber(&default_sensitive_fields(), &Redaction::Mask, settings).unwrap()
+    }
+
+    /// `line` through [`redact_json_line`], borrowed when it didn't change.
+    fn inject_and_redact_json_line<'l>(
+        line: &'l str,
+        scrubber: Option<&Scrubber>,
+        service_name: Option<&str>,
+        service_version: Option<&str>,
+    ) -> Cow<'l, str> {
+        let mut bytes = line.as_bytes().to_vec();
+        if redact_json_line(&mut bytes, scrubber, service_name, service_version) {
+            Cow::Owned(String::from_utf8(bytes).unwrap())
+        } else {
+            Cow::Borrowed(line)
+        }
+    }
+
+    /// `text` scrubbed as one text line, or `None` when nothing in it is masked.
+    fn scrub_text(scrubber: &Scrubber, text: &str) -> Option<String> {
+        let mut line = text.as_bytes().to_vec();
+        scrub_line(scrubber, &mut line, TextBytes, |text| text.0)
+            .then(|| String::from_utf8(line).unwrap())
+    }
+
+    fn strip(line: &str) -> String {
+        let mut out = Vec::new();
+        strip_ansi(line.as_bytes(), &mut out);
+        String::from_utf8(out).unwrap()
     }
 
     fn writer(
@@ -574,7 +686,7 @@ mod tests {
     ) -> MaskingWriter<TestWriter> {
         MaskingWriter {
             inner: TestWriter(Arc::clone(buf)),
-            buffer: Vec::new(),
+            line: Vec::new(),
             scrubber: scrubber(fields),
             is_json,
             service_name: None,
@@ -665,7 +777,13 @@ mod tests {
         for unspellable in ["＿＿", "--", "_", ""] {
             assert!(!spells_a_name(unspellable), "{unspellable:?}");
             assert!(
-                log_scrubber(&fields(unspellable), &Redaction::Mask).is_some(),
+                log_scrubber(
+                    &fields(unspellable),
+                    &Redaction::Mask,
+                    &ScrubSettings::default()
+                )
+                .unwrap()
+                .is_some(),
                 "{unspellable:?}"
             );
             let layer = MaskingLayer::with_fields(fields(unspellable));
@@ -864,8 +982,12 @@ mod tests {
 
     /// `text` through a log scrubber over the default fields with `redaction`.
     fn scrub_with(redaction: Redaction, text: &str) -> String {
-        let scrubber = build_log_scrubber(&default_sensitive_fields(), &redaction)
-            .expect("default fields build a scrubber");
+        let scrubber = build_log_scrubber(
+            &default_sensitive_fields(),
+            &redaction,
+            &ScrubSettings::default(),
+        )
+        .expect("default fields build a scrubber");
         scrub_text(&scrubber, text).unwrap_or_else(|| text.to_owned())
     }
 
@@ -1183,9 +1305,9 @@ mod tests {
 
     #[test]
     fn ansi_sequences_are_stripped_whole() {
-        assert_eq!(strip_ansi("a\x1b[36;2mb\x1b[0mc"), "abc");
-        assert_eq!(strip_ansi("no escapes"), "no escapes");
-        assert_eq!(strip_ansi("lone \x1b escape"), "lone \x1b escape");
+        assert_eq!(strip("a\x1b[36;2mb\x1b[0mc"), "abc");
+        assert_eq!(strip("no escapes"), "no escapes");
+        assert_eq!(strip("lone \x1b escape"), "lone \x1b escape");
     }
 
     #[test]
@@ -1201,5 +1323,174 @@ mod tests {
             String::from_utf8_lossy(&guard),
             "INFO app: retry password: [CREDENTIAL_FIELD_REDACTED] later\n"
         );
+    }
+
+    /// Each `logger.scrub` option against a line it changes the result of:
+    /// the text that must go, the text that must stay.
+    #[test]
+    fn scrub_settings_change_what_a_line_masks() {
+        let rules = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            rules.path(),
+            "[[rules]]\nid = \"acme-key\"\nregex = '''acme_[a-z0-9]{12}'''\nkeywords = [\"acme_\"]\n",
+        )
+        .unwrap();
+        let tfn = r#"{"fields":{"message":"tfn 123 456 782 on file"}}"#;
+        let email = r#"{"fields":{"note":"ops@example.com"}}"#;
+        let acme = r#"{"fields":{"message":"key acme_k3x9q2m7z8w4 set"}}"#;
+        let marked = r#"{"fields":{"message":"key acme_k3x9q2m7z8w4 gitleaks:allow"}}"#;
+        let spare = |word: &str| {
+            let mut allowlist = AllowlistConfig::default();
+            allowlist.stopwords = vec![word.into()];
+            allowlist
+        };
+        let extra = ScrubSettings {
+            secrets: ScrubSecrets {
+                config_file: Some(rules.path().to_path_buf()),
+            },
+            ..ScrubSettings::default()
+        };
+        let au = ScrubSettings {
+            pii: ScrubPii {
+                regions: vec!["au".into()],
+            },
+            ..ScrubSettings::default()
+        };
+        let excepted = ScrubSettings {
+            except_fields: vec!["fields.note".into()],
+            ..ScrubSettings::default()
+        };
+        let allowed = ScrubSettings {
+            allow: vec![spare("example.com")],
+            ..ScrubSettings::default()
+        };
+        let scoped = ScrubSettings {
+            allow_rules: vec![ScrubAllowRules {
+                rules: vec!["acme-key".into()],
+                allowlist: spare("k3x9"),
+            }],
+            ..extra.clone()
+        };
+        let observed = ScrubSettings {
+            observe_rules: vec!["acme-key".into()],
+            ..extra.clone()
+        };
+        let honoured = ScrubSettings {
+            allow_marker: ScrubAllowMarker::Honour,
+            ..extra.clone()
+        };
+        let cases: [(&str, &ScrubSettings, &str, Option<&str>); 11] = [
+            (tfn, &ScrubSettings::default(), "", Some("123 456 782")),
+            (tfn, &au, "123 456 782", Some("tfn")),
+            (email, &ScrubSettings::default(), "ops@example.com", None),
+            (email, &excepted, "", Some("ops@example.com")),
+            (email, &allowed, "", Some("ops@example.com")),
+            (
+                acme,
+                &ScrubSettings::default(),
+                "",
+                Some("acme_k3x9q2m7z8w4"),
+            ),
+            (acme, &extra, "acme_k3x9q2m7z8w4", Some("key ")),
+            (acme, &scoped, "", Some("acme_k3x9q2m7z8w4")),
+            (acme, &observed, "", Some("acme_k3x9q2m7z8w4")),
+            (marked, &extra, "acme_k3x9q2m7z8w4", None),
+            (marked, &honoured, "", Some("acme_k3x9q2m7z8w4")),
+        ];
+        for (line, settings, gone, kept) in cases {
+            let result =
+                inject_and_redact_json_line(line, scrubber_with(settings).as_deref(), None, None);
+            assert!(
+                gone.is_empty() || !result.contains(gone),
+                "{settings:?}: {result}"
+            );
+            if let Some(kept) = kept {
+                assert!(result.contains(kept), "{settings:?}: {result}");
+            }
+        }
+    }
+
+    /// `logger.scrub` reads with scalo-py's key names: a scoped allowlist's
+    /// keys sit beside its `rules`, and `log_fp` takes `all` alone.
+    #[test]
+    fn scrub_settings_read_scalo_pys_keys() {
+        let text = r#"{"pii":{"regions":["au"]},"secrets":{"config_file":"extra.toml"},
+            "allow_rules":[{"rules":["acme-key"],"stopwords":["k3x9"]}],
+            "allow_marker":"honour","observe_rules":["acme-key"],"log_fp":"all"}"#;
+        let settings: ScrubSettings = serde_json::from_str(text).unwrap();
+        assert_eq!(settings.pii.regions, ["au"]);
+        assert_eq!(
+            settings.secrets.config_file.as_deref(),
+            Some(std::path::Path::new("extra.toml"))
+        );
+        assert_eq!(settings.allow_rules[0].rules, ["acme-key"]);
+        assert_eq!(settings.allow_rules[0].allowlist.stopwords, ["k3x9"]);
+        assert_eq!(settings.allow_marker, ScrubAllowMarker::Honour);
+        assert_eq!(settings.log_fp, ["all"]);
+        let typo = r#"{"allow_rules":[{"rules":["a"],"stopword":["b"]}]}"#;
+        assert!(serde_json::from_str::<ScrubSettings>(typo).is_err());
+    }
+
+    /// A scrub option that names nothing fails the build, so setup fails
+    /// rather than logging with less masking than configured.
+    #[test]
+    fn an_invalid_scrub_setting_fails_the_build() {
+        let missing = std::env::temp_dir().join("scalo-no-such-rules.toml");
+        let cases = [
+            ScrubSettings {
+                pii: ScrubPii {
+                    regions: vec!["zz".into()],
+                },
+                ..ScrubSettings::default()
+            },
+            ScrubSettings {
+                log_fp: vec!["not_a_member".into()],
+                ..ScrubSettings::default()
+            },
+            ScrubSettings {
+                skip_log_fp: vec!["also_not".into()],
+                ..ScrubSettings::default()
+            },
+            ScrubSettings {
+                secrets: ScrubSecrets {
+                    config_file: Some(missing),
+                },
+                ..ScrubSettings::default()
+            },
+            ScrubSettings {
+                observe_rules: vec!["no-such-rule".into()],
+                ..ScrubSettings::default()
+            },
+            ScrubSettings {
+                allow_rules: vec![ScrubAllowRules {
+                    rules: vec!["no-such-rule".into()],
+                    allowlist: AllowlistConfig::default(),
+                }],
+                ..ScrubSettings::default()
+            },
+        ];
+        for settings in cases {
+            let built = log_scrubber(&default_sensitive_fields(), &Redaction::Mask, &settings);
+            assert!(matches!(built, Err(LoggerError::Scrub(_))), "{settings:?}");
+        }
+        let all = ScrubSettings {
+            log_fp: vec!["all".into()],
+            ..ScrubSettings::default()
+        };
+        assert!(scrubber_with(&all).is_some());
+    }
+
+    /// The line buffer goes back to the thread and the next writer takes it.
+    #[test]
+    fn a_writer_reuses_the_last_lines_buffer() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let capacity = {
+            let mut writer = writer(&buf, &["password"], true);
+            writer.line = spare::take(&SPARE_LINE);
+            io::Write::write_all(&mut writer, &[b'x'; 300]).unwrap();
+            writer.line.capacity()
+        };
+        let next = MaskingWriter::new(io::sink(), Arc::new(HashSet::new()), true);
+        assert!(next.line.capacity() >= capacity.min(300));
     }
 }
