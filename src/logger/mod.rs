@@ -872,7 +872,9 @@ pub(crate) fn parse_level(name: &str) -> Option<Level> {
 /// Initialise the global logger with default settings.
 ///
 /// Respects environment variables:
-/// - `LOG_LEVEL` or `RUST_LOG`: Log level
+/// - `LOG_LEVEL` or `RUST_LOG`: Log level. Unset defers to `logger.level` in
+///   config, then INFO. An unknown `LOG_LEVEL` or `logger.level` is skipped,
+///   with a WARN line naming it once the logger is up
 /// - `LOG_FORMAT`: Output format (json, text, auto). Unset, blank, `auto` or
 ///   unrecognised defers to `logger.format` in config, then to
 ///   [`LogFormat::Auto`]
@@ -888,16 +890,21 @@ pub(crate) fn parse_level(name: &str) -> Option<Level> {
 ///
 /// Returns an error if the logger is already initialised.
 pub fn setup_default() -> Result<(), LoggerError> {
-    let level = std::env::var("LOG_LEVEL")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|s| parse_level(&s))
-        .unwrap_or(Level::INFO);
+    let settings = LoggerSettings::from_cascade()?;
+    let log_level = std::env::var("LOG_LEVEL").ok();
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let level = log_level
+        .as_deref()
+        .and_then(parse_level)
+        .or_else(|| rust_log.as_deref().and_then(parse_level))
+        .or_else(|| settings.level.as_deref().and_then(parse_level));
+    let unknown: Option<String> = [log_level.as_deref(), settings.level.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|name| parse_level(name).is_none())
+        .map(str::to_owned);
 
-    let format = first_concrete_format([
-        std::env::var("LOG_FORMAT").ok(),
-        LoggerSettings::from_cascade()?.format,
-    ]);
+    let format = first_concrete_format([std::env::var("LOG_FORMAT").ok(), settings.format]);
 
     let throttle_enabled = std::env::var("LOG_THROTTLE_ENABLED")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -916,7 +923,7 @@ pub fn setup_default() -> Result<(), LoggerError> {
     let service_version = std::env::var("SERVICE_VERSION").ok();
 
     setup(LoggerOptions {
-        level,
+        level: level.unwrap_or(Level::INFO),
         format,
         throttle: ThrottleConfig {
             enabled: throttle_enabled,
@@ -927,7 +934,11 @@ pub fn setup_default() -> Result<(), LoggerError> {
         service_name,
         service_version,
         ..Default::default()
-    })
+    })?;
+    if let Some(name) = unknown {
+        tracing::warn!(level = %name, "unknown log level skipped");
+    }
+    Ok(())
 }
 
 /// Build an optional throttle filter from configuration.

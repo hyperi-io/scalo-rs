@@ -657,7 +657,8 @@ impl Default for HardcodedDefaults {
     }
 }
 
-/// Parse a duration string like "30s", "5m", "1h", "2h30m".
+/// Parse a whole number of seconds, minutes or hours ("30s", "5m", "1h"), or
+/// bare seconds ("30"). A mixed value such as "2h30m" is `None`.
 fn parse_duration(s: &str) -> Option<Duration> {
     let s = s.trim().to_lowercase();
 
@@ -669,13 +670,15 @@ fn parse_duration(s: &str) -> Option<Duration> {
         return mins
             .parse::<u64>()
             .ok()
-            .map(|m| Duration::from_secs(m * 60));
+            .and_then(|m| m.checked_mul(60))
+            .map(Duration::from_secs);
     }
     if let Some(hours) = s.strip_suffix('h') {
         return hours
             .parse::<u64>()
             .ok()
-            .map(|h| Duration::from_secs(h * 3600));
+            .and_then(|h| h.checked_mul(3600))
+            .map(Duration::from_secs);
     }
 
     // Try parsing as seconds
