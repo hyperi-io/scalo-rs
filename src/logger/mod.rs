@@ -72,9 +72,9 @@ static LEVEL_HANDLE: OnceLock<LevelHandle> = OnceLock::new();
 static LINE_QUEUE: OnceLock<queue::LineQueue> = OnceLock::new();
 
 /// How long [`flush`] waits for the queued lines to be written.
-const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Wait up to one second for the lines logged so far to reach stderr.
+/// Wait up to two seconds for the lines logged so far to reach stderr.
 ///
 /// The logger runs this itself at process exit and before a panic message.
 /// A process that ends by `abort`, `_exit` or a fatal signal skips both, so
@@ -85,12 +85,20 @@ pub fn flush() {
     }
 }
 
+/// [`flush`], then write the count of lines dropped since the last report.
+#[cfg(unix)]
+fn finish() {
+    if let Some(queue) = LINE_QUEUE.get() {
+        queue.finish(FLUSH_TIMEOUT);
+    }
+}
+
 /// The queue to stderr, started on first use.
-fn line_queue() -> Result<&'static queue::LineQueue, LoggerError> {
+fn line_queue(config: queue::QueueConfig) -> Result<&'static queue::LineQueue, LoggerError> {
     if let Some(queue) = LINE_QUEUE.get() {
         return Ok(queue);
     }
-    let queue = queue::LineQueue::spawn(std::io::stderr(), queue::CAPACITY)
+    let queue = queue::LineQueue::spawn(std::io::stderr(), config)
         .map_err(|e| LoggerError::SetGlobalError(format!("log writer thread: {e}")))?;
     let mut started = false;
     let queue = LINE_QUEUE.get_or_init(|| {
@@ -115,15 +123,15 @@ fn flush_on_exit() {
     flush_at_exit();
 }
 
-/// Register [`flush`] with the C runtime, which runs it when `main` returns
+/// Register [`finish`] with the C runtime, which runs it when `main` returns
 /// and on `std::process::exit`.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn flush_at_exit() {
     extern "C" fn at_exit() {
-        flush();
+        finish();
     }
-    // SAFETY: `at_exit` takes no arguments and never unwinds, since `flush`
+    // SAFETY: `at_exit` takes no arguments and never unwinds, since `finish`
     // recovers a poisoned lock instead of panicking.
     let registered = unsafe { libc::atexit(at_exit) };
     if registered != 0 {
@@ -425,6 +433,95 @@ pub struct LoggerSettings {
     /// What the log scrubber checks beyond its defaults, under `logger.scrub`.
     #[serde(default)]
     pub scrub: ScrubSettings,
+
+    /// Buffered log writes: how the writer thread batches its writes.
+    #[serde(default)]
+    pub buffer: BufferSettings,
+
+    /// Lines the log queue holds (default 16,384).
+    #[serde(default)]
+    pub queue_max_lines: Option<usize>,
+
+    /// Bytes the log queue holds (default 8 MiB).
+    #[serde(default)]
+    pub queue_max_bytes: Option<usize>,
+
+    /// The longest line written (default 16,000 bytes, 0 for no limit). A
+    /// longer JSON line has the end of its message cut and `truncated: true`
+    /// added, keeping it whole JSON. A longer text line is cut and ends
+    /// `truncated=true`. Container runtimes split a line past 16 KiB.
+    #[serde(default)]
+    pub max_line_bytes: Option<usize>,
+}
+
+/// [`LoggerSettings::max_line_bytes`] when unset.
+const MAX_LINE_BYTES: usize = 16_000;
+
+/// Buffered log writes, under `logger.buffer`.
+///
+/// On by default: the writer thread writes every line queued since its last
+/// write in one go, up to `max_records` lines or `max_bytes` bytes, never
+/// splitting a line. Nothing waits on a timer, so a quiet service writes each
+/// line as it comes. When stderr is a pipe, each write is cut at line
+/// boundaries to at most 4,096 bytes, the size a pipe takes whole.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct BufferSettings {
+    /// Off writes each line on its own. Read as `color` is.
+    #[serde(default, deserialize_with = "deserialize_flag")]
+    pub enabled: Option<bool>,
+
+    /// Lines one write takes at most (default 128).
+    #[serde(default)]
+    pub max_records: Option<usize>,
+
+    /// Bytes one write takes at most (default 65,536).
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+}
+
+impl LoggerSettings {
+    /// The queue these settings ask for, its drop report in `format`.
+    fn queue_config(&self, format: LogFormat) -> queue::QueueConfig {
+        let defaults = queue::QueueConfig::default();
+        let writes = if self.buffer.enabled == Some(false) {
+            queue::Writes::PerLine
+        } else if stderr_is_pipe() {
+            queue::Writes::BufferedPipe
+        } else {
+            queue::Writes::Buffered
+        };
+        queue::QueueConfig {
+            max_lines: self.queue_max_lines.unwrap_or(defaults.max_lines).max(1),
+            max_bytes: self.queue_max_bytes.unwrap_or(defaults.max_bytes).max(1),
+            writes,
+            batch_records: self.buffer.max_records.unwrap_or(defaults.batch_records),
+            batch_bytes: self.buffer.max_bytes.unwrap_or(defaults.batch_bytes),
+            report: match format {
+                LogFormat::Json => queue::ReportLayout::Json,
+                _ => queue::ReportLayout::Text,
+            },
+        }
+    }
+}
+
+/// Whether stderr is a pipe or FIFO.
+#[cfg(unix)]
+fn stderr_is_pipe() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .ok()
+        .map(std::fs::File::from)
+        .and_then(|file| file.metadata().ok())
+        .is_some_and(|meta| meta.file_type().is_fifo())
+}
+
+/// Whether stderr is a pipe. Windows writes it whole, so no.
+#[cfg(not(unix))]
+fn stderr_is_pipe() -> bool {
+    false
 }
 
 /// Log scrubber options, named as grippo and scalo-py name them. Each is
@@ -687,31 +784,34 @@ pub fn setup_with_layers(
         grippo::scrub::Redaction::Mask
     };
 
-    let queue = line_queue()?;
+    let queue = queue::QueueWriter(line_queue(settings.queue_config(format))?);
+    let max_line_bytes = settings.max_line_bytes.unwrap_or(MAX_LINE_BYTES);
     let stack = match format {
         LogFormat::Json => {
             let writer = masking::make_masking_writer(
-                || queue.line(),
+                queue,
                 &sensitive,
                 &redaction,
                 &settings.scrub,
                 true,
                 opts.service_name.clone(),
                 opts.service_version.clone(),
-            )?;
+            )?
+            .with_max_line_bytes(max_line_bytes);
             let printed = json_layer(opts.add_source, span_events, writer);
             layer_stack(printed, throttle_filter, otel, layers, &mut level_handle)
         }
         LogFormat::Text => {
             let writer = masking::make_masking_writer(
-                || queue.line(),
+                queue,
                 &sensitive,
                 &redaction,
                 &settings.scrub,
                 false,
                 None,
                 None,
-            )?;
+            )?
+            .with_max_line_bytes(max_line_bytes);
             let ansi = colour_enabled(
                 std::env::var("LOG_COLOR").ok().as_deref(),
                 is_no_color(),

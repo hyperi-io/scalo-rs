@@ -27,6 +27,8 @@ use grippo::scrub::{
     AllowMarker, HashKey, JsonBytes, Layers, LogFp, MIN_HASH_KEY, Redaction, Report, RuleConfig,
     Scrub, ScrubRules, Scrubber, TextBytes, UnknownLogFp,
 };
+use tracing::Metadata;
+use tracing_subscriber::fmt::MakeWriter;
 
 use super::{LoggerError, ScrubAllowMarker, ScrubSettings};
 use crate::spare::{self, Spare};
@@ -270,38 +272,76 @@ impl Default for MaskingLayer {
 
 /// Create a masking writer factory for use with tracing-subscriber's `with_writer`.
 ///
-/// Returns a closure that produces [`MaskingWriter`] instances wrapping what
-/// `inner` makes. When the sensitive fields set is empty and no service fields
-/// are set, the writer passes through without buffering or redaction.
+/// Makes [`MaskingWriter`] instances wrapping what `inner` makes for the same
+/// event. When the sensitive fields set is empty and no service fields are
+/// set, the writer passes through without buffering or redaction.
 ///
 /// # Errors
 ///
 /// [`LoggerError::Scrub`] when a `settings` option is invalid or the
 /// scrubber doesn't build.
-pub(crate) fn make_masking_writer<W, F>(
-    inner: F,
+pub(crate) fn make_masking_writer<M>(
+    inner: M,
     sensitive_fields: &HashSet<String>,
     redaction: &Redaction,
     settings: &ScrubSettings,
     is_json: bool,
     service_name: Option<String>,
     service_version: Option<String>,
-) -> Result<impl Fn() -> MaskingWriter<W> + Send + Sync + use<W, F>, LoggerError>
+) -> Result<MakeMaskingWriter<M>, LoggerError>
 where
-    W: io::Write,
-    F: Fn() -> W + Send + Sync,
+    M: for<'a> MakeWriter<'a>,
 {
-    let scrubber = log_scrubber(sensitive_fields, redaction, settings)?;
-    let name = service_name.map(Arc::from);
-    let version = service_version.map(Arc::from);
-    Ok(move || MaskingWriter {
-        inner: inner(),
-        line: spare::take(&SPARE_LINE),
-        scrubber: scrubber.clone(),
+    Ok(MakeMaskingWriter {
+        inner,
+        scrubber: log_scrubber(sensitive_fields, redaction, settings)?,
         is_json,
-        service_name: name.clone(),
-        service_version: version.clone(),
+        service_name: service_name.map(Arc::from),
+        service_version: service_version.map(Arc::from),
+        max_line_bytes: 0,
     })
+}
+
+/// Makes a [`MaskingWriter`] around the writer `inner` makes for each event.
+pub(crate) struct MakeMaskingWriter<M> {
+    inner: M,
+    scrubber: Option<Arc<Scrubber>>,
+    is_json: bool,
+    service_name: Option<Arc<str>>,
+    service_version: Option<Arc<str>>,
+    max_line_bytes: usize,
+}
+
+impl<M> MakeMaskingWriter<M> {
+    /// Cut a line longer than `max` bytes with [`truncate_line`]. 0 is off.
+    pub(crate) fn with_max_line_bytes(mut self, max: usize) -> Self {
+        self.max_line_bytes = max;
+        self
+    }
+
+    fn wrap<W: io::Write>(&self, inner: W) -> MaskingWriter<W> {
+        MaskingWriter {
+            inner,
+            line: spare::take(&SPARE_LINE),
+            scrubber: self.scrubber.clone(),
+            is_json: self.is_json,
+            service_name: self.service_name.clone(),
+            service_version: self.service_version.clone(),
+            max_line_bytes: self.max_line_bytes,
+        }
+    }
+}
+
+impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for MakeMaskingWriter<M> {
+    type Writer = MaskingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.wrap(self.inner.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
+        self.wrap(self.inner.make_writer_for(meta))
+    }
 }
 
 /// A writer that redacts sensitive field values from formatted log output.
@@ -327,6 +367,8 @@ pub struct MaskingWriter<W: io::Write> {
     service_name: Option<Arc<str>>,
     /// Service version injected into JSON log output (JSON mode only).
     service_version: Option<Arc<str>>,
+    /// A longer line is cut with [`truncate_line`]. 0 is off.
+    max_line_bytes: usize,
 }
 
 impl<W: io::Write> MaskingWriter<W> {
@@ -348,6 +390,7 @@ impl<W: io::Write> MaskingWriter<W> {
             is_json,
             service_name: None,
             service_version: None,
+            max_line_bytes: 0,
         }
     }
 
@@ -366,6 +409,17 @@ impl<W: io::Write> MaskingWriter<W> {
         } else if let Some(scrubber) = self.scrubber.as_deref() {
             redact_text_line(&mut self.line, scrubber);
         }
+        if self.max_line_bytes > 0 && self.line.len() > self.max_line_bytes {
+            let cut = truncate_line(
+                &String::from_utf8_lossy(&self.line),
+                self.max_line_bytes,
+                self.is_json,
+            );
+            if let Some(cut) = cut {
+                self.line.clear();
+                self.line.extend_from_slice(cut.as_bytes());
+            }
+        }
         self.inner.write_all(&self.line)?;
         self.line.clear();
         Ok(())
@@ -377,6 +431,7 @@ impl<W: io::Write> MaskingWriter<W> {
             || self.scrubber.is_some()
             || self.service_name.is_some()
             || self.service_version.is_some()
+            || self.max_line_bytes > 0
     }
 }
 
@@ -404,6 +459,60 @@ impl<W: io::Write> Drop for MaskingWriter<W> {
         }
         spare::give_back(&SPARE_LINE, std::mem::take(&mut self.line));
     }
+}
+
+/// `line` cut to at most `max` bytes where it can be, marked `truncated`.
+///
+/// A JSON line keeps its framing: the end of `fields.message` is cut and
+/// `"truncated":true` follows it, so a line long for its other fields stays
+/// long. A text line loses its colour, is cut at a character and ends
+/// ` truncated=true`. `None` when a JSON line has no message to cut.
+fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
+    const TEXT_MARK: &str = " truncated=true";
+    const MESSAGE: &str = "\"fields\":{\"message\":\"";
+    const MARK: &str = ",\"truncated\":true";
+    let body = line.trim_end_matches('\n');
+    let end = &line[body.len()..];
+    if !is_json {
+        let mut stripped = Vec::with_capacity(body.len());
+        strip_ansi(body.as_bytes(), &mut stripped);
+        let plain = String::from_utf8_lossy(&stripped);
+        let keep = plain.floor_char_boundary(max.saturating_sub(TEXT_MARK.len() + end.len()));
+        return Some(format!("{}{TEXT_MARK}{end}", &plain[..keep]));
+    }
+    let start = body.find(MESSAGE)? + MESSAGE.len();
+    let (cuts, close) = string_cuts(&body.as_bytes()[start..])?;
+    let over = (body.len() + MARK.len() + end.len()).saturating_sub(max);
+    let target = close.saturating_sub(over);
+    let keep = cuts
+        .into_iter()
+        .take_while(|&cut| cut <= target)
+        .last()
+        .unwrap_or(0);
+    Some(format!(
+        "{}\"{MARK}{}{end}",
+        &body[..start + keep],
+        &body[start + close + 1..]
+    ))
+}
+
+/// The offsets inside a JSON string's contents where it can be cut, never
+/// inside a character or an escape, and the offset of its closing quote.
+fn string_cuts(bytes: &[u8]) -> Option<(Vec<usize>, usize)> {
+    let mut cuts = vec![0];
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += match byte {
+            b'"' => return Some((cuts, at)),
+            b'\\' if bytes.get(at + 1) == Some(&b'u') => 6,
+            0xF0.. => 4,
+            0xE0.. => 3,
+            b'\\' | 0xC0.. => 2,
+            _ => 1,
+        };
+        cuts.push(at);
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +800,7 @@ mod tests {
             is_json,
             service_name: None,
             service_version: None,
+            max_line_bytes: 0,
         }
     }
 
@@ -1492,5 +1602,52 @@ mod tests {
         };
         let next = MaskingWriter::new(io::sink(), Arc::new(HashSet::new()), true);
         assert!(next.line.capacity() >= capacity.min(300));
+    }
+
+    /// A line past the limit is cut to it and marked, a JSON line stays whole
+    /// JSON with its other fields, and no cut lands inside a character or an
+    /// escape. One whose message can't cover the excess is cut as far as it can.
+    #[test]
+    fn long_lines_are_cut_and_marked() {
+        let message = format!("{}é\\u00e9\\n", "a".repeat(200));
+        let json = format!(
+            "{{\"timestamp\":\"t\",\"level\":\"INFO\",\"fields\":{{\"message\":\"{message}\",\"n\":1}},\"target\":\"app\"}}\n"
+        );
+        // (line, json, limit, the cut fits the limit)
+        let cases: [(&str, bool, usize, bool); 5] = [
+            (&json, true, 150, true),
+            (&json, true, 117, true),
+            (&json, true, 20, false),
+            (
+                "{\"timestamp\":\"t\",\"fields\":{\"n\":1}}\n",
+                true,
+                10,
+                false,
+            ),
+            (
+                "\u{1b}[32mINFO\u{1b}[0m app: hello ééé world\n",
+                false,
+                30,
+                true,
+            ),
+        ];
+        for (line, is_json, max, fits) in cases {
+            let Some(cut) = truncate_line(line, max, is_json) else {
+                assert!(!line.contains("\"message\""), "no message to cut: {line}");
+                continue;
+            };
+            assert!(cut.ends_with('\n'), "{cut}");
+            assert_eq!(cut.len() <= max, fits, "{max}: {} bytes: {cut}", cut.len());
+            if is_json {
+                let value: serde_json::Value =
+                    serde_json::from_str(cut.trim_end()).expect("whole JSON");
+                assert_eq!(value["fields"]["truncated"], true, "{cut}");
+                assert_eq!(value["fields"]["n"], 1, "{cut}");
+                assert_eq!(value["target"], "app", "{cut}");
+            } else {
+                assert!(cut.trim_end().ends_with(" truncated=true"), "{cut}");
+                assert!(!cut.contains('\u{1b}'), "{cut}");
+            }
+        }
     }
 }

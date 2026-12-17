@@ -71,6 +71,11 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
             Series::counter(
                 "log_lines_dropped_total",
                 "Log lines dropped because the log writer's queue was full",
+            )
+            .labels(&["level"]),
+            Series::counter(
+                "log_write_errors_total",
+                "Writes of log lines to stderr that failed",
             ),
             Series::counter(
                 "log_redactions_total",
