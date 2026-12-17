@@ -44,7 +44,13 @@ SHARED: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("tests/fixtures/credential_masking_parity.json",),
     ),
     (("src/secrets/crypto.rs",), ("tests/fixtures/secrets_cache_envelope.json",)),
-    (("src/config/mod.rs",), ("tests/fixtures/env_typing_parity.json",)),
+    (
+        ("src/config/mod.rs",),
+        (
+            "tests/fixtures/env_typing_parity.json",
+            "tests/fixtures/env_layer_parity.json",
+        ),
+    ),
     (("src/logger/mod.rs",), ("tests/fixtures/json_log_line_parity.json",)),
     (
         ("src/secrets/vault.rs", "src/secrets/aws.rs", "src/secrets/error.rs"),
