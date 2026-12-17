@@ -318,7 +318,7 @@ mod tests {
             let mut out = Fields::new();
             let outcome = plan.parse(input, &mut out);
             let text = String::from_utf8_lossy(input);
-            assert_eq!(outcome.status, status, "{text}");
+            assert_eq!(outcome.status(), status, "{text}");
             assert_eq!(out.get("body").as_ref().map(|v| &*v.bytes), body, "{text}");
         }
     }

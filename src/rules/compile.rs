@@ -124,7 +124,7 @@ pub(crate) struct EqualsRun {
     pub(crate) field: FieldId,
     /// The run's literals, each row's id its offset from `rules.start`,
     /// compared as the rules engine reads a number.
-    index: grippo::json::LiteralIndex,
+    index: grippo::json::LiteralRowSet,
 }
 
 impl EqualsRun {
@@ -178,7 +178,7 @@ fn equals_runs(rules: &[CompiledRule], rows: Range<usize>) -> Box<[EqualsRun]> {
             runs.push(EqualsRun {
                 rules: start..end,
                 field,
-                index: grippo::json::LiteralIndex::new(literals),
+                index: grippo::json::LiteralRowSet::new(literals),
             });
         }
         start = end;
