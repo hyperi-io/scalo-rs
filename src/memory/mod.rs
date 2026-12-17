@@ -24,10 +24,12 @@
 //! Layer 2 (default): MemoryGuard -- cgroup-aware tracking, backpressure signals
 //! ```
 
+pub mod budget;
 pub mod cgroup;
 pub mod guard;
 pub mod usage;
 
+pub use budget::MemoryBudget;
 pub use cgroup::{
     detect_memory_high, detect_memory_limit, detect_memory_pressure, detect_memory_stall,
 };

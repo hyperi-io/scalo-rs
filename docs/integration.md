@@ -296,7 +296,7 @@ What you skipped:
 | OTel SDK setup, OTLP exporter, traceparent propagation | `otel-tracing` + `transport-trace` |
 | `HealthRegistry`, `/livez` / `/readyz` | `health` + the metrics server |
 | SIGTERM/SIGINT, K8s pre-stop delay, cancellation propagation | `shutdown` (wired by `ServiceRuntime`) |
-| `MemoryGuard`, cgroup-aware OOM prevention | `memory` (wired by `ServiceRuntime`) |
+| `MemoryGuard`, cgroup-aware OOM prevention, and `MemoryBudget`, a per-producer byte cap under it | `memory` (wired by `ServiceRuntime`) |
 | Rayon pool sizing, pressure-based scaling | `worker_pool` (wired by `ServiceRuntime`) |
 | Disk-spillover spool, circuit breaker, drain back on recovery | `tiered_sink` (composed in `run_service`) |
 | Dockerfile, container manifest, Compose fragment | `deployment_contract()` + `generate_*` |

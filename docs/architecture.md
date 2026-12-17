@@ -54,7 +54,7 @@ Pillars are singletons. Modules in higher layers call into them via macros
 | -------- | --------- | --------- |
 | `env` | always | Detect environment (Kubernetes, Docker, container, bare metal), `RuntimeContext` singleton (pod, namespace, node, container id, memory limit, CPU quota) |
 | `runtime` | `runtime` | XDG/container-aware paths (`RuntimePaths`) |
-| `memory` | `memory` | `MemoryGuard` - cgroup-aware OOM prevention with auto-detected limits |
+| `memory` | `memory` | `MemoryGuard` - cgroup-aware OOM prevention with auto-detected limits, and `MemoryBudget`, one producer's byte cap under it |
 | `scaling` | `scaling` | `ScalingPressure` - KEDA external-scaler signal (0.0-100.0) |
 | `governor` | `governor` | `UnifiedPressure` self-regulation gate - latches a hard memory signal with weighted soft signals under hysteresis, driving inbound backpressure |
 | `concurrency` | `concurrency` | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` - fire-and-forget, timer, command-queue primitives |
