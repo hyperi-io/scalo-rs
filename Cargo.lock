@@ -2206,9 +2206,9 @@ dependencies = [
 
 [[package]]
 name = "endian-type"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c34f04666d835ff5d62e058c3995147c06f42fe86ff053337632bca83e42702d"
+checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
 
 [[package]]
 name = "equivalent"
@@ -2744,7 +2744,7 @@ dependencies = [
  "jiff-core 1.1.1",
  "jiff-tzdb 1.0.0",
  "memchr",
- "metrics",
+ "metrics 0.24.6",
  "prost",
  "prost-reflect",
  "psl",
@@ -3898,27 +3898,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb1b882a87a42420c952fbb7173ff4fa5d380b51eb26c95bf77435811201db7a"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "metrics-exporter-opentelemetry"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "de7023a611dedd9bccd24e5b287717193ca5e07acb571acf42162d77a3623c78"
 dependencies = [
  "derive_more",
- "metrics",
+ "metrics 0.24.6",
  "opentelemetry",
  "opentelemetry_sdk",
 ]
 
 [[package]]
 name = "metrics-exporter-prometheus"
-version = "0.18.3"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108"
+checksum = "35b1bf7b78f45da08f1b25d6ca972ba8ea827ecb212ce84ea9356ccc0d34887f"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "evmap",
  "indexmap 2.14.2",
- "metrics",
+ "metrics 0.25.1",
  "metrics-util",
  "quanta",
  "thiserror 2.0.21",
@@ -3926,23 +3936,23 @@ dependencies = [
 
 [[package]]
 name = "metrics-util"
-version = "0.20.4"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
+checksum = "d79fb220b4d9d7f17069360c58dfcefa37cc9d1eb455b340de00551d14139d89"
 dependencies = [
  "aho-corasick",
- "crossbeam-epoch",
  "crossbeam-utils",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
  "indexmap 2.14.2",
- "metrics",
+ "loom",
+ "metrics 0.25.1",
  "ordered-float 5.5.1",
  "quanta",
  "radix_trie",
- "rand 0.9.5",
+ "rand 0.10.5",
  "rand_xoshiro",
  "rapidhash",
- "sketches-ddsketch 0.3.2",
+ "sketches-ddsketch",
 ]
 
 [[package]]
@@ -5347,9 +5357,9 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radix_trie"
-version = "0.2.1"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c069c179fcdc6a2fe24d8d18305cf085fdbd4f922c041943e203685d6a1c58fd"
+checksum = "939e849e30184f1d64b4a650b907c04fe25af8ca0f7aaf6b37952d8f7c21aa70"
 dependencies = [
  "endian-type",
  "nibble_vec",
@@ -5445,11 +5455,11 @@ dependencies = [
 
 [[package]]
 name = "rand_xoshiro"
-version = "0.7.0"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
+checksum = "905ba3ffb2d41441ed3382287a8c9d7cde1bdf49c33db808956e9f01ebb13436"
 dependencies = [
- "rand_core 0.9.5",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -6149,7 +6159,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "memchr",
- "metrics",
+ "metrics 0.25.1",
  "metrics-exporter-opentelemetry",
  "metrics-exporter-prometheus",
  "metrics-util",
@@ -6189,7 +6199,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sigstore-verify",
- "sketches-ddsketch 0.4.2",
+ "sketches-ddsketch",
  "snap",
  "socket2",
  "sonic-rs",
@@ -6740,12 +6750,6 @@ name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
-
-[[package]]
-name = "sketches-ddsketch"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45f82fa313d625dd72aaa65ec0c9f8c95407add0510c1bef3c18ea7257ec34ce"
 
 [[package]]
 name = "sketches-ddsketch"
