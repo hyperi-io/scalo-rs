@@ -927,27 +927,39 @@ mod tests {
         );
     }
 
-    /// Both prefix spellings reach the key they name, and an empty value is
-    /// unset. `TEST__DATABASE__HOST` is the spelling the contract's secret
-    /// groups use, and it once landed at `_database.host`, a key nothing reads.
+    /// Which env vars reach the cascade, from the shared table scalo-py runs
+    /// too. `P__DATABASE__HOST` is the spelling the contract's secret groups
+    /// use, and it once landed at `_database.host`, a key nothing reads.
     #[test]
-    fn env_spellings_reach_their_key_and_empty_is_unset() {
-        for (var, value, expected) in [
-            ("TEST__DATABASE__HOST", "nested-host", Some("nested-host")),
-            ("TEST_DATABASE__HOST", "single-host", Some("single-host")),
-            ("TEST_DATABASE__HOST", "", None),
-            ("TEST__DATABASE__HOST", "", None),
-        ] {
-            temp_env::with_var(var, Some(value), || {
+    fn env_vars_reach_the_cascade_per_the_shared_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/env_layer_parity.json"))
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.yaml");
+        std::fs::write(&settings, "database:\n  host: file-host\n").unwrap();
+
+        for case in table["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let vars: Vec<(String, Option<String>)> = case["env"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.as_str().unwrap().to_owned())))
+                .collect();
+            temp_env::with_vars(vars, || {
                 let config = Config::new(ConfigOptions {
-                    env_prefix: "TEST".into(),
+                    env_prefix: case["env_prefix"].as_str().unwrap().into(),
+                    config_paths: vec![settings.clone()],
+                    search_standard_paths: false,
+                    load_dotenv: false,
                     ..Default::default()
                 })
                 .unwrap();
                 assert_eq!(
                     config.get_string("database.host").as_deref(),
-                    expected,
-                    "{var}={value:?}"
+                    case["value"].as_str(),
+                    "{name}"
                 );
             });
         }
