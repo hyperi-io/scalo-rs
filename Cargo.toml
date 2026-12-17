@@ -508,7 +508,7 @@ jsonschema = { version = ">=0.65.0, <0.66", default-features = false }
 rustix = { version = ">=1.1.6, <2", features = ["thread"] }
 # The instr bench's arms, counted loop, teardown checks and Gungraun, which it re-exports.
 # A git dependency, so packaging drops it.
-bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "0987e00d00a635d6a6d6a2ca2933805bde08663e" }
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "ae9001d8d898c4831ba697e2e6f2ecf3556c0035" }
 
 [lints.rust]
 unsafe_code = "deny"
