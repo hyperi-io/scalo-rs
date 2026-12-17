@@ -147,7 +147,7 @@ pub struct Message<T: CommitToken> {
 
     /// Record headers the source carried, the dedup key among them. Empty for
     /// a source with no headers on the wire.
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<super::work_batch::Header>,
 }
 
 impl<T: CommitToken> Message<T> {

@@ -92,8 +92,8 @@ pub struct ParsedMessage {
     pub format: PayloadFormat,
     /// Routing key.
     pub key: Option<Arc<str>>,
-    /// Transport headers.
-    pub headers: Vec<(String, Vec<u8>)>,
+    /// Transport headers, shaped as `transport::Header`.
+    pub headers: Vec<(Arc<str>, Bytes)>,
     /// Transport provenance metadata.
     pub metadata: MessageMetadata,
     /// Pre-extracted fields for fast routing (e.g. `_table`, `_timestamp`).

@@ -707,6 +707,7 @@ async fn committed(bootstrap: &str, group: &str, topic: &str) -> Option<i64> {
 )]
 fn dead_letter_every_record(
     batch: scalo::transport::WorkBatch<scalo::transport::kafka::KafkaToken>,
+    _scope: &scalo::worker::BatchScope<'_>,
 ) -> Result<
     scalo::transport::WorkBatch<scalo::transport::kafka::KafkaToken>,
     scalo::worker::EngineError,

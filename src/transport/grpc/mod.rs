@@ -3146,7 +3146,7 @@ mod tests {
                     let mut record = json_record(b"{}").with_dedup_key(format!("dedup-{i}"));
                     record
                         .headers
-                        .push(("tenant".to_string(), b"acme".to_vec()));
+                        .push((Arc::from("tenant"), bytes::Bytes::from_static(b"acme")));
                     record
                 })
                 .collect();
@@ -3166,7 +3166,7 @@ mod tests {
                     record
                         .headers
                         .iter()
-                        .any(|(k, v)| k == "tenant" && v == b"acme"),
+                        .any(|(k, v)| &**k == "tenant" && v.as_ref() == b"acme"),
                     "{name}: record {i} lost its tenant header: {:?}",
                     record.headers
                 );
@@ -3501,7 +3501,7 @@ mod tests {
             let mut records: Vec<Record> =
                 (0..40).map(|_| json_record(b"0123456789abcdef")).collect();
             for record in &mut records {
-                record.headers = vec![("h".to_string(), b"v".to_vec()); headers];
+                record.headers = vec![(Arc::from("h"), bytes::Bytes::from_static(b"v")); headers];
             }
             let whole = prost::Message::encoded_len(&batch::records_to_proto(records.clone()));
             let limit = BodyLimit {

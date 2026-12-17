@@ -18,12 +18,16 @@
 //! key is not UTF-8 is skipped and counted under `reason="header_key_not_utf8"`.
 
 use std::ffi::CStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use bytes::Bytes;
 
 use rdkafka::bindings::{rd_kafka_header_get_all, rd_kafka_headers_t, rd_kafka_resp_err_t};
 use rdkafka::message::{BorrowedHeaders, Header, Headers, OwnedHeaders};
 
 use crate::transport::propagation::TRACEPARENT_HEADER;
+use crate::transport::work_batch::Header as RecordHeader;
 
 /// A received header whose key is not UTF-8.
 pub(super) struct BadKey;
@@ -157,7 +161,7 @@ impl Budget {
 /// and it replaces any record header of that name, so a record read from one
 /// hop and sent on does not carry two. `None` when there is nothing to send.
 fn bounded_send(
-    headers: &[(String, Vec<u8>)],
+    headers: &[RecordHeader],
     traceparent: Option<&str>,
 ) -> (Option<OwnedHeaders>, usize) {
     let mut budget = Budget::new();
@@ -174,13 +178,13 @@ fn bounded_send(
         kept += 1;
     }
     for (name, value) in headers {
-        if traceparent.is_some() && name == TRACEPARENT_HEADER {
+        if traceparent.is_some() && &**name == TRACEPARENT_HEADER {
             continue;
         }
         if budget.admit(name.len(), value.len()) {
             out = out.insert(Header {
-                key: name.as_str(),
-                value: Some(value.as_slice()),
+                key: name,
+                value: Some(value.as_ref()),
             });
             kept += 1;
         } else {
@@ -196,7 +200,7 @@ const HEADER_FRAMING: usize = 6;
 /// The bytes `headers` add to a record's size on the wire, counting only the
 /// headers the caps let through. An active `traceparent` is left to the
 /// record's framing allowance.
-pub(super) fn wire_len(headers: &[(String, Vec<u8>)]) -> usize {
+pub(super) fn wire_len(headers: &[RecordHeader]) -> usize {
     let mut budget = Budget::new();
     headers
         .iter()
@@ -207,7 +211,7 @@ pub(super) fn wire_len(headers: &[(String, Vec<u8>)]) -> usize {
 
 /// The Kafka headers to put on a record, counting and logging any left off.
 pub(super) fn for_send(
-    headers: &[(String, Vec<u8>)],
+    headers: &[RecordHeader],
     traceparent: Option<&str>,
 ) -> Option<OwnedHeaders> {
     let (out, dropped) = bounded_send(headers, traceparent);
@@ -224,7 +228,7 @@ struct Dropped {
 
 /// The record headers for a message's Kafka `headers`, and what was left off.
 /// A header with no value reads as empty.
-fn bounded_receive<H: NativeHeaders>(headers: &H) -> (Vec<(String, Vec<u8>)>, Dropped) {
+fn bounded_receive<H: NativeHeaders>(headers: &H) -> (Vec<RecordHeader>, Dropped) {
     let total = headers.count();
     let mut budget = Budget::new();
     let mut out = Vec::with_capacity(total.min(MAX_HEADERS));
@@ -234,7 +238,7 @@ fn bounded_receive<H: NativeHeaders>(headers: &H) -> (Vec<(String, Vec<u8>)>, Dr
             Ok(Some(header)) => {
                 let value = header.value.unwrap_or_default();
                 if budget.admit(header.key.len(), value.len()) {
-                    out.push((header.key.to_owned(), value.to_vec()));
+                    out.push((Arc::from(header.key), Bytes::copy_from_slice(value)));
                 } else {
                     dropped.over_cap += 1;
                 }
@@ -248,7 +252,7 @@ fn bounded_receive<H: NativeHeaders>(headers: &H) -> (Vec<(String, Vec<u8>)>, Dr
 
 /// The record headers for a message's Kafka `headers`, counting and logging
 /// any left off.
-pub(super) fn from_message<H: NativeHeaders>(headers: Option<&H>) -> Vec<(String, Vec<u8>)> {
+pub(super) fn from_message<H: NativeHeaders>(headers: Option<&H>) -> Vec<RecordHeader> {
     let Some(headers) = headers else {
         return Vec::new();
     };
@@ -309,11 +313,15 @@ fn report(direction: Direction, dropped: usize) {
 mod tests {
     use super::*;
 
-    type Pairs = Vec<(String, Vec<u8>)>;
+    type Pairs = Vec<RecordHeader>;
 
-    fn pairs(n: usize, value_len: usize) -> Vec<(String, Vec<u8>)> {
+    fn h(name: &str, value: &[u8]) -> RecordHeader {
+        (Arc::from(name), Bytes::copy_from_slice(value))
+    }
+
+    fn pairs(n: usize, value_len: usize) -> Pairs {
         (0..n)
-            .map(|i| (format!("h{i}"), vec![b'x'; value_len]))
+            .map(|i| h(&format!("h{i}"), &vec![b'x'; value_len]))
             .collect()
     }
 
@@ -323,13 +331,13 @@ mod tests {
             return Vec::new();
         };
         out.iter()
-            .map(|h| (h.key.to_owned(), h.value.unwrap_or_default().to_vec()))
+            .map(|w| h(w.key, w.value.unwrap_or_default()))
             .collect()
     }
 
     #[test]
     fn send_keeps_what_the_caps_allow() {
-        let non_utf8 = vec![("bin".to_string(), vec![0xff, 0xfe, 0x00, 0x80])];
+        let non_utf8 = vec![h("bin", &[0xff, 0xfe, 0x00, 0x80])];
         let cases: Vec<(&str, Pairs, Option<&str>, usize, usize)> = vec![
             ("none", vec![], None, 0, 0),
             ("several", pairs(5, 10), None, 5, 0),
@@ -354,7 +362,7 @@ mod tests {
                 "a header past the cap ends the list",
                 {
                     let mut v = pairs(1, MAX_HEADER_BYTES);
-                    v.push(("small".to_string(), vec![1]));
+                    v.push(h("small", &[1]));
                     v
                 },
                 None,
@@ -381,11 +389,7 @@ mod tests {
 
     #[test]
     fn send_keeps_names_values_and_order_and_the_non_utf8_bytes() {
-        let headers = vec![
-            ("b".to_string(), vec![0xff, 0x00]),
-            ("a".to_string(), vec![]),
-            ("b".to_string(), b"again".to_vec()),
-        ];
+        let headers = vec![h("b", &[0xff, 0x00]), h("a", &[]), h("b", b"again")];
         let (out, dropped) = bounded_send(&headers, None);
         assert_eq!(dropped, 0);
         assert_eq!(wire(out.as_ref()), headers);
@@ -393,18 +397,12 @@ mod tests {
 
     #[test]
     fn the_active_traceparent_replaces_a_record_header_of_that_name() {
-        let headers = vec![
-            (TRACEPARENT_HEADER.to_string(), b"00-old-old-01".to_vec()),
-            ("tenant".to_string(), b"t1".to_vec()),
-        ];
+        let headers = vec![h(TRACEPARENT_HEADER, b"00-old-old-01"), h("tenant", b"t1")];
         let (out, dropped) = bounded_send(&headers, Some("00-new-new-01"));
         assert_eq!(dropped, 0);
         assert_eq!(
             wire(out.as_ref()),
-            vec![
-                (TRACEPARENT_HEADER.to_string(), b"00-new-new-01".to_vec()),
-                ("tenant".to_string(), b"t1".to_vec()),
-            ]
+            vec![h(TRACEPARENT_HEADER, b"00-new-new-01"), h("tenant", b"t1"),]
         );
         // With no active span the record's own traceparent goes on as it is.
         let (out, _) = bounded_send(&headers, None);
@@ -413,7 +411,7 @@ mod tests {
 
     #[test]
     fn receive_keeps_what_the_caps_allow() {
-        let non_utf8 = vec![("bin".to_string(), vec![0xff, 0xfe, 0x00, 0x80])];
+        let non_utf8 = vec![h("bin", &[0xff, 0xfe, 0x00, 0x80])];
         let cases: Vec<(&str, Pairs, usize, usize)> = vec![
             ("none", vec![], 0, 0),
             ("several", pairs(5, 10), 5, 0),
@@ -431,8 +429,8 @@ mod tests {
             let mut raw = OwnedHeaders::new();
             for (name, value) in &headers {
                 raw = raw.insert(Header {
-                    key: name.as_str(),
-                    value: Some(value.as_slice()),
+                    key: name,
+                    value: Some(value.as_ref()),
                 });
             }
             let (out, got_dropped) = bounded_receive(&raw);
@@ -485,7 +483,7 @@ mod tests {
             });
             let (out, dropped) = bounded_receive(&raw);
             assert_eq!(dropped.bad_key, skipped, "{bad:?}");
-            let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+            let names: Vec<&str> = out.iter().map(|(n, _)| &**n).collect();
             assert_eq!(names, kept, "{bad:?}");
         }
     }
@@ -498,7 +496,7 @@ mod tests {
         });
         let (out, dropped) = bounded_receive(&raw);
         assert_eq!(dropped, Dropped::default());
-        assert_eq!(out, vec![("null".to_string(), Vec::new())]);
+        assert_eq!(out, vec![h("null", b"")]);
     }
 
     #[test]

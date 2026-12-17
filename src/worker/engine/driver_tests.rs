@@ -77,7 +77,7 @@ async fn fan_out_commits_source_tokens_not_output_count() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch.map_records(|recs| fan_out(recs, 2))),
+            |batch, _scope| Ok(batch.map_records(|recs| fan_out(recs, 2))),
             |out: &WorkBatch<_>| {
                 let sr = Arc::clone(&sr);
                 let st = Arc::clone(&st);
@@ -138,7 +138,7 @@ async fn sink_error_does_not_commit() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Err(EngineError::Sink("boom".into())) },
             CommitMode::Auto,
             None::<(
@@ -174,7 +174,7 @@ async fn sink_error_does_not_commit() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Err(EngineError::Sink("boom".into())) },
             CommitMode::Auto,
             None::<(
@@ -210,7 +210,7 @@ async fn auto_commits_after_sink_ok() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             None::<(
@@ -250,7 +250,7 @@ async fn sink_managed_does_not_commit_in_engine() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             // Sink does NOT commit here -- it could, but we prove the engine
             // does not commit on its behalf.
             |_out: &WorkBatch<_>| async { Ok(()) },
@@ -285,7 +285,7 @@ async fn ticker_fires_and_shutdown_stops_loop() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             Some((Duration::from_millis(100), move || {
@@ -326,7 +326,7 @@ async fn on_demand_transform_reads_field_via_codec_parse() {
         .run_workbatch(
             &transport,
             shutdown,
-            move |batch| {
+            move |batch, _scope| {
                 let st = Arc::clone(&st);
                 Ok(batch.map_records(move |recs| {
                     recs.into_iter()
@@ -381,7 +381,7 @@ async fn parsed_path_pre_parses_and_interner_dedups() {
         .run_workbatch_parsed(
             &transport,
             shutdown,
-            move |pb: ParsedBatch<'_, _>| {
+            move |pb: ParsedBatch<'_, _>, _scope| {
                 // Records are aligned 1:1 with parsed payloads.
                 assert_eq!(pb.records.len(), pb.parsed.len());
                 // Intern the routing-field name once for the whole block.
@@ -456,7 +456,7 @@ async fn parsed_path_routes_parse_failures_to_dlq() {
         .run_workbatch_parsed(
             &transport,
             shutdown,
-            move |pb: ParsedBatch<'_, _>| {
+            move |pb: ParsedBatch<'_, _>, _scope| {
                 ds.fetch_add(pb.dlq_entries.len(), Ordering::Relaxed);
                 kp.fetch_add(pb.records.len(), Ordering::Relaxed);
                 Ok(WorkBatch::new(pb.records, pb.commit_tokens).with_dlq_entries(pb.dlq_entries))
@@ -700,7 +700,7 @@ async fn sink_error_blocks_later_ordered_commits() {
         .run_workbatch(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let sc = Arc::clone(&sc);
                 // Fail the sink for the block carrying token 0.
@@ -770,7 +770,7 @@ async fn a_commit_error_is_reported_and_the_loop_carries_on() {
         .run_workbatch(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let s = Arc::clone(&s);
                 let seqs: Vec<u64> = out.commit_tokens.iter().map(|t| t.seq).collect();
@@ -832,7 +832,7 @@ async fn a_backpressured_sink_is_waited_out_and_the_block_delivered() {
         .run_workbatch(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let (a, d) = (Arc::clone(&a), Arc::clone(&d));
                 let committed = Arc::clone(&committed_during_outage);
@@ -901,7 +901,7 @@ async fn shutdown_during_a_sink_outage_leaves_the_block_uncommitted() {
         .run_workbatch(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async {
                 Err(crate::transport::TransportError::Backpressure.into())
             },
@@ -947,7 +947,7 @@ async fn a_backpressured_recv_is_waited_out() {
         .run_workbatch(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             None::<(
@@ -988,7 +988,7 @@ async fn streaming_backpressured_sub_block_is_held_and_retried() {
         .run_workbatch_streaming(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let d = Arc::clone(&d);
                 let payloads: Vec<Bytes> = out.records.iter().map(|r| r.payload.clone()).collect();
@@ -1044,7 +1044,7 @@ async fn streaming_sink_error_blocks_later_ordered_commits() {
         .run_workbatch_streaming(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let sc = Arc::clone(&sc);
                 // Streaming sub-block views carry EMPTY commit_tokens, so we
@@ -1212,7 +1212,7 @@ async fn streaming_peak_lease_bounded_to_one_sub_block() {
         .run_workbatch_streaming(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| {
                 let guard = Arc::clone(&guard_for_sink);
                 let hw = Arc::clone(&hw);
@@ -1337,7 +1337,7 @@ async fn streaming_commits_once_after_final_sub_block() {
         .run_workbatch_streaming(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| {
                 let sc = Arc::clone(&sc);
                 async move {
@@ -1413,7 +1413,7 @@ async fn streaming_mid_sub_block_sink_error_skips_commit() {
         .run_workbatch_streaming(
             &receiver,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| {
                 let sc = Arc::clone(&sc);
                 async move {
@@ -1479,7 +1479,7 @@ async fn streaming_small_batch_is_single_sub_block() {
         .run_workbatch_streaming(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let scz = Arc::clone(&scz);
                 let srz = Arc::clone(&srz);
@@ -1531,7 +1531,7 @@ async fn streaming_rejects_sink_managed_commit() {
         .run_workbatch_streaming(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| async move { Ok(()) },
             CommitMode::SinkManaged,
             10_000,
@@ -1600,7 +1600,7 @@ async fn governed_on_streams_and_commits_via_memory_transport() {
         .run_governed(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let sr = Arc::clone(&sr);
                 let n = out.records.len();
@@ -1659,7 +1659,7 @@ async fn governed_off_is_whole_batch_passthrough() {
         .run_governed(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let sc = Arc::clone(&sc);
                 let sr = Arc::clone(&sr);
@@ -1912,7 +1912,7 @@ async fn operational_never_oom_governed_pipeline_bounds_memory() {
         .run_governed(
             &transport,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 let sr = Arc::clone(&sr);
                 let hw = Arc::clone(&hw);
@@ -2230,7 +2230,7 @@ async fn governed_recv_is_byte_bounded_not_record_bounded() {
         .run_governed(
             &source,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             None::<(
@@ -2420,7 +2420,7 @@ async fn a_pipeline_backlog_behind_a_slow_sink_keeps_full_blocks() {
         .shutdown(shutdown.clone())
         .sink_confirms(SinkConfirmation::Remote)
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             backlog_sink(Duration::from_millis(20), &calls, &shutdown),
         )
         .await
@@ -2448,7 +2448,7 @@ async fn a_governed_backlog_behind_a_slow_sink_keeps_full_blocks() {
         .run_governed(
             &source,
             shutdown.clone(),
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             backlog_sink(Duration::from_millis(20), &calls, &shutdown),
             CommitMode::Auto,
             no_ticker(),
@@ -2481,7 +2481,7 @@ async fn memory_pressure_still_shrinks_pipeline_blocks_to_the_floor() {
         .shutdown(shutdown.clone())
         .sink_confirms(SinkConfirmation::Remote)
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             backlog_sink(Duration::ZERO, &calls, &shutdown),
         )
         .await
@@ -2568,7 +2568,7 @@ async fn parsed_parse_error_skip_drops_without_dlq_and_commits_survivors() {
         .run_workbatch_parsed(
             &transport,
             shutdown,
-            move |pb: ParsedBatch<'_, _>| {
+            move |pb: ParsedBatch<'_, _>, _scope| {
                 ds.fetch_add(pb.dlq_entries.len(), Ordering::Relaxed);
                 kp.fetch_add(pb.records.len(), Ordering::Relaxed);
                 Ok(WorkBatch::new(pb.records, pb.commit_tokens).with_dlq_entries(pb.dlq_entries))
@@ -2620,7 +2620,7 @@ async fn parsed_parse_error_fail_batch_skips_commit() {
         .run_workbatch_parsed(
             &receiver,
             shutdown,
-            |pb: ParsedBatch<'_, _>| {
+            |pb: ParsedBatch<'_, _>, _scope| {
                 Ok(WorkBatch::new(pb.records, pb.commit_tokens).with_dlq_entries(pb.dlq_entries))
             },
             move |_out: &WorkBatch<_>| {
@@ -2696,7 +2696,7 @@ async fn parsed_parse_error_dlq_routes_before_commit() {
         .run_workbatch_parsed(
             &*transport,
             shutdown,
-            |pb: ParsedBatch<'_, _>| {
+            |pb: ParsedBatch<'_, _>, _scope| {
                 Ok(WorkBatch::new(pb.records, pb.commit_tokens).with_dlq_entries(pb.dlq_entries))
             },
             |_out: &WorkBatch<_>| async { Ok(()) },
@@ -2764,7 +2764,7 @@ async fn standard_send_batch_sink_does_not_silently_drop_dlq_entries() {
         .run_workbatch(
             &transport,
             shutdown,
-            |batch| {
+            |batch, _scope| {
                 let dlq = vec![crate::transport::filter::FilteredDlqEntry {
                     payload: b"process-emitted dead-letter".to_vec(),
                     key: None,
@@ -2815,7 +2815,7 @@ async fn dlq_route_failure_is_terminal_and_blocks_commit() {
         .run_workbatch(
             &receiver,
             shutdown,
-            |batch| {
+            |batch, _scope| {
                 // process emits a dlq entry. Routing it will fail.
                 let dlq = vec![crate::transport::filter::FilteredDlqEntry {
                     payload: b"bad".to_vec(),
@@ -3064,7 +3064,7 @@ async fn run_workbatch_drains_acked_records_after_shutdown() {
         .run_workbatch(
             &source,
             shutdown.clone(),
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             sink_stopping_after_first_block(shutdown, Arc::clone(&sunk)),
             CommitMode::Auto,
             no_ticker(),
@@ -3095,7 +3095,7 @@ async fn run_workbatch_streaming_drains_acked_records_after_shutdown() {
         .run_workbatch_streaming(
             &source,
             shutdown.clone(),
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             sink_stopping_after_first_block(shutdown, Arc::clone(&sunk)),
             CommitMode::Auto,
             64,
@@ -3118,7 +3118,7 @@ async fn run_workbatch_parsed_drains_acked_records_after_shutdown() {
         .run_workbatch_parsed(
             &source,
             shutdown.clone(),
-            |pb: ParsedBatch<'_, _>| {
+            |pb: ParsedBatch<'_, _>, _scope| {
                 Ok(WorkBatch::new(pb.records, pb.commit_tokens).with_dlq_entries(pb.dlq_entries))
             },
             sink_stopping_after_first_block(shutdown, Arc::clone(&sunk)),
@@ -3144,7 +3144,7 @@ async fn run_governed_off_drains_acked_records_after_shutdown() {
         .run_governed(
             &source,
             shutdown.clone(),
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             sink_stopping_after_first_block(shutdown, Arc::clone(&sunk)),
             CommitMode::Auto,
             no_ticker(),
@@ -3168,7 +3168,7 @@ async fn run_governed_on_drains_acked_records_after_shutdown() {
         .run_governed(
             &source,
             shutdown.clone(),
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             sink_stopping_after_first_block(shutdown, Arc::clone(&sunk)),
             CommitMode::Auto,
             no_ticker(),
@@ -3220,7 +3220,7 @@ async fn run_governed_drains_an_http_source_at_shutdown() {
         .run_governed(
             &source,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 taken
                     .lock()
@@ -3277,7 +3277,7 @@ async fn run_governed_drains_a_grpc_source_at_shutdown() {
         .run_governed(
             &source,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |out: &WorkBatch<_>| {
                 taken
                     .lock()
@@ -3358,7 +3358,7 @@ async fn drain_with_script(
         .run_workbatch(
             source,
             shutdown.clone(),
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             scripted_sink(
                 shutdown,
                 script,
@@ -3480,7 +3480,7 @@ async fn a_hung_sink_attempt_is_abandoned_when_the_retry_window_closes() {
                 engine.run_workbatch(
                     &source,
                     shutdown.clone(),
-                    |batch| Ok(batch),
+                    |batch, _scope| Ok(batch),
                     hung_sink,
                     CommitMode::Auto,
                     no_ticker(),
@@ -3493,7 +3493,7 @@ async fn a_hung_sink_attempt_is_abandoned_when_the_retry_window_closes() {
                 engine
                     .pipeline(&source)
                     .shutdown(shutdown.clone())
-                    .run(|batch| Ok(batch), hung_sink),
+                    .run(|batch, _scope| Ok(batch), hung_sink),
             )
             .await
         };
@@ -3560,7 +3560,7 @@ async fn the_drain_gives_up_on_a_source_that_never_reports_closed() {
         .run_workbatch(
             &NeverCloses,
             shutdown,
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| async { Ok(()) },
             CommitMode::Auto,
             no_ticker(),
@@ -3772,7 +3772,7 @@ async fn source_ack_waits_for_every_fanned_out_piece() {
         .pipeline(&source)
         .shutdown(shutdown.clone())
         .run_with_pieces(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>, pieces: &BlockPieces<'_>| {
                 *sink_late.lock() = Some(pieces.piece());
                 std::future::ready(Ok(()))
@@ -3814,7 +3814,7 @@ async fn one_errored_piece_withholds_the_source_ack() {
     let result = engine
         .pipeline(&source)
         .run_with_pieces(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>, pieces: &BlockPieces<'_>| {
                 pieces.piece().report(DeliveryStatus::Errored);
                 std::future::ready(Ok(()))
@@ -3844,7 +3844,7 @@ async fn push_block_is_abandoned_at_its_hold_deadline() {
     let started = tokio::time::Instant::now();
 
     let run = engine.pipeline(&source).shutdown(shutdown.clone()).run(
-        |batch| Ok(batch),
+        |batch, _scope| Ok(batch),
         |out: &WorkBatch<crate::transport::memory::MemoryToken>| {
             let refuse = out.commit_tokens.iter().any(|t| t.seq == 0);
             std::future::ready(if refuse {
@@ -3902,7 +3902,8 @@ async fn released_after(failure: Failure) -> Vec<(Vec<u64>, DeliveryStatus)> {
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
     let engine = default_engine();
-    let process = move |batch: WorkBatch<crate::transport::memory::MemoryToken>| match failure {
+    let process = move |batch: WorkBatch<crate::transport::memory::MemoryToken>,
+                        _scope: &BatchScope<'_>| match failure {
         Failure::Process => Err(EngineError::Sink("process failed".into())),
         Failure::UnroutedDeadLetter => {
             Ok(
@@ -3960,7 +3961,7 @@ async fn every_token_taken_is_released_on_every_path() {
         .pipeline(&source)
         .shutdown(shutdown)
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| {
                 stop.cancel();
                 std::future::ready(Ok(()))
@@ -3987,7 +3988,7 @@ async fn a_pipeline_dropped_mid_block_releases_the_block_errored() {
     let engine = default_engine();
     {
         let run = engine.pipeline(&source).run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<crate::transport::memory::MemoryToken>| std::future::pending(),
         );
         tokio::pin!(run);
@@ -4044,7 +4045,7 @@ async fn released_after_a_panic(in_process: bool) -> Vec<(Vec<u64>, DeliveryStat
             default_engine()
                 .pipeline(&*source)
                 .run(
-                    move |batch: WorkBatch<crate::transport::memory::MemoryToken>| {
+                    move |batch: WorkBatch<crate::transport::memory::MemoryToken>, _scope| {
                         assert!(!in_process, "process panicked");
                         Ok(batch)
                     },
@@ -4102,7 +4103,7 @@ async fn guarantee_published(declared: Option<SinkConfirmation>) -> Arc<GaugeCap
     };
     pipeline
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| std::future::ready(Ok(())),
         )
         .await
@@ -4182,7 +4183,7 @@ async fn guarantee_series(listener: Option<&str>) -> Vec<Vec<(String, String)>> 
     };
     pipeline
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| std::future::ready(Ok(())),
         )
         .await
@@ -4264,7 +4265,7 @@ async fn acknowledgements_disabled_releases_at_receipt() {
         .pipeline(&source)
         .shutdown(shutdown.clone())
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| {
                 seen.lock().extend(commits.lock().iter().copied());
                 stop.cancel();
@@ -4503,7 +4504,7 @@ async fn a_governed_pipeline_writes_each_received_block_bytes() {
         .shutdown(shutdown)
         .sink_confirms(SinkConfirmation::Remote)
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             move |_out: &WorkBatch<_>| {
                 blocks += 1;
                 if blocks == 2 {
@@ -4539,7 +4540,7 @@ async fn effective_guarantee_reports_best_effort_for_a_pipe_source() {
         .shutdown(shutdown)
         .sink_confirms(SinkConfirmation::Remote)
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| std::future::ready(Ok(())),
         )
         .await
@@ -4592,7 +4593,7 @@ async fn effective_guarantee_reports_at_least_once_for_kafka_to_grpc() {
         .shutdown(shutdown)
         .sender(&sink)
         .run(
-            |batch| Ok(batch),
+            |batch, _scope| Ok(batch),
             |_out: &WorkBatch<_>| std::future::ready(Ok(())),
         )
         .await
@@ -4640,7 +4641,7 @@ async fn an_outbound_filtered_record_counts_once() {
         .shutdown(shutdown.clone())
         .sender(&sender)
         .run(
-            |batch| {
+            |batch, _scope| {
                 Ok(batch.map_records(|records| {
                     records
                         .into_iter()
@@ -4699,6 +4700,7 @@ async fn small_ceiling_kafka_sender() -> crate::transport::kafka::KafkaTransport
 #[allow(clippy::unnecessary_wraps)] // the run loops' process returns a Result
 fn grow_seq_one_past_the_ceiling(
     batch: WorkBatch<crate::transport::memory::MemoryToken>,
+    _scope: &BatchScope<'_>,
 ) -> Result<WorkBatch<crate::transport::memory::MemoryToken>, EngineError> {
     Ok(batch.map_records(|records| {
         records
@@ -4786,8 +4788,8 @@ async fn an_oversize_record_through_a_routed_sender_is_screened_by_its_route() {
         .shutdown(shutdown.clone())
         .sender(&sender)
         .run(
-            |batch| {
-                let grown = grow_seq_one_past_the_ceiling(batch)?;
+            |batch, scope| {
+                let grown = grow_seq_one_past_the_ceiling(batch, scope)?;
                 Ok(grown.map_records(|records| {
                     records
                         .into_iter()
@@ -4973,6 +4975,7 @@ async fn dlq_lines(dir: &std::path::Path) -> usize {
 #[allow(clippy::unnecessary_wraps)] // the run loops' process returns a Result
 fn dead_letter_seq_one(
     batch: WorkBatch<crate::transport::memory::MemoryToken>,
+    _scope: &BatchScope<'_>,
 ) -> Result<WorkBatch<crate::transport::memory::MemoryToken>, EngineError> {
     let mut dead = Vec::new();
     let batch = batch.map_records(|records| {
@@ -5244,7 +5247,7 @@ async fn a_record_the_sink_refuses_reaches_the_dlq_with_its_reason() {
         .shutdown(shutdown)
         .sender(&*client)
         .run_with_pieces(
-            |batch: WorkBatch<crate::transport::memory::MemoryToken>| {
+            |batch: WorkBatch<crate::transport::memory::MemoryToken>, _scope| {
                 Ok(batch.map_records(|records| {
                     records
                         .into_iter()
@@ -5444,7 +5447,9 @@ async fn heartbeat_under_slow_process(run_loop: SlowLoop) -> Heartbeat {
         async move {
             let shutdown = CancellationToken::new();
             let sink_calls = AtomicUsize::new(0);
-            let process = move |batch: WorkBatch<MemoryToken>| -> Result<_, EngineError> {
+            let process = move |batch: WorkBatch<MemoryToken>,
+                                _scope: &BatchScope<'_>|
+                  -> Result<_, EngineError> {
                 let started = std::time::Instant::now();
                 spin_for(SLOW_PROCESS);
                 spins.lock().push((started, std::time::Instant::now()));

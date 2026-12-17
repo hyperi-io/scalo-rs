@@ -2579,7 +2579,7 @@ impl KafkaTransport {
         &self,
         destination: &str,
         payload: &bytes::Bytes,
-        record_headers: &[(String, Vec<u8>)],
+        record_headers: &[crate::transport::Header],
     ) -> SendResult {
         if self.closed.load(Ordering::Relaxed) {
             return SendResult::Fatal(TransportError::Closed);
@@ -3390,7 +3390,7 @@ struct Span {
     /// returned, which orders the record against a revoke in the same job.
     rebalances: u64,
     /// The Kafka headers, owned, within the caps of [`headers`].
-    headers: Vec<(String, Vec<u8>)>,
+    headers: Vec<crate::transport::Header>,
 }
 
 /// Rebuild a batch of `Message`s from a frozen recv-arena and its spans.
@@ -6728,12 +6728,13 @@ mod tests {
     #[test]
     fn build_batch_gives_each_message_its_own_headers() {
         let (arena, mut spans) = arena_with(&[b"a", b"b", b"c"]);
-        spans[0].headers = vec![("tenant".to_string(), b"t1".to_vec())];
+        spans[0].headers = vec![(Arc::from("tenant"), bytes::Bytes::from_static(b"t1"))];
         spans[2].headers = vec![
-            ("bin".to_string(), vec![0xff, 0x00]),
-            ("tenant".to_string(), Vec::new()),
+            (Arc::from("bin"), bytes::Bytes::from_static(&[0xff, 0x00])),
+            (Arc::from("tenant"), bytes::Bytes::new()),
         ];
-        let want: Vec<Vec<(String, Vec<u8>)>> = spans.iter().map(|s| s.headers.clone()).collect();
+        let want: Vec<Vec<crate::transport::Header>> =
+            spans.iter().map(|s| s.headers.clone()).collect();
         let msgs = build_batch_from_spans(arena, spans);
         let got: Vec<_> = msgs.into_iter().map(|m| m.headers).collect();
         assert_eq!(got, want);

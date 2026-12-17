@@ -288,7 +288,7 @@ async fn test_route_batch_native_transport() {
         Record {
             payload: bytes::Bytes::from_static(b"{\"a\":1}"),
             key: Some(Arc::from("events")),
-            headers: vec![("trace".to_string(), b"abc".to_vec())],
+            headers: vec![("trace".into(), bytes::Bytes::from_static(b"abc"))],
             metadata: RecordMeta {
                 timestamp_ms: Some(1_717_000_000_000),
                 format: PayloadFormat::Json,
@@ -1449,7 +1449,7 @@ mod engine_driven {
                 .pipeline(&*server)
                 .shutdown(shutdown)
                 .run_with_pieces(
-                    Ok,
+                    |batch, _scope| Ok(batch),
                     |out: &WorkBatch<GrpcToken>, pieces: &BlockPieces<'_>| {
                         let failed = out.records.iter().any(|r| r.payload.as_ref() == FAIL);
                         if failed {
@@ -1635,7 +1635,7 @@ mod engine_driven {
                 engine
                     .pipeline(&*server)
                     .run(
-                        move |batch: WorkBatch<GrpcToken>| {
+                        move |batch: WorkBatch<GrpcToken>, _scope| {
                             assert!(!matches!(stop, Stop::ProcessPanics), "process panicked");
                             Ok(batch)
                         },

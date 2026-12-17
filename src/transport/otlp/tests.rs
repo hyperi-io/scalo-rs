@@ -280,7 +280,7 @@ async fn http_collector(answer: Answer, seen: Shared) -> SocketAddr {
 /// The block every case sends: a JSON record with a timestamp, a severity and
 /// a header, a record that is not UTF-8, and one the `dead` filter matches.
 fn block() -> Vec<Record> {
-    let record = |payload: &'static [u8], headers: Vec<(String, Vec<u8>)>, ts| Record {
+    let record = |payload: &'static [u8], headers: Vec<crate::transport::Header>, ts| Record {
         payload: bytes::Bytes::from_static(payload),
         key: Some("ignored".into()),
         headers,
@@ -293,8 +293,8 @@ fn block() -> Vec<Record> {
         record(
             br#"{"msg":"one"}"#,
             vec![
-                ("severity".to_string(), b"error".to_vec()),
-                ("source".to_string(), b"auth".to_vec()),
+                ("severity".into(), bytes::Bytes::from_static(b"error")),
+                ("source".into(), bytes::Bytes::from_static(b"auth")),
             ],
             Some(1_700_000_000_000),
         ),

@@ -1008,7 +1008,14 @@ mod tests {
         let sender = sender(client(&uri, joining(1_000, 1))).await;
         let heavy = || {
             let mut record = record("");
-            record.headers = (0..8).map(|i| (format!("h{i}"), vec![b'v'; 64])).collect();
+            record.headers = (0..8)
+                .map(|i| {
+                    (
+                        Arc::from(format!("h{i}")),
+                        bytes::Bytes::from(vec![b'v'; 64]),
+                    )
+                })
+                .collect();
             record
         };
         let each = charge(heavy());
@@ -1147,7 +1154,14 @@ mod tests {
         let heavy: Vec<Record> = (0..4)
             .map(|_| {
                 let mut record = record("");
-                record.headers = (0..4).map(|i| (format!("h{i}"), vec![b'v'; 64])).collect();
+                record.headers = (0..4)
+                    .map(|i| {
+                        (
+                            Arc::from(format!("h{i}")),
+                            bytes::Bytes::from(vec![b'v'; 64]),
+                        )
+                    })
+                    .collect();
                 record
             })
             .collect();

@@ -122,7 +122,7 @@ fn batch_engine_run_futures_are_send() {
     use std::time::Duration;
 
     use scalo::transport::{MemoryToken, MemoryTransport, WorkBatch};
-    use scalo::worker::{BatchEngine, CommitMode, EngineError, ParsedBatch};
+    use scalo::worker::{BatchEngine, BatchScope, CommitMode, EngineError, ParsedBatch};
     use tokio_util::sync::CancellationToken;
 
     type Batch = WorkBatch<MemoryToken>;
@@ -134,8 +134,8 @@ fn batch_engine_run_futures_are_send() {
 
     fn check(engine: &BatchEngine, receiver: &MemoryTransport) {
         let shutdown = CancellationToken::new;
-        let process = |batch: Batch| Ok::<Batch, EngineError>(batch);
-        let process_parsed = |parsed: ParsedBatch<'_, MemoryToken>| {
+        let process = |batch: Batch, _scope: &BatchScope<'_>| Ok::<Batch, EngineError>(batch);
+        let process_parsed = |parsed: ParsedBatch<'_, MemoryToken>, _scope: &BatchScope<'_>| {
             Ok::<Batch, EngineError>(WorkBatch::new(parsed.records, parsed.commit_tokens))
         };
         assert_send(&engine.run_workbatch(

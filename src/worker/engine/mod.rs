@@ -19,7 +19,7 @@ pub mod types;
 
 pub use config::{BatchProcessingConfig, ParseErrorAction, PreRouteFilterConfig};
 #[cfg(feature = "transport")]
-pub use driver::{CommitMode, ParsedBatch};
+pub use driver::{BatchScope, CommitMode, ParsedBatch};
 pub use intern::FieldInterner;
 #[cfg(feature = "transport")]
 pub use pipeline::{BlockPieces, NoTicker, Pipeline, Refusals};
@@ -1265,7 +1265,7 @@ mod engine_tests {
                 .run_workbatch(
                     &transport,
                     shutdown,
-                    |batch| Ok(batch),
+                    |batch, _scope| Ok(batch),
                     |out: &WorkBatch<_>| {
                         let rc = Arc::clone(&rc);
                         let tc = Arc::clone(&tc);
@@ -1307,7 +1307,7 @@ mod engine_tests {
                 .run_workbatch(
                     &transport,
                     shutdown,
-                    |batch| Ok(batch),
+                    |batch, _scope| Ok(batch),
                     |_out: &WorkBatch<_>| async { Ok(()) },
                     CommitMode::Auto,
                     Some((std::time::Duration::from_millis(100), move || {
@@ -1352,7 +1352,7 @@ mod engine_tests {
                 .run_workbatch(
                     &transport,
                     shutdown,
-                    |batch| Ok(batch),
+                    |batch, _scope| Ok(batch),
                     |out: &WorkBatch<_>| {
                         let tb = Arc::clone(&total_bytes_clone);
                         let sum: u64 = out.records.iter().map(|r| r.payload.len() as u64).sum();
@@ -1398,7 +1398,7 @@ mod engine_tests {
                 .run_workbatch_parsed(
                     &transport,
                     shutdown,
-                    move |pb| {
+                    move |pb, _scope| {
                         let field = pb.intern("_table");
                         let mut local = 0u64;
                         for parsed in &pb.parsed {
@@ -1444,7 +1444,7 @@ mod engine_tests {
                 .run_workbatch(
                     &transport,
                     shutdown,
-                    |batch| Ok(batch),
+                    |batch, _scope| Ok(batch),
                     |_out: &WorkBatch<_>| async {
                         Err(EngineError::Sink("test sink error".into()))
                     },

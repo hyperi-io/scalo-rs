@@ -28,9 +28,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(feature = "governor")]
 use super::driver::note_recv_block_bytes;
 use super::driver::{
-    CommitMode, DRAIN_IDLE_LIMIT, Delivery, LoopTicker, RecvCap, RetryWindow, SHUTDOWN_RETRY_LIMIT,
-    SubBlockDrain, close_source, note_recovered, note_transient, off_worker, recv_capped,
-    settle_recv, stop_after_abandoned,
+    BatchScope, CommitMode, DRAIN_IDLE_LIMIT, Delivery, LoopTicker, RecvCap, RetryWindow,
+    SHUTDOWN_RETRY_LIMIT, SubBlockDrain, close_source, note_recovered, note_transient, off_worker,
+    recv_capped, settle_recv, stop_after_abandoned,
 };
 use super::{BatchEngine, EngineError, FilterDlqPolicy};
 use crate::backoff::Backoff;
@@ -168,7 +168,7 @@ impl BatchEngine {
     ///     .pipeline(&receiver)
     ///     .shutdown(shutdown)
     ///     .sender(&sender)
-    ///     .run(|batch| Ok(batch), |out| send(out))
+    ///     .run(|batch, _scope| Ok(batch), |out| send(out))
     ///     .await?;
     /// ```
     pub fn pipeline<'a, R: TransportReceiver>(&'a self, receiver: &'a R) -> Pipeline<'a, R> {
@@ -261,7 +261,7 @@ where
     /// As [`run_with_pieces`](Self::run_with_pieces).
     pub async fn run<P, Sink, SinkFut>(self, process: P, mut sink: Sink) -> Result<(), EngineError>
     where
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -290,7 +290,7 @@ where
         mut sink: Sink,
     ) -> Result<(), EngineError>
     where
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>, &BlockPieces<'_>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -580,7 +580,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         sink: &mut Sink,
     ) -> Result<Delivery, EngineError>
     where
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>, &BlockPieces<'_>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -678,13 +678,13 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         give_up: Option<tokio::time::Instant>,
     ) -> Result<SinkEnd, EngineError>
     where
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>, &BlockPieces<'_>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
         #[cfg(feature = "memory")]
         let _lease = self.engine.lease_ingress_batch(&batch);
-        let mut out = off_worker(|| process(batch))?;
+        let mut out = off_worker(|| process(batch, &BatchScope::new()))?;
         dead.extend(
             std::mem::take(&mut out.dlq_entries)
                 .into_iter()
@@ -733,7 +733,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         give_up: Option<tokio::time::Instant>,
     ) -> Result<SinkEnd, EngineError>
     where
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>, &BlockPieces<'_>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
@@ -747,7 +747,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             let sub_block: WorkBatch<R::Token> = WorkBatch::from_records(sub_records);
             #[cfg(feature = "memory")]
             let _lease = self.engine.lease_ingress_batch(&sub_block);
-            let mut out = off_worker(|| process(sub_block))?;
+            let mut out = off_worker(|| process(sub_block, &BatchScope::new()))?;
             let mut dead: Vec<DeadLetter> = std::mem::take(&mut out.dlq_entries)
                 .into_iter()
                 .map(|entry| DeadLetter {
@@ -1042,7 +1042,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         sink: &mut Sink,
     ) -> Result<(), EngineError>
     where
-        P: Fn(WorkBatch<R::Token>) -> Result<WorkBatch<R::Token>, EngineError>,
+        P: Fn(WorkBatch<R::Token>, &BatchScope<'_>) -> Result<WorkBatch<R::Token>, EngineError>,
         Sink: FnMut(&WorkBatch<R::Token>, &BlockPieces<'_>) -> SinkFut,
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {

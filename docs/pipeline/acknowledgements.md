@@ -7,7 +7,7 @@ engine
     .pipeline(&receiver)
     .shutdown(shutdown)
     .sender(&sender) // what the sink confirms, and what it would refuse
-    .run(|batch| Ok(batch), |out| send(out))
+    .run(|batch, _scope| Ok(batch), |out| send(out))
     .await?;
 ```
 

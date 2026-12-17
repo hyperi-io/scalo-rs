@@ -728,8 +728,8 @@ async fn each_protocol_dials_where_the_resolver_says_with_per_record_headers() {
     };
     let mut tagged = record("{\"a\":1}");
     tagged.headers = vec![
-        ("host.name".into(), b"edge-7".to_vec()),
-        ("source.kind".into(), b"journald".to_vec()),
+        ("host.name".into(), bytes::Bytes::from_static(b"edge-7")),
+        ("source.kind".into(), bytes::Bytes::from_static(b"journald")),
     ];
     let want = format!("<14>1 {STAMP} edge-7 app - journald - {{\"a\":1}}");
     let cases = [
