@@ -57,13 +57,13 @@ All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line ho
 
 ## Secrets and personal data
 
-Beyond URL passwords and bearer tokens, masking reads names, not values. grippo's bundled secret rules (gitleaks' set and grippo's own) also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`sentinel.user%40example.com` in a URL) or an opaque provider user id such as Okta's `00u1sentinel2abc3` is not read as one, and stays unless the name carrying it holds a field.
+Beyond URL passwords and bearer tokens, masking reads names, not values. grippo's bundled secret rules (gitleaks' set and grippo's own) also run over every string, and a secret one finds becomes that rule's token, such as `[AWS_ACCESS_TOKEN_REDACTED]`. Personal data is masked by value, as scalo-py's logger does: an email address becomes `[EMAIL_REDACTED]`, and cards, IBANs and phones under `logger-phone` (it needs `protoc`) take their own tokens. A percent-encoded address (`%40` or `%2540` for the `@`) is masked the same way. An opaque provider user id such as Okta's `00u1sentinel2abc3` isn't read as personal data, and stays unless its field name spells a default field.
 
 ---
 
 ## Hashed tokens
 
-With `logger.hash_redaction: true` a secret or personal value becomes `[<RULE>_<32 hex>]`, the first 16 bytes of HMAC-SHA384 over it, so one address logs as one `[EMAIL_...]` token a search can follow. The key is `LOG_SCRUB_HASH_KEY` (16 bytes or more, else `setup` fails with `LoggerError::HashKey`), or a random key per process when unset. Share the key with scalo-py and both hash alike. A value masked for its field name keeps `[CREDENTIAL_FIELD_REDACTED]`.
+With `logger.hash_redaction: true` a secret or personal value becomes `[<RULE>_<32 hex>]`, the first 16 bytes of HMAC-SHA384 over it, so one address logs as one `[EMAIL_...]` token a search can follow. The key is `LOG_SCRUB_HASH_KEY` (16 bytes or more, else `setup` fails with `LoggerError::HashKey`), or a random key per process when unset. Share the key with scalo-py and both hash alike. A value masked for its field name is hashed the same way, as `[CREDENTIAL_FIELD_<32 hex>]`.
 
 The `logger.scrub` options add to what masking checks. Every option is off or empty by default, and one that names nothing fails `setup` with `LoggerError::Scrub`.
 
@@ -80,7 +80,7 @@ Allowlists:
 
 Observing and leaving alone:
 
-- `observe_rules` lists rule ids whose finds are counted and left in place.
+- `observe_rules` lists rule ids whose finds are left in place, and `log_redactions_total` doesn't count them.
 - `except_fields` lists JSON field paths left in clear, exact or everything below a `.*`, such as `fields.request_digest`.
 - `log_fp` lists log values left alone by default to check like any other, such as `epoch_ms`, or `all`.
 - `skip_log_fp` lists log values to leave alone, such as `digit_columns`, the one checked by default.
@@ -105,16 +105,16 @@ Three kinds of credential in text have rules of their own: an authorization head
 
 ### Authorization and schemes
 
-After a key holding `authorization`, such as `Proxy-Authorization` or `HTTP_AUTHORIZATION`, an unquoted value is the scheme and the credentials after it, masked together. The credentials are comma-separated items, so a `Digest username="u", response="r"` list goes whole. An item runs to white space, `,`, `}` or `"`, takes a quoted string after `=` whole, and never crosses a line, so `Authorization: Basic abc status=401` keeps `status=401`. After `=` an item ends at `&`, which separates form fields there, so `Authorization: SharedAccessSignature sr=x&sig=y` masks whole while `authorization=Basic abc&page=2` keeps `&page=2`. A key such as `authorization_url` loses its next item too.
+After a key holding `authorization`, such as `Proxy-Authorization` or `HTTP_AUTHORIZATION`, an unquoted value is the scheme and the credentials after it, masked together. The credentials are comma-separated items, so a `Digest username="u", response="r"` list goes whole. An item runs to white space, `,`, `}` or `"`, takes a quoted string after `=` whole, and never crosses a line, so `Authorization: Basic abc status=401` keeps `status=401`. After `=` an item ends at `&`, which separates form fields there, so `Authorization: SharedAccessSignature sr=x&sig=y` masks whole while `authorization=Basic abc&page=2` keeps `&page=2`. A key that ends in a word about the credential, such as `authorization_url`, is left alone.
 
 After any other credential key, a value whose first word is an authentication scheme is read the same way, so `x-api-key: Token abc` and `header_value=Basic abc` mask whole. The schemes are the IANA registry's (`Basic`, `Bearer`, `Concealed`, `Digest`, `DPoP`, `GNAP`, `HOBA`, `Mutual`, `Negotiate`, `OAuth`, `PrivateToken`, `SCRAM-SHA-1`, `SCRAM-SHA-256`, `vapid`) and `ApiKey`, `AWS4-HMAC-SHA256`, `NTLM`, `SharedAccessSignature`, `SharedKey`, `SharedKeyLite`, `Splunk`, `SSWS` and `Token`, in any case. Any other first word keeps the word after it, so `password: abc later` keeps `later`, while `auth=basic user=bob` loses `user=bob`.
 
 ### Double-colon keys
 
-A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. In text, a path whose first segment names a credential loses the rest: `aws_sdk_secretsmanager::client` becomes `aws_sdk_secretsmanager::[CREDENTIAL_FIELD_REDACTED]`. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
+A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
 
 A Hiera-style key such as `profile::db::password: x` is left in clear, while scalo-py masks it, because in text it reads exactly like a log target and scalo-rs cannot tell the two apart.
 
 ### Signed URL parameters
 
-The value of `sig`, `X-Amz-Signature`, `X-Amz-Security-Token` and `X-Goog-Signature`, named in any case right after `?` or `&` and followed by `=`, is masked up to the next `&`, white space, quote or the end of the text. So an Azure SAS URL keeps everything but its `sig=`, and S3 and GCS presigned URLs lose their signatures. A name that only holds `sig`, such as `signal=`, `design=` or `?signature_type=`, is left alone.
+The value of `sig`, `Signature`, `X-Amz-Signature`, `X-Amz-Security-Token` and `X-Goog-Signature`, named in any case right after `?` or `&` and followed by `=`, is masked up to the next `&`, white space, quote or the end of the text. So an Azure SAS URL keeps everything but its `sig=`, and S3 and GCS presigned URLs lose their signatures. A name that only holds `sig`, such as `signal=`, `design=` or `?signature_type=`, is left alone.

@@ -24,6 +24,7 @@ spec, use cases, dashboard hint, app version, git commit, registration timestamp
       "name": "transport_sent_total",
       "type": "counter",
       "description": "Messages successfully sent to transport",
+      "unit": "",
       "labels": ["transport", "path"],
       "group": "platform"
     }

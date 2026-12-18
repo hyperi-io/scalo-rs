@@ -59,8 +59,8 @@ These series count what a listener, a proxy or a full queue cost.
 
 - `transport_proxy_refused_total` (`transport`) counts CONNECT requests the egress proxy refused, which hold the records as `Backpressured` and fail readiness until a send goes through. gRPC, HTTP, OTLP and syslog emit it.
 - `transport_connections_closed_total` (`transport`, `reason`) counts connections a listener closed. The syslog receiver emits it, and the gRPC receiver emits `reason="over_limit"` past `max_connections`.
-- `http_server_connections_closed_total` (`server`, `reason`) counts HTTP connections closed at accept. `reason="over_limit"` is past the open-connection cap and `reason="handshakes_over_limit"` past the TLS handshake cap. `server` is `http` for `HttpServer`, `transport` for the HTTP transport receiver, `metrics` for the metrics server.
-- `transport_dropped_total` (`transport`, `reason`) counts records received and dropped. The syslog receiver emits it, and Kafka emits `reason="headers_over_cap"` and `reason="header_key_not_utf8"`.
+- `http_server_connections_closed_total` (`server`, `reason`) counts HTTP connections closed at accept. `reason="over_limit"` is past the open-connection cap, and `reason="handshakes_over_limit"` past the TLS handshake cap, which `HttpServer` alone emits, as `server="http"`. `server` is `http` for `HttpServer`, `transport` for the HTTP transport receiver, and `metrics` for the metrics server under `start_server_with_routes`, while `start_server` counts its refusals in `metrics_server_connections_refused_total`.
+- `transport_dropped_total` (`transport`, `reason`) counts what a transport dropped: datagrams, frames, record headers or header bytes. The syslog receiver and sender emit it, and Kafka emits `reason="headers_over_cap"` and `reason="header_key_not_utf8"`.
 
 The `reason` values of `transport_connections_closed_total`:
 
@@ -74,6 +74,8 @@ The `reason` values of `transport_dropped_total`:
 - `queue_full` for a datagram the full `recv` queue could not take.
 - `empty` for an empty datagram.
 - `ip_filter` for a datagram from a sender the IP filter does not take.
+- `cut_off` for a TCP or TLS frame cut off at the end of the input.
+- `header_not_printable_ascii` (syslog sender) is one count per header byte left out because RFC 5424 takes printable ASCII only.
 - `kernel` for datagrams the kernel dropped on a full socket buffer before any read, from `/proc/net/udp` every 10 s on Linux.
 - `headers_over_cap` (Kafka) is one count per record header left off past 64 headers or 64 KiB, sent or received.
 - `header_key_not_utf8` (Kafka) is for a received header whose key is not UTF-8. The record itself goes on.
@@ -84,7 +86,7 @@ The `reason` values of `transport_dropped_total`:
 
 - `transport_commit_errors_total` (`transport`) counts source commits that failed after the block was delivered. The `BatchEngine` driver counts them and carries on.
 - `pipeline_retries_total` (`stage`) counts `BatchEngine` run-loop steps retried after a transient failure, `stage` being `recv`, `sink`, or `dlq` for the pipeline's DLQ writes.
-- `transport_redelivered_total` (`transport`, `reason`) counts sends retried after an outcome the receiver may still deliver, so possible duplicates. `reason="hold_expired"` is when a held response ran out of budget and `reason="deadline"` when the send's deadline passed. gRPC emits it.
+- `transport_redelivered_total` (`transport`, `reason`) counts sends retried after an outcome the receiver may still deliver, so possible duplicates. `reason="hold_expired"` is when a held response ran out of budget, `reason="deadline"` when the send's deadline passed, and `reason="reconnect"` when a RELP session dropped mid-batch. gRPC emits the first two, and syslog emits `deadline` and `reconnect`.
 
 A rising `transport_recv_errors_total{class="transient"}` or `pipeline_retries_total` with flat throughput is an outage being ridden out. Behaviour per backend: [../transport/backends.md](../transport/backends.md).
 
@@ -113,12 +115,13 @@ The tiered sink and spool series:
 
 ## Size limits
 
-- `transport_message_too_large_total` (`transport`) counts records over a sender's size ceiling. A `send` of such a record answers `FilteredDlq`.
+- `transport_message_too_large_total` (`transport`) counts records over a transport's size ceiling. A `send` of such a record answers `FilteredDlq`.
 - `transport_truncated_total` (`transport`) counts messages cut to a sender's size ceiling and sent. Syslog over UDP counts a message over `max_message_bytes`.
 
 What `transport_message_too_large_total` counts, by backend:
 
-- gRPC counts a record over `max_message_size` that `send` rejects before sending or the receiver rejects with `OutOfRange`, and one `send_batch` leaves out of a block, which answers the block `FilteredDlq` and counts in `pipeline_dead_letters_dropped_total{reason="too_large"}`.
+- gRPC counts a record over `max_message_size` that `send` rejects before sending or the receiver rejects with `OutOfRange`, and one `send_batch` leaves out of a block for being over `max_message_size` or `max_batch_records` by itself, which answers the block `FilteredDlq` and counts in `pipeline_dead_letters_dropped_total{reason="too_large"}`.
+- File counts a line over `max_line_bytes` on receive, and returns it as a dead letter.
 - Kafka counts a record librdkafka rejects as over `message.max.bytes`.
 - Syslog counts a message over `max_message_bytes` on TCP, TLS or RELP, and the syslog receiver a TCP or TLS message over `listen.max_message_bytes`, which it skips.
 
@@ -128,9 +131,9 @@ What `transport_message_too_large_total` counts, by backend:
 
 - `transport_ack_held` and `transport_ack_held_bytes` (`transport`) count records and payload bytes whose acknowledgement is held.
 - `transport_ack_withheld` (`transport`) counts Kafka offsets released `Errored` and still held. Each pins its partition's commit until a restart or a revoke, so alert on it staying above 0.
-- `transport_ack_released_total` (`transport`, `outcome`) counts releases, by merged status: records for Kafka, requests for gRPC and `Tickets`.
+- `transport_ack_released_total` (`transport`, `outcome`) counts releases, by merged status: records for Kafka, requests for gRPC, HTTP and `Tickets`.
 - `transport_ack_latency_seconds` (`transport`, `outcome`) is receipt to release.
 - `transport_ack_refused_total` (`transport`, `reason`) counts requests refused before their acknowledgement was held.
 - `transport_redelivered_total` (`transport`, `reason`) counts sends retried after the receiver may have taken them.
 
-Kafka emits the `transport_ack_*` series once armed. An armed gRPC server emits them with `transport="grpc"`, one count per request, from admission to answer. Its outcomes and refusal reasons are in [../transport/backends.md](../transport/backends.md#held-responses). `Tickets` emits them for an app's own listener, under the name it was given.
+Kafka emits the `transport_ack_*` series once armed. An armed gRPC server or HTTP receiver emits them with `transport="grpc"` or `transport="http"`, one count per request, from admission to answer. Its outcomes and refusal reasons are in [../transport/backends.md](../transport/backends.md#held-responses). `Tickets` emits them for an app's own listener, under the name it was given.

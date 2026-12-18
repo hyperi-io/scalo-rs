@@ -188,7 +188,7 @@ eviction and logs again, so call it once at the top of `main`.
 ## Related
 
 - [health.md](health.md) -- what `/readyz` answers, which shutdown leaves alone
-- [metrics.md](metrics.md) -- `pod_eviction_received_total` on SIGTERM in K8s
+- [metrics-manifest.md](metrics-manifest.md) -- the catalogue that lists `pod_eviction_received_total`
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- `ServiceRuntime` calls `install_signal_handler`
 - [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md)
 - Source: [`src/shutdown.rs`](../../src/shutdown.rs)

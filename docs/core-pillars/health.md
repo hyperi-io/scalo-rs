@@ -205,11 +205,7 @@ The table lists the public health items and what each does.
 
 ## Testing
 
-The registry is process-global. Tests that register components use
-`HealthRegistry::reset()` (test-only) under a serialised lock, otherwise test
-order changes the registered set. For readiness-aggregation tests, register a
-callback reading an `AtomicU8` and flip it between states. See
-[`src/health/registry.rs`](../../src/health/registry.rs).
+The registry is process-global. A test in a consumer crate registers a component with `HealthRegistry::register_scoped`, so it unregisters when its `HealthRegistration` drops. scalo's own unit tests call the crate-private `HealthRegistry::reset()` under a serialised lock, because test order otherwise changes the registered set. For readiness-aggregation tests, register a callback reading an `AtomicU8` and flip it between states. See [`src/health/registry.rs`](../../src/health/registry.rs).
 
 ---
 

@@ -45,7 +45,7 @@ The table lists the three tiers and what each adds.
 - `metrics-process` exposes no API on its own.
 - `metrics` adds the Prometheus exporter, the `/metrics` server, and OTLP metric push and span export.
 
-scalo gates the series it emits itself, the tiered sink's, the transports' and the spool's among them, on the `metrics` feature. A build where nothing enables `metrics` compiles them out, `otel-metrics` on its own included. The syslog transport's series are the exception: `metrics-core` alone sends them to a recorder the app installs. Cargo unifies features across the build, so a library that depends on scalo without `metrics` still gets them once the service binary enables it.
+scalo gates most of the series it emits itself, the tiered sink's, the transports' and the spool's among them, on the `metrics` feature. A build where nothing enables `metrics` compiles them out, `otel-metrics` on its own included. A few are compiled in under `metrics-core` alone and go to a recorder the app installs: the syslog transport's (bar `header_not_printable_ascii`), `tls_*`, `dlq_dropped_total`, `http_server_connections_closed_total`, `transport_filtered_total`, gRPC's `transport_connections_closed_total` and `wasm_*`. `pod_eviction_received_total` is compiled in under `metrics` or `otel-metrics`. Cargo unifies features across the build, so a library that depends on scalo without `metrics` still gets them once the service binary enables it.
 
 A library crate that records its own series depends on the `metrics` crate directly, on the semver-compatible release scalo depends on so both share one global recorder, and leaves scalo's metrics feature to the service binary. scalo does not re-export the `metrics` crate, so `metrics-core` gives a dependent crate no macros.
 
@@ -164,7 +164,8 @@ The table lists the public items of the metrics module, with the detail behind t
 | `MetricsManager::with_otlp_transport(config, transport)` | OTLP push through the app's OTLP transport |
 | `MetricsManager::new_for_test(namespace)` | No global install, safe for parallel tests |
 | `counter` / `gauge` / `histogram` | Construct + auto-register |
-| `*_with_labels(name, desc, labels, group)` | Same, with manifest label keys + group |
+| `counter_with_labels` / `gauge_with_labels` | Same, with manifest label keys + group |
+| `histogram_with_labels` | Same, plus the bucket spec |
 | `histogram_with_buckets` | Custom bucket spec (captured in manifest) |
 | `set_readiness_check(fn)` | Wire the `/readyz` gate |
 | `set_scaling_pressure` / `set_memory_guard` | Add `/scaling/pressure` / `/memory/pressure` |
@@ -185,6 +186,7 @@ Constructors and metadata:
 
 - `with_otlp_transport` takes `MetricsConfig` and `Arc<OtlpTransport>`, and needs feature `transport-otlp`.
 - `new_for_test` is crate-private, for scalo's own tests.
+- The `*_with_labels` constructors take `name`, `description`, `labels` and `group`, and `histogram_with_labels` also takes `buckets: Option<&[f64]>`.
 - `set_scaling_pressure` takes `Arc<ScalingPressure>` and `set_memory_guard` takes `Arc<MemoryGuard>`.
 
 Registry, server and the rest:
