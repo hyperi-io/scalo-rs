@@ -13,16 +13,25 @@ The cascade is **7 layers** -- one typed view assembled from CLI args, env vars,
 
 ## Cascade order (highest priority first)
 
+The table lists the layers, highest priority first.
+
 | # | Source | Notes |
-| --- | -------- | ------- |
+| --- | --- | --- |
 | 1 | CLI args | `Config::merge_cli(args)` after `Config::new` |
-| 2 | Environment variables | Prefix from `ConfigOptions::env_prefix`, double-underscore for nesting (`MY_APP__KAFKA__BROKERS`). An empty prefix reads no env var and logs a warning, so `PATH`, `HOME` and the rest never reach config. A value is parsed: `8080` is a number, `true` a bool, `[a, b]` a list. A field that refuses the parsed value gets the text as set, trimmed, so `0123` reaches a `String` field as `0123` and a `u16` as 123 |
-| 3 | `.env` file | `./.env` (plus `~/.env` beneath it with `load_home_dotenv`), loaded by `dotenvy` into env vars -- same precedence as layer 2. Parent directories are not searched. Not read at all when a file is named: `--config`, or a path given to `load_typed` or `flat_env::load_config` |
-| - | Managed policy | Opt-in: Group Policy on Windows, MDM managed preferences on macOS, when `ConfigOptions::managed` or `load_typed_managed` names the store. See [managed-config.md](managed-config.md) |
-| 4 | `settings.{env}.yaml` | `{env}` from `APP_ENV` / `ENVIRONMENT` / `ENV`, else the `app_env` key the other layers give, else `ConfigOptions::app_env` (default `development`) |
+| 2 | Environment variables | `ConfigOptions::env_prefix`, `__` nests |
+| 3 | `.env` file | Loaded into env vars, same precedence as layer 2 |
+| - | Managed policy | Opt-in, see [managed-config.md](managed-config.md) |
+| 4 | `settings.{env}.yaml` | `{env}` is the app environment name |
 | 5 | `settings.yaml` | Team defaults, committed |
 | 6 | `defaults.yaml` | Fallback baseline |
 | 7 | Hard-coded defaults | `log_level=info`, `log_format=auto` |
+
+Each layer in detail:
+
+- Environment variables take the prefix from `ConfigOptions::env_prefix` and a double underscore for nesting (`MY_APP__KAFKA__BROKERS`). An empty prefix reads no env var and logs a warning, so `PATH`, `HOME` and the rest never reach config. A value is parsed: `8080` is a number, `true` a bool, `[a, b]` a list. A field that refuses the parsed value gets the text as set, trimmed, so `0123` reaches a `String` field as `0123` and a `u16` as 123.
+- The `.env` file is `./.env`, plus `~/.env` beneath it with `load_home_dotenv`, loaded by `dotenvy` into env vars. Parent directories are not searched. It isn't read at all when a file is named: `--config`, or a path given to `load_typed` or `flat_env::load_config`.
+- The managed policy is Group Policy on Windows and MDM managed preferences on macOS. It applies when `ConfigOptions::managed` or `load_typed_managed` names the store.
+- `{env}` in `settings.{env}.yaml` comes from `APP_ENV`, `ENVIRONMENT` or `ENV`, else the `app_env` key the other layers give, else `ConfigOptions::app_env` (default `development`).
 
 Each YAML layer reads every location below that holds the file and merges them in this order, so a later location overrides an earlier one. Within one location `.yaml` beats `.yml`.
 
@@ -34,7 +43,9 @@ Each YAML layer reads every location below that holds the file and merges them i
 <config_paths dir>/<name>.yaml        <config_paths dir>/<name>.yml
 ```
 
-The first four locations are the standard ones, and `ConfigOptions::search_standard_paths` (default true) turns them all off, so only `config_paths` is read. `CommonArgs::to_config_options`, `config::load_typed` and `flat_env::load_config` turn it off, and `.env` with it, when a file is named: the named file is the whole config, and nothing in the working directory, `/config/` or a user's home reaches a service that names it. A service that must never read those, as a privileged one must not, names its file, and nothing sets the global cascade up before it does: the first cascade set up wins, so one built earlier with the search on keeps reading the standard locations. `run_app` sets it up first, from `--config` or `{PREFIX}_CONFIG`, and the flag wins when both are set.
+The first four locations are the standard ones, and `ConfigOptions::search_standard_paths` (default true) turns them all off, so only `config_paths` is read. `CommonArgs::to_config_options`, `config::load_typed` and `flat_env::load_config` turn it off, and `.env` with it, when a file is named: the named file is the whole config, and nothing in the working directory, `/config/` or a user's home reaches a service that names it.
+
+A service that must never read those, as a privileged one must not, names its file, and nothing sets the global cascade up before it does: the first cascade set up wins, so one built earlier with the search on keeps reading the standard locations. `run_app` sets it up first, from `--config` or `{PREFIX}_CONFIG`, and the flag wins when both are set.
 
 A `ConfigOptions::config_paths` entry that is a directory is searched like the locations above. An entry that is a file, which is what `--config` passes, joins the `settings` layer only and merges after every other `settings.yaml`, so it outranks those and `defaults.yaml`. `settings.{env}.yaml` and env vars still outrank it. An entry that does not exist, or a file that cannot be read or parsed, fails `config::setup` with `ConfigError::LoadError`, so `--config` with a typo stops the service at start.
 
@@ -46,17 +57,20 @@ A `ConfigOptions::config_paths` entry that is a directory is searched like the l
 
 Every YAML file the cascade reads, every file `load_typed` reads, and every table the directory store reads goes through `scalo::yaml` (feature `yaml`, on with `config`). The rules are the same everywhere:
 
-| YAML | Reads as |
-| --- | --- |
-| `yes`, `no`, `on`, `off` | Text. Only `true` and `false` are booleans |
-| An empty, comment-only or `~` file | `None` for an `Option`, else what the type reads from `{}`: a `#[serde(default)]` struct takes its defaults |
-| `key:` or `key: ~` into a `String` field | An error at that line. `Option<String>` reads it as `None` and `SensitiveString` as empty. `#[serde(deserialize_with = "scalo::yaml::de::null_as_empty")]` opts a `String` field in |
-| `key:` or `key: ~` into a list, map or struct field | An error at that line. Write `[]` or `{}`, or make the field an `Option` |
-| A key repeated in one mapping | An error |
-| `<<: *anchor` | Merged into the mapping |
-| `.inf`, `.nan` in the cascade or an untyped value | An error. A typed `f64` field reads them |
-| `0123`, `1_000` in the cascade or an untyped value | The numbers `123` and `1000`, which a `String` field read through the cascade rejects. A file parsed straight into a struct keeps the text in a `String` field. Quote values that must stay text |
-| More than one document (`---`) | An error |
+Text, nulls and empty files:
+
+- `yes`, `no`, `on` and `off` read as text. Only `true` and `false` are booleans.
+- An empty, comment-only or `~` file reads as `None` for an `Option`, else what the type reads from `{}`: a `#[serde(default)]` struct takes its defaults.
+- `key:` or `key: ~` into a `String` field is an error at that line. `Option<String>` reads it as `None` and `SensitiveString` as empty. `#[serde(deserialize_with = "scalo::yaml::de::null_as_empty")]` opts a `String` field in.
+- `key:` or `key: ~` into a list, map or struct field is an error at that line. Write `[]` or `{}`, or make the field an `Option`.
+
+Keys, anchors and numbers:
+
+- A key repeated in one mapping is an error.
+- `<<: *anchor` is merged into the mapping.
+- `.inf` and `.nan` in the cascade or an untyped value are an error. A typed `f64` field reads them.
+- `0123` and `1_000` in the cascade or an untyped value read as the numbers `123` and `1000`, which a `String` field read through the cascade rejects. A file parsed straight into a struct keeps the text in a `String` field. Quote values that must stay text.
+- More than one document (`---`) is an error.
 
 A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line with a secret-looking value masked, for a person at a terminal.
 
@@ -140,7 +154,7 @@ concentric defences:
    `password`, `secret`, `token`, `key`, `credential`, `auth`, `private`, `cert`,
    `encryption`, `connection_string` or `dsn`. The logger, and the config dump
    `config-check` prints, judge a name by `logger::is_credential_name` (see
-   [logging.md](logging.md#sensitive-field-masking)).
+   [masking.md](masking.md#sensitive-field-masking)).
 3. `SensitiveString` newtype -- always serialises as `"***REDACTED***"`, prints
    the same in `Debug` / `Display`. Only `.expose()` reveals the value, and call
    sites are grep-able for review.
@@ -196,87 +210,52 @@ The sections scalo reads for itself (`metrics`, `memory`, `version_check` and th
 
 ---
 
-## Hot-reload
-
-`ConfigReloader<T>` watches the config file (and/or SIGHUP, Unix only / periodic timer),
-rebuilds the typed view on change, and publishes it through `SharedConfig<T>`.
-The reloader is built with a reload closure, then started:
-
-```rust
-let reloader = ConfigReloader::new(reloader_config, shared.clone(), reload_fn)
-    .with_registry_update("kafka");   // fire registry::update("kafka") after reload
-let _handle = reloader.start();        // -> JoinHandle<()>; spawns the watch task
-
-// Reader path, behind a parking_lot read lock:
-let current = shared.get();            // clone; or shared.read() for a guard
-```
-
-Reloads are at least `debounce` (500 ms) apart. A trigger inside that window reloads once it ends, so a file edited just after a reload is still applied.
-
-The poll reloads on any change to the file's resolved target, device, inode, length or mtime, so a k8s ConfigMap swap to an older file reloads too. A reload that fails keeps the last good config live and retries the same change, first after twice the poll interval, doubling to a minute, until one succeeds.
-
-`with_sources(sources)` polls more files beside the config file, such as a directory of rules it points at. `WatchSource::dir(path, &["yaml", "yml"])` lists the directory again on every poll, and `WatchSource::File(path)` names one file. A source file added, edited or removed reloads, where a missing config file keeps the last good config. A service driving `ConfigWatch` itself uses the same `with_sources`, and after a reload that moves the sources it calls `set_sources` and then `prime`.
-
-`with_registry_update(key)` makes the reloader call `registry::update(key)` after a
-successful reload, firing any `registry::on_change(key, cb)` subscribers:
-
-```rust
-config::registry::on_change("kafka", |new_section| {
-    tracing::info!("kafka config changed, reconnecting");
-});
-```
-
-See [reloader.rs](../../src/config/reloader.rs) and [shared.rs](../../src/config/shared.rs).
-`scalo::rules::reloader` builds one for a rule set in a section of the config file ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)), and the contract's `hot_paths` keeps an edit there from rolling the pods ([../deployment/contract.md](../deployment/ports.md#hot-paths)).
-
----
-
-## `/config` admin endpoint
-
-Set `enable_config_endpoint = true` in `HttpServerConfig` and the app's
-`HttpServer` mounts `GET /config`, returning JSON with every registered section,
-its effective values and its defaults, secrets redacted by name and by
-`SensitiveString`'s `Serialize` impl. The metrics server does not serve it, and
-`ServiceRuntime` starts no `HttpServer`.
-
-Opt-in, **off by default** -- it would otherwise expose config on a port reachable
-inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs).
-
----
-
 ## API surface
 
+The table lists the public calls of the config module, grouped by use.
+
+<details>
+<summary>Config API table</summary>
+
 | Item | Purpose |
-| ------ | --------- |
-| `config::setup(opts)` | One-shot init -- builds the cascade into the global `OnceLock` |
+| --- | --- |
+| `config::setup(opts)` | One-shot init into the global `OnceLock` |
 | `config::get() -> &Config` | Reader, panics if not initialised |
 | `config::try_get() -> Option<&Config>` | Reader, `None` if not initialised |
 | `Config::new(opts)` | Build without installing globally |
-| `Config::merge_cli(args)` | Append CLI args as the highest-priority layer |
-| `Config::get_*(key)` | Typed primitive lookups (`String`, `i64`, `f64`, `bool`, `Duration`, `Vec<String>`) |
+| `Config::merge_cli(args)` | Append CLI args as the top layer |
+| `Config::get_*(key)` | Typed primitive lookups |
 | `Config::unmarshal::<T>()` | Deserialise the whole cascade into `T` |
 | `Config::unmarshal_key::<T>(key)` | Deserialise one section |
 | `Config::unmarshal_key_registered::<T>(key)` | Same, plus registers the section |
-| `config::load_typed(path, prefix)` | An app's config struct: the named file or the cascade, then nested env, flat env and `Normalize` |
-| `config::load_typed_cascade(path, prefix, managed)` | The same, returning the struct and its cascade as `Loaded<T>` without setting up the global |
-| `config::log_deferred()` | Log what `load_typed` noted before a subscriber existed (`logger::setup` calls it) |
+| `config::load_typed(path, prefix)` | An app's config struct, loaded in one call |
+| `config::load_typed_cascade(path, prefix, managed)` | The same, returning `Loaded<T>` |
+| `config::log_deferred()` | Log what `load_typed` noted early |
 | `config::flat_env::ApplyFlatEnv` | K8s flat-env bridge trait |
-| `config::flat_env::load_config(path, prefix)` | Cascade with `path` as the settings layer, then flat env and `Normalize` |
-| `yaml::from_str` / `from_path` / `from_str_reporting` / `to_value` / `to_string` | Parse and emit YAML by the rules above |
+| `config::flat_env::load_config(path, prefix)` | Cascade with `path` as the settings layer |
+| `yaml::from_str` / `from_path` | Parse YAML by the rules above |
+| `yaml::from_str_reporting` | Parse and report unknown keys and lints |
+| `yaml::to_value` / `to_string` | Emit YAML by the rules above |
 | `config::registry::on_change(key, cb)` | Subscribe to reloads of a section |
-| `config::registry::update(key, &value)` | Re-register a section + notify subscribers |
+| `config::registry::update(key, &value)` | Re-register a section and notify |
 | `config::registry::sections() -> Vec<...>` | Dump the registry (powers `/config`) |
-| `scalo::SensitiveString` | Redacted-on-serialise wrapper, `.expose()` to read |
-| `ConfigReloader::new(...).start() -> JoinHandle<()>` | Hot-reload driver (builder-style) |
-| `ConfigReloader::with_sources(sources)` / `ConfigWatch::with_sources` / `set_sources` | Poll more files or directories (`WatchSource`) beside the config file |
-| `SharedConfig<T>::get()` / `read()` | Reader for the reloader's current value, behind a `parking_lot` read lock |
-| `SharedConfig<T>::snapshot()` | The version and a clone of the config, read under one lock, so the pair never straddles a reload |
+| `scalo::SensitiveString` | Redacted on serialise, `.expose()` to read |
+| `ConfigReloader::new(...).start() -> JoinHandle<()>` | Hot-reload driver, builder-style |
+| `ConfigReloader::with_sources(sources)` | Poll more files beside the config file |
+| `SharedConfig<T>::get()` / `read()` | Reader for the reloader's current value |
+| `SharedConfig<T>::snapshot()` | The version and a clone of the config |
+
+</details>
+
+- `Config::get_*` covers `String`, `i64`, `f64`, `bool`, `Duration` and `Vec<String>`.
+- `load_typed` reads the named file or the cascade, then nested env, flat env and `Normalize`. `load_typed_cascade` returns the struct and its cascade as `Loaded<T>` without setting up the global, and `flat_env::load_config` also finishes with flat env and `Normalize`.
+- `log_deferred` logs what `load_typed` noted before a subscriber existed, and `logger::setup` calls it.
+- `ConfigReloader::with_sources`, `ConfigWatch::with_sources` and `set_sources` poll more files or directories (`WatchSource`) beside the config file.
+- `SharedConfig` reads sit behind a `parking_lot` read lock, and `snapshot()` takes the version and the clone under one lock, so the pair never straddles a reload.
 
 ---
 
-## Testing
-
-Build a `Config` directly to avoid touching the global:
+Build a `Config` directly in a test to avoid touching the global:
 
 ```rust
 let cfg = Config::new(ConfigOptions {
@@ -288,17 +267,6 @@ let cfg = Config::new(ConfigOptions {
 })?;
 ```
 
-For tests mutating env vars, use the `temp-env` crate -- `std::env::set_var` is
-`unsafe` in edition 2024 and this crate denies unsafe code (`#![deny(unsafe_code)]`).
+For tests mutating env vars, use the `temp-env` crate -- `std::env::set_var` is `unsafe` in edition 2024 and this crate denies unsafe code (`#![deny(unsafe_code)]`). The global cascade keeps the environment of the first test in a process to set it up, so under plain `cargo test` a later test reads an earlier one's variables. A test of an app's loader calls `load_typed_cascade` and reads its sections from the returned `cascade`, which holds only the environment it was built in.
 
-The global cascade keeps the environment of the first test in a process to set it up, so under plain `cargo test` a later test reads an earlier one's variables. A test of an app's loader calls `load_typed_cascade` and reads its sections from the returned `cascade`, which holds only the environment it was built in.
-
----
-
-## Related
-
-- [auto-wiring.md](../auto-wiring.md) -- config in the singleton model
-- [integration.md](../integration.md) -- `ServiceApp::load_config` recipe
-- [core-pillars/logging.md](logging.md) -- sensitive-field masking in logs
-- [feature-flags.md](../feature-flags.md) -- `config`, `config-reload`
-- Source: [`src/config/mod.rs`](../../src/config/mod.rs), [`src/config/registry.rs`](../../src/config/registry.rs), [`src/config/reloader.rs`](../../src/config/reloader.rs)
+Related: [config-reload.md](config-reload.md) for the reloader and the `/config` endpoint, [managed-config.md](managed-config.md) for the managed policy layer, [masking.md](masking.md#sensitive-field-masking) for sensitive-field masking in logs, [auto-wiring.md](../auto-wiring.md) for config in the singleton model, [integration.md](../integration.md) for the `ServiceApp::load_config` recipe, and [feature-flags.md](../feature-flags.md) for `config` and `config-reload`. The source is [`src/config/mod.rs`](../../src/config/mod.rs) and [`src/config/registry.rs`](../../src/config/registry.rs), and the reloader is in [`src/config/reloader.rs`](../../src/config/reloader.rs).

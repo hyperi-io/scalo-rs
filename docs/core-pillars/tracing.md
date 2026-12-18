@@ -140,7 +140,7 @@ The batch processor coalesces spans every 5 seconds
 Tune both for high-volume services.
 
 The span resource has the replica's identity, the same as the metrics
-resource: see [metrics.md](metrics.md#otel-mode).
+resource: see [metrics.md](metrics.md#otel-units-and-resource).
 
 If the collector is unreachable a backoff gate around the exporter suppresses
 export attempts, doubling the wait after each failure with jitter, and warns once

@@ -1,0 +1,51 @@
+# Config hot reload and the /config endpoint
+
+`ConfigReloader` rebuilds a typed config when its file changes, and `GET /config` shows the effective values of every registered section. The cascade itself is in [config.md](config.md).
+
+---
+
+## Hot-reload
+
+`ConfigReloader<T>` watches the config file (and/or SIGHUP, Unix only / periodic timer),
+rebuilds the typed view on change, and publishes it through `SharedConfig<T>`.
+The reloader is built with a reload closure, then started:
+
+```rust
+let reloader = ConfigReloader::new(reloader_config, shared.clone(), reload_fn)
+    .with_registry_update("kafka");   // fire registry::update("kafka") after reload
+let _handle = reloader.start();        // -> JoinHandle<()>; spawns the watch task
+
+// Reader path, behind a parking_lot read lock:
+let current = shared.get();            // clone; or shared.read() for a guard
+```
+
+Reloads are at least `debounce` (500 ms) apart. A trigger inside that window reloads once it ends, so a file edited just after a reload is still applied.
+
+The poll reloads on any change to the file's resolved target, device, inode, length or mtime, so a k8s ConfigMap swap to an older file reloads too. A reload that fails keeps the last good config live and retries the same change, first after twice the poll interval, doubling to a minute, until one succeeds.
+
+`with_sources(sources)` polls more files beside the config file, such as a directory of rules it points at. `WatchSource::dir(path, &["yaml", "yml"])` lists the directory again on every poll, and `WatchSource::File(path)` names one file. A source file added, edited or removed reloads, where a missing config file keeps the last good config. A service driving `ConfigWatch` itself uses the same `with_sources`, and after a reload that moves the sources it calls `set_sources` and then `prime`.
+
+`with_registry_update(key)` makes the reloader call `registry::update(key)` after a
+successful reload, firing any `registry::on_change(key, cb)` subscribers:
+
+```rust
+config::registry::on_change("kafka", |new_section| {
+    tracing::info!("kafka config changed, reconnecting");
+});
+```
+
+See [reloader.rs](../../src/config/reloader.rs) and [shared.rs](../../src/config/shared.rs).
+`scalo::rules::reloader` builds one for a rule set in a section of the config file ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)), and the contract's `hot_paths` keeps an edit there from rolling the pods ([../deployment/contract.md](../deployment/ports.md#hot-paths)).
+
+---
+
+## `/config` admin endpoint
+
+Set `enable_config_endpoint = true` in `HttpServerConfig` and the app's
+`HttpServer` mounts `GET /config`, returning JSON with every registered section,
+its effective values and its defaults, secrets redacted by name and by
+`SensitiveString`'s `Serialize` impl. The metrics server does not serve it, and
+`ServiceRuntime` starts no `HttpServer`.
+
+Opt-in, **off by default** -- it would otherwise expose config on a port reachable
+inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs).

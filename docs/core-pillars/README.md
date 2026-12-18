@@ -8,10 +8,14 @@ These are singletons on purpose: a service has one config, one log stream, one
 metrics registry. Making them global removes the wiring that every service
 would otherwise write, identically, and get subtly wrong.
 
-- [config.md](config.md) -- 7-layer cascade, hot-reload, section registry, `/config` endpoint
+- [config.md](config.md) -- 7-layer cascade, YAML rules, section registry, flat-env bridge
+- [config-reload.md](config-reload.md) -- hot reload and the `/config` endpoint
 - [managed-config.md](managed-config.md) -- opt-in Group Policy and MDM config layer
-- [logging.md](logging.md) -- tracing setup, JSON/text autodetect, field masking, flood control
-- [metrics.md](metrics.md) -- Prometheus exporter, manifest catalogue, transport throughput, OTel mode
+- [logging.md](logging.md) -- tracing setup, JSON/text autodetect, writer queue, flood control
+- [masking.md](masking.md) -- field-name and text masking, hashed tokens, credentials in text
+- [metrics.md](metrics.md) -- Prometheus exporter, endpoints, OTel mode
+- [metrics-manifest.md](metrics-manifest.md) -- the manifest catalogue and counting each series once
+- [transport-metrics.md](transport-metrics.md) -- transport throughput, outage and acknowledgement series
 - [tracing.md](tracing.md) -- OTel, W3C traceparent, transport propagation
 - [health.md](health.md) -- `HealthRegistry`, `/livez` / `/readyz`
 - [shutdown.md](shutdown.md) -- `CancellationToken`, K8s pre-stop delay, then the drain

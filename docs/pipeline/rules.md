@@ -236,6 +236,6 @@ scripts/bench-gate.sh
 
 - [strmatch.md](strmatch.md) -- the engine behind the `regex` test
 - [../transport/filter-engine.md](../transport/filter-engine.md) -- drop and DLQ filters on a transport
-- [../core-pillars/config.md](../core-pillars/config.md#hot-reload) -- `ConfigReloader` and `SharedConfig`
+- [../core-pillars/config-reload.md](../core-pillars/config-reload.md#hot-reload) -- `ConfigReloader` and `SharedConfig`
 - [../feature-flags.md](../feature-flags.md) -- `rules`, `expression`, `config-reload`
 - Source: [../../src/rules/mod.rs](../../src/rules/mod.rs)
