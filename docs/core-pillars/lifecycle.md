@@ -13,10 +13,14 @@ the first config that gives the service work.
 
 ## The split every app makes
 
+The table shows what an app does for each kind of config.
+
 | Config is | Behaviour |
 | --- | --- |
-| structurally invalid -- bad address, unparseable, contradictory | refuse loudly, exit non-zero |
-| valid but EMPTY of work -- no sources, no topics, no destination | idle: start, stay Ready, wait |
+| structurally invalid | refuse loudly, exit non-zero |
+| valid but EMPTY of work | idle: start, stay Ready, wait |
+
+Structurally invalid means a bad address, unparseable or contradictory. Empty of work means no sources, no topics, no destination.
 
 The emptiness predicate belongs to the app, because the app is what knows what "no
 work" means. The behaviour belongs to scalo, so every app idles the same way.
@@ -76,13 +80,17 @@ flowchart LR
 
 ## What idle looks like from outside
 
+The table shows what each surface reports when the app is idle.
+
 | Surface | While idle |
 | --- | --- |
 | `/livez` | 200 |
-| `/readyz` | 200 -- the `work_config` component is `Degraded`, which is ready, not healthy |
+| `/readyz` | 200 (`work_config` component is `Degraded`) |
 | Log | one WARN naming the reason each time the app goes idle |
 | `pipeline_idle` | 1 while idle, 0 once work arrives |
 | Connections | none -- no broker, no consumer group, no listener socket |
+
+`Degraded` counts as ready but not healthy, so `/readyz` answers 200.
 
 Ready is deliberate: a deploy's readiness gate fails any pod that is not
 `n/n Ready`, so an idle app that reported not-ready would fail the deploy it was
@@ -101,15 +109,19 @@ immediate.
 
 ## API surface
 
+The table lists the public items of the `lifecycle` feature and what each does.
+
 | Item | Purpose |
 | --- | --- |
 | `ServiceApp::work_state(&config) -> WorkState` | The app's emptiness predicate, `Active` by default |
-| `ServiceApp::on_config_loaded(&config)` | Once per loaded config, logger up, before the gate: where startup config warnings go. Does nothing by default |
+| `ServiceApp::on_config_loaded(&config)` | Once per loaded config, before the gate |
 | `WorkState::{Active, Idle(reason)}` | Whether the config names work |
 | `WorkState::idle_if(empty, reason)` | The form almost every predicate takes |
 | `IdleGate` | Gauge + health component + state, held by `run_app` |
 | `lifecycle::wait_for_config_change(path) -> GateWake` | The park. Returns `ConfigChanged` or `ShuttingDown` |
 | `lifecycle::WORK_COMPONENT` | `"work_config"` -- the registered health component |
+
+`on_config_loaded` runs with the logger up, so startup config warnings go there. It does nothing by default.
 
 Feature `lifecycle`, folded into `cli-service`, so no consumer needs a Cargo
 edit.

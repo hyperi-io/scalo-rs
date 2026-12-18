@@ -21,6 +21,8 @@ propagation, and the metrics bridge is a different module from the tracing bridg
 
 ## Feature breakdown
 
+The table lists the four OTel features, what each provides and what to pair it with.
+
 | Feature | Provides | Pair with |
 | --- | --- | --- |
 | `otel` | OTel SDK + OTLP exporter crates for other modules | umbrella, rarely useful alone |
@@ -151,16 +153,16 @@ monitoring for export loss.
 
 ## API surface
 
-| Item | Purpose |
-| --- | --- |
-| `OtelTracingConfig` | `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms`, `tls` |
-| `OtelTracingProtocol::{Grpc, Http}` | OTLP transport choice |
-| `build_tracer_layer(&cfg)` | Returns `(layer, provider)` and installs the provider as global |
-| `provider.shutdown()` | Flush + stop the batch exporter (call on graceful exit) |
-| `transport::propagation::current_traceparent()` *(feature `transport-trace`)* | Format current context for header injection |
-| `transport::propagation::format_traceparent_raw(trace_id, span_id, flags)` | Build a header from raw IDs (test / non-OTel use) |
-| `transport::propagation::is_valid_traceparent(value)` | Structural validation of an incoming header |
-| `transport::propagation::TRACEPARENT_HEADER` | The header name constant |
+The public items of the module:
+
+- `OtelTracingConfig` has the fields `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms` and `tls`.
+- `OtelTracingProtocol::{Grpc, Http}` is the OTLP transport choice.
+- `build_tracer_layer(&cfg)` returns `(layer, provider)` and installs the provider as global.
+- `provider.shutdown()` flushes and stops the batch exporter (call on graceful exit).
+- `transport::propagation::current_traceparent()` (feature `transport-trace`) formats the current context for header injection.
+- `transport::propagation::format_traceparent_raw(trace_id, span_id, flags)` builds a header from raw IDs (test / non-OTel use).
+- `transport::propagation::is_valid_traceparent(value)` checks the structure of an incoming header.
+- `transport::propagation::TRACEPARENT_HEADER` is the header name constant.
 
 ---
 
