@@ -20,7 +20,7 @@ Seven properties of the queue.
 | Persistent | Survives restarts, segment files in the queue directory |
 | Crash-safe | A record is committed only once read whole |
 | Async-native | `recv()` awaits when empty |
-| Optional compression | zstd at construction-time level (1-22, clamped) |
+| Optional compression | zstd at level 1-22, which the builder clamps |
 | Integrity | A CRC32C per record, on by default |
 | Bounded | `max_items` (count) and `max_size_bytes` (bytes queued) |
 
@@ -55,11 +55,11 @@ Each entry's 21-byte prefix:
 | 13-16 | The records the body holds, little endian |
 | 17-20 | The body's length once decoded, little endian |
 
-Byte 0 holds the codec's tag in the low 4 bits, bit 6 set on a 0.8 entry, and bit 7 set when the CRC is written. The CRC covers byte 0, bytes 5-20 and the body, and is zeros with `crc: false`. The record count is always 1 in a `Spool`.
+Byte 0 holds the codec's tag in the low 6 bits, bit 6 set on a 0.8 entry, and bit 7 set when the CRC is written. The CRC covers byte 0, bytes 5-20 and the body, and is zeros with `crc: false`. The record count is always 1 in a `Spool`.
 
 A `Spool` entry's body is one record, compressed. A tiered sink's spill packs its records into one compressed body, each framed by its 4-byte little-endian length ([tiered-sink-spill.md](tiered-sink-spill.md#batched-spills)). A read reserves the decoded length with the memory guard, decodes to exactly that length, and drops an entry that decodes to any other as damaged.
 
-A segment takes entries until it passes `segment_bytes` (16 MiB), then an end marker closes it and the next entry starts a new file. An entry bigger than a segment gets one to itself. The receiver position is two big-endian u64s pointing at the next record. A read is a transaction: `pop_front` and `recv` commit it, and `peek` hands the record back. A segment file is deleted once every record in it is committed.
+A segment takes entries until it passes `segment_bytes` (16 MiB), then an end marker closes it and the next entry starts a new file. An entry is never split, so one bigger than a segment goes whole into the current one and the next entry starts a new file. The receiver position is two big-endian u64s pointing at the next record. A read is a transaction: `pop_front` and `recv` commit it, and `peek` hands the record back. A segment file is deleted once every record in it is committed.
 
 `Spool::open` counts what is queued by walking the segments' headers from the saved position, seeking past each record rather than reading it.
 
@@ -101,9 +101,10 @@ Use `Spool` directly when:
 ```yaml
 spool:
   path: /var/spool/myapp/replay
-  compress: true
-  compression_level: 3
+  compress: true               # the default is false
+  compression_level: 3          # 1-22. A level outside it fails Spool::open
   crc: true                     # the default. false writes the CRC as zeros
+  on_corruption: quarantine     # quarantine | fail, when the queue won't open
   max_items: 1000000
   max_size_bytes: 10737418240   # 10 GiB
   sync_on_push: false           # true syncs to disk before every push returns
@@ -112,7 +113,7 @@ spool:
   read_buffer_bytes: 65536      # 64 KiB
 ```
 
-Builder methods on `SpoolConfig` cover the common cases -- `SpoolConfig::new(path)`, `SpoolConfig::with_compression(path)`, `.compress(bool)`, `.compression_level(i)`, `.crc(bool)`, `.max_items(n)`, `.max_size_bytes(b)`, `.sync_on_push(bool)`, `.sync_interval_ms(ms)`, `.segment_bytes(b)`, `.read_buffer_bytes(b)`.
+Builder methods on `SpoolConfig` cover the common cases -- `SpoolConfig::new(path)`, `SpoolConfig::with_compression(path)`, `.compress(bool)`, `.compression_level(i)`, `.crc(bool)`, `.on_corruption(policy)`, `.max_items(n)`, `.max_size_bytes(b)`, `.sync_on_push(bool)`, `.sync_interval_ms(ms)`, `.segment_bytes(b)`, `.read_buffer_bytes(b)`.
 
 ---
 
@@ -169,7 +170,7 @@ The methods and types of `Spool`, with the longer notes after the table.
 
 </details>
 
-`push` syncs first under `sync_on_push`. `sync()` runs on tokio's blocking pool. `pop_front_into` returns `Ok(false)` if empty and allocates nothing once the buffers are warm. `with_memory_guard` reserves each record's length before reading it. `queued_bytes()` is the count `max_size_bytes` caps, and `file_size()` walks the directory.
+Under `sync_on_push`, `push` syncs after it writes and before it returns, and a failed sync leaves the record queued. `sync()` runs on tokio's blocking pool. `pop_front_into` returns `Ok(false)` if empty and allocates nothing once the buffers are warm. `with_memory_guard` reserves each record's length before reading it. `queued_bytes()` is the count `max_size_bytes` caps, and `file_size()` walks the directory.
 
 `SpoolError` is one of `Open`, `Locked`, `Queue`, `Compression`, `Decompression`, `Io`, `MaxItemsReached`, `MaxSizeReached`, `Corrupted` or `DiskFull`.
 

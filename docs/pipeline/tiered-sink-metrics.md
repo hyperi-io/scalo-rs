@@ -17,9 +17,9 @@ Four series count where records went and what the breaker is doing.
 | `spool_circuit_trips_total` | counter | - | Hot-path sends that failed against the breaker |
 | `spool_circuit_state` | gauge | - | Breaker state at the last `send` |
 
-`spool_hot_path_total` counts records the sink answered `Ok` within `send_timeout_ms`. `spool_cold_path_total` includes records shed by `drop_newest`, since `send` returns `Ok` for them.
+`spool_hot_path_total` counts records the sink answered `Ok` within `send_timeout_ms`. `spool_cold_path_total` includes records shed by `drop_newest` and written to the DLQ by `when_full: dlq`, since `send` returns `Ok` for both.
 
-`spool_circuit_trips_total` counts `Backpressured` answers and sends past `send_timeout_ms`. It is one per failed send, not per Closed-to-Open change, and drain failures are not counted.
+`spool_circuit_trips_total` counts `Backpressured` and `RetryAfter` answers and sends past `send_timeout_ms`. It is one per failed send, not per Closed-to-Open change, and drain failures are not counted.
 
 `spool_circuit_state` is `0` closed, `1` half-open, `2` open. Half-open shows once the reset timeout has passed, before a probe goes out. An idle sink keeps its last value.
 
@@ -56,7 +56,7 @@ Three series count records a full spool or the drain could not deliver.
 | `tiered_sink_dropped_total` | counter | `policy` | Records dropped on overflow |
 | `tiered_sink_dead_letters_total` | counter | `reason`, `outcome` | Records the drain or `when_full: dlq` could not deliver |
 
-`tiered_sink_overflow_total` counts what `drop_newest` sheds and `dlq` writes to the DLQ. `block` returns `SpoolFull` and does not count. `tiered_sink_dropped_total` moves with `tiered_sink_overflow_total`.
+`tiered_sink_overflow_total` counts what `drop_newest` sheds and `dlq` writes to the DLQ. `block` returns `SpoolFull` and does not count. `tiered_sink_dropped_total` counts only the `drop_newest` records, which are the ones lost.
 
 On `tiered_sink_dead_letters_total`, `outcome` is `dlq` when the DLQ confirmed the record, `dropped` with no DLQ or one no backend can hold it. `reason` is `too_large`, `outbound_filter`, `rejected` (refused when sent) or `spool_full`.
 
@@ -78,7 +78,7 @@ Seven series report the drain's health.
 
 `tiered_sink_drain_held` is `1` while the drain holds at a spilled entry it cannot read, else `0`. See [Changing the codec](tiered-sink-drain.md#changing-the-codec). `tiered_sink_drain_stalled` is `1` while the spool counts records the drain has not found for 50 passes, else `0`.
 
-`tiered_sink_drain_read_errors_total` logs the first failure, and the recovery. `spool_drain_cut_short_total` counts drain reads the memory guard stopped after their first record. A failed read-position save means a restart replays more.
+A run of read failures logs one warn at the first and one info at the recovery. `spool_drain_cut_short_total` counts drain reads the memory guard stopped after their first entry. A failed read-position save means a restart replays more.
 
 ---
 
@@ -93,7 +93,7 @@ Eight series cover what the spill writes, how long it takes and what it finds wr
 | `spool_codec_microseconds_total` | counter | `store`, `codec`, `op` | Time spent compressing spills |
 | `spool_sync_seconds` | histogram | `store` | Time one sync's flush took |
 | `spool_torn_entries_cut_total` | counter | `store` | Torn records cut off the end on open |
-| `spool_damaged_entries_total` | counter | `store` | Spilled records dropped for failing their CRC |
+| `spool_damaged_entries_total` | counter | `store` | Spilled entries dropped for a failed CRC or length check |
 | `spool_dropped_without_shutdown_total` | counter | - | Sinks dropped with records spooled, no `shutdown()` |
 | `spool_quarantined_total` | counter | `trigger` | Spill caches moved into `corrupt-*` |
 

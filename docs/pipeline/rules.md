@@ -7,14 +7,14 @@ Targets are set in their listed order, each by the first row that matches and re
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Rule evaluation
-    accDescr: A record is evaluated target by target in the listed order, and the first row in declared order that matches and resolves a value sets each target. A matching row that resolves no value is skipped. With a clamp, the clamped target's final value is kept when it is in the allowed set and replaced by the default, and counted, when it is not.
+    accDescr: A record is evaluated target by target in the listed order, and the first row in declared order that matches and resolves a value sets each target. A matching row that resolves no value is skipped. With a clamp, the clamped target's final value is kept when it is in the allowed set, and the default is set when it is not. Only a disallowed value that is replaced is counted.
 
     record(["Record"])
     target_1["Target 1<br/>first resolved"]
     target_2["Target 2<br/>first resolved"]
     clamp{"Value<br/>allowed?"}
     kept(["Value kept"])
-    defaulted(["Default set,<br/>counted"])
+    defaulted(["Default set"])
 
     record --> target_1
     target_1 --> target_2
@@ -27,7 +27,7 @@ flowchart LR
     class clamp decision
 ```
 
-*Figure 1. L4 Detail -- Rule evaluation. The clamp step runs only for `evaluate_clamped`.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- Rule evaluation. The clamp step runs only for `evaluate_clamped`, and it counts a replaced value but not a default set for a missing one.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 ---
 
@@ -229,7 +229,7 @@ let rules = shared.get();
 
 On each change the section is read and compiled, and the new set replaces the old only when it compiles. A file that fails to read, parse or compile leaves the running set in place, logs the error and counts `config_reloads_total{result="error"}`.
 
-List the section in the deployment contract's `hot_paths` ([../deployment/contract.md](../deployment/ports.md#hot-paths)). The scalo-service chart then leaves it out of the pod's config checksum, so an edit reaches the mounted file and this reloader without rolling the pods.
+List the section in the deployment contract's `hot_paths` ([Hot paths](../deployment/ports.md#hot-paths)). The scalo-service chart then leaves it out of the pod's config checksum, so an edit reaches the mounted file and this reloader without rolling the pods.
 
 ---
 

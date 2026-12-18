@@ -8,7 +8,7 @@ Lock-free updates from any thread (component values stored as `f64::to_bits()` i
 
 ## Hard gates first, composite second
 
-A disabled pressure reads 0, an open circuit reads 0 before memory is checked, memory at the gate reads 100, and only then does the weighted composite count.
+Two hard gates override the weighted composite, and are checked in a fixed order.
 
 ```mermaid
 flowchart LR
@@ -35,7 +35,7 @@ flowchart LR
     class enabled,circuit,memory decision
 ```
 
-*Figure 1. L4 Detail -- Scaling pressure gates. Each gate overrides the composite.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- Scaling pressure gates. Each gate overrides the composite.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 | Gate | Trigger | Output |
 | --- | --- | --- |

@@ -28,11 +28,11 @@ flowchart TB
     class fixed,arc group
 ```
 
-*Figure 1. L4 Detail -- Sink stack layer order. Load-shed is there only with `load_shed: true`, and the bytes leave at the sender.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- Sink stack layer order. Load-shed is there only with `load_shed: true`, and the bytes leave at the sender.* Up: [L4 Detail -- Pipeline stages](README.md).
 
-The difference that bites: under the static cap the **timeout wraps the concurrency gate** (a request waiting for a slot can still time out). Under ARC the **adaptive limiter wraps the timeout**, so a timed-out or errored attempt feeds the AIMD decrease and a fast success feeds the increase -- the limiter learns the downstream's safe concurrency from RTT and error feedback.
+The difference that bites: under the static cap the **timeout wraps the concurrency gate** (a request waiting for a slot can still time out). Under ARC the **adaptive limiter wraps the timeout**, so a timed-out or backpressured attempt shrinks the limit, and a success while the limit is 80% or more in use grows it. A `Fatal`, `DeadLetter` or `Rejected` answer counts as a success, because it isn't overload. The limiter reads loss only, never round-trip time.
 
-ARC's `min_limit` floors at 1, so a failing sink can never deadlock the limiter at zero. It is the OUTBOUND limiter only, kept distinct from the inbound worker-pool AIMD so the two never double-regulate. When saturated the limiter backpressures and never drops: a request waiting for a slot parks on a tokio semaphore, so it costs no CPU. Pair ARC with `load_shed` where a sustained overload should shed requests rather than queue them.
+ARC's `min_limit` floors at 1, so a failing sink can never deadlock the limiter at zero. It is the OUTBOUND limiter only, kept distinct from the inbound worker-pool AIMD so the two never double-regulate. When saturated the limiter backpressures and never drops: a request waiting for a slot parks on a tokio semaphore, so it costs no CPU. The limiter always reports ready and waits in the call, so `load_shed` never trips on it. Use the static `max_concurrency` with `load_shed: true` where a sustained overload should fail fast.
 
 ## Retry and the circuit breaker live outside the stack
 
@@ -56,7 +56,7 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 2. L4 Detail -- Retry and the breaker around a sender. The tiered sink is a separate wrapper, not a layer of the stack.* Up: [Pipeline](README.md).
+*Figure 2. L4 Detail -- Retry and the breaker around a sender. The tiered sink is a separate wrapper, not a layer of the stack.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 ## Delivery guarantee (at-least-once preserved)
 
@@ -86,7 +86,7 @@ The keys, their defaults and what each does:
 | `max_backoff_ms` | `30000` | Ceiling no wait passes, a `RetryAfter` included |
 | `rate_limit` | off | Token-bucket admission rate (see `RateLimitConfig`) |
 
-`max_concurrency` is ignored when `adaptive` is set. `load_shed` applies when the inner service is not ready.
+`max_concurrency` is ignored when `adaptive` is set. `load_shed` applies when the inner service is not ready, which the static gate is when full and the adaptive limiter never is.
 
 ARC sub-knobs (`adaptive`): `initial_limit` (`10`), `min_limit` (`1`), `max_limit` (`100`), `increase_by` (`1`), `decrease_factor` (`0.5`).
 

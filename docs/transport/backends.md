@@ -2,24 +2,24 @@
 
 The concrete backends behind the [transport traits](README.md). Each is gated behind its own feature flag, so apps pull only what they ship. Kafka, gRPC, File and HTTP have pages of their own, listed [below](#the-backend-pages).
 
-The last column says whether the backend holds its source acknowledgement.
+The last column says whether the backend holds its source acknowledgement. File and HTTP hold it only when their `<key>.file.acknowledgements` or `<key>.http.acknowledgements` section is present, and HTTP answers at enqueue without one.
 
 | Backend | Feature flag | Native dep | Use case | Source ack |
 | --- | --- | --- | --- | --- |
 | Kafka | `transport-kafka` | see below | Production default, persistence, replay | Yes |
 | gRPC | `transport-grpc` | see below | Inter-service mesh, low latency | Yes |
 | Memory | `transport-memory` | - | Unit tests, same-process pipelines | No, none to hold |
-| File | `transport-file` | - | Debugging, audit trails, replay | No |
+| File | `transport-file` | - | Debugging, audit trails, replay | With an `acknowledgements` section |
 | Pipe | `transport-pipe` | - | Unix pipeline composition | No, none to hold |
-| HTTP | `transport-http` | - | Webhook delivery, REST ingest | No |
+| HTTP | `transport-http` | - | Webhook delivery, REST ingest | With an `acknowledgements` section |
 | Syslog | `transport-syslog` | - | Syslog send and receive | No, none to hold |
-| OTLP | `transport-otlp` | - | Logs to an OpenTelemetry collector | No, sends only |
+| OTLP | `transport-otlp` | - | Logs and metrics to an OpenTelemetry collector | No, sends only |
 
 - Kafka needs no native dep at runtime (static), and `librdkafka-dev` for a dev build.
 - gRPC needs no native dep at runtime (pure Rust, `tonic`), and `protoc` to build.
 - OTLP is pure Rust and needs no `protoc`.
 - Syslog sends to receivers over TCP, TLS, UDP and RELP, and listens over TCP, TLS and UDP ([syslog.md](syslog.md)).
-- OTLP sends log records to an OpenTelemetry collector and does nothing else ([otlp.md](otlp.md)).
+- OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector. It never receives ([otlp.md](otlp.md)).
 
 A source that holds its acknowledgement releases it only once its records are delivered. See [../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it).
 
@@ -116,3 +116,53 @@ Every backend reads `filters_in` and `filters_out` from its own config section a
 - [../feature-flags.md](../feature-flags.md) -- feature-to-dep table
 - [../integration.md](../integration.md) -- ServiceApp recipe
 - [../pipeline/dlq.md](../pipeline/dlq.md) -- DLQ sink backends
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Kafka
+
+Kafka moved to [backends-kafka.md](backends-kafka.md).
+
+### gRPC
+
+gRPC moved to [backends-grpc.md](backends-grpc.md).
+
+### File
+
+File moved to [backends-file.md](backends-file.md).
+
+### HTTP
+
+HTTP moved to [backends-http.md](backends-http.md).
+
+### Held responses
+
+Held responses moved to [backends-grpc-holds.md](backends-grpc-holds.md#held-responses).
+
+### Hold ladder
+
+The hold ladder moved to [backends-grpc-holds.md](backends-grpc-holds.md#hold-ladder).
+
+### Sending to Kafka
+
+Sending to Kafka moved to [backends-kafka-sending.md](backends-kafka-sending.md#sending-a-batch).
+
+### Broker outages
+
+Broker outages moved to [backends-kafka-outages.md](backends-kafka-outages.md#broker-outages).
+
+### Refused credentials
+
+Refused credentials moved to [backends-kafka-outages.md](backends-kafka-outages.md#refused-credentials).
+
+### `transport-grpc-vector-compat`
+
+The Vector-compat shim moved to [backends-grpc-vector-compat.md](backends-grpc-vector-compat.md).
+
+### Sending over gRPC
+
+Sending over gRPC moved to [backends-grpc.md](backends-grpc.md#sending-over-grpc).

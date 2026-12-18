@@ -13,7 +13,7 @@ A send goes to the sender when the breaker admits it, spills to the spool when t
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Tiered sink delivery
-    accDescr: A send is one send_batch the breaker admits. Delivered returns Ok. Refused by the breaker, backpressured or timed out spills to the spool. Fatal returns Err Sink, and a record the sender dead-letters returns Err DeadLetter. A spool write returns Ok when written, Ok with the record dropped under drop_newest, Err SpoolFull when full, or Err DiskUnavailable past the disk threshold.
+    accDescr: A send is one send_batch the breaker admits. Delivered returns Ok. Refused by the breaker, backpressured or timed out spills to the spool. Fatal returns Err Sink, and a record the sender dead-letters or rejects returns Err DeadLetter. A spool write returns Ok when written, Ok with the record dropped under drop_newest, Err SpoolFull when full, or Err DiskUnavailable past the disk threshold.
 
     hot{"Hot send<br/>result?"}
     delivered(["Ok, delivered"])
@@ -28,7 +28,7 @@ flowchart LR
     hot -->|delivered| delivered
     hot -->|not delivered| spool
     hot -->|Fatal| fatal
-    hot -->|FilteredDlq| dead
+    hot -->|FilteredDlq or Reject| dead
     spool -->|written| spooled
     spool -->|drop newest| shed
     spool -->|full| full
@@ -43,9 +43,11 @@ flowchart LR
     class fatal,dead,full,disk error
 ```
 
-*Figure 1. L4 Detail -- Tiered sink delivery. Green ends return `Ok`, orange ends `Err`, and the plain end `Ok` for a record it dropped.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- Tiered sink delivery. Green ends return `Ok`, orange ends `Err`, and the plain end `Ok` for a record it dropped.* Up: [L4 Detail -- Pipeline stages](README.md).
 
-The hot send is one `send_batch`, bounded by `send_timeout_ms`, made when the breaker admits it and, under `StrictFifo`, the spool is empty. `send` sends one record, `send_batch` a slice of them. Not delivered covers a breaker refusal, `Backpressured` and a timeout. Spills are batched into entries ([Batched spills](tiered-sink-spill.md#batched-spills)), compressed (zstd, LZ4 or snappy) and appended to the spill queue with one write each, and a background drain sends the spool on once the breaker admits.
+The hot send is one `send_batch`, bounded by `send_timeout_ms`, made when the breaker admits it and, under `StrictFifo`, the spool is empty. `send` sends one record, `send_batch` a slice of them. Not delivered covers a breaker refusal, `Backpressured`, `RetryAfter` and a timeout. Spills are batched into entries ([Batched spills](tiered-sink-spill.md#batched-spills)), compressed (zstd, LZ4 or snappy) and appended to the spill queue with one write each, and a background drain sends the spool on once the breaker admits.
+
+The figure leaves out two spool exits: `when_full: dlq` returns `Ok` once the DLQ confirms the record, and a spool write that fails returns `Err(Spool)`.
 
 A background disk poller watches the spool filesystem when `disk_aware` is configured ([Spool sizing and disk awareness](tiered-sink-spill.md#spool-sizing-and-disk-awareness)).
 
@@ -55,11 +57,13 @@ Each `send_batch` answer and what the sink does with it:
 | --- | --- | --- |
 | `Ok` | `Ok` to the caller | Success recorded, circuit closes |
 | `FilteredDlq` | `Err(DeadLetter)` to the caller, not spooled | Success recorded |
+| `Reject(e)` | `Err(DeadLetter)` to the caller, not spooled | Success recorded |
 | `Backpressured` | Spool to disk | Failure recorded, may open the circuit |
+| `RetryAfter(_)` | Spool to disk | Failure recorded, may open the circuit |
 | `Fatal(e)` | `Err(Sink)` to the caller, with `e` as the cause | - |
 | No answer within `send_timeout_ms` | Spool to disk | Failure recorded, may open the circuit |
 
-The errors are variants of `TieredSinkError`. A success resets the failure count. A `Backpressured` answer or a timeout is counted in `spool_circuit_trips_total` too. A `Fatal` answer is not spooled.
+The errors are variants of `TieredSinkError`. A success resets the failure count. A `Backpressured` answer, a `RetryAfter` or a timeout is counted in `spool_circuit_trips_total` too. A `Fatal` answer is not spooled.
 
 Before any of that, `send` asks the sender's `dead_letter_reason`, and a record it names comes back as `Err(TieredSinkError::DeadLetter)` without being sent or spooled. The caller holds that record, so it writes it to its DLQ, as it does for `Sink` and `SpoolFull`.
 
@@ -83,11 +87,11 @@ stateDiagram-v2
     HalfOpen --> Open: failure
 ```
 
-*Figure 2. L4 Detail -- Circuit breaker states. A label names what moves the breaker.* Up: [Pipeline](README.md).
+*Figure 2. L4 Detail -- Circuit breaker states.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 - Closed -- hot path active, failures counted.
 - Open -- hot path skipped, every message goes straight to spool.
-- Half-open -- one probe allowed, taken by whichever of a `send` or the drain asks first. Success -> Closed, failure -> Open. A probe that records neither, because its future was dropped or its outcome counts as neither, is lost once `reset_timeout` has passed since it went out, and the next caller probes again.
+- Half-open -- one probe allowed, taken by whichever of a `send` or the drain asks first. Success -> Closed, failure -> Open. A probe whose `send` future is dropped, or whose outcome counts as neither, is given back at once and the next caller probes again. A probe still unanswered once `reset_timeout` has passed since it went out is replaced the same way.
 
 Hooks into the global `HealthRegistry` (when `health` feature is on) so `/readyz` reports the sink as Degraded (HalfOpen) or Unhealthy (Open).
 
@@ -120,8 +124,8 @@ tiered_sink:
     initial_rate: 100
     max_rate: 10000
   ordering: interleaved
-  max_spool_items: 1000000
-  max_spool_bytes: 10737418240   # 10 GiB
+  max_spool_items: 1000000         # default: unset, no limit
+  max_spool_bytes: 10737418240     # 10 GiB. Default: unset, no limit
   when_full: block
   when_full_wait_ms: 1000          # how long a blocked send waits for room. 0 returns at once
   crc: true                        # the default. false writes the CRC as zeros
@@ -138,9 +142,9 @@ tiered_sink:
   spill_batch_max_records: 500     # most records one spilled entry holds
   spill_batch_max_bytes: 262144    # 256 KiB, encoded
   spill_batch_linger_ms: 0         # how long a spill waits for others to join it
-  disk_aware:
-    max_usage_percent: 0.8
-    poll_interval_secs: 5
+  disk_aware:                      # default: unset, no poller
+    max_usage_percent: 0.8         # 0.8 when the section is present
+    poll_interval_secs: 5          # 5 when the section is present
 ```
 
 A `circuit_reset_timeout_ms` below `send_timeout_ms` logs a WARN naming both when the sink starts. A half-open probe still sending is then lost before its send can time out, so a second probe can join it.
@@ -175,7 +179,7 @@ The methods and types a caller uses, with the longer notes after the table.
 | `is_disk_available()` | Disk-aware poller flag |
 | `is_drain_held()` | Whether the drain holds at an unreadable entry |
 | `inner() -> &S` | Borrow the wrapped backend |
-| `shutdown()` | Stop the background tasks after one last sync |
+| `shutdown()` | Stop the tasks, last sync only if the timed sync runs |
 | `TieredSinkError` | The error type of `new` and `send` |
 | `CircuitBreaker` / `CircuitState` | Exposed for tests and custom integrations |
 
@@ -187,13 +191,15 @@ The `_acked` variants are described in [Durable acknowledgements](tiered-sink-sp
 
 `with_dlq` sets the DLQ the drain writes records it cannot deliver to, and `when_full: dlq` the records a full spool cannot take. `with_memory_guard` reserves each spilled record's length before the drain reads it. `sync()` runs on tokio's blocking pool and releases the acked pieces it covers. `spool_state()` gives the records spilled, their bytes as stored, and the oldest's age at the drain's last pass (`None` when empty). It reads counters, never the disk.
 
-`TieredSinkError` has `SpoolLocked` (a live owner holds `spool_path`, with its pid where the lock file can be read) and `SpoolOpen` from `new`. From `send` it has `DeadLetter` (the sender named it or answered `FilteredDlq`), `Sink` (a `Fatal` answer, with its cause), `SpoolFull`, `DiskUnavailable`, `Spool` (the spool write failed) and `Codec` (compression failed, or from `new` a `compression` the spill does not take).
+`TieredSinkError` has `SpoolLocked` (a live owner holds `spool_path`, with its pid where the lock file can be read), `SpoolOpen` and `Codec` (a `compression` the spill does not take) from `new`. From `send` it has `DeadLetter` (the sender named it or answered `FilteredDlq` or `Reject`), `Sink` (a `Fatal` answer, with its cause), `SpoolFull`, `DiskUnavailable` and `Spool` (the spool write, its compression or a sync failed).
 
 `TieredSinkConfig`, `WhenFull`, `OrderingMode`, `DrainStrategy`, `DiskAwareConfig` and `CorruptionPolicy` carry the configuration, see [Configuration](#configuration).
 
-`shutdown()` stops the drain task, the disk poller and the timed sync after one last sync, and waits for all three to exit. It lets a drain in flight finish its send and commit, then returns. A drain send to a downstream that never answers is cut off at `send_timeout_ms`, so `shutdown()` waits at most that long. It does not drain the spill cache to the sink: records still spooled stay on disk and replay on the next open, so shutdown loses nothing `send` accepted.
+`shutdown()` stops the drain task, the disk poller and the timed sync, and waits for all three to exit. The timed sync runs one last sync as it stops, so with `sync_interval_ms: 0` there is none and the caller runs `sync().await` first.
 
-Drop cancels the same token, so both background tasks exit even if the consumer forgets to call `shutdown().await`, but drop cannot wait for them.
+A drain pass in flight finishes its send and commit before `shutdown()` returns. The send is cut off at `send_timeout_ms` and so is a dead-letter write after it, so a pass with both can take about twice that plus its commit. `shutdown()` doesn't drain the spill cache to the sink: records still spooled stay on disk and replay on the next open, so shutdown loses nothing `send` accepted.
+
+Drop cancels the same token, so all three background tasks exit even if the consumer forgets to call `shutdown().await`, but drop can't wait for them.
 
 ---
 
@@ -204,7 +210,7 @@ Drop cancels the same token, so both background tasks exit even if the consumer 
 - [tiered-sink-metrics.md](tiered-sink-metrics.md) -- the series this sink emits and what to alert on
 - [spool.md](spool.md) -- the standalone queue. This sink runs a separate one, with the same locks, quarantine, sync and full-disk handling
 - [dlq.md](dlq.md) -- where to send `SpoolFull` / `Fatal` errors
-- [batch-engine.md](batch-engine.md) -- the run loops this is a common sink for
+- [batch-engine-run-loops.md](batch-engine-run-loops.md) -- the run loops this is a common sink for
 - [../transport/README.md](../transport/README.md)
 - [../feature-flags.md](../feature-flags.md) -- `tiered-sink`
 - [../auto-wiring.md](../auto-wiring.md)

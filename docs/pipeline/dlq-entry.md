@@ -31,7 +31,7 @@ Each entry is one JSON object, a DFE event a loader can land in a DLQ table:
 
 ## Payload cap
 
-A dead letter is often in the DLQ because it was too large, and a cut payload is written as base64, a third larger again, so a Kafka backend would refuse it the same way. So every send cuts a payload over `max_payload_bytes` (default 512 KiB, `DEFAULT_MAX_PAYLOAD_BYTES`) to that length, on every backend, and the entry has `"truncated": true` and `"original_bytes"`, the length it had. Each cut counts in `dlq_payload_truncated_total`. Set `max_payload_bytes: null` to keep every payload whole, for a file DLQ that is replayed, say.
+A dead letter is often in the DLQ because it was too large, and a cut payload is written as base64, a third larger again, so a Kafka backend would refuse it the same way. So every send cuts a payload over `max_payload_bytes` (default 512 KiB, `DEFAULT_MAX_PAYLOAD_BYTES`) to that length less the header values copied with it, on every backend, and the entry has `"truncated": true` and `"original_bytes"`, the length it had. Each cut counts in `dlq_payload_truncated_total`. Set `max_payload_bytes: null` to keep every payload whole, for a file DLQ that is replayed, say.
 
 The copied header shares the cap with the payload, whole or cut. A payload that fits keeps all its bytes and the header values take what is left, so a header copy is dropped before a payload that fits is cut. 512 KiB base64'd is 699,052 bytes, under Kafka's and librdkafka's default `message.max.bytes`, and `_raw` never takes more than the base64 of its payload, so an entry's payload and header stay within that, its other fields aside.
 

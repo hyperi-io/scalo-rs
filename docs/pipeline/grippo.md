@@ -31,8 +31,17 @@ Each `grippo-<name>` feature turns on grippo's feature of that name, and the tab
 | `grippo-format-dissect` | `format-dissect` | the dissect parser |
 | `grippo-format-prometheus` | `format-prometheus` | the Prometheus text exposition parser |
 | `grippo-format-http` | `format-http` | the HTTP request and response parser |
+| `grippo-format-cef` | `format-cef` | the CEF parser |
+| `grippo-format-xml` | `format-xml` | the XML parser |
+| `grippo-format-leef` | `format-leef` | the LEEF parser |
+| `grippo-format-ndjson` | `format-ndjson` | the NDJSON parser |
+| `grippo-format-gelf` | `format-gelf` | the GELF parser, built on the NDJSON one |
+| `grippo-format-msgpack` | `format-msgpack` | the MessagePack parser |
+| `grippo-format-otlp` | `format-otlp` | the OTLP parser, built on the protobuf one |
 | `grippo-windows` | `windows` | a Windows command line split into arguments |
 | `grippo-decode-text` | `decode-text` | `grippo::decode` and `grippo::charset::Transcoder` |
+| `grippo-decode-gzip` | `decode-gzip` | a decoding hop that inflates gzip |
+| `grippo-decode-zlib` | `decode-zlib` | a decoding hop that inflates zlib |
 | `grippo-framing` | `framing` | `grippo::framing`, records split from a byte stream |
 | `grippo-tokio` | `tokio` | `grippo::framing::tokio`, a tokio-util codec |
 | `grippo-scrub` | `scrub` | `grippo::scrub::Scrubber`: secret, field and text masking |

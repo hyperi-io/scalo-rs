@@ -34,7 +34,7 @@ An error from `write_confirmed` does not say whether a retry can land the entrie
 
 Only a Kafka backend has a ceiling, its producer's `message.max.bytes` less 128 bytes of framing, measured against the entry as written, where a binary or truncated payload grows by a third as base64. A file or HTTP backend beside Kafka takes what Kafka rejects, so such a DLQ rejects nothing.
 
-`screen(entries)` runs `cap` and `refusal` over `(entry, tag)` pairs and splits them into `writable` and `refused`, each entry kept with its tag. Pass `writable` to `write_confirmed`, and settle or count each `Refused { entry, reason, tag }` your own way.
+`screen(entries)` runs `cap` and `refusal` over `(entry, tag)` pairs and splits them into `writable` and `refused`, each entry kept with its tag. Pass the entries from `writable` to `write_confirmed`, and settle or count each `Refused { entry, reason, tag }` your own way.
 
 ---
 
@@ -73,12 +73,13 @@ For at-least-once handling, `flush().await` before treating a dead letter as saf
 
 ## Shutdown
 
-The drain finishes its in-flight batch, drains the remaining queue, then exits. Triggered by either:
+The drain finishes its in-flight batch, drains the remaining queue, then exits. It starts when:
 
-- `CancellationToken::cancel()` passed to `spawn`, or
-- All `Dlq` handles dropped (channel closes naturally).
+- `Dlq::shutdown().await` cancels it and joins the drain task, or
+- the `CancellationToken` passed to `spawn` is cancelled, or
+- all `Dlq` handles are dropped (the channel closes).
 
-Then `Dlq::shutdown().await` joins the drain task. Idempotent -- safe to call from any clone.
+`shutdown()` is idempotent, so any clone can call it.
 
 Before it exits the drain waits for the Kafka backend's acks the way a `flush()` does: up to `kafka.send_timeout_ms`, plus up to 5 s when it has to purge. Dropping the producer afterwards discards whatever it still holds, so first the drain hands every entry only Kafka held that the broker refused or never acked to the backend after Kafka in `Cascade`, and counts what no backend took in `dropped()` and `dlq_dropped_total{reason="backends_failed"}`. `shutdown()` returns `Ok` either way, so a caller that needs the loss as an `Err` calls `flush()` before it.
 

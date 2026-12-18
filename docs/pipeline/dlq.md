@@ -24,7 +24,7 @@ After a refused write the file backend reopens its file on a later write, waitin
 
 A write lands whole: one that fails is cut back off the file. Opening a DLQ file whose last line has no newline, as a crash mid-write leaves it, cuts that line off first, logs it at warn with `cut_bytes` and counts it in `file_writer_cut_bytes_total{writer="dlq"}`. Rotation, size limits, `durable` and file modes are the file transport's, see [backends-file.md](../transport/backends-file.md#rotation).
 
-External rotation of the DLQ file (logrotate, say) is unsupported: the backend rotates it itself. If something renames the file and puts a new one at the path, the writes until the next reopen report lost and count in `dropped()`, although their entries are in the renamed file.
+External rotation of the DLQ file (logrotate, say) is unsupported: the backend rotates it itself. If something renames the file and puts a new one at the path, writes are refused until the next reopen and land in neither file, so they report lost and count in `dropped()`.
 
 Backends are concrete variants of a `DlqBackend` enum (static dispatch, no `Box<dyn>`, no `async-trait` macro). Adding a backend means extending the enum in scalo -- consumers never construct backend types directly.
 
@@ -38,10 +38,10 @@ The `mode` key picks how the backends share an entry.
 | --- | --- |
 | `Cascade` (default) | Try backends in order, stop on the first that takes it |
 | `FanOut` | Write every batch to every enabled backend |
-| `FileOnly` | File backend only -- no Kafka dependency |
-| `KafkaOnly` | Kafka backend only |
+| `FileOnly` | The file backend, no Kafka dependency |
+| `KafkaOnly` | The Kafka backend |
 
-`Cascade` tries Kafka, then File, then HTTP, and an entry the broker never acks goes on to the next. `FanOut` succeeds if at least one backend takes the whole batch.
+`Cascade` tries Kafka, then File, then HTTP, and an entry the broker never acks goes on to the next. `FanOut` succeeds if at least one backend takes the whole batch. `http.enabled: true` adds the HTTP backend in every mode, so `FileOnly` and `KafkaOnly` then pass an entry their one backend refuses on to HTTP, and Kafka is no longer the only backend.
 
 Cascade is the production default -- Kafka primary, file fallback. An entry falls through to the file when the producer will not queue it (a full producer queue, or an entry over its `message.max.bytes`), and when the producer queued it but the broker refused it or never acked it. So an unreachable broker loses no dead letters while the file backend takes them: they land in the file at the next `flush()` or shutdown, which purge what is unacked, or at the next write once librdkafka has failed the delivery (`message.timeout.ms`, 300 s unless set). See [The Kafka barrier](dlq-kafka.md#the-kafka-barrier). FanOut is for compliance setups that need every entry mirrored to two destinations.
 
@@ -50,13 +50,13 @@ In `Cascade` an entry Kafka does not hold, refused at the write or never acked b
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- DLQ cascade
-    accDescr: An entry Kafka queues and the broker acks is held by Kafka. An entry Kafka refuses, or the broker refuses, expires or has purged, goes to the next backend. If that backend takes it, it is held there, otherwise it is counted in dropped.
+    accDescr: An entry Kafka queues and the broker acks is held by Kafka. An entry Kafka refuses, or the broker refuses, expires or has purged, goes to the later backends. If one takes it, it is held there, otherwise it is lost.
 
     kafka{"Kafka queues it,<br/>broker acks?"}
     held_kafka(["Held by Kafka"])
-    next{"Next backend<br/>takes it?"}
+    next{"A later backend<br/>takes it?"}
     held_next(["Held"])
-    dropped(["Counted in<br/>dropped()"])
+    dropped(["Lost"])
 
     kafka -->|yes| held_kafka
     kafka -->|no| next
@@ -72,7 +72,7 @@ flowchart LR
     class dropped error
 ```
 
-*Figure 1. L4 Detail -- DLQ cascade. Green ends are held, the orange end is the loss.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- DLQ cascade. `send` and `flush` count a loss in `dropped()`, and `write_confirmed` returns it to its caller.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 Each entry that falls through and lands counts once in `dlq_cascade_fallthrough_total{from, to, reason}`: `from` is the backend that gave it up, `to` the one that took it, and `reason` is `write_refused` (the backend refused the write itself), `delivery_failed` (the broker refused it) or `ack_timeout` (no ack came in time, so it expired or was purged). A rising `reason="ack_timeout"` with `to="file"` is a broker outage the file backend is covering.
 
@@ -104,7 +104,7 @@ dlq:
     compress_rotated: {codec: gzip}  # none, gzip or zstd for all but the six newest rotated files
     max_bytes: null              # rotate before a batch that would pass this many bytes
     max_files: null              # rotated files kept; null: no count limit
-    naming: stamped              # stamped | numbered: dlq.ndjson.1 newest, with compress_rotated none
+    naming: stamped              # stamped | numbered: dlq.ndjson.1 newest, with `compress_rotated: {codec: none}`
     durable: false               # sync each batch and the folder after a rotation
     file_mode: null              # files created, before the umask; null: 0666. Unix only
     dir_mode: null               # folders created, before the umask; null: 0777. Unix only
@@ -117,6 +117,8 @@ dlq:
   http:                          # dlq-http feature
     enabled: false
     endpoint: https://dlq.example/ingest
+    timeout_secs: 30             # request timeout
+    tls: {}                      # client TLS for an https endpoint, see ../api/tls.md
 ```
 
 ---
@@ -155,7 +157,7 @@ The methods and types of `Dlq`, with the longer notes after the table.
 
 `flush().await` waits until every entry queued before this call is written, and acked where the backend is Kafka. It returns `Err(File)` if any batch written since the previous flush was refused by every backend, `Err(Kafka)` if Kafka lost entries only it held, and `Err(Refused)` if Kafka is the only backend and refused each of those for its size (see [Queue-admission semantics](dlq-delivery.md#queue-admission-semantics)).
 
-`write_confirmed(entries).await` writes these entries as a batch of their own and answers whether a backend holds them, to this caller alone. `Err(Refused(refused))` names the entries no backend will ever hold (see [Queue-admission semantics](dlq-delivery.md#queue-admission-semantics)).
+`write_confirmed(entries).await` writes these entries as a batch of their own and answers whether a backend holds them, to this caller alone. `Err(Refused(refused))` names the entries no backend will ever hold (see [Confirmed writes](dlq-delivery.md#confirmed-writes)).
 
 `cap(entry)` gives the entry as the DLQ writes it: payload and copied header held within `max_payload_bytes`. Every send applies it, so call it only before `refusal`. `refusal(&entry)` says why no backend can ever hold this entry, or `None`: the permanent refusal a held source releases `Dropped` (needs `transport`). It judges the entry it is given, so pass it through `cap` first. `screen(entries)` runs `cap` then `refusal` over `(entry, tag)` pairs, split into `Screened { writable, refused }` with each tag kept (needs `transport`).
 

@@ -6,7 +6,7 @@ The async loops that drive a [batch engine](batch-engine.md) from a `TransportRe
 
 ## Run loops
 
-Four async methods drive the engine from a `TransportReceiver`, one `WorkBatch` at a time: `recv`, route inline DLQ entries, `process`, the sink, then the commit. They need the `transport` feature.
+Four async methods drive the engine from a `TransportReceiver`, one `WorkBatch` at a time: `recv`, route inline DLQ entries, `process`, the sink, then the commit. They need the `transport` feature, and `run_governed` also needs `governor`.
 
 | Method | `process` receives | The sink gets | Use |
 | --- | --- | --- | --- |
@@ -54,7 +54,7 @@ engine
 
 Each sink call, the block's dead letters and any piece the sink takes itself are pieces of the block, and the source is released once, with their merged status. `acknowledgements.enabled: false` releases at receipt. Pieces, hold deadlines, `with_dlq`, the `pipeline_delivery_guarantee` metric and the hand-rolled `SourceAck`: [acknowledgements.md](acknowledgements.md).
 
-An app whose sink writes to a scalo transport passes it with `.sender(&sender)`. That is what takes a record the transport would dead-letter -- over its size ceiling, or matched by an outbound `dlq` filter -- out of the block, so it reaches the DLQ instead of being dropped by `send_batch` while its block releases `Delivered`. A sink that is not a transport declares what its `Ok` proves with `.sink_confirms(..)` instead. A pipeline with neither logs one WARN at start and reports `best_effort` / `sink_cannot_confirm`.
+An app whose sink writes to a scalo transport passes it with `.sender(&sender)`. That is what takes a record the transport would dead-letter -- over its size ceiling, or matched by an outbound `dlq` filter -- out of the block, so it reaches the DLQ. Without it `send_batch` answers `FilteredDlq` for the block and the record reaches no DLQ ([acknowledgements-dlq.md](acknowledgements-dlq.md#a-block-answered-filtereddlq)). A sink that is not a transport declares what its `Ok` proves with `.sink_confirms(..)` instead. A pipeline with neither logs one WARN at start and reports `best_effort` / `sink_cannot_confirm`.
 
 An app that runs several pipelines names each with `.listener(name)`, so each publishes its `pipeline_delivery_guarantee` with a `listener` label instead of all of them writing one unlabelled series.
 

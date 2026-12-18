@@ -84,7 +84,7 @@ At start the loop sets `pipeline_delivery_guarantee{guarantee, reason}` to 1:
 | `source_cannot_ack` | `best_effort` | Pipe, memory or syslog source, or file with no section |
 | `unarmed` | `best_effort` | Push source, acks on, loop does not arm it |
 
-A remote confirmation is `SinkConfirmation::Remote`: Kafka, gRPC. `sink_cannot_confirm` includes a pipeline with neither `.sender(&sender)` nor `.sink_confirms(..)`, and `.sink_confirms(..)` declares a custom sink that does confirm. For `unarmed` the source answers at enqueue because its loop does not arm it.
+A remote confirmation is `SinkConfirmation::Remote`: Kafka, gRPC, OTLP, and a `RoutedSender` whose routes all confirm remotely. `sink_cannot_confirm` includes a pipeline with neither `.sender(&sender)` nor `.sink_confirms(..)`, and `.sink_confirms(..)` declares a custom sink that does confirm. For `unarmed` the source answers at enqueue because its loop does not arm it.
 
 A write to a sink that cannot confirm still counts as delivered: the metric reports the weaker guarantee rather than refusing to run. The other run loops set only the `unarmed` row.
 
@@ -119,7 +119,7 @@ An app's own listener, such as an HTTP endpoint that must answer only once its r
 - `ticket.piece()` for each destination send
 - `ticket.outcome().await` for the answer
 
-A `TieredSink` takes a piece with `send_acked(&record, piece)` or `send_batch_acked(&records, piece)`, and reports it once the records are safe: `Delivered` at once on the hot path, and for a spill once a sync covers its entry on disk or the drain delivers it. A full spool or disk, a failed sync and a quarantine report `Errored`, so the source holds and delivers again. One piece covers a batch however many entries it spills into. The full table is in [Durable acknowledgements](tiered-sink-spill.md#durable-acknowledgements).
+A `TieredSink` takes a piece with `send_acked(&record, piece)` or `send_batch_acked(&records, piece)`, and reports it once the records are safe: `Delivered` at once on the hot path, and for a spill once a sync covers its entry on disk or the drain delivers it. A full spool under `when_full: block`, a full disk, a failed sync and a quarantine report `Errored`, so the source holds and delivers again. `when_full: drop_newest` reports `Dropped` and `dlq` reports `Rejected`. One piece covers a batch however many entries it spills into. The full table is in [Durable acknowledgements](tiered-sink-spill.md#durable-acknowledgements).
 
 ```rust
 let ack = SourceAck::new(&receiver, batch.commit_tokens);
@@ -127,15 +127,15 @@ tiered.send_batch_acked(&batch.records, ack.piece()).await?;
 ack.release().await?; // commits once the spill is synced
 ```
 
-The release waits up to `sync_interval_ms` (500 ms) plus the flush. Declare the sink with `.sink_confirms(tiered.confirms_delivery())`, which reports `at_least_once_local`. An `Err` reports `Errored`, a `DeadLetter` included, so screen with `inner().dead_letter_reason` first.
+The release waits up to `sync_interval_ms` (500 ms) plus the flush. Declare the sink with `.sink_confirms(tiered.confirms_delivery())`, which reports `at_least_once_local` when the source holds its acknowledgement and the wrapped sender confirms delivery, and `best_effort` when it doesn't. An `Err` reports `Errored`, a `DeadLetter` included, so screen with `inner().dead_letter_reason` first.
 
 ---
 
 ## Related
 
 - [acknowledgements-dlq.md](acknowledgements-dlq.md) -- dead letters and a block answered `FilteredDlq`
-- [batch-engine.md](batch-engine.md) -- the run loops
-- [dlq.md](dlq.md) -- the DLQ and its `flush` barrier
+- [batch-engine-run-loops.md](batch-engine-run-loops.md) -- the run loops
+- [dlq-delivery.md](dlq-delivery.md) -- the DLQ's `flush` barrier and confirmed writes
 - [../transport/README.md](../transport/README.md) -- `release` and the receive traits
 - [`../../src/worker/engine/pipeline.rs`](../../src/worker/engine/pipeline.rs)
 - [`../../src/transport/ack.rs`](../../src/transport/ack.rs)

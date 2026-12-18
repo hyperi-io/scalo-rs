@@ -19,32 +19,32 @@ Both modes take a `&[Record]` slice, chunk it at `max_chunk_size` (default 10 00
 
 ## Pipeline phases (mid-tier)
 
-`process_mid_tier` filters, parses and interns each record in turn, then runs the transform across the rayon pool.
+`process_mid_tier` filters, parses and extracts the known fields of each record in turn, then runs the transform across the rayon pool.
 
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Batch engine stages
-    accDescr: For each chunk of records the engine runs the pre-route filters when any are listed, parses each payload by its format, JSON with sonic_rs or MsgPack with rmpv under worker-msgpack, interns the known fields, then runs the transform in parallel. The parse-error policy can skip a record or stop the batch.
+    accDescr: For each chunk of records the engine runs the pre-route filters when any are listed, parses each payload by its format, JSON with sonic_rs or MsgPack with rmpv under worker-msgpack, extracts the known fields, then runs the transform in parallel. The parse-error policy defaults to sending the record to the DLQ, and can skip it or stop the batch.
 
     prefilter["Pre-route<br/>filter"]
-    parse["Parse<br/>JSON or MsgPack"]
-    intern["Intern known<br/>fields"]
+    parse["Parse JSON<br/>or MsgPack"]
+    extract["Extract known<br/>fields"]
     transform["Parallel<br/>transform"]
     results(["Results"])
 
     prefilter --> parse
-    parse --> intern
-    intern --> transform
+    parse --> extract
+    extract --> transform
     transform --> results
 
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Batch engine stages. The pre-route filter runs only when `pre_route_filters` lists one.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- Batch engine stages. The pre-route filter runs only when `pre_route_filters` lists one.* Up: [L4 Detail -- Pipeline stages](README.md).
 
-Each pre-route filter reads the field it names, and the first filter that matches decides. `routing_field` does not gate them. Filter-rejected messages are removed from the output. DLQ-routed and parse-error messages become `Err` entries, and `parse_error_action: dlq | skip | fail_batch` sets the action.
+Each pre-route filter reads the field it names, and the first filter that matches decides. `routing_field` does not gate them. Filter-rejected messages are removed from the output. DLQ-routed and parse-error messages become `Err` entries, and `parse_error_action: dlq | skip | fail_batch` sets the action. `skip` leaves a parse error out of the results.
 
-`process_raw` skips the parse and intern phases -- pre-route runs on raw bytes only.
+`process_raw` skips the parse and extract phases -- pre-route runs on raw bytes only.
 
 ---
 
@@ -52,7 +52,7 @@ Each pre-route filter reads the field it names, and the first filter that matche
 
 `FieldInterner` deduplicates field-name strings via `DashMap<Arc<str>, ()>`. Pre-populated at construction with the configured `known_fields` (`_table`, `_timestamp`, `_source`, `host`, `source_type`, `event_type` by default). An interned name costs an `Arc::clone`, and a first occurrence an `Arc::from` plus an insert.
 
-Once a field is interned, every subsequent batch reuses the same `Arc<str>` -- the slow path runs at most once per unique field per process. `ParsedMessage::field()` checks the extracted map first (interned fast path) before walking the full JSON tree.
+Once a field is interned, every subsequent batch reuses the same `Arc<str>` -- the slow path runs at most once per unique field per interner. `ParsedMessage::field()` checks the extracted map first (interned fast path) before walking the full JSON tree.
 
 See [`../../src/worker/engine/intern.rs`](../../src/worker/engine/intern.rs).
 
@@ -62,13 +62,13 @@ See [`../../src/worker/engine/intern.rs`](../../src/worker/engine/intern.rs).
 
 `ServiceRuntime` builds the engine when the `worker-batch` feature is on, with `BatchEngine::with_pool` over the runtime's `AdaptiveWorkerPool` so no second rayon pool is created, and hands it over as `runtime.batch_engine` (`Option<Arc<BatchEngine>>`).
 
-`auto_wire(&MetricsManager, Option<&Arc<MemoryGuard>>)` registers metrics and attaches the memory guard. Apps that want a standalone engine outside the runtime use `BatchEngine::new` or `BatchEngine::from_cascade("batch_processing")`.
+`auto_wire(&MetricsManager, Option<&Arc<MemoryGuard>>)` registers metrics and attaches the memory guard, which is an argument only with the `memory` feature. Apps that want a standalone engine outside the runtime use `BatchEngine::new` or `BatchEngine::from_cascade("batch_processing")`.
 
 ---
 
 ## Configuration
 
-Loaded from the `batch_processing` cascade key. An absent section takes the defaults below, and a section that does not parse fails the load with `ConfigError::ExtractError`:
+Loaded from the `batch_processing` cascade key. An absent section takes the defaults, and a section that does not parse fails the load with `ConfigError::ExtractError`. `routing_field` is unset and `pre_route_filters` empty by default, and `format` is parsed but never read, because each record's own format decides how it parses:
 
 ```yaml
 batch_processing:
@@ -147,7 +147,7 @@ run_workbatch_streaming(receiver, shutdown, process, sink, commit, sub_block_byt
 
 `BlockPieces::refusals()` gives an owned `Refusals` handle a `run_with_pieces` sink hands records back through when the downstream refuses them for good. The loop writes them to the DLQ ([acknowledgements.md](acknowledgements.md#pieces-and-release)).
 
-`set_byte_budget(budget)` wires the governor's byte budget, which `ServiceRuntime` does when self-regulation is on. `auto_wire(metrics, memory_guard)` is called by `ServiceRuntime`, and apps never call it directly. `stats()` gives atomic counters (received, processed, errors, filtered, dlq, bytes).
+`set_byte_budget(budget)` wires the governor's byte budget, which `ServiceRuntime` does when self-regulation is on. `auto_wire(metrics, memory_guard)` is called by `ServiceRuntime`, and apps never call it directly. `stats()` gives atomic counters (received, processed, errors, dlq, filtered, bytes_received, bytes_written and batches_flushed).
 
 `process` takes the block and a `&BatchScope<'_>`, the per-batch context the driver lends for that call. It holds nothing yet, so `|batch, _scope|` is the usual form.
 

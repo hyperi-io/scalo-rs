@@ -8,7 +8,8 @@ How a [spool](spool.md) survives a kill, a power loss, a damaged file and a full
 
 - A successful `push().await` has written the record with one write, so it survives the process being killed (`tests/spool_crash.rs` kills a writer with SIGKILL and reads every acknowledged record back). The receiver reads only records the sender has finished writing.
 - A write that fails part way, on a full disk or an I/O error, is cut back to the last whole record before the error returns. A record a kill left torn at the end of the newest segment is cut off when the spool next opens, and a segment a kill left closed by its end marker is followed by a new one, so no record is ever written behind a torn one or a marker.
-- The timed sync runs every `sync_interval_ms` (500 ms, 0 turns it off): it flushes the open segment, the directory when a segment was created since the last sync, and saves the read position. A sync with nothing written since the last flushes nothing, which spares a laptop's battery and an SSD's writes. A power loss or a node crash loses at most about one interval of pushed records. A process kill loses none. `sync().await` does the same at once, and `sync_on_push: true` on every push, at the cost of one disk sync each. `close().await` runs a last sync.
+- The timed sync runs every `sync_interval_ms` (500 ms, 0 turns it off): it flushes the open segment, the directory when a segment was created since the last sync, and saves the read position. A sync with nothing written since the last flushes nothing, which spares a laptop's battery and an SSD's writes. `sync().await` syncs at once, and `sync_on_push: true` on every push, at the cost of one disk sync each. `close().await` runs a last sync whatever `sync_interval_ms` is.
+- While syncs run and succeed, a power loss or a node crash loses at most about one interval of pushed records. With `sync_interval_ms: 0` nothing syncs unless the caller does, and after a failed sync (next bullet) the loss can reach back past that interval. A process kill loses none.
 - A flush that fails is not tried again on the same data: Linux can report a second `fsync` clean after the first lost the pages. The sync reports the failure, every later sync reports it again until something is written, and the next write starts a new segment.
 
 ---
@@ -53,7 +54,7 @@ Permission, full-disk, read-only and quota errors are returned under either poli
 
 ## Full disk, disk use and memory
 
-A push the disk has no room for (`StorageFull`, a quota, or a file size limit) is cut back, writes nothing, and returns `Err(SpoolError::DiskFull)`. The caller backs off as it does at `max_size_bytes`. Pushes are then refused without touching the disk until a retry is due, the wait doubling from 100 ms to 5 s, or until a pop deletes a consumed segment. The first push that fits ends the wait. While the disk is full the `spool_disk` health component is Degraded. `spool_disk_full_refused_bytes_total` counts the refused bytes, and `spool_disk_full_wait_milliseconds_total` the time spent waiting.
+A push the disk has no room for (`StorageFull`, a quota, or a file size limit) is cut back, writes nothing, and returns `Err(SpoolError::DiskFull)`. The caller backs off as it does at `max_size_bytes`. Pushes are then refused without touching the disk until a retry is due, the wait doubling from 100 ms to 5 s, or until a pop deletes a consumed segment. The first push that fits ends the wait. While the disk is full a spool's `spool_disk` health component is Degraded, and a tiered sink's `tiered_sink_drain` is. `spool_disk_full_refused_bytes_total` counts the refused bytes, and `spool_disk_full_wait_milliseconds_total` the time spent waiting.
 
 Room comes back a whole segment at a time, when a pop commits the last record in a segment and its file goes. A caller that waits for room should wait longer than its reader takes to consume one segment, `segment_bytes` at the reader's rate, or it gives up while the next deletion is still coming. The tiered sink's `when_full_wait_ms` is that wait ([tiered-sink-spill.md](tiered-sink-spill.md#when-the-spool-is-full)).
 
@@ -75,7 +76,7 @@ A push copies nothing: the record goes to the disk from the caller's bytes, or f
 
 ## Metrics
 
-With the `metrics` feature, a spool reports `spool_queue_depth`, and with `store="spool"` the series the tiered sink's spill reports under `store="tiered_sink"`: `spool_bytes_in_total`, `spool_bytes_written_total`, `spool_codec_microseconds_total`, `spool_disk_bytes`, `spool_disk_full_refused_bytes_total`, `spool_disk_full_wait_milliseconds_total`, `spool_sync_seconds`, `spool_memory_reserved_bytes`, `spool_position_save_failures_total`, `spool_segment_delete_failures_total`, `spool_torn_entries_cut_total`, `spool_damaged_entries_total` and `spool_quarantined_total`. [tiered-sink-metrics.md](tiered-sink-metrics.md) describes each.
+With the `metrics` feature, a spool reports `spool_queue_depth` and `spool_quarantined_total{trigger}`, and with `store="spool"` the series the tiered sink's spill reports under `store="tiered_sink"`: `spool_bytes_in_total`, `spool_bytes_written_total`, `spool_codec_microseconds_total`, `spool_disk_bytes`, `spool_disk_full_refused_bytes_total`, `spool_disk_full_wait_milliseconds_total`, `spool_sync_seconds`, `spool_memory_reserved_bytes`, `spool_position_save_failures_total`, `spool_segment_delete_failures_total`, `spool_torn_entries_cut_total` and `spool_damaged_entries_total`. [tiered-sink-metrics.md](tiered-sink-metrics.md) describes each.
 
 ---
 

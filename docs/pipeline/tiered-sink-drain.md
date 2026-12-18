@@ -28,19 +28,19 @@ Each drain send is bounded by `send_timeout_ms`, the limit the hot path uses. A 
 
 Each pass takes whole entries up to `drain_batch_max_records` (500) records and `drain_batch_max_bytes` (4 MiB, counted as stored after compression and framing), no more than a second's worth at the strategy's current rate, and sends their records in one `send_batch` under one `send_timeout_ms`. It counts an entry's records from its prefix before decoding it, and always takes the first entry whole. Records the sender names in `dead_letter_reason` are taken out first.
 
-Every entry is committed only when the sink answers `Ok` and the DLQ holds the dead letters. `Backpressured`, a timeout, or `Fatal(Config)`/`Fatal(Closed)` rolls the whole batch back, so a retry can deliver part of it twice, never lose it. Any other `Fatal`, and a `FilteredDlq`, names no record, so the batch is kept and its records are sent one at a time, which dead-letters only the record the sink rejects.
+Every entry is committed only when the sink answers `Ok` and the DLQ holds the dead letters. `Backpressured`, `RetryAfter`, a timeout, or `Fatal(Config)`/`Fatal(Closed)` rolls the whole batch back, so a retry can deliver part of it twice, never lose it. Any other `Fatal`, a `Reject` and a `FilteredDlq` name no record, so the batch is kept and its records are sent one at a time, which dead-letters only the record the sink rejects.
 
 A cursor in memory walks each entry's records and commits the entry after its last, so a kill part way replays the entry whole. An entry that fails its CRC, or decodes to a length other than its prefix names, is dropped, counted in `spool_damaged_entries_total` with one warn, and the rest of its batch is sent. One in a codec this build lacks, or that does not decompress or decode, holds the drain ([Changing the codec](#changing-the-codec)).
 
 A pass reads on tokio's blocking pool and commits there too, since a commit can delete a segment file and save the read position. No lock is held across the send. With `with_memory_guard(guard)`, each entry's decoded length is reserved before it is read and released when the pass commits or returns its records.
 
-A refused reservation ends the pass's read early, after its first record and never before it, so a pressed process drains in smaller batches and still drains. A record whose 4-byte header fails its parity check leaves nothing after it to find, so the spill is quarantined and a fresh one opened. A spool that counts records its drain does not find for 50 passes in a row sets `tiered_sink_drain_stalled` and degrades readiness.
+A refused reservation ends the pass's read early, after its first entry and never before it, so a pressed process drains in smaller batches and still drains. A record whose 4-byte header fails its parity check leaves nothing after it to find, so the spill is quarantined and a fresh one opened. A spool that counts records its drain does not find for 50 passes in a row sets `tiered_sink_drain_stalled` and degrades readiness.
 
 ---
 
 ## Dead letters in the drain
 
-The drain has no caller to hand a record back to. A spooled record the sender names, answers `FilteredDlq` for, or refuses with `Fatal` when sent on its own goes to the DLQ set with `TieredSink::with_dlq(Arc<Dlq>)`, with the cause as its reason, and its spool entry is committed only once the DLQ confirms it. A DLQ that does not confirm within `send_timeout_ms` leaves the batch spooled for the next pass.
+The drain has no caller to hand a record back to. A spooled record the sender names, answers `FilteredDlq` for, or refuses with `Fatal` or `Reject` when sent on its own goes to the DLQ set with `TieredSink::with_dlq(Arc<Dlq>)`, with the cause as its reason, and its spool entry is committed only once the DLQ confirms it. A DLQ that does not confirm within `send_timeout_ms` leaves the batch spooled for the next pass.
 
 A dead letter a Kafka-only DLQ's broker refuses for its size (`DlqError::Refused`) is dropped and counted as `dropped`, and the rest of the batch is committed, while `when_full: dlq` blocks on such a record instead. With no DLQ such a record is dropped, logged at ERROR and counted in `tiered_sink_dead_letters_total{outcome="dropped"}`.
 
