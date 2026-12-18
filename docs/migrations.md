@@ -293,7 +293,7 @@ Without `--config`, a file named only by `{PREFIX}_CONFIG` reached an app's sect
 
 ### A Kafka-only DLQ answers a broker size refusal as `DlqError::Refused` (API CHANGE)
 
-A topic `max.message.bytes` below the producer's failed `write_confirmed` as `Kafka`, so the pipeline held its block for good. It now answers `Refused(RefusedEntries)`, and the pipeline drops and counts the entries it names. See [dlq.md](pipeline/dlq.md#the-kafka-barrier).
+A topic `max.message.bytes` below the producer's failed `write_confirmed` as `Kafka`, so the pipeline held its block for good. It now answers `Refused(RefusedEntries)`, and the pipeline drops and counts the entries it names. See [dlq-kafka.md](pipeline/dlq-kafka.md#the-kafka-barrier).
 
 **Consumer adjustment** -- an exhaustive `match` on `DlqError` adds `Refused`, and a `write_confirmed` caller releases the entries `refused.contains` names.
 
@@ -345,7 +345,7 @@ The cap was read by nothing, so a Kafka receive took whatever `recv(max)` or `ba
 
 ### A pipeline sink hands refused records back to the DLQ (additive)
 
-`BlockPieces::refusals()` gives a `run_with_pieces` sink an owned `Refusals` handle. A record the downstream refuses for good goes back through `refusals.dead_letter(&record, reason)`, and the loop writes it to the DLQ before the source is released. `BatchEngine::set_dlq` and `set_filter_dlq_policy` set the DLQ and the policy on an engine already behind an `Arc`, as `ServiceRuntime` hands it out. See [acknowledgements.md](pipeline/acknowledgements.md#dead-letters).
+`BlockPieces::refusals()` gives a `run_with_pieces` sink an owned `Refusals` handle. A record the downstream refuses for good goes back through `refusals.dead_letter(&record, reason)`, and the loop writes it to the DLQ before the source is released. `BatchEngine::set_dlq` and `set_filter_dlq_policy` set the DLQ and the policy on an engine already behind an `Arc`, as `ServiceRuntime` hands it out. See [acknowledgements-dlq.md](pipeline/acknowledgements-dlq.md#dead-letters).
 
 **Consumer adjustment** -- a sink that dropped and counted refused records hands them back instead. An app on `ServiceRuntime` that wants the DLQ calls `set_dlq` before its first run.
 
@@ -375,7 +375,7 @@ A bad CA, client certificate or SASL password no longer turns a Kafka send into 
 
 ### A dead-lettered record is never counted as sent (API CHANGE)
 
-`send_batch` on the trait's default, Kafka and gRPC answers `FilteredDlq`, not `Ok`, when it dead-lettered a record and sent the rest. For gRPC that covers a record left out of a block for size and an outbound `dlq` filter match. The answer names no record. See [acknowledgements.md](pipeline/acknowledgements.md#a-block-answered-filtereddlq).
+`send_batch` on the trait's default, Kafka and gRPC answers `FilteredDlq`, not `Ok`, when it dead-lettered a record and sent the rest. For gRPC that covers a record left out of a block for size and an outbound `dlq` filter match. The answer names no record. See [acknowledgements-dlq.md](pipeline/acknowledgements-dlq.md#a-block-answered-filtereddlq).
 
 `SinkStack::send_batch` and `send_workbatch` return a `SinkOutcome`: the `SendResult` for the records sent, and `dead_letters`, the records the sender names in `dead_letter_reason` or refuses when sent. A `FilteredDlq` answer is no longer `Ok`, so the stack resends that batch one record at a time to find the record.
 
@@ -419,7 +419,7 @@ Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ'
 
 ### A DLQ entry is written as a DFE event (BEHAVIOUR CHANGE)
 
-A `DlqEntry` no longer writes base64 under `payload`. A whole JSON object, at most 63 levels deep, goes under `_json` with its header fields beside it. Anything else goes under `_raw`, as text or as base64 with `_raw_encoding`. See [dlq.md](pipeline/dlq.md#entry-format).
+A `DlqEntry` no longer writes base64 under `payload`. A whole JSON object, at most 63 levels deep, goes under `_json` with its header fields beside it. Anything else goes under `_raw`, as text or as base64 with `_raw_encoding`. See [dlq-entry.md](pipeline/dlq-entry.md#entry-format).
 
 **Consumer adjustment** -- `DlqEntry` gained a private field, so a struct literal outside scalo no longer compiles: use `DlqEntry::new` and the builders. A reader of DLQ files or topics reads `_json` or `_raw` in place of `payload`. An object comes back trimmed, its line breaks as spaces.
 
@@ -791,7 +791,7 @@ The scalo-service chart wrote the config file and each file set into its ConfigM
 
 The `TieredSink` drainer's send of a spooled record had no time limit, and is now bounded by `send_timeout_ms`, the hot path's limit (default 1000 ms). A downstream slower than that used to finish its drain. Now the send is cut off and counts as a circuit failure, and the record stays uncommitted at the head of the spool for the next pass.
 
-A downstream slower than the limit on every send never drains the spool, and each retry can duplicate a record it did take. See [pipeline/tiered-sink.md](pipeline/tiered-sink.md#drain-strategies).
+A downstream slower than the limit on every send never drains the spool, and each retry can duplicate a record it did take. See [pipeline/tiered-sink-drain.md](pipeline/tiered-sink-drain.md#drain-strategies).
 
 **Consumer adjustment** -- set `send_timeout_ms` above the downstream's real latency for one record, its worst case included.
 
@@ -1009,7 +1009,7 @@ A `KafkaTransport` armed through `AckControl::arm` commits each partition only u
 
 `Dlq::refusal(&entry)` names an entry no backend can ever hold: over a Kafka-only DLQ's `message.max.bytes` once base64-encoded. The pipeline drops such an entry, counts it in `pipeline_dead_letters_dropped_total{reason="too_large"}` and releases its piece `Dropped`. Any other failed DLQ write it retries with backoff while the block stays held, where it used to release the block `Errored`. A Kafka partition an `Errored` release pins is counted in the new `transport_ack_withheld` gauge.
 
-**Consumer adjustment** -- a hand-rolled loop that writes dead letters with `write_confirmed` screens each entry with `refusal` first and releases the refused ones `Dropped`, then retries the write on any error but `DlqError::Closed` rather than releasing `Errored`. See [pipeline/dlq.md](pipeline/dlq.md#queue-admission-semantics).
+**Consumer adjustment** -- a hand-rolled loop that writes dead letters with `write_confirmed` screens each entry with `refusal` first and releases the refused ones `Dropped`, then retries the write on any error but `DlqError::Closed` rather than releasing `Errored`. See [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md#queue-admission-semantics).
 
 ### Kafka producers default to zstd at level 3 (BEHAVIOUR CHANGE)
 
@@ -1039,7 +1039,7 @@ The producer profile constants `PRODUCER_HIGH_THROUGHPUT`, `PRODUCER_EXACTLY_ONC
 
 ### `kafka.send_timeout_ms` is the Kafka ack wait (BEHAVIOUR CHANGE)
 
-The key was parsed and used nowhere. It is now how long a `flush()` or the shutdown waits for the broker's acks, replacing the fixed 30 s v2.12.10 shipped. The default stays 5000, so the default wait is 5 s. `0` skips the ack wait, but the purge after it still waits up to 5 s for the purged entries' delivery reports. See [pipeline/dlq.md](pipeline/dlq.md#the-kafka-barrier).
+The key was parsed and used nowhere. It is now how long a `flush()` or the shutdown waits for the broker's acks, replacing the fixed 30 s v2.12.10 shipped. The default stays 5000, so the default wait is 5 s. `0` skips the ack wait, but the purge after it still waits up to 5 s for the purged entries' delivery reports. See [pipeline/dlq-kafka.md](pipeline/dlq-kafka.md#the-kafka-barrier).
 
 **Consumer adjustment** -- a flush over the Kafka backend now takes up to `send_timeout_ms` plus 5 s while the broker is slow or down, 10 s at the default. A consumer that exposes `KafkaDlqConfig` to its operators can set `send_timeout_ms: 30000` to keep the 30 s wait. One that builds it from `KafkaDlqConfig::default()` gets 5 s until it exposes the field.
 
@@ -1051,7 +1051,7 @@ In v2.12.10 a Kafka loss found by `flush()` came back as `Err(DlqError::File("ba
 
 ### `Dlq` shutdown waits for Kafka acks and counts what was lost (BEHAVIOUR CHANGE)
 
-Dropping the Kafka producer discards what it still holds, queued or in flight. The drain used to exit without waiting, so every shutdown threw away the entries the broker had not acked yet, and counted none of them. It now waits for the acks the way a `flush()` does before it exits. Entries only Kafka held that the broker refused or never acked go to the next backend in `Cascade` with a backend after Kafka, and are counted in `dropped()` and `dlq_dropped_total{reason="backends_failed"}` otherwise. See [pipeline/dlq.md](pipeline/dlq.md#shutdown).
+Dropping the Kafka producer discards what it still holds, queued or in flight. The drain used to exit without waiting, so every shutdown threw away the entries the broker had not acked yet, and counted none of them. It now waits for the acks the way a `flush()` does before it exits. Entries only Kafka held that the broker refused or never acked go to the next backend in `Cascade` with a backend after Kafka, and are counted in `dropped()` and `dlq_dropped_total{reason="backends_failed"}` otherwise. See [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md#shutdown).
 
 **Consumer adjustment** -- none in code. `shutdown()`, or the drain's exit on the cancelled token, can take `kafka.send_timeout_ms` plus 5 s while the broker is down. Fit that inside the pod's termination grace period. `shutdown()` still returns `Ok`. Read `dropped()` after it, or call `flush()` first for the loss as an `Err`. The count lands only if the drain finishes: a runtime that shuts down under it drops it mid-wait. A caller that never calls `flush()` now sees Kafka delivery failures in `dropped()` once the DLQ has shut down.
 
@@ -1069,7 +1069,7 @@ Dropping the Kafka producer discards what it still holds, queued or in flight. T
 
 ### `BatchEngine` run loops drain the source at shutdown (BEHAVIOUR CHANGE)
 
-`run_governed`, `run_workbatch`, `run_workbatch_parsed` and `run_workbatch_streaming` returned as soon as the shutdown token was cancelled, leaving the source open. A push source (gRPC, HTTP) acknowledges a record once it is queued, so what it held was lost. They now close the source and run what it still returns through `process`, the sink and the commit until `recv` reports `Closed`. See [pipeline/batch-engine.md](pipeline/batch-engine.md#shutdown).
+`run_governed`, `run_workbatch`, `run_workbatch_parsed` and `run_workbatch_streaming` returned as soon as the shutdown token was cancelled, leaving the source open. A push source (gRPC, HTTP) acknowledges a record once it is queued, so what it held was lost. They now close the source and run what it still returns through `process`, the sink and the commit until `recv` reports `Closed`. See [pipeline/batch-engine-run-loops.md](pipeline/batch-engine-run-loops.md#shutdown).
 
 - The source is closed when the method returns. A second `close()` is harmless on every scalo transport.
 - A block the sink refuses transiently (`Backpressure`, `Timeout`) is retried for up to 10 s after the loop sees shutdown, whether it was refused before shutdown or during the drain. Before, retries stopped the moment the token fired, so one busy moment in the sink at shutdown lost everything the source still held.
@@ -1175,7 +1175,7 @@ The service runtime builds the app metric set, with the `info` gauge, and a serv
 
 ### `flush()` reports refused tick, size and shutdown writes (BEHAVIOUR CHANGE)
 
-`BackgroundSink::flush()`, and `Dlq::flush()` built on it, now return `Err` when any batch written since the previous flush was refused. That covers batches written on the `flush_interval` tick, on a full `batch_size`, and during the shutdown drain. Before, a flush reported only the batch the barrier wrote itself, so those losses showed in `dropped()` alone. See [pipeline/dlq.md](pipeline/dlq.md#queue-admission-semantics).
+`BackgroundSink::flush()`, and `Dlq::flush()` built on it, now return `Err` when any batch written since the previous flush was refused. That covers batches written on the `flush_interval` tick, on a full `batch_size`, and during the shutdown drain. Before, a flush reported only the batch the barrier wrote itself, so those losses showed in `dropped()` alone. See [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md#queue-admission-semantics).
 
 A refusal is reported once: the first flush after it returns the error and the next starts clean. `dropped()` counts as before. For the Kafka DLQ backend, what `Ok` means changes as well -- see the next entry.
 
@@ -1183,7 +1183,7 @@ A refusal is reported once: the first flush after it returns the error and the n
 
 ### Kafka DLQ `flush()` waits for broker acks (BEHAVIOUR CHANGE)
 
-`Dlq::flush()` over the Kafka backend now returns once the broker has acknowledged every entry the barrier covers, waiting up to 30 s on tokio's blocking pool. Before, `Ok` meant queued to the producer: the drain never ran a backend's durable flush, and a delivery the broker refused reached neither `flush()` nor `dropped()`. See [pipeline/dlq.md](pipeline/dlq.md#the-kafka-barrier).
+`Dlq::flush()` over the Kafka backend now returns once the broker has acknowledged every entry the barrier covers, waiting up to 30 s on tokio's blocking pool. Before, `Ok` meant queued to the producer: the drain never ran a backend's durable flush, and a delivery the broker refused reached neither `flush()` nor `dropped()`. See [pipeline/dlq-kafka.md](pipeline/dlq-kafka.md#the-kafka-barrier).
 
 - In `KafkaOnly`, `FanOut`, or `Cascade` with nothing after Kafka, a delivery the broker refused since the previous flush fails the flush with `Err(DlqError::File(..))` and is counted in `dropped()` and `dlq_dropped_total{reason="backends_failed"}`, like a refused write. In `Cascade` with a backend after Kafka it goes to that backend instead -- see [Cascade hands a failed Kafka delivery to the next backend](#cascade-hands-a-failed-kafka-delivery-to-the-next-backend-behaviour-change).
 - Entries still unacknowledged after 30 s are purged from the producer and handled the same way. The purge adds up to 5 s. An entry in flight to a stalled broker at the purge can still be written, so under a stalled broker `dropped()` is an upper bound and re-placing entries reported lost can duplicate them on the DLQ topic. It never under-reports.

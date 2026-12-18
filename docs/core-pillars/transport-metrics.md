@@ -106,9 +106,9 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 
 The tiered sink and spool series:
 
-- `tiered_sink_dead_letters_total` (`reason`, `outcome`) counts records a tiered sink's drain or full spool could not deliver: `outcome="dlq"` once its DLQ confirmed one, `dropped` otherwise. See [tiered-sink.md](../pipeline/tiered-sink.md#metrics).
-- `tiered_sink_drain_held` (no labels) is a gauge, `1` while a tiered sink's drain holds at a spilled entry it cannot read. See [tiered-sink.md](../pipeline/tiered-sink.md#changing-the-codec).
-- `spool_damaged_entries_total` (`store`) counts spooled records dropped because they failed their CRC. See [spool.md](../pipeline/spool.md#damaged-records).
+- `tiered_sink_dead_letters_total` (`reason`, `outcome`) counts records a tiered sink's drain or full spool could not deliver: `outcome="dlq"` once its DLQ confirmed one, `dropped` otherwise. See [tiered-sink-metrics.md](../pipeline/tiered-sink-metrics.md).
+- `tiered_sink_drain_held` (no labels) is a gauge, `1` while a tiered sink's drain holds at a spilled entry it cannot read. See [tiered-sink-drain.md](../pipeline/tiered-sink-drain.md#changing-the-codec).
+- `spool_damaged_entries_total` (`store`) counts spooled records dropped because they failed their CRC. See [spool-durability.md](../pipeline/spool-durability.md#quarantine-and-damaged-records).
 - `spool_oldest_age_seconds` (`store`) is a gauge, the age of the oldest record a tiered sink's spill holds, `0` with none.
 
 ---

@@ -93,7 +93,7 @@ Transport:
 - [compression.md](compression.md): the `compression` key every surface reads, the codecs each takes, the block and stream engines.
 - [transport/framing.md](transport/framing.md): NDJSON, JSON array, RFC 6587 and the other batch framings, decode limits, streams, your own framing.
 
-## Deployment, pipeline and reference
+## Deployment and pipeline
 
 Deployment:
 
@@ -110,16 +110,28 @@ Pipeline:
 
 - [pipeline/README.md](pipeline/README.md): section landing.
 - [pipeline/acknowledgements.md](pipeline/acknowledgements.md): when a source's acknowledgement is released.
+- [pipeline/acknowledgements-dlq.md](pipeline/acknowledgements-dlq.md): dead letters and a block answered `FilteredDlq`.
 - [pipeline/batch-engine.md](pipeline/batch-engine.md): SIMD parse, pre-route filter, field interning.
+- [pipeline/batch-engine-run-loops.md](pipeline/batch-engine-run-loops.md): the async run loops, shutdown, the pipeline builder.
 - [pipeline/worker-pool.md](pipeline/worker-pool.md): `AdaptiveWorkerPool`, pressure-based scaling.
 - [pipeline/tiered-sink.md](pipeline/tiered-sink.md): resilient delivery, disk spillover, circuit breaker.
+- [pipeline/tiered-sink-drain.md](pipeline/tiered-sink-drain.md): the background drain, its dead letters, a codec change.
+- [pipeline/tiered-sink-spill.md](pipeline/tiered-sink-spill.md): spool sizing, `when_full`, sync, batching, acks.
+- [pipeline/tiered-sink-metrics.md](pipeline/tiered-sink-metrics.md): the tiered sink's series and alerts.
 - [pipeline/sink-stack.md](pipeline/sink-stack.md): outbound control stack: timeout / load-shed / concurrency / retry / rate-limit.
 - [pipeline/dlq.md](pipeline/dlq.md): file, Kafka, HTTP backends.
+- [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md): queue admission, `flush`, confirmed writes, shutdown.
+- [pipeline/dlq-kafka.md](pipeline/dlq-kafka.md): the Kafka backend's acknowledgement barrier.
+- [pipeline/dlq-entry.md](pipeline/dlq-entry.md): the entry format and the payload cap.
 - [pipeline/spool.md](pipeline/spool.md): disk-backed async FIFO.
+- [pipeline/spool-durability.md](pipeline/spool-durability.md): recovery, locks, quarantine, full disk, format upgrades.
+- [pipeline/spool-compression.md](pipeline/spool-compression.md): codecs and how to choose one.
 - [pipeline/strmatch.md](pipeline/strmatch.md): grippo's regex->fast-path matcher (Byte / Literal / LiteralSet / Regex), re-exported.
 - [pipeline/parse.md](pipeline/parse.md): grippo's layered parse driver: the `parse` cascade keys and parsers by name.
 - [pipeline/rules.md](pipeline/rules.md): ordered first-match rules that set target fields: native tests or CEL Fast, clamp, hit counters, hot reload.
 - [pipeline/scaling.md](pipeline/scaling.md): `ScalingPressure`, KEDA external scaler signal.
+
+## Other subsystems and reference
 
 Other subsystems:
 
@@ -139,7 +151,7 @@ Other subsystems:
 
 Reference:
 
-- [reflectable-config-shape.md](reflectable-config-shape.md): the schema and capability catalogue scalo and scalo-py both emit.
+- [reflectable-config-shape.md](reflectable-config-shape.md): the schema and capability catalogue scalo and scalo-py both emit. <!-- doclint-disable-line DOC-REG-1 -->
 - [migrations.md](migrations.md), [migrations/](migrations/): API and behaviour changes by scalo version.
 - [migrating.md](migrating.md): moving from hyperi-rustlib to scalo.
 - [dependency-duplication.md](dependency-duplication.md): duplicate crate versions in the dependency tree.

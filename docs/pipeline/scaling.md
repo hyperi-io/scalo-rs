@@ -2,10 +2,7 @@
 
 `ScalingPressure` produces a single `f64` in the range `0.0..=100.0` for an autoscaler such as KEDA to read. The value is a weighted composite over N app-specific `ScalingComponent`s, with two hard gates that override the composite when the right thing to do is unambiguous.
 
-Lock-free updates from any thread (component values stored as
-`f64::to_bits()` in `AtomicU64`, all writes `Relaxed`). Pressure is a
-hint, not a synchronisation primitive -- KEDA polls it on its own
-cadence.
+Lock-free updates from any thread (component values stored as `f64::to_bits()` in `AtomicU64`, all writes `Relaxed`). Pressure is a hint, not a synchronisation primitive -- KEDA polls it on its own cadence.
 
 ---
 
@@ -40,19 +37,16 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Scaling pressure gates. Each gate overrides the composite.* Up: [Pipeline](README.md).
 
-| Gate | Trigger | Output | Why |
-| ------ | --------- | -------- | ----- |
-| **Circuit breaker** | `set_circuit_open(true)` | `0.0` | Downstream sink is unavailable. Adding replicas can't help -- they'd fail. Don't scale. |
-| **Memory pressure** | `memory_used / memory_limit >= memory_gate_threshold` (default 0.8) | `100.0` | OOM is imminent. Bypass the composite and call for max scale immediately. |
+| Gate | Trigger | Output |
+| --- | --- | --- |
+| Circuit breaker | `set_circuit_open(true)` | `0.0` |
+| Memory pressure | `memory_used / memory_limit >= memory_gate_threshold` | `100.0` |
 
-Without hard gates, a weighted composite smears over both cases --
-during a sink outage it would still call for scaling (wasteful and
-potentially harmful), and during a memory event it would scale gradually
-based on whatever other signals are weighted high. The gates make the
-right thing happen unambiguously.
+The circuit gate fires when the downstream sink is unavailable. Adding replicas can't help -- they'd fail -- so don't scale. The memory gate fires when OOM is imminent (`memory_gate_threshold` defaults to 0.8), and bypasses the composite to call for max scale immediately.
 
-Order: enabled -> circuit -> memory -> composite. Circuit takes
-precedence over memory by design.
+Without hard gates, a weighted composite smears over both cases -- during a sink outage it would still call for scaling (wasteful and potentially harmful), and during a memory event it would scale gradually based on whatever other signals are weighted high. The gates make the right thing happen unambiguously.
+
+Order: enabled -> circuit -> memory -> composite. Circuit takes precedence over memory by design.
 
 ---
 
@@ -63,15 +57,12 @@ score_i = clamp(value_i / saturation_i, 0.0, 1.0) * weight_i * 100.0
 pressure = min(sum score_i, 100.0)
 ```
 
-Each component contributes `weight_i * 100` when it reaches its
-saturation point, scales linearly below that, and is capped at its
-weight (no over-contribution). A negative reading scores 0, and so does one that is not a finite number (NaN or infinity), so a bad sample never reads as full pressure. Weights should sum to about 1.0 -- the cap
-on the total keeps the output well-formed even if they don't.
+Each component contributes `weight_i * 100` when it reaches its saturation point, scales linearly below that, and is capped at its weight (no over-contribution). A negative reading scores 0, and so does one that is not a finite number (NaN or infinity), so a bad sample never reads as full pressure. Weights should sum to about 1.0 -- the cap on the total keeps the output well-formed even if they don't.
 
 Example composition for a loader:
 
 | Component | Weight | Saturation | Source |
-| ----------- | -------- | ------------ | -------- |
+| --- | ---: | --- | --- |
 | `kafka_lag` | 0.35 | 100 000 | Consumer lag from the Kafka client |
 | `buffer_depth` | 0.25 | 10 000 | In-memory batch buffer depth |
 | `insert_latency` | 0.15 | 5.0 s | ClickHouse insert latency p99 |
@@ -82,16 +73,12 @@ Example composition for a loader:
 
 ## Why CPU is not in the composite
 
-CPU is intentionally **not** weighted into the pressure value. KEDA
-has a native CPU trigger that reads container-level CPU from the
-Kubernetes metrics-server. The right wiring is two independent KEDA
-triggers in the `ScaledObject`:
+CPU is intentionally **not** weighted into the pressure value. KEDA has a native CPU trigger that reads container-level CPU from the Kubernetes metrics-server. The right wiring is two independent KEDA triggers in the `ScaledObject`:
 
 - `scaling_pressure` gauge -> the deployment's own pressure trigger ([below](#how-keda-reads-it)) -> app-level signals
 - CPU use -> CPU scaler -> container-level, via metrics-server
 
-KEDA scales to the MAX of all triggers. Mixing CPU into the composite
-would double-count and obscure which signal is driving the scale.
+KEDA scales to the MAX of all triggers. Mixing CPU into the composite would double-count and obscure which signal is driving the scale.
 
 ---
 
@@ -131,8 +118,7 @@ See [`../../src/metrics/mod.rs`](../../src/metrics/mod.rs) for the endpoint moun
 
 ## App-side wiring
 
-Apps register their components by overriding
-`ServiceApp::scaling_components`:
+Apps register their components by overriding `ServiceApp::scaling_components`:
 
 ```rust
 impl ServiceApp for LoaderApp {
@@ -148,12 +134,7 @@ impl ServiceApp for LoaderApp {
 }
 ```
 
-`ServiceRuntime` constructs the `ScalingPressure`, registers the
-`/scaling/pressure` endpoint via `MetricsManager`, wires
-`worker_pool.set_scaling_pressure` so pool saturation feeds the signal
-once the app registers a `worker_pool_saturation` component, and with
-`service-metrics` keeps the `scaling_pressure`
-gauge current. Apps then update component values from their pipeline:
+`ServiceRuntime` constructs the `ScalingPressure`, registers the `/scaling/pressure` endpoint via `MetricsManager`, wires `worker_pool.set_scaling_pressure` so pool saturation feeds the signal once the app registers a `worker_pool_saturation` component, and with `service-metrics` keeps the `scaling_pressure` gauge current. Apps then update component values from their pipeline:
 
 ```rust
 runtime.scaling.as_ref().unwrap().set_component("kafka_lag", lag as f64);
@@ -172,40 +153,32 @@ scaling:
   memory_gate_threshold: 0.80
 ```
 
-Base config only -- per-component weights and saturations live in the
-app's config struct (since they're app-specific). The default
-threshold of 0.80 fires the memory gate when used/limit crosses 80%.
+Base config only -- per-component weights and saturations live in the app's config struct (since they're app-specific). The default threshold of 0.80 fires the memory gate when used/limit crosses 80%.
 
-`ScalingPressureConfig::from_cascade()` reads the `scaling` key and
-falls back to defaults if absent.
+`ScalingPressureConfig::from_cascade()` reads the `scaling` key and falls back to defaults if absent.
 
 ---
 
 ## API surface
 
+The methods and types of the scaling module, with the longer notes after the table.
+
 | Item | Purpose |
-| ------ | --------- |
-| `ScalingPressure::new(config, components)` | Build calculator with the given components and config |
-| `set_component(name, value)` | Update a component (lock-free). An unknown name stores nothing and logs one warning per name |
+| --- | --- |
+| `ScalingPressure::new(config, components)` | Build the calculator |
+| `set_component(name, value)` | Update a component (lock-free) |
 | `set_circuit_open(bool)` | Toggle the circuit-breaker gate |
 | `set_memory(used_bytes, limit_bytes)` | Update the memory gate inputs |
 | `calculate() -> f64` | Apply gates + composite, return `0.0..=100.0` |
-| `snapshot() -> PressureSnapshot` | Diagnostic -- `{value, gate_active, components, memory_ratio, circuit_open}` |
+| `snapshot() -> PressureSnapshot` | Diagnostic view of the last inputs |
 | `is_enabled() -> bool` | Reflects `config.enabled` |
 | `ScalingComponent::new(name, weight, saturation)` | Component constructor |
 | `ScalingPressureConfig::from_cascade()` | Load base config from `scaling` cascade key |
-| `GateType::CircuitBreaker / MemoryPressure` | Diagnostic -- which gate, if any, the snapshot's inputs trip |
-| `RateWindow` | Helper for converting per-event rates into windowed pressure inputs |
-| `ServiceApp::scaling_components(&self, &config) -> Vec<ScalingComponent>` | App registration hook (default empty) |
+| `GateType::CircuitBreaker / MemoryPressure` | Which gate, if any, the inputs trip |
+| `RateWindow` | Converts per-event rates into windowed pressure inputs |
+| `ServiceApp::scaling_components(..)` | App registration hook (default empty) |
 
----
-
-## Source
-
-- [`../../src/scaling/mod.rs`](../../src/scaling/mod.rs)
-- [`../../src/scaling/pressure.rs`](../../src/scaling/pressure.rs) -- calculator, gates, atomic component storage
-- [`../../src/scaling/config.rs`](../../src/scaling/config.rs)
-- [`../../src/scaling/rate_window.rs`](../../src/scaling/rate_window.rs)
+`ScalingPressure::new` builds the calculator with the given components and config. `set_component` with an unknown name stores nothing and logs one warning per name. `snapshot()` gives `{value, gate_active, components, memory_ratio, circuit_open}`. `GateType` is a diagnostic. The full hook signature is `ServiceApp::scaling_components(&self, &config) -> Vec<ScalingComponent>`.
 
 ---
 
@@ -218,3 +191,7 @@ falls back to defaults if absent.
 - [../feature-flags.md](../feature-flags.md) -- `scaling`
 - [../auto-wiring.md](../auto-wiring.md)
 - [../architecture.md](../architecture.md)
+- [`../../src/scaling/mod.rs`](../../src/scaling/mod.rs)
+- [`../../src/scaling/pressure.rs`](../../src/scaling/pressure.rs) -- calculator, gates, atomic component storage
+- [`../../src/scaling/config.rs`](../../src/scaling/config.rs)
+- [`../../src/scaling/rate_window.rs`](../../src/scaling/rate_window.rs)

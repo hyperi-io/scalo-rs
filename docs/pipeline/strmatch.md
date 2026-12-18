@@ -17,13 +17,15 @@ let m = StrMatcher::builder()
 
 ## What scalo wires
 
+Each scalo feature that turns on a grippo feature, and what it adds.
+
 | scalo feature | grippo feature | Effect |
 | --- | --- | --- |
 | `strmatch` | `strmatch` | `scalo::strmatch` |
-| `logger` | `tracing` | the regex fall-through WARN, one per distinct pattern for the first 10, under target `grippo::strmatch` |
-| `metrics` | `metrics` | `grippo_strmatch_regex_fallback_total`, counted whatever the log level |
+| `logger` | `tracing` | the regex fall-through WARN |
+| `metrics` | `metrics` | `grippo_strmatch_regex_fallback_total` |
 
-Without `logger` the fall-through logs nothing, and without `metrics` it counts nothing. `Tier` has seven variants, of which strmatch uses `Byte`, `Literal`, `LiteralSet` and `Regex`, so `StrMatcherSet::tier_counts` returns seven counts indexed by `Tier::index`.
+The WARN is one per distinct pattern for the first 10, under target `grippo::strmatch`. The counter counts whatever the log level. Without `logger` the fall-through logs nothing, and without `metrics` it counts nothing. `Tier` has seven variants, of which strmatch uses `Byte`, `Literal`, `LiteralSet` and `Regex`, so `StrMatcherSet::tier_counts` returns seven counts indexed by `Tier::index`.
 
 ---
 

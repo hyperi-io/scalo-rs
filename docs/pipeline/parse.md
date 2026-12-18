@@ -20,14 +20,16 @@ parse:
 
 A list hop is a table: `{ format: [cef, leef], prefix: "event." }` or `{ field: msg, format: "grok:fw", fallback: raw }`.
 
-| Key | Default | Env, with prefix `MYAPP` |
+Each key, its default, and the env var that sets it under the prefix `MYAPP`:
+
+| Key | Default | Env |
 | --- | --- | --- |
 | `chain` | required | `MYAPP__PARSE__CHAIN='syslog > auto'` |
 | `fallback` | `raw` | `MYAPP__PARSE__FALLBACK=reject` |
 | `max_depth` | `4` | `MYAPP__PARSE__MAX_DEPTH=7` |
 | `max_invocations` | `256` | `MYAPP__PARSE__MAX_INVOCATIONS=64` |
-| `framing` | none | grippo's docs |
-| `settings` | none | `MYAPP__PARSE__SETTINGS='{kv = {separator = ","}}'` |
+| `framing` | - | grippo's docs |
+| `settings` | - | `MYAPP__PARSE__SETTINGS='{kv = {separator = ","}}'` |
 
 An env list or table is one variable holding the whole value, so a long one belongs in a mounted config file. An unknown key is refused.
 
@@ -54,4 +56,4 @@ PARSERS.register(
 - With `parse-stock`, `scalo::parse::register_stock()` registers grippo's stock formats: cef, cri, gelf, kv, leef, ndjson, syslog, syslog_nopri and xml, plus csv, dissect, grok and the text decoders where their `grippo-*` features are on. Each resolves through grippo's `Formats::stock()`, and all but cef, cri, gelf and leef take settings.
 - `syslog` refuses `pri_optional` in its settings. Name `syslog_nopri`, or `syslog_nopri:<instance>`, for a PRI that may be missing.
 
-[strmatch.md](strmatch.md) covers the matcher behind every parser's signature, and [../core-pillars/config.md](../core-pillars/config.md) the cascade layers and env spelling.
+The matcher behind every parser's signature is in [strmatch.md](strmatch.md), and the cascade layers and env spelling are in [../core-pillars/config.md](../core-pillars/config.md).
