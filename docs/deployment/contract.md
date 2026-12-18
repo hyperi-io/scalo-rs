@@ -183,7 +183,7 @@ and `validate()` rejects it until they are set.
 Every generator runs `validate()` first, and the port rules are in [ports.md](ports.md#what-every-port-must-be). Beyond the ports it needs:
 
 - each writable path to have a unique name of 1 to 50 lowercase letters, digits and inner hyphens, a unique absolute path, and a size when it is persistent
-- each hot path to be a unique dotted path beside a config file ([Hot paths](#hot-paths))
+- each hot path to be a unique dotted path beside a config file ([Hot paths](ports.md#hot-paths))
 - each `security.capabilities_add` entry to be an upper-case capability name such as `NET_ADMIN`
 - a `singleton` to leave KEDA off
 - every `x-scalo-dial` in `config_schema` to be `big` or `small`, with every `$ref` the dial search follows resolving
