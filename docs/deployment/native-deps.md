@@ -105,13 +105,15 @@ What the release decides:
 
 ## Feature -> package map
 
-| Feature(s) | Runtime packages |
+The runtime packages each feature needs in the image:
+
+| Feature | Runtime packages |
 | --- | --- |
 | `directory-config-git` | libgit2, from the release table above |
-| `transport-kafka`, `dlq-kafka*`, `spool`, `tiered-sink`, `http`, `secrets*`, `otel*` | none: linked statically, or no C library |
-| Pure-Rust features (`cli`, `logger`, `deployment`, `metrics`, ...) | none |
+| Kafka, spool, HTTP, secrets and OTel features | - |
+| pure-Rust features | - |
 
-Only librdkafka brings OpenSSL: `cargo tree --all-features -i openssl-sys` finds no other path.
+The Kafka, spool, HTTP, secrets and OTel features (`transport-kafka`, `dlq-kafka*`, `spool`, `tiered-sink`, `http`, `secrets*`, `otel*`) link their C libraries statically or use none, and pure-Rust ones such as `cli`, `logger`, `deployment` and `metrics` need nothing. Only librdkafka brings OpenSSL: `cargo tree --all-features -i openssl-sys` finds no other path.
 
 `NativeDepsContract::default()` is empty too. A contract that doesn't populate `native_deps` gives a production Dockerfile with `ca-certificates` alone.
 
@@ -177,11 +179,15 @@ package" in a build log.
 
 ## Build host vs runtime host
 
+What each host needs installed:
+
 | Where | Needs |
 | --- | --- |
-| **Release build** (CI runner doing `cargo build`) | the static prefix above, plus `libgit2-dev` for `directory-config-git` |
-| **Local dev build** | `librdkafka-dev` and `libgit2-dev` |
-| **Runtime host** (the container image) | the release-specific libgit2 from the table above for `directory-config-git` (on trixie: `libgit2-1.9`), nothing else |
+| release build, a CI runner | the static prefix, plus `libgit2-dev` |
+| local dev build | `librdkafka-dev` and `libgit2-dev` |
+| runtime host, the image | libgit2 for the release, nothing else |
+
+`libgit2-dev` and the runtime libgit2 are for `directory-config-git` only, and on trixie the runtime package is `libgit2-1.9`.
 
 `NativeDepsContract` describes the **runtime** side only -- what ships
 in the image. hyperi-ci handles build-host packages separately by
@@ -207,7 +213,7 @@ perfectly well can look absent. Only a build settles it.
 If you OVERRIDE `deployment.base_image`, keep its glibc >= the build
 host's (debian trixie):
 
-| Runtime image | Safe on a debian-trixie builder? |
+| Runtime image | Safe on trixie |
 | --- | --- |
 | `debian:trixie-slim@sha256:...` (default) | yes -- same release |
 | a newer Debian release | yes -- newer glibc |
@@ -254,9 +260,11 @@ drift-detection pattern.
 
 ## API surface
 
+The public native-deps items, each with its job.
+
 | Item | Purpose |
 | --- | --- |
-| `NativeDepsContract` | The contract -- `apt_repos`, `apt_packages`, `distro`, `unresolved_base_image` |
+| `NativeDepsContract` | the contract, below |
 | `NativeDepsContract::for_features(&[..], BaseDistro)` | Build for a stated release, nothing inferred |
 | `NativeDepsContract::for_scalo_features(&[..], base)` | Build from feature names, resolving the release |
 | `NativeDepsContract::from_cargo_toml(path, base)` | Parse features out of `Cargo.toml` |
@@ -264,7 +272,9 @@ drift-detection pattern.
 | `BaseDistro` | The distro release the package names target |
 | `base_distro_from_cascade()` / `resolve_base_distro(base)` | Cascade reader / full resolution |
 | `DEFAULT_BASE_DISTRO` | The assumed release when nothing answers (`trixie`) |
-| `AptRepoContract` | One custom APT repo (`key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages`, `install_env`) |
+| `AptRepoContract` | one custom APT repo, below |
+
+`NativeDepsContract` holds `apt_repos`, `apt_packages`, `distro` and `unresolved_base_image`. `AptRepoContract` holds `key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages` and `install_env`.
 
 ---
 
