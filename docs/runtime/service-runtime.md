@@ -292,13 +292,11 @@ The public items, each with its job:
 
 `governed_receiver` needs `governor` and `transport`, and falls back to a plain receiver when the governor is off. Apps embed `StandardCommand` with `#[command(subcommand)]` and `CommonArgs`, which carries `--config`, `--log-level`, `--log-format`, `--metrics-addr`, `--verbose` and `--quiet`, with `#[command(flatten)]`.
 
-
 `ServiceRuntime::build` is `pub(crate)` -- tests don't construct it
 directly. For unit tests of `run_service`, build only the bits you
 need (a `MetricsManager`, one per test process under `cargo nextest`, a
 `CancellationToken::new`, an explicit `MemoryGuard`) and skip the framework. Integration tests
 that boot the full runtime go through `run_app` with a fake config
 fixture.
-
 
 The singleton pattern is in [auto-wiring.md](../auto-wiring.md) and a service skeleton in [integration.md](../integration.md). `RuntimeContext` detection is in [runtime-context.md](runtime-context.md), `MemoryGuard` in [memory.md](memory.md) and the governor in [self-regulation.md](../self-regulation.md). The signal handler is in [shutdown.md](../core-pillars/shutdown.md), the cascade in [config.md](../core-pillars/config.md) and the `cli`, `cli-service` and `governor` features in [feature-flags.md](../feature-flags.md). The source is [src/cli/runtime.rs](../../src/cli/runtime.rs), [src/cli/app.rs](../../src/cli/app.rs) and [src/cli/commands.rs](../../src/cli/commands.rs).

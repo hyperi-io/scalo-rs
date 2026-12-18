@@ -388,8 +388,6 @@ The public items of `scalo::deployment`, each with its job.
 
 `validate()` runs first in the Dockerfile, runtime-stage, Compose and manifest generators. `PortContract` is built with `tcp` or `udp`, gated with `when_*` and linked with `bound_from`. A `UDP` protocol, in any case, reaches Compose as `"514:514/udp"` and `EXPOSE` and `expose_ports` as `514/udp`, and `validate()` rejects any protocol but TCP, UDP or SCTP. `DIAL_TIERS` is `big` and `small`. `BenchLoad` is the load a bench offered, and `MemoryReading` the source a sample read. `OciLabels` holds `title`, `description`, `vendor`, `licenses` and `copyright`.
 
-
-
 In CI, `<app> generate-artefacts --output-dir ci/`, which needs the `cli-service` and `deployment` features, emits the contract. A chart assembler turns it into the thin
 chart the service ships, and `validate_dockerfile` confirms a committed
 Dockerfile still matches the contract.

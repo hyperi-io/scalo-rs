@@ -79,7 +79,6 @@ fn every_listener_has_a_port() {
 
 `bound_from` and `unbound_listen_paths` change listener validation and the contract JSON, and no byte of the Dockerfile, Compose or Kubernetes output.
 
-
 ## Dials
 
 A dial is a config setting an operator is expected to tune per deployment. Mark it in the app's `Config` with the `x-scalo-dial` JSON Schema keyword (`DIAL_KEYWORD`), set to `big` (most deployments tune it) or `small` (a few do). Constraints stay plain JSON Schema:
@@ -94,7 +93,6 @@ struct Buffer {
 ```
 
 `dials(config_schema)` returns the marked nodes by dotted path, one a path, so a nested or conflicting marker at the same path isn't returned twice, with local `$ref`s inlined. A chart assembler copies exactly those nodes into the chart's `values.schema.json` under `config`, so an operator gets a typed, bounded value for each dial and every other config key passes through unvalidated. Narrowing a dial's constraint is a breaking change, because a value an operator stored then fails every later render. Removing a dial drops its validation, so the value passes through unchecked.
-
 
 ## Hot paths
 
@@ -111,4 +109,3 @@ hot_paths: vec!["rules".into(), "routing.source_rules".into()],
 | Needs `config_mount_path` | No config file, nothing to reload |
 
 A parent the removal leaves empty is dropped from the hash too, so adding the first entry under a hot path rolls nothing. The ConfigMap itself keeps every key. With `configMount.subPath` the kubelet never refreshes the file, so the chart hashes every path and an edit rolls the pods. `validate()` rejects a path that breaks the rules above.
-
