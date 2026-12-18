@@ -175,8 +175,7 @@ let contract = DeploymentContract {
 Name what the app sets and end with `..DeploymentContract::default()`. Every
 other field takes the default in the table below, so a field a later scalo
 release adds does not break the build. `DeploymentContract::default()` alone
-leaves `app_name`, `env_prefix`, `metric_prefix` and `image_registry` empty,
-and `validate()` rejects it until they are set.
+leaves `app_name`, `env_prefix`, `metric_prefix` and `image_registry` empty. `validate()` rejects it until `app_name` and `image_registry` are set, and the app sets the two prefixes itself.
 
 ### What validate() checks
 
