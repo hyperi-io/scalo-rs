@@ -1,22 +1,46 @@
 # ServiceRuntime
 
-`ServiceRuntime` is the pre-wired infrastructure object that every
-data-plane service receives from `run_app` before its `run_service` method
-is called. It collapses the identical startup boilerplate every
-service would otherwise hand-write into a single typed struct.
+`ServiceRuntime` is the pre-wired object every data-plane service gets from `run_app` before its `run_service` is called. It holds the metrics manager, memory guard, shutdown token, worker pool, batch engine, scaling pressure, self-regulation governor and Kubernetes context, so a service author plumbs and registers none of them.
 
-A service author writes `ServiceApp::run_service(config, runtime)` and
-uses the runtime's fields directly -- metrics manager, memory guard,
-shutdown token, worker pool, batch engine, scaling pressure,
-self-regulation governor, K8s context. Nothing to plumb, nothing to
-remember to register.
+| Fact | Value |
+| --- | --- |
+| Built by | `run_app`, before `run_service` |
+| Feature | `cli-service` |
+| Pulls in | health, metrics, memory, scaling, shutdown and the rest |
+| Pulls in no | transport, sink stack or worker pool |
+| App code starts | at `run_service` |
 
----
+`cli-service` pulls in `health`, `metrics`, `memory`, `scaling`, `shutdown`, `governor` and `lifecycle`.
+
+`run_app` loads the config before the logger, builds the runtime so the probes serve, holds an idle service at the gate, then installs the readiness check and runs the service.
+
+```mermaid
+flowchart LR
+    accTitle: L4 Detail -- Service lifecycle
+    accDescr: run_app sets up the config cascade and loads the app config, sets up the logger and calls on_config_loaded, builds the ServiceRuntime, passes the idle gate, then installs the readiness check and calls run_service, which runs until the app's tasks see the shutdown token.
+
+    load["Cascade,<br/>load_config"]
+    logger["Logger,<br/>on_config_loaded"]
+    build["ServiceRuntime<br/>::build"]
+    gate[["Idle gate"]]
+    run["Readiness,<br/>run_service"]
+
+    load --> logger
+    logger --> build
+    build --> gate
+    gate --> run
+
+    classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
+```
+
+*Figure 1. L4 Detail -- Service lifecycle. The double-bordered box has its own diagram.* Up: [L3 Components -- scalo](../architecture.md). Down: [L4 Detail -- Idle gate](../core-pillars/lifecycle.md).
 
 ## What's in the runtime
 
-| Field | Type | Feature gate | Always present? |
-| ------- | ------ | -------------- | ----------------- |
+Each field, its type and the feature it needs:
+
+| Field | Type | Feature | Present |
+| --- | --- | --- | --- |
 | `metrics` | `MetricsManager` | always (with `metrics`) | yes |
 | `service_metrics` | `Arc<ServiceMetrics>` | always (with `metrics`) | yes |
 | `memory_guard` | `Arc<MemoryGuard>` | `memory` | yes |
@@ -25,7 +49,7 @@ remember to register.
 | `worker_pool` | `Option<Arc<AdaptiveWorkerPool>>` | `worker-pool` | optional |
 | `batch_engine` | `Option<Arc<BatchEngine>>` | `worker-batch` | optional |
 | `scaling` | `Option<Arc<ScalingPressure>>` | `scaling` | optional |
-| `governor` | `Option<SelfRegulationGovernor>` | `governor` | optional (default-on) |
+| `governor` | `Option<SelfRegulationGovernor>` | `governor` | optional, on by default |
 
 The pillars (`metrics`, `service_metrics`, `shutdown`, `context`) are always
 present. The optional fields are `Some(...)` when their feature is
@@ -49,30 +73,7 @@ rayon is not compiled.
 
 ## Lifecycle
 
-`run_app` loads the config before the logger, builds the runtime so the probes serve, holds an idle service at the gate, then installs the readiness check and runs the service.
-
-```mermaid
-flowchart LR
-    accTitle: L4 Detail -- Service lifecycle
-    accDescr: run_app sets up the config cascade and loads the app config, sets up the logger and calls on_config_loaded, builds the ServiceRuntime, passes the idle gate, then installs the readiness check and calls run_service, which runs until the app's tasks see the shutdown token.
-
-    load["Cascade,<br/>load_config"]
-    logger["Logger,<br/>on_config_loaded"]
-    build["ServiceRuntime<br/>::build"]
-    gate[["Idle gate"]]
-    run["Readiness check,<br/>run_service"]
-
-    load --> logger
-    logger --> build
-    build --> gate
-    gate --> run
-
-    classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
-```
-
-*Figure 1. L4 Detail -- Service lifecycle. The double-bordered box has its own diagram.* Up: [L3 Components -- scalo](../architecture.md). Down: [L4 Detail -- Idle gate](../core-pillars/lifecycle.md).
-
-Step by step inside `run_app` for the default `run` subcommand:
+For the default `run` subcommand, `run_app`:
 
 1. Resolve the subcommand from `app.command()` -- defaults to `Run` --
    and, for every command but `version`, set up the config cascade from
@@ -129,7 +130,7 @@ Step by step inside `run_app` for the default `run` subcommand:
 Apart from `load_config` and `work_state`, the service author's code
 starts at step 6 -- everything before that is the framework.
 
-### TLS servers install the rustls crypto provider in `main`
+## TLS servers install the rustls crypto provider in `main`
 
 `run_app` installs no rustls crypto provider, and nothing else in scalo does.
 A binary that links both aws-lc-rs and ring and has no process default panics
@@ -182,27 +183,31 @@ pub trait ServiceApp: Sized {
 }
 ```
 
-| Method | Required? | Purpose |
-| -------- | ----------- | --------- |
-| `name` | yes | Service name -- log tags, OTel `service.name`, the manifest's `app`. The metric prefix is `metrics.namespace`, bare by default |
-| `env_prefix` | yes | Prefix for env-var config overrides (`MY_APP_*`) |
-| `version_info` | yes | Version + commit + build timestamp |
-| `common_args` | yes | Returns the embedded `CommonArgs` clap struct |
-| `load_config` | yes | App-specific config load (typically one `config::load_typed` call) |
-| `run_service` | yes | The actual service loop -- gets a fully wired runtime |
-| `command` | no | Override to expose app-specific subcommands |
-| `on_config_loaded` | no | Report on each loaded config before the idle gate: what it accepted but will not apply |
-| `work_state` | no (cfg `lifecycle`) | The emptiness predicate: a valid but workless config idles instead of refusing |
-| `readiness_check` | no | The app's readiness criterion, installed before `run_service` starts (see [Readiness check](#readiness-check)) |
-| `scaling_components` | no (cfg `scaling`) | Register app-specific KEDA signals (lag, queue depth) |
-| `register_metrics` | no (cfg `metrics`) | Describe the app's metrics for `metrics-manifest` / `generate-artefacts`. The scalo runtime set is always in the manifest, so an override adds only what the app emits itself |
-| `deployment_contract` | no (cfg `deployment`) | Build the contract for `generate-artefacts` |
-| `bench_pipeline` | no (cfg `bench-memory`) | Run the app's pipeline between `BenchPipeline`'s source and sink until `runtime.shutdown`, for `bench-memory` |
-| `version_check_defaults` | no (cfg `version-check`) | Supply the service's releases endpoint. The cascade overlays it, and `version_check.enabled: false` always wins |
+Six methods are required:
 
-Apps that don't override the optional methods get sensible no-op
-defaults. The cfg-marked ones only exist when their feature is compiled
-in.
+- `name` is the service name, used in log tags, OTel `service.name` and the manifest's `app`. The metric prefix is `metrics.namespace`, bare by default.
+- `env_prefix` is the prefix for env-var config overrides (`MY_APP_*`).
+- `version_info` returns the version, commit and build timestamp.
+- `common_args` returns the embedded `CommonArgs` clap struct.
+- `load_config` is the app's own config load, usually one `config::load_typed` call.
+- `run_service` is the service loop, given a fully wired runtime.
+
+The rest are optional, and a method marked with a feature exists only when that feature is compiled in. These act on the running service:
+
+- `command` exposes app-specific subcommands.
+- `on_config_loaded` reports on each loaded config before the idle gate: what it accepted but won't apply.
+- `work_state` (`lifecycle`) is the emptiness predicate, so a valid but workless config idles rather than being rejected.
+- `readiness_check` is the app's readiness criterion, installed before `run_service` starts ([Readiness check](#readiness-check)).
+- `scaling_components` (`scaling`) registers app-specific KEDA signals such as lag and queue depth.
+
+These feed CI and the build:
+
+- `register_metrics` (`metrics`) describes the app's own metrics for `metrics-manifest` and `generate-artefacts`. The scalo runtime set is always in the manifest.
+- `deployment_contract` (`deployment`) builds the contract for `generate-artefacts`.
+- `bench_pipeline` (`bench-memory`) runs the app's pipeline between `BenchPipeline`'s source and sink until `runtime.shutdown`, for `bench-memory`.
+- `version_check_defaults` (`version-check`) supplies the service's releases endpoint. The cascade overlays it, and `version_check.enabled: false` always wins.
+
+An optional method an app doesn't override does nothing.
 
 ---
 
@@ -212,16 +217,14 @@ in.
 service loop. Every service gets the same subcommands without
 writing any extra code:
 
-| Subcommand | Behaviour |
-| ------------ | ----------- |
-| `run` | Default -- full lifecycle, ends in `run_service` |
-| `version` | Print `version_info()` and exit |
-| `config-check` | Load logger + config, print summary, exit non-zero on failure |
-| `metrics-manifest` | Load config (best-effort, for `metrics.namespace`), describe the scalo runtime set, call `register_metrics`, print manifest JSON to stdout, exit. Warnings go to stderr |
-| `generate-artefacts --output-dir <dir> [--memory-profile <file>]` | Load config once (best-effort, a failure warned on stderr), then emit `metrics-manifest.json`, `deployment-contract.json`, `container-manifest.json`, `Dockerfile.runtime`, and `config-schema.*` / `capability-catalog.*` when the contract has them. `--memory-profile` puts a `bench-memory` profile in the contract's `memory`. Rejects, writing nothing, a contract whose `default_config` binds a listener no port declares, or that sets `memory` in code |
-| `bench-memory [--output <file>]` | Build the runtime as `run` does, run `bench_pipeline` under the standard load, and write the memory profile (needs `bench-memory`, see [contract.md](../deployment/contract.md#memory)). Exits non-zero for an app with no `bench_pipeline` |
-| `config-schema --dir <dir>` | Write `config-schema.{json,yaml}` and `capability-catalog.{json,yaml}` from the app's config and capability catalogue (needs `deployment`) |
-| `top` | Live metrics TUI (when `top` feature is on) |
+- `run` is the default: the full lifecycle, ending in `run_service`.
+- `version` prints `version_info()` and exits.
+- `config-check` loads the logger and config, prints a summary, and exits non-zero on failure.
+- `metrics-manifest` loads config (best-effort, for `metrics.namespace`), describes the scalo runtime set, calls `register_metrics` and prints the manifest JSON to stdout. Warnings go to stderr.
+- `generate-artefacts --output-dir <dir> [--memory-profile <file>]` loads config once, best-effort, and writes `metrics-manifest.json`, `deployment-contract.json`, `container-manifest.json`, `Dockerfile.runtime`, and `config-schema.*` and `capability-catalog.*` when the contract has them. `--memory-profile` puts a `bench-memory` profile in the contract's `memory`. It writes nothing for a contract whose `default_config` binds a listener no port declares, or that sets `memory` in code.
+- `bench-memory [--output <file>]` builds the runtime as `run` does, runs `bench_pipeline` under the standard load and writes the memory profile ([contract.md](../deployment/contract.md#memory)). It needs the `bench-memory` feature, and exits non-zero for an app with no `bench_pipeline`.
+- `config-schema --dir <dir>` writes `config-schema.{json,yaml}` and `capability-catalog.{json,yaml}` from the app's config and capability catalogue, with the `deployment` feature.
+- `top` is the live metrics TUI, with the `top` feature.
 
 `config-check` exists so CI can validate config without booting the
 service. `metrics-manifest` and `generate-artefacts` exist so CI can
@@ -238,8 +241,10 @@ cascade, so different settings or env vars give different artefacts.
 | Phase | From | `/readyz` |
 | --- | --- | --- |
 | Starting | the metrics listener binds | 503 `{"status":"starting"}` |
-| Idle | `work_state` returns `Idle` | 200 while no health component is `Unhealthy`. The app's check is not consulted |
+| Idle | `work_state` returns `Idle` | 200 unless a health component is `Unhealthy` |
 | Running | `run_app` hands control to `run_service` | the app's check AND the health registry |
+
+While idle, the app's check isn't consulted.
 
 An app supplies its check up front with `ServiceApp::readiness_check`.
 `run_app` installs it before the handoff, so the service never reads
@@ -274,23 +279,24 @@ remain in app code because they're domain-specific:
 
 ## API surface
 
+The public items, each with its job:
+
 | Item | Purpose |
-| ------ | --------- |
-| `ServiceApp` trait | Service contract -- implement to get the standard lifecycle |
-| `run_app::<A>(app)` | Drives the lifecycle: matches subcommand, builds runtime, calls `run_service` |
-| `ServiceRuntime` | Pre-wired infrastructure bundle -- built by `run_app`, passed to `run_service` |
-| `ServiceApp::readiness_check(&config)` | The app's readiness criterion, installed before `run_service` starts |
-| `ServiceRuntime::set_readiness_check(fn)` | Replace the readiness criterion from inside `run_service` |
-| `ServiceRuntime::batch_engine()` | Borrow the batch engine if `worker-batch` is on |
-| `ServiceRuntime::governed_receiver(key)` | Build a receive transport with the governor's inbound brake wired in (cfg `governor` + `transport`). Falls back to a plain receiver when the governor is off |
-| `StandardCommand` | Subcommand enum -- apps embed it as `#[command(subcommand)]` |
-| `CommonArgs` | Standard CLI flags (`--config`, `--log-level`, `--metrics-addr`, ...) -- apps embed it via `#[command(flatten)]` |
-| `VersionInfo` | Service version + commit + build timestamp |
-| `CliError` | Lifecycle error type -- service errors wrap into `Service(String)` |
+| --- | --- |
+| `ServiceApp` trait | the service contract |
+| `run_app::<A>(app)` | drives the lifecycle |
+| `ServiceRuntime` | the pre-wired bundle passed to `run_service` |
+| `ServiceApp::readiness_check(&config)` | the readiness criterion, before `run_service` |
+| `ServiceRuntime::set_readiness_check(fn)` | replace it from inside `run_service` |
+| `ServiceRuntime::batch_engine()` | borrow the batch engine, with `worker-batch` |
+| `ServiceRuntime::governed_receiver(key)` | a receiver with the inbound brake wired in |
+| `StandardCommand` | the subcommand enum |
+| `CommonArgs` | the standard CLI flags |
+| `VersionInfo` | version, commit and build timestamp |
+| `CliError` | the lifecycle error, `Service(String)` for app errors |
 
----
+`governed_receiver` needs `governor` and `transport`, and falls back to a plain receiver when the governor is off. Apps embed `StandardCommand` with `#[command(subcommand)]` and `CommonArgs`, which carries `--config`, `--log-level` and `--metrics-addr`, with `#[command(flatten)]`.
 
-## Testing
 
 `ServiceRuntime::build` is `pub(crate)` -- tests don't construct it
 directly. For unit tests of `run_service`, build only the bits you
@@ -299,17 +305,5 @@ need (a `MetricsManager`, one per test process under `cargo nextest`, a
 that boot the full runtime go through `run_app` with a fake config
 fixture.
 
----
 
-## Related
-
-- [../auto-wiring.md](../auto-wiring.md) -- singleton pattern across pillars
-- [../integration.md](../integration.md) -- service skeleton recipe
-- [runtime-context.md](runtime-context.md) -- `RuntimeContext` detection, and [memory.md](memory.md) -- `MemoryGuard`
-- [self-regulation.md](../self-regulation.md) -- governor, inbound brake, AIMD budget
-- [../core-pillars/shutdown.md](../core-pillars/shutdown.md) -- signal handler, K8s pre-stop
-- [../core-pillars/config.md](../core-pillars/config.md) -- cascade
-- [../feature-flags.md](../feature-flags.md) -- `cli`, `cli-service`, `governor`
-- Source: [../../src/cli/runtime.rs](../../src/cli/runtime.rs),
-  [../../src/cli/app.rs](../../src/cli/app.rs),
-  [../../src/cli/commands.rs](../../src/cli/commands.rs)
+The singleton pattern is in [auto-wiring.md](../auto-wiring.md) and a service skeleton in [integration.md](../integration.md). `RuntimeContext` detection is in [runtime-context.md](runtime-context.md), `MemoryGuard` in [memory.md](memory.md) and the governor in [self-regulation.md](../self-regulation.md). The signal handler is in [shutdown.md](../core-pillars/shutdown.md), the cascade in [config.md](../core-pillars/config.md) and the `cli`, `cli-service` and `governor` features in [feature-flags.md](../feature-flags.md). The source is [src/cli/runtime.rs](../../src/cli/runtime.rs), [src/cli/app.rs](../../src/cli/app.rs) and [src/cli/commands.rs](../../src/cli/commands.rs).

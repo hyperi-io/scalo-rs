@@ -141,7 +141,7 @@ Peers that agree X25519MLKEM768 by default (Chrome and Edge 131+ [7], iOS, iPadO
 
 ## What it costs
 
-Measured on desktop-ubuntu, a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle (load 0.00), on 5 Dec 2026, pinned to performance core CPU 2 with `taskset -c 2`. rustls 0.23.48 on the aws-lc-rs provider, release build of `benches/tls_profiles.rs` (`cargo bench --bench tls_profiles --all-features`). Each handshake is full TLS 1.3, resumption off, on a two-certificate chain, with client and server in one thread over memory, so time is CPU time. Server and client CPU are medians of 2,000 handshakes timed per side. Both ends is criterion's median.
+Measured on a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle (load 0.00), on 5 Dec 2026, pinned to performance core CPU 2 with `taskset -c 2`. rustls 0.23.48 on the aws-lc-rs provider, release build of `benches/tls_profiles.rs` (`cargo bench --bench tls_profiles --all-features`). Each handshake is full TLS 1.3, resumption off, on a two-certificate chain, with client and server in one thread over memory, so time is CPU time. Server and client CPU are medians of 2,000 handshakes timed per side. Both ends is criterion's median.
 
 Each profile as shipped:
 
