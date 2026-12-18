@@ -163,3 +163,45 @@ A pipeline that mixes JSON and MsgPack should read the MsgPack item.
 - [pipeline/dlq.md](../pipeline/dlq.md) -- DLQ sink backends
 - [core-pillars/config.md](../core-pillars/config.md) -- cascade
 - [feature-flags.md](../feature-flags.md) -- `transport`, `expression`
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Config
+
+The config sections moved to [filter-config.md](filter-config.md).
+
+### `<backend>.filters_{in,out}` -- the rules themselves
+
+The rules moved to [filter-config.md](filter-config.md#backendfilters_inout----the-rules-themselves).
+
+### `transport.filter_tiers.*` -- the tier gates
+
+The tier gates moved to [filter-config.md](filter-config.md#transportfilter_tiers----the-tier-gates).
+
+### `expression.*` -- the app-wide CEL function profile
+
+The CEL function profile moved to [filter-config.md](filter-config.md#expression----the-app-wide-cel-function-profile).
+
+### The tier gate decides
+
+The tier gate decides moved to [filter-config.md](filter-config.md#the-tier-gate-decides).
+
+### Reload semantics
+
+Reload semantics moved to [filter-config.md](filter-config.md#reload-semantics).
+
+### API surface
+
+The API surface moved to [filter-engine-api.md](filter-engine-api.md#api-surface).
+
+### Where it's embedded
+
+Where it's embedded moved to [filter-engine-api.md](filter-engine-api.md#where-its-embedded).
+
+### Tests and benchmarks
+
+Tests and benchmarks moved to [filter-engine-api.md](filter-engine-api.md#tests-and-benchmarks).

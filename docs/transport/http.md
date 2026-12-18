@@ -123,3 +123,13 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 The gRPC and syslog transports' builders take the same resolver ([backends-grpc.md](backends-grpc.md#connect-resolver), [syslog-failures.md](syslog-failures.md#connect-resolver)).
 
 Source: [../../src/transport/http/send.rs](../../src/transport/http/send.rs), [../../src/transport/http/split.rs](../../src/transport/http/split.rs), [../../src/transport/resolver.rs](../../src/transport/resolver.rs).
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### `Body shape`
+
+`Body shape` is now [Request body](#request-body).

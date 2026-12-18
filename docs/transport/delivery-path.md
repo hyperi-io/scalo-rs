@@ -29,7 +29,7 @@ cargo bench --bench delivery_path --features transport-test-support -- \
     --tier 1 --seconds 5 --runs 5 --control
 ```
 
-- Tier 1 runs in-process stub senders. It's the fast loop and the regression gate: an approach against its saved baseline (`--save`, `--compare`, `--max-regression 0.05`).
+- Tier 1 runs in-process `ShapedSender`s, which mimic Kafka's and gRPC's latency, batching and backpressure with no network. It's the fast loop and the regression gate: an approach against its saved baseline (`--save`, `--compare`, `--max-regression 0.05`).
 - Tier 2 adds `testcontainers` and `transport-grpc`. It starts a Kafka broker container, removes it on exit, and runs real gRPC listeners. Decisions are made here, on a quiet host with runner and broker pinned to separate CPUs.
 - Runs interleave (A, B, A, B), rotated each round. `--control` runs the first approach twice, so every table has a same-code noise floor.
 - Throughput comes from closed-loop callers. Latency comes from open-loop callers at a fixed offered rate (`--open-loop 0.5,0.8`), timed from the scheduled offer, so a slow approach can't hide its tail by offering less.
@@ -121,15 +121,15 @@ Delivery stays at-least-once:
 
 ## gRPC fan-in results
 
-Tier 2, listener in a separate process, loopback plaintext, medians of 10 runs, each with a control run. The buffer is 64 KiB with 4 calls in flight, against the inline send, in rec/s.
+Tier 2, listener in a separate process, loopback plaintext, medians of 10 runs, each with a control run. The buffer is 64 KiB with 4 calls in flight, against the inline send, in thousands of rec/s.
 
-| Load | Inline send | Buffer |
+| Load | Inline [K rec/s] | Buffer [K rec/s] |
 | --- | ---: | ---: |
-| W1g closed | 32,597 | 545,674 |
-| W2g closed | 697,503 | 716,606 |
-| W3g closed | 222,024 | 673,148 |
+| W1g closed | 33 | 546 |
+| W2g closed | 698 | 717 |
+| W3g closed | 222 | 673 |
 
-The W2g difference is inside the noise (control 716,295).
+The W2g difference is inside the noise (control 716K).
 
 The p99 latencies, inline send then buffer:
 

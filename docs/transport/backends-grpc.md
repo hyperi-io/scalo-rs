@@ -46,7 +46,7 @@ An `https://` endpoint runs TLS with the `tls` section every transport reads ([.
 
 ## Connect resolver
 
-- Connect resolver: `GrpcTransport::builder(&config).resolver(Arc::new(routes))` dials the endpoint where a `ConnectResolver` says, under the port rule in [http.md](http.md#connect-resolver), with TLS and `:authority` on the endpoint's host. Each RPC then goes out on a connection of its own, closed once it is answered, so a changed answer takes the next call. A host the resolver has no answer for is `Backpressured`, and a `proxy` other than `none` beside a resolver fails the build.
+`GrpcTransport::builder(&config).resolver(Arc::new(routes))` dials the endpoint where a `ConnectResolver` says, under the port rule in [http.md](http.md#connect-resolver), with TLS and `:authority` on the endpoint's host. Each RPC then goes out on a connection of its own, closed once it is answered, so a changed answer takes the next call. A host the resolver has no answer for is `Backpressured`, and a `proxy` other than `none` beside a resolver fails the build.
 
 ---
 

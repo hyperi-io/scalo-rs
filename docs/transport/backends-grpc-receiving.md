@@ -28,7 +28,7 @@ transport:
 
   A `RouteBatch` or `Push` holding more than `max_batch_records` records and headers, or metadata entries for a `Push` (1,000,000, `0` off), is refused with `ResourceExhausted` before it is decoded. A Vector `PushEvents` counts its events, log fields, map entries, list items and metric tags against the same limit, at any depth. A record of 2 bytes on the wire decodes to about 100, so this bounds a 16 MiB message at about 100 MiB decoded. Every gRPC receiver in a process decodes with the lowest value any of them sets.
 
-  The server PINGs an idle connection every `http2_keepalive_interval_ms` (60 s) and closes it when the PING goes unanswered for `http2_keepalive_timeout_ms` (20 s). `request_timeout_ms` (off by default) answers `Cancelled` past it. Keep it above `max_hold_ms` on an armed receiver.
+  The server PINGs an idle connection every `http2_keepalive_interval_ms` (60 s) and closes it when the PING goes unanswered for `http2_keepalive_timeout_ms` (20 s). `request_timeout_ms` (off by default) answers `Cancelled` past it. Keep it above the builder's `max_hold` (default 25 s) on an armed receiver, as [Hold budget and limits](backends-grpc-holds.md#hold-budget-and-limits) sets out.
 
 ---
 

@@ -1,12 +1,12 @@
 # Vector-compat shim
 
-`transport-grpc-vector-compat` is a wire-protocol overlay on the gRPC server, not a separate backend. Setup of the gRPC backend is in [backends-grpc.md](backends-grpc.md).
+`transport-grpc-vector-compat` adds Vector's `PushEvents` RPC to the gRPC server's listener. Setup of the gRPC backend is in [backends-grpc.md](backends-grpc.md).
 
 ---
 
 ## The shim
 
-Wire-compat shim for `vector.Vector/PushEvents`. Only used by a Vector-compat transform consumer so legacy Vector sinks can target a native gRPC endpoint without recompile. Enable with `vector_compat: true` in the gRPC config -- the server then accepts both native and Vector RPCs on the same listener. Not a separate backend, not for any other app.
+Wire-compat shim for `vector.Vector/PushEvents`. Only used by a Vector-compat transform consumer so legacy Vector sinks can target a native gRPC endpoint without recompile. Enable with `vector_compat: true` in the gRPC config -- the server then accepts both native and Vector RPCs on the same listener. Not for any other app.
 
 From Vector 0.61 a `vector` sink address with no scheme means `https`, so a sink pointed at a plaintext listener needs an explicit `http://` address, or its TLS handshake fails and it retries without end.
 

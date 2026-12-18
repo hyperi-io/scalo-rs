@@ -63,6 +63,7 @@ How the header is built:
 - HOSTNAME, APP-NAME and PROCID come from config. Unset, they are the machine's host name, the executable's name and the process id. RFC 3164 keeps letters, digits, `-`, `_` and `.` in the tag, up to 32.
 - MSGID is the record's key, else `msg_id`, else `-`. `send(destination, payload)` uses the destination.
 - `hostname_header` and `msg_id_header` take HOSTNAME and MSGID from each record instead: the value of the record header they name. A record without that header gets `-`, never the configured value or the machine's host name. RFC 3164 has no MSGID, so it reads `hostname_header` only.
+
 The fields and the payload:
 
 - Every header field keeps its printable ASCII, no spaces, cut to the RFC 5424 maximum: 255 for HOSTNAME, 48 for APP-NAME, 128 for PROCID, 32 for MSGID. A field that leaves nothing is `-`.
@@ -135,11 +136,7 @@ Notes on the keys:
 - `tls.trust` is `native`, `platform` or `bundle` ([../api/tls.md](../api/tls.md)).
 - `tls.client_cert_path` and `tls.client_key_path` are given both or neither, and `tls.pin_sha256` is checked after the chain ([key pins](../api/tls.md#client-trust)).
 
-More notes:
-
-- `tls.key_share: classical` sends a classical key share first, for a receiver behind a middlebox that drops the larger one.
-- `filters_out` are outbound filters on each payload ([filter-engine.md](filter-engine.md)).
-- `listen` is the receiving side, in [syslog-receiving.md](syslog-receiving.md).
+`tls.key_share: classical` sends a classical key share first, for a receiver behind a middlebox that drops the larger one. `filters_out` are outbound filters on each payload ([filter-engine.md](filter-engine.md)), and `listen` is the receiving side, in [syslog-receiving.md](syslog-receiving.md).
 
 A `tls` section with `protocol: tcp` or `udp` is refused at build, and so are a `proxy` other than `none` with `udp` or beside a resolver, an address with no port, a `max_message_bytes` under 480 or, for UDP, over 65507, a `relp_window` of 0, and an empty `hostname_header` or `msg_id_header`.
 
@@ -148,3 +145,29 @@ A `tls` section with `protocol: tcp` or `udp` is refused at build, and so are a 
 ## Metrics
 
 These all carry `transport="syslog"`: `transport_sent_total` (messages), `transport_sent_bytes_total` (message bytes before framing), `transport_send_errors_total`, `transport_backpressured_total`, `transport_send_duration_seconds`, `transport_message_too_large_total`, `transport_truncated_total`, and `transport_redelivered_total` with `reason` `reconnect` (a RELP resend in the call) or `deadline`.
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Connections and results
+
+Connections and results moved to [syslog-failures.md](syslog-failures.md#connections-and-results).
+
+### Connect resolver
+
+The connect resolver moved to [syslog-failures.md](syslog-failures.md#connect-resolver).
+
+### Receiving
+
+Receiving moved to [syslog-receiving.md](syslog-receiving.md).
+
+### Who gets in
+
+Who gets in moved to [syslog-receiving.md](syslog-receiving.md#who-gets-in).
+
+### UDP throughput and loss
+
+UDP throughput and loss moved to [syslog-receiving.md](syslog-receiving.md#udp-throughput-and-loss).

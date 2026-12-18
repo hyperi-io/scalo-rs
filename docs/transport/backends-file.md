@@ -1,6 +1,6 @@
 # File backend
 
-The file backend reads and writes newline-delimited JSON, with rotation and an optional acknowledgement sidecar. The other backends are compared in [backends.md](backends.md).
+The file backend reads and writes newline-delimited JSON, with rotation, a `.pos` read-position sidecar and optional acknowledgements. The other backends are compared in [backends.md](backends.md).
 
 ---
 

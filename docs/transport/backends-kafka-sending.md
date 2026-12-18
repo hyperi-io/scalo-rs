@@ -15,13 +15,13 @@ How `send`, `send_batch` and the producer behave on the Kafka transport. Setup i
 
 ## Header caps
 
-- Header caps: a record carries at most 64 headers and 64 KiB of header names and values each way. The first header past either cap and every one after it is left off, counted in `transport_dropped_total{reason="headers_over_cap"}` and logged once per direction. `recv` puts every Kafka header on the record's `headers`, a header with no value as empty. A received header whose key is not UTF-8 is left off and counted under `reason="header_key_not_utf8"`.
+A record carries at most 64 headers and 64 KiB of header names and values each way. The first header past either cap and every one after it is left off, counted in `transport_dropped_total{reason="headers_over_cap"}` and logged once per direction. `recv` puts every Kafka header on the record's `headers`, a header with no value as empty. A received header whose key is not UTF-8 is left off and counted under `reason="header_key_not_utf8"`.
 
 ---
 
 ## Topic creation
 
-- Topic creation: scalo's producers (the transport's, `KafkaProducer` and the Kafka DLQ's) set `allow.auto.create.topics: false`, where librdkafka's own producer default is `true`. A send to a missing topic backpressures until the topic exists, even on a broker with `auto.create.topics.enable` on. A producer that once wrote to a topic does not bring it back after a delete, which librdkafka's metadata refresh would otherwise do, idle or not. `allow_auto_create_topics: true` gives the broker's auto-create back, and a raw `librdkafka_overrides` or `sizing.producer_librdkafka` value wins over both. Consumers and admin clients are untouched, and librdkafka's consumer default is already `false`.
+Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ's) sets `allow.auto.create.topics: false`, where librdkafka's own producer default is `true`. A send to a missing topic backpressures until the topic exists, even on a broker with `auto.create.topics.enable` on. A producer that once wrote to a topic does not bring it back after a delete, which librdkafka's metadata refresh would otherwise do, idle or not. `allow_auto_create_topics: true` gives the broker's auto-create back, and a raw `librdkafka_overrides` or `sizing.producer_librdkafka` value wins over both. Consumers and admin clients are untouched, and librdkafka's consumer default is already `false`.
 
 ---
 

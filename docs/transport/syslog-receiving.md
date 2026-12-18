@@ -1,12 +1,12 @@
 # Syslog receiving
 
-`SyslogReceiver` listens on TCP, TLS and UDP and hands each message over as one record. This page covers the listeners, their config, who they let in and UDP loss. Sending is in [syslog.md](syslog.md).
+`SyslogReceiver` listens on TCP, TLS and UDP and never answers the sender, so its guarantee is `written`, or `fire_and_forget` with UDP. Sending is in [syslog.md](syslog.md).
 
 ---
 
 ## The listeners
 
-`SyslogReceiver` listens on TCP, TLS and UDP and hands each message over as one record, its bytes as they came. The PRI and header are the app's to parse. `type: syslog` builds it when the `syslog` section has a `listen` section:
+`SyslogReceiver` hands each message over as one record, its bytes as they came. The PRI and header are the app's to parse. `type: syslog` builds it when the `syslog` section has a `listen` section:
 
 ```yaml
 transport:

@@ -59,16 +59,12 @@ The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, e
 
 ## Collector answers
 
-A collector answer maps to a `SendResult` like this. Accepted and retryable answers first:
+A collector answer maps to a `SendResult` like this:
 
-- Accepted: `Ok`.
-- Accepted with `rejected_log_records` above 0: `Reject`, carrying the collector's message.
-- HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` in seconds or `RetryInfo`, else `Backpressured`.
+- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0.
+- HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` or `RetryInfo`, else `Backpressured`.
 - gRPC `RESOURCE_EXHAUSTED`: `RetryAfter(wait)` with `RetryInfo`, else `Reject`. Without one it is most often a request over the collector's size limit.
 - gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `DATA_LOSS`, or no answer (refused, reset, timed out): `Backpressured`.
-
-Then the answers that stop or reject:
-
 - HTTP 401, 403, 404, 405, 407, 410, 421, 1xx and 3xx, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `UNIMPLEMENTED`: `Fatal(Config)`. The credential or endpoint is wrong, which says nothing about the records.
 - A failed TLS handshake (the collector's certificate, name or key, no version, suite or group in common, and over `http` the client certificate turned away): `Fatal(Config)`, naming the `TlsFailure`.
 - HTTP 413: `Reject(MessageTooLarge)`.

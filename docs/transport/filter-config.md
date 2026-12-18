@@ -1,6 +1,6 @@
 # Filter engine config
 
-Two cascade keys gate filter behaviour, and operators have to set both because they apply at different layers. This page covers the rules, the tier gates, the budget and reload. The tiers themselves are in [filter-engine.md](filter-engine.md).
+Two cascade keys gate filter behaviour, and operators have to set both because they apply at different layers. The tiers themselves are in [filter-engine.md](filter-engine.md).
 
 ## `<backend>.filters_{in,out}` -- the rules themselves
 

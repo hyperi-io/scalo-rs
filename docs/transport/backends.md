@@ -23,7 +23,7 @@ The last column says whether the backend holds its source acknowledgement. File 
 
 A source that holds its acknowledgement releases it only once its records are delivered. See [../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it).
 
-The Vector-compat shim lives behind `transport-grpc-vector-compat` -- it isn't a separate backend, it's a wire-protocol overlay on the gRPC server.
+The Vector-compat shim lives behind `transport-grpc-vector-compat`, a wire-protocol overlay on the gRPC server ([backends-grpc-vector-compat.md](backends-grpc-vector-compat.md)).
 
 ---
 
@@ -50,7 +50,7 @@ The picture below applies to the Kafka and gRPC backends -- the others don't mak
 | Direct gRPC | No | No | ~us |
 
 - Kafka-mediated: the producer keeps writing if the consumer is down. Use it as the default for staged pipelines, when an audit trail is required, and when consumer-failure tolerance matters.
-- Direct gRPC: the sender fails fast if the receiver is down. Use it for a tight data-plane mesh, when latency matters, or when broker overhead is unacceptable.
+- Direct gRPC: nothing holds the records between hops, so a send to a down receiver comes back `Backpressured` and the caller keeps them. Use it for a tight data-plane mesh, when latency matters, or when broker overhead is unacceptable.
 
 Apps pick per stage, from config alone: a binary built with both features reads from Kafka or takes a gRPC push.
 
@@ -166,3 +166,26 @@ The Vector-compat shim moved to [backends-grpc-vector-compat.md](backends-grpc-v
 ### Sending over gRPC
 
 Sending over gRPC moved to [backends-grpc.md](backends-grpc.md#sending-over-grpc).
+### Providers
+
+Providers moved to [backends-kafka.md](backends-kafka.md#providers).
+
+### Connection and security
+
+Connection and security moved to [backends-kafka.md](backends-kafka.md#tls-and-ca-trust), and its security floor to [backends-kafka.md](backends-kafka.md#security-floor).
+
+### Receiving and committing
+
+Receiving and committing moved to [backends-kafka-receiving.md](backends-kafka-receiving.md#receiving-and-committing).
+
+### Lag and statistics
+
+Lag and statistics moved to [backends-kafka-lag.md](backends-kafka-lag.md).
+
+### Testing against a real broker
+
+Testing against a real broker moved to [backends-kafka-outages.md](backends-kafka-outages.md#testing-against-a-real-broker).
+
+### Receiving
+
+gRPC receiving moved to [backends-grpc-receiving.md](backends-grpc-receiving.md).

@@ -221,3 +221,25 @@ Source: [../../src/transport/routed.rs](../../src/transport/routed.rs).
 - [../architecture.md](../architecture.md) -- data-plane stage model
 - [../integration.md](../integration.md) -- wiring for receiver/fetcher
 - [../feature-flags.md](../feature-flags.md) -- feature flags per backend
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### `Config shape`
+
+`Config shape` is now [Route config](#route-config).
+
+### Named destinations, and the wire key
+
+Named destinations and the wire key moved to [routing-sends.md](routing-sends.md#named-destinations-and-the-wire-key).
+
+### Fan-out
+
+Fan-out moved to [routing-sends.md](routing-sends.md#fan-out).
+
+### Batches
+
+Batches moved to [routing-sends.md](routing-sends.md#batches).
