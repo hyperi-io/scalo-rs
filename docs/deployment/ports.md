@@ -50,7 +50,7 @@ A port without `when` is always on: in every `EXPOSE`, `expose_ports` and publis
 
 ## What every port must be
 
-`DeploymentContract::validate()` runs first in every generator and in `generate-artefacts`, which return `InvalidContract` and write nothing when it fails. It needs, for each extra port:
+`DeploymentContract::validate()` runs first in the Dockerfile, runtime-stage, Compose and container-manifest generators and in `generate-artefacts`, which return `InvalidContract` and write nothing when it fails. `emit_config_artifacts` doesn't validate, so a direct caller runs `validate()` first. It needs, for each extra port:
 
 - a name Kubernetes takes -- 1 to 15 lowercase letters, digits and single inner hyphens, with at least one letter (`syslog-udp`, not `Syslog_UDP`)
 - a protocol of TCP, UDP or SCTP, in any case
@@ -85,7 +85,7 @@ fn every_listener_has_a_port() {
 
 `generate-artefacts` runs the same check first and writes nothing while it has a finding.
 
-Neither `bound_from` nor `unbound_listen_paths` changes a byte of any generated artefact.
+`bound_from` and `unbound_listen_paths` change listener validation and the contract JSON, and no byte of the Dockerfile, Compose or Kubernetes output.
 
 
 ## Dials
@@ -104,12 +104,11 @@ struct Buffer {
 }
 ```
 
-`dials(config_schema)` returns every marked node by dotted path, with local
+`dials(config_schema)` returns the marked nodes by dotted path, one a path, so a nested or conflicting marker at the same path isn't returned twice, with local
 `$ref`s inlined. A chart assembler copies exactly those nodes into the chart's
 `values.schema.json` under `config`, so an operator gets a typed, bounded value
 for each dial and every other config key passes through unvalidated. Narrowing a
-dial's constraint or removing a dial is a breaking change: a value an operator
-stored fails every later render.
+dial's constraint is a breaking change, because a value an operator stored then fails every later render. Removing a dial drops its validation, so the value passes through unchecked.
 
 
 ## Hot paths

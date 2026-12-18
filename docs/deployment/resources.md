@@ -33,7 +33,7 @@ singleton: true,
 | `size` | `"1Gi"` | the claim's requested size |
 | `when` | `None` | a `PortCondition` read as for ports |
 
-A persistent path's claim is `<chart name>-<name>`. An empty `size_limit` is no cap, and a `when` of `None` is always.
+A persistent path's claim is `<fullname>-<name>`, where fullname is `fullnameOverride`, else the chart name. A path's `persistence.existingClaim` value mounts an existing claim instead, and the chart creates none. An empty `size_limit` is no cap, and a `when` of `None` is always.
 
 `ResourcesContract` has `requests` and `limits`, each a `ResourceList` of `cpu` and `memory` quantities, and empty is unset. `SecurityContract` has:
 

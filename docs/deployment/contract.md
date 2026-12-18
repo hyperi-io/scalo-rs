@@ -354,7 +354,7 @@ The public items of `scalo::deployment`, each with its job.
 | `DeploymentContract::binary()` | the binary name, else `app_name` |
 | `DeploymentContract::config_filename()` / `config_dir()` | split `config_mount_path` |
 | `DeploymentContract::undeclared_listeners()` | [listener coverage](ports.md#ports) |
-| `DeploymentContract::assert_listeners_declared()` | the same, as an assertion |
+| `assert_listeners_declared(&contract)` | the same, as a test assertion |
 | `ImageProfile::{Production, Development}` | the profile enum |
 | `HealthContract` | the `/livez`, `/readyz` and `/metrics` paths |
 | `PortContract` | a container port beyond `metrics_port` |
@@ -381,7 +381,7 @@ The public items of `scalo::deployment`, each with its job.
 
 </details>
 
-`validate()` runs first in every generator. `PortContract` is built with `tcp` or `udp`, gated with `when_*` and linked with `bound_from`. A `UDP` protocol, in any case, reaches Compose as `"514:514/udp"` and `EXPOSE` and `expose_ports` as `514/udp`, and `validate()` rejects any protocol but TCP, UDP or SCTP. `OciLabels` holds `title`, `description`, `vendor`, `licenses` and `copyright`.
+`validate()` runs first in the Dockerfile, runtime-stage, Compose and manifest generators. `PortContract` is built with `tcp` or `udp`, gated with `when_*` and linked with `bound_from`. A `UDP` protocol, in any case, reaches Compose as `"514:514/udp"` and `EXPOSE` and `expose_ports` as `514/udp`, and `validate()` rejects any protocol but TCP, UDP or SCTP. `OciLabels` holds `title`, `description`, `vendor`, `licenses` and `copyright`.
 
 `oci_labels.licenses` and `oci_labels.copyright` name the app's licence and copyright holder. `licenses` sets the `org.opencontainers.image.licenses` label and the generated Dockerfile's `# License` header line, and `copyright` sets its `# Copyright` line. Both are empty by default, and an empty one writes no label and no line, so an app's artefacts carry only the terms the app states.
 
