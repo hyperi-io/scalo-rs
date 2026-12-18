@@ -30,7 +30,7 @@
 //! [load-shed] -> rate-limit -> adaptive(AIMD) -> timeout -> sender
 //! ```
 //!
-//! ARC discovers the downstream's safe concurrency from RTT/error feedback
+//! ARC discovers the downstream's safe concurrency from loss feedback
 //! (`min_limit` floors at 1 so a failing sink can never deadlock at zero). It is
 //! the OUTBOUND sink limiter only -- kept distinct from the inbound worker-AIMD
 //! so the two never double-regulate. At the limit an attempt parks on the
