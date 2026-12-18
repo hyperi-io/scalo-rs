@@ -191,6 +191,7 @@ The rest are optional, and a method marked with a feature exists only when that 
 - `on_config_loaded` reports on each loaded config before the idle gate: what it accepted but won't apply.
 - `work_state` (`lifecycle`) is the emptiness predicate, so a valid but workless config idles rather than being rejected.
 - `readiness_check` is the app's readiness criterion, installed before `run_service` starts ([Readiness check](#readiness-check)).
+- `managed_source` (`config`) names the Group Policy or MDM store the cascade merges after the config files and before env vars.
 - `scaling_components` (`scaling`) registers app-specific KEDA signals such as lag and queue depth.
 - `version_check_defaults` (`version-check`) supplies the service's releases endpoint. The cascade overlays it, and `version_check.enabled: false` always wins.
 
@@ -217,7 +218,8 @@ writing any extra code:
 - `generate-artefacts --output-dir <dir> [--memory-profile <file>]` loads config once, best-effort, and writes `metrics-manifest.json`, `deployment-contract.json`, `container-manifest.json`, `Dockerfile.runtime`, and `config-schema.*` and `capability-catalog.*` when the contract has them. `--memory-profile` puts a `bench-memory` profile in the contract's `memory`. It writes nothing for a contract whose `default_config` binds a listener no port declares, or that sets `memory` in code.
 - `bench-memory [--output <file>]` builds the runtime as `run` does, runs `bench_pipeline` under the standard load and writes the memory profile ([resources.md](../deployment/resources.md#memory)). It needs the `bench-memory` feature, and exits non-zero for an app with no `bench_pipeline`.
 - `config-schema --dir <dir>` writes `config-schema.{json,yaml}` and `capability-catalog.{json,yaml}` from the app's config and capability catalogue, with the `deployment` feature.
-- `top` is the live metrics TUI, with the `top` feature.
+
+With the `top` feature `top` is the live metrics TUI, and with `tls`, `tls names` prints each TLS profile's lists, the exception names it accepts and the presets.
 
 `config-check` exists so CI can validate config without booting the
 service. `metrics-manifest` and `generate-artefacts` exist so CI can
