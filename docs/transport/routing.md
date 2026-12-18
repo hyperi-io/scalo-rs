@@ -228,9 +228,7 @@ Source: [../../src/transport/routed.rs](../../src/transport/routed.rs).
 
 These sections moved to the pages named below, and each heading keeps its old anchor.
 
-### `Config shape`
-
-`Config shape` is now [Route config](#route-config).
+<a name="config-shape"></a>The route config fields are now under [Route config](#route-config).
 
 ### Named destinations, and the wire key
 

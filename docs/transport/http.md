@@ -130,6 +130,4 @@ Source: [../../src/transport/http/send.rs](../../src/transport/http/send.rs), [.
 
 These sections moved to the pages named below, and each heading keeps its old anchor.
 
-### `Body shape`
-
-`Body shape` is now [Request body](#request-body).
+<a name="body-shape"></a>The request body section is now [Request body](#request-body).
