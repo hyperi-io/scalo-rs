@@ -1,10 +1,69 @@
-# Architecture
+# scalo architecture
 
-The crate is organised in five layers. Code in a higher layer can depend on
-lower layers but never the other way round. Most modules are feature-gated,
-so a consumer pays for what it wires in.
+scalo is the runtime a Rust data service is built on: the app hands itself to `run_app`, and scalo wires config, logging, metrics, self-regulation and shutdown around it. The app builds its own pipeline over scalo's transports, and a deployment contract it declares writes the artefacts the scalo-service chart deploys.
 
-Each layer builds on the layers to its right, with two exceptions in layer 1: `shutdown` reads the runtime context and `metrics` holds the memory guard and scaling pressure handles.
+```mermaid
+flowchart LR
+    accTitle: L3 Components -- scalo
+    accDescr: An app hands itself to run_app, which builds the ServiceRuntime, builds its own pipeline, and fills in a deployment contract. The runtime wires the core pillars, self-regulation and the worker pool and batch engine. The pipeline sends through the transports. The contract writes the Dockerfile and contract JSON that the scalo-service chart renders.
+
+    app["Your ServiceApp"]
+    runtime[["ServiceRuntime"]]
+    pipeline[["Pipeline"]]
+    contract[["Deployment<br/>contract"]]
+    pillars["Core pillars"]
+    regulation[["Self-regulation"]]
+    workers["Worker pool,<br/>batch engine"]
+    transports[["Transports"]]
+    artefacts[("Dockerfile and<br/>contract JSON")]
+    chart["scalo-service<br/>chart"]
+
+    app --> runtime
+    app --> pipeline
+    app --> contract
+    runtime --> pillars
+    runtime --> regulation
+    runtime --> workers
+    pipeline --> transports
+    contract --> artefacts
+    artefacts --> chart
+
+    classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
+    classDef store fill:#DDF3EC,stroke:#00785A,stroke-width:1px,color:#0B3327
+    classDef ext fill:#EEF0F2,stroke:#6B7280,stroke-width:1px,stroke-dasharray:4 3,color:#1F2937
+    class app ext
+    class artefacts store
+```
+
+*Figure 1. L3 Components -- scalo. Your ServiceApp is the app built on scalo, outside the library.* Up: top of scalo-rs. Down: [L4 Detail -- Module layers](#module-layers), [L4 Detail -- Service lifecycle](runtime/service-runtime.md), [L4 Detail -- Self-regulation loop](self-regulation.md), [L4 Detail -- Pipeline stages](pipeline/README.md), [L4 Detail -- Transport traits](transport/README.md), [L4 Detail -- Contract to chart](deployment/contract.md).
+
+## How data flows
+
+1. The app implements `ServiceApp` and calls `run_app`, which builds the ServiceRuntime.
+2. The runtime wires the core pillars, self-regulation and shutdown, and the worker pool and batch engine when `worker-pool` or `worker-batch` is on. It hands itself to the app's `run_service`.
+3. In `run_service` the app builds its pipeline: transports, a tiered sink or sink stack, and the DLQ. Records move from a receiving transport through the app's processing to a sending one.
+4. Self-regulation watches memory and pressure and gates the inbound receive, so a slow downstream slows the source.
+5. Separately, at build time, `generate-artefacts` writes `Dockerfile.runtime` and `deployment-contract.json` from the app's contract, and `generate_dockerfile()` writes a full Dockerfile. The JSON is copied into the app's chart as `files/contract.json`, and the scalo-service chart renders the Kubernetes objects from it.
+
+## Components
+
+Each part links to its page.
+
+| Part | Role |
+| --- | --- |
+| [ServiceRuntime](runtime/service-runtime.md) | built by `run_app`, holds the shared services and workers |
+| [Core pillars](core-pillars/README.md) | config, logging, metrics, tracing, health, shutdown |
+| [Self-regulation](self-regulation.md) | memory guard, scaling pressure and the inbound gate |
+| [Worker pool, batch engine](pipeline/worker-pool.md) | the pool (`worker-pool`), the engine (`worker-batch`) |
+| [Pipeline](pipeline/README.md) | tiered sink, sink stack, spool and DLQ |
+| [Transports](transport/README.md) | Kafka, gRPC, HTTP, file, pipe, memory, syslog, OTLP |
+| [Deployment contract](deployment/contract.md) | the image, ports, probes and scaling a service needs |
+| [Dockerfile and contract JSON](deployment/artefacts.md) | generated from the contract |
+| [scalo-service chart](../charts/scalo-service/README.md) | renders the Kubernetes objects |
+
+### Module layers
+
+The crate's modules sit in five layers, and a layer mostly builds on the layers to its right. The exceptions are known: `config` and the logger read `env`, `shutdown` reads the runtime context, `metrics` holds the memory guard and scaling pressure handles, and the governor pauses Kafka partitions.
 
 ```mermaid
 flowchart LR
@@ -13,8 +72,8 @@ flowchart LR
 
     l5["Layer 5<br/>App scaffolding"]
     l4["Layer 4<br/>Pipeline"]
-    l3["Layer 3<br/>Transport and I/O"]
-    l2["Layer 2<br/>Runtime and<br/>self-regulation"]
+    l3["Layer 3<br/>Transport, I/O"]
+    l2["Layer 2<br/>Runtime"]
     l1["Layer 1<br/>Core pillars"]
 
     l5 --> l4
@@ -25,120 +84,67 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Module layers. An arrow points at the layer a layer builds on, and every layer may use any layer to its right.* Up: [L3 Components -- scalo](README.md).
+*Figure 2. L4 Detail -- Module layers. An arrow points at the layer a layer builds on, and every layer may use any layer to its right.* Up: [L3 Components -- scalo](architecture.md).
 
-Two modules sit inside another rather than calling it: `transport::filter` lives inside every transport backend, and `sink-stack` wraps a transport sender.
+Two modules change how calls cross layer 3: `transport::filter` runs inside every transport backend, and `sink_stack` wraps a transport sender. Each module's feature, and what it pulls in, is in [feature-flags.md](feature-flags.md).
 
----
+- 1 Core pillars: `config`, `logger`, `metrics`, `otel_tracing`, `health`, `shutdown`.
+- 2 Runtime: `env`, `runtime`, `memory`, `scaling`, `governor`, `concurrency`.
+- 2 Matching: `strmatch`, `parse`, `expression`.
+- 3 Transport: `transport`, `transport::filter`, `compression`, `output` (`output-file`).
+- 3 I/O: `http_server`, `http_client`, `secrets`, `directory_config`.
+- 4 Pipeline: `spool`, `tiered_sink`, `sink_stack`, `worker`, `dlq`.
+- 5 Scaffolding: `cli`, `top`, `deployment`, `version_check`.
 
-## Module map
+## External dependencies
 
-### L1 - Core pillars (wired by run_app)
+- A Kafka broker for `transport-kafka`, through librdkafka. How a release image links it and OpenSSL is in [deployment/native-deps.md](deployment/native-deps.md).
+- An OTLP collector for metric push and spans, pointed at localhost by default. A blank endpoint, `metrics.otel.enabled: false` or `otel_tracing.enabled: false` turns that path off.
+- Prometheus, or anything that scrapes `/metrics` on the metrics listener.
+- A secrets backend: files, OpenBao or Vault, or AWS Secrets Manager. Each sits behind the `SecretProvider` trait, so a backend swaps without touching the caller.
+- [grippo](pipeline/grippo.md) for pattern matching, parsing and scrubbing.
+- Local disk for the spool and the file DLQ.
 
-| Module | Feature | Purpose |
-| -------- | --------- | --------- |
-| `config` | `config` (default) | 7-layer cascade (CLI -> env -> .env -> YAML -> defaults), section registry, hot reload with `config-reload`, the `/config` endpoint on `HttpServer` |
-| `logger` | `logger` (default) | `tracing-subscriber` with JSON/text autodetect, RFC 3339 timestamps, sensitive-field masking, flood-control helpers |
-| `metrics` | `metrics` or `otel-metrics` (`metrics-core` and `metrics-process` are the parts they pull in) | Lock-free counters/gauges/histograms, Prometheus exporter, `/metrics` + `/metrics/manifest`, OTLP metrics push |
-| `otel_tracing` | `otel`, `otel-tracing`, and `metrics`, which pulls `otel-metrics` and `otel-tracing` | OTLP exporter, OTel SDK bridge for `tracing` spans |
-| `health` | `health` | `HealthRegistry`, which `/readyz` consults |
-| `shutdown` | `shutdown` | `CancellationToken`, SIGTERM/SIGINT (Windows console close and shutdown), K8s pre-stop delay |
+## Deployment variants
 
-Pillars are singletons. Modules in higher layers call into them via macros
-(`tracing::info!`, `metrics::counter!`) or global getters
-(`config::get`). No handle passing.
+- Features decide what compiles, and config decides which transport runs. A service compiles every transport it may be pointed at and picks one at start.
+- `env` detects Kubernetes, Docker, another container or bare metal, and fills the pod metadata in the runtime context. The logger picks JSON or text from the terminal, CI and the OTLP endpoint, and the memory guard reads its limit from the cgroup.
+- Linux is the target. What differs on macOS and Windows is in [platforms.md](platforms.md).
 
-### L2 - Runtime and self-regulation
+## Design considerations
 
-| Module | Feature | Purpose |
-| -------- | --------- | --------- |
-| `env` | always | Detect environment (Kubernetes, Docker, container, bare metal), `RuntimeContext` singleton (pod, namespace, node, container id, memory limit, CPU quota) |
-| `runtime` | `runtime` | XDG/container-aware paths (`RuntimePaths`) |
-| `memory` | `memory` | `MemoryGuard` - cgroup-aware OOM prevention with auto-detected limits, and `MemoryBudget`, one producer's byte cap under it |
-| `scaling` | `scaling` | `ScalingPressure` - KEDA external-scaler signal (0.0-100.0) |
-| `governor` | `governor` | `UnifiedPressure` self-regulation gate - latches a hard memory signal with weighted soft signals under hysteresis, driving inbound backpressure |
-| `concurrency` | `concurrency` | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` - fire-and-forget, timer, command-queue primitives |
-| `strmatch` | `strmatch` | grippo's string matcher, re-exported: `Byte`, `Literal`, `LiteralSet`, `Regex` |
-| `parse` | `parse` | grippo's layered parse driver, re-exported, with `ParseConfig` from the cascade and `PARSERS` by name |
-| `expression` | `expression` | [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) evaluator (used by transport filters) |
+- Reliability: backpressure gates the inbound receive, never the outbound drain. A tiered sink spills to disk on backpressure and retry-after, dead-letters a permanent rejection, and passes a fatal error up. The sink stack keeps at-least-once delivery through retries and timeouts.
+- Operations: `/livez` and `/readyz` are served on the metrics listener, and shutdown waits out the Kubernetes pre-stop delay before it drains.
+- Security: the logger masks the secret and personal-data fields it recognises, and the `/config` endpoint is opt-in and redacted.
+- Performance: a transport with no filters set pays one check per receive and one per send for the filter engine.
 
-### L3 - Transport and I/O
+## Why it's built this way
 
-| Module | Feature | Purpose |
-| -------- | --------- | --------- |
-| `transport` | `transport`, `transport-{kafka,grpc,memory,file,pipe,http}` | Trait architecture (`TransportBase`, `TransportSender`, `TransportReceiver`, `Transport`), `AnySender` enum dispatch, factory |
-| `transport::filter` | `transport` (the two CEL tiers need `expression`) | 3-tier engine (grippo-lowered over raw bytes / compiled CEL / complex CEL) embedded in every backend |
-| `http_server` | `http-server` | axum-based server serving `/livez`, `/readyz`, `/health/detailed` and `/config`. `/metrics` and `/metrics/manifest` are on the `MetricsManager` listener |
-| `compression` | always (types), `compression` and `compression-snappy` (engines) | `Codec`, `Compression` and `Accepts`, the one `compression` key every surface reads, and the zstd, LZ4, gzip and snappy engines ([compression.md](compression.md)) |
-| `http_client` | `http` | `reqwest`, retried by `backon` on the `scalo::backoff` schedule |
-| `secrets` | `secrets`, `secrets-vault`, `secrets-aws` | `SecretsManager` over the `SecretProvider` trait, with file, OpenBao/Vault and AWS Secrets Manager providers |
-| `directory_config` | `directory-config`, `directory-config-git` | YAML directory store with optional `git2` |
-| `output` | `output-file` | NDJSON file output sink |
+- `metrics` reads its section through `cascade::section`, which returns the defaults when `config` is off.
+- Config, logging and metrics are global singletons. Higher layers reach them through macros (`tracing::info!`, `metrics::counter!`) and getters (`config::get`), so no handle gets passed down the stack.
+- Default features are `config` and `logger` and nothing else, so a service that only wants config doesn't compile the transport tree.
+- A module depends on a layer above it only in the exceptions listed under [Module layers](#module-layers), and in test support. A module compiled without the one above can't name it, so the feature graph enforces most of this.
+- Transport is config-driven, so one binary can move from Kafka to gRPC with a config change rather than a rebuild.
+- The `metrics` feature turns on Prometheus, OTLP metric push and OTLP span export together. Opting out is config, because a service serving `/metrics` alone has no telemetry path out of a cluster without a scraper.
 
-### L4 - Pipeline
+Some feature edges aren't visible from the layer names:
 
-| Module | Feature | Purpose |
-| -------- | --------- | --------- |
-| `spool` | `spool` | Disk-backed async FIFO queue (`src/yaque`, derived from yaque 0.6.6, + `compression`), with a per-record codec tag, write time and CRC32C check (`crc`, on by default) |
-| `tiered_sink` | `tiered-sink` | Transport + spool + circuit breaker + background drain |
-| `sink_stack` | `sink-stack` | Outbound control stack - composes timeout, load-shed, concurrency-limit, retry/backoff and rate-limit around a transport sender (tower `ServiceBuilder`), and preserves at-least-once |
-| `worker::pool` | `worker-pool` | `AdaptiveWorkerPool` (rayon + tokio), pressure-based scaling |
-| `worker::engine` | `worker-batch` | `BatchEngine` - SIMD parse (`sonic-rs`), pre-route filter, field interning |
-| `dlq` | `dlq`, `dlq-kafka`, `dlq-http` | DLQ sink with file always available, Kafka/HTTP backends opt-in |
+- `worker-batch` depends on `worker-pool`, which depends on `metrics` and `config`.
+- `tiered-sink` doesn't enable `spool`. It runs its own queue from `src/yaque` through the crate-private `spool_codec` it shares with `spool`.
+- `dlq` needs `concurrency` for the `BackgroundSink` actor that drains queued entries.
+- `transport-trace` and `transport-otlp` are the transport features that pull in OpenTelemetry. `transport-trace` takes the `opentelemetry` API crate alone, and `transport-otlp` the SDK and protos too.
+- `cli-service` pulls `cli`, `health`, `metrics`, `memory`, `scaling`, `shutdown`, `governor` and `lifecycle`, because the ServiceRuntime wires all of them. It pulls no transport, `sink-stack` or `worker-pool`, and an app that moves data declares the ones it uses.
 
-### L5 - App scaffolding
+## Diagram map
 
-| Module | Feature | Purpose |
-| -------- | --------- | --------- |
-| `cli` | `cli` | `clap` types: `CommonArgs`, `StandardCommand`, `VersionInfo`, output helpers |
-| `cli` (service items) | `cli-service` | `ServiceApp` trait, `run_app`, `ServiceRuntime` - full data-plane app scaffolding |
-| `top` | `top` | TUI metrics dashboard (`ratatui`) |
-| `deployment` | `deployment`, `deployment-smoke` | `DeploymentContract`, generators for Dockerfile / runtime stage / Compose fragment / container manifest. The scalo-service chart renders the Kubernetes objects |
-| `version_check` | `version-check` | Startup HTTP probe to the version API |
+- Figure 1, L3 Components -- scalo (this page)
+  - Figure 2, L4 Detail -- Module layers (this page)
+  - [L4 Detail -- Service lifecycle](runtime/service-runtime.md)
+  - [L4 Detail -- Self-regulation loop](self-regulation.md)
+  - [L4 Detail -- Pipeline stages](pipeline/README.md)
+  - [L4 Detail -- Transport traits](transport/README.md)
+  - [L4 Detail -- Contract to chart](deployment/contract.md)
 
----
+## What's next
 
-## Layering rules
-
-1. Outside test support and the two layer-1 exceptions above, a module never depends upward: `transport` cannot import from `cli`, and `config` cannot import from `worker`. A module compiled without the one above it cannot name it, so the feature graph enforces most of this.
-2. Pillars depend on each other only where they must. `metrics` logs through `tracing` and reads its `metrics` section through `cascade::section`, which returns the defaults when `config` is off.
-3. L2 modules work standalone. `MemoryGuard`, `ScalingPressure` and `strmatch` run without the L4 pipeline above them.
-4. L3 transports always embed the filter engine. With no filters configured it is a no-op: one `has_inbound_filters()` check per receive and one `has_outbound_filters()` check per send.
-5. L4 pipeline modules compose L3 transports with L2 runtime concerns. `tiered_sink` is the clearest case: a transport plus a disk spool plus a circuit breaker that reports to the `HealthRegistry`.
-6. L5 scaffolding glues the whole stack. `run_app` builds the `ServiceRuntime`, which wires the pillars, runtime, pipeline primitives and shutdown into the one object `run_service` receives. `DeploymentContract` does the same for shipping: from one struct the generators write the Dockerfile, runtime stage, Compose fragment and container manifest, and `to_json` writes the contract the scalo-service chart renders from.
-
----
-
-## Feature defaults
-
-- `default = ["config", "logger"]`. Nothing else. Apps explicitly opt in.
-- Trimmed defaults keep the "I-just-want-config" use case off the full
-  transitive dependency set.
-- See [feature-flags.md](feature-flags.md) for the full tree and which
-  features pull in which.
-
----
-
-## Where the dependency graph gets non-obvious
-
-A handful of dependencies aren't visible from layer naming alone:
-
-- `worker-batch` depends on `worker-pool` (the engine sits on top of the
-  pool), which in turn depends on `metrics` and `config`.
-- `tiered-sink` does not enable `spool`. It runs a separate queue from `src/yaque` through the crate-private `spool_codec` it shares with `spool`, plus an L3 transport.
-- `dlq` needs `concurrency` (L2) for the `BackgroundSink` actor that
-  drains queued entries.
-- `transport-trace` is the *only* transport feature that pulls in OpenTelemetry, and it takes the `opentelemetry` API crate, not the SDK. Apps that send/receive without distributed tracing avoid that dep entirely.
-- `cli-service` (L5) reaches across the whole stack - it pulls `cli + health + metrics + memory + scaling + shutdown + governor + lifecycle` because the `ServiceRuntime` that `run_app` builds wires all of them. It pulls no transport, and neither `sink-stack` nor `worker-pool`: an app that moves data or runs a pool declares what it uses.
-
-Read [feature-flags.md](feature-flags.md) for the full feature-to-feature
-edges and [auto-wiring.md](auto-wiring.md) for which dependencies are
-auto-wired vs explicit.
-
----
-
-## Project facts
-
-- Edition 2024, MSRV as `rust-version` in `Cargo.toml`.
-- Sibling lib: `scalo-py`, the Python control-plane equivalent.
-- Downstream: the DFE Rust services consume `scalo` in lockstep. dfe-infra's `suite.yaml` lists them.
+The full feature tree is in [feature-flags.md](feature-flags.md), building a service step by step is in [integration.md](integration.md), and what's wired for you is in [auto-wiring.md](auto-wiring.md). The config reference is [core-pillars/config.md](core-pillars/config.md), and how to work in this repo is in the Context section of [CONTRIBUTING.md](../CONTRIBUTING.md#context). scalo-py is the Python control-plane sibling. Edition 2024, and the MSRV is `rust-version` in `Cargo.toml`.

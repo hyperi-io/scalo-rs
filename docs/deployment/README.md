@@ -11,12 +11,14 @@ so a reviewer sees the diff when the contract changes.
 
 | Doc | Covers |
 | --- | --- |
-| [contract.md](contract.md) | `DeploymentContract` fields, schema versioning and its JSON Schema, dials, cascade keys |
+| [contract.md](contract.md) | `DeploymentContract` fields, schema versioning, cascade keys |
+| [ports.md](ports.md) | ports and their conditions, dials, hot paths |
+| [resources.md](resources.md) | writable paths, resources, security, memory |
 | [artefacts.md](artefacts.md) | what each generator emits, file by file |
-| [../../charts/scalo-service/README.md](../../charts/scalo-service/README.md) | the library chart that renders a contract, and how to assemble a thin chart |
-| [native-deps.md](native-deps.md) | feature to APT package map, base release resolution |
+| [scalo-service chart](../../charts/scalo-service/README.md) | the library chart, and assembling a thin chart |
+| [native-deps.md](native-deps.md) | feature to APT package map, base release |
 | [keda.md](keda.md) | `KedaContract`, the triggers the chart derives, fallback HPA |
-| [conformance.md](conformance.md) | test harness: every acknowledged record arrives, under injected faults |
+| [conformance.md](conformance.md) | the harness proving acknowledged records arrive |
 
 Two things bite people, both covered in [native-deps.md](native-deps.md):
 runtime package names are release-specific, and a digest-pinned base image

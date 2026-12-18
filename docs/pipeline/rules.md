@@ -216,7 +216,7 @@ let rules = shared.get();
 
 On each change the section is read and compiled, and the new set replaces the old only when it compiles. A file that fails to read, parse or compile leaves the running set in place, logs the error and counts `config_reloads_total{result="error"}`.
 
-List the section in the deployment contract's `hot_paths` ([../deployment/contract.md](../deployment/contract.md#hot-paths)). The scalo-service chart then leaves it out of the pod's config checksum, so an edit reaches the mounted file and this reloader without rolling the pods.
+List the section in the deployment contract's `hot_paths` ([../deployment/contract.md](../deployment/ports.md#hot-paths)). The scalo-service chart then leaves it out of the pod's config checksum, so an edit reaches the mounted file and this reloader without rolling the pods.
 
 ---
 

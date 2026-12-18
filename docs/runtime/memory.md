@@ -1,143 +1,67 @@
 # Memory
 
-`MemoryGuard` is the cgroup-aware OOM-prevention layer. It tracks
-process memory against a detected or configured limit and exposes a
-fast atomic `under_pressure()` check that hot-path code reads to
-decide whether to accept more work or shed load.
+`MemoryGuard` is the cgroup-aware OOM-prevention layer. It tracks process memory against a detected or configured limit, and hot-path code reads its atomic `under_pressure()` check to decide whether to take more work or shed load.
 
-It is a *guard*, not a *limit*. scalo never OOM-kills its own
-process and takes no allocator dependency (and `#![deny(unsafe_code)]`).
-It surfaces pressure, and the caller decides what to do with it.
+It's a guard, not a limit. scalo never OOM-kills its own process and takes no allocator dependency ([allocator.md](allocator.md)), with `#![deny(unsafe_code)]`. It reports pressure, and the caller decides what to do with it.
 
----
+The kernel OOM-kills the process when the cgroup limit is hit, the worst outcome: in-flight requests vanish, on-disk state can tear, and Kubernetes restarts the pod with no graceful drain. `MemoryGuard` lets the process refuse new work before the kernel gets there.
 
-## Why guard, not limit
+Memory pressure brakes inbound intake and never the outbound drain, because gating the drain deadlocks by stopping the thing that frees memory ([backpressure.md](../backpressure.md), [self-regulation.md](../self-regulation.md)). The guard publishes the ratio and owns none of these policies:
 
-The kernel OOM-kills the process when the cgroup limit is hit -- the
-worst outcome: in-flight requests vanish, on-disk state can tear, K8s
-restarts the pod with no graceful drain. `MemoryGuard` lets the
-process refuse new work *before* the kernel reaches for the axe.
-
-Memory pressure brakes INBOUND intake only -- never the outbound
-drain. Gating the drain deadlocks (you stop the thing that frees
-memory). See [../backpressure.md](../backpressure.md) and [../self-regulation.md](../self-regulation.md).
-
-| Consumer | Behaviour on `under_pressure()` |
-| ---------- | -------------------------------- |
+| Reader | On `under_pressure()` |
+| --- | --- |
 | HTTP server | 503 Service Unavailable |
-| Kafka receiver | Pause its assigned partitions |
-| `BatchEngine` | Smaller batches, more frequent flushes |
-| `ScalingPressure` | Jump the KEDA signal to 100 past its memory gate |
-| Spool and tiered-sink drain | Reserve each record before reading it. A refusal ends the read after its first record, so the drain goes on in smaller batches |
+| Kafka receiver | pause its assigned partitions |
+| `BatchEngine` | smaller batches, more frequent flushes |
+| `ScalingPressure`, fed through `set_memory` | jump the KEDA signal to 100 past its memory gate |
+| Spool and tiered-sink drain | reserve each record before it reads it |
 
-The guard publishes the ratio, and it owns none of these policies.
-
----
+A drain whose reservation is refused ends that read after its first record, so it goes on in smaller batches.
 
 ## Limit detection
 
-`MemoryGuard::new(config)` reads `config.limit_bytes`. Zero (the
-default) auto-detects via `detect_memory_limit`:
+`MemoryGuard::new(config)` reads `config.limit_bytes`. Zero, the default, auto-detects with `detect_memory_limit`:
 
 | Priority | Source | File |
-| ---------- | -------- | ------ |
+| --- | --- | --- |
 | 1 | cgroup v2 | `/sys/fs/cgroup/memory.max` |
 | 2 | cgroup v1 | `/sys/fs/cgroup/memory/memory.limit_in_bytes` |
 | 3 | system memory | `sysinfo::System::total_memory()` |
 
-Detected limit is scaled by `cgroup_headroom` (default 0.85) to leave
-room for code, stack, allocator fragmentation, and cgroup-attributed
-page cache. Rust has no GC, so no spike headroom is needed -- the 15%
-gap is just the cost of being a process.
+The detected limit is scaled by `cgroup_headroom`, 0.85 by default, to leave room for code, stacks, allocator fragmentation and cgroup-charged page cache. Rust has no GC, so no spike headroom is needed. Where cgroup v2 sets `memory.high` below that figure the limit is `memory.high` instead, because the kernel throttles allocations there before `memory.max` OOM-kills (`detect_memory_high`, `effective_auto_limit`).
 
-Where cgroup v2 sets `memory.high` below that figure, the limit is
-`memory.high` instead, because the kernel throttles allocations there
-before `memory.max` OOM-kills (`detect_memory_high`, `effective_auto_limit`).
-
-A 4 GiB cgroup with defaults -> ~3.4 GiB effective limit, and backpressure
-at 80% of that (~2.72 GiB, ~68% of the real cgroup limit). Matches the
-OTel Collector's `limit_percentage: 80` philosophy.
-
----
+A 4 GiB cgroup on the defaults gets about 3.4 GiB of effective limit, and backpressure at 80% of that, about 2.72 GiB or 68% of the cgroup limit. That matches the OpenTelemetry Collector's `limit_percentage: 80`.
 
 ## Usage detection
 
-Both halves of the pressure ratio come from the kernel. `UsageSource`
-is resolved once per guard, in this order:
+Both halves of the pressure ratio come from the kernel. `UsageSource` is picked once per guard, in this order:
 
-| Priority | Source | File | Name in the init log |
-| ---------- | -------- | ------ | ---------------------- |
-| 1 | cgroup v2 | `/sys/fs/cgroup/memory.current` less `inactive_file` in `memory.stat` | `cgroup-v2` |
-| 2 | cgroup v1 | `/sys/fs/cgroup/memory/memory.usage_in_bytes` less `total_inactive_file` | `cgroup-v1` |
+| Rung | Source | Reads | Log name |
+| ---: | --- | --- | --- |
+| 1 | cgroup v2 | `memory.current` less `inactive_file` | `cgroup-v2` |
+| 2 | cgroup v1 | `memory.usage_in_bytes` less `total_inactive_file` | `cgroup-v1` |
 | 3 | procfs | `/proc/self/status` `VmRSS` | `proc-status` |
 | 4 | Windows working set | `GetProcessMemoryInfo` `WorkingSetSize` | `working-set` |
-| 5 | macOS task info | `proc_pidinfo(PROC_PIDTASKINFO)` `pti_resident_size` | `task-info` |
-| 6 | reservations | -- | `reservations` |
+| 5 | macOS task info | `pti_resident_size` | `task-info` |
+| 6 | reservations | - | `reservations` |
 
-Rungs 1 and 2 read the working set kubelet evicts on: the usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) do not trip the guard, whatever allocator the binary installed. Rung 3 covers a Linux host running no cgroup memory
-controller. It reads kB, so no page-size constant can be wrong on a 16K
-or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS. Rung 6 is the last resort where the OS exposes none of these: the guard then sees only bytes callers reserved by hand, and says so with a warn at init.
+Rung 1 reads `/sys/fs/cgroup/memory.current` and `inactive_file` from `memory.stat`, and rung 2 the same files under `/sys/fs/cgroup/memory/`. Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) mostly don't count, whatever allocator the binary installed, though a failed read of `memory.stat` leaves the full charge in place. Rung 3 covers a Linux host with no cgroup memory controller, and reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
 
-The reading is cached for 50 ms. The guard is sampled per payload on
-the receive path, and the kernel charges memory in per-CPU batches, so
-a reading is approximate below that interval anyway.
+Rung 6 is the last resort, where the OS exposes none of these. The guard then sees only bytes callers reserved by hand, and says so with a warning at init. A binary can add an allocator figure beside any rung with `set_heap_source` ([allocator.md](allocator.md)).
 
-### Admission ledger
+The reading is cached for 50 ms. The guard is sampled per payload on the receive path, and the kernel charges memory in per-CPU batches, so a reading is approximate below that interval anyway.
 
-Bytes admitted since that reading and not yet released are added to it, so a burst inside one window is charged against the limit instead of against a reading that predates it. A fresh sample restarts the ledger, marked before the file is read, so an admission racing the sample is double-counted rather than dropped.
+## The admission ledger
 
-A release names no lease, so it discharges the oldest charges first. A lease taken before a sample and released after it spends bytes the fresh reading counts, never a charge made since. While an older lease is outstanding, a newer one's release is spent on it: the ledger over-counts by at most what was outstanding at the sample, until that lease ends or the next sample. A release never discharges more than is outstanding, so a double release leaves no credit behind.
+Bytes admitted since the last reading and not yet released are added to it, so a burst inside one window is charged against the limit, not against a reading that came before it. A fresh sample restarts the ledger, marked before the file is read. The reading is a cached estimate, and a reader can briefly see the old sample against an empty ledger.
 
-`current_bytes()` is that estimate -- what the kernel charges, plus what
-has been admitted against the current reading. `reserved_bytes()` is the
-outstanding byte leases from `try_reserve`/`add_bytes` less `release`.
-They are different numbers and both are exposed.
+A release names no lease, so it discharges the oldest charges first. A lease taken before a sample and released after it spends bytes the fresh reading counts, never a charge made since. While an older lease is outstanding, a newer one's release is spent on it, so the ledger over-counts by at most what was outstanding at the sample, until that lease ends or the next sample. A release never discharges more than is outstanding, so a double release leaves no credit behind.
 
-### Heap source (allocator override, opt-in)
+`current_bytes()` is that estimate: what the kernel charges, plus what was admitted against the current reading. `reserved_bytes()` is the outstanding byte leases from `add_bytes`, and from `try_reserve` on rung 6, less `release`. They're different numbers, and both are exposed.
 
-`memory::set_heap_source(fn() -> usize)` registers a process-wide
-total-live-heap reader (set once at startup). The guard reads it beside
-the detected source and gates on the larger figure, so the reading is
-never below what the kernel charges. On its own the allocator figure is
-narrower than the cgroup: it cannot see thread stacks, mmap'd buffers,
-a C library's own allocations, or pages the allocator retains after a
-free. Where the guard has no usage source (its reservation counter, rung
-6), the heap source is the reading. `usage_source()` names it
-`max(explicit,cgroup-v2)`, or `explicit` on its own.
+`try_reserve(n)` checks a projected admission (`usage() + n <= limit`), and how it charges depends on the source. With a kernel source (rungs 1 to 5) it charges the ledger and leaves the reservation counter alone, because the kernel uncharges the bytes when they're freed, so callers behind it in the same cache window see the admission. With a heap source it checks the heap figure live and charges nothing. On rung 6 it charges the reservation counter, so each admission needs a `release`.
 
-The source is allocator-agnostic: pass `cap::Cap::allocated`, a
-jemalloc `stats.allocated` reader (advance the epoch inside the
-closure), or any `fn() -> usize`. scalo itself depends on no
-allocator -- the choice is the binary's.
-
-`try_reserve(n)` is a projected-admission check (`usage() + n <=
-limit`) against whichever source is in force, and does NOT mutate the
-reservation counter -- the kernel uncharges the bytes when they are
-freed, so no `release` is needed to keep the check honest. It does
-charge the ledger, so callers behind it in the same cache window see the
-admission.
-
----
-
-## Allocator
-
-scalo picks no allocator. The binary does, and jemalloc is the usual pick for a long-running, multi-threaded data-plane service: one set of heap stats and one profiling story.
-
-The guard does not read the allocator. In a container it reads the kernel's `memory.current`, which counts every page the process holds, arenas the allocator keeps after a free included. An allocator figure such as jemalloc's `stats.allocated` is read only when the binary registers it with `set_heap_source`, and the guard then takes the larger of it and the kernel figure.
-
-Why the `tikv-` names? The original `jemallocator` crate stopped at 0.5.4 on 2023-07-27. The TiKV project maintains it as `tikv-jemallocator`, from the same repo: <https://github.com/tikv/jemallocator>. So `tikv-` is the maintained line, not a side fork.
-
-Three crates, three jobs:
-
-- `tikv-jemalloc-sys` -- 'build jemalloc and link it in'. It compiles jemalloc's C source and statically links it into the binary. Nothing depends on it directly, it comes in under the other two. The version names the upstream build: `<crate version>+<jemalloc version>-<commit>`.
-- `tikv-jemallocator` -- the `#[global_allocator]` shim.
-- `tikv-jemalloc-ctl` -- 'ask jemalloc how much it holds'. Turn on its `stats` feature or there are no stats to read.
-
-Why not a native Rust allocator? Rust ships none of its own. Without jemalloc a binary gets the platform's C `malloc`, glibc on Linux. So the real choice is which C allocator, and jemalloc wins on heap stats and profiling, which mimalloc and snmalloc do not match.
-
----
-
-## Thresholds
+## Thresholds and the hot path
 
 ```yaml
 memory:
@@ -146,24 +70,9 @@ memory:
   cgroup_headroom: 0.85    # use 85% of detected cgroup limit
 ```
 
-```rust
-pub enum MemoryPressure {
-    Low,     // ratio < 0.5
-    Medium,  // 0.5 <= ratio < pressure_threshold
-    High,    // ratio >= pressure_threshold -- apply backpressure
-}
-```
+`pressure_threshold` is the one setting `under_pressure()` uses. The self-regulation latch uses `self_regulation.pause_above` and `resume_below` instead, so moving `pressure_threshold` doesn't move it. `under_pressure()` returns a bool, and `pressure()` returns `Low` (ratio under 0.5), `Medium` or `High` (at or over `pressure_threshold`) for log and metric labels. There's no separate warn, soft or hard tier.
 
-`pressure_threshold` is the only knob the hot path cares about. There
-is no separate warn/soft/hard tier: the hot-path API is binary
-(`under_pressure() -> bool`), and `pressure()` is for log/metric labels.
-
----
-
-## Hot-path API
-
-Lock-free atomics throughout, plus the usage file read at most once per
-50 ms.
+Every call is lock-free atomics, plus the usage file read at most once per 50 ms.
 
 ```rust
 let guard = Arc::new(MemoryGuard::new(MemoryGuardConfig::from_env("MYAPP")));
@@ -182,102 +91,57 @@ if guard.under_pressure() {
 }
 ```
 
-| Operation | Cost |
-| ----------- | ------ |
-| `try_reserve(n)` | one cached usage read + a compare-exchange that judges and charges the ledger in one step (rollback on the reservation counter only on rung 6) |
-| `add_bytes(n)` | two `fetch_add` + threshold update |
-| `release(n)` | two `try_update` -- the reservation counter floors at zero, the ledger discharges oldest-first and never past what is outstanding |
-| `under_pressure()` | one cached usage read + compare, one file read or OS call per 50 ms |
-| `pressure_ratio()` | the same read + one float division. Over 1.0 means a misconfigured limit |
+- `try_reserve(n)` is one cached usage read and a compare-exchange that checks and charges the ledger in one step. It rolls back the reservation counter on rung 6 only.
+- `add_bytes(n)` is two `fetch_add` and a threshold update.
+- `release(n)` is two `try_update`. The reservation counter floors at zero, and the ledger discharges oldest-first and never past what's outstanding.
+- `under_pressure()` is one cached usage read and a compare, with one file read or OS call per 50 ms.
+- `pressure_ratio()` is the same read and one division. Over 1.0 is a burst, retained memory or a limit set too low.
 
----
+## What reads the guard
 
-## Self-regulation
+`ServiceRuntime::build` builds the guard from the `memory` config section with the `{PREFIX}_MEMORY_*` env vars over it, and hands the `Arc<MemoryGuard>` to:
 
-Self-regulation (the `governor` feature) is ON by default. Opt out via
-`self_regulation.enabled = false`, after which nothing is constructed
-and the data path is byte-identical to pre-governor. It consumes the
-guard's pressure to drive the inbound brake and an AIMD byte budget.
-Memory the process holds can keep the ratio above the brake's
-release point with nothing coming in, so one hold lasts at most
-`self_regulation.max_hold_secs` (default 30). Its metrics are namespaced
-`self_regulation_*`. See SELF-REGULATION.
+- `AdaptiveWorkerPool`, through `set_memory_guard(...)`, which scales down under pressure.
+- `BatchEngine`, through `auto_wire(..., Some(&memory_guard))`, which cuts batch size under pressure.
+- The self-regulation governor, built from the same guard.
 
-`ScalingPressure` consumes the guard too: memory is a hard gate. When
-the ratio exceeds ~0.9 the autoscaler signal jumps straight to maximum
-to force scale-up before OOM-kill, bypassing the weighted composite.
+Apps read `runtime.memory_guard` directly. `{PREFIX}_MEMORY_LIMIT_BYTES` sets the limit, `{PREFIX}_MEMORY_PRESSURE_THRESHOLD` the threshold (0.80 by default) and `{PREFIX}_MEMORY_CGROUP_HEADROOM` the headroom (0.85 by default).
 
----
+Self-regulation (the `governor` feature) is on by default, and `self_regulation.enabled = false` turns it off. It reads the guard's pressure to drive the inbound brake and an AIMD byte budget, and one hold lasts at most `self_regulation.max_hold_secs` (30 by default). Its metrics are `self_regulation_*` ([self-regulation.md](../self-regulation.md)).
 
-## ServiceRuntime wiring
-
-`ServiceRuntime::build` constructs the guard from the `memory` config section
-with the `{PREFIX}_MEMORY_*` env vars over it, and hands the `Arc<MemoryGuard>` to:
-
-- `AdaptiveWorkerPool` via `set_memory_guard(...)` -- scales down under
-  pressure.
-- `BatchEngine` via `auto_wire(..., Some(&memory_guard))` -- reduces
-  batch size under pressure.
-- The self-regulation governor (built from the same guard).
-
-Apps read `runtime.memory_guard` directly. Env-var overrides
-(`MYAPP_MEMORY_LIMIT_BYTES`) work without bridging because `build` applies
-the flat `{PREFIX}_MEMORY_*` spellings over the config section.
-
-Env vars:
-
-- `{PREFIX}_MEMORY_LIMIT_BYTES` -- explicit override
-- `{PREFIX}_MEMORY_PRESSURE_THRESHOLD` -- float, default 0.80
-- `{PREFIX}_MEMORY_CGROUP_HEADROOM` -- float, default 0.85
-
----
+`ScalingPressure` takes memory through `set_memory` as a hard gate. Past `memory_gate_threshold`, 0.8 by default, the autoscaler signal jumps straight to its maximum, skipping the weighted composite, to force a scale-up before an OOM-kill.
 
 ## API surface
 
+The public items of the `memory` module and their job.
+
+<details><summary>The guard and its config</summary>
+
 | Item | Purpose |
-| ------ | --------- |
-| `memory::set_heap_source(fn() -> usize) -> bool` | Read an allocator figure beside the detected source, the larger winning (set-once, returns false if set) |
-| `MemoryGuard::new(config)` | Construct. Detects the usage source, and the limit if `limit_bytes == 0` |
-| `MemoryGuard::with_usage_source(config, source)` | Construct reading usage from a pinned `UsageSource` |
-| `MemoryGuard::try_reserve(n) -> bool` | Projected-admission check against current usage |
-| `MemoryGuard::add_bytes(n)` | Unchecked lease tracking -- data accepted |
-| `MemoryGuard::release(n)` | Saturating subtract on the reservation counter, oldest-first discharge of the ledger, so a release across a re-sample never erases a later charge |
-| `MemoryGuard::under_pressure() -> bool` | Hot-path probe |
-| `MemoryGuard::pressure() -> MemoryPressure` | Three-level enum for logs/labels |
-| `MemoryGuard::pressure_ratio() -> f64` | Usage as fraction of effective limit |
-| `MemoryGuard::current_bytes() -> u64` | What the kernel charges, plus bytes admitted since that reading |
-| `MemoryGuard::reserved_bytes() -> u64` | Outstanding byte leases, not process usage |
-| `MemoryGuard::usage_source() -> &'static str` | Which source is in force |
-| `MemoryGuard::limit_bytes() -> u64` | Effective limit (after headroom) |
-| `UsageSource` | `CgroupV2` / `CgroupV1` / `ProcStatus` / `WorkingSet` / `TaskInfo` / `Reservations`, `#[non_exhaustive]` |
-| `MemoryGuardConfig` | Serde-deserialisable config struct |
-| `MemoryGuardConfig::from_cascade()` | Load from the 7-layer cascade |
-| `MemoryGuardConfig::from_env(prefix)` | Build from `{PREFIX}_MEMORY_*` env vars |
-| `MemoryPressure` | `Low` / `Medium` / `High` |
-| `cgroup::detect_memory_limit() -> u64` | Standalone limit detection |
-| `cgroup::detect_memory_pressure() -> Option<f64>` | This container's `current/limit` |
+| --- | --- |
+| `memory::set_heap_source(fn() -> usize) -> bool` | add an allocator figure, set once |
+| `MemoryGuard::new(config)` | build, detecting the source and limit |
+| `MemoryGuard::with_usage_source(config, source)` | build on a pinned `UsageSource` |
+| `MemoryGuard::try_reserve(n) -> bool` | projected-admission check |
+| `MemoryGuard::add_bytes(n)` | unchecked lease tracking |
+| `MemoryGuard::release(n)` | end a lease, oldest charge first |
+| `MemoryGuard::under_pressure() -> bool` | the hot-path probe |
+| `MemoryGuard::pressure() -> MemoryPressure` | three levels for logs and labels |
+| `MemoryGuard::pressure_ratio() -> f64` | usage over the effective limit |
+| `MemoryGuard::current_bytes() -> u64` | kernel charge plus admitted bytes |
+| `MemoryGuard::reserved_bytes() -> u64` | outstanding leases, not usage |
+| `MemoryGuard::usage_source() -> &'static str` | the source in force |
+| `MemoryGuard::limit_bytes() -> u64` | the effective limit, after headroom |
+| `UsageSource` | the six rungs, below |
+| `MemoryGuardConfig` | the serde config struct |
+| `MemoryGuardConfig::from_cascade()` | load from the config cascade |
+| `MemoryGuardConfig::from_env(prefix)` | build from `{PREFIX}_MEMORY_*` |
+| `MemoryPressure` | `Low`, `Medium`, `High` |
+| `cgroup::detect_memory_limit() -> u64` | limit detection on its own |
+| `cgroup::detect_memory_pressure() -> Option<f64>` | this container's `current/limit` |
 
----
+</details>
 
-## Two-layer model
+`UsageSource` is `CgroupV2`, `CgroupV1`, `ProcStatus`, `WorkingSet`, `TaskInfo` or `Reservations`, and `#[non_exhaustive]`. `MemoryBudget` is one producer's byte cap under the guard, and `cgroup::detect_memory_high()` and `detect_memory_stall()` read `memory.high` and PSI. `set_heap_source` returns false if a source is already set. `release` never erases a charge made after a re-sample.
 
-| Layer | Default | Behaviour |
-| ------- | --------- | ----------- |
-| 1 -- cap allocator | opt-in | Hard cap, a last-resort crash via `handle_alloc_error` instead of OOM-kill |
-| 2 -- `MemoryGuard` | on | Cgroup-aware tracking + backpressure signal |
-
-Layer 2 is what most services need, and scalo provides only that one. Layer 1
-is an allocator the binary picks, a seatbelt for binaries that can't trust every
-dependency to honour backpressure.
-
----
-
-## Related
-
-- [self-regulation.md](../self-regulation.md) -- governor, inbound brake, AIMD budget
-- [runtime-context.md](runtime-context.md) -- cgroup limit detection
-- [service-runtime.md](service-runtime.md) -- `ServiceRuntime` holds the guard
-- [../feature-flags.md](../feature-flags.md) -- `memory`, `governor`
-- Source: [../../src/memory/guard.rs](../../src/memory/guard.rs),
-  [../../src/memory/cgroup.rs](../../src/memory/cgroup.rs),
-  [../../src/memory/usage.rs](../../src/memory/usage.rs)
+The governor and byte budget are in [self-regulation.md](../self-regulation.md), cgroup limit detection in [runtime-context.md](runtime-context.md), and `ServiceRuntime` in [service-runtime.md](service-runtime.md). The `memory` and `governor` features are in [feature-flags.md](../feature-flags.md). The source is [src/memory/guard.rs](../../src/memory/guard.rs), [src/memory/cgroup.rs](../../src/memory/cgroup.rs) and [src/memory/usage.rs](../../src/memory/usage.rs).

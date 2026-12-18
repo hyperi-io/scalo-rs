@@ -697,7 +697,7 @@ When librdkafka refuses a key, a value or a combination of them, `KafkaTransport
 
 ### The contract declares `hot_paths`, and the chart's checksum skips them (API CHANGE)
 
-`DeploymentContract` gains `hot_paths`, the dotted config paths the app reloads while it runs, left out of the JSON while empty. The scalo-service chart drops them from the pod's `checksum/config`, so an edit there reaches the mounted file without rolling the pods. `validate()` refuses a path that is not dotted letters, digits, `_` and `-`, one listed twice, and any path without a `config_mount_path`. See [deployment/contract.md](deployment/contract.md#hot-paths).
+`DeploymentContract` gains `hot_paths`, the dotted config paths the app reloads while it runs, left out of the JSON while empty. The scalo-service chart drops them from the pod's `checksum/config`, so an edit there reaches the mounted file without rolling the pods. `validate()` refuses a path that is not dotted letters, digits, `_` and `-`, one listed twice, and any path without a `config_mount_path`. See [deployment/contract.md](deployment/ports.md#hot-paths).
 
 **Consumer adjustment** -- a `DeploymentContract` struct literal names the new field: `hot_paths: vec![]` keeps today's chart. Copy `tests/fixtures/contract-parity/deployment-contract.json` to scalo-py, whose models must carry the field.
 
@@ -823,7 +823,7 @@ The scalo-service PodDisruptionBudget sets `unhealthyPodEvictionPolicy: AlwaysAl
 
 ### The contract says whether the pod gets a ServiceAccount (API CHANGE)
 
-`DeploymentContract` gains `service_account` (`ServiceAccount::Own` or `ServiceAccount::None`, `"own"` or `"none"` in the JSON), default `Own` and left out of the JSON while it is. On `none` the scalo-service chart creates no ServiceAccount and leaves `serviceAccountName` off the pod. The chart also stops naming an account it did not create: `serviceAccount.create: false` without `serviceAccount.name` now renders no `serviceAccountName`, where it named `<fullname>`, an account that did not exist. See [deployment/contract.md](deployment/contract.md#writable-paths-resources-and-security).
+`DeploymentContract` gains `service_account` (`ServiceAccount::Own` or `ServiceAccount::None`, `"own"` or `"none"` in the JSON), default `Own` and left out of the JSON while it is. On `none` the scalo-service chart creates no ServiceAccount and leaves `serviceAccountName` off the pod. The chart also stops naming an account it did not create: `serviceAccount.create: false` without `serviceAccount.name` now renders no `serviceAccountName`, where it named `<fullname>`, an account that did not exist. See [deployment/contract.md](deployment/resources.md#writable-paths-resources-and-security).
 
 **Consumer adjustment** -- a `DeploymentContract` struct literal names the new field: `service_account: ServiceAccount::Own` keeps today's chart. A committed `deployment-contract.json` does not change. A deployment that set `serviceAccount.create: false` with no name now runs its pod as the namespace's `default` account instead of being refused admission.
 
@@ -918,7 +918,7 @@ The names scalo writes into artefacts, and the defaults it falls back on, named 
 
 ### Kafka consumers fetch 1 MiB per partition (BEHAVIOUR CHANGE)
 
-Every sizing profile sets `max.partition.fetch.bytes` to 1 MiB, the new public `transport::kafka::PARTITION_FETCH_BYTES`, where it set 16 MiB. librdkafka grows a fetch for a larger record until the whole record arrives, so a record up to `MESSAGE_MAX_BYTES` still comes through. What changes is memory: a fetch reply carries at most 1 MiB of compressed data per partition, and librdkafka decompresses all of it before the application reads a record. See [kafka-path.md](kafka-path.md#profile--getsend-tuning-table).
+Every sizing profile sets `max.partition.fetch.bytes` to 1 MiB, the new public `transport::kafka::PARTITION_FETCH_BYTES`, where it set 16 MiB. librdkafka grows a fetch for a larger record until the whole record arrives, so a record up to `MESSAGE_MAX_BYTES` still comes through. What changes is memory: a fetch reply carries at most 1 MiB of compressed data per partition, and librdkafka decompresses all of it before the application reads a record. See [kafka-path.md](kafka-path.md#the-sizing-profiles).
 
 **Consumer adjustment** -- none. A stage that wants the larger fetch back sets `kafka.sizing.consumer.max_partition_fetch_bytes`.
 
@@ -1207,7 +1207,7 @@ The 30 s wait and the `File` variant changed after v2.12.10 -- see [`kafka.send_
 
 ### Internal Kafka group ids derive from the app's config (BEHAVIOUR CHANGE)
 
-The `KafkaAdmin` offset-query consumer used the fixed group id `__hs_admin_internal`, and a producer-only `KafkaTransport` used `__scalo_producer_only`. A broker granting groups by prefix refused both, logging `GroupAuthorizationFailed` on every start. They are now `<group>-admin` (or `<client_id>-admin`) and `<client_id>-producer-only`. See [kafka-path.md](kafka-path.md), "Internal consumer groups and broker ACLs".
+The `KafkaAdmin` offset-query consumer used the fixed group id `__hs_admin_internal`, and a producer-only `KafkaTransport` used `__scalo_producer_only`. A broker granting groups by prefix refused both, logging `GroupAuthorizationFailed` on every start. They are now `<group>-admin` (or `<client_id>-admin`) and `<client_id>-producer-only`. See [kafka-consumer.md](kafka-consumer.md#internal-consumer-groups-and-broker-acls).
 
 Neither consumer ever joined its group or committed an offset, so no offsets are stranded under the old names. A transport with an empty `group` now subscribes to nothing even when `topics` is set. Before, it joined `__scalo_producer_only` on those topics.
 

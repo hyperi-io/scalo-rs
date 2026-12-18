@@ -1,12 +1,15 @@
 # Pipeline
 
-The hot path: what happens to a batch between arriving on a transport and
-landing at its destination. Everything here is opt-in behind a feature flag --
-a service takes the stages it needs.
+The hot path: what happens to a batch between arriving on a transport and landing at its destination. A stage that can't keep up applies backpressure upstream. With a tiered sink configured, a sink that fails transiently spills to disk, and with a DLQ configured, a record no sink can take goes there. A disabled DLQ counts and logs the drop.
 
-The through-line is that no stage drops data silently. A stage that cannot keep
-up applies backpressure upstream, a sink that fails spills to disk, and a record
-no sink can take goes to the DLQ rather than being discarded.
+| Fact | Value |
+| --- | --- |
+| Default | off, every stage is a feature |
+| Features | one per stage, listed in feature-flags.md |
+| Built by | the app, in `run_service` |
+| Delivery | set by source acks and sink confirmation |
+
+The stage features are `worker-batch`, `worker-pool`, `tiered-sink`, `sink-stack`, `spool` and `dlq` ([feature-flags.md](../feature-flags.md)). The effective delivery guarantee for each source and sink pair is in [batch-engine.md](batch-engine.md#delivery-guarantee-the-pipeline-builder).
 
 The batch engine hands processed records to the app's sink, a tiered sink or a sink stack around a transport sender, and two side paths carry spool writes and dead letters.
 
@@ -42,7 +45,7 @@ flowchart LR
     class destination ext
 ```
 
-*Figure 1. L4 Detail -- Pipeline stages. The paths to the spool and the DLQ are the spill and the dead letters `with_dlq` writes.* Up: [L3 Components -- scalo](../README.md). Down: [L4 Detail -- Batch engine stages](batch-engine.md), [L4 Detail -- Tiered sink delivery](tiered-sink.md), [L4 Detail -- Sink stack layer order](sink-stack.md).
+*Figure 1. L4 Detail -- Pipeline stages. The paths to the spool and the DLQ are the spill and the dead letters `with_dlq` writes.* Up: [L3 Components -- scalo](../architecture.md). Down: [L4 Detail -- Batch engine stages](batch-engine.md), [L4 Detail -- Tiered sink delivery](tiered-sink.md), [L4 Detail -- Sink stack layer order](sink-stack.md).
 
 The engine runs the transform on the `AdaptiveWorkerPool`. A tiered sink and a sink stack are two ways to wrap the sender: the tiered sink adds the spill and a circuit breaker, the sink stack timeouts, limits and retries.
 
@@ -55,9 +58,9 @@ The engine runs the transform on the `AdaptiveWorkerPool`. A tiered sink and a s
 | [spool.md](spool.md) | disk-backed async FIFO |
 | [dlq.md](dlq.md) | file, Kafka and HTTP backends |
 | [strmatch.md](strmatch.md) | grippo's regex to fast-path matcher, re-exported |
-| [parse.md](parse.md) | grippo's layered parse driver, config from the cascade, parsers by name |
-| [grippo.md](grippo.md) | the whole grippo crate as `scalo::grippo`, one feature per grippo feature |
-| [rules.md](rules.md) | ordered first-match rules that set target fields, clamp, hit counters, hot reload |
+| [parse.md](parse.md) | grippo's parse driver, configured from the cascade |
+| [grippo.md](grippo.md) | grippo re-exported as `scalo::grippo` |
+| [rules.md](rules.md) | first-match rules that set target fields |
 | [scaling.md](scaling.md) | `ScalingPressure`, KEDA external scaler signal |
 
 For why the pipeline throttles the way it does, read

@@ -48,7 +48,7 @@ sequenceDiagram
     run->>app: run_service(config, runtime)
 ```
 
-*Figure 1. L4 Detail -- Service startup wiring. Each arrow is a call, except the ServiceRuntime handed back to run_app.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Service startup wiring. Each arrow is a call, except the ServiceRuntime handed back to run_app.* Up: [L3 Components -- scalo](architecture.md).
 
 With the `lifecycle` feature, `run_app` asks `work_state` before the hand-over and parks a workless config ([core-pillars/lifecycle.md](core-pillars/lifecycle.md)).
 
@@ -68,7 +68,7 @@ sequenceDiagram
     module->>pillars: token.cancelled().await
 ```
 
-*Figure 2. L4 Detail -- Module use of the singletons. No handle passes from the app to the module.* Up: [L3 Components -- scalo](README.md).
+*Figure 2. L4 Detail -- Module use of the singletons. No handle passes from the app to the module.* Up: [L3 Components -- scalo](architecture.md).
 
 The app never passes a `Logger` or `MetricsManager` into a module, so a `Transport` impl emits its metrics in any app that has a `MetricsManager` installed.
 

@@ -9,7 +9,7 @@ stop), the pipeline stops. Backpressure propagates UPSTREAM to the intake.
 
 So the inbound gate (`src/governor/gate.rs`) is INBOUND-only, and `send` is never
 involved. See [self-regulation.md](self-regulation.md) for the governor that
-decides WHEN to gate, [kafka-path.md](kafka-path.md) for the Kafka brake.
+decides WHEN to gate, [kafka-consumer.md](kafka-consumer.md) for the Kafka brake.
 
 ---
 
@@ -24,11 +24,13 @@ edge. While the latch stays held, repeated `evaluate()` calls return
 The same gate and the same `Admit::{Yes, Hold}` decision drive every
 transport's intake. Only the actuator differs:
 
-| Stage | Brake mechanism | Commit / ack token | Lossless? |
+| Stage | Brake | Token | Lossless |
 | --- | --- | --- | --- |
-| Loader / transform (Kafka in) | Pause ASSIGNED partitions (member stays in group, no rebalance) | Kafka offset, committed after send | Yes -- offsets not advanced, re-delivered |
-| Receiver (HTTP / gRPC in) | Return 503 / `UNAVAILABLE` to the caller | The response. A source that holds its acknowledgement answers on `release`, under the `BatchEngine` pipeline builder. Otherwise it answers once the record is queued for `recv`, and `commit` is a no-op | Only if the upstream RETRIES the rejected request, and, where the answer comes at enqueue, only up to the enqueue |
-| Fetcher (poll a source) | Pause-fetch (stop the poll loop) | Fetch cursor | Yes -- cursor not advanced, re-fetched |
+| Kafka in | pause assigned partitions, no rebalance | Kafka offset, after send | yes, offsets not advanced |
+| HTTP or gRPC in | 503 or `UNAVAILABLE` to the caller | the response | only if the caller retries |
+| Poll a source | stop the poll loop | fetch cursor | yes, cursor not advanced |
+
+For HTTP and gRPC the token is the response. A source that holds its acknowledgement answers on `release`, under the `BatchEngine` pipeline builder. Otherwise it answers once the record is queued for `recv` and `commit` is a no-op, so a retrying caller is covered only up to the enqueue.
 
 The hysteresis band (`pause_above` / `resume_below`) stops flapping: once
 paused the gate stays paused until pressure drops well below the pause
@@ -57,7 +59,7 @@ An armed gRPC receive server answers a push only once its records are released, 
 - The held-byte ceiling rejects a push with `ResourceExhausted` and a retry pushback once held responses carry `max_held_bytes` of payload. One push is always admitted while nothing is held.
 - An `AckHeldSource` reports held bytes, as a fraction of that ceiling, into the same `UnifiedPressure` latch as memory, as a HARD source. Near the ceiling the latch holds: Kafka partitions pause and pushes are refused `Unavailable`.
 
-Held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends.md](transport/backends.md#held-responses).
+With the gRPC builder's `memory_guard` option set, held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends.md](transport/backends.md#held-responses).
 
 ---
 
@@ -69,7 +71,14 @@ other. The driver commits source acks ONLY after the whole out-batch is sent
 would lose or double-count data. The two are designed together:
 
 - **Brake** decides whether to pull the next unit of work.
-- **Commit token** decides when the source ack fires -- always after a successful send, never before. A block the sink rejects transiently is held and sent again. One it rejects permanently, or still rejects 10 s after shutdown, is left uncommitted: a source that re-delivers what was not committed (Kafka, file) sends it again after a restart, duplicates never loss. A push source (gRPC, HTTP) run by `run_governed` or the other run loops answered each sender when it queued the record and its commit is a no-op, so nothing re-delivers a block left uncommitted there, and it is lost. The `BatchEngine` pipeline builder holds the answer of a push source that can hold it until the block is delivered, and answers `Errored` so the sender retries ([pipeline/acknowledgements.md](pipeline/acknowledgements.md)).
+- **Commit token** decides when the source ack fires -- after a successful send. With `acknowledgements.enabled: false` on a source that can hold its ack, the pipeline acks at receipt instead (`AckMode::AtReceipt`), so Kafka offsets and file positions can commit before a failed sink write.
+
+What happens to a block the sink rejects:
+
+- Rejected transiently, it's held and sent again.
+- Rejected permanently, or still rejected 10 s after shutdown, it's left uncommitted. A source that re-delivers what wasn't committed (Kafka, file) sends it again after a restart, so the cost is duplicates, never loss.
+- A push source (gRPC, HTTP) run by `run_governed` or the other run loops answered each sender when it queued the record, and its commit is a no-op. Nothing re-delivers a block left uncommitted there, so it's lost.
+- The `BatchEngine` pipeline builder holds the answer of a push source that can hold it until the block is delivered, and answers `Errored` so the sender retries ([pipeline/acknowledgements.md](pipeline/acknowledgements.md)). gRPC holds by default, and HTTP needs `<key>.http.acknowledgements.enabled: true`.
 
 Commit tokens live on the `WorkBatch`, not on the record, and their count is
 decoupled from the record count. A transform that fans `N` records out to
@@ -90,11 +99,9 @@ nothing passed.
 
 ---
 
-## Streaming -- bounding peak memory
+## Streaming in sub-blocks
 
-The governed driver need not hold a whole received block in memory at once.
-`BatchEngine::run_workbatch_streaming` (and `run_governed` when the byte budget
-is wired) processes each block in consecutive byte-budget-sized SUB-BLOCKS:
+`BatchEngine::run_workbatch_streaming`, and `run_governed` when the byte budget is wired, processes each received block in consecutive byte-budget-sized sub-blocks.
 
 Each sub-block is leased, processed, sent and released before the next is leased, and the block's source acks commit once after the last.
 
@@ -120,11 +127,9 @@ flowchart LR
     class last decision
 ```
 
-*Figure 1. L4 Detail -- Streaming sub-blocks. The `no` branch loops back to lease the next sub-block.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Streaming sub-blocks.* Up: [L3 Components -- scalo](architecture.md).
 
-Each sub-block's ingress lease is released BEFORE the next is leased, so peak
-in-flight ingress memory is bounded to ONE sub-block (`~sub_block_bytes`), not
-the whole block. A record larger than the budget is still its own single-record
+Each sub-block's ingress lease is released before the next is leased, so the active ingress lease and the transform work cover one sub-block (`~sub_block_bytes`). The received records stay resident until they're consumed, and only Kafka also limits the bytes a receive takes, because the default `recv_limited` ignores the byte limit. A record larger than the budget is still its own single-record
 sub-block, so the loop never stalls.
 
 Commit discipline holds across the split:
@@ -160,7 +165,11 @@ KEDA Kafka trigger reads from the broker to add replicas. Any other signal, such
 as `ScalingPressure`, needs a trigger the deployment adds
 ([pipeline/scaling.md](pipeline/scaling.md#how-keda-reads-it)).
 
-librdkafka learns a partition's log end only from a fetch reply, and fetches nothing it has paused, so on its own the lag it reports freezes the moment the gate pauses intake. While the gate holds, the Kafka transport asks the broker for the assignment's ends instead: one `ListOffsets` per leader, once per `statistics.interval.ms` and no more often than once a second. It does the same, gate or no gate, while the local queue is full: librdkafka stops fetching a partition holding `queued.min.messages`, or once the consumer's queue holds `queued.max.messages.kbytes`, until the app reads it down. `total_consumer_lag`, `total_position_lag` and the `rdkafka_topic_partition_consumer_lag` gauge keep rising with what producers write, on every partition the consumer holds (the gauge for the lowest 256 partitions per client, by topic name then partition number). A partition with nothing committed counts from where the consumer reads, so a group that has never committed shows its backlog from its first assignment.
+librdkafka learns a partition's log end only from a fetch reply and fetches nothing it has paused, so on its own the lag it reports freezes the moment the gate pauses intake. So while the gate holds, the Kafka transport asks the broker for the assignment's ends: one `ListOffsets` per leader, once per `statistics.interval.ms` and at most once a second.
+
+It does the same, gate or no gate, while the local queue is full. librdkafka stops fetching a partition holding `queued.min.messages`, or once the consumer's queue holds `queued.max.messages.kbytes`, until the app reads it down.
+
+`total_consumer_lag`, `total_position_lag` and the `rdkafka_topic_partition_consumer_lag` gauge keep rising with what producers write, on every partition the consumer holds, as long as the app keeps polling and the offset queries succeed. `statistics.interval.ms: 0` turns this refresh off. The gauge covers the lowest 256 partitions per client, by topic name then partition number. A partition with nothing committed counts from where the consumer reads, so a group that has never committed shows its backlog from its first assignment.
 
 The two levers compose:
 
