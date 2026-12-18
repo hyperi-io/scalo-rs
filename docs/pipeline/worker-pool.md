@@ -162,3 +162,9 @@ The methods of `AdaptiveWorkerPool`, with the notes on result order after the ta
 - [`../../src/worker/scaler.rs`](../../src/worker/scaler.rs) -- `ScalingController`, watermark algorithm
 - [`../../src/worker/config.rs`](../../src/worker/config.rs) -- `WorkerPoolConfig`, validation
 - [`../../src/worker/metrics.rs`](../../src/worker/metrics.rs)
+
+These sections moved, and each heading below keeps its old anchor.
+
+### Source
+
+The source links are in the list above.

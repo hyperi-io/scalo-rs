@@ -173,3 +173,25 @@ The transform closure is `Fn(...) -> Result<O, E>` with `E: Send + From<String>`
 - [`../../src/worker/engine/parse.rs`](../../src/worker/engine/parse.rs)
 - [`../../src/worker/engine/pre_route.rs`](../../src/worker/engine/pre_route.rs)
 - [`../../src/worker/engine/config.rs`](../../src/worker/engine/config.rs)
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Run loops
+
+The run loops moved to [batch-engine-run-loops.md](batch-engine-run-loops.md#run-loops).
+
+### Shutdown
+
+Shutdown moved to [batch-engine-run-loops.md](batch-engine-run-loops.md#shutdown).
+
+### Delivery guarantee: the pipeline builder
+
+The pipeline builder's delivery guarantee moved to [batch-engine-run-loops.md](batch-engine-run-loops.md#delivery-guarantee-the-pipeline-builder).
+
+### Source
+
+The source links moved to [Related](#related).

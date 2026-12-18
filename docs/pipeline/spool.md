@@ -190,3 +190,57 @@ Under `sync_on_push`, `push` syncs after it writes and before it returns, and a 
 - [`../../src/spool/error.rs`](../../src/spool/error.rs)
 - [`../../src/yaque/`](../../src/yaque/) -- the queue, derived from yaque
 - [`../../src/spool_codec.rs`](../../src/spool_codec.rs) -- open, quarantine, sync, full disk and metrics, shared with `TieredSink`
+
+These sections moved, and each heading below keeps its old anchor.
+
+### Durability and recovery
+
+Durability and recovery moved to [spool-durability.md](spool-durability.md#durability-and-recovery).
+
+### Locks after a hard kill
+
+Locks after a hard kill moved to [spool-durability.md](spool-durability.md#locks-after-a-hard-kill).
+
+### Quarantine
+
+Quarantine moved to [spool-durability.md](spool-durability.md#quarantine-and-damaged-records).
+
+### Damaged records
+
+Damaged records moved to [spool-durability.md](spool-durability.md#quarantine-and-damaged-records).
+
+### Full disk
+
+Full disk moved to [spool-durability.md](spool-durability.md#full-disk-disk-use-and-memory).
+
+### Disk use
+
+Disk use moved to [spool-durability.md](spool-durability.md#full-disk-disk-use-and-memory).
+
+### Memory
+
+Memory moved to [spool-durability.md](spool-durability.md#full-disk-disk-use-and-memory).
+
+### Format and upgrades
+
+Format and upgrades moved to [spool-durability.md](spool-durability.md#format-and-upgrades).
+
+### Compression
+
+Compression moved to [spool-compression.md](spool-compression.md#compression).
+
+### Why zstd level 3
+
+Why zstd level 3 moved to [spool-compression.md](spool-compression.md#why-zstd-level-3).
+
+### Choosing a codec
+
+Choosing a codec moved to [spool-compression.md](spool-compression.md#choosing-a-codec).
+
+### Metrics
+
+The spool metrics moved to [spool-durability.md](spool-durability.md#metrics).
+
+### Source
+
+The source links are in the list above.

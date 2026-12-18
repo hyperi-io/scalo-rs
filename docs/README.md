@@ -52,7 +52,7 @@ Data plane:
 - [kafka-consumer.md](kafka-consumer.md): rebalance protocol, static membership, fatal-client rebuild, internal group ACLs, the partition-limited diagnostic.
 - [kafka-clients.md](kafka-clients.md): which clients a transport builds, topic auto-discovery, the raw librdkafka overrides.
 
-## Core pillars, runtime and transport
+## Core pillars and runtime
 
 Core pillars:
 
@@ -80,8 +80,6 @@ Runtime:
 
 ## Transport
 
-The transport pages: the traits, each backend, filtering, routing, delivery and framing.
-
 <details>
 <summary>The transport pages</summary>
 
@@ -103,7 +101,7 @@ The transport pages: the traits, each backend, filtering, routing, delivery and 
 - [transport/syslog-receiving.md](transport/syslog-receiving.md): the syslog listeners, who they let in, UDP loss.
 - [transport/grpc.md](transport/grpc.md): gRPC `send_batch` blocks joined into one call.
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.
-- [transport/otlp.md](transport/otlp.md): OTLP log records to a collector over gRPC or HTTP, and how each answer maps.
+- [transport/otlp.md](transport/otlp.md): OTLP log records and metrics to a collector over gRPC or HTTP, and how each answer maps.
 - [transport/filter-engine.md](transport/filter-engine.md): 3-tier filter (SIMD / compiled [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) / complex CEL).
 - [transport/filter-config.md](transport/filter-config.md): filter rules, tier gates, the budget, reload.
 - [transport/filter-engine-api.md](transport/filter-engine-api.md): the filter API, where each backend embeds it, tests.

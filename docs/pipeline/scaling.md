@@ -195,3 +195,9 @@ The methods and types of the scaling module, with the longer notes after the tab
 - [`../../src/scaling/pressure.rs`](../../src/scaling/pressure.rs) -- calculator, gates, atomic component storage
 - [`../../src/scaling/config.rs`](../../src/scaling/config.rs)
 - [`../../src/scaling/rate_window.rs`](../../src/scaling/rate_window.rs)
+
+These sections moved, and each heading below keeps its old anchor.
+
+### Source
+
+The source links are in the list above.

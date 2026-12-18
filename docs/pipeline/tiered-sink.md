@@ -223,3 +223,33 @@ Drop cancels the same token, so all three background tasks exit even if the cons
 - [`../../src/tiered_sink/acks.rs`](../../src/tiered_sink/acks.rs) -- pieces waiting on a sync or the drain
 - [../compression.md](../compression.md) -- the `compression` key and its codecs
 - [`../../src/tiered_sink/config.rs`](../../src/tiered_sink/config.rs)
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Drain strategies
+
+Drain strategies moved to [tiered-sink-drain.md](tiered-sink-drain.md#drain-strategies).
+
+### Spool sizing and disk awareness
+
+Spool sizing and disk awareness moved to [tiered-sink-spill.md](tiered-sink-spill.md#spool-sizing-and-disk-awareness).
+
+### Batched spills
+
+Batched spills moved to [tiered-sink-spill.md](tiered-sink-spill.md#batched-spills).
+
+### Durable acknowledgements
+
+Durable acknowledgements moved to [tiered-sink-spill.md](tiered-sink-spill.md#durable-acknowledgements).
+
+### Changing the codec
+
+Changing the codec moved to [tiered-sink-drain.md](tiered-sink-drain.md#changing-the-codec).
+
+### Metrics
+
+The metrics moved to [tiered-sink-metrics.md](tiered-sink-metrics.md).

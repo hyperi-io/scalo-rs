@@ -140,3 +140,21 @@ The release waits up to `sync_interval_ms` (500 ms) plus the flush. Declare the 
 - [`../../src/worker/engine/pipeline.rs`](../../src/worker/engine/pipeline.rs)
 - [`../../src/transport/ack.rs`](../../src/transport/ack.rs)
 - [`../../src/transport/kafka/acks.rs`](../../src/transport/kafka/acks.rs)
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Dead letters
+
+Dead letters moved to [acknowledgements-dlq.md](acknowledgements-dlq.md#dead-letters).
+
+### A block answered FilteredDlq
+
+A block answered `FilteredDlq` moved to [acknowledgements-dlq.md](acknowledgements-dlq.md#a-block-answered-filtereddlq).
+
+### Source
+
+The source links moved to [Related](#related).

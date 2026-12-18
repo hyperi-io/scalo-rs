@@ -192,3 +192,33 @@ The methods and types of `Dlq`, with the longer notes after the table.
 - [`../../src/dlq/file.rs`](../../src/dlq/file.rs)
 - [`../../src/dlq/kafka.rs`](../../src/dlq/kafka.rs)
 - [`../../src/dlq/http.rs`](../../src/dlq/http.rs)
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### The Kafka barrier
+
+The Kafka barrier moved to [dlq-kafka.md](dlq-kafka.md#the-kafka-barrier).
+
+### Queue-admission semantics
+
+Queue-admission semantics moved to [dlq-delivery.md](dlq-delivery.md#queue-admission-semantics).
+
+### Shutdown
+
+Shutdown moved to [dlq-delivery.md](dlq-delivery.md#shutdown).
+
+### Entry format
+
+The entry format moved to [dlq-entry.md](dlq-entry.md#entry-format).
+
+### Payload cap
+
+The payload cap moved to [dlq-entry.md](dlq-entry.md#payload-cap).
+
+### Source
+
+The source links moved to [Related](#related).
