@@ -203,7 +203,7 @@ The `transport-syslog` feature sends records to a syslog receiver as RFC 5424 or
 
 ### File writers rotate by size, sync on request, set file modes and cut a partial last line (API and BEHAVIOUR CHANGE)
 
-`io::NdjsonWriter` no longer uses `file-rotate`, and `chrono` leaves the `io` feature. The DLQ file backend, the file output and now the file transport write through it. `FileWriterConfig`, `FileDlqConfig` and `FileOutputConfig` gain a flattened `write: FileWriteOptions`, so its keys sit beside `rotation`: `max_bytes` (rotate before a write that would pass it), `max_files` (rotated files kept), `durable` (sync each write, and the folder after a create or rotation, off by default), `file_mode` and `dir_mode` (unset by default, so the umask decides as before). `RotationPeriod` gains `Never`. `FileTransportConfig` gains `rotation` (default `never`), `max_age_days` (default none), `compress_rotated` (default off) and the same `write` keys. See [transport/backends.md](transport/backends.md#file).
+`io::NdjsonWriter` no longer uses `file-rotate`, and `chrono` leaves the `io` feature. The DLQ file backend, the file output and now the file transport write through it. `FileWriterConfig`, `FileDlqConfig` and `FileOutputConfig` gain a flattened `write: FileWriteOptions`, so its keys sit beside `rotation`: `max_bytes` (rotate before a write that would pass it), `max_files` (rotated files kept), `durable` (sync each write, and the folder after a create or rotation, off by default), `file_mode` and `dir_mode` (unset by default, so the umask decides as before). `RotationPeriod` gains `Never`. `FileTransportConfig` gains `rotation` (default `never`), `max_age_days` (default none), `compress_rotated` (default off) and the same `write` keys. See [transport/backends-file.md](transport/backends-file.md#rotation).
 
 Behaviour that changes with no config:
 
@@ -363,13 +363,13 @@ A service built on `cli-service` now compiles the health registry, so every tran
 
 ### A Kafka transport is not ready until a broker accepts it (BEHAVIOUR CHANGE)
 
-The `transport:kafka` health check is unhealthy from construction until a broker first accepts each client the transport has, producer and consumer apart: a broker `UP` in that client's statistics, a delivered record or a received one. `is_healthy()` and `healthcheck()` are unchanged, so a boot probe does not fail on a broker that is slow to answer. See [backends.md](transport/backends.md#broker-outages).
+The `transport:kafka` health check is unhealthy from construction until a broker first accepts each client the transport has, producer and consumer apart: a broker `UP` in that client's statistics, a delivered record or a received one. `is_healthy()` and `healthcheck()` are unchanged, so a boot probe does not fail on a broker that is slow to answer. See [backends-kafka-outages.md](transport/backends-kafka-outages.md#broker-outages).
 
 **Consumer adjustment** -- a pod whose Kafka is unreachable at start stays out of its Service until a broker answers. A client with `statistics.interval.ms: 0` reports no broker `UP`, so the check does not wait for that client's first contact.
 
 ### A refused Kafka client runs on, not ready, and rebuilds (BEHAVIOUR CHANGE)
 
-A bad CA, client certificate or SASL password no longer turns a Kafka send into `Fatal(Config)` or a receive into an error. Sends come back `Backpressured`, receives return empty batches, `healthcheck()` returns a non-fatal `Connection` error and readiness fails. The transport rebuilds its clients on a backoff and each rebuild re-reads the CA bundle and certificate files, so fixing a file, or fixing the broker side, recovers without a restart. The SASL password is read once at construction, so a client-side password change needs a restart. The producer and the consumer are refused, rebuilt and proven apart, so one role still succeeding on an older connection does not hide the other's refusal. See [backends.md](transport/backends.md#refused-credentials).
+A bad CA, client certificate or SASL password no longer turns a Kafka send into `Fatal(Config)` or a receive into an error. Sends come back `Backpressured`, receives return empty batches, `healthcheck()` returns a non-fatal `Connection` error and readiness fails. The transport rebuilds its clients on a backoff and each rebuild re-reads the CA bundle and certificate files, so fixing a file, or fixing the broker side, recovers without a restart. The SASL password is read once at construction, so a client-side password change needs a restart. The producer and the consumer are refused, rebuilt and proven apart, so one role still succeeding on an older connection does not hide the other's refusal. See [backends-kafka-outages.md](transport/backends-kafka-outages.md#refused-credentials).
 
 **Consumer adjustment** -- an app that exited on a `Fatal` send or a receive error to surface a bad setup now runs on: alert on `/readyz` or `transport_auth_refused_total` instead.
 
@@ -397,13 +397,13 @@ A bad CA, client certificate or SASL password no longer turns a Kafka send into 
 
 ### A Kafka client refused after it had worked goes not ready (BEHAVIOUR CHANGE)
 
-A client a broker accepted, then refuses for `auth_refusal_grace_secs` (default 120) with no success between, is refused again: readiness fails and the clients are rebuilt until one is accepted. Before, it stayed ready and delivered nothing until a restart. See [backends.md](transport/backends.md#refused-credentials).
+A client a broker accepted, then refuses for `auth_refusal_grace_secs` (default 120) with no success between, is refused again: readiness fails and the clients are rebuilt until one is accepted. Before, it stayed ready and delivered nothing until a restart. See [backends-kafka-outages.md](transport/backends-kafka-outages.md#refused-credentials).
 
 **Consumer adjustment** -- a pod goes not ready about two minutes into a CA, certificate or password rotation the broker refuses. Raise `auth_refusal_grace_secs` where a broker restart takes longer.
 
 ### Kafka producers no longer create topics (BEHAVIOUR CHANGE)
 
-Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ's) now sets `allow.auto.create.topics: false`. A transport send to a missing topic backpressures, and fails readiness, until the topic exists, even on a broker that creates topics on demand. A `KafkaProducer` or DLQ record for a missing topic fails undelivered. A topic deleted under a producer that had written to it stays deleted. See [backends.md](transport/backends.md#sending-to-kafka).
+Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ's) now sets `allow.auto.create.topics: false`. A transport send to a missing topic backpressures, and fails readiness, until the topic exists, even on a broker that creates topics on demand. A `KafkaProducer` or DLQ record for a missing topic fails undelivered. A topic deleted under a producer that had written to it stays deleted. See [backends-kafka-sending.md](transport/backends-kafka-sending.md#topic-creation).
 
 **Consumer adjustment** -- a stack that relied on a producer creating its own topic, a DLQ topic included, now fails to send until the topic exists. Create its topics before the producer writes, or set `allow_auto_create_topics: true` on that producer's Kafka config.
 
@@ -966,7 +966,7 @@ A held partition with nothing committed measured its lag to the high watermark, 
 
 A caller that buffers records before writing them wrote the records of a revoked partition anyway, and the partition's next owner read and wrote them again from the committed offset, so every rebalance under a live buffer duplicated what it moved. `KafkaTransport::lease(topic, partition)` now returns the `PartitionLease` the consumer holds a partition under, and `holds(topic, partition, lease)` says whether it still stands. A revoke or a consumer rebuild ends a lease, and a partition given back is under a new one, so a copy read before an eager revoke never passes for the copy read again. `discarded_after_revoke(n)` counts what the caller discards in the new `transport_revoke_discarded_total{transport="kafka",stage="buffer"}`. `PartitionLease` and the three methods are new public API.
 
-`recv` leaves out a record read before a revoke of its partition in the same poll whether or not acknowledgements are armed, where it did so only armed. Handed out, a caller wrote a copy the next owner writes too. Each one counts in `transport_revoke_discarded_total{stage="receive"}`. The next owner reads it from the committed offset, or, where nothing is committed yet, from where `auto.offset.reset` points, so a consumer on `latest` loses such a record from a partition its group has never committed to. See [transport/backends.md](transport/backends.md#kafka).
+`recv` leaves out a record read before a revoke of its partition in the same poll whether or not acknowledgements are armed, where it did so only armed. Handed out, a caller wrote a copy the next owner writes too. Each one counts in `transport_revoke_discarded_total{stage="receive"}`. The next owner reads it from the committed offset, or, where nothing is committed yet, from where `auto.offset.reset` points, so a consumer on `latest` loses such a record from a partition its group has never committed to. See [transport/backends-kafka-receiving.md](transport/backends-kafka-receiving.md#revokes-and-partition-leases).
 
 **Consumer adjustment** -- none to keep today's behaviour. A caller that holds records across `recv` calls stores each record's lease beside its offset when `recv` returns it, discards the records `holds` rejects right before each write, and counts them with `discarded_after_revoke`. Unarmed, it leaves their offsets out of `commit`. Armed, it releases their tokens as for any record it drops.
 
@@ -1081,7 +1081,7 @@ Dropping the Kafka producer discards what it still holds, queued or in flight. T
 
 ### HTTP server keeps what it acknowledged at `close()` (BEHAVIOUR CHANGE)
 
-The HTTP receive server answers 200 once a record is queued for `recv`. `close()` left the queue open, so a request in flight still got 200, and the next `recv` returned `Closed` with records still queued. See [transport/backends.md](transport/backends.md#http).
+The HTTP receive server answers 200 once a record is queued for `recv`. `close()` left the queue open, so a request in flight still got 200, and the next `recv` returned `Closed` with records still queued. See [transport/backends-http.md](transport/backends-http.md#acknowledgement-and-shutdown).
 
 - `close()` answers every POST from then on with 503 and `Retry-After: 1`, which a sender retries. `recv` returns the records already queued, then `Closed`.
 - `close()` stops the server, so the listener is free when it returns. Open connections finish their in-flight requests.
@@ -1098,7 +1098,7 @@ The HTTP receive server answers 200 once a record is queued for `recv`. `close()
 
 ### Vector-compat `PushEvents` is queued whole or not at all (BEHAVIOUR CHANGE)
 
-The Vector-compat source queued a request's events one at a time, so a request the receiver closed under part-way had its first events queued, and Vector's retry of the whole request delivered them twice. It now converts every event, then reserves room for all of them before queueing any. A refusal because the receiver closed is `Unavailable` with the message `receiver closed`, not `receiver buffer full`, and queues nothing. A request with more events than `recv_buffer_size` is still queued one event at a time. See [transport/backends.md](transport/backends.md#transport-grpc-vector-compat).
+The Vector-compat source queued a request's events one at a time, so a request the receiver closed under part-way had its first events queued, and Vector's retry of the whole request delivered them twice. It now converts every event, then reserves room for all of them before queueing any. A refusal because the receiver closed is `Unavailable` with the message `receiver closed`, not `receiver buffer full`, and queues nothing. A request with more events than `recv_buffer_size` is still queued one event at a time. See [transport/backends-grpc-vector-compat.md](transport/backends-grpc-vector-compat.md#pushevents-intake).
 
 **Consumer adjustment** -- none.
 
@@ -1124,7 +1124,7 @@ The manifest listed only `transport` for every transport series. `transport_sent
 
 ### gRPC `close()` keeps what the server acknowledged (BEHAVIOUR CHANGE)
 
-The gRPC server acknowledges a record once it is queued for `recv`. `close()` used to make the next `recv` return `Closed` with records still queued, and kept acknowledging pushes until the serve task noticed the shutdown, so a sender saw `Ok` for records nothing delivered. See [transport/backends.md](transport/backends.md#grpc).
+The gRPC server acknowledges a record once it is queued for `recv`. `close()` used to make the next `recv` return `Closed` with records still queued, and kept acknowledging pushes until the serve task noticed the shutdown, so a sender saw `Ok` for records nothing delivered. See [transport/backends-grpc-receiving.md](transport/backends-grpc-receiving.md#batches-and-shutdown).
 
 - `close()` refuses every push from then on with `Unavailable`, which a sender retries. `recv` returns the records already queued, then `Closed`.
 - `close()` and dropping the transport both stop the server, so the listener is free when `close()` returns. The serve task used to outlive the transport for as long as a client held an RPC open. Open connections still finish their in-flight RPCs.
@@ -1135,7 +1135,7 @@ The gRPC server acknowledges a record once it is queued for `recv`. `close()` us
 
 ### gRPC `RouteBatch` larger than `recv_buffer_size` lands whole (BEHAVIOUR CHANGE)
 
-The server reserves queue room for a whole batch before it queues any of it, and the bounded queue refuses a reservation larger than its capacity every time. A batch with more records than the receiver's `recv_buffer_size` was answered `ResourceExhausted` on every try, and the sender retried it forever. Such a batch is now held whole in a slot beside the queue, one batch at a time: it lands in one step, or is refused with nothing queued while an earlier one is still waiting. `recv` hands it over before the queue. See [transport/backends.md](transport/backends.md#grpc).
+The server reserves queue room for a whole batch before it queues any of it, and the bounded queue refuses a reservation larger than its capacity every time. A batch with more records than the receiver's `recv_buffer_size` was answered `ResourceExhausted` on every try, and the sender retried it forever. Such a batch is now held whole in a slot beside the queue, one batch at a time: it lands in one step, or is refused with nothing queued while an earlier one is still waiting. `recv` hands it over before the queue. See [transport/backends-grpc-receiving.md](transport/backends-grpc-receiving.md#batches-and-shutdown).
 
 **Consumer adjustment** -- none. A receiver now holds up to `recv_buffer_size` records plus one such batch.
 
@@ -1147,7 +1147,7 @@ A server that cuts an RPC at its deadline answers `Cancelled`, as tonic's server
 
 ### gRPC clients drop a connection whose peer stops answering (BEHAVIOUR CHANGE)
 
-Neither `GrpcTransport` nor `VectorCompatClient` sent HTTP/2 PINGs, so a peer that stayed connected but stopped answering kept the connection, and every later send rode it. Both now PING a connection that has read nothing for `send_timeout_ms`, and close it when the PING goes unanswered for as long again, so the next send dials afresh. The limit is 30 s for `VectorCompatClient`, and for a `GrpcTransport` with `send_timeout_ms: 0`. A `VectorCompatClient::send_events` on such a connection now returns an error instead of waiting while the connection stays open. See [transport/backends.md](transport/backends.md#grpc).
+Neither `GrpcTransport` nor `VectorCompatClient` sent HTTP/2 PINGs, so a peer that stayed connected but stopped answering kept the connection, and every later send rode it. Both now PING a connection that has read nothing for `send_timeout_ms`, and close it when the PING goes unanswered for as long again, so the next send dials afresh. The limit is 30 s for `VectorCompatClient`, and for a `GrpcTransport` with `send_timeout_ms: 0`. A `VectorCompatClient::send_events` on such a connection now returns an error instead of waiting while the connection stays open. See [transport/backends-grpc.md](transport/backends-grpc.md#sending-over-grpc).
 
 **Consumer adjustment** -- none.
 

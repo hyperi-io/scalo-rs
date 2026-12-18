@@ -44,14 +44,14 @@ transport:
 
 ## Records
 
-| Record | Log record |
-| --- | --- |
-| payload | `body`: a string when it is UTF-8, bytes otherwise |
-| `time_unix_nano` header | `time_unix_nano`, decimal nanoseconds since the epoch. Anything else stays an attribute |
-| `metadata.timestamp_ms` | `time_unix_nano` when there is no `time_unix_nano` header, 0 (unknown) when unset. `observed_time_unix_nano` is the send time |
-| `severity` header | `severity_text` as given, and `severity_number`: trace 1, debug 5, info 9, notice 10, warn 13, error 17, crit 18, alert 19, fatal or emerg 21, or a number from 1 to 24 as given. Not UTF-8, it stays an attribute |
-| every other header | an attribute, a string when it is UTF-8, bytes otherwise |
-| `key`, and `send`'s destination | not sent |
+Each part of a record goes into the OTLP log record like this:
+
+- The payload becomes `body`: a string when it is UTF-8, bytes otherwise.
+- The `time_unix_nano` header becomes `time_unix_nano`, decimal nanoseconds since the epoch. Anything else stays an attribute.
+- `metadata.timestamp_ms` becomes `time_unix_nano` when there is no `time_unix_nano` header, and 0 (unknown) when unset. `observed_time_unix_nano` is the send time.
+- The `severity` header becomes `severity_text` as given, and `severity_number`: trace 1, debug 5, info 9, notice 10, warn 13, error 17, crit 18, alert 19, fatal or emerg 21, or a number from 1 to 24 as given. Not UTF-8, it stays an attribute.
+- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise.
+- `key`, and `send`'s destination, are not sent.
 
 The header names are `TIME_UNIX_NANO_HEADER` and `SEVERITY_HEADER` in `scalo::transport::otlp`, the first also as `scalo::transport::TIME_UNIX_NANO_HEADER`. A source with the time in nanoseconds sets the header, and the syslog sender reads it too ([syslog.md](syslog.md#messages)). The millisecond timestamp stays for every other transport.
 
@@ -59,17 +59,20 @@ The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, e
 
 ## Collector answers
 
-| Collector answer | `SendResult` |
-| --- | --- |
-| accepted | `Ok` |
-| accepted with `rejected_log_records` above 0 | `Reject`, carrying the collector's message |
-| HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE` | `RetryAfter(wait)` from `Retry-After` in seconds or `RetryInfo`, else `Backpressured` |
-| gRPC `RESOURCE_EXHAUSTED` | `RetryAfter(wait)` with `RetryInfo`, else `Reject`: without one it is most often a request over the collector's size limit |
-| gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `DATA_LOSS`, or no answer (refused, reset, timed out) | `Backpressured` |
-| HTTP 401, 403, 404, 405, 407, 410, 421, 1xx and 3xx, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `UNIMPLEMENTED` | `Fatal(Config)`: the credential or endpoint is wrong, which says nothing about the records |
-| a failed TLS handshake: the collector's certificate, name or key, no version, suite or group in common, and over `http` the client certificate turned away | `Fatal(Config)`, naming the `TlsFailure` |
-| HTTP 413 | `Reject(MessageTooLarge)` |
-| any other HTTP 4xx or 5xx, any other gRPC code | `Reject` |
+A collector answer maps to a `SendResult` like this. Accepted and retryable answers first:
+
+- Accepted: `Ok`.
+- Accepted with `rejected_log_records` above 0: `Reject`, carrying the collector's message.
+- HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` in seconds or `RetryInfo`, else `Backpressured`.
+- gRPC `RESOURCE_EXHAUSTED`: `RetryAfter(wait)` with `RetryInfo`, else `Reject`. Without one it is most often a request over the collector's size limit.
+- gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `DATA_LOSS`, or no answer (refused, reset, timed out): `Backpressured`.
+
+Then the answers that stop or reject:
+
+- HTTP 401, 403, 404, 405, 407, 410, 421, 1xx and 3xx, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `UNIMPLEMENTED`: `Fatal(Config)`. The credential or endpoint is wrong, which says nothing about the records.
+- A failed TLS handshake (the collector's certificate, name or key, no version, suite or group in common, and over `http` the client certificate turned away): `Fatal(Config)`, naming the `TlsFailure`.
+- HTTP 413: `Reject(MessageTooLarge)`.
+- Any other HTTP 4xx or 5xx, any other gRPC code: `Reject`.
 
 The split is the OTLP specification's. `Backpressured` and `RetryAfter` hold the records and send them again. `Reject` goes to the caller's dead-letter path and is never retried, because the same request gets the same answer: that includes HTTP 500, gRPC `INTERNAL`, `UNKNOWN` and `INVALID_ARGUMENT`, and `RESOURCE_EXHAUSTED` without `RetryInfo`. `Fatal(Config)` stops until the config or the collector is fixed.
 

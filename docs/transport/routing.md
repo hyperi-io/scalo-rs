@@ -10,11 +10,13 @@ the bus, a gRPC endpoint on the direct transport. Sits on top of
 
 ## When to use it
 
-| Stage | Routed? | Why |
-| ------- | --------- | ----- |
-| Ingress that matches records to destinations | **Yes** | A match rule sends a record to any named destination, or fans it out to several |
-| Source poller | **Yes** | Each source maps to its own destination, plus per-record routes |
-| Transform with a configured sink list | **Yes** | One destination or several |
+The table says which stages route and why.
+
+| Stage | Routed | Why |
+| --- | --- | --- |
+| Ingress that matches records to destinations | Yes | A match rule sends a record to any named destination, or fans it out to several |
+| Source poller | Yes | Each source maps to its own destination, plus per-record routes |
+| Transform with a configured sink list | Yes | One destination or several |
 | Sink stage writing one store | No | One sink -- 1:1 transport |
 
 Push the routing decision as close to ingress as possible: a stage that
@@ -57,7 +59,7 @@ flowchart LR
 
 ---
 
-## Config shape
+## Route config
 
 There is no `routed` transport type, so `AnySender::from_config` reads no route table. The app reads its own section into a `HashMap<String, TransportConfig>` and an optional default `TransportConfig`, and passes both to `RoutedSender::from_route_configs`:
 
@@ -117,65 +119,7 @@ let sender = RoutedSender::new(routes, Some(default_sender));
 
 ---
 
-## Named destinations, and the wire key
-
-`send` uses ONE string for both the route lookup and the backend's wire
-destination, which fits a table keyed by topic. When the destination NAME
-is not the wire key -- a destination called `loader` whose Kafka topic is
-`orders_land`, computed per record -- pass the two separately:
-
-```rust
-sender.send_to("loader", "orders_land", payload).await;
-```
-
-On gRPC the key is the metadata routing key and the endpoint came from the
-route's config, so the same call works unchanged on both transports. That
-is what lets one match rule compile to a topic on the bus and an endpoint
-on the direct transport.
-
----
-
-## Fan-out
-
-A rule's destination may be a LIST. `send_fanout` delivers one payload to
-every named destination and is acknowledged only when every one has
-accepted -- this is how one record reaches two sinks without a broker
-in the path:
-
-```rust
-sender.send_fanout(&["loader", "archiver"], "orders_land", payload).await;
-```
-
-The first `Backpressured`/`Fatal` short-circuits and is returned, so the
-caller retries the whole fan-out and re-delivers to whichever destinations
-accepted: at-least-once, duplicates never loss -- the same contract
-as `send_batch`'s per-record fallback. An empty list is `Ok`.
-
-Destinations are sent to in turn. Sending to all at once is a parked design, see [delivery-path.md](delivery-path.md#parallel-fan-out-parked).
-
----
-
-## Batches
-
-`send_batch` groups a block by the route each record's `key` resolves to
-and hands each group to its sender in ONE call, so a routed block keeps
-whatever native batch the backend has -- gRPC's single `RouteBatch` and its
-all-or-nothing acceptance -- instead of degrading to one `send` per record.
-Order is preserved within a group, and every record is counted on its own
-route's metrics exactly as `send` counts it. Two things follow from
-grouping that the per-record default cannot give you: an unroutable record
-fails the whole block with nothing sent (the routing is deterministic, so a
-retry would re-deliver the same prefix and fail again forever), and a
-`Backpressured`/`Fatal` short-circuits at group granularity -- the failing
-destination's result is the block's result, groups after it stay unsent for
-the caller's retry. An empty block is `Ok`. `send_batch_fanout` is the
-batch form of `send_fanout`: the whole block to every named destination,
-one call each.
-
-```rust
-sender.send_batch(&workbatch.records).await;
-sender.send_batch_fanout(&["loader", "archiver"], &workbatch.records).await;
-```
+The send forms beyond a plain `send` are in [routing-sends.md](routing-sends.md): named destinations with a separate wire key, fan-out to several destinations, and batches.
 
 ---
 
@@ -195,7 +139,7 @@ so a stack wraps the whole set.
 ## Composition with `AnySender`
 
 `RoutedSender` **owns** N `AnySender`s -- one per route plus the
-default. Each `AnySender` is itself enum-dispatched over the six
+default. Each `AnySender` is itself enum-dispatched over the
 backends. So `RoutedSender::send`:
 
 1. `HashMap::get(destination)` to find the route (or fall back to default).
@@ -219,7 +163,7 @@ sender is unhealthy.
 Behaviour when `destination` is not in `routes`:
 
 | Config | Result |
-| -------- | -------- |
+| --- | --- |
 | `default` is set | Falls through to the default sender |
 | `default` is unset | `SendResult::Fatal(TransportError::Config(...))` |
 
@@ -239,15 +183,18 @@ That holds for `send` and `send_to`. The block and fan-out forms (`send_batch`, 
 
 ## API surface
 
+<details>
+<summary>The RoutedSender methods</summary>
+
 | Item | Purpose |
-| ------ | --------- |
+| --- | --- |
 | `RoutedSender::new(routes, default)` | Construct from pre-built `AnySender`s |
 | `RoutedSender::from_route_configs(routes, default).await` | Construct from per-route `TransportConfig`s |
 | `RoutedSender::send(destination, payload).await` | Dispatch by destination, fall to default if missing |
 | `RoutedSender::send_to(destination, key, payload).await` | Dispatch by NAME, with the wire key supplied separately |
-| `RoutedSender::send_fanout(&[destination], key, payload).await` | One payload to every named destination |
+| `RoutedSender::send_fanout(&[dest], key, payload).await` | One payload to every named destination |
 | `RoutedSender::send_batch(records).await` | A block grouped by destination, one call per group |
-| `RoutedSender::send_batch_fanout(&[destination], records).await` | The whole block to every named destination |
+| `RoutedSender::send_batch_fanout(&[dest], records).await` | The whole block to every named destination |
 | `RoutedSender::dead_letter_reason(record)` | The screen of the route the record's key selects |
 | `RoutedSender::confirms_delivery()` | The weakest confirmation across every route and the default |
 | `RoutedSender::route_keys() -> Vec<&str>` | List configured route keys |
@@ -259,6 +206,8 @@ That holds for `send` and `send_to`. The block and fan-out forms (`send_batch`, 
 | `RoutedSender::close().await` | Cascade close to every route + default |
 | `RoutedSender::is_healthy() -> bool` | True only if every constituent sender is healthy |
 | `RoutedSender::name() -> &'static str` | Returns `"routed"` |
+
+</details>
 
 Source: [../../src/transport/routed.rs](../../src/transport/routed.rs).
 

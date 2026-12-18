@@ -1,6 +1,6 @@
 # gRPC -- joined calls
 
-`send_batch` joins the small blocks headed for one gRPC endpoint into one `RouteBatch` call, so a receiver or fetcher taking many small requests sends few calls. It is on by default, and the keys sit beside the other gRPC keys in [backends.md](backends.md#grpc):
+`send_batch` joins the small blocks headed for one gRPC endpoint into one `RouteBatch` call, so a receiver or fetcher taking many small requests sends few calls. It is on by default, and the keys sit beside the other gRPC keys in [backends-grpc.md](backends-grpc.md#setup):
 
 ```yaml
 transport:

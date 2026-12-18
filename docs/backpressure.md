@@ -59,7 +59,7 @@ An armed gRPC receive server answers a push only once its records are released, 
 - The held-byte ceiling rejects a push with `ResourceExhausted` and a retry pushback once held responses carry `max_held_bytes` of payload. One push is always admitted while nothing is held.
 - An `AckHeldSource` reports held bytes, as a fraction of that ceiling, into the same `UnifiedPressure` latch as memory, as a HARD source. Near the ceiling the latch holds: Kafka partitions pause and pushes are refused `Unavailable`.
 
-With the gRPC builder's `memory_guard` option set, held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends.md](transport/backends.md#held-responses).
+With the gRPC builder's `memory_guard` option set, held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends-grpc-holds.md](transport/backends-grpc-holds.md#held-responses).
 
 ---
 

@@ -1,0 +1,61 @@
+# HTTP backend
+
+The HTTP backend sends by POST and receives through an embedded server. Sending is covered in more depth in [http.md](http.md), and the other backends are compared in [backends.md](backends.md).
+
+---
+
+## Setup
+
+Two halves, independent: `endpoint` enables send (POST to URL), `listen` enables receive (embedded axum on `recv_path`, default `/ingest`). The receive side needs the `http-server` feature (transitively for axum). Bounded recv-buffer with backpressure.
+
+```yaml
+transport:
+  output:
+    type: http
+    http:
+      endpoint: "http://collector:8080/ingest"
+      # OR for receive:
+      listen: "0.0.0.0:8080"
+      recv_path: "/ingest"
+      recv_buffer_size: 10000       # requests queued, each with all its records
+      max_body_bytes: 16777216      # one request's body, 413 above it
+      max_in_flight_bytes: 67108864 # bodies read and queued at once
+      body_timeout_ms: 30000        # a body slower than this fails and frees its bytes
+      max_hold_ms: 25000            # longest a held response waits, then 503
+      max_held_bytes: 268435456     # bodies held for their answer at once
+      max_connections: 10000        # open sockets, excess closed at accept, 0 none
+      header_read_timeout_ms: 30000 # time to send a request's headers, 0 none
+      acknowledgements:             # absent: off, answered at enqueue
+        enabled: true               # hold each answer until delivery, once armed
+```
+
+---
+
+## Receive limits
+
+- Connections: one past `max_connections` is closed at accept and counted in `http_server_connections_closed_total{server="transport", reason="over_limit"}`. A client that hasn't sent a request's headers within `header_read_timeout_ms` is closed, so idle sockets can't pile up.
+- Admission: a POST is checked before its body is read. A held governor answers 503, then the request reserves its declared `Content-Length` (or `max_body_bytes` without one) from `max_in_flight_bytes`, and answers 503 with `Retry-After: 1` when that does not fit. The bytes stay reserved while the body's records are queued and come back as `recv` takes the last one, so bodies read and queued never exceed `max_in_flight_bytes`.
+- Body framing: `framing` splits each body into records, and `json` takes an array or NDJSON on one path, see [http.md](http.md#receiving-body-framing). A declared length over `max_body_bytes` is 413 at once. `max_in_flight_bytes` below `max_body_bytes` is refused at construction.
+- Content-Encoding: none or `identity` queues the body as it came. `gzip` and `zstd` are decoded through [`scalo::compression`](../compression.md) before the record is queued, to at most `max_body_bytes`: past that is 413, and bytes that do not decode are 400. Decoding reserves `max_body_bytes` more from `max_in_flight_bytes` for its output, answering 503 when that does not fit, and the record then holds its decoded size. Any other coding, or a list of codings, is 415 before the body is read. Nothing refused is queued.
+
+---
+
+## Sending and TLS
+
+- Client TLS: the `tls` section ([../api/tls.md](../api/tls.md#client-trust)), with `pin_sha256` for key pins. Unset, it is `cnsa2` with `native` trust. `server_name` is refused: the endpoint's host is the name checked.
+- Cancellation safety: send is `reqwest`'s async path -- drop cancels the in-flight request. Receive drains from an internal mpsc, drop-safe.
+- Sending: credentials, headers, body framing, compression, failover, proxy, redirects and what each status answers are in [http.md](http.md). A refused, reset or timed-out connection, 408, 429 and every 5xx are retried. 400, 413 and 422 are `Reject`. Any other 3xx or 4xx is `Fatal(Config)`, which a tiered sink's drain keeps spooled until the sink is fixed.
+
+---
+
+## Acknowledgement and shutdown
+
+- Acknowledgement: off unless a `<key>.http.acknowledgements` section is present (`HttpTransport::builder(..).acknowledgements(..)`), unlike Kafka and gRPC. On and armed (`AnyReceiver::from_config_armed`, `.armed(true)`), a POST is answered 200 only once every record of its body is delivered, dropped by policy or dead-lettered. A record released `Errored`, a hold past `max_hold_ms` (0 is refused), and a POST that would pass `max_held_bytes` get 503 with `Retry-After: 1`, and the sender resends the whole body. Held bytes feed the governor's `ack_held` source. Unarmed or off, 200 comes once the records are queued, so a crash loses what was answered. A full queue, a held inbound gate and a closed receiver answer 503 either way.
+- `close()`: answers new POSTs with 503, which senders retry, and keeps every queued record: `recv` returns them, then `TransportError::Closed`. A held answer is given as its records are released, or 503 at `max_hold_ms`. Open connections finish their in-flight requests on their own, the listener is free when `close()` returns, and a client that never finishes its request does not hold it open. Dropping the transport stops the server and answers every held POST 503.
+- Shutdown order: `close()`, then `recv` until `Closed`, then flush. The `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)). Flushing first loses the records still queued.
+- Counters: receipts count in `transport_received_*`, never in `transport_sent_total`.
+- `is_healthy()`: `!closed`. Does not probe the endpoint.
+
+---
+
+Source: [../../src/transport/http.rs](../../src/transport/http.rs).

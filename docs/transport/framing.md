@@ -24,18 +24,20 @@ Appends means two units back to back decode as the records of both, so a file ca
 
 `DecodeLimits` has no default. Set it from config for input this process did not write, or use `DecodeLimits::UNBOUNDED` for input it did.
 
-| Field | Bounds |
-| --- | --- |
-| `max_decoded_bytes` | the unit `decode` takes, after content decoding. A gzip body meets the transport's own limit as it arrives and this one once inflated |
-| `max_record_bytes` | one record. A longer one goes to `Decoded::oversize`, or arrives from a stream as `Frame::Oversize` with its first `max_record_bytes`, and is never held whole |
-| `max_frame_bytes` | an octet count. A frame over `max_record_bytes` and within this is skipped whole. A larger count is not trusted: the bytes from it to the next `\n` are read as an LF line, and counting resumes after it |
-| `max_records` | the records one unit holds, oversize ones included. A unit with more is refused whole with `FramingError::TooManyRecords` at the first record past it, so the sender can retry it smaller and nothing past the limit is held. `DecodeLimits::DEFAULT_MAX_RECORDS` is 100000. A stream has no unit and does not read it |
+- `max_decoded_bytes` bounds the unit `decode` takes, after content decoding. A gzip body meets the transport's own limit as it arrives and this one once inflated.
+- `max_record_bytes` bounds one record. A longer one goes to `Decoded::oversize`, or arrives from a stream as `Frame::Oversize` with its first `max_record_bytes`, and is never held whole.
+- `max_frame_bytes` bounds an octet count. A frame over `max_record_bytes` and within this is skipped whole. A larger count is not trusted: the bytes from it to the next `\n` are read as an LF line, and counting resumes after it.
+- `max_records` bounds the records one unit holds, oversize ones included. A unit with more is refused whole with `FramingError::TooManyRecords` at the first record past it, so the sender can retry it smaller and nothing past the limit is held. `DecodeLimits::DEFAULT_MAX_RECORDS` is 100000. A stream has no unit and does not read it.
+
+## Octet counting
 
 `octet_counting` is for syslog. A frame is counted only when it is a count starting 1 to 9, one space, then the `<` of the PRI. Anything else is an LF line, so one stream can carry both, and a line such as `2026 Oct 11 ...` never swallows what follows it. A space at the end of the input so far waits for the next byte, and at the end of input it is a line.
 
 An LF line under `octet_counting` loses the `\r`s before its `\n`. `OctetCounting::new(CarriageReturns::Keep)` keeps them, so `a\r\n` is the record `a\r` and a line of one `\r` is a record, as a syslog listener that hands on the line as sent needs.
 
 At the end of input a counted frame cut short is oversize when its count is over `max_record_bytes`. Otherwise `decode` drops it and `StreamDecoder::next_frame` answers `FramingError::UnexpectedEof`, which the syslog receiver counts as `cut_off`. A last line with no `\n` loses its ASCII whitespace and is dropped when nothing is left. `lf` keeps a last line as it keeps every other, spaces and all, which is what the pipe transport reads at EOF.
+
+## Streams
 
 A framing that streams decodes a byte stream as it arrives:
 

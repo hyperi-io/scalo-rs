@@ -65,7 +65,7 @@ What each source holds, and what the key does under it.
 | Pipe, memory | No | No effect, one WARN |
 | Syslog | No | No effect, one WARN |
 
-An HTTP source holds the answer to a POST: 200 once every record of its body is released, 503 otherwise ([backends.md](../transport/backends.md#http)). A file source holds the saved read position, moved only past lines delivered, in file order, and following a rotation on Unix ([backends.md](../transport/backends.md#file)). With no section the highest position released is saved. A pipe or memory source has no acknowledgement to hold, and no syslog protocol it listens on answers the sender.
+An HTTP source holds the answer to a POST: 200 once every record of its body is released, 503 otherwise ([backends-http.md](../transport/backends-http.md#acknowledgement-and-shutdown)). A file source holds the saved read position, moved only past lines delivered, in file order, and following a rotation on Unix ([backends-file.md](../transport/backends-file.md#behaviour)). With no section the highest position released is saved. A pipe or memory source has no acknowledgement to hold, and no syslog protocol it listens on answers the sender.
 
 A pipeline over a file source with no section reports `best_effort` / `source_cannot_ack`. An app's own HTTP listener that must answer only once its records are delivered uses `Tickets` ([below](#a-hand-rolled-loop)).
 
@@ -111,7 +111,7 @@ ack.release().await?; // seals, awaits the pieces, releases the source
 
 A `SourceAck` dropped before its `release` completes -- a panic, or the loop's future dropped mid-block -- releases its block `Errored`, as the pipeline does.
 
-A loop that holds Kafka records across receives before writing them keeps each record's partition lease beside it, taken with `KafkaTransport::lease` when `recv` returns the record. Right before the write it asks `holds`, and discards a record whose lease a revoke has ended: the partition's next owner reads it again from the committed offset, so writing it too duplicates it. The discarded record's share of its block reports `Dropped`. Armed, the transport commits nothing for an offset handed out before its partition's revoke, and the release keeps the copy read again from stalling the partition's commit. See [../transport/backends.md](../transport/backends.md#kafka).
+A loop that holds Kafka records across receives before writing them keeps each record's partition lease beside it, taken with `KafkaTransport::lease` when `recv` returns the record. Right before the write it asks `holds`, and discards a record whose lease a revoke has ended: the partition's next owner reads it again from the committed offset, so writing it too duplicates it. The discarded record's share of its block reports `Dropped`. Armed, the transport commits nothing for an offset handed out before its partition's revoke, and the release keeps the copy read again from stalling the partition's commit. See [../transport/backends.md](../transport/backends-kafka-receiving.md#revokes-and-partition-leases).
 
 An app's own listener, such as an HTTP endpoint that must answer only once its records are delivered, uses `scalo::transport::ack::Tickets`:
 

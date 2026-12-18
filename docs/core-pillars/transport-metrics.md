@@ -136,4 +136,4 @@ What `transport_message_too_large_total` counts, by backend:
 - `transport_ack_refused_total` (`transport`, `reason`) counts requests refused before their acknowledgement was held.
 - `transport_redelivered_total` (`transport`, `reason`) counts sends retried after the receiver may have taken them.
 
-Kafka emits the `transport_ack_*` series once armed. An armed gRPC server or HTTP receiver emits them with `transport="grpc"` or `transport="http"`, one count per request, from admission to answer. Its outcomes and refusal reasons are in [../transport/backends.md](../transport/backends.md#held-responses). `Tickets` emits them for an app's own listener, under the name it was given.
+Kafka emits the `transport_ack_*` series once armed. An armed gRPC server or HTTP receiver emits them with `transport="grpc"` or `transport="http"`, one count per request, from admission to answer. Its outcomes and refusal reasons are in [../transport/backends.md](../transport/backends-grpc-holds.md#held-responses). `Tickets` emits them for an app's own listener, under the name it was given.

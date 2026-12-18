@@ -22,7 +22,7 @@ The file backend writes NDJSON to disk via the shared `io::NdjsonWriter`, rotate
 
 After a refused write the file backend reopens its file on a later write, waiting 250 ms and doubling up to 30 s while writes keep failing. So a deleted file or a restored directory recovers without a restart. It never recreates a missing directory, because that could put the DLQ on the filesystem under an unmounted volume. While its file is missing, or another file sits at its path, it rejects writes, so none lands in a file nothing reads.
 
-A write lands whole: one that fails is cut back off the file. Opening a DLQ file whose last line has no newline, as a crash mid-write leaves it, cuts that line off first, logs it at warn with `cut_bytes` and counts it in `file_writer_cut_bytes_total{writer="dlq"}`. Rotation, size limits, `durable` and file modes are the file transport's, see [backends.md](../transport/backends.md#file).
+A write lands whole: one that fails is cut back off the file. Opening a DLQ file whose last line has no newline, as a crash mid-write leaves it, cuts that line off first, logs it at warn with `cut_bytes` and counts it in `file_writer_cut_bytes_total{writer="dlq"}`. Rotation, size limits, `durable` and file modes are the file transport's, see [backends-file.md](../transport/backends-file.md#rotation).
 
 External rotation of the DLQ file (logrotate, say) is unsupported: the backend rotates it itself. If something renames the file and puts a new one at the path, the writes until the next reopen report lost and count in `dropped()`, although their entries are in the renamed file.
 

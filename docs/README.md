@@ -78,20 +78,44 @@ Runtime:
 - [runtime/memory.md](runtime/memory.md): `MemoryGuard`, cgroup-aware backpressure.
 - [runtime/allocator.md](runtime/allocator.md): the allocator is the binary's pick, `set_heap_source`, the jemalloc crates.
 
-Transport:
+## Transport
+
+The transport pages: the traits, each backend, filtering, routing, delivery and framing.
+
+<details>
+<summary>The transport pages</summary>
 
 - [transport/README.md](transport/README.md): trait architecture, factory, `AnySender`, commit tokens.
-- [transport/backends.md](transport/backends.md): Kafka, gRPC, Memory, File, Pipe, HTTP, Syslog, OTLP.
-- [transport/syslog.md](transport/syslog.md): RFC 5424 and 3164 over TCP, TLS, UDP and RELP, and how each failure answers.
+- [transport/backends.md](transport/backends.md): the backends compared, with Memory and Pipe.
+- [transport/backends-kafka.md](transport/backends-kafka.md): Kafka setup, providers, TLS and the security floor.
+- [transport/backends-kafka-sending.md](transport/backends-kafka-sending.md): Kafka `send_batch`, header caps, topic creation.
+- [transport/backends-kafka-receiving.md](transport/backends-kafka-receiving.md): Kafka `recv`, `commit`, acknowledgements, partition leases.
+- [transport/backends-kafka-lag.md](transport/backends-kafka-lag.md): Kafka lag and statistics series.
+- [transport/backends-kafka-outages.md](transport/backends-kafka-outages.md): broker outages, refused credentials, testing against a broker.
+- [transport/backends-grpc.md](transport/backends-grpc.md): gRPC setup, sending, failures, the connect resolver.
+- [transport/backends-grpc-receiving.md](transport/backends-grpc-receiving.md): the gRPC server: TLS, limits, batches, shutdown.
+- [transport/backends-grpc-holds.md](transport/backends-grpc-holds.md): held responses and the hold ladder.
+- [transport/backends-grpc-vector-compat.md](transport/backends-grpc-vector-compat.md): the Vector-compat shim.
+- [transport/backends-file.md](transport/backends-file.md): the file backend, rotation, durability.
+- [transport/backends-http.md](transport/backends-http.md): the HTTP backend, receive limits, acknowledgement.
+- [transport/syslog.md](transport/syslog.md): RFC 5424 and 3164 over TCP, TLS, UDP and RELP, the message format and config.
+- [transport/syslog-failures.md](transport/syslog-failures.md): how each syslog connection failure answers, RELP, the connect resolver.
+- [transport/syslog-receiving.md](transport/syslog-receiving.md): the syslog listeners, who they let in, UDP loss.
 - [transport/grpc.md](transport/grpc.md): gRPC `send_batch` blocks joined into one call.
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.
 - [transport/otlp.md](transport/otlp.md): OTLP log records to a collector over gRPC or HTTP, and how each answer maps.
 - [transport/filter-engine.md](transport/filter-engine.md): 3-tier filter (SIMD / compiled [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) / complex CEL).
-- [transport/routing.md](transport/routing.md): `RoutedSender`, the named sink set: routes, fan-out.
-- [transport/delivery-path.md](transport/delivery-path.md): inline delivery, the gRPC fan-in buffer, the benched alternatives and their numbers, parked parallel fan-out.
+- [transport/filter-config.md](transport/filter-config.md): filter rules, tier gates, the budget, reload.
+- [transport/filter-engine-api.md](transport/filter-engine-api.md): the filter API, where each backend embeds it, tests.
+- [transport/routing.md](transport/routing.md): `RoutedSender`, the named sink set: routes, defaults, backpressure.
+- [transport/routing-sends.md](transport/routing-sends.md): named destinations, fan-out and batches.
+- [transport/delivery-path.md](transport/delivery-path.md): inline delivery, the gRPC fan-in buffer, the benched alternatives and their numbers.
+- [transport/parallel-fanout.md](transport/parallel-fanout.md): the parked parallel fan-out design and its numbers.
 - [transport/custom.md](transport/custom.md): writing a custom sender, registering it by type name, the delivery guarantee.
 - [compression.md](compression.md): the `compression` key every surface reads, the codecs each takes, the block and stream engines.
 - [transport/framing.md](transport/framing.md): NDJSON, JSON array, RFC 6587 and the other batch framings, decode limits, streams, your own framing.
+
+</details>
 
 ## Deployment and pipeline
 
