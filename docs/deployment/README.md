@@ -11,7 +11,9 @@ so a reviewer sees the diff when the contract changes.
 
 | Doc | Covers |
 | --- | --- |
-| [contract.md](contract.md) | `DeploymentContract` fields, schema versioning and its JSON Schema, dials, cascade keys |
+| [contract.md](contract.md) | `DeploymentContract` fields, schema versioning, cascade keys |
+| [ports.md](ports.md) | ports and their conditions, dials, hot paths |
+| [resources.md](resources.md) | writable paths, resources, security, memory |
 | [artefacts.md](artefacts.md) | what each generator emits, file by file |
 | [../../charts/scalo-service/README.md](../../charts/scalo-service/README.md) | the library chart that renders a contract, and how to assemble a thin chart |
 | [native-deps.md](native-deps.md) | feature to APT package map, base release resolution |

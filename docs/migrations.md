@@ -697,7 +697,7 @@ When librdkafka refuses a key, a value or a combination of them, `KafkaTransport
 
 ### The contract declares `hot_paths`, and the chart's checksum skips them (API CHANGE)
 
-`DeploymentContract` gains `hot_paths`, the dotted config paths the app reloads while it runs, left out of the JSON while empty. The scalo-service chart drops them from the pod's `checksum/config`, so an edit there reaches the mounted file without rolling the pods. `validate()` refuses a path that is not dotted letters, digits, `_` and `-`, one listed twice, and any path without a `config_mount_path`. See [deployment/contract.md](deployment/contract.md#hot-paths).
+`DeploymentContract` gains `hot_paths`, the dotted config paths the app reloads while it runs, left out of the JSON while empty. The scalo-service chart drops them from the pod's `checksum/config`, so an edit there reaches the mounted file without rolling the pods. `validate()` refuses a path that is not dotted letters, digits, `_` and `-`, one listed twice, and any path without a `config_mount_path`. See [deployment/contract.md](deployment/ports.md#hot-paths).
 
 **Consumer adjustment** -- a `DeploymentContract` struct literal names the new field: `hot_paths: vec![]` keeps today's chart. Copy `tests/fixtures/contract-parity/deployment-contract.json` to scalo-py, whose models must carry the field.
 
@@ -823,7 +823,7 @@ The scalo-service PodDisruptionBudget sets `unhealthyPodEvictionPolicy: AlwaysAl
 
 ### The contract says whether the pod gets a ServiceAccount (API CHANGE)
 
-`DeploymentContract` gains `service_account` (`ServiceAccount::Own` or `ServiceAccount::None`, `"own"` or `"none"` in the JSON), default `Own` and left out of the JSON while it is. On `none` the scalo-service chart creates no ServiceAccount and leaves `serviceAccountName` off the pod. The chart also stops naming an account it did not create: `serviceAccount.create: false` without `serviceAccount.name` now renders no `serviceAccountName`, where it named `<fullname>`, an account that did not exist. See [deployment/contract.md](deployment/contract.md#writable-paths-resources-and-security).
+`DeploymentContract` gains `service_account` (`ServiceAccount::Own` or `ServiceAccount::None`, `"own"` or `"none"` in the JSON), default `Own` and left out of the JSON while it is. On `none` the scalo-service chart creates no ServiceAccount and leaves `serviceAccountName` off the pod. The chart also stops naming an account it did not create: `serviceAccount.create: false` without `serviceAccount.name` now renders no `serviceAccountName`, where it named `<fullname>`, an account that did not exist. See [deployment/contract.md](deployment/resources.md#writable-paths-resources-and-security).
 
 **Consumer adjustment** -- a `DeploymentContract` struct literal names the new field: `service_account: ServiceAccount::Own` keeps today's chart. A committed `deployment-contract.json` does not change. A deployment that set `serviceAccount.create: false` with no name now runs its pod as the namespace's `default` account instead of being refused admission.
 

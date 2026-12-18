@@ -78,6 +78,8 @@ how the pieces work".
 | Transport | [transport/framing.md](transport/framing.md) | NDJSON, JSON array, RFC 6587 and the other batch framings, decode limits, streams, your own framing |
 | Deployment | [deployment/README.md](deployment/README.md) | Section landing |
 | Deployment | [deployment/contract.md](deployment/contract.md) | `DeploymentContract` struct, schema versioning |
+| Deployment | [deployment/ports.md](deployment/ports.md) | Ports and their conditions, dials, hot paths |
+| Deployment | [deployment/resources.md](deployment/resources.md) | Writable paths, resources, security, the memory profile |
 | Deployment | [deployment/artefacts.md](deployment/artefacts.md) | Generated Dockerfile, container manifest, contract JSON |
 | Deployment | [deployment/native-deps.md](deployment/native-deps.md) | `NativeDepsContract`, feature -> APT package map |
 | Deployment | [deployment/keda.md](deployment/keda.md) | `KedaContract`, scaler triggers, fallback HPA |

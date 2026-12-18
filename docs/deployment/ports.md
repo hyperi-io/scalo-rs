@@ -1,0 +1,130 @@
+# Ports, dials and hot paths
+
+The contract's ports, the dials a deployment can turn, and the hot paths a config marks. The rest of the contract is in [contract.md](contract.md).
+
+## Ports
+
+A port can say when its listener exists, and which listen address it serves.
+
+```rust
+extra_ports: vec![
+    PortContract::tcp("http", 8080).bound_from("http.listen").public(),
+    PortContract::tcp("push", 6000)
+        .when_one_of("config.source.transport", ["direct", "grpc"])
+        .bound_from("source.grpc.listen")
+        .app_protocol("kubernetes.io/h2c"),
+    PortContract::udp("netflow", 2055)
+        .when_enabled("config.flow.enabled")
+        .bound_from("flow.bind_address"),
+],
+```
+
+`public()` (v4) marks a port clients outside the cluster connect to. The
+scalo-service chart puts such ports on a load balancer when the deployment asks
+for one. `app_protocol` (v4) is written to the Service port's `appProtocol`, so a
+proxy in front of a plain-text gRPC port speaks HTTP/2 to it.
+
+## `when`: ports that only sometimes listen
+
+A service with two transports binds its push listener on one of them only. Without a gate the port lands in every artefact anyway, so the Service publishes a port that rejects connections.
+
+| Condition | Builder | Holds when |
+| --- | --- | --- |
+| `Enabled { path }` | `.when_enabled(path)` | the value is true, not false, null, zero or empty |
+| `Equals { path, value }` | `.when_equals(path, value)` | the value, as a string, equals `value` |
+| `OneOf { path, values }` | `.when_one_of(path, values)` | the value, as a string, is one of `values` |
+
+`OneOf` suits a setting with an alias. `path` is a dotted `.Values` path, the same convention as the KEDA trigger's, so app config sits under `config.` -- `config.source.transport`. The scalo-service chart reads it against the config the app ends up running: the contract's `default_config`, then `config`, then `configOverrides`. A missing or null key reads as off, never as a render error, and a `one_of` with no values never holds.
+
+Gate `equals` and `one_of` on a string or boolean setting. Both compare the chart's `toString` of the value, and Helm reads a large number in `values.yaml` as a float, so `1000000` in the config prints as `1e+06` and never matches. A numeric gate compares unreliably.
+
+Each artefact treats a gated port differently:
+
+- The scalo-service `Deployment` and `Service` render it only while the condition holds, so only when the listener is on.
+- The Dockerfile and runtime stage leave it out of `EXPOSE` and list it in a comment under it, with its condition.
+- `container-manifest.json` leaves it out of `expose_ports` and lists it under `conditional_ports`, a key present only when a port is gated.
+- The Compose fragment publishes it when the condition holds for `default_config`, and otherwise writes a commented-out line to uncomment.
+- `unresolved_values_paths()` reports a gate whose path is absent from `default_config`. Null is off, not missing.
+
+A port without `when` is always on: in every `EXPOSE`, `expose_ports` and published compose port, and in the chart without a condition. A UDP port is written as UDP everywhere -- `514/udp` on `EXPOSE`, in `expose_ports` and on the compose port, since a bare number means TCP -- and the chart writes every protocol upper case (`tcp` renders `TCP`), because Kubernetes takes no other spelling.
+
+## What every port must be
+
+`DeploymentContract::validate()` runs first in every generator and in `generate-artefacts`, which return `InvalidContract` and write nothing when it fails. It needs, for each extra port:
+
+- a name Kubernetes takes -- 1 to 15 lowercase letters, digits and single inner hyphens, with at least one letter (`syslog-udp`, not `Syslog_UDP`)
+- a protocol of TCP, UDP or SCTP, in any case
+- no control character in a `when` path or value, in `bound_from`, or in `app_protocol`
+
+Beyond the ports, `validate()` needs:
+
+- each writable path to have a unique name of 1 to 50 lowercase letters, digits and inner hyphens, a unique absolute path, and a size when it is persistent
+- each hot path to be a unique dotted path beside a config file ([Hot paths](#hot-paths))
+- each `security.capabilities_add` entry to be an upper-case capability name such as `NET_ADMIN`
+- a `singleton` to leave KEDA off
+- every `x-scalo-dial` in `config_schema` to be `big` or `small`, with every `$ref` the dial search follows resolving
+
+The Dockerfile, runtime-stage and compose generators print a gated port's name and condition onto one comment line with any control character escaped, so a newline in a contract value cannot start a Dockerfile instruction or a YAML key. Run `validate()` in a test to catch the contract itself.
+
+### `bound_from` -- listeners that no port declares
+
+The other direction. `bound_from` names the `default_config` listen address a port serves, as a dotted path relative to `default_config` (`grpc.listen`, not `config.grpc.listen`). `DeploymentContract::undeclared_listeners()` walks `default_config` for listen addresses -- a key named `listen`, `bind_address` or ending `_bind_address` holding a string or null, plus `metrics.address` -- and reports:
+
+- a listen address no port claims
+- a `host:port` whose port differs from the port claiming it (`metrics.address` is claimed by `metrics_port`). A null or host-only value is not compared
+- a `bound_from` that names nothing in `default_config`
+
+Several ports can claim one address -- three UDP flow ports on one host-only `bind_address` is clean. A client that only sends still has a bind address. List it in `unbound_listen_paths` to waive it. Put the check in a test:
+
+```rust
+#[test]
+fn every_listener_has_a_port() {
+    scalo::deployment::assert_listeners_declared(&deployment_contract());
+}
+```
+
+`generate-artefacts` runs the same check first and writes nothing while it has a finding.
+
+Neither `bound_from` nor `unbound_listen_paths` changes a byte of any generated artefact.
+
+
+## Dials
+
+A dial is a config setting an operator is expected to tune per deployment. Mark
+it in the app's `Config` with the `x-scalo-dial` JSON Schema keyword
+(`DIAL_KEYWORD`), set to `big` (most deployments tune it) or `small` (a few do).
+Constraints stay plain JSON Schema:
+
+```rust
+#[derive(schemars::JsonSchema)]
+struct Buffer {
+    /// Rows held before a flush.
+    #[schemars(extend("x-scalo-dial" = "big"), range(min = 1, max = 10_000_000))]
+    flush_rows: u64,
+}
+```
+
+`dials(config_schema)` returns every marked node by dotted path, with local
+`$ref`s inlined. A chart assembler copies exactly those nodes into the chart's
+`values.schema.json` under `config`, so an operator gets a typed, bounded value
+for each dial and every other config key passes through unvalidated. Narrowing a
+dial's constraint or removing a dial is a breaking change: a value an operator
+stored fails every later render.
+
+
+## Hot paths
+
+`hot_paths` names the config sections an app reloads from its mounted config file while it runs, such as a rule set behind a [`ConfigReloader`](../core-pillars/config.md#hot-reload) ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)). The scalo-service chart hashes the config into the pod's `checksum/config` annotation to roll the pods on a change, and leaves these paths out of that hash. An edit under a hot path then reaches the running pods through the ConfigMap the kubelet refreshes, and an edit anywhere else still rolls them.
+
+```rust
+hot_paths: vec!["rules".into(), "routing.source_rules".into()],
+```
+
+| Rule | Why |
+| --- | --- |
+| Each path is dotted, each segment letters, digits, `_` or `-` | The chart splits it on `.` to walk the values |
+| Unique | Listed once |
+| Needs `config_mount_path` | No config file, nothing to reload |
+
+A parent the removal leaves empty is dropped from the hash too, so adding the first entry under a hot path rolls nothing. The ConfigMap itself keeps every key. With `configMount.subPath` the kubelet never refreshes the file, so the chart hashes every path and an edit rolls the pods. `validate()` rejects a path that breaks the rules above.
+

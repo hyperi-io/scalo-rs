@@ -65,7 +65,7 @@ on the [scalo-service](../../charts/scalo-service/README.md) library chart. Its
 JSON Schema is `charts/scalo-service/schema/deployment-contract.v4.schema.json`,
 derived from the contract types -- see [contract.md](contract.md#the-json-schema).
 With `--memory-profile <file>` it carries the `memory` block a `bench-memory`
-run wrote, and without it none -- see [contract.md](contract.md#memory).
+run wrote, and without it none -- see [contract.md](resources.md#memory).
 
 ### `container-manifest.json`
 
@@ -74,7 +74,7 @@ base image, registry, runtime packages, exposed ports, healthcheck,
 labels. No secrets, no K8s-specific config. A port gated with `when` is
 not in `expose_ports`. It is listed under `conditional_ports` with its
 condition, a key that appears only when some port is gated (see
-[contract.md](contract.md#ports)). In `expose_ports` a TCP port is a bare number and a UDP port is the string `"514/udp"`, the form the Dockerfile `EXPOSE` line uses.
+[contract.md](ports.md#ports)). In `expose_ports` a TCP port is a bare number and a UDP port is the string `"514/udp"`, the form the Dockerfile `EXPOSE` line uses.
 
 Produced by `generate_container_manifest(&contract)`. Schema version
 `"1"` (string, separate from the contract schema).
@@ -240,7 +240,7 @@ does not load is reported on stderr and the defaults are taken. The
 manifest's `version` and `commit` change with each build.
 
 A contract with a `default_config` listener no port declares is refused
-before anything is written -- see [contract.md](contract.md#ports).
+before anything is written -- see [contract.md](ports.md#ports).
 
 ---
 
