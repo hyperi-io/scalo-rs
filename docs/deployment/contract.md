@@ -33,7 +33,7 @@ library chart renders version 4 only.
 | 3 | `config_schema` and `capabilities` |
 | 4 | the pod needs, ports and memory, below |
 
-Version 4, the current one, adds `writable_paths`, `termination_grace_seconds`, `resources`, `security`, `singleton`, `service_account`, `health.startup_budget_seconds`, `ports[].public`, `ports[].app_protocol`, `secrets[].optional`, `hot_paths`, `memory` and the `x-scalo-dial` keyword in `config_schema`, and lets `config_mount_path` be empty.
+Version 4, the current one, adds `writable_paths`, `termination_grace_seconds`, `resources`, `security`, `singleton`, `service_account`, `health.startup_budget_seconds`, `extra_ports[].public`, `extra_ports[].app_protocol`, `secrets[].optional`, `hot_paths`, `openssl_conf`, `memory` and the `x-scalo-dial` keyword in `config_schema`, and lets `config_mount_path` be empty.
 
 An app that writes `schema_version: 3` in its struct literal still emits 3, and
 a version-4 reader rejects it. Write `CONTRACT_SCHEMA_VERSION` instead. Serde
@@ -92,11 +92,11 @@ flowchart LR
     contract --> chart
 
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
-    classDef store fill:#DDF3EC,stroke:#00785A,stroke-width:1px,color:#0B3327
+    classDef core fill:#DCEBF7,stroke:#0072B2,stroke-width:2px,color:#0B2A3F
     classDef ext fill:#EEF0F2,stroke:#6B7280,stroke-width:1px,stroke-dasharray:4 3,color:#1F2937
     classDef group fill:none,stroke:#64748B,stroke-width:1px,stroke-dasharray:2 4
     class rust,python ext
-    class contract store
+    class contract core
     class producers group
 ```
 
@@ -178,11 +178,21 @@ release adds does not break the build. `DeploymentContract::default()` alone
 leaves `app_name`, `env_prefix`, `metric_prefix` and `image_registry` empty,
 and `validate()` rejects it until they are set.
 
+### What validate() checks
+
+Every generator runs `validate()` first, and the port rules are in [ports.md](ports.md#what-every-port-must-be). Beyond the ports it needs:
+
+- each writable path to have a unique name of 1 to 50 lowercase letters, digits and inner hyphens, a unique absolute path, and a size when it is persistent
+- each hot path to be a unique dotted path beside a config file ([Hot paths](#hot-paths))
+- each `security.capabilities_add` entry to be an upper-case capability name such as `NET_ADMIN`
+- a `singleton` to leave KEDA off
+- every `x-scalo-dial` in `config_schema` to be `big` or `small`, with every `$ref` the dial search follows resolving
+
 ## Fields
 
 Each field, its type and default. `(v3)` or `(v4)` marks the version that added it.
 
-<details><summary>All 32 fields</summary>
+<details><summary>Every DeploymentContract field</summary>
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -203,7 +213,7 @@ Each field, its type and default. `(v3)` or `(v4)` marks the version that added 
 | `default_config` | `Option<Value>` | `None` | the `values.yaml` `config:` block |
 | `depends_on` | `Vec<String>` | `[]` | Compose-only service deps |
 | `keda` | `Option<KedaContract>` | `None` | [keda.md](keda.md) |
-| `base_image` | `String` | cascade | the Dockerfile's runtime base |
+| `base_image` | `String` | `DEFAULT_BASE_IMAGE` | the Dockerfile's runtime base |
 | `native_deps` | `NativeDepsContract` | default | [native-deps.md](native-deps.md) |
 | `image_profile` | `ImageProfile` | `Production` | below |
 | `oci_labels` | `OciLabels` | default | [labels](#labels) |
@@ -229,14 +239,10 @@ The fields that need more than a line:
 - `memory` comes only from `bench-memory` through `generate-artefacts --memory-profile`, and is left out of the JSON while `None`.
 - `security` defaults to uid, gid and fsGroup 1000 with a read-only root.
 - `singleton` also sets a Recreate rollout.
-
-Three are left out of the JSON at their default:
-
-- `service_account` while `own`. With `none` the chart creates no ServiceAccount and the pod names none ([resources.md](resources.md)).
-- `hot_paths` while empty.
-- `openssl_conf` at its default. It's `OPENSSL_CONF` in the image and the pod, the file a Kafka client writes its TLS floor into ([TLS on Kafka](../tls-kafka.md#the-floor-file)). Empty sets none, for an app with no Kafka client that runs another OpenSSL user.
-
+- `openssl_conf` is `OPENSSL_CONF` in the image and the pod, the file a Kafka client writes its TLS floor into ([TLS on Kafka](../tls-kafka.md#the-floor-file)). Empty sets none, for an app with no Kafka client that runs another OpenSSL user.
 - `metrics_port` defaults to `DEFAULT_METRICS_PORT`, and `image_registry` must be non-empty for `validate()`.
+
+`unbound_listen_paths`, `capabilities`, `writable_paths` and `hot_paths` are left out of the JSON while empty, `resources` while unset, `memory` while `None`, `service_account` while `own` and `openssl_conf` at its default. With `service_account: none` the chart creates no ServiceAccount and the pod names none ([resources.md](resources.md)).
 
 `HealthContract` fields:
 
@@ -279,7 +285,7 @@ token).
 
 ## Dev profile derivation
 
-`ImageProfile::Development` is a one-line variant: same binary, same linking, plus diagnostic tools (`bash`, `strace`, `tcpdump`, `procps`, `dnsutils`, `net-tools`, `less`, `jq`).
+`ImageProfile::Development` is a one-line variant: same binary, same linking, plus network tools (`curl`, `netcat-openbsd`, `iputils-ping`) and diagnostic tools (`bash`, `strace`, `tcpdump`, `procps`, `dnsutils`, `net-tools`, `less`, `jq`).
 
 ```rust
 let prod = build_contract();
@@ -302,13 +308,13 @@ scalo stamps a few keys of its own beside the standard `org.opencontainers.image
 | `<namespace>.profile` | Dockerfile, runtime stage, container manifest | `production` or `development` |
 | `<namespace>.app` | container manifest | `app_name` |
 | `<namespace>.metrics_port` | container manifest | `metrics_port` |
-| `<namespace>.contract.version` and more | Dockerfile, given a `ContractIdentity` | see below |
+| `<namespace>.contract.*` | Dockerfile, given a `ContractIdentity` | see below |
 
-The identity keys are `.contract.version`, `.source-commit` and `.image-ref`. `ContractIdentity::as_yaml_annotations` renders the same keys for a chart or `Application` built elsewhere.
+The identity keys are `<namespace>.contract.version`, `<namespace>.contract.source-commit` and `<namespace>.contract.image-ref`. `ContractIdentity::as_yaml_annotations` renders the same keys for a chart or `Application` built elsewhere.
 
 An app that ships a namespace of its own keeps it by setting `label_namespace`, and every key above moves with it.
 
-`oci_labels.vendor`, `oci_labels.licenses` and `oci_labels.copyright` are empty by default, and an empty one writes nothing: no label and no `# License` or `# Copyright` header line. Set them to name the app's publisher, licence and copyright holder.
+`oci_labels.vendor`, `oci_labels.licenses` and `oci_labels.copyright` are empty by default, and an empty one writes nothing: no label and no `# License` or `# Copyright` header line. Set them to name the app's publisher, licence and copyright holder. `licenses` sets the `org.opencontainers.image.licenses` label and the generated Dockerfile's `# License` line, and `copyright` its `# Copyright` line, so an app's artefacts carry only the terms the app states.
 
 ---
 
@@ -321,8 +327,8 @@ source.
 
 | Function | Cascade key | Default |
 | --- | --- | --- |
-| `image_registry_from_cascade()` | `deployment.image_registry` | none, so the contract names one |
-| `base_image_from_cascade()` | `deployment.base_image` | `DEFAULT_BASE_IMAGE`, Debian trixie-slim |
+| `image_registry_from_cascade()` | `deployment.image_registry` | `None`, so the contract names one |
+| `base_image_from_cascade()` | `deployment.base_image` | `DEFAULT_BASE_IMAGE`, Ubuntu 26.04 LTS |
 | `resolve_base_distro(base_image)` | `deployment.base_distro` | derived from `base_image` |
 
 There is no default registry: where an organisation pushes its images is not something a library can guess, and a guess sends images to someone else's.
@@ -343,7 +349,7 @@ reference has no codename.
 
 The public items of `scalo::deployment`, each with its job.
 
-<details><summary>All 30 items</summary>
+<details><summary>The public deployment API</summary>
 
 | Item | Purpose |
 | --- | --- |
@@ -371,23 +377,21 @@ The public items of `scalo::deployment`, each with its job.
 | `CONTRACT_SCHEMA_VERSION` | the version this crate writes and reads |
 | `WritablePath`, `ResourcesContract`, `ResourceList` | [pod needs](resources.md) (v4) |
 | `SecurityContract` / `ServiceAccount` | [identity](resources.md) (v4) |
-| `MemoryProfile`, `BenchLoad`, `MemoryReading` | the [memory](resources.md#memory) block |
+| `MemoryProfile`, `BenchLoad`, `MemoryReading` | the [memory](resources.md#memory) block and its parts |
 | `ServiceApp::bench_pipeline` / `cli::BenchPipeline` | the bench pipeline (`bench-memory`) |
 | `contract_json_schema()` | the contract's schema (`config-schema`) |
 | `contract_schema_file_name(version)` | its committed file name |
-| `DIAL_KEYWORD`, `DIAL_TIERS`, `dials(config_schema)` | [dials](ports.md#dials) |
+| `DIAL_KEYWORD`, `DIAL_TIERS`, `dials(config_schema)` | the dial marker, its tiers, the marked nodes |
 | `breaking_changes(old, new)` | schema changes that reject old input |
 | `SchemaBreak`, `SchemaBreakKind` | one such change |
 
 </details>
 
-`validate()` runs first in the Dockerfile, runtime-stage, Compose and manifest generators. `PortContract` is built with `tcp` or `udp`, gated with `when_*` and linked with `bound_from`. A `UDP` protocol, in any case, reaches Compose as `"514:514/udp"` and `EXPOSE` and `expose_ports` as `514/udp`, and `validate()` rejects any protocol but TCP, UDP or SCTP. `OciLabels` holds `title`, `description`, `vendor`, `licenses` and `copyright`.
-
-`oci_labels.licenses` and `oci_labels.copyright` name the app's licence and copyright holder. `licenses` sets the `org.opencontainers.image.licenses` label and the generated Dockerfile's `# License` header line, and `copyright` sets its `# Copyright` line. Both are empty by default, and an empty one writes no label and no line, so an app's artefacts carry only the terms the app states.
+`validate()` runs first in the Dockerfile, runtime-stage, Compose and manifest generators. `PortContract` is built with `tcp` or `udp`, gated with `when_*` and linked with `bound_from`. A `UDP` protocol, in any case, reaches Compose as `"514:514/udp"` and `EXPOSE` and `expose_ports` as `514/udp`, and `validate()` rejects any protocol but TCP, UDP or SCTP. `DIAL_TIERS` is `big` and `small`. `BenchLoad` is the load a bench offered, and `MemoryReading` the source a sample read. `OciLabels` holds `title`, `description`, `vendor`, `licenses` and `copyright`.
 
 
-In CI, `<app> generate-artefacts --output-dir ci/` (a `cli`-feature
-subcommand) emits the contract. A chart assembler turns it into the thin
+
+In CI, `<app> generate-artefacts --output-dir ci/`, which needs the `cli-service` and `deployment` features, emits the contract. A chart assembler turns it into the thin
 chart the service ships, and `validate_dockerfile` confirms a committed
 Dockerfile still matches the contract.
 
@@ -395,11 +399,10 @@ See [artefacts.md](artefacts.md) for what generation writes and
 [../integration.md](../integration.md) for the `ServiceApp::deployment_contract`
 hook that exposes the contract to the CLI. These pages sit around the contract.
 
-- [artefacts.md](artefacts.md) -- what `generate-artefacts` writes
+- [ports.md](ports.md) and [resources.md](resources.md) -- ports, dials and hot paths, and the pod's paths, resources, security and memory
 - [../../charts/scalo-service/README.md](../../charts/scalo-service/README.md) -- the library chart that renders a contract, and the thin-chart format
-- [native-deps.md](native-deps.md) -- auto-detected APT packages
-- [keda.md](keda.md) -- autoscaling contract
+- [native-deps.md](native-deps.md) and [keda.md](keda.md) -- the APT packages it detects, and the autoscaling contract
 - [../auto-wiring.md](../auto-wiring.md) -- singleton pattern
 - [../integration.md](../integration.md) -- `ServiceApp` trait
 - [../feature-flags.md](../feature-flags.md) -- `deployment`, `cli`
-- Source: [../../src/deployment/contract.rs](../../src/deployment/contract.rs)
+- [contract.rs](../../src/deployment/contract.rs) -- the `DeploymentContract` source

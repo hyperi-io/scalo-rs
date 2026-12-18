@@ -30,11 +30,11 @@ A service with two transports binds its push listener on one of them only. Witho
 
 | Condition | Builder | Holds when |
 | --- | --- | --- |
-| `Enabled { path }` | `.when_enabled(path)` | the value is true, not false, null, zero or empty |
+| `Enabled { path }` | `.when_enabled(path)` | the value is truthy to Helm |
 | `Equals { path, value }` | `.when_equals(path, value)` | the value, as a string, equals `value` |
 | `OneOf { path, values }` | `.when_one_of(path, values)` | the value, as a string, is one of `values` |
 
-`OneOf` suits a setting with an alias. `path` is a dotted `.Values` path, the same convention as the KEDA trigger's, so app config sits under `config.` -- `config.source.transport`. The scalo-service chart reads it against the config the app ends up running: the contract's `default_config`, then `config`, then `configOverrides`. A missing or null key reads as off, never as a render error, and a `one_of` with no values never holds.
+Truthy means anything but `false`, `null`, `0`, or an empty string, list or map. `OneOf` suits a setting with an alias. `path` is a dotted `.Values` path, the same convention as the KEDA trigger's, so app config sits under `config.` -- `config.source.transport`. The scalo-service chart reads it against the config the app ends up running: the contract's `default_config`, then `config`, then `configOverrides`. A missing or null key reads as off, never as a render error, and a `one_of` with no values never holds.
 
 Gate `equals` and `one_of` on a string or boolean setting. Both compare the chart's `toString` of the value, and Helm reads a large number in `values.yaml` as a float, so `1000000` in the config prints as `1e+06` and never matches. A numeric gate compares unreliably.
 
@@ -50,21 +50,16 @@ A port without `when` is always on: in every `EXPOSE`, `expose_ports` and publis
 
 ## What every port must be
 
-`DeploymentContract::validate()` runs first in the Dockerfile, runtime-stage, Compose and container-manifest generators and in `generate-artefacts`, which return `InvalidContract` and write nothing when it fails. `emit_config_artifacts` doesn't validate, so a direct caller runs `validate()` first. It needs, for each extra port:
+`DeploymentContract::validate()` runs first in the Dockerfile, runtime-stage, Compose and container-manifest generators and in `generate-artefacts`, which return `DeploymentError::InvalidContract`, or exit non-zero, and write nothing when it fails. `emit_config_artifacts` doesn't validate, so a direct caller runs `validate()` first. It needs, for each extra port:
 
 - a name Kubernetes takes -- 1 to 15 lowercase letters, digits and single inner hyphens, with at least one letter (`syslog-udp`, not `Syslog_UDP`)
+- a port from 1 to 65535, as `metrics_port` must be too
 - a protocol of TCP, UDP or SCTP, in any case
 - no control character in a `when` path or value, in `bound_from`, or in `app_protocol`
 
-Beyond the ports, `validate()` needs:
+The checks beyond the ports are in [contract.md](contract.md#what-validate-checks).
 
-- each writable path to have a unique name of 1 to 50 lowercase letters, digits and inner hyphens, a unique absolute path, and a size when it is persistent
-- each hot path to be a unique dotted path beside a config file ([Hot paths](#hot-paths))
-- each `security.capabilities_add` entry to be an upper-case capability name such as `NET_ADMIN`
-- a `singleton` to leave KEDA off
-- every `x-scalo-dial` in `config_schema` to be `big` or `small`, with every `$ref` the dial search follows resolving
-
-The Dockerfile, runtime-stage and compose generators print a gated port's name and condition onto one comment line with any control character escaped, so a newline in a contract value cannot start a Dockerfile instruction or a YAML key. Run `validate()` in a test to catch the contract itself.
+The Dockerfile and runtime-stage generators print a gated port's name and condition on one comment line, and the Compose generator its condition, with any control character escaped, so a newline in a contract value cannot start a Dockerfile instruction or a YAML key. Run `validate()` in a test to catch the contract itself.
 
 ### `bound_from` -- listeners that no port declares
 

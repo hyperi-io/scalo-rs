@@ -83,7 +83,7 @@ alongside it:
 ```yaml
 deployment:
   base_image: ghcr.io/org/base@sha256:...
-  base_distro: trixie      # trixie|bookworm|noble|jammy|focal
+  base_distro: trixie      # resolute|trixie|bookworm|noble|jammy|focal
 ```
 
 ```bash
@@ -95,7 +95,8 @@ What the release decides:
 
 | Release | libgit2 |
 | --- | --- |
-| `trixie` (default) | `libgit2-1.9` |
+| `resolute` (default) | `libgit2-1.9` |
+| `trixie` | `libgit2-1.9` |
 | `bookworm` | `libgit2-1.5` |
 | `noble` | `libgit2-1.7` |
 | `jammy` | `libgit2-1.1` |
@@ -187,7 +188,7 @@ What each host needs installed:
 | local dev build | `librdkafka-dev` and `libgit2-dev` |
 | runtime host, the image | libgit2 for the release, nothing else |
 
-`libgit2-dev` and the runtime libgit2 are for `directory-config-git` only, and on trixie the runtime package is `libgit2-1.9`.
+`libgit2-dev` and the runtime libgit2 are for `directory-config-git` only, and on the default `resolute` the runtime package is `libgit2-1.9`.
 
 `NativeDepsContract` describes the **runtime** side only -- what ships
 in the image. hyperi-ci handles build-host packages separately by
@@ -198,9 +199,7 @@ packages on the runner.
 
 scalo links glibc dynamically, so the rule is **glibc(runtime image)
 >= glibc(build host)**. A binary built against a newer glibc fails at
-startup on an older one (`version 'GLIBC_x.yz' not found`). The default
-`base_image` is `debian:trixie-slim`, pinned by digest, and the CI builders run
-debian trixie too, so build and runtime glibc are identical -- it just works.
+startup on an older one (`version 'GLIBC_x.yz' not found`). The default `base_image` is `ubuntu:26.04`, pinned by digest, with glibc 2.43. The CI builders run Debian trixie, glibc 2.41, so a binary built there runs on the default.
 
 That mapping is not taken on trust. `tier_a_dockerfile_with_native_deps_builds`
 (`tests/e2e/contract_artefacts.rs`) generates a Dockerfile for the default base
@@ -211,13 +210,14 @@ Debian's package pages do not surface `Provides:`, so a package that resolves
 perfectly well can look absent. Only a build settles it.
 
 If you OVERRIDE `deployment.base_image`, keep its glibc >= the build
-host's (debian trixie):
+host's (Debian trixie, glibc 2.41):
 
-| Runtime image | Safe on trixie |
+| Runtime image | Safe |
 | --- | --- |
-| `debian:trixie-slim@sha256:...` (default) | yes -- same release |
-| a newer Debian release | yes -- newer glibc |
-| an OLDER Debian, or Ubuntu | no -- older glibc, so build on that base too |
+| `ubuntu:26.04@sha256:...` (default) | yes -- newer glibc |
+| `debian:trixie-slim` | yes -- same release |
+| a newer Debian or Ubuntu release | yes -- newer glibc |
+| an older Debian or Ubuntu | no -- older glibc, so build on that base too |
 | distroless `cc-debian*` | no -- see below |
 
 Distroless is not a glibc problem: `cc-debian13` is trixie, so the glibc
@@ -271,7 +271,7 @@ The public native-deps items, each with its job.
 | `NativeDepsContract::is_empty()` | True if no packages to install |
 | `BaseDistro` | The distro release the package names target |
 | `base_distro_from_cascade()` / `resolve_base_distro(base)` | Cascade reader / full resolution |
-| `DEFAULT_BASE_DISTRO` | The assumed release when nothing answers (`trixie`) |
+| `DEFAULT_BASE_DISTRO` | the release when nothing answers, `resolute` |
 | `AptRepoContract` | one custom APT repo, below |
 
 `NativeDepsContract` holds `apt_repos`, `apt_packages`, `distro` and `unresolved_base_image`. `AptRepoContract` holds `key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages` and `install_env`.
