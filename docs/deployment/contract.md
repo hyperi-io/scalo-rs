@@ -1,4 +1,4 @@
-# Contract
+# Deployment contract
 
 `DeploymentContract` is the one struct each service fills in.
 From it, scalo derives the Dockerfile, runtime-stage fragment, Compose
@@ -102,7 +102,7 @@ flowchart LR
     class producers group
 ```
 
-*Figure 1. L4 Detail -- Contract to chart. The Producers group holds the services that write the contract.* Up: [L3 Components -- scalo](../README.md).
+*Figure 1. L4 Detail -- Contract to chart. The Producers group holds the services that write the contract.* Up: [L3 Components -- scalo](../architecture.md).
 
 | Producer | Emits |
 | ---------- | -------- |

@@ -1,4 +1,4 @@
-# Service Runtime
+# ServiceRuntime
 
 `ServiceRuntime` is the pre-wired infrastructure object that every
 data-plane service receives from `run_app` before its `run_service` method
@@ -70,7 +70,7 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Service lifecycle. The double-bordered box has its own diagram.* Up: [L3 Components -- scalo](../README.md). Down: [L4 Detail -- Idle gate](../core-pillars/lifecycle.md).
+*Figure 1. L4 Detail -- Service lifecycle. The double-bordered box has its own diagram.* Up: [L3 Components -- scalo](../architecture.md). Down: [L4 Detail -- Idle gate](../core-pillars/lifecycle.md).
 
 Step by step inside `run_app` for the default `run` subcommand:
 

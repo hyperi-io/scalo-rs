@@ -1,4 +1,4 @@
-# Overview
+# Transports
 
 The transport layer is the boundary between an app and any
 message-shaped backend -- Kafka, gRPC, Memory, File, Pipe,
@@ -46,7 +46,7 @@ classDiagram
     TransportReceiver <|-- Transport : blanket impl
 ```
 
-*Figure 1. L4 Detail -- Transport traits. An arrow points at the trait a trait extends.* Up: [L3 Components -- scalo](../README.md).
+*Figure 1. L4 Detail -- Transport traits. An arrow points at the trait a trait extends.* Up: [L3 Components -- scalo](../architecture.md).
 
 | Trait | Purpose | Object-safe? |
 | ------- | --------- | -------------- |

@@ -44,7 +44,7 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Feature tiers. An arrow points at the feature that includes the one before it.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Feature tiers. An arrow points at the feature that includes the one before it.* Up: [L3 Components -- scalo](architecture.md).
 
 ### Metrics
 

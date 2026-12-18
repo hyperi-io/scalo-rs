@@ -42,7 +42,7 @@ flowchart LR
     class destination ext
 ```
 
-*Figure 1. L4 Detail -- Pipeline stages. The paths to the spool and the DLQ are the spill and the dead letters `with_dlq` writes.* Up: [L3 Components -- scalo](../README.md). Down: [L4 Detail -- Batch engine stages](batch-engine.md), [L4 Detail -- Tiered sink delivery](tiered-sink.md), [L4 Detail -- Sink stack layer order](sink-stack.md).
+*Figure 1. L4 Detail -- Pipeline stages. The paths to the spool and the DLQ are the spill and the dead letters `with_dlq` writes.* Up: [L3 Components -- scalo](../architecture.md). Down: [L4 Detail -- Batch engine stages](batch-engine.md), [L4 Detail -- Tiered sink delivery](tiered-sink.md), [L4 Detail -- Sink stack layer order](sink-stack.md).
 
 The engine runs the transform on the `AdaptiveWorkerPool`. A tiered sink and a sink stack are two ways to wrap the sender: the tiered sink adds the spill and a circuit breaker, the sink stack timeouts, limits and retries.
 

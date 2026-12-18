@@ -100,7 +100,7 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Memory structures on the hot path. The ArcSwap config and the atomic counters are shared state the worker pool reads and updates.* Up: [L3 Components -- scalo](README.md).
+*Figure 1. L4 Detail -- Memory structures on the hot path. The ArcSwap config and the atomic counters are shared state the worker pool reads and updates.* Up: [L3 Components -- scalo](architecture.md).
 
 All of it sits on the jemalloc global allocator -- that's the one structure that
 touches every box.
@@ -128,7 +128,7 @@ flowchart LR
     class shared decision
 ```
 
-*Figure 2. L4 Detail -- Structure for shared state. Each end is the structure to reach for.* Up: [L3 Components -- scalo](README.md).
+*Figure 2. L4 Detail -- Structure for shared state. Each end is the structure to reach for.* Up: [L3 Components -- scalo](architecture.md).
 
 Bytes you hold or build take `Bytes`, an `Arc` slice, a `Vec` you freeze, or an inline vector, by what happens to them next.
 
@@ -153,7 +153,7 @@ flowchart LR
     class holding decision
 ```
 
-*Figure 3. L4 Detail -- Structure for holding bytes. Each end is the structure to reach for.* Up: [L3 Components -- scalo](README.md).
+*Figure 3. L4 Detail -- Structure for holding bytes. Each end is the structure to reach for.* Up: [L3 Components -- scalo](architecture.md).
 
 ### Quick-reference table
 

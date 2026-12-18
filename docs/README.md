@@ -32,44 +32,7 @@ how the pieces work".
 
 ## 10,000-foot view
 
-`run_app` builds a `ServiceRuntime` that wires the core pillars, self-regulation and the worker pool, the app builds its pipeline, and the deployment contract writes the artefacts the scalo-service chart renders.
-
-```mermaid
-flowchart LR
-    accTitle: L3 Components -- scalo
-    accDescr: An app hands itself to run_app, which builds the ServiceRuntime, builds its own pipeline, and fills in a deployment contract. The runtime wires the core pillars, self-regulation and the worker pool and batch engine. The pipeline sends through the transports. The contract writes the Dockerfile and contract JSON that the scalo-service chart renders.
-
-    app["Your ServiceApp"]
-    runtime[["ServiceRuntime"]]
-    pipeline[["Pipeline"]]
-    contract[["Deployment<br/>contract"]]
-    pillars["Core pillars"]
-    regulation[["Self-regulation"]]
-    workers["Worker pool,<br/>batch engine"]
-    transports[["Transports"]]
-    artefacts[("Dockerfile and<br/>contract JSON")]
-    chart["scalo-service<br/>chart"]
-
-    app --> runtime
-    app --> pipeline
-    app --> contract
-    runtime --> pillars
-    runtime --> regulation
-    runtime --> workers
-    pipeline --> transports
-    contract --> artefacts
-    artefacts --> chart
-
-    classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
-    classDef store fill:#DDF3EC,stroke:#00785A,stroke-width:1px,color:#0B3327
-    classDef ext fill:#EEF0F2,stroke:#6B7280,stroke-width:1px,stroke-dasharray:4 3,color:#1F2937
-    class app ext
-    class artefacts store
-```
-
-*Figure 1. L3 Components -- scalo. Your ServiceApp is the app built on scalo, outside the library.* Up: top of scalo-rs. Down: [L4 Detail -- Module layers](architecture.md), [L4 Detail -- Service lifecycle](runtime/service-runtime.md), [L4 Detail -- Self-regulation loop](self-regulation.md), [L4 Detail -- Pipeline stages](pipeline/README.md), [L4 Detail -- Transport traits](transport/README.md), [L4 Detail -- Contract to chart](deployment/contract.md).
-
-The runtime builds the worker pool and batch engine only when `worker-pool` or `worker-batch` is on. Transports, the tiered sink and the DLQ are built by the app in `run_service`.
+`run_app` builds a `ServiceRuntime` that wires the core pillars, self-regulation and the worker pool, the app builds its pipeline, and the deployment contract writes the artefacts the scalo-service chart renders. Figure 1 in [architecture.md](architecture.md) draws it.
 
 ---
 
@@ -84,7 +47,9 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Start here | [crate.md](crate.md) | The crates.io landing page |
 | Data plane | [self-regulation.md](self-regulation.md) | ON by default. The three brains (MemoryGuard / ScalingPressure / UnifiedPressure), observe and tune |
 | Data plane | [backpressure.md](backpressure.md) | Gate the source, never the sink. The per-stage brake/commit-token table, streaming sub-blocks |
-| Data plane | [kafka-path.md](kafka-path.md) | The three batch sizes, sizing profiles and librdkafka names, how the byte budget moves, the partition-limited diagnostic |
+| Data plane | [kafka-path.md](kafka-path.md) | The three batch sizes, sizing profiles and librdkafka names, how the byte budget moves, wire compression |
+| Data plane | [kafka-consumer.md](kafka-consumer.md) | Rebalance protocol, static membership, fatal-client rebuild, internal group ACLs, the partition-limited diagnostic |
+| Data plane | [kafka-clients.md](kafka-clients.md) | Which clients a transport builds, topic auto-discovery, the raw librdkafka overrides |
 | Core pillars | [core-pillars/README.md](core-pillars/README.md) | Section landing |
 | Core pillars | [core-pillars/config.md](core-pillars/config.md) | 7-layer cascade, hot-reload, registry, `/config` endpoint |
 | Core pillars | [core-pillars/managed-config.md](core-pillars/managed-config.md) | Opt-in Group Policy and MDM layer, after the files and before env vars |
@@ -98,6 +63,7 @@ The runtime builds the worker pool and batch engine only when `worker-pool` or `
 | Runtime | [runtime/service-runtime.md](runtime/service-runtime.md) | `ServiceRuntime`, `ServiceApp` trait, `run_app` |
 | Runtime | [runtime/runtime-context.md](runtime/runtime-context.md) | Kubernetes, Docker, container and bare-metal detection, pod metadata |
 | Runtime | [runtime/memory.md](runtime/memory.md) | `MemoryGuard`, cgroup-aware backpressure |
+| Runtime | [runtime/allocator.md](runtime/allocator.md) | The allocator is the binary's pick, `set_heap_source`, the jemalloc crates |
 | Transport | [transport/README.md](transport/README.md) | Trait architecture, factory, `AnySender`, commit tokens |
 | Transport | [transport/backends.md](transport/backends.md) | Kafka, gRPC, Memory, File, Pipe, HTTP, Syslog, OTLP |
 | Transport | [transport/syslog.md](transport/syslog.md) | RFC 5424 and 3164 over TCP, TLS, UDP and RELP, and how each failure answers |

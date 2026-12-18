@@ -918,7 +918,7 @@ The names scalo writes into artefacts, and the defaults it falls back on, named 
 
 ### Kafka consumers fetch 1 MiB per partition (BEHAVIOUR CHANGE)
 
-Every sizing profile sets `max.partition.fetch.bytes` to 1 MiB, the new public `transport::kafka::PARTITION_FETCH_BYTES`, where it set 16 MiB. librdkafka grows a fetch for a larger record until the whole record arrives, so a record up to `MESSAGE_MAX_BYTES` still comes through. What changes is memory: a fetch reply carries at most 1 MiB of compressed data per partition, and librdkafka decompresses all of it before the application reads a record. See [kafka-path.md](kafka-path.md#profile--getsend-tuning-table).
+Every sizing profile sets `max.partition.fetch.bytes` to 1 MiB, the new public `transport::kafka::PARTITION_FETCH_BYTES`, where it set 16 MiB. librdkafka grows a fetch for a larger record until the whole record arrives, so a record up to `MESSAGE_MAX_BYTES` still comes through. What changes is memory: a fetch reply carries at most 1 MiB of compressed data per partition, and librdkafka decompresses all of it before the application reads a record. See [kafka-path.md](kafka-path.md#the-sizing-profiles).
 
 **Consumer adjustment** -- none. A stage that wants the larger fetch back sets `kafka.sizing.consumer.max_partition_fetch_bytes`.
 
