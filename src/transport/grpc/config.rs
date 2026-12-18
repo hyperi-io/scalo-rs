@@ -132,8 +132,8 @@ pub struct GrpcConfig {
     pub http2_keepalive_timeout_ms: u64,
 
     /// A deadline on each received request, in milliseconds, past which the
-    /// server answers `Cancelled`. Keep it above an armed receiver's
-    /// `max_hold_ms`. `0` (default) sets none.
+    /// server answers `Cancelled`. Keep it above the hold an armed receiver
+    /// sets with the builder's `max_hold`. `0` (default) sets none.
     pub request_timeout_ms: u64,
 
     /// Codec the client sends requests with: `none` (default), `gzip` or
