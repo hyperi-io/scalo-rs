@@ -47,8 +47,7 @@ flowchart LR
 
 The hot send is one `send_batch`, bounded by `send_timeout_ms`, made when the breaker admits it and, under `StrictFifo`, the spool is empty. `send` sends one record, `send_batch` a slice of them. Not delivered covers a breaker refusal, `Backpressured` and a timeout. Spills are batched into entries ([Batched spills](#batched-spills)), compressed (zstd, LZ4 or snappy) and appended to the spill queue with one write each, and a background drain sends the spool on once the breaker admits.
 
-A `disk_capacity_poller` watches the spool filesystem when
-`disk_aware` is configured -- if usage crosses the threshold the
+A background disk poller, a `PeriodicWorker`, watches the spool filesystem when `disk_aware` is configured. If usage crosses the threshold the
 `disk_available` flag flips and new spool writes return
 `DiskUnavailable` instead of filling the disk. It reads `statvfs` on Linux and macOS, and `GetDiskFreeSpaceExW` on Windows.
 
