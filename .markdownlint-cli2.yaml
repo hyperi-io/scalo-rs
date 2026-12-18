@@ -12,9 +12,11 @@ ignores:
   - "ai/**"
   - "ci/**"
 
-# This file replaces hyperi-ci's default rule set, so MD013 is off here too.
+# This file replaces hyperi-ci's default rule set, so MD013 and MD033 are off here too.
 config:
   MD013: false
+  # Docs fold long tables in <details> and keep moved anchors with <a name>.
+  MD033: false
   # `compact`: the default pads every cell to the widest, which a 200+ char cell makes unreadable.
   MD060:
     style: "compact"
