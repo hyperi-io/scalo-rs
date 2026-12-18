@@ -14,12 +14,14 @@ provider. This matters: the transport propagation layer
 Without a global provider there is no current context to read, and the
 distributed trace breaks at every transport hop.
 
-Three features cover OTel. Turning on `otel` alone does not give you W3C wire
+Four features cover OTel and trace propagation. Turning on `otel` alone does not give you W3C wire
 propagation, and the metrics bridge is a different module from the tracing bridge.
 
 ---
 
 ## Feature breakdown
+
+The table lists the four OTel features, what each provides and what to pair it with.
 
 | Feature | Provides | Pair with |
 | --- | --- | --- |
@@ -30,7 +32,7 @@ propagation, and the metrics bridge is a different module from the tracing bridg
 
 Full distributed tracing needs `otel-tracing` **and** `transport-trace`: the first
 turns internal spans into exportable OTel spans, the second writes the current
-context as a `traceparent` header on outgoing Kafka / gRPC / HTTP. Inbound HTTP and
+context as a `traceparent` header on outgoing Kafka / gRPC / HTTP. Inbound Kafka, HTTP and
 gRPC record the header they receive as the span's `traceparent` field.
 
 ---
@@ -61,9 +63,12 @@ Env-var overrides resolve at build time, so one config covers dev and prod:
 
 | Var | Overrides |
 | --- | --- |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | `endpoint`, ahead of `OTEL_EXPORTER_OTLP_ENDPOINT` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `endpoint` |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | `protocol` (`grpc` / `http/protobuf`) |
+| `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` | `protocol`, ahead of `OTEL_EXPORTER_OTLP_PROTOCOL` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `protocol` (`grpc`, `http`, `http/protobuf`, `http/json`) |
 | `OTEL_SERVICE_NAME` | `service_name` |
+| `OTEL_TRACES_SAMPLER_ARG` | `sample_ratio` |
 
 `run_app`'s logger setup wires all of this from the `otel_tracing` config section
 when `otel-tracing` is enabled -- apps don't build the layer manually.
@@ -116,8 +121,8 @@ current OTel context as a W3C `traceparent` header:
 ```
 
 Transports inject it on outbound (Kafka headers, gRPC metadata, HTTP header).
-Inbound HTTP and gRPC validate a received header and record it as the current
-span's `traceparent` field. They do not restore the OTel context from it, so an
+Inbound Kafka, HTTP and gRPC validate a received header and record it as the current
+span's `traceparent` field, and Kafka reads the first message of a batch. They do not restore the OTel context from it, so an
 inbound span does not join the upstream trace. The injection lives in each
 transport backend -- no per-app wiring.
 
@@ -128,7 +133,7 @@ transport backend -- no per-app wiring.
 
 ## Exporter
 
-OTLP gRPC over `tonic` by default, OTLP HTTP/protobuf optional. The endpoint is `http://localhost` by default. An `http://` endpoint naming no port takes 4317, or 4318 once `protocol` or `OTEL_EXPORTER_OTLP_PROTOCOL` picks `http`. A named port, or `https://` naming none (443), is used as given. On the `http` protocol `endpoint` is a base URL, the
+OTLP gRPC over `tonic` by default, OTLP HTTP/protobuf optional. The endpoint is `http://localhost` by default. An `http://` endpoint naming no port takes 4317, or 4318 once `protocol: Http` in config (the variants are `Grpc` and `Http`) or `OTEL_EXPORTER_OTLP_PROTOCOL` picks HTTP. A named port, or `https://` naming none (443), is used as given. On the `http` protocol `endpoint` is a base URL, the
 way the OTel spec defines `OTEL_EXPORTER_OTLP_ENDPOINT`, and `/v1/traces` is
 appended to it. An endpoint that ends in `/v1/traces` is used as given.
 An `https://` endpoint exports on scalo's client TLS from `otel_tracing.tls`, as
@@ -138,7 +143,7 @@ The batch processor coalesces spans every 5 seconds
 Tune both for high-volume services.
 
 The span resource has the replica's identity, the same as the metrics
-resource: see [metrics.md](metrics.md#otel-mode).
+resource: see [metrics.md](metrics.md#otel-units-and-resource).
 
 If the collector is unreachable a backoff gate around the exporter suppresses
 export attempts, doubling the wait after each failure with jitter, and warns once
@@ -151,16 +156,16 @@ monitoring for export loss.
 
 ## API surface
 
-| Item | Purpose |
-| --- | --- |
-| `OtelTracingConfig` | `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms`, `tls` |
-| `OtelTracingProtocol::{Grpc, Http}` | OTLP transport choice |
-| `build_tracer_layer(&cfg)` | Returns `(layer, provider)` and installs the provider as global |
-| `provider.shutdown()` | Flush + stop the batch exporter (call on graceful exit) |
-| `transport::propagation::current_traceparent()` *(feature `transport-trace`)* | Format current context for header injection |
-| `transport::propagation::format_traceparent_raw(trace_id, span_id, flags)` | Build a header from raw IDs (test / non-OTel use) |
-| `transport::propagation::is_valid_traceparent(value)` | Structural validation of an incoming header |
-| `transport::propagation::TRACEPARENT_HEADER` | The header name constant |
+The public items of the module:
+
+- `OtelTracingConfig` has the fields `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms` and `tls`.
+- `OtelTracingProtocol::{Grpc, Http}` is the OTLP transport choice.
+- `build_tracer_layer(&cfg)` returns `(layer, provider)` and installs the provider as global.
+- `provider.shutdown()` flushes and stops the batch exporter (call on graceful exit).
+- `transport::propagation::current_traceparent()` (feature `transport-trace`) formats the current context for header injection.
+- `transport::propagation::format_traceparent_raw(trace_id, span_id, flags)` builds a header from raw IDs (test / non-OTel use).
+- `transport::propagation::is_valid_traceparent(value)` checks the structure of an incoming header.
+- `transport::propagation::TRACEPARENT_HEADER` is the header name constant.
 
 ---
 

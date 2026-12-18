@@ -70,7 +70,7 @@ Fix one of the two rather than shipping it.
 
 Tag derivation strips any digest, ignores a registry port, and tests each
 hyphen-separated component - so `debian:trixie-slim`, `rust:1-trixie` and
-`ubuntu:24.04` all resolve. A codename wins wherever it appears, and a bare version
+`ubuntu:24.04` all resolve. A codename wins wherever it appears, and a bare version <!-- prose-disable-line DOC-AGE-3 -->
 number counts only on the `debian` and `ubuntu` images themselves, because
 `postgres:13-bookworm` is postgres 13 on bookworm, not Debian 13. A
 digest-pinned or rolling tag (`ghcr.io/org/base@sha256:...`, `:stable`), or a
@@ -199,7 +199,7 @@ packages on the runner.
 
 scalo links glibc dynamically, so the rule is **glibc(runtime image)
 >= glibc(build host)**. A binary built against a newer glibc fails at
-startup on an older one (`version 'GLIBC_x.yz' not found`). The default `base_image` is `ubuntu:26.04`, pinned by digest, with glibc 2.43. The CI builders run Debian trixie, glibc 2.41, so a binary built there runs on the default.
+startup on an older one (`version 'GLIBC_x.yz' not found`). The default `base_image` is [`DEFAULT_BASE_IMAGE`](../../src/deployment/registry.rs), pinned by digest, and its glibc is newer than the Debian trixie CI builders', so a binary built there runs on the default.
 
 That mapping is not taken on trust. `tier_a_dockerfile_with_native_deps_builds`
 (`tests/e2e/contract_artefacts.rs`) generates a Dockerfile for the default base

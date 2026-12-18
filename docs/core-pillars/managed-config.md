@@ -30,10 +30,12 @@ scalo reads `HKLM\SOFTWARE\Policies\<windows_key>`. Administrators and SYSTEM al
 
 | Registry type | Reads as |
 | --- | --- |
-| `REG_SZ` | What the same text means in an env var: `warn`, `8080`, `true`, `[a, b]`, `[{url="https://a"}]` |
+| `REG_SZ` | What the same text means in an env var |
 | `REG_DWORD`, `REG_QWORD` | An integer |
 | `REG_MULTI_SZ` | A list of strings, each taken as written |
 | Anything else (`REG_EXPAND_SZ`, `REG_BINARY`, ...) | Skipped with a warning naming the value |
+
+A `REG_SZ` value of `warn`, `8080`, `true`, `[a, b]` or `[{url="https://a"}]` reads as it would in an env var.
 
 An ADMX template writes these values from a policy. The same settings by hand:
 

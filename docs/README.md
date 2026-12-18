@@ -57,10 +57,14 @@ Data plane:
 Core pillars:
 
 - [core-pillars/README.md](core-pillars/README.md): section landing.
-- [core-pillars/config.md](core-pillars/config.md): 7-layer cascade, hot-reload, registry, `/config` endpoint.
+- [core-pillars/config.md](core-pillars/config.md): 7-layer cascade, YAML rules, registry, flat-env bridge.
+- [core-pillars/config-reload.md](core-pillars/config-reload.md): hot reload and the `/config` endpoint.
 - [core-pillars/managed-config.md](core-pillars/managed-config.md): opt-in Group Policy and MDM layer, after the files and before env vars.
-- [core-pillars/logging.md](core-pillars/logging.md): tracing setup, JSON/text autodetect, masking, flood control.
-- [core-pillars/metrics.md](core-pillars/metrics.md): Prometheus, the manifest, transport throughput, OTel mode.
+- [core-pillars/logging.md](core-pillars/logging.md): tracing setup, JSON/text autodetect, writer queue, flood control.
+- [core-pillars/masking.md](core-pillars/masking.md): field-name and text masking, hashed tokens, credentials in text.
+- [core-pillars/metrics.md](core-pillars/metrics.md): Prometheus, endpoints, OTel mode.
+- [core-pillars/metrics-manifest.md](core-pillars/metrics-manifest.md): the manifest catalogue and counting each series once.
+- [core-pillars/transport-metrics.md](core-pillars/transport-metrics.md): transport throughput, outage and acknowledgement series.
 - [core-pillars/tracing.md](core-pillars/tracing.md): OTel, W3C traceparent, transport propagation.
 - [core-pillars/health.md](core-pillars/health.md): `HealthRegistry`, `/livez` / `/readyz`.
 - [core-pillars/shutdown.md](core-pillars/shutdown.md): `CancellationToken`, K8s pre-stop delay.

@@ -141,7 +141,7 @@ CMD ["--config", "/etc/my-app/config.yaml"]
 
 </details>
 
-`FROM` is the contract's `base_image`. The default, `DEFAULT_BASE_IMAGE`, is `ubuntu:26.04` (Ubuntu 26.04 LTS, `resolute`) pinned to its multi-arch index digest, and Renovate moves the digest. Override it with `deployment.base_image`.
+`FROM` is the contract's `base_image`. The default is [`DEFAULT_BASE_IMAGE`](../../src/deployment/registry.rs), pinned to its multi-arch index digest, and Renovate moves the digest. Override it with `deployment.base_image`.
 
 The sample contract sets neither `oci_labels.vendor` nor `oci_labels.licenses`, so the fragment has no `org.opencontainers.image.vendor` or `org.opencontainers.image.licenses` label. Set `oci_labels.vendor` and `oci_labels.licenses` and the two lines appear after `description`, `vendor` first. `io.scalo.profile` is under the contract's `oci_labels.label_namespace` -- see [contract.md](contract.md#labels).
 

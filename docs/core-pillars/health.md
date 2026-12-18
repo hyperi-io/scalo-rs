@@ -14,10 +14,14 @@ exists only to detect a deadlocked process.
 
 ## The two probes
 
+The table lists each probe, what it means, when it fails and what Kubernetes does about it.
+
 | Endpoint | Semantics | Fails when | K8s action |
 | --- | --- | --- | --- |
 | `/livez` | Liveness -- process alive | Never (always 200) | Kill + restart pod |
-| `/readyz` | Readiness -- started + deps OK + app says ready | The runtime has not handed control to the app yet, OR the registry has an `Unhealthy` component, OR the readiness callback returns false | Remove from Service endpoints (no traffic), don't restart |
+| `/readyz` | Readiness -- started + deps OK + app says ready | Not started, `Unhealthy` component, or callback false | Remove from Service endpoints (no traffic), don't restart |
+
+`/readyz` fails when the runtime has not handed control to the app yet, OR the registry has an `Unhealthy` component, OR the readiness callback returns false.
 
 That is the whole surface. There are no aliases and no startup endpoint --
 every retired path returns 404. A `startupProbe` targets `/livez`.
@@ -101,17 +105,17 @@ pub enum HealthStatus { Healthy, Degraded, Unhealthy }
 | Status | `is_healthy()` | `is_ready()` | Use for |
 | --- | --- | --- | --- |
 | `Healthy` | Yes | Yes | Fully operational |
-| `Degraded` | No | Yes | Impaired but serving -- circuit half-open, fallback active, elevated latency |
+| `Degraded` | No | Yes | Impaired but serving |
 | `Unhealthy` | No | No | Not operational -- stop traffic |
+
+`Degraded` fits a half-open circuit, an active fallback or elevated latency.
 
 `is_ready()` (registry: no component `Unhealthy`) is the readiness predicate --
 degraded still serves. `is_healthy()` (registry: all `Healthy`) is strict, used
 for detailed status output, not the K8s probe. Both are registry-level methods,
 not on the enum.
 
----
-
-## Per-component status
+### Per-component status
 
 ```rust
 let components: Vec<(String, HealthStatus)> = HealthRegistry::components();
@@ -184,12 +188,14 @@ does not serve `/metrics`.
 
 ## API surface
 
+The table lists the public health items and what each does.
+
 | Item | Purpose |
 | --- | --- |
 | `HealthRegistry::register(name, fn)` | Add a component health-check callback |
 | `HealthRegistry::is_healthy() -> bool` | All components `Healthy` |
 | `HealthRegistry::is_ready() -> bool` | No components `Unhealthy` |
-| `HealthRegistry::components() -> Vec<(String, HealthStatus)>` | Snapshot |
+| `HealthRegistry::components()` | Snapshot as `Vec<(String, HealthStatus)>` |
 | `HealthRegistry::to_json() -> serde_json::Value` | Detailed-endpoint response |
 | `HealthStatus::{Healthy, Degraded, Unhealthy}` | Three-state enum |
 | `HealthStatus::as_str()` | `"healthy"` / `"degraded"` / `"unhealthy"` |
@@ -199,11 +205,7 @@ does not serve `/metrics`.
 
 ## Testing
 
-The registry is process-global. Tests that register components use
-`HealthRegistry::reset()` (test-only) under a serialised lock, otherwise test
-order changes the registered set. For readiness-aggregation tests, register a
-callback reading an `AtomicU8` and flip it between states. See
-[`src/health/registry.rs`](../../src/health/registry.rs).
+The registry is process-global. A test in a consumer crate registers a component with `HealthRegistry::register_scoped`, so it unregisters when its `HealthRegistration` drops. scalo's own unit tests call the crate-private `HealthRegistry::reset()` under a serialised lock, because test order otherwise changes the registered set. For readiness-aggregation tests, register a callback reading an `AtomicU8` and flip it between states. See [`src/health/registry.rs`](../../src/health/registry.rs).
 
 ---
 

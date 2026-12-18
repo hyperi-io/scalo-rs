@@ -22,10 +22,14 @@ on `token.cancelled()` in every loop.
 
 ## Pre-stop delay
 
+The table shows the default delay for each environment and how to override it.
+
 | Detection | Default | Override |
 | --- | --- | --- |
-| K8s (via [`env::runtime_context().is_kubernetes()`](../../src/env.rs)) | 5 seconds | `PRESTOP_DELAY_SECS` |
+| K8s | 5 seconds | `PRESTOP_DELAY_SECS` |
 | Docker / bare metal | 0 (immediate cancel) | `PRESTOP_DELAY_SECS` |
+
+K8s is detected with [`env::runtime_context().is_kubernetes()`](../../src/env.rs).
 
 Tune `PRESTOP_DELAY_SECS` via a K8s `Deployment` env entry to match the cluster's
 kube-proxy endpoint-sync latency. 5 seconds is the safe default.
@@ -76,7 +80,9 @@ shutdown:
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `shutdown.drain_deadline_secs` | the termination grace less 10 s | Seconds from the first signal, pre-stop delay included, until the service stops waiting for its drain. 0 waits however long the drain takes |
+| `shutdown.drain_deadline_secs` | the termination grace less 10 s | Seconds until the service stops waiting for its drain |
+
+The seconds count from the first signal, pre-stop delay included. 0 waits however long the drain takes.
 
 `run_app` takes the grace from the app's `deployment_contract()`, the `termination_grace_seconds` the chart renders as `terminationGracePeriodSeconds`: 45 s gives a 35 s deadline, 90 s gives 80 s. With no contract, or `install_signal_handler` called on its own, the grace is the 45 s contract default. A grace of 10 s or less leaves no deadline. The chart's `terminationGracePeriodSeconds` value does not reach the process, so set `shutdown.drain_deadline_secs` beside it.
 
@@ -125,16 +131,18 @@ child leaves the parent running.
 A future polled by `select!` and dropped when another arm wins must be safe to
 drop at any await point. Most tokio primitives are, and a few are not.
 
-| Future | Cancel-safe? | Notes |
+| Future | Cancel-safe | Notes |
 | --- | --- | --- |
 | `mpsc::Receiver::recv` | Yes | Drop abandons the wait |
-| `oneshot::Receiver` | Yes | |
-| `time::sleep` | Yes | |
-| `TcpListener::accept` | Yes | |
-| `CancellationToken::cancelled` | Yes | |
+| `oneshot::Receiver` | Yes | - |
+| `time::sleep` | Yes | - |
+| `TcpListener::accept` | Yes | - |
+| `CancellationToken::cancelled` | Yes | - |
 | `broadcast::Receiver::recv` | Yes | No message is received if another arm wins |
-| `mpsc::Sender::send` | **Partly** | The message is not sent, and it is dropped with the future -- `reserve()` first and send on the permit to keep it |
+| `mpsc::Sender::send` | **Partly** | The message is dropped with the future |
 | Any state machine you wrote yourself | Usually no | Default to "no" until proven otherwise |
+
+When `mpsc::Sender::send` loses a `select!`, the message is not sent. To keep it, `reserve()` first and send on the permit.
 
 Each tokio method states its cancel safety in its own docs under "Cancel safety".
 
@@ -142,14 +150,18 @@ Each tokio method states its cancel safety in its own docs under "Cancel safety"
 
 ## API surface
 
+The tables list the public items and the one environment variable.
+
 | Item | Purpose |
 | --- | --- |
-| `shutdown::install_signal_handler() -> CancellationToken` | Installs the SIGTERM/SIGINT handler (Ctrl+C, console close and system shutdown on Windows), spawns the wait task and returns the global token. Bounds the drain at `shutdown.drain_deadline_secs` and a second signal |
-| `shutdown::token() -> CancellationToken` | Clone the global token (created lazily if no handler installed) |
-| `shutdown::trigger()` | Cancel the global token, idempotent: for tests, integration drivers or an internal watchdog |
+| `shutdown::install_signal_handler() -> CancellationToken` | Installs the signal handler, returns the global token |
+| `shutdown::token() -> CancellationToken` | Clone the global token |
+| `shutdown::trigger()` | Cancel the global token, idempotent |
 | `shutdown::is_shutdown() -> bool` | Check cancellation state without awaiting |
 | `CancellationToken::cancelled().await` | The await point every module loop uses |
 | `CancellationToken::child_token()` | Scoped cancellation not affecting the parent |
+
+`install_signal_handler` installs the SIGTERM/SIGINT handler (Ctrl+C, console close and system shutdown on Windows) and spawns the wait task. It bounds the drain at `shutdown.drain_deadline_secs` and a second signal. `token()` creates the global token lazily if no handler is installed. `trigger()` is for tests, integration drivers or an internal watchdog.
 
 | Var | Effect |
 | --- | --- |
@@ -176,7 +188,7 @@ eviction and logs again, so call it once at the top of `main`.
 ## Related
 
 - [health.md](health.md) -- what `/readyz` answers, which shutdown leaves alone
-- [metrics.md](metrics.md) -- `pod_eviction_received_total` on SIGTERM in K8s
+- [metrics-manifest.md](metrics-manifest.md) -- the catalogue that lists `pod_eviction_received_total`
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- `ServiceRuntime` calls `install_signal_handler`
 - [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md)
 - Source: [`src/shutdown.rs`](../../src/shutdown.rs)
