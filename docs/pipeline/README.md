@@ -6,7 +6,7 @@ The hot path: what happens to a batch between arriving on a transport and landin
 | --- | --- |
 | Default | off, every stage is a feature |
 | Features | one per stage, listed in feature-flags.md |
-| Built by | the app, in `run_service` |
+| Built by | `ServiceRuntime` (pool, engine), the app (sinks, DLQ) |
 | Delivery | set by source acks and sink confirmation |
 
 The stage features are `worker-batch`, `worker-pool`, `tiered-sink`, `sink-stack`, `spool` and `dlq` ([feature-flags.md](../feature-flags.md)). The effective delivery guarantee for each source and sink pair is in [batch-engine-run-loops.md](batch-engine-run-loops.md#delivery-guarantee-the-pipeline-builder).

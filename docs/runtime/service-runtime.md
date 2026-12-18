@@ -6,7 +6,7 @@
 | --- | --- |
 | Built by | `run_app`, before `run_service` |
 | Feature | `cli-service` |
-| Pulls in | health, metrics, memory, scaling, shutdown and the rest |
+| Pulls in | `cli`, the pillars, `governor`, `lifecycle` |
 | Pulls in no | transport, sink stack or worker pool |
 | Service loop starts | at `run_service`, config hooks earlier |
 
@@ -49,17 +49,11 @@ Each field, its type and the feature it needs:
 | `worker_pool` | `Option<Arc<AdaptiveWorkerPool>>` | `worker-pool` | optional |
 | `batch_engine` | `Option<Arc<BatchEngine>>` | `worker-batch` | optional |
 | `scaling` | `Option<Arc<ScalingPressure>>` | `scaling` | optional |
-| `governor` | `Option<SelfRegulationGovernor>` | `governor` | optional, on by default |
+| `governor` | `Option<SelfRegulationGovernor>` | `governor` | optional, on in config |
 
-The pillars (`metrics`, `service_metrics`, `shutdown`, `context`) are always
-present. The optional fields are `Some(...)` when their feature is
-on and configuration succeeds -- `None` if construction fails (logged
-as a warning, not fatal).
+The pillars (`metrics`, `service_metrics`, `shutdown`, `context`) are always present. A worker pool that fails to build logs a warning and leaves `worker_pool` `None`, which leaves `batch_engine` `None` too. Invalid `scaling`, `self_regulation` or `batch_processing` config fails `ServiceRuntime::build` with `CliError`.
 
-`governor` is the exception: its feature is on by default. It is
-`None` only when opted out via `self_regulation.enabled = false`, in
-which case nothing is constructed and the data path is byte-identical
-to pre-governor. See [self-regulation.md](../self-regulation.md).
+`cli-service` pulls in the `governor` feature, and `self_regulation.enabled` defaults to `true`. With it `false`, `governor` is `None`, nothing is constructed and the data path is the original whole-batch loop. See [self-regulation.md](../self-regulation.md).
 
 The bundle is enabled via the `cli-service` feature, which pulls in
 `health + metrics + memory + scaling + shutdown + governor + lifecycle`,
@@ -76,7 +70,7 @@ rayon is not compiled.
 For the default `run` subcommand, `run_app`:
 
 1. Resolve the subcommand from `app.command()` -- defaults to `Run` --
-   and, for every command but `version`, set up the config cascade from
+   and, for every command but `version` and `tls`, set up the config cascade from
    `app.env_prefix()` and the file `--config` names, else the one
    `{PREFIX}_CONFIG` names (`CommonArgs::config_path`). A cascade the app
    set up first is kept.
@@ -113,7 +107,7 @@ For the default `run` subcommand, `run_app`:
    - With `service-metrics`, start a task that writes the value
      `/scaling/pressure` serves into the `scaling_pressure` gauge once a
      second until the token is cancelled.
-   - Start the metrics server on `args.metrics_addr`. A bind failure fails
+   - Start the metrics server on `args.effective_metrics_addr()`: `--metrics-addr` or `METRICS_ADDR`, then `metrics.address`, then `0.0.0.0:9090`. A bind failure fails
      the build with `CliError::Metrics`: a service with no listener has no
      probes and no scrape. From the bind until step 6, `/readyz` answers 503
      `{"status":"starting"}`.
@@ -127,8 +121,7 @@ For the default `run` subcommand, `run_app`:
 6. Install `app.readiness_check(&config)` if it returns one, mark the
    service running, and call `app.run_service(config, runtime)`.
 
-Apart from `load_config` and `work_state`, the service author's code
-starts at step 6 -- everything before that is the framework.
+Apart from `load_config` and `work_state`, app code starts at step 6.
 
 ## TLS servers install the rustls crypto provider in `main`
 
@@ -199,15 +192,15 @@ The rest are optional, and a method marked with a feature exists only when that 
 - `work_state` (`lifecycle`) is the emptiness predicate, so a valid but workless config idles rather than being rejected.
 - `readiness_check` is the app's readiness criterion, installed before `run_service` starts ([Readiness check](#readiness-check)).
 - `scaling_components` (`scaling`) registers app-specific KEDA signals such as lag and queue depth.
+- `version_check_defaults` (`version-check`) supplies the service's releases endpoint. The cascade overlays it, and `version_check.enabled: false` always wins.
 
 These feed CI and the build:
 
-- `register_metrics` (`metrics`) describes the app's own metrics for `metrics-manifest` and `generate-artefacts`. The scalo runtime set is always in the manifest.
+- `register_metrics` (`metrics` or `otel-metrics`) describes the app's own metrics for `metrics-manifest` and `generate-artefacts`. The scalo runtime set is always in the manifest.
 - `deployment_contract` (`deployment`) builds the contract for `generate-artefacts`.
 - `bench_pipeline` (`bench-memory`) runs the app's pipeline between `BenchPipeline`'s source and sink until `runtime.shutdown`, for `bench-memory`.
-- `version_check_defaults` (`version-check`) supplies the service's releases endpoint. The cascade overlays it, and `version_check.enabled: false` always wins.
 
-An optional method an app doesn't override takes its default: `work_state` returns `Active`, `readiness_check` returns `None` so the service reads ready from the handoff, and the rest do nothing.
+An optional method an app doesn't override takes its default: `command` runs `run`, `work_state` returns `Active`, `readiness_check` returns `None` so the service reads ready from the handoff, `bench_pipeline` returns `None` so `bench-memory` fails, and the rest do nothing.
 
 ---
 
@@ -295,7 +288,7 @@ The public items, each with its job:
 | `VersionInfo` | version, commit and build timestamp |
 | `CliError` | the lifecycle error, `Service(String)` for app errors |
 
-`governed_receiver` needs `governor` and `transport`, and falls back to a plain receiver when the governor is off. Apps embed `StandardCommand` with `#[command(subcommand)]` and `CommonArgs`, which carries `--config`, `--log-level` and `--metrics-addr`, with `#[command(flatten)]`.
+`governed_receiver` needs `governor` and `transport`, and falls back to a plain receiver when the governor is off. Apps embed `StandardCommand` with `#[command(subcommand)]` and `CommonArgs`, which carries `--config`, `--log-level`, `--log-format`, `--metrics-addr`, `--verbose` and `--quiet`, with `#[command(flatten)]`.
 
 
 `ServiceRuntime::build` is `pub(crate)` -- tests don't construct it
