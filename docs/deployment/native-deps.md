@@ -94,7 +94,7 @@ DEPLOYMENT__BASE_DISTRO=trixie <app> generate-artefacts --output-dir ci-artefact
 What the release decides:
 
 | Release | libgit2 |
-| --------- | --------- |
+| --- | --- |
 | `trixie` (default) | `libgit2-1.9` |
 | `bookworm` | `libgit2-1.5` |
 | `noble` | `libgit2-1.7` |
@@ -106,7 +106,7 @@ What the release decides:
 ## Feature -> package map
 
 | Feature(s) | Runtime packages |
-| ------------ | ------------------- |
+| --- | --- |
 | `directory-config-git` | libgit2, from the release table above |
 | `transport-kafka`, `dlq-kafka*`, `spool`, `tiered-sink`, `http`, `secrets*`, `otel*` | none: linked statically, or no C library |
 | Pure-Rust features (`cli`, `logger`, `deployment`, `metrics`, ...) | none |
@@ -178,7 +178,7 @@ package" in a build log.
 ## Build host vs runtime host
 
 | Where | Needs |
-| ------- | ------- |
+| --- | --- |
 | **Release build** (CI runner doing `cargo build`) | the static prefix above, plus `libgit2-dev` for `directory-config-git` |
 | **Local dev build** | `librdkafka-dev` and `libgit2-dev` |
 | **Runtime host** (the container image) | the release-specific libgit2 from the table above for `directory-config-git` (on trixie: `libgit2-1.9`), nothing else |
@@ -255,7 +255,7 @@ drift-detection pattern.
 ## API surface
 
 | Item | Purpose |
-| ------ | --------- |
+| --- | --- |
 | `NativeDepsContract` | The contract -- `apt_repos`, `apt_packages`, `distro`, `unresolved_base_image` |
 | `NativeDepsContract::for_features(&[..], BaseDistro)` | Build for a stated release, nothing inferred |
 | `NativeDepsContract::for_scalo_features(&[..], base)` | Build from feature names, resolving the release |
