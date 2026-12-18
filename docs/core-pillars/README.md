@@ -1,8 +1,6 @@
 # Core pillars
 
-The seven pillars a service built on `run_app` gets. `run_app` starts them
-before `run_service` runs, each with its feature: OTel tracing needs
-`otel-tracing`, the rest come with `cli-service`.
+The seven pillars a service built on `run_app` gets. `run_app` starts them before `run_service` runs. `config` and `logger` are default features, and `cli-service` adds `health`, `metrics`, `shutdown` and `lifecycle`. `metrics` brings `otel-tracing` with it.
 
 These are singletons on purpose: a service has one config, one log stream, one
 metrics registry. Making them global removes the wiring that every service

@@ -19,7 +19,7 @@ scalo-py prints the same JSON line: tracing's level names, the message in `field
 
 ```rust
 use scalo::logger;
-logger::setup_default()?;                       // env-driven -- what ServiceApp calls
+logger::setup_default()?;                       // env-driven -- what scalo::init calls
 
 // or explicit
 use scalo::logger::{setup, LoggerOptions, LogFormat};
@@ -48,14 +48,14 @@ setup(LoggerOptions {
 
 The detail behind the table:
 
-- `LOG_LEVEL` takes `trace`, `debug`, `info`, `warn` or `warning`, `error`, `critical` or `fatal`, any case. A `CommonArgs` service rejects an unknown name at start, and `setup_default()` reads it as `info`.
-- `RUST_LOG` directives suit per-module filters (`hyper=warn,my_app=debug`). It is read as the level when `LOG_LEVEL` is unset and it names a bare level.
+- `LOG_LEVEL` takes `trace`, `debug`, `info`, `warn` or `warning`, `error`, `critical` or `fatal`, any case. A `CommonArgs` service rejects an unknown name at start, and `setup_default()` skips it with a warning and takes the level from `RUST_LOG`, then `logger.level`, then `info`.
+- `RUST_LOG` directives suit per-module filters (`hyper=warn,my_app=debug`). It is read as the level when `LOG_LEVEL` is unset or unknown and it names a bare level.
 - `LOG_FORMAT` unset, blank, `auto` or unrecognised defers to `logger.format`, then to the derived default.
 - `LOG_COLOR` set to `true`, `1` or `yes` (any case) is on, and any other value is off.
 - `NO_COLOR` applies when `LOG_COLOR` is unset.
 - `LOG_SCRUB_HASH_KEY` is 16 bytes or more. Unset or empty, a random key per process. See [Hashed tokens](masking.md#hashed-tokens).
 
-When config is loaded, `setup_default()` reads `logger.format` and `setup()` reads `logger.color` from the cascade.
+When config is loaded, `setup_default()` reads `logger.level` and `logger.format` from the cascade, and `setup()` reads `logger.color` and the rest of `LoggerSettings`.
 
 `logger::level_handle()` returns the handle on the running level once either has run, so a config reload or an admin endpoint can change it without a restart. `set` takes the names `LOG_LEVEL` takes and refuses anything else with the level unchanged. The `rdkafka=warn` floor and the `RUST_LOG` directives read at setup stay layered over it.
 
@@ -162,12 +162,12 @@ The table lists the public items of the logger module, with the detail behind th
 
 | Item | Purpose |
 | --- | --- |
-| `logger::setup_default()` | Env-driven install, which `ServiceApp` calls |
+| `logger::setup_default()` | Env-driven install, which `scalo::init` calls |
 | `logger::setup(opts)` | Explicit install |
 | `logger::setup_with_layers(opts, layers)` | `setup` with extra layers. See [Setup](#setup) |
 | `LoggerOptions` | The options `setup` takes |
 | `LogFormat::{Json, Text, Auto}` | Format. `Auto` resolves on `setup` |
-| `logger::flush()` | Wait up to 1 second for queued lines to reach stderr |
+| `logger::flush()` | Wait up to 2 seconds for queued lines to reach stderr |
 | `logger::level_handle()` | The handle on the running level, if any |
 | `LoggerSettings` | `logger` config key, from `from_cascade()` |
 | `ThrottleConfig` | The throttle options |
@@ -190,8 +190,9 @@ Setup and settings:
 - `LoggerOptions` holds `level`, `format`, `add_source`, `enable_masking`, `sensitive_fields`, `span_events`, `throttle`, `service_name` and `service_version`.
 - `logger::flush()` runs at exit and on panic by itself.
 - `logger::level_handle() -> Option<LevelHandle>` gives `set(level)` and `current()` on the running level of the printed output and the span export.
-- `LoggerSettings` holds `level`, `format` and `color` under the `logger` config key, read by `LoggerSettings::from_cascade()`.
+- `LoggerSettings` holds `level`, `format`, `color`, `hash_redaction`, `scrub`, `buffer`, `queue_max_lines`, `queue_max_bytes` and `max_line_bytes` under the `logger` config key, read by `LoggerSettings::from_cascade()`.
 - `ThrottleConfig` holds `enabled`, `burst`, `rate`, `max_signatures` and `excluded_fields`.
+
 Masking and events:
 
 - `logger::is_credential_name(name, parent) -> bool` judges by the default list, and `parent` qualifies a bare `key` or `value`.

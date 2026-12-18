@@ -4,7 +4,7 @@ Call `config::setup` once at startup, and every module then reads one typed view
 the whole cascade through the same API. A `ServiceApp` doesn't call it:
 `run_app` sets the cascade up from `env_prefix()` and the file `--config`
 names, else the one `{PREFIX}_CONFIG` names, before `load_config`, for every
-command but `version`. `load_config` is given that file's path.
+command but `version` and `tls`. `load_config` is given that file's path.
 
 The cascade is **7 layers** -- one typed view assembled from CLI args, env vars,
 `.env`, the YAML files, and hard-coded defaults.
@@ -132,15 +132,9 @@ per-section wiring.
 let kafka: KafkaConfig = config::get().unmarshal_key_registered::<KafkaConfig>("kafka")?;
 ```
 
-Modules with sensible defaults expose a `from_cascade` constructor wrapping this
-call: `TransportFilterTierConfig::from_cascade()?` reads `transport.filter_tiers`. The transport configs
-(`HttpTransportConfig`, `FileTransportConfig`, `PipeTransportConfig`,
-`GrpcConfig`, `AcknowledgementsConfig`) and `SinkStackConfig` read through
-`transport::FromCascade`: an absent section takes the defaults, and a present one
-that does not parse is `TransportError::Config` naming its key. Every other
-module's `from_cascade()` reads through `scalo::cascade::section` the same way and
-returns a `CascadeError`, and `run_app` will not start, `config-check` included,
-when a section its runtime reads does not parse (`check_runtime_sections`).
+Modules with sensible defaults expose a `from_cascade` constructor wrapping this call: `TransportFilterTierConfig::from_cascade()?` reads `transport.filter_tiers`. The transport configs (`HttpTransportConfig`, `FileTransportConfig`, `PipeTransportConfig`, `GrpcConfig`, `OtlpConfig`, `SyslogConfig`, `SyslogListenConfig`, `AcknowledgementsConfig`) and `SinkStackConfig` read through `transport::FromCascade`: an absent section takes the defaults, and a present one that doesn't parse is `TransportError::Config` naming its key.
+
+Most other modules' `from_cascade()` read through `scalo::cascade::section` the same way and return a `CascadeError`. The worker pool and batch engine return a `ConfigError`, `HttpClient` an `HttpClientError`, and `VersionCheckConfig` no error (a key it can't read falls to the defaults). `run_app` won't start, `config-check` included, when a section its runtime reads doesn't parse (`check_runtime_sections`).
 
 ---
 
@@ -150,11 +144,7 @@ Masking is applied at the serialisation boundary, not at the call site. Three
 concentric defences:
 
 1. `#[serde(skip_serializing)]` on secret fields -- explicit but easy to forget.
-2. Name-based redaction -- the registry dump masks a field whose name holds
-   `password`, `secret`, `token`, `key`, `credential`, `auth`, `private`, `cert`,
-   `encryption`, `connection_string` or `dsn`. The logger, and the config dump
-   `config-check` prints, judge a name by `logger::is_credential_name` (see
-   [masking.md](masking.md#sensitive-field-masking)).
+2. Name-based redaction -- the registry dump masks a field whose last words spell a credential term: grippo's list plus `key`, `cert`, `dsn`, `private`, `encryption` and `auth_code`. So `api_key` is masked, and `private_ip` and `tls_cert_path` stay in clear. The logger, and the config dump `config-check` prints, judge a name by `logger::is_credential_name` (see [masking.md](masking.md#sensitive-field-masking)).
 3. `SensitiveString` newtype -- always serialises as `"***REDACTED***"`, prints
    the same in `Debug` / `Display`. Only `.expose()` reveals the value, and call
    sites are grep-able for review.
@@ -210,6 +200,18 @@ The sections scalo reads for itself (`metrics`, `memory`, `version_check` and th
 
 ---
 
+## Hot-reload
+
+Hot reload and `ConfigReloader` are in [config-reload.md](config-reload.md#hot-reload).
+
+---
+
+## `/config` admin endpoint
+
+The `/config` endpoint is in [config-reload.md](config-reload.md#config-admin-endpoint).
+
+---
+
 ## API surface
 
 The table lists the public calls of the config module, grouped by use.
@@ -233,9 +235,9 @@ The table lists the public calls of the config module, grouped by use.
 | `config::log_deferred()` | Log what `load_typed` noted early |
 | `config::flat_env::ApplyFlatEnv` | K8s flat-env bridge trait |
 | `config::flat_env::load_config(path, prefix)` | Cascade with `path` as the settings layer |
-| `yaml::from_str` / `from_path` | Parse YAML by the rules above |
+| `yaml::from_str` / `from_path` / `to_value` | Parse YAML by the rules above |
 | `yaml::from_str_reporting` | Parse and report unknown keys and lints |
-| `yaml::to_value` / `to_string` | Emit YAML by the rules above |
+| `yaml::to_string` | Emit YAML by the rules above |
 | `config::registry::on_change(key, cb)` | Subscribe to reloads of a section |
 | `config::registry::update(key, &value)` | Re-register a section and notify |
 | `config::registry::sections() -> Vec<...>` | Dump the registry (powers `/config`) |

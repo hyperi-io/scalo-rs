@@ -138,6 +138,18 @@ The OTLP resource names the replica, so each pod of a service writes its own ser
 
 ---
 
+## Moved sections
+
+### The manifest
+
+The manifest catalogue is in [metrics-manifest.md](metrics-manifest.md).
+
+### Transport throughput
+
+The transport series are in [transport-metrics.md](transport-metrics.md).
+
+---
+
 ## API surface
 
 The table lists the public items of the metrics module, with the detail behind the long ones after it.
@@ -174,6 +186,7 @@ Constructors and metadata:
 - `with_otlp_transport` takes `MetricsConfig` and `Arc<OtlpTransport>`, and needs feature `transport-otlp`.
 - `new_for_test` is crate-private, for scalo's own tests.
 - `set_scaling_pressure` takes `Arc<ScalingPressure>` and `set_memory_guard` takes `Arc<MemoryGuard>`.
+
 Registry, server and the rest:
 
 - `registry()` is for embedding `/metrics/manifest` in custom routers, and `render_handle()` is for axum routes.

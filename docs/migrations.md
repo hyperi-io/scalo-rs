@@ -723,6 +723,8 @@ Text-format lines, and every string in a JSON line including the message, now ma
 
 **Consumer adjustment** -- expect more masking. A name that only contains a field is masked too: `token_count`, `tokenizer`, `mapping` (`pin`), `author` (`auth`), `session_timeout_ms` (`session`) and `email_count` (`email`), and so is a `key: value` pair inside a message. Log a value an operator must read under a name that holds no field. An `@` later in the path or query of a URL that carries a password is masked with it.
 
+Current rule: a name is masked when its last words spell a default field, so `token_count`, `tokenizer`, `mapping` and `author` stay in clear, and `tfn` and `medicare` are no longer in the list. See [core-pillars/masking.md](core-pillars/masking.md#sensitive-field-masking).
+
 ## 2.14.13
 
 ### YAML parses through `scalo::yaml` (BEHAVIOUR CHANGE)

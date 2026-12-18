@@ -8,11 +8,11 @@
 
 `ConfigReloader<T>` watches the config file (and/or SIGHUP, Unix only / periodic timer),
 rebuilds the typed view on change, and publishes it through `SharedConfig<T>`.
-The reloader is built with a reload closure, then started:
+The reloader is built with a reload closure and a validate closure, then started:
 
 ```rust
-let reloader = ConfigReloader::new(reloader_config, shared.clone(), reload_fn)
-    .with_registry_update("kafka");   // fire registry::update("kafka") after reload
+let reloader = ConfigReloader::new(reloader_config, shared.clone(), reload_fn, validate_fn)
+    .with_registry_update("kafka");   // fire registry::update("kafka", &config) after reload
 let _handle = reloader.start();        // -> JoinHandle<()>; spawns the watch task
 
 // Reader path, behind a parking_lot read lock:
@@ -25,8 +25,7 @@ The poll reloads on any change to the file's resolved target, device, inode, len
 
 `with_sources(sources)` polls more files beside the config file, such as a directory of rules it points at. `WatchSource::dir(path, &["yaml", "yml"])` lists the directory again on every poll, and `WatchSource::File(path)` names one file. A source file added, edited or removed reloads, where a missing config file keeps the last good config. A service driving `ConfigWatch` itself uses the same `with_sources`, and after a reload that moves the sources it calls `set_sources` and then `prime`.
 
-`with_registry_update(key)` makes the reloader call `registry::update(key)` after a
-successful reload, firing any `registry::on_change(key, cb)` subscribers:
+`with_registry_update(key)` makes the reloader call `registry::update(key, &config)` after a successful reload, firing any `registry::on_change(key, cb)` subscribers. The config type needs `Serialize` and `Default`:
 
 ```rust
 config::registry::on_change("kafka", |new_section| {
