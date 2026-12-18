@@ -8,7 +8,7 @@
 | Feature | `cli-service` |
 | Pulls in | health, metrics, memory, scaling, shutdown and the rest |
 | Pulls in no | transport, sink stack or worker pool |
-| App code starts | at `run_service` |
+| Service loop starts | at `run_service`, config hooks earlier |
 
 `cli-service` pulls in `health`, `metrics`, `memory`, `scaling`, `shutdown`, `governor` and `lifecycle`.
 
@@ -207,7 +207,7 @@ These feed CI and the build:
 - `bench_pipeline` (`bench-memory`) runs the app's pipeline between `BenchPipeline`'s source and sink until `runtime.shutdown`, for `bench-memory`.
 - `version_check_defaults` (`version-check`) supplies the service's releases endpoint. The cascade overlays it, and `version_check.enabled: false` always wins.
 
-An optional method an app doesn't override does nothing.
+An optional method an app doesn't override takes its default: `work_state` returns `Active`, `readiness_check` returns `None` so the service reads ready from the handoff, and the rest do nothing.
 
 ---
 
@@ -222,7 +222,7 @@ writing any extra code:
 - `config-check` loads the logger and config, prints a summary, and exits non-zero on failure.
 - `metrics-manifest` loads config (best-effort, for `metrics.namespace`), describes the scalo runtime set, calls `register_metrics` and prints the manifest JSON to stdout. Warnings go to stderr.
 - `generate-artefacts --output-dir <dir> [--memory-profile <file>]` loads config once, best-effort, and writes `metrics-manifest.json`, `deployment-contract.json`, `container-manifest.json`, `Dockerfile.runtime`, and `config-schema.*` and `capability-catalog.*` when the contract has them. `--memory-profile` puts a `bench-memory` profile in the contract's `memory`. It writes nothing for a contract whose `default_config` binds a listener no port declares, or that sets `memory` in code.
-- `bench-memory [--output <file>]` builds the runtime as `run` does, runs `bench_pipeline` under the standard load and writes the memory profile ([contract.md](../deployment/contract.md#memory)). It needs the `bench-memory` feature, and exits non-zero for an app with no `bench_pipeline`.
+- `bench-memory [--output <file>]` builds the runtime as `run` does, runs `bench_pipeline` under the standard load and writes the memory profile ([contract.md](../deployment/resources.md#memory)). It needs the `bench-memory` feature, and exits non-zero for an app with no `bench_pipeline`.
 - `config-schema --dir <dir>` writes `config-schema.{json,yaml}` and `capability-catalog.{json,yaml}` from the app's config and capability catalogue, with the `deployment` feature.
 - `top` is the live metrics TUI, with the `top` feature.
 

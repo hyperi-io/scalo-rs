@@ -1,15 +1,15 @@
 # Pipeline
 
-The hot path: what happens to a batch between arriving on a transport and landing at its destination. No stage drops data silently: a stage that can't keep up applies backpressure upstream, a sink that fails spills to disk, and a record no sink can take goes to the DLQ.
+The hot path: what happens to a batch between arriving on a transport and landing at its destination. A stage that can't keep up applies backpressure upstream. With a tiered sink configured, a sink that fails transiently spills to disk, and with a DLQ configured, a record no sink can take goes there. A disabled DLQ counts and logs the drop.
 
 | Fact | Value |
 | --- | --- |
 | Default | off, every stage is a feature |
 | Features | one per stage, listed in feature-flags.md |
 | Built by | the app, in `run_service` |
-| Delivery | at least once |
+| Delivery | set by source acks and sink confirmation |
 
-The stage features are `worker-batch`, `worker-pool`, `tiered-sink`, `sink-stack`, `spool` and `dlq` ([feature-flags.md](../feature-flags.md)).
+The stage features are `worker-batch`, `worker-pool`, `tiered-sink`, `sink-stack`, `spool` and `dlq` ([feature-flags.md](../feature-flags.md)). The effective delivery guarantee for each source and sink pair is in [batch-engine.md](batch-engine.md#delivery-guarantee-the-pipeline-builder).
 
 The batch engine hands processed records to the app's sink, a tiered sink or a sink stack around a transport sender, and two side paths carry spool writes and dead letters.
 

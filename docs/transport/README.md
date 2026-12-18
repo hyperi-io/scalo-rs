@@ -1,6 +1,6 @@
 # Transports
 
-The transport layer is the boundary between an app and any message-carrying backend. Apps depend on the traits, and config picks the concrete backend at start, so a binary compiles every transport it may be pointed at. Every backend embeds the [filter engine](filter-engine.md), its metrics and trace propagation, and each is described in [backends.md](backends.md).
+The transport layer is the boundary between an app and any message-carrying backend. Apps depend on the traits, and config picks the concrete backend at start, so a binary compiles every transport it may be pointed at. Every backend embeds the [filter engine](filter-engine.md) and its metrics, and W3C trace propagation with the `transport-trace` feature. Each backend is described in [backends.md](backends.md).
 
 | Fact | Value |
 | --- | --- |
