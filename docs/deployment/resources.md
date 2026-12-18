@@ -4,9 +4,7 @@ What the contract says about the container's filesystem, resources, security con
 
 ## Writable paths, resources and security
 
-These v4 fields describe what the container needs from the pod. The
-[scalo-service](../../charts/scalo-service/README.md) library chart renders
-them.
+These v4 fields describe what the container needs from the pod. The [scalo-service](../../charts/scalo-service/README.md) library chart renders them.
 
 ```rust
 writable_paths: vec![

@@ -19,10 +19,7 @@ extra_ports: vec![
 ],
 ```
 
-`public()` (v4) marks a port clients outside the cluster connect to. The
-scalo-service chart puts such ports on a load balancer when the deployment asks
-for one. `app_protocol` (v4) is written to the Service port's `appProtocol`, so a
-proxy in front of a plain-text gRPC port speaks HTTP/2 to it.
+`public()` (v4) marks a port clients outside the cluster connect to. The scalo-service chart puts such ports on a load balancer when the deployment asks for one. `app_protocol` (v4) is written to the Service port's `appProtocol`, so a proxy in front of a plain-text gRPC port speaks HTTP/2 to it.
 
 ## `when`: ports that only sometimes listen
 
@@ -85,10 +82,7 @@ fn every_listener_has_a_port() {
 
 ## Dials
 
-A dial is a config setting an operator is expected to tune per deployment. Mark
-it in the app's `Config` with the `x-scalo-dial` JSON Schema keyword
-(`DIAL_KEYWORD`), set to `big` (most deployments tune it) or `small` (a few do).
-Constraints stay plain JSON Schema:
+A dial is a config setting an operator is expected to tune per deployment. Mark it in the app's `Config` with the `x-scalo-dial` JSON Schema keyword (`DIAL_KEYWORD`), set to `big` (most deployments tune it) or `small` (a few do). Constraints stay plain JSON Schema:
 
 ```rust
 #[derive(schemars::JsonSchema)]
@@ -99,11 +93,7 @@ struct Buffer {
 }
 ```
 
-`dials(config_schema)` returns the marked nodes by dotted path, one a path, so a nested or conflicting marker at the same path isn't returned twice, with local
-`$ref`s inlined. A chart assembler copies exactly those nodes into the chart's
-`values.schema.json` under `config`, so an operator gets a typed, bounded value
-for each dial and every other config key passes through unvalidated. Narrowing a
-dial's constraint is a breaking change, because a value an operator stored then fails every later render. Removing a dial drops its validation, so the value passes through unchecked.
+`dials(config_schema)` returns the marked nodes by dotted path, one a path, so a nested or conflicting marker at the same path isn't returned twice, with local `$ref`s inlined. A chart assembler copies exactly those nodes into the chart's `values.schema.json` under `config`, so an operator gets a typed, bounded value for each dial and every other config key passes through unvalidated. Narrowing a dial's constraint is a breaking change, because a value an operator stored then fails every later render. Removing a dial drops its validation, so the value passes through unchecked.
 
 
 ## Hot paths

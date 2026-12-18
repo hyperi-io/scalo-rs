@@ -26,8 +26,7 @@ A broker that does not answer at construction is not fatal. The transport logs a
 
 ## The raw escape hatch
 
-The sizing surface is opinionated but never a cage. Two raw maps let an
-operator set ANY librdkafka property:
+The sizing surface is opinionated but never a cage. Two raw maps let an operator set ANY librdkafka property:
 
 ```yaml
 kafka:
@@ -38,8 +37,7 @@ kafka:
       linger.ms: "50"
 ```
 
-The sizing raw maps win over the profile defaults and the named knobs.
-Full resolution precedence (lowest to highest):
+The sizing raw maps win over the profile defaults and the named knobs. Full resolution precedence (lowest to highest):
 
 1. `SelfRegulationProfile` defaults
 2. Named knobs (`consumer.*` / `producer.*`)
@@ -48,20 +46,9 @@ Full resolution precedence (lowest to highest):
 
 The legacy, deprecated `extra_config` map sits between the named fields and `librdkafka_overrides`. That order covers sizing and the other client properties, but a few are set after it: the consumer writes the security fields, `client.id`, an explicit `client.rack` and the effective group protocol last, and strips the classic-only keys under KIP-848 ([kafka-consumer.md](kafka-consumer.md)).
 
-When a sizing raw map touches a property the sizing governor depends on (the
-fetch byte sizes, `enable.auto.commit`, the producer batch/linger/compression
-keys), the code logs ONE warning per key so the operator knows the governor's
-assumptions changed. librdkafka rejects an unknown key, so a misspelt one
-fails client creation.
+When a sizing raw map touches a property the sizing governor depends on (the fetch byte sizes, `enable.auto.commit`, the producer batch/linger/compression keys), the code logs ONE warning per key so the operator knows the governor's assumptions changed. librdkafka rejects an unknown key, so a misspelt one fails client creation.
 
-A raw key, producer or consumer, replaces the other librdkafka name for its
-property from the layers below it: `fetch.message.max.bytes` for
-`max.partition.fetch.bytes`, `request.required.acks` for `acks`,
-`compression.codec` for `compression.type`, and the reverse. rdkafka hands its
-settings to librdkafka in hash order, so leaving both names in place would let
-chance pick the winner. The table is `LIBRDKAFKA_ALIASES` in
-`src/transport/kafka/config.rs`. `enable.auto.commit` is not in it: set on a
-client it is a global property, and `auto.commit.enable` a separate topic one.
+A raw key, producer or consumer, replaces the other librdkafka name for its property from the layers below it: `fetch.message.max.bytes` for `max.partition.fetch.bytes`, `request.required.acks` for `acks`, `compression.codec` for `compression.type`, and the reverse. rdkafka hands its settings to librdkafka in hash order, so leaving both names in place would let chance pick the winner. The table is `LIBRDKAFKA_ALIASES` in `src/transport/kafka/config.rs`. `enable.auto.commit` is not in it: set on a client it is a global property, and `auto.commit.enable` a separate topic one.
 
 The producer is built from a SEPARATE `ClientConfig`, not the consumer's: consumer-only keys (`group.id`, `session.timeout.ms`, fetch sizes) would make librdkafka ignore the producer sizing surface otherwise. Both producer paths, `KafkaTransport` and the standalone `KafkaProducer`, build it the same way: connection and security, the `KafkaProducer` profile's few keys, the producer sizing map, then `kafka.librdkafka_overrides`, with the alias replacement above at each layer.
 
