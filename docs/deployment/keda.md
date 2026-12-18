@@ -57,7 +57,7 @@ contract with no `keda` has none unless `keda.kafka.enabled` is also true.
 ### `KafkaLagTrigger` -- where the lag trigger looks
 
 The Kafka trigger needs the broker list, the consumer group and a topic.
-Where those live in `values.yaml` depends on the app's config shape, so
+Where those live in `values.yaml` depends on how the app lays out its config, so
 the contract says. Each path is dotted and `.Values`-relative:
 
 | Field | Default | Accepts |
@@ -169,7 +169,7 @@ match the listener. With neither set KEDA uses no SASL and no TLS.
 
 KEDA's built-in scalers see infrastructure metrics (Kafka lag, CPU),
 not *internal* pipeline state -- buffer depth, batch formation rate,
-memory headroom, circuit-breaker status. `ScalingPressure` lets the app publish a composite 0.0-100.0 score for an autoscaler to read.
+memory headroom, circuit-breaker status. `ScalingPressure` lets the app publish a composite score from 0 to 100 for an autoscaler to read.
 
 ```rust
 use scalo::scaling::{ScalingPressure, ScalingPressureConfig, ScalingComponent};
@@ -227,15 +227,19 @@ KEDA takes the max. Either fires scale-out independently.
 
 ## API surface
 
+The public KEDA items, each with its job.
+
 | Item | Purpose |
 | --- | --- |
 | `KedaConfig` | Cascade-loaded runtime config (`enabled`, thresholds) |
-| `KedaContract` | Deployment-time subset, where `enabled: false` turns KEDA off, as `keda: None` does |
+| `KedaContract` | the deployment-time subset |
 | `KedaContract::from_config(&cfg)` | Build contract from config, `enabled` included |
-| `KedaContract::with_kafka_trigger(t)` | Point the Kafka lag trigger at another values layout, or turn it off |
+| `KedaContract::with_kafka_trigger(t)` | repoint or turn off the Kafka lag trigger |
 | `KedaContract::default()` | Defaults table above |
 | `KafkaLagTrigger::under(base)` / `::disabled()` | Trigger paths under `base`, or no Kafka trigger |
 | `DeploymentContract::unresolved_values_paths()` | Trigger paths `default_config` never sets |
+
+In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
 | `ScalingPressure` | Composite pressure source -- see `scaling/` module |
 | `ScalingPressureConfig` | Gate thresholds (`memory_gate_threshold`, `enabled`) |
 | `ScalingComponent` | Single weighted component |

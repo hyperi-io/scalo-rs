@@ -44,9 +44,9 @@ Full resolution precedence (lowest to highest):
 1. `SelfRegulationProfile` defaults
 2. Named knobs (`consumer.*` / `producer.*`)
 3. Sizing raw maps (`consumer_librdkafka` / `producer_librdkafka`)
-4. Transport-level `kafka.librdkafka_overrides` -- re-applied LAST, wins over
-   the sizing surface too (it is the broad client-config override, not part of
-   the sizing surface)
+4. Transport-level `kafka.librdkafka_overrides`, re-applied last over the sizing surface
+
+The legacy, deprecated `extra_config` map sits between the named fields and `librdkafka_overrides`. That order covers sizing and the other client properties, but a few are set after it: the consumer writes the security fields, `client.id`, an explicit `client.rack` and the effective group protocol last, and strips the classic-only keys under KIP-848 ([kafka-consumer.md](kafka-consumer.md)).
 
 When a sizing raw map touches a property the sizing governor depends on (the
 fetch byte sizes, `enable.auto.commit`, the producer batch/linger/compression

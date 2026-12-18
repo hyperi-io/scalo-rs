@@ -10,7 +10,7 @@ There are three batch sizes on the Kafka path, each on a different hop, and mixi
 
 | # | Batch | Governs | Sized by |
 | --- | --- | --- | --- |
-| 1 | GET, the consumer fetch | bytes the broker hands over per fetch | four `fetch.*` properties, below |
+| 1 | GET, the consumer fetch | bytes the broker hands over per fetch | four fetch properties, below |
 | 2 | PROCESS, the WorkBatch | data the stage holds while processing | the AIMD byte budget |
 | 3 | SEND, the producer | bytes the producer gathers per MessageSet | `batch.size` and `linger.ms` |
 
@@ -24,7 +24,7 @@ The poll-safety cap (`max_poll_records`) is a fourth limit, by count, and no lib
 
 The sizing defaults are generous byte ceilings with a time bound. The ceiling lets a busy topic fill large batches, and the time bound (`fetch.wait.max.ms` on GET, `linger.ms` on SEND) returns what it has when the timer fires, so a quiet topic doesn't stall. The same `profile: throughput` config that batches a PB/day firehose into 1 MiB fetches serves a trickle at low latency.
 
-On a small or memory-tight pod the `throughput` start budget can overshoot on the first block, before the memory guard reacts. Use the `balanced` or `low_latency` profile there, as the small-pod note in [self-regulation.md](self-regulation.md) says.
+On a small or memory-tight pod the `throughput` start budget can overshoot on the first block, before the memory guard reacts. Set `self_regulation.profile` to `balanced` or `low_latency` there, as the small-pod note in [self-regulation.md](self-regulation.md) says. It's a separate key from `kafka.sizing.profile`, which sizes GET and SEND only.
 
 The PROCESS byte budget moves one step a block, and shrinks only under memory pressure. The full description is in [self-regulation.md](self-regulation.md).
 
@@ -69,11 +69,11 @@ The poll cap and SEND defaults by profile:
 
 Every profile produces with zstd at level 3 ([Wire compression](#wire-compression)) and sets `message.max.bytes` to 16 MiB. `message.max.bytes` is part of the record-size chain, not a tuning dial. It's the producer's own ceiling, which librdkafka defaults to 1,000,000 bytes and enforces locally, so raising the broker's alone changes nothing.
 
-`max.partition.fetch.bytes` bounds memory, not record size. librdkafka treats it as the initial bytes a partition, and a larger record grows the fetch until the whole record arrives, so a 16 MiB record still comes through a 1 MiB fetch. It sets how much compressed data one fetch reply carries a partition, and librdkafka decompresses all of it before the app reads a record. That memory sits outside the PROCESS byte budget, so on a compressed backlog this is the setting that bounds it.
+`max.partition.fetch.bytes` bounds memory, not record size. librdkafka treats it as the initial bytes a partition, and a larger record grows the fetch until the whole record arrives, so a 16 MiB record still comes through a 1 MiB fetch. It's the initial bytes a partition's fetch asks for, and an oversized batch grows it. librdkafka decompresses the reply before the app reads a record, so decompressed memory can exceed it. That memory sits outside the PROCESS byte budget, so on a compressed backlog this is the setting that bounds it.
 
 `fetch.max.bytes` stays at or under 50 MiB, because MSK Express holds the broker's 55 MiB fetch ceiling read-only. A first batch larger than it still comes back whole.
 
-The topic's own ceiling is set where scalo creates the topic. `KafkaAdmin::create_topics` gives every topic it creates `max.message.bytes = 16 MiB`, since a topic on the broker's default rejects the records the producer is set to send. A topic created by anything else, or one that already exists, keeps the ceiling it has, and the broker's `message.max.bytes` still has to be raised to match.
+The topic's own ceiling is set where scalo creates the topic. `KafkaAdmin::create_topics` gives every topic it creates `max.message.bytes = 16 MiB`, since a topic on the broker's default rejects the records the producer is set to send. A topic created by anything else, or one that already exists, keeps the ceiling it has. Check that topic's effective `max.message.bytes`, and raise the broker default only for topics that inherit it.
 
 ### librdkafka property names differ from Java's
 

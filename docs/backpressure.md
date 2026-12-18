@@ -9,7 +9,7 @@ stop), the pipeline stops. Backpressure propagates UPSTREAM to the intake.
 
 So the inbound gate (`src/governor/gate.rs`) is INBOUND-only, and `send` is never
 involved. See [self-regulation.md](self-regulation.md) for the governor that
-decides WHEN to gate, [kafka-path.md](kafka-path.md) for the Kafka brake.
+decides WHEN to gate, [kafka-consumer.md](kafka-consumer.md) for the Kafka brake.
 
 ---
 
@@ -71,14 +71,14 @@ other. The driver commits source acks ONLY after the whole out-batch is sent
 would lose or double-count data. The two are designed together:
 
 - **Brake** decides whether to pull the next unit of work.
-- **Commit token** decides when the source ack fires -- always after a successful send, never before.
+- **Commit token** decides when the source ack fires -- after a successful send. With `acknowledgements.enabled: false` on a source that can hold its ack, the pipeline acks at receipt instead (`AckMode::AtReceipt`), so Kafka offsets and file positions can commit before a failed sink write.
 
 What happens to a block the sink rejects:
 
 - Rejected transiently, it's held and sent again.
 - Rejected permanently, or still rejected 10 s after shutdown, it's left uncommitted. A source that re-delivers what wasn't committed (Kafka, file) sends it again after a restart, so the cost is duplicates, never loss.
 - A push source (gRPC, HTTP) run by `run_governed` or the other run loops answered each sender when it queued the record, and its commit is a no-op. Nothing re-delivers a block left uncommitted there, so it's lost.
-- The `BatchEngine` pipeline builder holds the answer of a push source that can hold it until the block is delivered, and answers `Errored` so the sender retries ([pipeline/acknowledgements.md](pipeline/acknowledgements.md)).
+- The `BatchEngine` pipeline builder holds the answer of a push source that can hold it until the block is delivered, and answers `Errored` so the sender retries ([pipeline/acknowledgements.md](pipeline/acknowledgements.md)). gRPC holds by default, and HTTP needs `<key>.http.acknowledgements.enabled: true`.
 
 Commit tokens live on the `WorkBatch`, not on the record, and their count is
 decoupled from the record count. A transform that fans `N` records out to
@@ -99,11 +99,9 @@ nothing passed.
 
 ---
 
-## Streaming -- bounding peak memory
+## Streaming in sub-blocks
 
-The governed driver need not hold a whole received block in memory at once.
-`BatchEngine::run_workbatch_streaming` (and `run_governed` when the byte budget
-is wired) processes each block in consecutive byte-budget-sized SUB-BLOCKS:
+`BatchEngine::run_workbatch_streaming`, and `run_governed` when the byte budget is wired, processes each received block in consecutive byte-budget-sized sub-blocks.
 
 Each sub-block is leased, processed, sent and released before the next is leased, and the block's source acks commit once after the last.
 
@@ -129,11 +127,9 @@ flowchart LR
     class last decision
 ```
 
-*Figure 1. L4 Detail -- Streaming sub-blocks. The `no` branch loops back to lease the next sub-block.* Up: [L3 Components -- scalo](architecture.md).
+*Figure 1. L4 Detail -- Streaming sub-blocks.* Up: [L3 Components -- scalo](architecture.md).
 
-Each sub-block's ingress lease is released BEFORE the next is leased, so peak
-in-flight ingress memory is bounded to ONE sub-block (`~sub_block_bytes`), not
-the whole block. A record larger than the budget is still its own single-record
+Each sub-block's ingress lease is released before the next is leased, so the active ingress lease and the transform work cover one sub-block (`~sub_block_bytes`). The received records stay resident until they're consumed, and only Kafka also limits the bytes a receive takes, because the default `recv_limited` ignores the byte limit. A record larger than the budget is still its own single-record
 sub-block, so the loop never stalls.
 
 Commit discipline holds across the split:

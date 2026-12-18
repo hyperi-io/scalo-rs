@@ -1,6 +1,6 @@
 # Self-regulation
 
-A scalo app sized for steady state slows its intake when a burst arrives, an upstream stalls or a transform balloons memory. It lets the in-flight work drain and speeds back up once the pressure clears, and the app wires none of it.
+A scalo app sized for steady state slows its intake when a burst arrives, an upstream stalls or a transform balloons memory. It lets the in-flight work drain and speeds back up once the pressure clears. `cli-service` builds the governor, and an app applies it by receiving through `runtime.governed_receiver(key)` and running the governed batch driver. Memory, pipe, file and syslog receivers have no inbound brake.
 
 | Fact | Value |
 | --- | --- |
@@ -16,10 +16,10 @@ The HARD sources feed one latch, and the latch drives the inbound gate and the b
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Self-regulation loop
-    accDescr: The memory guard, and the held-answer bytes of a governed gRPC receive server, feed the UnifiedPressure latch as HARD sources. While the latch holds, the inbound gate pauses the receiver and the byte budget controller shrinks the sub-block size the batch engine uses.
+    accDescr: The memory guard, and the held-answer bytes of a governed gRPC or HTTP receive server, feed the UnifiedPressure latch as HARD sources. While the latch holds, the inbound gate pauses the receiver and the byte budget controller shrinks the sub-block size the batch engine uses.
 
     memory["MemoryGuard"]
-    ackheld["Held answers<br/>gRPC receive"]
+    ackheld["Held answers<br/>gRPC, HTTP receive"]
     latch["UnifiedPressure<br/>latch"]
     gate["InboundGate"]
     budget["ByteBudget<br/>Controller"]
@@ -38,31 +38,31 @@ flowchart LR
     class latch core
 ```
 
-*Figure 1. L4 Detail -- Self-regulation loop. The held-answers source is attached only by a gRPC receive server built with a governor.* Up: [L3 Components -- scalo](architecture.md).
+*Figure 1. L4 Detail -- Self-regulation loop. The held-answers source is attached only by a gRPC or HTTP receive server built with a governor.* Up: [L3 Components -- scalo](architecture.md).
 
-While the latch holds, the gate pauses the inbound source and the byte budget shrinks the sub-blocks the batch engine runs. With `enabled: false` the runtime builds no governor, no inbound gate and no byte-budget controller. Every `Option` stays `None`, the data path is the original whole-batch loop, and there's no half-on state.
+While the latch holds, the gate pauses the inbound source and the byte budget shrinks the sub-blocks the batch engine runs. With `enabled: false` the runtime builds no governor, no inbound gate and no byte-budget controller. The data path is then the original whole-batch loop, with no half-on state.
 
-Where the brake is applied and why is in [backpressure.md](backpressure.md). How the Kafka GET, PROCESS and SEND batch sizes feed the loop is in [kafka-path.md](kafka-path.md).
+Where the brake applies is in [backpressure.md](backpressure.md), and the Kafka batch sizes that feed the loop in [kafka-path.md](kafka-path.md).
 
 ## Vertical scaling inside the pod
 
-Self-regulation is how a scalo app scales vertically: a pod sized for steady state slows or speeds its intake within the pod. Horizontal scaling, where KEDA adds pods, runs from the triggers the deployment sets, and doesn't wait for the vertical headroom to run out. Turning self-regulation off leaves horizontal scaling through `ScalingPressure` as it is.
+Self-regulation is how a scalo app scales vertically: a pod sized for steady state slows or speeds its intake within the pod. Horizontal scaling, where KEDA adds pods, runs from the triggers the deployment sets, and doesn't wait for the vertical headroom to run out.
 
 | | Vertical | Horizontal |
 | --- | --- | --- |
 | Question | "Should this pod pull more work now?" | "Do we need more pods?" |
-| Mechanism | memory guard, inbound gate, AIMD byte budget | ScalingPressure signal to KEDA |
+| Mechanism | memory guard, inbound gate, AIMD byte budget | KEDA CPU and Kafka lag triggers |
 | Lives in | this library, in the pod | this library's signal, acted on by KEDA |
 | Scope | one pod's intake | the deployment's replica count |
 | Timescale | milliseconds | seconds to minutes (pod start) |
 | Cost | none, no new capacity | a new pod |
 | Default | on | driven by the same pressure and lag |
 
-The pressure that brakes a pod's intake shows up as consumer lag (Kafka) or queue depth, which is the signal `ScalingPressure` feeds to KEDA. Braking one pod buys time for its in-flight buffer to drain, and pressure the brake can't clear is the condition that should add a replica. The KEDA side is in [pipeline/scaling.md](pipeline/scaling.md) and the `Pressure -> lag -> KEDA` section of [backpressure.md](backpressure.md).
+The pressure that brakes a pod's intake shows up as consumer lag, which the scalo-service chart's KEDA Kafka trigger reads beside CPU. `ScalingPressure` is a further signal a deployment can add a trigger for. Braking one pod buys time for its in-flight buffer to drain, and pressure the brake can't clear is the condition that should add a replica. The KEDA side is in [pipeline/scaling.md](pipeline/scaling.md) and the `Pressure -> lag -> KEDA` section of [backpressure.md](backpressure.md).
 
 ## Three controllers, three questions
 
-Each controller answers a different question, and they aren't interchangeable.
+Each controller answers its own question.
 
 | Controller | Question | Acts on | Authority |
 | --- | --- | --- | --- |
@@ -76,9 +76,7 @@ Each controller answers a different question, and they aren't interchangeable.
 
 ## Memory is HARD, CPU is left out
 
-Memory is the resource that kills the process. Run out of CPU and the work runs slower. Run out of memory and the kernel OOM-kills the pod and in-flight data is lost, so memory is the HARD source.
-
-CPU is not a pressure source, for two reasons:
+Out of CPU, the work runs slower. Out of memory, the kernel OOM-kills the pod and in-flight data is lost, so memory is the HARD source and CPU isn't a source at all:
 
 - CFS corrects for it. Under a CPU quota the Linux scheduler throttles the process and a CPU-bound stage takes longer a batch. A busy stage isn't short of memory, and smaller blocks would add per-call overhead.
 - CPU saturation shows up as lag, and lag is KEDA's job. A pod that can't keep up grows consumer lag, KEDA adds a replica, and the maxed pod keeps pulling.
@@ -101,15 +99,13 @@ For a push source the window is one admission. For each `InboundGate` on the lat
 
 `InboundGate` (`src/governor/gate.rs`) turns the latch into edges: `pause()` once on the rising edge and `resume()` once on the falling edge. It pauses the inbound source and never the outbound drain, because gating the drain deadlocks ([backpressure.md](backpressure.md)).
 
-`ByteBudgetController` (`src/governor/budget.rs`) is an AIMD lever over the payload bytes one receive keeps and one sub-block holds. Each held block shrinks the budget by `md_factor` toward its floor, and each block after the latch opens grows it by the profile's step toward its ceiling. It starts at `start_bytes`, and a release window's receives get the start budget until one returns records. A budget at or above a block's bytes keeps it as one sub-block, as the whole-batch loop does.
+`ByteBudgetController` (`src/governor/budget.rs`) is an AIMD lever over the payload bytes one receive keeps and one sub-block holds. Each held block shrinks the budget by `md_factor` toward its floor, and each block after the latch opens grows it by the profile's step toward its ceiling. It starts at `start_bytes`, and a release window's receives get at least the start budget until one returns records. A budget at or above a block's bytes keeps it as one sub-block, as the whole-batch loop does.
 
-The budget ignores how busy a stage is. Under a backlog a stage is about as busy at every block size, so a budget that shrank on busyness would fall to its floor and cap throughput at the sink's per-call cost.
+The budget ignores how busy a stage is, for the reason in [kafka-path.md](kafka-path.md#the-byte-budget-and-the-time-bound).
 
-`BatchEngine::run_governed` is the run path a self-regulating app calls. With a byte budget wired it streams sub-blocks sized to the budget and folds each block back into it. With the governor off it calls `run_workbatch` unchanged. The sub-block mechanics are in [backpressure.md](backpressure.md).
+`BatchEngine::run_governed` is the run path a self-regulating app calls. With a byte budget wired it streams sub-blocks sized to the budget and folds each block back into it. With the governor off it calls `run_workbatch` unchanged. The governed path needs `CommitMode::Auto`, because sub-blocks carry no source tokens, and it rejects `CommitMode::SinkManaged` with `EngineError::SinkManagedUnsupported`. The sub-block mechanics are in [backpressure.md](backpressure.md).
 
 ## Observe
-
-Every signal below is a metric the governor writes.
 
 - `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the inbound gate holds. Its `source` label (`kafka`, `http`) tells two governed receivers on one pod apart.
 - `self_regulation_inbound_pauses_total` (counter) counts pause edges, never each evaluation, with the same `source` label.
@@ -118,7 +114,7 @@ Every signal below is a metric the governor writes.
 - `self_regulation_recv_block_bytes` (gauge) is the actual bytes of the latest received block, against which the budget is the intent.
 - `self_regulation_pressure_ratio` (gauge, 0 to 1) is `UnifiedPressure.level()`, written on any evaluation that moves it by 0.001 or more.
 - `self_regulation_max_hold_releases_total` (counter) counts holds ended by `max_hold_secs` above `resume_below`, its `signal` label the source setting the level (`memory`, `ack_held`). A steady rate means memory the brake can't free is holding the level up.
-- `self_regulation_kafka_gate_errors_total` (counter) counts Kafka pause and resume failures by `op`. A sustained non-zero rate means the brake is off for the Kafka source, so alert on it.
+- `self_regulation_kafka_gate_errors_total` (counter) counts Kafka actuator failures, its `op` label `pause` or `resume`. A sustained non-zero rate means the brake is off for the Kafka source, so alert on it.
 
 With the `health` feature each gate registers a `self_regulation:<source>` health component that's `Unhealthy` while the source is paused, so `/readyz` returns 503 with no intake. Dropping the gate removes it. The gate logs each edge once (`ObservingActuator` in `src/governor/gate.rs`):
 
@@ -131,7 +127,7 @@ A hold that reaches `max_hold_secs` logs `hold reached max_hold` as a WARN at mo
 
 ## Tune
 
-All tuning is in the `self_regulation` cascade section ([core-pillars/config.md](core-pillars/config.md)). The runtime reads it once when it builds the governor, so a change takes a restart. Every default gives a working governor, and a bad value is sanitised with a warning, never fatal.
+All tuning is in the `self_regulation` cascade section ([core-pillars/config.md](core-pillars/config.md)). The runtime reads it once when it builds the governor, so a change takes a restart. Every default gives a working governor. A bad number is sanitised with a warning, but an unknown profile or a mistyped field fails `from_cascade`.
 
 ```yaml
 self_regulation:
@@ -156,4 +152,4 @@ The default `throughput` profile starts the byte budget at 16 MiB, so a small or
 
 The brake stops new intake once the level reaches `pause_above` and shrinks the blocks after it. It doesn't bound memory admitted before the pause or stop an allocation under way: the usage reading can be 50 ms old, and one block can be larger than the headroom above the pause point. On a pod limited to 256-512 MiB a burst can OOM-kill the process within about a second with the brake on. So it's load shedding, not an OOM guarantee, and a pod needs headroom above the pause point for the largest block it takes.
 
-`tests/operational_memory.rs` checks that against a kernel OOM-killer. It runs `examples/mem_loadgen.rs` in a container under a `--memory` limit, and asserts the process survives with the guard's `try_reserve` on and is OOM-killed with it off. It needs Docker, is `#[ignore]` by default and runs in the full test tier. `scripts/operational-mem-test.sh <limit> <secs>` runs it by hand.
+`tests/operational_memory.rs` checks that against a kernel OOM-killer. It runs `examples/mem_loadgen.rs` in a container under a `--memory` limit, and asserts the process survives with the guard's `try_reserve` on and is OOM-killed with it off. It needs Docker, is `#[ignore]` and runs in the full test tier, or by hand with `scripts/operational-mem-test.sh <limit> <secs>`.

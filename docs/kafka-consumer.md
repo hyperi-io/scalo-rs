@@ -11,7 +11,7 @@ How a scalo Kafka consumer joins, keeps and loses its group: the rebalance proto
   rather than triggering a rebalance. It applies to the `classic` protocol
   only -- see the section below.
 - KIP-794 (uniform sticky partitioner) -- handled via
-  `sticky.partitioning.linger.ms` as above, since librdkafka lacks the Java
+  `sticky.partitioning.linger.ms` ([kafka-path.md](kafka-path.md#librdkafka-property-names-differ-from-javas)), since librdkafka has no
   `partitioner.ignore.keys`.
 - KIP-392 (fetch from follower) -- `kafka.client_rack` (env
   `<PREFIX>_CLIENT_RACK`) sets `client.rack`, so a consumer reads from an
@@ -32,7 +32,7 @@ KIP-848 needs a Kafka 4.0+ broker. An opted-in consumer reaches `classic` two
 ways:
 
 - The provider gate. A provider whose brokers do not implement it at all
-  (`redpanda`, `redpanda-cloud`) resolves to `classic` at construction.
+  (`redpanda`, `redpanda-no-tls`, `redpanda-cloud`) resolves to `classic` at construction.
 - A refusal. The broker rejects the member with a FATAL error:
   `GROUP_ID_NOT_FOUND` from a group whose classic cooperative-sticky member has
   been through a rebalance, `UNKNOWN` from one whose other member has just moved
@@ -53,7 +53,7 @@ still parsed and has no effect. A transport with no consumer joins no group.
 
 librdkafka marks a client fatal when it can never be used again, and every poll after that fails. The next `recv` replaces it with a new client subscribed to the same topics and returns an empty batch: `classic` after a refusal above, the same protocol after any other fatal.
 
-A rebuild that follows another within 5 minutes with no record between them fails `/readyz`, and the poll after it waits a backoff (100 ms doubling to 2 s). `/readyz` comes back when a record arrives, or once the rebuilt client has run 5 minutes with no fatal error, so a quiet topic is not held down. A rebuild 5 minutes or more after the last starts a new run, as a record does. The first rebuild of a run logs a warning and the first record after it logs the recovery. `transport_consumer_rebuilds_total{protocol}` counts every one.
+A rebuild that follows another within 5 minutes with no record between them fails `/readyz`, and the poll after it waits a backoff (100 ms doubling to 2 s). `/readyz` comes back when a record arrives, or once the rebuilt client has run 5 minutes with no fatal error, so a quiet topic is not held down. A rebuild 5 minutes or more after the last starts a new run, as a record does. The first rebuild of a run logs a warning and the first record after it logs the recovery. `transport_consumer_rebuilds_total{transport="kafka", protocol}` counts every rebuild.
 
 The new client is built on the blocking pool, and the replaced one is closed there once nothing still uses it. A rebuild while the inbound gate holds pauses the new client's first assignment as it arrives.
 

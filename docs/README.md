@@ -147,5 +147,5 @@ Reference:
 
 ## Project facts
 
-- Crate: [scalo](https://crates.io/crates/scalo) on crates.io. Edition, MSRV and the sibling lib are in [architecture.md](architecture.md#project-facts).
+- Crate: [scalo](https://crates.io/crates/scalo) on crates.io. Edition, MSRV and the sibling lib are in [architecture.md](architecture.md#whats-next).
 - Used by several downstream data-plane services: Kafka-to-ClickHouse loaders, push and pull ingress, long-term archivers, VRL, Vector and Elastic transform apps.
