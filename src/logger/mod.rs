@@ -426,7 +426,7 @@ pub struct LoggerSettings {
     /// first 16 bytes of HMAC-SHA384 over it, so one value logs the same token
     /// wherever the key is shared. The key is `LOG_SCRUB_HASH_KEY` (16 bytes
     /// or more), or a random one per process when unset. A value masked by its
-    /// field name keeps the plain token. Read as `color` is.
+    /// field name hashes the same way. Read as `color` is.
     #[serde(default, deserialize_with = "deserialize_flag")]
     pub hash_redaction: Option<bool>,
 
@@ -552,7 +552,7 @@ pub struct ScrubSettings {
     #[serde(default)]
     pub allow_marker: ScrubAllowMarker,
 
-    /// Rule ids whose finds are counted and left in place.
+    /// Rule ids whose finds are left in place and not counted.
     #[serde(default)]
     pub observe_rules: Vec<String>,
 

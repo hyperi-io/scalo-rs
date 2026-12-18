@@ -59,7 +59,7 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
         "platform",
         &[Series::counter(
             "pod_eviction_received_total",
-            "SIGTERMs received while running in Kubernetes",
+            "SIGTERMs or SIGINTs received while running in Kubernetes",
         )],
     );
     #[cfg(all(feature = "config-reload", feature = "metrics"))]

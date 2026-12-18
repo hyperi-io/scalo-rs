@@ -30,7 +30,7 @@ pub struct SinkStackConfig {
     pub max_concurrency: usize,
 
     /// Adaptive request concurrency (AIMD). When set, the sink discovers the
-    /// downstream's safe concurrency from RTT/error feedback instead of using
+    /// downstream's safe concurrency from loss feedback instead of using
     /// the static `max_concurrency` cap. Opt-in. `None` keeps the fixed gate.
     #[serde(default)]
     pub adaptive: Option<AdaptiveConfig>,
