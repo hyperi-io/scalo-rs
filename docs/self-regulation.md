@@ -107,7 +107,7 @@ The budget ignores how busy a stage is, for the reason in [kafka-path.md](kafka-
 
 ## Observe
 
-- `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the inbound gate holds. Its `source` label (`kafka`, `http`) tells two governed receivers on one pod apart.
+- `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the inbound gate holds. Its `source` label names the actuator, and the standard Kafka attachment always uses `kafka`, so two Kafka receivers share one series. HTTP and gRPC check `should_hold()` directly and register no gate, so these gauges and the health component cover gated pull sources.
 - `self_regulation_inbound_pauses_total` (counter) counts pause edges, never each evaluation, with the same `source` label.
 - `self_regulation_byte_budget` (gauge) is the current AIMD byte budget, written at start and on every change.
 - `self_regulation_receive_saturation` (gauge, 0 to 1) is how full the latest governed receive came back: the larger of records over the record limit, and an EMA of bytes over the byte limit (`ema_alpha`, 0.3 by default). `ByteBudgetController::saturation()` returns the same value.
@@ -116,14 +116,14 @@ The budget ignores how busy a stage is, for the reason in [kafka-path.md](kafka-
 - `self_regulation_max_hold_releases_total` (counter) counts holds ended by `max_hold_secs` above `resume_below`, its `signal` label the source setting the level (`memory`, `ack_held`). A steady rate means memory the brake can't free is holding the level up.
 - `self_regulation_kafka_gate_errors_total` (counter) counts Kafka actuator failures, its `op` label `pause` or `resume`. A sustained non-zero rate means the brake is off for the Kafka source, so alert on it.
 
-With the `health` feature each gate registers a `self_regulation:<source>` health component that's `Unhealthy` while the source is paused, so `/readyz` returns 503 with no intake. Dropping the gate removes it. The gate logs each edge once (`ObservingActuator` in `src/governor/gate.rs`):
+With the `health` feature each gate registers a `self_regulation:<source>` health component that's `Unhealthy` while the source is paused, so `/readyz` returns 503 with no intake. The gate logs each edge once (`ObservingActuator` in `src/governor/gate.rs`):
 
 ```console
 WARN  self-regulation: inbound PAUSED under pressure (memory/back-pressure brake)  source=kafka
 INFO  self-regulation: inbound RESUMED  source=kafka
 ```
 
-A hold that reaches `max_hold_secs` logs `hold reached max_hold` as a WARN at most once a minute, with the `pressure`, `resume_below`, `held_secs` and `signal`. Pause and resume pairs about `max_hold_secs` apart with that warning mean the level isn't falling to `resume_below`, so check the memory guard and consumer lag.
+A hold that reaches `max_hold_secs` logs `hold reached max_hold` as a WARN, at most once a minute with the `logger` feature, with the `pressure`, `resume_below`, `held_secs` and `signal`. Pause and resume pairs about `max_hold_secs` apart with that warning mean the level isn't falling to `resume_below`, so check the memory guard and consumer lag.
 
 ## Tune
 
@@ -140,7 +140,7 @@ self_regulation:
 ```
 
 - `enabled` is the one key most apps touch, and `false` builds nothing.
-- `profile` sizes the byte-budget envelope: start, ceiling, step and record cap. `throughput` starts big with a high ceiling, and `low_latency` starts small so blocks stay small. It mirrors the Kafka `SelfRegulationProfile` names, so one value reads the same on any transport.
+- `profile` sizes the byte-budget envelope: start, ceiling, step and record cap. `throughput` starts big with a high ceiling, and `low_latency` starts small so blocks stay small. It's separate from `kafka.sizing.profile`, though the names match.
 - `pause_above` and `resume_below` are the hysteresis band, and the gap stops the latch flapping. An inverted or non-finite band falls back to `0.80` and `0.65` with a warning.
 - `max_hold_secs` bounds one hold. `0` restores the unbounded latch, which holds until the level falls to `resume_below`.
 - `md_factor` is how hard to brake. `0.5` halves the budget a held block.

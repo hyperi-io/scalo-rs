@@ -45,7 +45,7 @@ Both halves of the pressure ratio come from the kernel. `UsageSource` is picked 
 | 5 | macOS task info | `pti_resident_size` | `task-info` |
 | 6 | reservations | - | `reservations` |
 
-Rung 1 reads `/sys/fs/cgroup/memory.current` and `inactive_file` from `memory.stat`, and rung 2 the same files under `/sys/fs/cgroup/memory/`. Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) don't trip the guard, whatever allocator the binary installed. Rung 3 covers a Linux host with no cgroup memory controller, and reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
+Rung 1 reads `/sys/fs/cgroup/memory.current` and `inactive_file` from `memory.stat`, and rung 2 the same files under `/sys/fs/cgroup/memory/`. Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) mostly don't count, whatever allocator the binary installed, though a failed read of `memory.stat` leaves the full charge in place. Rung 3 covers a Linux host with no cgroup memory controller, and reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
 
 Rung 6 is the last resort, where the OS exposes none of these. The guard then sees only bytes callers reserved by hand, and says so with a warning at init. A binary can add an allocator figure beside any rung with `set_heap_source` ([allocator.md](allocator.md)).
 
@@ -53,7 +53,7 @@ The reading is cached for 50 ms. The guard is sampled per payload on the receive
 
 ## The admission ledger
 
-Bytes admitted since the last reading and not yet released are added to it, so a burst inside one window is charged against the limit, not against a reading that came before it. A fresh sample restarts the ledger, marked before the file is read, so an admission racing the sample is counted twice rather than dropped.
+Bytes admitted since the last reading and not yet released are added to it, so a burst inside one window is charged against the limit, not against a reading that came before it. A fresh sample restarts the ledger, marked before the file is read. The reading is a cached estimate, and a reader can briefly see the old sample against an empty ledger.
 
 A release names no lease, so it discharges the oldest charges first. A lease taken before a sample and released after it spends bytes the fresh reading counts, never a charge made since. While an older lease is outstanding, a newer one's release is spent on it, so the ledger over-counts by at most what was outstanding at the sample, until that lease ends or the next sample. A release never discharges more than is outstanding, so a double release leaves no credit behind.
 
@@ -95,7 +95,7 @@ if guard.under_pressure() {
 - `add_bytes(n)` is two `fetch_add` and a threshold update.
 - `release(n)` is two `try_update`. The reservation counter floors at zero, and the ledger discharges oldest-first and never past what's outstanding.
 - `under_pressure()` is one cached usage read and a compare, with one file read or OS call per 50 ms.
-- `pressure_ratio()` is the same read and one division. Over 1.0 means a misconfigured limit.
+- `pressure_ratio()` is the same read and one division. Over 1.0 is a burst, retained memory or a limit set too low.
 
 ## What reads the guard
 

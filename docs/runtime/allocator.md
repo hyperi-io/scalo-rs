@@ -14,7 +14,7 @@ The original `jemallocator` crate stopped at 0.5.4. The TiKV project maintains i
 - `tikv-jemallocator` is the `#[global_allocator]` shim.
 - `tikv-jemalloc-ctl` asks jemalloc how much it holds. Turn on its `stats` feature, or there are no stats to read.
 
-Rust's default `System` allocator calls the platform's: `malloc` on Unix (glibc or musl on Linux) and `HeapAlloc` on Windows. So the real choice is which native allocator, and jemalloc's heap stats and profiling are ahead of mimalloc's and snmalloc's.
+Rust's default `System` allocator calls the platform's: `malloc` on Unix (glibc or musl on Linux) and `HeapAlloc` on Windows. The binary chooses its global allocator, and jemalloc is the one with the heap stats and profiling scalo's guidance assumes.
 
 ## Two layers of memory protection
 

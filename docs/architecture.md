@@ -51,10 +51,10 @@ Each part links to its page.
 
 | Part | Role |
 | --- | --- |
-| [ServiceRuntime](runtime/service-runtime.md) | built by `run_app`, holds everything below it |
+| [ServiceRuntime](runtime/service-runtime.md) | built by `run_app`, holds the shared services and workers |
 | [Core pillars](core-pillars/README.md) | config, logging, metrics, tracing, health, shutdown |
 | [Self-regulation](self-regulation.md) | memory guard, scaling pressure and the inbound gate |
-| [Worker pool, batch engine](pipeline/worker-pool.md) | parallel transform and SIMD JSON parse |
+| [Worker pool, batch engine](pipeline/worker-pool.md) | the pool (`worker-pool`), the engine (`worker-batch`) |
 | [Pipeline](pipeline/README.md) | tiered sink, sink stack, spool and DLQ |
 | [Transports](transport/README.md) | Kafka, gRPC, HTTP, file, pipe, memory, syslog, OTLP |
 | [Deployment contract](deployment/contract.md) | the image, ports, probes and scaling a service needs |
@@ -91,7 +91,7 @@ Two modules change how calls cross layer 3: `transport::filter` runs inside ever
 - 1 Core pillars: `config`, `logger`, `metrics`, `otel_tracing`, `health`, `shutdown`.
 - 2 Runtime: `env`, `runtime`, `memory`, `scaling`, `governor`, `concurrency`.
 - 2 Matching: `strmatch`, `parse`, `expression`.
-- 3 Transport: `transport`, `transport::filter`, `compression`, `output`.
+- 3 Transport: `transport`, `transport::filter`, `compression`, `output` (`output-file`).
 - 3 I/O: `http_server`, `http_client`, `secrets`, `directory_config`.
 - 4 Pipeline: `spool`, `tiered_sink`, `sink_stack`, `worker`, `dlq`.
 - 5 Scaffolding: `cli`, `top`, `deployment`, `version_check`.
@@ -120,6 +120,7 @@ Two modules change how calls cross layer 3: `transport::filter` runs inside ever
 
 ## Why it's built this way
 
+- `metrics` reads its section through `cascade::section`, which returns the defaults when `config` is off.
 - Config, logging and metrics are global singletons. Higher layers reach them through macros (`tracing::info!`, `metrics::counter!`) and getters (`config::get`), so no handle gets passed down the stack.
 - Default features are `config` and `logger` and nothing else, so a service that only wants config doesn't compile the transport tree.
 - A module depends on a layer above it only in the exceptions listed under [Module layers](#module-layers), and in test support. A module compiled without the one above can't name it, so the feature graph enforces most of this.

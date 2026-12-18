@@ -14,17 +14,13 @@ How a scalo Kafka consumer joins, keeps and loses its group: the rebalance proto
   `sticky.partitioning.linger.ms` ([kafka-path.md](kafka-path.md#librdkafka-property-names-differ-from-javas)), since librdkafka has no
   `partitioner.ignore.keys`.
 - KIP-392 (fetch from follower) -- `kafka.client_rack` (env
-  `<PREFIX>_CLIENT_RACK`) sets `client.rack`, so a consumer reads from an
-  in-zone replica instead of the leader. Unset by default. Wire it from the
+  `<PREFIX>_CLIENT_RACK`) sets `client.rack`, which advertises the consumer's rack. A broker set up with a rack-aware replica selector can then serve it from an in-zone follower. Unset by default. Wire it from the
   K8s `topology.kubernetes.io/zone` label or the EC2 availability zone.
 
 ## Consumer group protocol (KIP-848) -- opt-in
 
 `kafka.consumer_protocol` picks the rebalance protocol and defaults to
-`classic`. A KIP-848 member is refused with a fatal error by a group that still
-holds a classic member, and librdkafka reports no join for a KIP-848 member
-that holds no partitions, so the transport cannot tell a working KIP-848
-consumer from a stuck one. Set `consumer_protocol: consumer` to opt in: the
+`classic`. A group whose classic cooperative-sticky member has been through a rebalance refuses a KIP-848 member with a fatal error, as the e2e tests reproduce, and librdkafka reports no join for a KIP-848 member that holds no partitions. So the transport can't tell a working KIP-848 consumer from a stuck one. Set `consumer_protocol: consumer` to opt in: the
 group coordinator then computes the assignment and pushes it on the heartbeat,
 so adding or removing a member costs no stop-the-world rebalance.
 
@@ -74,11 +70,7 @@ that is only briefly gone, as a removed source's is.
 ## Static membership (KIP-345) -- opt-in
 
 `kafka.group_instance_id` (env `<PREFIX>_GROUP_INSTANCE_ID`) sets
-`group.instance.id`. Default `None` -- dynamic membership. Set it to a STABLE,
-UNIQUE-per-replica value (the K8s pod name from the downward API is the
-canonical choice) and a member that restarts rejoins with its PRIOR partitions
-WITHOUT a group-wide rebalance. That turns a rolling restart of a large
-consumer fleet from dozens of stop-the-world rebalances into zero.
+`group.instance.id`. Default `None` -- dynamic membership. Set it to a stable value, unique per replica, and a member that comes back under the same id within the session timeout rejoins with its prior partitions without a group-wide rebalance. A StatefulSet pod name keeps its id across a restart, and a Deployment pod's name changes on replacement, so its rejoin is a new member.
 
 The value MUST be unique per replica -- two replicas sharing one
 `group.instance.id` get fenced. An empty `<PREFIX>_GROUP_INSTANCE_ID` is treated as unset.
@@ -96,7 +88,7 @@ topic has partitions -- extra members sit idle. So adding pods past the
 partition count does nothing for throughput, and the lag keeps growing while
 half the pods do nothing.
 
-scalo DETECTS this and tells you. It does NOT fix it by mutating topology.
+scalo detects this when the app runs `spawn_partition_limited_tick`, and changes no topology. One check reads `members >= partitions && lag > 0` on a single observation, using this consumer's assigned lag, so it's a hint, not proof the extra members are idle.
 `KafkaTransport::check_partition_limited` (governor feature,
 `src/transport/kafka/mod.rs`) reads:
 

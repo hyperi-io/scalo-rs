@@ -59,7 +59,7 @@ An armed gRPC receive server answers a push only once its records are released, 
 - The held-byte ceiling rejects a push with `ResourceExhausted` and a retry pushback once held responses carry `max_held_bytes` of payload. One push is always admitted while nothing is held.
 - An `AckHeldSource` reports held bytes, as a fraction of that ceiling, into the same `UnifiedPressure` latch as memory, as a HARD source. Near the ceiling the latch holds: Kafka partitions pause and pushes are refused `Unavailable`.
 
-Held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends.md](transport/backends.md#held-responses).
+With the gRPC builder's `memory_guard` option set, held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends.md](transport/backends.md#held-responses).
 
 ---
 
@@ -169,7 +169,7 @@ librdkafka learns a partition's log end only from a fetch reply and fetches noth
 
 It does the same, gate or no gate, while the local queue is full. librdkafka stops fetching a partition holding `queued.min.messages`, or once the consumer's queue holds `queued.max.messages.kbytes`, until the app reads it down.
 
-`total_consumer_lag`, `total_position_lag` and the `rdkafka_topic_partition_consumer_lag` gauge keep rising with what producers write, on every partition the consumer holds. The gauge covers the lowest 256 partitions per client, by topic name then partition number. A partition with nothing committed counts from where the consumer reads, so a group that has never committed shows its backlog from its first assignment.
+`total_consumer_lag`, `total_position_lag` and the `rdkafka_topic_partition_consumer_lag` gauge keep rising with what producers write, on every partition the consumer holds, as long as the app keeps polling and the offset queries succeed. `statistics.interval.ms: 0` turns this refresh off. The gauge covers the lowest 256 partitions per client, by topic name then partition number. A partition with nothing committed counts from where the consumer reads, so a group that has never committed shows its backlog from its first assignment.
 
 The two levers compose:
 
