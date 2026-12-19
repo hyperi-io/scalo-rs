@@ -58,27 +58,9 @@ pub const ALLOWED_FUNCTIONS: &[&str] = &[
     "getSeconds",
 ];
 
-/// Restricted function categories -- blocked by default, opt-in via config.
-///
-/// Each category has a reason for restriction and a config flag to unlock.
-pub const RESTRICTED_REGEX: &[&str] = &["matches"];
-/// cel expands `existsOne` as the `exists_one` macro, so both spellings are listed.
-pub const RESTRICTED_ITERATION: &[&str] =
-    &["map", "filter", "exists", "all", "exists_one", "existsOne"];
-pub const RESTRICTED_TIME: &[&str] = &["timestamp", "duration"];
-
-/// All restricted functions (union of all categories).
-pub const DISALLOWED_FUNCTIONS: &[&str] = &[
-    "matches",
-    "map",
-    "filter",
-    "exists",
-    "all",
-    "exists_one",
-    "existsOne",
-    "timestamp",
-    "duration",
-];
+pub use crate::cel_restricted::{
+    DISALLOWED_FUNCTIONS, RESTRICTED_ITERATION, RESTRICTED_REGEX, RESTRICTED_TIME,
+};
 
 /// Configuration for the expression profile.
 ///

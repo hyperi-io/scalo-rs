@@ -333,6 +333,9 @@ pub mod dlq;
 #[cfg_attr(docsrs, doc(cfg(feature = "output-file")))]
 pub mod output;
 
+#[cfg(any(feature = "expression", feature = "transport"))]
+mod cel_restricted;
+
 #[cfg(feature = "expression")]
 #[cfg_attr(docsrs, doc(cfg(feature = "expression")))]
 pub mod expression;
