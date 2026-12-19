@@ -79,9 +79,11 @@
 
 pub mod config;
 mod proxy;
+mod secure_url;
 pub mod signer;
 
 pub use config::HttpClientConfig;
+pub use secure_url::{InsecureEndpoint, require_secure_url};
 pub use signer::{RequestSigner, SignError, Unsigned};
 
 use std::time::Duration;

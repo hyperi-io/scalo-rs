@@ -901,21 +901,11 @@ fn exchange_deadline(http: &HttpClient) -> Duration {
 }
 
 /// A token endpoint carries the client secret in the form it is posted, so a
-/// plaintext hop hands that secret to anyone on the path. Loopback is allowed
-/// so a test fixture needs no certificate.
+/// plaintext hop hands that secret to anyone on the path.
 fn require_secure_endpoint(url: &str) -> Result<(), AuthError> {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return Err(AuthError::Endpoint {
-            url: endpoint_name(url),
-            reason: "not a URL".to_owned(),
-        });
-    };
-    if parsed.scheme() == "https" || parsed.host_str().is_some_and(crate::loopback::is_loopback) {
-        return Ok(());
-    }
-    Err(AuthError::Endpoint {
+    crate::http_client::require_secure_url(url, false).map_err(|refusal| AuthError::Endpoint {
         url: endpoint_name(url),
-        reason: "must be https, or a loopback address".to_owned(),
+        reason: refusal.to_string(),
     })
 }
 
