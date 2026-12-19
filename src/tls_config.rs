@@ -833,6 +833,39 @@ mod tests {
         }
     }
 
+    /// A client and a listener read a built-in exception by its name, and a
+    /// name that is not one, in another case or in a list fails the load.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_tls_section_reads_a_built_in_exception_by_name() {
+        let public_rest = TlsException::built_in("public-rest").unwrap();
+        let client: ClientTlsConfig =
+            serde_json::from_str(r#"{"exception": "public-rest"}"#).unwrap();
+        assert_eq!(client.exception.as_ref(), Some(&public_rest));
+        let server: ServerTlsConfig =
+            serde_json::from_str(r#"{"exception": "public-rest"}"#).unwrap();
+        assert_eq!(server.exception.as_ref(), Some(&public_rest));
+        // (case, the exception key's value, what the refusal holds)
+        let refused = [
+            (
+                "a misspelt name",
+                r#""public-rests""#,
+                "is not a built-in one",
+            ),
+            ("another case", r#""Public-Rest""#, "is not a built-in one"),
+            ("a profile name", r#""cnsa2""#, "is not a built-in one"),
+            ("a list", r#"["public-rest"]"#, "invalid type: sequence"),
+        ];
+        for (case, value, want) in refused {
+            let text = format!(r#"{{"exception": {value}}}"#);
+            let client = serde_json::from_str::<ClientTlsConfig>(&text).unwrap_err();
+            let server = serde_json::from_str::<ServerTlsConfig>(&text).unwrap_err();
+            for error in [client.to_string(), server.to_string()] {
+                assert!(error.contains(want), "{case}: {error}");
+            }
+        }
+    }
+
     /// A CA list reads from one path or a list, and is empty when absent.
     #[test]
     fn a_ca_list_reads_from_one_path_or_a_list() {

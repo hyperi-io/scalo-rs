@@ -18,7 +18,7 @@ Per key, what it takes and an example:
 | `groups` | key-exchange groups | `x25519`, `secp256r1` |
 | `signatures` | signature schemes, or the preset `public_pki` | `public_pki`, `rsa_pss_rsae_sha256` |
 
-A `name` takes letters, digits, `.`, `_` and `-` and is never `none` or a profile name, in any case.
+A `name` takes letters, digits, `.`, `_` and `-` and is never `none`, a profile name or a built-in exception's name, in any case.
 
 A name on an axis matches the IANA name, the rustls name or the code point (`0x1301`), with case ignored and `-` matching `_`. The accepted names are the ones the build's rustls provider has and the SecP384r1MLKEM1024 hybrid. Each axis takes one name, a comma-separated list or a YAML list.
 
@@ -32,6 +32,12 @@ A name on an axis matches the IANA name, the rustls name or the code point (`0x1
 An added ECDSA scheme verifies on the curve it names or a larger one: `ecdsa_secp256r1_sha256` on P-256, P-384 and P-521 keys, `ecdsa_secp521r1_sha512` on P-521 only. An RSA scheme verifies on any RSA key.
 
 There is no group preset. A peer with only X25519 or P-256 is named by its group.
+
+## Built-in exceptions
+
+`public-rest` is an exception written as its name alone: `exception: public-rest`, with no `name` or `reason`. It adds `signatures: public_pki` and `groups: x25519` to `cnsa2`, for a client calling a public REST API whose server takes X25519 on a public CA chain. It widens `cnsa2`, so give it to the connections that call such an API and no others. Its handshakes are labelled `public-rest`, and an exception spelt out can't take that name unless its name, reason and axes match the built-in's.
+
+The load fails for a name that isn't built in, for a built-in's name in another case or in a list, on `cnsa2-strict`, and on a profile that has an item it adds. `public-web` has `x25519`, so `public-rest` there fails naming it. `<app> tls names` prints what each built-in adds.
 
 ## Published configurations
 
@@ -48,6 +54,7 @@ There is no group preset. A peer with only X25519 or P-256 is named by its group
 The load fails, naming the value, for:
 
 - an unknown name, or a name already in the profile
+- a built-in exception's name that isn't an exact match, or an exception spelt out under one
 - an unknown `extends` entry, or one that adds nothing
 - an exception that widens nothing
 - a missing name or reason
@@ -71,6 +78,16 @@ transport:
         signatures: public_pki
 ```
 
+A built-in is its name alone:
+
+```yaml
+transport:
+  http:
+    endpoint: https://api.example/v1
+    tls:
+      exception: public-rest
+```
+
 From the environment, with the app's prefix:
 
 ```bash
@@ -79,6 +96,8 @@ APP__TRANSPORT__HTTP__TLS__EXCEPTION__REASON="legacy firewall, TLS 1.2 only"
 APP__TRANSPORT__HTTP__TLS__EXCEPTION__VERSIONS=tls12
 APP__TRANSPORT__HTTP__TLS__EXCEPTION__GROUPS="[x25519, secp256r1]"
 ```
+
+A built-in is one variable, and a file's `exception` map is replaced by it: `APP__TRANSPORT__HTTP__TLS__EXCEPTION=public-rest`.
 
 In code, through the same builder the config reads:
 
@@ -89,6 +108,8 @@ let exception = TlsException::new("billing-public-ca", "the billing API has a pu
     .signatures(["public_pki"]);
 let tls = ClientTls::pinned("/etc/tls/ca.pem").with_exception(exception);
 ```
+
+A built-in comes from `TlsException::built_in("public-rest")?`.
 
 ## Logging and counts
 

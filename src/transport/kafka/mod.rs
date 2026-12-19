@@ -5398,6 +5398,7 @@ mod tests {
                 .signatures(["public_pki"])
         };
         let x25519 = || TlsException::new("x25519", "the broker's groups").groups(["x25519"]);
+        let public_rest = || TlsException::built_in("public-rest").unwrap();
 
         let tls12 = || TlsException::new("old", "TLS 1.2 only").versions(["tls12"]);
         let public = Ok(Some((CURVES, PUBLIC_PKI)));
@@ -5421,6 +5422,15 @@ mod tests {
                 with("ssl", Some(public_ca())),
                 &[],
                 [public, public, public],
+            ),
+            (
+                "public-rest",
+                with("ssl", Some(public_rest())),
+                &[],
+                [Ok(Some((
+                    "MLKEM1024:SecP384r1MLKEM1024:secp384r1:x25519",
+                    PUBLIC_PKI,
+                ))); 3],
             ),
             (
                 "x25519 on sasl_ssl",

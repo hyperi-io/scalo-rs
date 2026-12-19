@@ -38,6 +38,9 @@
 //!     signatures: public_pki
 //! ```
 //!
+//! `exception: public-rest` is the built-in for a public REST API: the
+//! `public_pki` signatures and the `x25519` group, added to `cnsa2`.
+//!
 //! Retired profile names fail at config load. FIPS 140-3 is a build mode,
 //! not a profile: `fips` fails at config load on a build without it, and no
 //! scalo build has it yet. `docs/tls-profiles.md` has the lists and
@@ -406,11 +409,50 @@ const NAME_MAX: usize = 63;
 /// The exception label on a connection with none, so no exception takes it.
 pub(crate) const NO_EXCEPTION: &str = "none";
 
-/// The names no exception takes in any case: [`NO_EXCEPTION`] and every
+/// An exception built into scalo, written `exception: <name>` in config. Its
+/// definition is `exception.named` in `tests/fixtures/crypto_profiles_parity.json`,
+/// which a test holds this table to.
+struct BuiltIn {
+    name: &'static str,
+    reason: &'static str,
+    versions: &'static [&'static str],
+    ciphers: &'static [&'static str],
+    groups: &'static [&'static str],
+    signatures: &'static [&'static str],
+}
+
+impl BuiltIn {
+    fn exception(&self) -> TlsException {
+        TlsException::new(self.name, self.reason)
+            .versions(self.versions.iter().copied())
+            .ciphers(self.ciphers.iter().copied())
+            .groups(self.groups.iter().copied())
+            .signatures(self.signatures.iter().copied())
+    }
+}
+
+const BUILT_IN: [BuiltIn; 1] = [BuiltIn {
+    name: "public-rest",
+    reason: "a public REST API's CA chain and its x25519 key exchange are outside cnsa2, so \
+             this widens cnsa2 with the public_pki signatures and the x25519 group",
+    versions: &[],
+    ciphers: &[],
+    groups: &["x25519"],
+    signatures: &["public_pki"],
+}];
+
+/// Every built-in exception.
+pub(crate) fn built_in_exceptions() -> impl Iterator<Item = TlsException> {
+    BUILT_IN.iter().map(BuiltIn::exception)
+}
+
+/// The names no exception takes in any case: [`NO_EXCEPTION`], every
 /// profile's, because a client-only profile labels its handshakes with its
-/// own name.
+/// own name, and every built-in exception's.
 pub(crate) fn reserved_exception_names() -> impl Iterator<Item = &'static str> {
-    std::iter::once(NO_EXCEPTION).chain(CryptoProfile::ALL.map(CryptoProfile::as_str))
+    std::iter::once(NO_EXCEPTION)
+        .chain(CryptoProfile::ALL.map(CryptoProfile::as_str))
+        .chain(BUILT_IN.iter().map(|built_in| built_in.name))
 }
 
 /// A named, reasoned widening of the profile for one connection.
@@ -435,8 +477,11 @@ pub(crate) fn reserved_exception_names() -> impl Iterator<Item = &'static str> {
 /// assert!(exception.validate().is_ok());
 /// assert_eq!(exception.names(ExceptionAxis::Signatures), ["public_pki"]);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawException", into = "RawException")]
+///
+/// A built-in exception is written by its name alone, `exception: public-rest`,
+/// or in code with [`TlsException::built_in`]. `public-rest` adds the
+/// `public_pki` signatures and the `x25519` group, for a public REST API.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsException {
     name: String,
     reason: String,
@@ -461,6 +506,29 @@ impl TlsException {
             groups: Vec::new(),
             signatures: Vec::new(),
         }
+    }
+
+    /// The built-in exception `name`, matched exactly: `public-rest`.
+    ///
+    /// # Errors
+    ///
+    /// `name` is not a built-in exception's.
+    pub fn built_in(name: &str) -> Result<Self, ExceptionError> {
+        BUILT_IN
+            .iter()
+            .find(|built_in| built_in.name == name)
+            .map(BuiltIn::exception)
+            .ok_or_else(|| {
+                let names: Vec<String> = BUILT_IN
+                    .iter()
+                    .map(|built_in| format!("`{}`", built_in.name))
+                    .collect();
+                ExceptionError(format!(
+                    "TLS exception `{name}` is not a built-in one: name {}, or spell the \
+                     exception with a `name`, a `reason` and the axes it widens",
+                    names.join(" or ")
+                ))
+            })
     }
 
     /// Add the published configurations `names`, such as
@@ -535,7 +603,8 @@ impl TlsException {
     /// # Errors
     ///
     /// The name is empty, longer than 63 characters, holds anything but
-    /// letters, digits, `.`, `_` and `-`, or is `none` in any case, the
+    /// letters, digits, `.`, `_` and `-`, or is `none` in any case, a profile's
+    /// or a built-in exception's other than the built-in itself, the
     /// reason is blank, or neither `extends` nor any axis names anything.
     pub fn validate(&self) -> Result<(), ExceptionError> {
         let name = &self.name;
@@ -555,10 +624,13 @@ impl TlsException {
                  and `-`"
             )));
         }
-        if reserved_exception_names().any(|reserved| name.eq_ignore_ascii_case(reserved)) {
+        if reserved_exception_names().any(|reserved| name.eq_ignore_ascii_case(reserved))
+            && !built_in_exceptions().any(|built_in| built_in == *self)
+        {
             return Err(ExceptionError(format!(
                 "TLS exception name `{name}` is reserved: `{NO_EXCEPTION}` and the profile names \
-                 label the handshakes of a connection with no exception"
+                 label the handshakes of a connection with no exception, and a built-in \
+                 exception's name labels its own"
             )));
         }
         if self.reason.trim().is_empty() {
@@ -645,6 +717,51 @@ impl From<TlsException> for RawException {
     }
 }
 
+/// A built-in exception writes as its name, and any other as its keys.
+impl Serialize for TlsException {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match BUILT_IN
+            .iter()
+            .find(|built_in| built_in.exception() == *self)
+        {
+            Some(built_in) => serializer.serialize_str(built_in.name),
+            None => RawException::from(self.clone()).serialize(serializer),
+        }
+    }
+}
+
+/// Reads a built-in exception's name, or an exception's keys.
+impl<'de> Deserialize<'de> for TlsException {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Reader;
+
+        impl<'de> serde::de::Visitor<'de> for Reader {
+            type Value = TlsException;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(
+                    "a built-in exception's name, or a map with a `name`, a `reason` and axes",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<TlsException, E> {
+                TlsException::built_in(name).map_err(E::custom)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<TlsException, A::Error> {
+                let raw =
+                    RawException::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                TlsException::try_from(raw).map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(Reader)
+    }
+}
+
 #[cfg(feature = "config-schema")]
 impl schemars::JsonSchema for TlsException {
     fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -652,7 +769,15 @@ impl schemars::JsonSchema for TlsException {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        RawException::json_schema(generator)
+        let spelt = RawException::json_schema(generator);
+        let built_in: Vec<&str> = BUILT_IN.iter().map(|built_in| built_in.name).collect();
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "string", "enum": built_in },
+                spelt
+            ],
+            "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens."
+        })
     }
 }
 
@@ -893,6 +1018,8 @@ mod tests {
     /// An exception reads from a list or a comma-separated string, through
     /// the builder, and one with no name, a bad or reserved name, no reason or no axis
     /// fails at load, naming what is wrong.
+    // One row per accepted and refused config, so the table is the length.
+    #[allow(clippy::too_many_lines)]
     #[cfg(feature = "serde_json")]
     #[test]
     fn an_exception_reads_through_the_builder_and_fails_when_incomplete() {
@@ -906,6 +1033,7 @@ mod tests {
             .signatures(["public_pki"]);
         let extended =
             TlsException::new("s3", "r").extends(["mozilla-intermediate", "iana-recommended"]);
+        let public_rest = TlsException::built_in("public-rest").unwrap();
         // (case, config, the exception or the error it holds)
         let cases: Vec<(&str, serde_json::Value, Result<&TlsException, &str>)> = vec![
             (
@@ -962,6 +1090,69 @@ mod tests {
                 Err("is reserved"),
             ),
             (
+                "a built-in exception by name",
+                serde_json::json!("public-rest"),
+                Ok(&public_rest),
+            ),
+            (
+                "a built-in exception's keys, as it writes them",
+                serde_json::json!({
+                    "name": "public-rest", "reason": BUILT_IN[0].reason,
+                    "groups": "x25519", "signatures": "public_pki"
+                }),
+                Ok(&public_rest),
+            ),
+            (
+                "a built-in exception's name with other axes",
+                serde_json::json!({
+                    "name": "public-rest", "reason": BUILT_IN[0].reason, "groups": "secp256r1"
+                }),
+                Err("TLS exception name `public-rest` is reserved"),
+            ),
+            (
+                "a built-in exception's name with another reason",
+                serde_json::json!({
+                    "name": "public-rest", "reason": "mine",
+                    "groups": "x25519", "signatures": "public_pki"
+                }),
+                Err("TLS exception name `public-rest` is reserved"),
+            ),
+            (
+                "a built-in exception's name in capitals",
+                serde_json::json!({"name": "Public-Rest", "reason": "r", "groups": "x25519"}),
+                Err("TLS exception name `Public-Rest` is reserved"),
+            ),
+            (
+                "an unknown built-in name",
+                serde_json::json!("public-rests"),
+                Err("TLS exception `public-rests` is not a built-in one: name `public-rest`"),
+            ),
+            (
+                "a built-in name in capitals",
+                serde_json::json!("Public-Rest"),
+                Err("TLS exception `Public-Rest` is not a built-in one"),
+            ),
+            (
+                "a built-in name with an underscore",
+                serde_json::json!("public_rest"),
+                Err("TLS exception `public_rest` is not a built-in one"),
+            ),
+            (
+                "a profile name for an exception",
+                serde_json::json!("cnsa2"),
+                Err("TLS exception `cnsa2` is not a built-in one"),
+            ),
+            (
+                "an empty name",
+                serde_json::json!(""),
+                Err("TLS exception `` is not a built-in one"),
+            ),
+            (
+                "a list",
+                serde_json::json!(["public-rest"]),
+                Err("invalid type: sequence"),
+            ),
+            (
                 "no reason",
                 serde_json::json!({"name": "s3", "groups": "x25519"}),
                 Err("TLS exception `s3`: `reason` is required"),
@@ -1013,7 +1204,7 @@ mod tests {
                 (got, want) => panic!("{case}: wanted {want:?}, got {got:?}"),
             }
         }
-        for exception in [&built, &extended] {
+        for exception in [&built, &extended, &public_rest] {
             let written = serde_json::to_value(exception).unwrap();
             assert_eq!(
                 &read(written).unwrap(),
@@ -1027,6 +1218,14 @@ mod tests {
         );
         assert_eq!(built.name(), "s3");
         assert_eq!(built.reason(), "RSA-2048 chain");
+        assert_eq!(
+            serde_json::to_value(&public_rest).unwrap(),
+            "public-rest",
+            "a built-in exception writes as its name"
+        );
+        assert_eq!(public_rest.name(), "public-rest");
+        assert!(public_rest.reason().contains("widens cnsa2"));
+        assert!(public_rest.validate().is_ok());
     }
 
     /// Each exception key reaches the exception from YAML and from env, where
@@ -1086,5 +1285,23 @@ mod tests {
         });
         let from_env = temp_env::with_vars(env, || load("TLSEXCENV", empty.path()));
         assert_eq!(from_env, want, "env");
+
+        let public_rest = TlsException::built_in("public-rest").unwrap();
+        let named = tempfile::tempdir().unwrap();
+        std::fs::write(
+            named.path().join("settings.yaml"),
+            "edge:\n  tls:\n    exception: public-rest\n",
+        )
+        .unwrap();
+        assert_eq!(
+            load("TLSEXCNAMEYAML", named.path()),
+            public_rest,
+            "a built-in name in yaml"
+        );
+        let from_env = temp_env::with_vars(
+            [("TLSEXCNAMEENV__EDGE__TLS__EXCEPTION", Some("public-rest"))],
+            || load("TLSEXCNAMEENV", empty.path()),
+        );
+        assert_eq!(from_env, public_rest, "a built-in name in env");
     }
 }

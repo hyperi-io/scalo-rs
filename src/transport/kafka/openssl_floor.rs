@@ -863,6 +863,24 @@ mod tests {
             exception["name_reserved_any_case"],
             json!(crate::crypto::reserved_exception_names().collect::<Vec<_>>())
         );
+        let named: Vec<Value> = crate::crypto::built_in_exceptions()
+            .map(|built_in| {
+                let axes: serde_json::Map<String, Value> = ExceptionAxis::ALL
+                    .into_iter()
+                    .map(|axis| (axis.as_str().to_string(), json!(built_in.names(axis))))
+                    .collect();
+                json!({
+                    "name": built_in.name(),
+                    "reason": built_in.reason(),
+                    "axes": axes,
+                })
+            })
+            .collect();
+        assert_eq!(
+            exception["named"],
+            json!(named),
+            "the fixture's built-in exceptions differ from the code's"
+        );
     }
 
     /// The file sets the floor, the TLS 1.3 suites, the groups and the
@@ -1511,10 +1529,16 @@ mod tests {
             ),
         )
         .unwrap();
+        let public_rest = KafkaLists::resolve(
+            CryptoProfile::Cnsa2,
+            Some(&TlsException::built_in("public-rest").unwrap()),
+        )
+        .unwrap();
         let profile = CryptoProfile::Cnsa2.openssl_lists();
         // (case, the lists, what the refusal names or None when OpenSSL takes them)
         let cases = [
             ("widened by public_pki and x25519", widened, None),
+            ("widened by public-rest", public_rest, None),
             (
                 "a group",
                 KafkaLists::given(TLS12, "secp384r1:nosuchgroup", profile.sigalgs),

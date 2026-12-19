@@ -346,6 +346,10 @@ mod tests {
             Result<(&'static str, String, &'static str, Option<&'static str>), &'static str>;
         const CURVES: &str = "MLKEM1024:SecP384r1MLKEM1024:secp384r1";
         const SIGALGS: &str = "ecdsa_secp384r1_sha384:mldsa87";
+        const PUBLIC_PKI: &str = "ecdsa_secp384r1_sha384:mldsa87:ecdsa_secp256r1_sha256:\
+                                  ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:\
+                                  rsa_pss_rsae_sha384:rsa_pss_rsae_sha256:rsa_pkcs1_sha512:\
+                                  rsa_pkcs1_sha384:rsa_pkcs1_sha256";
         let base = || TlsException::new("edge", "a reason");
         let lists = |profile, exception: Option<TlsException>| {
             let public = librdkafka_tls_settings(profile, exception.as_ref());
@@ -385,6 +389,12 @@ mod tests {
                     SIGALGS,
                     None,
                 )),
+            ),
+            (
+                "public-rest",
+                cnsa2,
+                Some(TlsException::built_in("public-rest").unwrap()),
+                Ok((TLS12_BOUND, format!("{CURVES}:x25519"), PUBLIC_PKI, None)),
             ),
             (
                 "tls12",
