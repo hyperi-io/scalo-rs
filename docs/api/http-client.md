@@ -108,7 +108,9 @@ attempt could get past it.
 
 ---
 
-## Config shape
+<a name="config-shape"></a>
+
+## Config
 
 ```yaml
 http_client:
@@ -146,34 +148,42 @@ such a client, and a client that only downloads keeps the default.
 
 ## API surface
 
+Every request method but `.client()` keeps the retry loop and the request metrics.
+
 | Item | Purpose |
-| ------ | --------- |
+| --- | --- |
 | `HttpClient::new(config)` | Build from explicit config |
-| `HttpClient::with_redirect_policy(config, policy)` | Build from explicit config with a `reqwest::redirect::Policy` of the caller's choosing |
+| `HttpClient::with_redirect_policy(config, policy)` | Build from explicit config and a redirect policy |
 | `HttpClient::from_cascade()` | Build from the `http_client` config section |
 | `.get(url)` | GET request |
-| `.get_with(url, f)` | GET with the builder decorated by `f` (headers, query) -- keeps retry and metrics, unlike `.client()` |
-| `.get_signed(url, signer)` | GET with `signer` putting the credential on each attempt |
-| `.send_signed(method, url, body, f, signer)` | Any method, raw body, decorated by `f`, signed per attempt, retries following the method |
+| `.get_with(url, f)` | GET with the builder decorated by `f` |
+| `.get_signed(url, signer)` | GET, signed on each attempt |
+| `.send_signed(method, url, body, f, signer)` | Any method, raw body, signed per attempt |
 | `.post_json(url, &body)` | POST with JSON body and content-type |
 | `.put_json(url, &body)` | PUT with JSON body |
 | `.delete(url)` | DELETE request |
-| `.client() -> &reqwest::Client` | The underlying client, for requests the helpers don't cover -- no retry, no metrics |
+| `.client() -> &reqwest::Client` | The underlying `reqwest::Client` |
 | `.config() -> &HttpClientConfig` | Read back the effective config |
+
+`with_redirect_policy` takes any `reqwest::redirect::Policy`. `.get_with` decorates the builder with `f` (headers, query) and keeps retry and metrics, unlike `.client()`. `.get_signed` has `signer` put the credential on each attempt. `.send_signed` takes any method and a raw body, decorates it with `f` and signs per attempt. Its retries follow the method. `.client()` serves requests the helpers don't cover, with no retry and no metrics.
 
 ---
 
 ## When to use which
 
+`HttpClient` covers every row except a webhook receiver and gRPC.
+
 | Need | Use |
-| ------ | ----- |
+| --- | --- |
 | Outbound HTTP from a service | `HttpClient` -- always |
-| A credential on the request | `.get_signed` / `.send_signed` with a placement from [auth.md](auth.md) |
-| A signature over the body or query | A `RequestSigner`, whose hook runs after the request is built |
-| Streaming download | `.get(...)` then `response.chunk()` in a loop -- the body streams, the retry still applies to the request |
-| A whole body from a peer you don't trust | `.get(...)` then `scalo::response_body::read_capped(response, limit)`, which refuses a body that declares or reads past `limit` bytes |
-| Webhook receiver | Different concern -- that's [HTTP-SERVER](http-server.md) |
-| gRPC | Different concern -- see [../transport/backends.md](../transport/backends.md) |
+| A credential on the request | `.get_signed` / `.send_signed` |
+| A signature over the body or query | A `RequestSigner` |
+| Streaming download | `.get(...)`, then `response.chunk()` in a loop |
+| A whole body from a peer you don't trust | `.get(...)`, then `read_capped(response, limit)` |
+| Webhook receiver | Different concern: [HTTP-SERVER](http-server.md) |
+| gRPC | Different concern: [backends](../transport/backends.md) |
+
+The credential's placement comes from [auth.md](auth.md). A `RequestSigner`'s hook runs after the request is built. A streaming download's body streams. The retry still applies to the request. `scalo::response_body::read_capped` refuses a body that declares or reads past `limit` bytes.
 
 ---
 

@@ -14,7 +14,7 @@ scalo has one default TLS profile, `cnsa2`. Every TLS client and server it build
 
 `cnsa2` is CNSA 2.0 post-quantum key exchange with a classical fallback, and it accepts P-384 certificates. Never describe a `cnsa2` connection as CNSA 2.0 compliant. Only `cnsa2-strict` is the CNSA 2.0 TLS profile, for hops where both ends hold ML-DSA-87 certificates.
 
-AWS Secrets Manager keeps the AWS SDK's TLS. Vault runs on the profile like every other scalo client ([api/secrets.md](api/secrets.md)). The connection keys (trust, CA files, client certificate, pins) are in [api/tls.md](api/tls.md). Which peers connect is in [tls-profiles-peers.md](tls-profiles-peers.md) and what each profile costs is in [tls-profiles-cost.md](tls-profiles-cost.md).
+AWS Secrets Manager keeps the AWS SDK's TLS. An `https://` Vault address with `skip_verify` off runs on the profile like every other scalo client. An `http://` address or `skip_verify` keeps vaultrs's own client ([api/secrets-backends.md](api/secrets-backends.md#openbao-tls)). The connection keys (trust, CA files, client certificate, pins) are in [api/tls.md](api/tls.md). Which peers connect is in [tls-profiles-peers.md](tls-profiles-peers.md) and what each profile costs is in [tls-profiles-cost.md](tls-profiles-cost.md).
 
 ## The profiles
 

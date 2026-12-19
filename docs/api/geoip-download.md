@@ -58,14 +58,16 @@ if let Some(city) = paths.city {
 
 ## Providers
 
+`-` means none. `custom` downloads nothing. Its Auth and Format are `-`.
+
 | Provider (`provider:`) | Auth | City | ASN | Format |
 | --- | --- | --- | --- | --- |
-| `db_ip_lite` (default) | none | yes | yes | gzip |
+| `db_ip_lite` (default) | - | yes | yes | gzip |
 | `max_mind_geo_lite2` | account id + licence key | yes | yes | tar.gz |
-| `ip_locate` | none | no | yes | raw |
+| `ip_locate` | - | no | yes | raw |
 | `ip_info_lite` | token | yes | no | raw |
-| `sapics` | none | no | yes | raw |
-| `custom` | n/a | explicit path | explicit path | n/a |
+| `sapics` | - | no | yes | raw |
+| `custom` | - | explicit path | explicit path | - |
 
 `ip_locate` is IPLocate.io's IP to ASN database, under CC BY-SA 4.0. `sapics` is DB-IP Lite ASN as sapics/ip-location-db republishes it, under CC BY 4.0.
 
@@ -76,7 +78,9 @@ databases themselves.
 
 ---
 
-## Config shape
+<a name="config-shape"></a>
+
+## Config
 
 ```yaml
 geoip:
@@ -105,6 +109,8 @@ call unconditionally and let config decide.
 
 ## API surface
 
+`ensure_databases` is the entry point. The other rows are the types it takes and returns.
+
 | Item | Purpose |
 | --- | --- |
 | `ensure_databases(&GeoIpConfig) -> Result<DatabasePaths, GeoIpDownloadError>` | Resolve and, if needed, download |
@@ -123,8 +129,7 @@ call unconditionally and let config decide.
 - `SensitiveString` for the credentials.
 - The config cascade for `from_cascade()`.
 
-The only additions are `flate2` and `tar`, the two archive formats the
-providers publish in.
+It adds `flate2` and `tar` for the two archive formats the providers publish in, `jiff` for the month in a DB-IP file name and reqwest's `query` feature.
 
 Bodies stream to a sibling temp file rather than into memory -- a city
 MMDB runs to hundreds of megabytes and a memory-capped pod cannot hold
@@ -136,36 +141,7 @@ same-directory rename, so a reader never sees a half-written database.
 
 ## Migrating from a local copy
 
-An app that carried its own `geoip_download` maps across like this:
-
-| App-side | scalo |
-| --- | --- |
-| `GeoIpConfig.enabled` | same field, now honoured by `ensure_databases`, and defaults to `true` |
-| `GeoIpConfig.cache_capacity` | **stays in the app** -- a lookup-cache size, not a provisioning input |
-| `city_db_path` / `asn_db_path`: `Option<String>` | `Option<PathBuf>` (same YAML) |
-| `auto_download.data_dir`: `String` | `PathBuf` (same YAML) |
-| `auto_download.maxmind_account_id` / `_license_key`: `Option<String>` | `Option<SensitiveString>`, and `.as_deref()` becomes `.map(SensitiveString::expose)` |
-| `auto_download.ipinfo_token` | unchanged (`Option<SensitiveString>`) |
-| default `data_dir` | `/var/lib/geoip` -- set it explicitly if the old value matters |
-| `GeoIpDownloadError::Http(reqwest::Error)` | `Http(scalo::http_client::HttpError)`, plus `UnexpectedStatus` |
-| `GeoIpDownloadError::NoDatabases(String)` | `NoDatabases { provider, kind }` |
-| tar member missing, as `Io(NotFound)` | `ArchiveMemberMissing { member }` |
-
-An app keeping its own `enabled` and `cache_capacity` nests the scalo
-type:
-
-```rust
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GeoIpConfig {
-    pub cache_capacity: usize,
-    #[serde(flatten)]
-    pub databases: scalo::geoip_download::GeoIpConfig,
-}
-```
-
-The YAML is unchanged, and call sites become
-`ensure_databases(&config.geoip.databases)`.
+The mapping from an app's own `geoip_download` module to scalo's is in [geoip-download-migrating.md](geoip-download-migrating.md).
 
 ---
 

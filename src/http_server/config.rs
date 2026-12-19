@@ -25,10 +25,8 @@ pub struct HttpServerConfig {
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
 
-    /// Keep-alive timeout in ms. Default 75 s.
-    ///
-    /// **Not wired.** axum 0.8 `serve()` doesn't surface keep-alive;
-    /// needs hyper builder. Follow-up.
+    /// Keep-alive timeout in ms (default 75 s), parsed but not read because
+    /// axum 0.8's `serve()` exposes no keep-alive setting.
     #[serde(default = "default_keep_alive_timeout_ms")]
     pub keep_alive_timeout_ms: u64,
 

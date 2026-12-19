@@ -79,7 +79,7 @@ let resp = http
 
 Share one `Arc<Cached<_>>` across every call site that wants the same
 credential. A hit is an atomic load and a pointer clone: no lock, no
-allocation, and it never parks.
+allocation and it never parks. [auth-renewal.md](auth-renewal.md) covers how `Cached` renews a credential and shares a failure.
 
 ---
 
@@ -91,10 +91,12 @@ the exchange is built.
 
 | Exchange | Protocol |
 | --- | --- |
-| `Static` | No I/O. A key the consumer resolved, held for the life of the process |
-| `ClientCredentials` | OAuth2 client credentials (RFC 6749 s4.4) -- a form POST of `grant_type`, `client_id`, `client_secret`, optional `scope` |
-| `TokenPost` | A form POST of exactly the fields handed to it -- the generic form |
-| `MetadataServer` | A GET, optionally behind a header (`Metadata-Flavor: Google`) |
+| `Static` | No I/O, a key held for the life of the process |
+| `ClientCredentials` | OAuth2 client credentials (RFC 6749 s4.4) |
+| `TokenPost` | A form POST of exactly the fields handed to it |
+| `MetadataServer` | A GET, optionally behind a header |
+
+`Static` holds a key the consumer resolved. `ClientCredentials` is a form POST of `grant_type`, `client_id`, `client_secret` and an optional `scope`. `TokenPost` is the generic form. `MetadataServer` can sit behind a header such as `Metadata-Flavor: Google`.
 
 `TokenPost` has two constructors. `TokenPost::new` takes a form rendered once
 and posts it unchanged on every exchange, renewals included, so it is for
@@ -179,9 +181,11 @@ link-local address.
   named as such rather than cached as an empty credential.
 - `expires_in` is read whether the provider sent it as a number or as a
   numeric string. Both are in the wild.
-- A response with no `expires_in` takes the configured fallback rather
-  than renewing on every call.
-- The renewal point is the lifetime less the renew margin, so a request
+- A response with no `expires_in` is taken to last an hour
+  (`TokenReading::with_expires_in_fallback` changes it) rather than
+  renewing on every call.
+- The renewal point is the lifetime less a 60 s margin
+  (`TokenReading::with_renew_margin` changes it). A request
   signed now is not signed with a credential that expires in flight.
   Never less than half the lifetime, though: a margin at or over the
   lifetime would make every request its own serialised exchange.
@@ -198,12 +202,16 @@ link-local address.
 
 ## Placements
 
+Each placement reads the held credential from a source and puts it on every attempt of a request.
+
 | Placement | Puts the credential |
 | --- | --- |
 | `HeaderPlacement::bearer(source)` | `Authorization: Bearer <secret>` |
-| `HeaderPlacement::new(name, prefix, source)` | `<name>: <prefix><secret>`, prefix empty for the providers wanting a bare key |
-| `QueryPlacement::new(name, source)` | `?<name>=<secret>`, appended to the built URL and encoded, so the URL a caller holds never has it |
+| `HeaderPlacement::new(name, prefix, source)` | `<name>: <prefix><secret>` |
+| `QueryPlacement::new(name, source)` | `?<name>=<secret>` |
 | `BasicPlacement::new(username, source)` | HTTP basic auth, credential as the password |
+
+A header placement's prefix is empty for the providers wanting a bare key. A query placement appends the credential to the built URL, encoded. The URL a caller holds never has it.
 
 A header placement marks its value sensitive, so the `http` crate's
 `Debug` renders it as `Sensitive` wherever a request is formatted. A
@@ -240,65 +248,9 @@ Both headers land on one request and cost one exchange.
 
 ---
 
-## Renewal and single-flight
+## Renewal and failures
 
-`Cached::credential()` is the whole policy:
-
-1. Load the held credential. Not yet due -- return it. One atomic load, a
-   pointer clone, no allocation, no park.
-2. Otherwise take the renewal lock, and **re-check**: another task may
-   have renewed while this one waited.
-3. Otherwise exchange once, store the new credential whole, return it.
-
-The lock is taken only on a miss, and it is the async mutex because the
-wait it guards is the exchange itself. A cold source hit by a hundred
-callers at once mints once.
-
-The held credential is an `ArcSwapOption`: read-mostly state swapped
-whole, so a read takes no lock.
-
-### When the exchange fails
-
-A failure is shared the same way a credential is. The caller that ran
-the acquisition and every caller that waited on it report the same
-failure. A refusal is then held for the failure backoff (a second by
-default, `with_failure_backoff` to change it), so a credential the
-endpoint has just rejected is not posted again by every caller in turn.
-A transient failure is not held -- an endpoint that was unreachable, out
-of time, or answered 408, 429 or 5xx -- so the next caller tries again,
-because that is what a retry is for. One acquisition is bounded by
-the exchange's timeout, so an endpoint that accepts the connection
-and then says nothing cannot park each caller in turn for the full
-timeout.
-
-A placement hands the failure to the retry loop whole, as
-`SignError::Auth`, so a caller matching on `HttpError::Sign` can read
-the status of a refusal off it. A transient failure has the loop re-sign
-and try again, whatever the method: a request the signer could not sign
-never left. Any other refusal is final: it will be the same refusal next
-attempt.
-
-| `AuthError` | Meaning | Transient |
-| --- | --- | --- |
-| `Unreachable` | The endpoint could not be reached, or the transport failed | yes |
-| `TimedOut` | The acquisition did not finish inside the exchange's deadline | yes |
-| `Shared` | The acquisition this caller waited on failed, carrying whether that failure was transient | as the failure it reports |
-| `Refused` | The endpoint answered with a non-2xx status | 408, 429 and 5xx yes, any other status no |
-| `Malformed` | The endpoint answered 2xx with something that is not a credential | no |
-| `Endpoint` | The token URL cannot be used at all (not https, not loopback) | no |
-| `Client` | The exchange's HTTP client could not be built | no |
-| `Unavailable` | The consumer could not supply the credential at all (a secret spec that did not resolve) | no |
-
-`invalidate()` drops the held credential for the consumer that learns
-from a 401 that the provider revoked it early.
-
-An error names the endpoint as scheme, host and path -- never its query
-or userinfo -- and a refusal holds the status plus the `error` and
-`error_description` fields of a JSON body, never the body itself. A
-token endpoint that echoes the form it was posted would otherwise put
-the client secret in the error text, and an error text is the one thing
-every consumer logs. A `Debug` render of an exchange names its endpoint
-the same way and nothing it will post.
+<a name="renewal-and-single-flight"></a><a name="when-the-exchange-fails"></a>[Renewal and single-flight](auth-renewal.md#renewal-and-single-flight) covers how `Cached` renews a credential. [When the exchange fails](auth-renewal.md#when-the-exchange-fails) covers how a failure is shared and which `AuthError` variants are transient.
 
 ---
 
@@ -319,6 +271,7 @@ the same way and nothing it will post.
 
 ## Related
 
+- [auth-renewal.md](auth-renewal.md) -- renewal, single-flight and failures
 - [http-client.md](http-client.md) -- the retry loop and the `RequestSigner` hook
 - [secrets.md](secrets.md) -- where a resolved secret comes from
 - [../feature-flags.md](../feature-flags.md) -- `auth`

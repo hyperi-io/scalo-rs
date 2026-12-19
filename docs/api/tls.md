@@ -22,11 +22,15 @@ tls:
 
 The HTTP, gRPC, OTLP (both protocols), syslog, Vector-compat and Kafka transports all take this section under `tls`, and so do the OTLP metric and span exporters, under `metrics.otel.tls` and `otel_tracing.tls`. A CA list takes a single path in place of the list. An unknown key fails the load, so the old one-file `ca_path` is refused by name.
 
-| `trust` | Accepts a server certificate from | CA files |
+The `trust` key sets which roots a server certificate may chain to.
+
+| `trust` | Trusts | CA files |
 | --- | --- | --- |
-| `native` (default) | the OS root store, read through `rustls-native-certs` and checked by rustls | trusted beside the OS store |
-| `platform` | the OS verifier through `rustls-platform-verifier`, which applies Windows and macOS policy and revocation | trusted beside the OS store |
+| `native` (default) | the OS root store | trusted beside the OS store |
+| `platform` | the OS verifier | trusted beside the OS store |
 | `bundle` | the CA files only, the exclusive pin | required |
+
+`native` reads the OS root store through `rustls-native-certs` and rustls checks the chain. `platform` hands the chain to the OS verifier through `rustls-platform-verifier`, which applies Windows and macOS policy and revocation.
 
 ```rust
 use scalo::tls::{ClientTls, TrustChoice, build_client_tls};
@@ -39,6 +43,10 @@ let config = build_client_tls(&pinned)?;
 
 `ClientTlsConfig::client_tls()` maps a section onto `ClientTls`, its exception included, and `ClientTls::with_exception` sets one in code. The exception is checked when the config is built, and a refused one fails the build with `TlsError::Exception`. The identity is a PEM certificate chain and its key, and both paths may name one file holding the pair. Every file is read when the config is built, so the build fails when a file is missing, holds no certificate or key, or the key does not match the certificate. `bundle` with no CA file trusts nothing and is refused.
 
+The build logs the profile, the exception's name, the trust choice, the number of CA files and whether mutual TLS is on at info. Each file read is logged at debug and a native root that could not be read at warn. Paths are logged, never key material.
+
+## Pins and server name
+
 `pin_sha256` pins the server's public key under any trust choice: the chain must still verify, then the leaf's key must match one pin. A certificate re-issued on the same key keeps working, and a re-keyed one is refused and logged at warn with its pin, so list both across a rotation. A pin is the SHA-256 of the SubjectPublicKeyInfo in base64 or 64 hex digits. Other text fails the load with `TlsError::InvalidPin`.
 
 ```bash
@@ -48,9 +56,9 @@ openssl x509 -in server.pem -pubkey -noout | openssl pkey -pubin -outform der \
 
 `server_name` is the name the certificate is checked against and sent as SNI, in place of the endpoint's host. gRPC, OTLP over gRPC, Vector compat and syslog take it, and so do the exporters under `grpc`. HTTP and OTLP over HTTP check the endpoint's host, and refuse it. Kafka refuses pins, `server_name` and a classical `key_share`, takes `platform` on Windows only, and maps the rest onto librdkafka's properties ([tls-kafka.md](../tls-kafka.md)).
 
-The gRPC transports and the gRPC exporters run this config over each stream they dial, so gRPC takes every trust choice, pins and the profile like the rest. The channel asks for ALPN `h2` and refuses a server that does not agree to it. scalo enables none of tonic's own TLS features.
+## gRPC
 
-The build logs the profile, the exception's name, the trust choice, the number of CA files and whether mutual TLS is on at info, each file read at debug, and a native root that could not be read at warn. Paths are logged, never key material.
+The gRPC transports and the gRPC exporters run this config over each stream they dial. So gRPC takes every trust choice, pins and the profile like the rest. The channel asks for ALPN `h2` and refuses a server that does not agree to it. scalo enables none of tonic's own TLS features.
 
 ## Client identity from bytes
 
@@ -62,7 +70,7 @@ The key's buffer is wiped when its last copy drops, `Debug` prints `***REDACTED*
 
 `TlsFailure::find` takes an error chain, reqwest's and tonic's included, and the profile with its settings, and says why the handshake failed: `VersionMismatch`, `NoSharedParameters`, `BrokerNeedsTls13`, `UntrustedChain`, `NameMismatch`, `Expired`, `NotYetValid`, `PinMismatch` or `ClientCertRejected`, each worded to name the fix, the exception axis to widen included. A transport whose handshake fails reports that text.
 
----
+## Server certificate
 
 On the server side, `ServerTls` reads a certificate, its key and an optional client CA, and builds a rustls `ServerConfig` on the section's profile. The certificate and key each come from a file or a secret spec, never both, and the client CA from `ca_files` or `ca_secret`:
 
@@ -137,12 +145,22 @@ tokio::spawn(async move {
 
 | Metric | Labels |
 | --- | --- |
-| `tls_handshakes_total` | `protocol` (`1.2`, `1.3`), `key_exchange` (`mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, `classical`), `exception` (its name, or `none`) |
-| `tls_client_handshakes_total` | `protocol` (`1.2`, `1.3`), `exception` (its name, `public-web` on that profile without one, or `none`). A full client handshake, counted once the server's signature verifies, so a resumed session isn't |
-| `tls_handshake_failures_total` | `reason` (`error`, `timeout`) |
-| `tls_certificate_reloads_total` | `result` (`success`, `failure`) |
-| `tls_tls12_handshakes_total` | `role` (`client`, `server`), `profile` |
-| `kafka_tls_floor` | `state` (`written`, `operator`, `unset`, `failed`). 1 on the state of the OpenSSL floor file Kafka clients run on, see [tls-kafka.md](../tls-kafka.md#admission-and-self-test) |
+| `tls_handshakes_total` | `protocol`, `key_exchange`, `exception` |
+| `tls_client_handshakes_total` | `protocol`, `exception` |
+| `tls_handshake_failures_total` | `reason` |
+| `tls_certificate_reloads_total` | `result` |
+| `tls_tls12_handshakes_total` | `role`, `profile` |
+| `kafka_tls_floor` | `state` |
+
+The label values:
+
+- `protocol` is `1.2` or `1.3`.
+- `key_exchange` is `mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, or `classical`.
+- `exception` is the exception's name, or `none`. On `tls_client_handshakes_total` it is `public-web` on that profile without one.
+- `tls_client_handshakes_total` counts a full client handshake once the server's signature verifies. A resumed session isn't counted.
+- `reason` is `error` or `timeout`. `result` is `success` or `failure`.
+- `role` is `client` or `server`.
+- `kafka_tls_floor` is 1 on the `state` of the OpenSSL floor file Kafka clients run on (`written`, `operator`, `unset` or `failed`), see [tls-kafka.md](../tls-kafka.md#admission-and-self-test).
 
 A failed handshake logs at debug and emits a `tls.event` security event with the peer address. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
 

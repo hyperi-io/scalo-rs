@@ -137,19 +137,25 @@ A manifest with no wasm layer, or with two, is refused. Layers of other media ty
 
 ## Metrics
 
-Bare names, labelled by `plugin`.
+Bare names. Every metric but the four `wasm_pool_*` gauges is labelled by `plugin`.
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `wasm_plugin_calls_total` | counter | `plugin`, `outcome`: `ok`, `trap`, `timeout`, `memory`, `table`, `budget`, `capacity`, `unhealthy`, `poisoned` |
+| `wasm_plugin_calls_total` | counter | `plugin`, `outcome` |
 | `wasm_plugin_call_duration_seconds` | histogram | `plugin` |
-| `wasm_plugin_loads_total` | counter | `plugin`, `outcome`: `ok`, `unsigned`, `bad_signature`, `untrusted_signer`, `digest_mismatch`, `precompiled`, `not_wasm`, `too_large`, `forbidden_import`, `over_limits`, `compile_error`, `bad_policy`, `read_error` |
+| `wasm_plugin_loads_total` | counter | `plugin`, `outcome` |
 | `wasm_plugin_compile_duration_seconds` | histogram | `plugin` |
 | `wasm_plugin_instantiations_total` | counter | `plugin` |
-| `wasm_plugin_memory_bytes` | gauge | `plugin`, the high-water mark since the plugin was loaded |
-| `wasm_plugin_info` | gauge, 1 while a plugin with these labels is loaded, then 0 | `plugin`, `digest`, `signer` |
-| `wasm_pool_component_instances`, `wasm_pool_core_instances`, `wasm_pool_memories`, `wasm_pool_tables` | gauge | none, updated each second |
+| `wasm_plugin_memory_bytes` | gauge | `plugin` |
+| `wasm_plugin_info` | gauge | `plugin`, `digest`, `signer` |
+| `wasm_pool_*` (four, see below) | gauge | - |
+
+- `wasm_plugin_calls_total` `outcome` is one of `ok`, `trap`, `timeout`, `memory`, `table`, `budget`, `capacity`, `unhealthy`, `poisoned`.
+- `wasm_plugin_loads_total` `outcome` is one of `ok`, `unsigned`, `bad_signature`, `untrusted_signer`, `digest_mismatch`, `precompiled`, `not_wasm`, `too_large`, `forbidden_import`, `over_limits`, `compile_error`, `bad_policy`, `read_error`.
+- `wasm_plugin_memory_bytes` is the high-water mark since the plugin was loaded.
+- `wasm_plugin_info` is 1 while a plugin with these labels is loaded, then 0.
+- `wasm_pool_component_instances`, `wasm_pool_core_instances`, `wasm_pool_memories` and `wasm_pool_tables` carry no labels and update each second.
 
 ## Weight
 
-`wasm` pulls wasmtime and Cranelift, `wasmtime-wasi` (whose `p2` compiles wasmtime's async support, which the sync calls never use), `sigstore-verify` pinned exactly at 0.17.0 with no TLS or TUF, `sha2` and `arc-swap`. It adds second copies of `jiff` 0.2 and the RustCrypto 0.10 line (`digest`, `const-oid`, `block-buffer`) beside scalo's own, through sigstore's X.509 stack. `wasm-test-support` adds `wat`, for WAT test guests, and is never in a shipping build. `wasm-oci` adds `oci-client`, which brings `oci-spec` and `chrono`, and reqwest's `query` and `stream` features.
+`wasm` pulls wasmtime and Cranelift, `wasmtime-wasi`, `sigstore-verify`, `sha2` and `arc-swap`. The `p2` feature of `wasmtime-wasi` compiles wasmtime's async support, which the sync calls never use. `sigstore-verify` is pinned exactly in `Cargo.toml`, with no TLS or TUF. `wasm` adds a second, older copy of the RustCrypto `digest`, `const-oid` and `block-buffer` crates beside scalo's own. They arrive through the older `sha2` that wasmtime and Cranelift use and through sigstore's X.509 crates. `wasm-test-support` adds `wat` for WAT test guests and is never in a shipping build. `wasm-oci` adds `oci-client` (which brings `oci-spec` and `chrono`) and reqwest's `query` and `stream` features.

@@ -14,8 +14,10 @@ written via tooling or git push).
 
 ## When to use which
 
+The first two rows are the config cascade's. The last three are this module's.
+
 | Need | Use |
-| ------ | ----- |
+| --- | --- |
 | App config (Kafka brokers, ports, log level) | [Config cascade](../core-pillars/config.md) |
 | Per-environment overrides of app config | Cascade -- `settings.{env}.yaml` |
 | One YAML per logical object, ops adds/removes them | This module |
@@ -78,8 +80,7 @@ A write rewrites the whole file and keeps the order of its keys. Comments in
 the file are not kept. A key path through a value that is not a mapping is
 refused with `KeyPathConflict`, and the file is left as it was.
 
-File-level locking via `std::fs::File::{lock,unlock}` (stable since
-Rust 1.89) -- no third-party lock crate. A write holds an exclusive advisory lock while it writes the file, but `set` and `delete_key` read and modify the table before they take the lock, so two concurrent updates of one table can overwrite each other. Serialise updates outside the store.
+File-level locking uses `std::fs::File::{lock,unlock}`, with no third-party lock crate. A write holds an exclusive advisory lock while it writes the file. `set` and `delete_key` read and modify the table before they take the lock. Two concurrent updates of one table can then overwrite each other. Serialise updates outside the store.
 
 `ReadOnly` rejects writes at the API.
 
@@ -115,10 +116,11 @@ removed. Use this for hot-reload of derived data structures.
 
 ---
 
-## Config shape
+<a name="config-shape"></a>
 
-`DirectoryConfigStoreConfig` derives `Deserialize` with every field defaulted,
-so an app can read it from a section of its own config:
+## Config
+
+`DirectoryConfigStoreConfig` derives `Deserialize` with every field defaulted. An app can read it from a section of its own config:
 
 ```yaml
 rules_store:
@@ -134,8 +136,10 @@ rules_store:
 
 ## API surface
 
+Every row down to `.delete_key()` is async. The last four are plain calls.
+
 | Item | Purpose |
-| ------ | --------- |
+| --- | --- |
 | `DirectoryConfigStore::new(config)` | Build a store (async -- loads every table) |
 | `.start()` | Start the background refresh |
 | `.stop()` | Stop the background refresh |
