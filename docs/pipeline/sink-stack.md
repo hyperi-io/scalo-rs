@@ -86,6 +86,8 @@ The keys, their defaults and what each does:
 | `max_backoff_ms` | `30000` | Ceiling no wait passes, a `RetryAfter` included |
 | `rate_limit` | off | Token-bucket admission rate (see `RateLimitConfig`) |
 
+A call rate below 1 per second, such as one call every 2 s, has no `rps` value. `RateLimiter::spaced(interval, label)` admits one call per `interval` with a burst of 1 and no jitter, and takes an owned label.
+
 `max_concurrency` is ignored when `adaptive` is set. `load_shed` applies when the inner service is not ready, which the static gate is when full and the adaptive limiter never is.
 
 ARC sub-knobs (`adaptive`): `initial_limit` (`10`), `min_limit` (`1`), `max_limit` (`100`), `increase_by` (`1`), `decrease_factor` (`0.5`).

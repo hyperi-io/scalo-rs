@@ -34,6 +34,7 @@
 //! reorders past a commit, or acks before the sink confirms -- at-least-once is
 //! preserved (purely an admission delay in front of `send`).
 
+use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,7 +102,7 @@ pub struct RateLimiter {
     inner: Option<Arc<Inner>>,
     /// A short label for metrics (e.g. the route or sink name). Bounded
     /// cardinality -- never per-message.
-    label: &'static str,
+    label: Cow<'static, str>,
 }
 
 struct Inner {
@@ -116,6 +117,7 @@ impl RateLimiter {
     /// A disabled config (`rps == 0`) yields a transparent no-op limiter.
     #[must_use]
     pub fn new(config: RateLimitConfig, label: &'static str) -> Self {
+        let label = Cow::Borrowed(label);
         if !config.is_enabled() {
             return Self { inner: None, label };
         }
@@ -130,6 +132,28 @@ impl RateLimiter {
         let jitter = Jitter::up_to(period);
         Self {
             inner: Some(Arc::new(Inner { limiter, jitter })),
+            label,
+        }
+    }
+
+    /// A limiter that admits one call per `interval`, spaced exactly: a burst
+    /// of 1 and no jitter. A rate below 1 per second, such as one call every
+    /// 2 s, is `interval` of 2 s.
+    ///
+    /// The `label` may be owned. A zero `interval` yields a transparent no-op
+    /// limiter, as `rps == 0` does in [`new`](Self::new).
+    #[must_use]
+    pub fn spaced(interval: Duration, label: impl Into<Cow<'static, str>>) -> Self {
+        let label = label.into();
+        let Some(quota) = Quota::with_period(interval) else {
+            return Self { inner: None, label };
+        };
+        let limiter = DefaultDirectRateLimiter::direct(quota.allow_burst(NonZeroU32::MIN));
+        Self {
+            inner: Some(Arc::new(Inner {
+                limiter,
+                jitter: Jitter::default(),
+            })),
             label,
         }
     }
@@ -177,8 +201,8 @@ impl RateLimiter {
     fn record(&self, waited: Duration) {
         #[cfg(feature = "metrics")]
         if waited > Duration::from_millis(1) {
-            ::metrics::counter!("rate_limited_total", "limiter" => self.label).increment(1);
-            ::metrics::histogram!("rate_limit_wait_seconds", "limiter" => self.label)
+            ::metrics::counter!("rate_limited_total", "limiter" => self.label.clone()).increment(1);
+            ::metrics::histogram!("rate_limit_wait_seconds", "limiter" => self.label.clone())
                 .record(waited.as_secs_f64());
         }
     }
@@ -228,6 +252,63 @@ mod tests {
         // burst=0 with rps=10 still yields a capacity of 10, not 0.
         let c2 = RateLimitConfig { rps: 10, burst: 0 };
         assert_eq!(c2.capacity(), 10);
+    }
+
+    /// A spaced limiter holds one token, refills one per `interval` and adds no
+    /// jitter, so two more calls take at least two intervals. A zero interval is
+    /// off, and the label may be owned.
+    #[tokio::test]
+    async fn spaced_admits_one_per_interval() {
+        // (name, interval, enabled, second call admitted at once (None when the
+        // interval is short enough for a slow host to refill it), time the pace)
+        let cases = [
+            (
+                "one call per 2 s",
+                Duration::from_secs(2),
+                true,
+                Some(false),
+                false,
+            ),
+            (
+                "one call per 20 ms",
+                Duration::from_millis(20),
+                true,
+                None,
+                true,
+            ),
+            (
+                "a zero interval is off",
+                Duration::ZERO,
+                false,
+                Some(true),
+                false,
+            ),
+        ];
+        for (name, interval, enabled, second_admitted, timed) in cases {
+            let label = format!("source-{name}");
+            let rl = RateLimiter::spaced(interval, label.clone());
+            assert_eq!(rl.is_enabled(), enabled, "{name}: enabled");
+            assert_eq!(rl.label, label, "{name}: owned label kept");
+
+            let started = Instant::now();
+            assert!(rl.try_acquire(), "{name}: the first call is admitted");
+            let second = rl.try_acquire();
+            if let Some(want) = second_admitted {
+                assert_eq!(second, want, "{name}: second call");
+            }
+            if let Some(inner) = &rl.inner {
+                assert_eq!(inner.jitter, Jitter::default(), "{name}: no jitter");
+            }
+            if timed {
+                rl.acquire().await;
+                rl.acquire().await;
+                assert!(
+                    started.elapsed() >= interval * 2,
+                    "{name}: two more calls took {:?}",
+                    started.elapsed()
+                );
+            }
+        }
     }
 
     // Real-time timing test (NOT the tokio paused clock): governor's limiter
