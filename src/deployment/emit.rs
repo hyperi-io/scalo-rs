@@ -44,12 +44,123 @@ use super::{Capability, DeploymentContract, FieldSpec};
 ///
 /// Apps call this to fill [`DeploymentContract::config_schema`], typically
 /// `config_schema_json::<MyConfig>()`. Secret fields (scalo
-/// [`SensitiveString`](crate::SensitiveString)) carry the `x-scalo-secret`
-/// marker automatically.
+/// [`SensitiveString`](crate::SensitiveString), or any field whose schema
+/// carries `x-scalo-secret`) have the marker, and every default value of one
+/// reads `""`, never the mask or the value.
 #[cfg(feature = "config-schema")]
 #[must_use]
 pub fn config_schema_json<T: schemars::JsonSchema>() -> serde_json::Value {
-    serde_json::to_value(schemars::schema_for!(T)).unwrap_or(serde_json::Value::Null)
+    let mut schema =
+        serde_json::to_value(schemars::schema_for!(T)).unwrap_or(serde_json::Value::Null);
+    let defs = schema.get("$defs").cloned().unwrap_or(Value::Null);
+    blank_secret_defaults(&mut schema, &defs);
+    schema
+}
+
+/// Blank the secrets in every `default` under `node`, where a parent's
+/// default object holds its children's defaults too.
+#[cfg(feature = "config-schema")]
+fn blank_secret_defaults(node: &mut Value, defs: &Value) {
+    match node {
+        Value::Object(fields) => {
+            if let Some(mut default) = fields.remove("default") {
+                let shape = Value::Object(fields.clone());
+                blank_secrets_in(&mut default, &shape, defs);
+                fields.insert("default".to_owned(), default);
+            }
+            for (key, child) in fields.iter_mut() {
+                if key != "default" {
+                    blank_secret_defaults(child, defs);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| blank_secret_defaults(item, defs)),
+        _ => {}
+    }
+}
+
+/// Blank `value` where `schema` marks it secret, else each child the schema
+/// marks secret.
+#[cfg(feature = "config-schema")]
+fn blank_secrets_in(value: &mut Value, schema: &Value, defs: &Value) {
+    let shapes = resolved(schema, defs);
+    if shapes
+        .iter()
+        .any(|shape| shape.get("x-scalo-secret") == Some(&Value::Bool(true)))
+    {
+        blank(value);
+        return;
+    }
+    match value {
+        Value::Object(fields) => {
+            for (key, child) in fields.iter_mut() {
+                let child_schema = shapes.iter().find_map(|shape| {
+                    shape
+                        .get("properties")
+                        .and_then(|props| props.get(key))
+                        .or_else(|| shape.get("additionalProperties").filter(|s| s.is_object()))
+                });
+                if let Some(child_schema) = child_schema {
+                    blank_secrets_in(child, child_schema, defs);
+                }
+            }
+        }
+        Value::Array(items) => {
+            let prefix = shapes
+                .iter()
+                .find_map(|shape| shape.get("prefixItems").and_then(Value::as_array));
+            let rest = shapes.iter().find_map(|shape| shape.get("items"));
+            for (index, item) in items.iter_mut().enumerate() {
+                let item_schema = prefix.and_then(|p| p.get(index)).or(rest);
+                if let Some(item_schema) = item_schema {
+                    blank_secrets_in(item, item_schema, defs);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `schema` and what it stands for: the `$defs` entry a `$ref` names, and
+/// each `anyOf`, `oneOf` and `allOf` branch.
+#[cfg(feature = "config-schema")]
+fn resolved<'a>(schema: &'a Value, defs: &'a Value) -> Vec<&'a Value> {
+    let mut out = Vec::new();
+    let mut pending = vec![schema];
+    while let Some(shape) = pending.pop() {
+        // A `$ref` cycle ends here.
+        if out.len() > 64 {
+            break;
+        }
+        out.push(shape);
+        if let Some(target) = shape
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.strip_prefix("#/$defs/"))
+            .and_then(|name| defs.get(name))
+        {
+            pending.push(target);
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(branches) = shape.get(key).and_then(Value::as_array) {
+                pending.extend(branches);
+            }
+        }
+    }
+    out
+}
+
+/// A secret default with its value gone: `""` for each string in it.
+#[cfg(feature = "config-schema")]
+fn blank(value: &mut Value) {
+    match value {
+        Value::String(text) => text.clear(),
+        Value::Array(items) => items.iter_mut().for_each(blank),
+        Value::Object(fields) => fields.values_mut().for_each(blank),
+        _ => {}
+    }
 }
 
 /// One artefact: its filename and rendered content.
@@ -1152,6 +1263,72 @@ mod tests {
         let mut contract = contract_with_catalog();
         contract.default_config = Some(serde_json::json!({ "grpc": { "listen": ":6000" } }));
         assert_listeners_declared(&contract);
+    }
+
+    /// Every default of a secret, on its own field and inside each parent's
+    /// default object, reads `""`. A description quoting the mask stays.
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn secret_defaults_read_empty() {
+        use crate::SensitiveString;
+
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        #[serde(default)]
+        struct Sasl {
+            user: String,
+            /// Logged as ***REDACTED***.
+            password: SensitiveString,
+            #[schemars(extend("x-scalo-secret" = true))]
+            token: String,
+            spare: Option<SensitiveString>,
+            keys: Vec<SensitiveString>,
+            pair: (String, SensitiveString),
+        }
+        impl Default for Sasl {
+            fn default() -> Self {
+                Self {
+                    user: "svc".into(),
+                    password: SensitiveString::new("pw-default"),
+                    token: "token-default".into(),
+                    spare: Some(SensitiveString::new("spare-default")),
+                    keys: vec![SensitiveString::new("key-default")],
+                    pair: ("left".into(), SensitiveString::new("pair-default")),
+                }
+            }
+        }
+        #[derive(Default, serde::Serialize, schemars::JsonSchema)]
+        #[serde(default)]
+        struct Root {
+            sasl: Sasl,
+        }
+
+        let schema = config_schema_json::<Root>();
+        let json = schema.to_string();
+
+        for leaked in [
+            "pw-default",
+            "token-default",
+            "spare-default",
+            "key-default",
+            "pair-default",
+        ] {
+            assert!(!json.contains(leaked), "{leaked}: {json}");
+        }
+        let nested = &schema["properties"]["sasl"]["default"];
+        assert_eq!(nested["user"], "svc");
+        assert_eq!(nested["password"], "");
+        assert_eq!(nested["token"], "");
+        assert_eq!(nested["spare"], "");
+        assert_eq!(nested["keys"], serde_json::json!([""]));
+        assert_eq!(nested["pair"], serde_json::json!(["left", ""]));
+        let password = &schema["$defs"]["Sasl"]["properties"]["password"];
+        assert_eq!(password["default"], "");
+        assert_eq!(password["x-scalo-secret"], true);
+        assert!(
+            json.contains(crate::sensitive::REDACTED),
+            "the description keeps its text: {json}"
+        );
+        assert!(!nested.to_string().contains(crate::sensitive::REDACTED));
     }
 
     /// Panic, naming `T` and the first offending char in context, if the

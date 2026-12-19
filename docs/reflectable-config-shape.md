@@ -122,6 +122,8 @@ A secret field is flagged in TWO places:
 
 Rust: `SensitiveString` implements `JsonSchema` to emit `{"type": "string", "x-scalo-secret": true, "writeOnly": true}`. Python must emit the same keys, in the same order, through the secret field type's `json_schema_extra`. The control plane keys off the marker to route the value through the secrets store and the UI masks the input.
 
+A secret's `default`, on its own subschema and inside every ancestor's `default` object, is `""` (each string in it, for a list). A field is secret when its subschema, through `$ref`, `anyOf` or `items`, carries `x-scalo-secret`. No default carries the redaction mask or the value.
+
 ## ENV mapping for nested config
 
 Multi-connection config (a source type with many `connections`) lives in the
