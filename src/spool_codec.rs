@@ -518,14 +518,12 @@ fn repair_recv_position(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     match segments.first() {
-        Some(&segment) => yaque::write_position(
+        Some(&segment) => yaque::write_position_durable(
             &state,
-            &path.join(format!("{}.tmp", yaque::RECV_METADATA)),
             QueueState {
                 segment,
                 position: 0,
             },
-            true,
         )?,
         None => std::fs::remove_file(&state)?,
     }

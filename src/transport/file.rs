@@ -64,14 +64,15 @@ use super::work_batch::WorkBatch;
 use crate::compression::Compression;
 use crate::framing::{DecodeLimits, Frame, Framing, Lf, StreamDecoder};
 use crate::io::{
-    FileWriteOptions, FileWriterConfig, NO_AGE_LIMIT, NdjsonWriter, ROTATED_ACCEPTS, RotationPeriod,
+    FileWriteOptions, FileWriterConfig, NO_AGE_LIMIT, NdjsonWriter, ROTATED_ACCEPTS,
+    RotationPeriod, write_durable,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncSeekExt, BufReader};
 use tokio::sync::Mutex;
 
 /// Commit token for file transport.
@@ -548,29 +549,15 @@ impl FileTransport {
 
     /// Save read position to the sidecar file.
     ///
-    /// Written to a temporary sibling, synced and renamed over the sidecar, so
-    /// a crash mid-commit leaves the previous position rather than an empty
-    /// file that reads back as offset 0.
+    /// Replaced whole with [`write_durable`], so a crash mid-commit leaves the
+    /// previous position rather than an empty file that reads back as offset 0.
     async fn save_position(data_path: &Path, position: SavedPosition) -> TransportResult<()> {
         let pos_path = Self::pos_path(data_path);
-        let mut tmp_path = pos_path.as_os_str().to_owned();
-        tmp_path.push(".tmp");
-        let tmp_path = PathBuf::from(tmp_path);
-        let commit_err = |e: std::io::Error| {
-            TransportError::Commit(format!("failed to write position file: {e}"))
-        };
-
-        let mut tmp = tokio::fs::File::create(&tmp_path)
+        let text = position.render();
+        tokio::task::spawn_blocking(move || write_durable(&pos_path, text.as_bytes()))
             .await
-            .map_err(commit_err)?;
-        tmp.write_all(position.render().as_bytes())
-            .await
-            .map_err(commit_err)?;
-        tmp.sync_all().await.map_err(commit_err)?;
-        drop(tmp);
-        tokio::fs::rename(&tmp_path, &pos_path)
-            .await
-            .map_err(commit_err)
+            .map_err(|e| TransportError::Internal(format!("position write panicked: {e}")))?
+            .map_err(|e| TransportError::Commit(format!("failed to write position file: {e}")))
     }
 
     /// The writer, opened on the first call. Creates missing directories.
@@ -1942,9 +1929,14 @@ mod tests {
 
         let pos = dir.path().join("pos.ndjson.pos");
         assert_eq!(std::fs::read_to_string(&pos).unwrap(), "5");
+        let temporary: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
         assert!(
-            !dir.path().join("pos.ndjson.pos.tmp").exists(),
-            "the temporary file is renamed over the sidecar"
+            temporary.is_empty(),
+            "the temporary file is renamed over the sidecar: {temporary:?}"
         );
     }
 

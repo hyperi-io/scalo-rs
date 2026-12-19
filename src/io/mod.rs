@@ -10,7 +10,8 @@
 //!
 //! Provides [`NdjsonWriter`] -- a rotating file writer for newline-delimited
 //! JSON, used by the DLQ file backend, the file output sink and the file
-//! transport.
+//! transport -- and [`write_durable`], which replaces a whole small file so a
+//! crash leaves the old contents or the new.
 //!
 //! ## Design
 //!
@@ -28,6 +29,7 @@
 //! own types and hand raw `&[u8]` lines to the writer.
 
 mod config;
+mod durable;
 mod ndjson_writer;
 mod rotating;
 
@@ -41,4 +43,5 @@ pub use config::{
     DEFAULT_SPOOL_ROOT, FileMode, FileWriteOptions, FileWriterConfig, ROTATED_ACCEPTS,
     RotatedNaming, RotationPeriod,
 };
+pub use durable::write_durable;
 pub use ndjson_writer::{AsyncNdjsonWriter, NdjsonWriter};
