@@ -34,7 +34,7 @@ isn't K8s, Docker, or a generic container is bare metal.
 | `Container` | a container cgroup, an overlay mount, or an env var |
 | `BareMetal` | none of the above |
 
-- `Kubernetes`: the `/var/run/secrets/kubernetes.io/serviceaccount` directory exists, or the `KUBERNETES_SERVICE_HOST` env var is set.
+- `Kubernetes`: the `/var/run/secrets/kubernetes.io/serviceaccount` directory exists, or the `KUBERNETES_SERVICE_HOST` env var is set and non-empty.
 - `Container`: a container cgroup in `/proc/1/cgroup` or `/proc/self/cgroup` (`/docker/`, `/kubepods` (which includes `kubepods.slice`), `/lxc/`, `/containerd/` or `docker-<64 hex>.scope`), an overlay mount at `/` in `/proc/self/mountinfo` whose options name `docker`, `containerd` or `kubelet`, or a non-empty `container`, `DOCKER_CONTAINER` or `ECS_CONTAINER_METADATA_URI` env var.
 
 Detection priority runs highest-confidence first -- a K8s pod is
@@ -135,7 +135,10 @@ let cfg_path = paths.config_dir.join("settings.yaml");
 
 ## API surface
 
-The public items of `env.rs` and `runtime.rs`:
+The main public items of `env.rs` and `runtime.rs`:
+
+<details>
+<summary>The env.rs and runtime.rs items</summary>
 
 | Item | Purpose |
 | --- | --- |
@@ -151,8 +154,12 @@ The public items of `env.rs` and `runtime.rs`:
 | `is_helm()` | Helm-deployment predicate |
 | `RuntimePaths` | Resolved config / data / cache / run paths |
 | `RuntimePaths::discover()` | Auto-detect environment and build paths |
+| `RuntimePaths::discover_for(env)` | Paths for `env`, named for the program |
 | `RuntimePaths::discover_for_app(env, app_name)` | Paths for `env`, bare-metal dirs named `app_name` |
 | `RuntimePaths::ensure_dirs()` | `mkdir -p` everything |
+| `RuntimePaths::all_exist()` | Whether every path exists |
+
+</details>
 
 - `runtime_context()` returns `&'static RuntimeContext`.
 - `Environment` has `is_container()`, `is_kubernetes()`, `is_docker()` and `is_bare_metal()`. `RuntimeContext` has `is_kubernetes()`, `is_container()` and `is_bare_metal()`.
