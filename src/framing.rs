@@ -20,7 +20,7 @@
 //! | `ndjson` | each record then `\n`, unless it ends in one | yes | yes |
 //! | `lf` | each record then `\n` | yes | yes |
 //! | `octet_counting` | each record as `<length> <record>`, RFC 6587 | yes | yes |
-//! | `json_concat` | the records back to back, each an object or array | yes | no |
+//! | `json_concat` | the records back to back, each any JSON value | yes | no |
 //! | `json_array` | `[r1,r2]` | no | no |
 //! | `json_wrapped` | `{"<key>":[r1,r2]}` | no | no |
 //! | `single` | one record as it is | no | no |
@@ -58,7 +58,7 @@ use crate::registry::{Registry, RegistryError};
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FramingError {
-    /// The unit did not start, after whitespace, with `[`.
+    /// The value under the wrapping key is not an array.
     #[error("json-array framing: expected opening '[', found {0}")]
     NotAnArray(String),
 
@@ -143,10 +143,10 @@ pub struct DecodeLimits {
     /// Read as at least `max_record_bytes`.
     pub max_frame_bytes: usize,
     /// Most records [`Framing::decode`] takes from one unit, those over
-    /// `max_record_bytes` included. A unit with more is refused whole at the
-    /// first record past the limit, so its sender can retry it smaller and
-    /// nothing past the limit is held. A `StreamDecoder` has no unit and
-    /// does not read it.
+    /// `max_record_bytes` and malformed items included. A unit with more is
+    /// refused whole at the first one past the limit, so its sender can retry
+    /// it smaller and nothing past the limit is held. A `StreamDecoder` has no
+    /// unit and does not read it.
     pub max_records: usize,
 }
 
@@ -200,6 +200,11 @@ pub struct Decoded<'a> {
     pub records: Vec<&'a [u8]>,
     /// Records over `max_record_bytes`, whole and in order, left out of `records`.
     pub oversize: Vec<&'a [u8]>,
+    /// The bytes of each item the framing could not read, in order, left out of
+    /// `records` while the items around it decode. Only the JSON framings
+    /// report one: bytes no value starts with, and in an array a stray comma,
+    /// bytes before the `[` or after the `]`. None is empty.
+    pub malformed: Vec<&'a [u8]>,
 }
 
 impl<'a> Decoded<'a> {
@@ -363,14 +368,23 @@ pub trait Framing: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone, Copy)]
 pub struct LineSplit(Lines);
 
+/// The splits of grippo's scanner that scalo's built-in framings read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lines {
     Lf,
     Ndjson,
     Octets(CarriageReturns),
+    JsonConcat,
+    JsonArray,
 }
 
 impl Lines {
+    /// Whether the split reads JSON values, which the scanner can report
+    /// malformed and cut short, as a line split can't.
+    const fn is_json(self) -> bool {
+        matches!(self, Self::JsonConcat | Self::JsonArray)
+    }
+
     /// grippo's scanner settings for this split, keeping `keep_head` bytes of
     /// an oversize frame.
     fn config(self, limits: &DecodeLimits, keep_head: usize) -> StreamConfig {
@@ -378,14 +392,16 @@ impl Lines {
         config.split = match self {
             Self::Octets(_) => StreamSplit::OctetCounted,
             Self::Lf | Self::Ndjson => StreamSplit::Lf,
+            Self::JsonConcat => StreamSplit::JsonConcat,
+            Self::JsonArray => StreamSplit::JsonArray,
         };
         config.max_bytes = limits.max_record_bytes;
         config.max_frame_bytes = limits.max_frame_bytes;
         config.carriage_returns = match self {
             Self::Octets(carriage_returns) => carriage_returns,
-            Self::Lf | Self::Ndjson => CarriageReturns::Strip,
+            Self::Lf | Self::Ndjson | Self::JsonConcat | Self::JsonArray => CarriageReturns::Strip,
         };
-        config.strip_bom = false;
+        config.strip_bom = self.is_json();
         config.keep_head = keep_head;
         config
     }
@@ -394,7 +410,7 @@ impl Lines {
     /// line the end of input cut off, lose the ASCII whitespace around them.
     fn trim(self, buf: &[u8], record: Range<usize>, consume: usize, at_end: bool) -> Range<usize> {
         let trim = match self {
-            Self::Lf => false,
+            Self::Lf | Self::JsonConcat | Self::JsonArray => false,
             Self::Ndjson => true,
             Self::Octets(_) => {
                 let counted = record.start >= 2
@@ -410,9 +426,14 @@ impl Lines {
         record.start + inner.start..record.start + inner.end
     }
 
-    /// The record of the oversize frame in `frame`: a counted frame's bytes
-    /// after its header, else the last line without its `\n`.
-    fn oversize<'a>(self, frame: &'a [u8], limits: &DecodeLimits) -> &'a [u8] {
+    /// The record of the oversize frame in `frame`, which the scanner gave
+    /// `len` bytes: a JSON value is the last `len` bytes, a counted frame's
+    /// bytes after its header, else the last line without its `\n`.
+    fn oversize<'a>(self, frame: &'a [u8], len: u64, limits: &DecodeLimits) -> &'a [u8] {
+        if self.is_json() {
+            let len = usize::try_from(len).unwrap_or(usize::MAX);
+            return &frame[frame.len().saturating_sub(len)..];
+        }
         if matches!(self, Self::Octets(_))
             && let Some(at) = counted_record(frame, limits)
         {
@@ -441,7 +462,13 @@ fn counted_record(frame: &[u8], limits: &DecodeLimits) -> Option<usize> {
     (trusted && header.get(digits..digits + 2) == Some(b" <")).then_some(start + digits + 1)
 }
 
-/// The records of `unit` under a built-in line split.
+/// The records of `unit` under a built-in split. The bytes of each item the
+/// scanner reports malformed go to `Decoded::malformed`.
+///
+/// # Errors
+///
+/// [`FramingError`] for a unit over a limit, and for a JSON value or array
+/// the end of the unit cut short.
 fn decode_lines<'a>(
     lines: Lines,
     unit: &'a [u8],
@@ -452,9 +479,9 @@ fn decode_lines<'a>(
     let mut decoded = Decoded::default();
     // Where the frame being read began, so an oversize one is handed back whole.
     let (mut at, mut start) = (0, 0);
-    while at < unit.len() || scanner.discarding() {
+    loop {
         let rest = &unit[at..];
-        let held = decoded.records.len() + decoded.oversize.len();
+        let held = decoded.records.len() + decoded.oversize.len() + decoded.malformed.len();
         match scanner.next(rest, true) {
             ScanStep::Record { consume, record } => {
                 let record = lines.trim(rest, record, consume, true);
@@ -465,19 +492,48 @@ fn decode_lines<'a>(
                 at += consume;
                 start = at;
             }
-            ScanStep::Oversize { consume, .. } => {
+            ScanStep::Oversize {
+                consume, len, cut, ..
+            } => {
                 limits.check_records(held)?;
                 at += consume;
                 decoded
                     .oversize
-                    .push(lines.oversize(&unit[start..at], limits));
+                    .push(lines.oversize(&unit[start..at], len, limits));
                 start = at;
+                if cut && lines.is_json() {
+                    return Err(FramingError::UnexpectedEof);
+                }
             }
-            ScanStep::Skip { consume } | ScanStep::Malformed { consume, .. } if consume > 0 => {
+            // A report can drop no bytes, as a missing comma does: the next step reads on.
+            ScanStep::Malformed {
+                consume, offset, ..
+            } => {
+                at += consume;
+                let from = usize::try_from(offset).map_or(at, |offset| offset.min(at));
+                let item = &unit[from..at];
+                let item = &item[without_whitespace(item)];
+                // A missing comma marks a place between two elements that are both records.
+                if !item.is_empty() {
+                    limits.check_records(held)?;
+                    decoded.malformed.push(item);
+                }
+                if !scanner.discarding() {
+                    start = at;
+                }
+            }
+            ScanStep::Skip { consume } if consume > 0 => {
                 at += consume;
                 if !scanner.discarding() {
                     start = at;
                 }
+            }
+            // The unit ended inside a JSON value, or inside an array before its `]`.
+            ScanStep::Cut { len } if lines.is_json() => {
+                if len > 0 {
+                    limits.check_records(held)?;
+                }
+                return Err(FramingError::UnexpectedEof);
             }
             // A counted frame the end of the unit cut short is dropped.
             _ => break,
@@ -609,8 +665,11 @@ impl Framing for OctetCounting {
     }
 }
 
-/// JSON values back to back, each an object or an array, with optional
-/// whitespace between them.
+/// JSON values back to back, with optional whitespace between them. A value is
+/// an object, an array, a string, a number or a literal, framed and never
+/// parsed. Bytes no value starts with are a bad item, reported in
+/// [`Decoded::malformed`] with the values around it still decoded, and a value
+/// the unit ends inside is [`FramingError::UnexpectedEof`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JsonConcat;
 
@@ -635,23 +694,16 @@ impl Framing for JsonConcat {
         unit: &'a [u8],
         limits: &DecodeLimits,
     ) -> Result<Decoded<'a>, FramingError> {
-        limits.check(unit)?;
-        let mut values = Vec::new();
-        let mut at = skip_leading(unit);
-        while let Some(&first) = unit.get(at) {
-            if first != b'{' && first != b'[' {
-                return Err(FramingError::UnexpectedByte(at));
-            }
-            let end = container_end(unit, at)?;
-            limits.check_records(values.len())?;
-            values.push(&unit[at..end]);
-            at = skip_whitespace(unit, end);
-        }
-        Ok(Decoded::from_records(values, limits))
+        decode_lines(Lines::JsonConcat, unit, limits)
     }
 }
 
-/// A JSON array of the records: `[r1,r2]`.
+/// A JSON array of the records: `[r1,r2]`, each element any JSON value, framed
+/// and never parsed. A bad item is reported in [`Decoded::malformed`] with the
+/// elements around it still decoded: a unit that is not an array, bytes after
+/// its `]` and a stray comma. A missing comma is not reported, and both
+/// elements are records. A unit that ends before the `]` is
+/// [`FramingError::UnexpectedEof`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JsonArray;
 
@@ -674,17 +726,7 @@ impl Framing for JsonArray {
         unit: &'a [u8],
         limits: &DecodeLimits,
     ) -> Result<Decoded<'a>, FramingError> {
-        limits.check(unit)?;
-        let open = skip_leading(unit);
-        if unit.get(open) != Some(&b'[') {
-            return Err(FramingError::NotAnArray(found(unit, open)));
-        }
-        let (elements, after) = array_elements(unit, open, limits)?;
-        end_of_unit(unit, after)?;
-        Ok(Decoded::from_records(
-            elements.into_iter().map(|range| &unit[range]),
-            limits,
-        ))
+        decode_lines(Lines::JsonArray, unit, limits)
     }
 }
 
@@ -1410,30 +1452,6 @@ fn value_end(bytes: &[u8], mut at: usize, close: u8) -> Result<usize, FramingErr
     Err(FramingError::UnexpectedEof)
 }
 
-/// The index past the container that opens at `open`.
-fn container_end(bytes: &[u8], open: usize) -> Result<usize, FramingError> {
-    let mut depth = 0_usize;
-    let mut at = open;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b'"' => {
-                at = string_end(bytes, at)?;
-                continue;
-            }
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(at + 1);
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    }
-    Err(FramingError::UnexpectedEof)
-}
-
 /// The index past the `"` that closes the string opening at `open`.
 fn string_end(bytes: &[u8], open: usize) -> Result<usize, FramingError> {
     let mut escaped = false;
@@ -1502,7 +1520,7 @@ mod tests {
     #[test]
     fn each_framing_decodes_these_records() {
         // (framing, unit, records)
-        let cases: [(&dyn Framing, &[u8], &[&[u8]]); 32] = [
+        let cases: [(&dyn Framing, &[u8], &[&[u8]]); 18] = [
             (
                 &Ndjson,
                 b"{\"a\":1}\r\n\n   \n  {\"b\": 2}  \n\t\r\nlast",
@@ -1538,55 +1556,7 @@ mod tests {
             // lf keeps the spaces of its last line, as of every other.
             (&Lf, b"a\n \t ", &[b"a", b" \t "]),
             (&OCTET, b"", &[]),
-            (
-                &JsonConcat,
-                b" {\"a\":\"}\"} [1,2]\n{}",
-                &[br#"{"a":"}"}"#, b"[1,2]", b"{}"],
-            ),
-            // A leading UTF-8 byte-order mark is skipped like whitespace.
-            (
-                &JsonConcat,
-                b"\xEF\xBB\xBF{\"a\":1} {}",
-                &[br#"{"a":1}"#, b"{}"],
-            ),
-            (&JsonArray, b"\xEF\xBB\xBF [1]", &[b"1"]),
             (&wrapped(), b"\xEF\xBB\xBF{\"records\":[1]}", &[b"1"]),
-            (&JsonArray, b"[]", &[]),
-            (&JsonArray, b"  [  ]  ", &[]),
-            (&JsonArray, b"[1, 2, 3]", &[b"1", b"2", b"3"]),
-            (
-                &JsonArray,
-                b"\n\t [\n  {\"a\":1}  ,  {\"b\":2}\n] \n",
-                &[br#"{"a":1}"#, br#"{"b":2}"#],
-            ),
-            (
-                &JsonArray,
-                br#"["a,b[c]{d}", "plain"]"#,
-                &[br#""a,b[c]{d}""#, br#""plain""#],
-            ),
-            (
-                &JsonArray,
-                br#"["he said \"hi\", then left", 7]"#,
-                &[br#""he said \"hi\", then left""#, b"7"],
-            ),
-            (&JsonArray, br#"["path\\", 1]"#, &[br#""path\\""#, b"1"]),
-            (
-                &JsonArray,
-                br#"[[1,2],[3],{"k":[4,5]}]"#,
-                &[b"[1,2]", b"[3]", br#"{"k":[4,5]}"#],
-            ),
-            (
-                &JsonArray,
-                br#"[{"a":{"b":{"c":[1,{"d":2}]}}}]"#,
-                &[br#"{"a":{"b":{"c":[1,{"d":2}]}}}"#],
-            ),
-            (
-                &JsonArray,
-                "[\"caf\u{e9}\", \"na\u{ef}ve\"]".as_bytes(),
-                &["\"caf\u{e9}\"".as_bytes(), "\"na\u{ef}ve\"".as_bytes()],
-            ),
-            // Framing, not parsing: an element runs to its comma or bracket.
-            (&JsonArray, b"[1 2]", &[b"1 2"]),
             (
                 &wrapped(),
                 br#"{"count": 2, "records": [1, {"a":[2]}], "more": "x"}"#,
@@ -1602,7 +1572,129 @@ mod tests {
                 framing.decode(unit, &ANY),
                 Ok(Decoded {
                     records: records.to_vec(),
-                    oversize: Vec::new()
+                    oversize: Vec::new(),
+                    malformed: Vec::new(),
+                }),
+                "{framing:?} {:?}",
+                String::from_utf8_lossy(unit)
+            );
+        }
+    }
+
+    /// The JSON framings read values off grippo's scanner: a scalar is a
+    /// record, and a bad item lands in `malformed` with the good ones around
+    /// it still in `records`.
+    #[test]
+    fn json_framings_report_a_bad_item_and_keep_the_rest() {
+        // (framing, unit, records, malformed)
+        type Items<'a> = &'a [&'a [u8]];
+        let cases: [(&dyn Framing, &[u8], Items<'_>, Items<'_>); 36] = [
+            (
+                &JsonConcat,
+                b" {\"a\":\"}\"} [1,2]\n{}",
+                &[br#"{"a":"}"}"#, b"[1,2]", b"{}"],
+                &[],
+            ),
+            // A leading UTF-8 byte-order mark is skipped like whitespace.
+            (
+                &JsonConcat,
+                b"\xEF\xBB\xBF{\"a\":1} {}",
+                &[br#"{"a":1}"#, b"{}"],
+                &[],
+            ),
+            // A top-level number, string or literal is a record.
+            (&JsonConcat, br#"{"a":1} 2"#, &[br#"{"a":1}"#, b"2"], &[]),
+            (
+                &JsonConcat,
+                br#"1 "two" true null {}"#,
+                &[b"1", br#""two""#, b"true", b"null", b"{}"],
+                &[],
+            ),
+            // Framing, not parsing: the parser downstream refuses the `nul`.
+            (&JsonConcat, b"[1,nul]", &[b"[1,nul]"], &[]),
+            (&JsonConcat, b"", &[], &[]),
+            // Bytes no value starts with are one bad item, trimmed of whitespace.
+            (
+                &JsonConcat,
+                br#"{"a":1} xyz {"b":2}"#,
+                &[br#"{"a":1}"#, br#"{"b":2}"#],
+                &[b"xyz"],
+            ),
+            (&JsonConcat, b"{} } {}", &[b"{}", b"{}"], &[b"}"]),
+            (&JsonConcat, b"[1,2]]", &[b"[1,2]"], &[b"]"]),
+            (&JsonConcat, b"{},{}", &[b"{}", b"{}"], &[b","]),
+            (&JsonConcat, b"{}x", &[b"{}"], &[b"x"]),
+            (&JsonConcat, b"x", &[], &[b"x"]),
+            (&JsonArray, b"\xEF\xBB\xBF [1]", &[b"1"], &[]),
+            (&JsonArray, b"[]", &[], &[]),
+            (&JsonArray, b"  [  ]  ", &[], &[]),
+            (&JsonArray, b"", &[], &[]),
+            (&JsonArray, b" \n\t ", &[], &[]),
+            (&JsonArray, b"[1, 2, 3]", &[b"1", b"2", b"3"], &[]),
+            (
+                &JsonArray,
+                b"\n\t [\n  {\"a\":1}  ,  {\"b\":2}\n] \n",
+                &[br#"{"a":1}"#, br#"{"b":2}"#],
+                &[],
+            ),
+            (
+                &JsonArray,
+                br#"["a,b[c]{d}", "plain"]"#,
+                &[br#""a,b[c]{d}""#, br#""plain""#],
+                &[],
+            ),
+            (
+                &JsonArray,
+                br#"["he said \"hi\", then left", 7]"#,
+                &[br#""he said \"hi\", then left""#, b"7"],
+                &[],
+            ),
+            (
+                &JsonArray,
+                br#"["path\\", 1]"#,
+                &[br#""path\\""#, b"1"],
+                &[],
+            ),
+            (
+                &JsonArray,
+                br#"[[1,2],[3],{"k":[4,5]}]"#,
+                &[b"[1,2]", b"[3]", br#"{"k":[4,5]}"#],
+                &[],
+            ),
+            (
+                &JsonArray,
+                br#"[{"a":{"b":{"c":[1,{"d":2}]}}}]"#,
+                &[br#"{"a":{"b":{"c":[1,{"d":2}]}}}"#],
+                &[],
+            ),
+            (
+                &JsonArray,
+                "[\"caf\u{e9}\", \"na\u{ef}ve\"]".as_bytes(),
+                &["\"caf\u{e9}\"".as_bytes(), "\"na\u{ef}ve\"".as_bytes()],
+                &[],
+            ),
+            (&JsonArray, b"[1,nul]", &[b"1", b"nul"], &[]),
+            // Not an array at all: the whole unit is one bad item.
+            (&JsonArray, br#"{"a":1}"#, &[], &[br#"{"a":1}"#]),
+            (&JsonArray, b"[1, 2] junk", &[b"1", b"2"], &[b"junk"]),
+            (&JsonArray, b"[1]]", &[b"1"], &[b"]"]),
+            (&JsonArray, b"[1][2]", &[b"1"], &[b"[2]"]),
+            // The comma before the `]` is reported at the `]`.
+            (&JsonArray, b"[1, 2, ]", &[b"1", b"2"], &[b"]"]),
+            (&JsonArray, b"[, 1]", &[b"1"], &[b","]),
+            (&JsonArray, b"[1,, 2]", &[b"1", b"2"], &[b","]),
+            // A missing comma is no item: both elements are records.
+            (&JsonArray, b"[1 2]", &[b"1", b"2"], &[]),
+            (&JsonArray, br#"["a" "b"]"#, &[br#""a""#, br#""b""#], &[]),
+            (&JsonArray, b"[1}]", &[b"1"], &[b"}", b"]"]),
+        ];
+        for (framing, unit, records, malformed) in cases {
+            assert_eq!(
+                framing.decode(unit, &ANY),
+                Ok(Decoded {
+                    records: records.to_vec(),
+                    oversize: Vec::new(),
+                    malformed: malformed.to_vec(),
                 }),
                 "{framing:?} {:?}",
                 String::from_utf8_lossy(unit)
@@ -1611,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_units_are_refused() {
+    fn a_unit_cut_short_or_unframed_is_refused() {
         let tiny = DecodeLimits {
             max_decoded_bytes: 3,
             ..ANY
@@ -1619,29 +1711,15 @@ mod tests {
         let not_an_array = |found: &str| FramingError::NotAnArray(found.to_string());
         let eof = FramingError::UnexpectedEof;
         // (framing, unit, limits, error)
-        let cases: [(&dyn Framing, &[u8], DecodeLimits, FramingError); 20] = [
-            (
-                &JsonArray,
-                br#"{"a":1}"#,
-                ANY,
-                not_an_array("byte 0x7b ('{')"),
-            ),
-            (&JsonArray, b"", ANY, not_an_array("end of input")),
-            (&JsonArray, b" \n\t ", ANY, not_an_array("end of input")),
+        let cases: [(&dyn Framing, &[u8], DecodeLimits, FramingError); 14] = [
+            // The unit ends inside a value, or inside an array before its `]`.
             (&JsonArray, b"[1, 2", ANY, eof.clone()),
             (&JsonArray, br#"["unclosed]"#, ANY, eof.clone()),
             (&JsonArray, b"[", ANY, eof.clone()),
-            (
-                &JsonArray,
-                b"[1, 2] junk",
-                ANY,
-                FramingError::TrailingGarbage(7),
-            ),
-            (&JsonArray, b"[1]]", ANY, FramingError::TrailingGarbage(3)),
-            (&JsonArray, b"[1, 2, ]", ANY, FramingError::EmptyElement(7)),
-            (&JsonArray, b"[, 1]", ANY, FramingError::EmptyElement(1)),
-            (&JsonArray, b"[1,, 2]", ANY, FramingError::EmptyElement(3)),
-            (&JsonArray, b"[1}]", ANY, FramingError::Unbalanced(2)),
+            (&JsonArray, b"[1,", ANY, eof.clone()),
+            (&JsonArray, br#"[{"a":1}"#, ANY, eof.clone()),
+            (&JsonConcat, br#"{"a":1} {"b":"#, ANY, eof.clone()),
+            (&JsonConcat, b"[1,2", ANY, eof.clone()),
             (
                 &wrapped(),
                 b"[1]",
@@ -1669,12 +1747,6 @@ mod tests {
             ),
             (&wrapped(), br#"{"a":}"#, ANY, FramingError::EmptyElement(5)),
             (
-                &JsonConcat,
-                br#"{"a":1} 2"#,
-                ANY,
-                FramingError::UnexpectedByte(8),
-            ),
-            (
                 &Ndjson,
                 b"1234",
                 tiny,
@@ -1694,8 +1766,9 @@ mod tests {
 
     /// A unit of `max_records` records decodes, and one more refuses it whole,
     /// at the default limit and a small one. Blank lines are no records, an
-    /// oversize record is one, and what follows the record past the limit is
-    /// never framed, so a malformed tail still answers `TooManyRecords`.
+    /// oversize record and a malformed item each are one, and what follows
+    /// the record past the limit is never framed, so a cut tail still answers
+    /// `TooManyRecords`.
     #[test]
     fn a_unit_over_max_records_is_refused_whole() {
         let cap = DecodeLimits::DEFAULT_MAX_RECORDS;
@@ -1721,6 +1794,9 @@ mod tests {
             (&OCTET, b"3 <ab3 <cd3 <ef".to_vec(), 2, over(2)),
             (&JsonArray, b"[1,2,{\"unclosed".to_vec(), 2, over(2)),
             (&JsonConcat, b"{}[]{}".to_vec(), 2, over(2)),
+            (&JsonConcat, b"{} x".to_vec(), 2, Ok(2)),
+            (&JsonConcat, b"{} x {}".to_vec(), 2, over(2)),
+            (&JsonArray, b"[1,,,2]".to_vec(), 2, over(2)),
             (&wrapped, br#"{"records":[1,2,3]}"#.to_vec(), 2, over(2)),
             (&wrapped, br#"{"records":[1,2]}"#.to_vec(), 2, Ok(2)),
             (&Single, b"one".to_vec(), 1, Ok(1)),
@@ -1729,7 +1805,7 @@ mod tests {
         for (framing, unit, max_records, want) in cases {
             let got = framing
                 .decode(&unit, &limited(max_records))
-                .map(|d| d.records.len() + d.oversize.len());
+                .map(|d| d.records.len() + d.oversize.len() + d.malformed.len());
             assert_eq!(got, want, "{framing:?} {} bytes", unit.len());
         }
     }
@@ -1738,7 +1814,7 @@ mod tests {
     fn records_over_the_limit_are_reported_not_returned() {
         // (framing, unit, records, oversize)
         type Records = &'static [&'static [u8]];
-        let cases: [(&dyn Framing, &[u8], Records, Records); 7] = [
+        let cases: [(&dyn Framing, &[u8], Records, Records); 10] = [
             (
                 &Ndjson,
                 b"abc\n abcdef \nxy",
@@ -1762,6 +1838,15 @@ mod tests {
                 &[b"1", b"2"],
                 &[br#""long""#],
             ),
+            (&JsonArray, b"[1, [2,3,4], 5]", &[b"1", b"5"], &[b"[2,3,4]"]),
+            (
+                &JsonConcat,
+                br#"{} {"long":1} 2"#,
+                &[b"{}", b"2"],
+                &[br#"{"long":1}"#],
+            ),
+            // A number the end of input ends is a whole record, over the limit or not.
+            (&JsonConcat, b"{} 123456", &[b"{}"], &[b"123456"]),
             (&Single, b"abcde", &[], &[b"abcde"]),
         ];
         for (framing, unit, records, oversize) in cases {
@@ -1769,7 +1854,8 @@ mod tests {
                 framing.decode(unit, &SMALL),
                 Ok(Decoded {
                     records: records.to_vec(),
-                    oversize: oversize.to_vec()
+                    oversize: oversize.to_vec(),
+                    malformed: Vec::new(),
                 }),
                 "{framing:?} {:?}",
                 String::from_utf8_lossy(unit)

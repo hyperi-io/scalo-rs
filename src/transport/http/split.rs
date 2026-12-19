@@ -89,7 +89,9 @@ impl BodySplit {
             },
             Self::Framed(framing) => match framing.decode(body, &LIMITS) {
                 Err(FramingError::TooManyRecords { max }) => BodyParts::TooMany(max),
-                Ok(decoded) if decoded.oversize.is_empty() => BodyParts::Each(decoded.records),
+                Ok(decoded) if decoded.oversize.is_empty() && decoded.malformed.is_empty() => {
+                    BodyParts::Each(decoded.records)
+                }
                 Ok(_) | Err(_) => BodyParts::Whole,
             },
         }

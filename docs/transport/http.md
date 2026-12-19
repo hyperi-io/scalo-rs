@@ -77,7 +77,7 @@ On the receive side `framing` splits each body into records. `single`, the defau
 - `json_array`: one record per element, when every element parses. An array nested deeper than 65, one holding an element that doesn't parse or anything after its `]`, and a body that is not an array stay one record, for the consumer's parser to refuse. `[]` is answered 200 and queues nothing.
 - `ndjson`: one record per non-blank line, trimmed, when there are two or more and the first is a whole JSON value. A pretty-printed object, a first line that is not JSON or nests deeper than 64, and a single line stay one record. A later bad line is a record of its own.
 - `json`: receive only, for a path that takes both formats. A body splits as `json_array`, and one that doesn't splits as `ndjson`, so lines that are each an array split too. A sender built with it is refused.
-- Any other framing, an app's own included: the records it decodes. A body it can't decode stays one record.
+- Any other framing, an app's own included: the records it decodes. A body it can't decode, or that holds an oversize or malformed item, stays one record.
 
 A body of more than 100000 records is 413, with a text body naming the cap, and nothing of it is queued, so its sender retries it smaller. A scalo sender reads that 413 as `MessageTooLarge`.
 

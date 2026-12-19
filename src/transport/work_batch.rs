@@ -464,21 +464,23 @@ impl<T: CommitToken> WorkBatch<T> {
 
     /// One record per element of a top-level JSON array blob, each a zero-copy
     /// view of it. Elements are framed, not parsed, as [`JsonArray`] decodes,
-    /// and `[]` yields no records. An element over `limits.max_record_bytes`
-    /// is a dead letter holding its first `max_record_bytes`.
+    /// and `[]` yields no records. An element over `limits.max_record_bytes`,
+    /// and an item that is no element, such as a stray comma, bytes after the
+    /// `]` or a blob that is not an array, is a dead letter holding its first
+    /// `max_record_bytes`.
     ///
     /// # Errors
     ///
-    /// [`FramingError`] when the blob is not one well-framed array, is over
-    /// `limits.max_decoded_bytes`, or holds more than `limits.max_records`
-    /// elements.
+    /// [`FramingError`] when the blob ends before the `]` of its array, is
+    /// over `limits.max_decoded_bytes`, or holds more than `limits.max_records`
+    /// elements and dead letters.
     pub fn from_json_array(blob: Bytes, limits: &DecodeLimits) -> Result<Self, FramingError> {
         let decoded = JsonArray.decode(&blob, limits)?;
         Ok(Self::json_records(&blob, decoded, limits))
     }
 
     /// `decoded`, slices of `blob`, as JSON records sharing its allocation,
-    /// and its oversize records as dead letters.
+    /// and its oversize records and malformed items as dead letters.
     fn json_records(blob: &Bytes, decoded: Decoded<'_>, limits: &DecodeLimits) -> Self {
         let records = decoded
             .records
@@ -494,19 +496,28 @@ impl<T: CommitToken> WorkBatch<T> {
             })
             .collect();
         let max = limits.max_record_bytes;
-        let dlq_entries = decoded
-            .oversize
-            .into_iter()
-            .map(|record| FilteredDlqEntry {
-                payload: record.get(..max).unwrap_or(record).to_vec(),
+        let oversize = decoded.oversize.into_iter().map(|record| FilteredDlqEntry {
+            payload: record.get(..max).unwrap_or(record).to_vec(),
+            key: None,
+            reason: format!(
+                "record of {} bytes exceeds max_record_bytes {max}; the first {max} bytes \
+                 are kept",
+                record.len()
+            ),
+        });
+        let malformed = decoded.malformed.into_iter().map(|item| {
+            let kept = if item.len() > max {
+                format!("; the first {max} bytes are kept")
+            } else {
+                String::new()
+            };
+            FilteredDlqEntry {
+                payload: item.get(..max).unwrap_or(item).to_vec(),
                 key: None,
-                reason: format!(
-                    "record of {} bytes exceeds max_record_bytes {max}; the first {max} bytes \
-                     are kept",
-                    record.len()
-                ),
-            })
-            .collect();
+                reason: format!("malformed JSON item of {} bytes{kept}", item.len()),
+            }
+        });
+        let dlq_entries = oversize.chain(malformed).collect();
         Self {
             records,
             commit_tokens: Vec::new(),
@@ -1044,8 +1055,8 @@ mod tests {
     // How each blob splits is tested with the framings in crate::framing.
 
     /// A framed blob becomes JSON records sharing it, a record over
-    /// `max_record_bytes` a dead letter holding its head, and a blob over
-    /// `max_records` or not framed an error, never an empty batch.
+    /// `max_record_bytes` or a malformed item a dead letter holding its head,
+    /// and a blob over `max_records` or cut short an error.
     #[test]
     fn framed_blobs_become_json_records_sharing_the_blob() {
         type Decode = fn(Bytes, &DecodeLimits) -> Result<WorkBatch<TestToken>, FramingError>;
@@ -1141,11 +1152,11 @@ mod tests {
                 &[],
             ),
             (
-                "not an array",
+                "an array cut short",
                 array,
-                b"nope",
+                b"[1,2",
                 any,
-                Err(FramingError::NotAnArray("byte 0x6e ('n')".into())),
+                Err(FramingError::UnexpectedEof),
                 &[],
             ),
         ];
@@ -1178,6 +1189,45 @@ mod tests {
                 assert!(reason.starts_with(want_reason), "{case}: {reason}");
             }
             assert!(batch.commit_tokens.is_empty(), "{case}");
+        }
+    }
+
+    /// A malformed item of a JSON array blob is a dead letter holding its head,
+    /// and the elements around it are records.
+    #[test]
+    fn a_malformed_json_item_is_a_dead_letter() {
+        type Items<'a> = &'a [&'a [u8]];
+        let any = DecodeLimits::UNBOUNDED;
+        let short = DecodeLimits {
+            max_record_bytes: 3,
+            ..any
+        };
+        // (blob, limits, records, dead letter head, reason)
+        let rows: [(&[u8], DecodeLimits, Items<'_>, &[u8], &str); 3] = [
+            (b"nope", any, &[], b"nope", "malformed JSON item of 4 bytes"),
+            (
+                b"[1,2] x",
+                short,
+                &[b"1", b"2"],
+                b"x",
+                "malformed JSON item of 1 bytes",
+            ),
+            (
+                b"{\"a\":1}",
+                short,
+                &[],
+                b"{\"a",
+                "malformed JSON item of 7 bytes; the first 3 bytes are kept",
+            ),
+        ];
+        for (blob, limits, records, head, reason) in rows {
+            let blob = Bytes::from_static(blob);
+            let batch = WorkBatch::<TestToken>::from_json_array(blob, &limits).unwrap();
+            let payloads: Vec<&[u8]> = batch.records.iter().map(|r| r.payload.as_ref()).collect();
+            assert_eq!(payloads, records, "{reason}");
+            assert_eq!(batch.dlq_entries.len(), 1, "{reason}");
+            assert_eq!(batch.dlq_entries[0].payload, head, "{reason}");
+            assert_eq!(batch.dlq_entries[0].reason, reason);
         }
     }
 }

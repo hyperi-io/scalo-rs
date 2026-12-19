@@ -2336,7 +2336,7 @@ mod tests {
         SplitWant::Records(items.iter().map(|i| (*i).into()).collect())
     }
 
-    /// Rows for `json_array` and `single`.
+    /// Rows for `json_array`, `json_concat` and `single`.
     #[cfg(feature = "http-server")]
     fn array_split_rows() -> Vec<SplitRow> {
         use crate::parse_guard::MAX_PARSE_DEPTH;
@@ -2422,6 +2422,24 @@ mod tests {
                 "json_array",
                 format!("[{}]", ones(cap + 1, ",")),
                 Refused,
+            ),
+            (
+                "json_concat values as sent, a number included",
+                "json_concat",
+                format!("{wide} [1,2] 3"),
+                split_records(&[wide, "[1,2]", "3"]),
+            ),
+            (
+                "json_concat with a bad item between values",
+                "json_concat",
+                r#"{"a":1} x {"b":2}"#.into(),
+                Whole,
+            ),
+            (
+                "json_concat cut short",
+                "json_concat",
+                r#"{"a":1} {"b":"#.into(),
+                Whole,
             ),
             (
                 "single keeps an array whole",
