@@ -83,7 +83,7 @@ mod yaml_file;
 
 pub use load::{
     Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_managed_text,
-    load_typed_strict, log_deferred,
+    load_typed_strict, load_typed_with, log_deferred,
 };
 pub use managed::ManagedSource;
 
