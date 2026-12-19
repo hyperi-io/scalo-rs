@@ -12,6 +12,7 @@ use semver::{Version, VersionReq};
 
 use super::queue::{scan, segment_filename, segments};
 use super::state::{Persistence, QueueState, RECV_METADATA};
+use crate::io::write_durable;
 
 /// The version stamped in `version/contents`. It names the on-disk format, so
 /// it never follows scalo's release. 0.8 adds a record count and a decoded
@@ -117,7 +118,7 @@ pub(crate) fn check_queue_version(base: &Path) -> io::Result<()> {
         return Ok(());
     }
     if readable(&text) {
-        stamp_synced(&file)?;
+        write_durable(&file, format!("{QUEUE_FORMAT_VERSION}\n").as_bytes())?;
         tracing::info!(
             path = %base.display(),
             from = %named,
@@ -161,13 +162,6 @@ pub(crate) fn check_queue_version(base: &Path) -> io::Result<()> {
             segment_bytes(base)?
         ))),
     }
-}
-
-/// Writes this format's stamp to `file` and flushes it to disk.
-fn stamp_synced(file: &Path) -> io::Result<()> {
-    let mut stamp = std::fs::File::create(file)?;
-    io::Write::write_all(&mut stamp, format!("{QUEUE_FORMAT_VERSION}\n").as_bytes())?;
-    stamp.sync_all()
 }
 
 /// The unread entries and their bytes from the saved read position, walking

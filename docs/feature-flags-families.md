@@ -70,9 +70,9 @@ Workers, parsing and rules:
 
 Queues and sinks:
 
-- `tiered-sink` pulls `transport`, `concurrency`, `tokio`, `tokio-util` (its shutdown token) and `compression` for its spill codec. It also pulls `libc` for `disk_aware`'s `statvfs`, `windows` for `GetDiskFreeSpaceExW` on Windows and the spill cache's crates (`futures-util`, `semver`, `parking_lot`) but not the `spool` feature. Its `snappy` codec needs `compression-snappy` as well: `TieredSink` keeps a separate cache and the standalone `Spool` type needs `spool`.
+- `tiered-sink` pulls `transport`, `concurrency`, `tokio`, `tokio-util` (its shutdown token), `compression` for its spill codec and `io` for `write_durable`. It also pulls `libc` for `disk_aware`'s `statvfs`, `windows` for `GetDiskFreeSpaceExW` on Windows and the spill cache's crates (`futures-util`, `semver`, `parking_lot`) but not the `spool` feature. Its `snappy` codec needs `compression-snappy` as well: `TieredSink` keeps a separate cache and the standalone `Spool` type needs `spool`.
 - `spool` and `tiered-sink` both compile `src/yaque`, the queue copied from yaque, whose version `src/yaque/mod.rs` records. It pulls `futures-util` for the in-process wake, `parking_lot` and `tracing`. No file watcher and no process table: the OS holds the queue's locks.
-- `spool` pulls `compression` for its zstd codec, `concurrency` for its timed sync, `semver` to check a queue's version file and `tokio`. `Spool::open` opens the queue on tokio's blocking pool and needs a tokio runtime.
+- `spool` pulls `compression` for its zstd codec, `io` for `write_durable` (the queue's saved position and format stamp), `concurrency` for its timed sync, `semver` to check a queue's version file and `tokio`. `Spool::open` opens the queue on tokio's blocking pool and needs a tokio runtime.
 - With `memory`, `Spool::with_memory_guard` and `TieredSink::with_memory_guard` reserve each record before the read that loads it.
 - `dlq` needs `concurrency` (for the `BackgroundSink` actor that drains queued entries). `metrics`, `worker-pool`, `tiered-sink` and `transport-kafka` pull it for their `PeriodicWorker` timers. It adds no crate any of them lacked.
 

@@ -7,6 +7,8 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::io::write_durable;
+
 /// The file the receiver keeps its position in: the segment, then the byte
 /// offset in it, as two big-endian u64.
 pub(crate) const RECV_METADATA: &str = "recv-metadata";
@@ -20,6 +22,14 @@ pub(crate) struct QueueState {
 }
 
 impl QueueState {
+    /// The 16 bytes saved: the segment, then the offset, each big-endian.
+    fn encode(self) -> [u8; 16] {
+        let mut bytes = [0_u8; 16];
+        bytes[..8].copy_from_slice(&self.segment.to_be_bytes());
+        bytes[8..].copy_from_slice(&self.position.to_be_bytes());
+        bytes
+    }
+
     /// The start of the next segment.
     pub(crate) fn next_segment(self) -> Self {
         Self {
@@ -69,36 +79,17 @@ impl Persistence {
     ///
     /// The write's or the rename's error.
     pub(crate) fn save(&self, state: QueueState) -> io::Result<()> {
-        write_position(&self.path, &self.temporary, state, false)
+        std::fs::write(&self.temporary, state.encode())?;
+        std::fs::rename(&self.temporary, &self.path)
     }
 }
 
-/// Writes `state` to `path` through `temporary` and a rename, syncing both
-/// and the directory when `sync`.
+/// Writes `state` to `path` with [`write_durable`], so it survives a power
+/// loss.
 ///
 /// # Errors
 ///
 /// The write's, sync's or rename's error.
-pub(crate) fn write_position(
-    path: &Path,
-    temporary: &Path,
-    state: QueueState,
-    sync: bool,
-) -> io::Result<()> {
-    let mut bytes = [0_u8; 16];
-    bytes[..8].copy_from_slice(&state.segment.to_be_bytes());
-    bytes[8..].copy_from_slice(&state.position.to_be_bytes());
-    if sync {
-        let mut file = std::fs::File::create(temporary)?;
-        io::Write::write_all(&mut file, &bytes)?;
-        file.sync_all()?;
-    } else {
-        std::fs::write(temporary, bytes)?;
-    }
-    std::fs::rename(temporary, path)?;
-    #[cfg(unix)]
-    if sync && let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+pub(crate) fn write_position_durable(path: &Path, state: QueueState) -> io::Result<()> {
+    write_durable(path, &state.encode())
 }
