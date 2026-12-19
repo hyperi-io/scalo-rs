@@ -41,7 +41,10 @@ Start here:
 - [architecture.md](architecture.md): module map, dependency graph, layering.
 - [integration.md](integration.md): "I'm building a data-plane app" walkthrough.
 - [auto-wiring.md](auto-wiring.md): what's wired into what, and why.
-- [feature-flags.md](feature-flags.md): feature tree, native deps, recommended bundles.
+- [feature-flags.md](feature-flags.md): feature tiers, native deps, recommended bundles.
+- [feature-flags-families.md](feature-flags-families.md): transport, DLQ, secrets, OpenTelemetry and directory-config features.
+- [feature-flags-standalone.md](feature-flags-standalone.md): the standalone features.
+- [feature-flags-not-in-full.md](feature-flags-not-in-full.md): features left out of `full`.
 - [crate.md](crate.md): the crates.io landing page.
 
 Data plane:
@@ -163,8 +166,12 @@ Other subsystems:
 - [api/secrets.md](api/secrets.md): OpenBao/Vault, AWS Secrets Manager.
 - [api/http-server.md](api/http-server.md): axum server, probe wiring, route extensions.
 - [api/tls.md](api/tls.md): the one client and server TLS section, certificate reload from file or secret, handshake helper.
-- [tls-profiles.md](tls-profiles.md): the `cnsa2` and `cnsa2-strict` profiles, TLS exceptions, who can connect and what they cost.
-- [tls-kafka.md](tls-kafka.md): the profile and its exception on librdkafka's OpenSSL, the `OPENSSL_CONF` floor, and managed Kafka services.
+- [tls-profiles.md](tls-profiles.md): the `cnsa2`, `cnsa2-strict` and `public-web` profiles, FIPS and failure messages.
+- [tls-exceptions.md](tls-exceptions.md): widening a profile for one connection.
+- [tls-profiles-peers.md](tls-profiles-peers.md): which peers connect to each profile.
+- [tls-profiles-cost.md](tls-profiles-cost.md): what each profile costs in CPU and bytes.
+- [tls-kafka.md](tls-kafka.md): the profile and its exception on librdkafka's OpenSSL and the `OPENSSL_CONF` floor.
+- [tls-kafka-managed.md](tls-kafka-managed.md): Amazon MSK, Confluent Cloud and Redpanda Cloud.
 - [api/http-client.md](api/http-client.md): `reqwest` + retry + request signing.
 - [api/directory-config.md](api/directory-config.md): YAML directory store with optional `git2`.
 - [api/concurrency.md](api/concurrency.md): `BackgroundSink`, `PeriodicWorker`, `ActorHandle`.

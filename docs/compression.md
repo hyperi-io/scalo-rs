@@ -1,6 +1,6 @@
 # Compression
 
-Every scalo surface that compresses reads one key shape, and runs one engine where scalo does the compressing.
+Every scalo surface that compresses reads one config key, and runs one engine where scalo does the compressing.
 
 ```yaml
 compression: {codec: zstd, level: 3}
@@ -20,10 +20,10 @@ Each surface lists its codecs in an `Accepts`, and refuses anything else when it
 | --- | --- | --- | --- | --- |
 | Tiered sink spill | `compression` | none, zstd, lz4, snappy (with `compression-snappy`) | yes | zstd 3 |
 | Rotated files: DLQ, file output, `io::FileWriterConfig` | `compress_rotated` | none, gzip, zstd | yes | gzip 6 |
-| Rotated files: file transport | `compress_rotated` | none, gzip, zstd | yes | none |
-| HTTP send | `transport.http.compression` | none, gzip, zstd | yes | none |
-| OTLP | `transport.otlp.compression` | none, gzip | no | none |
-| gRPC client | `transport.grpc.compression` | none, gzip, zstd (with `compression`) | no | none |
+| Rotated files: file transport | `compress_rotated` | none, gzip, zstd | yes | `none` |
+| HTTP send | `transport.http.compression` | none, gzip, zstd | yes | `none` |
+| OTLP | `transport.otlp.compression` | none, gzip | no | `none` |
+| gRPC client | `transport.grpc.compression` | none, gzip, zstd (with `compression`) | no | `none` |
 | Vector-compat client | `VectorCompatClient::with_compression` | none, gzip, zstd (with `compression`) | no | gzip |
 | Kafka producer | `kafka.sizing.producer.compression` | all five | yes | zstd 3 |
 
@@ -33,16 +33,28 @@ Each surface lists its codecs in an `Accepts`, and refuses anything else when it
 - Rotated files past the six newest get the codec's suffix, `.gz` or `.zst`. Retention reads every suffix, so changing the codec keeps old files in the count.
 - GeoIP downloads are gzip because the provider packages them that way, read through flate2 directly and never from config.
 - A spool or tiered sink names the codec in each record, so a codec change still drains what was spilled. [pipeline/spool-compression.md](pipeline/spool-compression.md#compression) says which codec suits which host.
+
+## Engines and features
+
 The engines need features. The `compression` feature compiles the zstd, LZ4 and gzip engines, and tonic's gzip and zstd. `compression-snappy` adds snappy. tonic's zstd, and the zstd C library under it, comes only with `compression`, so gRPC zstd needs it. `tiered-sink`, `io` and `transport-http` each pull `compression`. Where a dependency applies a fixed codec, the feature pulls only that codec: `transport-grpc` turns on tonic's gzip, `transport-otlp` tonic's gzip and `flate2`, and `geoip-download` `flate2`.
+
+## Compressor API
+
+The table lists each entry point and what it is for.
 
 | API | For |
 | --- | --- |
-| `Compressor::new(compression)` | Blocks in a loop. `compress_into(src, dst)` and `decompress_into(src, dst, limit)` reuse the codec context and `dst`, so a loop allocates only what `dst` grows by |
-| `CompressorPool::new(compression)` | Callers compressing at once, such as concurrent sends. Each call takes an idle `Compressor` or makes one, and returns it, so the pool holds as many as were ever busy together |
+| `Compressor::new(compression)` | Blocks in a loop |
+| `CompressorPool::new(compression)` | Callers compressing at once |
 | `Compression::compress(src)`, `decompress(src, limit)` | One block, with a context made for it |
-| `Compression::encoder(writer)`, `decoder(reader)` | Streams. `Encoder::finish` writes the trailer. Wrap a decoder in `Read::take` for untrusted input |
-| `Codec::tag()`, `Codec::from_tag(byte)` | One stable byte per codec, for a store scalo owns |
-| `Codec::extension()` | The file suffix of what an `Encoder` writes |
+| `Compression::encoder(writer)`, `decoder(reader)` | Streams |
+| `Codec::tag()`, `Codec::from_tag(byte)` | One stable byte per codec |
+| `Codec::extension()` | The file suffix an `Encoder` writes |
+
+- `compress_into(src, dst)` and `decompress_into(src, dst, limit)` on a `Compressor` reuse the codec context and `dst`, so a loop allocates only what `dst` grows by.
+- A `CompressorPool` suits concurrent sends. Each call takes an idle `Compressor` or makes one, and returns it, so the pool holds as many as were ever busy together.
+- `Encoder::finish` writes the trailer. Wrap a decoder in `Read::take` for untrusted input.
+- The tag byte is for a store scalo owns.
 
 zstd and gzip blocks and streams are one format. For LZ4 and snappy the block is the raw block (LZ4 with a 4-byte little-endian length in front, as `lz4_flex::compress_prepend_size` writes it) and the stream is the framed format, so each is read by the form that wrote it. `decompress_into` answers bytes that are not the codec's with `InvalidData`, and output past `limit` with `FileTooLarge`.
 
