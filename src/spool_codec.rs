@@ -223,8 +223,9 @@ pub(crate) struct Entry<'a> {
 /// Why a stored entry did not decode.
 #[derive(Debug)]
 pub(crate) enum Unreadable {
-    /// It failed its CRC, or decodes to more or fewer bytes than its prefix
-    /// names. Dropped and counted.
+    /// It failed its CRC, decodes to more or fewer bytes than its prefix
+    /// names, or has an empty body under a codec that compresses. Dropped and
+    /// counted.
     Damaged(CorruptionError),
     /// It names a codec this build lacks, or does not decompress or decode
     /// under its own. Kept.
@@ -303,7 +304,9 @@ impl Decoders {
     /// # Errors
     /// [`Unreadable::Codec`] for a codec this build does not know or lacks, or
     /// a body that does not decompress under it. [`Unreadable::Damaged`] for a
-    /// body that decodes past its cap or short of its named length.
+    /// body that decodes past its cap or short of its named length, and for an
+    /// empty body under any codec but none, since every compressor writes
+    /// something for an empty record.
     pub(crate) fn decode_into(
         &mut self,
         entry: &Entry<'_>,
@@ -315,6 +318,11 @@ impl Decoders {
                 "the entry names codec tag {tag}, which this build does not know"
             ))
         })?;
+        if entry.body.is_empty() && codec != Codec::None {
+            return Err(Unreadable::Damaged(CorruptionError(format!(
+                "the entry's {codec} body is empty"
+            ))));
+        }
         let slot = &mut self.engines[usize::from(codec.tag())];
         if slot.is_none() {
             *slot = Some(
@@ -1305,6 +1313,31 @@ mod tests {
                 if !damaged {
                     assert_eq!(out, record, "{codec} {case}");
                 }
+            }
+        }
+    }
+
+    /// A compressed entry with an empty body is damaged, in either prefix
+    /// format. An entry that stores its record as it is can hold none.
+    #[test]
+    fn an_empty_compressed_body_is_damaged() {
+        let counted = Counted {
+            records: 1,
+            decoded: 0,
+        };
+        let mut decoders = Decoders::default();
+        for codec in [Codec::Zstd, Codec::Lz4, Codec::None] {
+            for (format, framed) in [
+                ("counted", prefix(codec, true, 1, counted, &[]).to_vec()),
+                ("previous", previous_prefix(codec, true, 1, &[]).to_vec()),
+            ] {
+                let mut out = Vec::new();
+                let decoded = decoders.decode_into(&unframe(&framed).unwrap(), &mut out, 1 << 20);
+                assert_eq!(
+                    matches!(decoded, Err(Unreadable::Damaged(_))),
+                    codec != Codec::None,
+                    "{codec} {format}: {decoded:?}"
+                );
             }
         }
     }

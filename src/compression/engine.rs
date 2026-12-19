@@ -93,7 +93,8 @@ impl Compressor {
     }
 
     /// Replaces `dst` with `src` decompressed, refusing more than `limit`
-    /// bytes of output.
+    /// bytes of output. An empty `src` decompresses to nothing, whatever the
+    /// codec.
     ///
     /// # Errors
     ///
@@ -106,6 +107,9 @@ impl Compressor {
         limit: usize,
     ) -> io::Result<()> {
         dst.clear();
+        if src.is_empty() {
+            return Ok(());
+        }
         match &mut self.state {
             State::None => {
                 if src.len() > limit {
@@ -253,7 +257,8 @@ impl Compression {
     }
 
     /// A stream that writes `inner` compressed, in the codec's framed format.
-    /// Call [`Encoder::finish`] to write the trailer.
+    /// Call [`Encoder::finish`] to write the trailer. LZ4 and zstd frames end
+    /// with a content checksum, which a decoder checks.
     ///
     /// # Errors
     ///
@@ -263,8 +268,8 @@ impl Compression {
         let level = compression.effective_level().unwrap_or_default();
         Ok(Encoder(match compression.codec {
             Codec::None => EncoderKind::None(inner),
-            Codec::Zstd => EncoderKind::Zstd(::zstd::stream::write::Encoder::new(inner, level)?),
-            Codec::Lz4 => EncoderKind::Lz4(lz4_flex::frame::FrameEncoder::new(inner)),
+            Codec::Zstd => EncoderKind::Zstd(zstd_codec::encoder(inner, level)?),
+            Codec::Lz4 => EncoderKind::Lz4(lz4_codec::encoder(inner)),
             Codec::Gzip => EncoderKind::Gzip(gzip_codec::encoder(inner, level)),
             #[cfg(feature = "compression-snappy")]
             Codec::Snappy => EncoderKind::Snappy(Box::new(snap::write::FrameEncoder::new(inner))),
@@ -282,8 +287,11 @@ impl Compression {
     ///
     /// `FileTooLarge` for output past `limit`, and an error for bytes that are
     /// not whole frames of this codec, `UnexpectedEof` where the stream is cut
-    /// short.
+    /// short. Empty `src` decodes to nothing.
     pub fn decode_limited(self, src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+        if src.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut dst = Vec::new();
         read_limited(self.decoder(src)?, &mut dst, limit)?;
         Ok(dst)
@@ -591,6 +599,7 @@ mod tests {
     /// What `decode_limited` must do with one input.
     enum Want {
         Whole,
+        Nothing,
         Kind(io::ErrorKind),
         AnyError,
         Anything,
@@ -610,8 +619,17 @@ mod tests {
             let object = [frame(compression, &first), frame(compression, &last)].concat();
             let mid = object.len() / 2;
             let (mut flipped, mut bad_header) = (object.clone(), object.clone());
-            flipped[mid] ^= 0xff;
             bad_header[0] ^= 0xff;
+            // The last frame's text sits in the stream whole, so a flip in it
+            // changes the output without breaking the frame, unless a checksum
+            // catches it.
+            let checked = matches!(codec, Codec::Lz4 | Codec::Zstd);
+            let payload = object.windows(last.len()).position(|w| w == last);
+            assert!(
+                payload.is_some() || !checked,
+                "{codec} stores the last frame's text"
+            );
+            flipped[payload.map_or(mid, |at| at + 3)] ^= 0xff;
             // `none` passes bytes through, so none of these is malformed to it.
             let framed = codec != Codec::None;
             let cut = || {
@@ -636,7 +654,7 @@ mod tests {
                     expected.len() - 1,
                     Want::Kind(FileTooLarge),
                 ),
-                ("empty", &[], 1 << 20, Want::Anything),
+                ("empty", &[], 1 << 20, Want::Nothing),
                 ("cut in the first frame", &object[..1], 1 << 20, cut()),
                 ("cut at half", &object[..mid], 1 << 20, cut()),
                 (
@@ -645,7 +663,16 @@ mod tests {
                     1 << 20,
                     cut(),
                 ),
-                ("flipped byte", &flipped, 1 << 20, Want::Anything),
+                (
+                    "flipped payload byte",
+                    &flipped,
+                    1 << 20,
+                    if checked {
+                        Want::AnyError
+                    } else {
+                        Want::Anything
+                    },
+                ),
                 ("flipped header", &bad_header, 1 << 20, broken()),
                 (
                     "trailing zeros",
@@ -665,6 +692,7 @@ mod tests {
                 let result = compression.decode_limited(input, limit);
                 let met = match (&want, &result) {
                     (Want::Whole, Ok(got)) => *got == expected,
+                    (Want::Nothing, Ok(got)) => got.is_empty(),
                     (Want::Kind(kind), Err(e)) => e.kind() == *kind,
                     (Want::AnyError, result) => result.is_err(),
                     (Want::Anything, _) => true,
@@ -680,10 +708,48 @@ mod tests {
                     );
                 }
             }
+
+            // Snappy has no end marker, so a cut on a chunk boundary is a
+            // shorter stream.
+            if matches!(codec, Codec::Lz4 | Codec::Zstd | Codec::Gzip) {
+                let boundary = frame(compression, &first).len();
+                for n in 1..object.len() {
+                    let result = compression.decode_limited(&object[..n], 1 << 20);
+                    if n == boundary {
+                        assert_eq!(result.unwrap(), first, "{codec} whole first frame");
+                    } else {
+                        let kind = result.as_ref().err().map(io::Error::kind);
+                        let outcome = result.map(|got| got.len());
+                        assert_eq!(kind, Some(UnexpectedEof), "{codec} cut at {n}: {outcome:?}");
+                    }
+                }
+            }
+
+            let unchecked = match codec {
+                Codec::Lz4 => {
+                    let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+                    encoder.write_all(&first).unwrap();
+                    Some(encoder.finish().unwrap())
+                }
+                Codec::Zstd => Some(::zstd::stream::encode_all(&first[..], 0).unwrap()),
+                _ => None,
+            };
+            // Byte 4 of an lz4 or zstd frame holds the flags, and bit 2 is the
+            // content checksum.
+            if let Some(old) = unchecked {
+                assert_ne!(frame(compression, &first)[4] & 0b100, 0, "{codec} checksum");
+                assert_eq!(old[4] & 0b100, 0, "{codec} old frame");
+                assert_eq!(
+                    compression.decode_limited(&old, 1 << 20).unwrap(),
+                    first,
+                    "{codec} frame without a checksum"
+                );
+            }
         }
     }
 
-    /// Output past the limit, and bytes of the wrong codec, are refused.
+    /// Output past the limit, bytes of the wrong codec and a cut block are
+    /// refused, and empty input is empty output.
     #[test]
     fn limit_and_garbage_are_refused() {
         let data = sample();
@@ -695,6 +761,11 @@ mod tests {
                 .decompress_into(&packed, &mut unpacked, data.len() - 1)
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::FileTooLarge, "{codec}: {err}");
+            unpacked.extend_from_slice(b"stale");
+            compressor
+                .decompress_into(&[], &mut unpacked, 1 << 20)
+                .unwrap();
+            assert!(unpacked.is_empty(), "{codec} empty input");
             if codec != Codec::None {
                 assert!(
                     compressor
@@ -702,6 +773,25 @@ mod tests {
                         .is_err(),
                     "{codec}"
                 );
+                assert!(
+                    compressor
+                        .decompress_into(&packed[..packed.len() - 1], &mut unpacked, 1 << 20)
+                        .is_err(),
+                    "{codec} cut"
+                );
+            }
+            if codec == Codec::Lz4 {
+                let framed = frame(Compression::new(codec), &data);
+                for limit in [64, 1 << 20] {
+                    let err = compressor
+                        .decompress_into(&framed, &mut unpacked, limit)
+                        .unwrap_err();
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::InvalidData,
+                        "lz4 frame under {limit}: {err}"
+                    );
+                }
             }
         }
     }
