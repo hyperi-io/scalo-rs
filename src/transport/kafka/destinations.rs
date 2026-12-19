@@ -47,6 +47,11 @@ impl Destinations {
         was_missing
     }
 
+    /// Whether `topic` is missing: reported missing and not delivered to since.
+    pub(super) fn is_missing(&self, topic: &str) -> bool {
+        self.missing.contains(topic)
+    }
+
     /// Whether any destination is missing.
     pub(super) fn any_missing(&self) -> bool {
         !self.missing.is_empty()
@@ -123,6 +128,13 @@ mod tests {
             assert_eq!(destinations.health(), health, "{case}");
             assert_eq!(destinations.missing_topics(), missing, "{case}");
             assert_eq!(destinations.any_missing(), !missing.is_empty(), "{case}");
+            for topic in ["a", "b", "never-sent"] {
+                assert_eq!(
+                    destinations.is_missing(topic),
+                    missing.contains(&topic),
+                    "{case}: {topic}"
+                );
+            }
         }
     }
 
