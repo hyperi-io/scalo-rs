@@ -4357,13 +4357,17 @@ mod tests {
         ];
         let mut faults = Vec::new();
         for (key, value, planted, reason) in cases {
-            let config = KafkaConfig {
+            let mut config = KafkaConfig {
                 brokers: vec!["127.0.0.1:1".to_string()],
                 group: "scalo-quoted".to_string(),
                 topics: vec!["events".to_string()],
                 ..Default::default()
             }
             .with_override(key, value);
+            // A mechanism needs a SASL protocol to pass validate and reach librdkafka.
+            if key.starts_with("sasl.mechanism") {
+                config.security_protocol = "sasl_plaintext".to_string();
+            }
             let errors = [
                 ("transport", KafkaTransport::new(&config).await.err()),
                 (
