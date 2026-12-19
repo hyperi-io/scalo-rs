@@ -143,7 +143,7 @@ auth = [
     "reqwest/query",
     "reqwest/form",
 ]
-http-server = ["axum", "tower", "tower-http", "tokio", "tracing", "dep:hyper", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/server-graceful", "hyper-util/service"]
+http-server = ["axum", "tower", "tower-http", "tokio", "tracing", "base64", "dep:aws-lc-rs", "dep:hyper", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/server-graceful", "hyper-util/service"]
 
 # The zstd, LZ4 and gzip engines behind scalo::compression, and tonic's gzip and zstd: docs/compression.md
 compression = ["zstd", "lz4_flex", "dep:flate2", "tonic?/gzip", "tonic?/zstd"]
@@ -331,6 +331,10 @@ httpdate = { version = ">=1.0.3, <2", optional = true }
 
 # Holds the cached `auth` credential: a hit is one atomic load and never parks.
 arc-swap = { version = ">=1.9.5, <2", optional = true }
+
+# The constant-time compare and the HMAC-SHA256 behind inbound bearer and signed-request checks. The
+# provider rustls already builds, so it adds no crate to the graph.
+aws-lc-rs = { version = ">=1.19, <2", optional = true }
 
 # An explicit aws-lc-rs provider: the graph has both aws-lc-rs and ring, so there is no single process
 # default. `default-features = false` keeps ring out. Never below 0.23.45: RUSTSEC-2026-0285.

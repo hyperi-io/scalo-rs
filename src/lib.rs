@@ -117,7 +117,7 @@ pub mod backoff;
     feature = "transport-pipe",
     feature = "transport-file",
     feature = "transport-syslog",
-    all(feature = "transport-http", feature = "http-server")
+    feature = "http-server"
 ))]
 pub(crate) mod clock;
 
