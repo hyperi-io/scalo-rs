@@ -663,8 +663,11 @@ pub struct TokenPost {
     reading: TokenReading,
 }
 
-/// The form one render mints, boxed so every consumer closure stores as one type.
-type MintedForm = Pin<Box<dyn Future<Output = Result<Vec<(String, String)>, AuthError>> + Send>>;
+/// What one render mints, boxed so every consumer closure stores as one type: the
+/// token URL when the render names it, and the form.
+type MintedForm = Pin<
+    Box<dyn Future<Output = Result<(Option<String>, Vec<(String, String)>), AuthError>> + Send>,
+>;
 
 /// A consumer's closure that renders a token post's form for one exchange.
 type RenderForm = dyn Fn() -> MintedForm + Send + Sync;
@@ -735,7 +738,43 @@ impl TokenPost {
             http: exchange_client(http, false)?,
             token_url,
             form: Vec::new(),
-            render: Some(Box::new(move || -> MintedForm { Box::pin(render()) })),
+            render: Some(Box::new(move || -> MintedForm {
+                let minted = render();
+                Box::pin(async move { Ok((None, minted.await?)) })
+            })),
+            reading: TokenReading::default(),
+        })
+    }
+
+    /// [`Self::minted`] for an endpoint that is itself rendered per exchange: a
+    /// signed assertion whose audience, or a tenant-scoped token URL, changes
+    /// with what is minted. `render` returns the URL to post to and the form.
+    ///
+    /// The URL is checked on every exchange against the rule [`Self::new`]
+    /// applies once: https, or a loopback address. A URL that fails it is
+    /// handed back as [`AuthError::Endpoint`] without anything being posted.
+    /// The POST is never retried inside one exchange, as for [`Self::minted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError::Client`] when the exchange's own client cannot be
+    /// built.
+    pub fn minted_to<F, Fut>(http: &HttpClient, render: F) -> Result<Self, AuthError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(String, Vec<(String, String)>), AuthError>> + Send + 'static,
+    {
+        Ok(Self {
+            http: exchange_client(http, false)?,
+            token_url: String::new(),
+            form: Vec::new(),
+            render: Some(Box::new(move || -> MintedForm {
+                let minted = render();
+                Box::pin(async move {
+                    let (url, form) = minted.await?;
+                    Ok((Some(url), form))
+                })
+            })),
             reading: TokenReading::default(),
         })
     }
@@ -767,9 +806,16 @@ impl fmt::Debug for TokenPost {
 
 impl Exchange for TokenPost {
     async fn acquire(&self) -> Result<Credential, AuthError> {
-        let minted = match self.render {
+        let (rendered_url, minted) = match self.render {
             Some(ref render) => render().await?,
-            None => Vec::new(),
+            None => (None, Vec::new()),
+        };
+        let token_url = match rendered_url {
+            Some(url) => {
+                require_secure_endpoint(&url)?;
+                url
+            }
+            None => self.token_url.clone(),
         };
         let form: Vec<(&str, &str)> = self
             .form
@@ -777,8 +823,8 @@ impl Exchange for TokenPost {
             .chain(&minted)
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        let body = post_form(&self.http, &self.token_url, &form).await?;
-        self.reading.read(&self.token_url, &body)
+        let body = post_form(&self.http, &token_url, &form).await?;
+        self.reading.read(&token_url, &body)
     }
 
     fn timeout(&self) -> Duration {
@@ -893,7 +939,8 @@ fn exchange_client(template: &HttpClient, retry_post: bool) -> Result<HttpClient
 /// The bound on one acquisition: the client's own per-request timeout over
 /// every attempt it may make, so the deadline cannot fire while a retry the
 /// client itself scheduled is still in flight.
-fn exchange_deadline(http: &HttpClient) -> Duration {
+#[must_use]
+pub fn exchange_deadline(http: &HttpClient) -> Duration {
     let config = http.config();
     let attempts = config.max_retries.saturating_add(1);
     Duration::from_secs(config.timeout_secs).saturating_mul(attempts)
@@ -901,8 +948,14 @@ fn exchange_deadline(http: &HttpClient) -> Duration {
 }
 
 /// A token endpoint carries the client secret in the form it is posted, so a
-/// plaintext hop hands that secret to anyone on the path.
-fn require_secure_endpoint(url: &str) -> Result<(), AuthError> {
+/// plaintext hop hands that secret to anyone on the path. Loopback is allowed
+/// so a test fixture needs no certificate.
+///
+/// # Errors
+///
+/// [`AuthError::Endpoint`], naming the endpoint without its query or userinfo,
+/// when `url` does not parse or is neither https nor a loopback address.
+pub fn require_secure_endpoint(url: &str) -> Result<(), AuthError> {
     crate::http_client::require_secure_url(url, false).map_err(|refusal| AuthError::Endpoint {
         url: endpoint_name(url),
         reason: refusal.to_string(),

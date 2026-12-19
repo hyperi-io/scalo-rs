@@ -136,7 +136,8 @@ fn is_transient_status(status: u16) -> bool {
 /// The query and any userinfo are dropped rather than trimmed to a length: a
 /// provider that wants its credential in the URL puts it in either of them, and
 /// the whole point of naming the endpoint is to say which host refused.
-pub(crate) fn endpoint_name(url: &str) -> String {
+#[must_use]
+pub fn endpoint_name(url: &str) -> String {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return "an unparseable endpoint".to_owned();
     };
