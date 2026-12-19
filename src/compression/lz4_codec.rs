@@ -1,14 +1,15 @@
 // Project:   scalo
 // File:      src/compression/lz4_codec.rs
-// Purpose:   LZ4 blocks with a 4-byte length in front and a reused hash table
+// Purpose:   LZ4 blocks with a 4-byte length in front, and a reader for appended frames
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 
 use lz4_flex::block;
+use lz4_flex::frame::FrameDecoder;
 
 use super::engine::{invalid, over_limit};
 
@@ -60,4 +61,26 @@ pub(super) fn decompress_into(src: &[u8], dst: &mut Vec<u8>, limit: usize) -> io
         )));
     }
     Ok(())
+}
+
+/// Reads every frame of the source. `FrameDecoder` reads 0 at the end of each
+/// frame, which `read_to_end` takes for the end of the stream, so this reads
+/// on while the source has bytes.
+pub(super) struct Frames<R: Read>(FrameDecoder<BufReader<R>>);
+
+impl<R: Read> Frames<R> {
+    pub(super) fn new(inner: R) -> Self {
+        Self(FrameDecoder::new(BufReader::new(inner)))
+    }
+}
+
+impl<R: Read> Read for Frames<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.0.read(buf)?;
+            if read > 0 || buf.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
+                return Ok(read);
+            }
+        }
+    }
 }
