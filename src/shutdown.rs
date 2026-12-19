@@ -101,6 +101,26 @@ pub(crate) fn default_termination_grace() -> Duration {
     Duration::from_secs(u64::from(crate::env::DEFAULT_TERMINATION_GRACE_SECONDS))
 }
 
+/// The `shutdown` section, or its defaults with a WARN when it does not parse.
+fn configured() -> ShutdownConfig {
+    ShutdownConfig::from_cascade().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "The shutdown section does not parse, so its defaults apply");
+        ShutdownConfig::default()
+    })
+}
+
+/// The drain deadline [`install_signal_handler`] applies under a termination
+/// grace of `grace`, or `None` for no deadline.
+///
+/// Reads `shutdown.drain_deadline_secs` from the config cascade. Unset it is
+/// `grace` less 10 s, and a `grace` of 10 s or less leaves none. 0 is no
+/// deadline whatever the grace. A supervisor sizes its child's SIGTERM grace
+/// past the result.
+#[must_use]
+pub fn drain_deadline(grace: Duration) -> Option<Duration> {
+    configured().drain_deadline(grace)
+}
+
 /// Get the global shutdown token.
 ///
 /// All modules should clone this token and listen for cancellation
@@ -161,11 +181,7 @@ pub(crate) fn install_signal_handler_with_grace(grace: Duration) -> Cancellation
 
     tokio::spawn(async move {
         signals.next().await;
-        let config = ShutdownConfig::from_cascade().unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "The shutdown section does not parse, so its defaults apply");
-            ShutdownConfig::default()
-        });
-        if let Some(deadline) = config.drain_deadline(grace) {
+        if let Some(deadline) = drain_deadline(grace) {
             start_drain_deadline(deadline);
         }
         tokio::select! {
@@ -474,6 +490,53 @@ mod tests {
                 drain_deadline_secs: configured,
             };
             assert_eq!(config.drain_deadline(grace), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_public_drain_deadline_is_the_grace_less_the_margin_without_config() {
+        let secs = Duration::from_secs;
+        let cases = [
+            (
+                "the default grace",
+                default_termination_grace(),
+                Some(secs(35)),
+            ),
+            ("a longer grace", secs(90), Some(secs(80))),
+            ("one second past the margin", secs(11), Some(secs(1))),
+            ("a grace equal to the margin", secs(10), None),
+            ("a grace under the margin", secs(3), None),
+            ("no grace", Duration::ZERO, None),
+        ];
+        for (name, grace, want) in cases {
+            assert_eq!(drain_deadline(grace), want, "{name}");
+        }
+    }
+
+    #[cfg(feature = "config")]
+    #[test]
+    fn the_public_drain_deadline_reads_the_config_cascade() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "shutdown:\n  drain_deadline_secs: 20\n",
+        )
+        .unwrap();
+        crate::config::setup(crate::config::ConfigOptions {
+            config_paths: vec![dir.path().to_path_buf()],
+            ..crate::config::ConfigOptions::default()
+        })
+        .unwrap();
+
+        let secs = Duration::from_secs;
+        let cases = [
+            ("the default grace", default_termination_grace()),
+            ("a longer grace", secs(90)),
+            ("a grace under the margin", secs(3)),
+            ("no grace", Duration::ZERO),
+        ];
+        for (name, grace) in cases {
+            assert_eq!(drain_deadline(grace), Some(secs(20)), "{name}");
         }
     }
 
