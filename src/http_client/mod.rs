@@ -77,6 +77,7 @@
 //! ```
 
 pub mod config;
+mod proxy;
 pub mod signer;
 
 pub use config::HttpClientConfig;
@@ -316,6 +317,7 @@ impl HttpClient {
             })
             .map_err(|e| HttpClientError::Tls(e.to_string()))?;
         builder = builder.use_preconfigured_tls((*tls).clone());
+        builder = proxy::machine_proxy(builder);
 
         Ok(Self {
             inner: builder.build()?,
@@ -893,9 +895,20 @@ mod tests {
         std::net::SocketAddr,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        serve_on("127.0.0.1:0", answer)
+    }
+
+    /// [`serve`] bound to `bind`.
+    fn serve_on(
+        bind: &str,
+        answer: impl Fn(&[u8]) -> String + Send + 'static,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use std::io::{Read as _, Write as _};
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind(bind).unwrap();
         let addr = listener.local_addr().unwrap();
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let served = std::sync::Arc::clone(&hits);
@@ -1003,6 +1016,158 @@ mod tests {
                 "{:?}",
                 built.err()
             );
+        }
+    }
+
+    /// The proxy environment variables, all unset but `set`. Windows names are
+    /// case-insensitive, so there only the upper-case spelling is written.
+    fn proxy_env<'a>(set: &[(&str, &'a str)]) -> Vec<(&'static str, Option<&'a str>)> {
+        let mut names = vec![
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "REQUEST_METHOD",
+        ];
+        if !cfg!(windows) {
+            names.extend(["http_proxy", "https_proxy", "all_proxy", "no_proxy"]);
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let value = set.iter().find(|(n, _)| *n == name).map(|(_, v)| *v);
+                (name, value)
+            })
+            .collect()
+    }
+
+    /// A loopback target is dialled directly whatever the machine's proxy says,
+    /// and any other target goes through that proxy unless `NO_PROXY` names it.
+    #[tokio::test]
+    async fn loopback_is_reached_directly_and_other_hosts_through_the_proxy() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        // TEST-NET-1: no route reaches it, so only a proxy can answer for it.
+        const FAR: &str = "192.0.2.1";
+
+        let (server, server_hits) = serve(|_| "204 No Content".to_string());
+        let v6 = std::net::TcpListener::bind("[::1]:0")
+            .is_ok()
+            .then(|| serve_on("[::1]:0", |_| "204 No Content".to_string()));
+        // Answers 202 to the absolute-URI request a forward proxy is sent, 400 to anything else.
+        let (proxy, proxy_hits) = serve(|request| {
+            if request.starts_with(format!("GET http://{FAR}/ ").as_bytes()) {
+                "202 Accepted".to_string()
+            } else {
+                "400 Bad Request".to_string()
+            }
+        });
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        // (name, url, proxy, NO_PROXY, wanted status, server hits, proxy hits)
+        let mut rows = vec![
+            (
+                "127.0.0.1, dead proxy",
+                format!("http://127.0.0.1:{}/", server.port()),
+                dead,
+                None,
+                Some(204),
+                1,
+                0,
+            ),
+            (
+                "127.0.0.1, live proxy",
+                format!("http://127.0.0.1:{}/", server.port()),
+                proxy,
+                None,
+                Some(204),
+                1,
+                0,
+            ),
+            (
+                "localhost, dead proxy",
+                format!("http://localhost:{}/", server.port()),
+                dead,
+                None,
+                Some(204),
+                1,
+                0,
+            ),
+            (
+                "far host, live proxy",
+                format!("http://{FAR}/"),
+                proxy,
+                None,
+                Some(202),
+                0,
+                1,
+            ),
+            (
+                "far host, dead proxy",
+                format!("http://{FAR}/"),
+                dead,
+                None,
+                None,
+                0,
+                0,
+            ),
+            (
+                "far host, NO_PROXY",
+                format!("http://{FAR}/"),
+                proxy,
+                Some("192.0.2.0/24"),
+                None,
+                0,
+                0,
+            ),
+        ];
+        // A host without IPv6 loopback has no row for it.
+        if let Some((addr, _)) = &v6 {
+            rows.push((
+                "[::1], dead proxy",
+                format!("http://[::1]:{}/", addr.port()),
+                dead,
+                None,
+                Some(204),
+                0,
+                0,
+            ));
+        }
+
+        for (name, url, via, no_proxy, status, server_wanted, proxy_wanted) in rows {
+            let via = format!("http://{via}");
+            let mut set = vec![("HTTP_PROXY", via.as_str())];
+            if let Some(no_proxy) = no_proxy {
+                set.push(("NO_PROXY", no_proxy));
+            }
+            let client = temp_env::with_vars(proxy_env(&set), || {
+                HttpClient::new(HttpClientConfig {
+                    max_retries: 0,
+                    connect_timeout_secs: 2,
+                    ..HttpClientConfig::default()
+                })
+            })
+            .unwrap();
+
+            let before = (server_hits.load(SeqCst), proxy_hits.load(SeqCst));
+            let answer = client.get(&url).await;
+            assert_eq!(
+                answer.as_ref().ok().map(|r| r.status().as_u16()),
+                status,
+                "{name}: {answer:?}"
+            );
+            let after = (server_hits.load(SeqCst), proxy_hits.load(SeqCst));
+            assert_eq!(
+                (after.0 - before.0, after.1 - before.1),
+                (server_wanted, proxy_wanted),
+                "{name}: hits on the server and the proxy"
+            );
+        }
+        if let Some((_, v6_hits)) = &v6 {
+            assert_eq!(v6_hits.load(SeqCst), 1, "[::1] reached the v6 server");
         }
     }
 
