@@ -43,6 +43,8 @@ let deps = NativeDepsContract::for_scalo_features(
 // deps.apt_packages = ["libgit2-1.9"]
 ```
 
+`NativeDepsContract::COMPILED_FEATURES` is the list of compiled scalo features that need a runtime package, read from the crate's own `cfg!(feature = ...)`. Pass it instead of a hand-kept list: `for_scalo_features(NativeDepsContract::COMPILED_FEATURES, base)`. Cargo unifies features, so it names what the linked binary has. Run from the app's own code (`generate-artefacts` is one). A build tool outside the app reads `Cargo.toml` with `from_cargo_toml()`.
+
 Runtime package names are release-specific, so the mapping needs to know
 which distro release the base image is. `for_features()` takes that release
 as a `BaseDistro` directly, and `for_scalo_features()` resolves it, in order:
@@ -267,6 +269,7 @@ The public native-deps items, each with its job.
 | `NativeDepsContract` | the contract, below |
 | `NativeDepsContract::for_features(&[..], BaseDistro)` | Build for a stated release, nothing inferred |
 | `NativeDepsContract::for_scalo_features(&[..], base)` | Build from feature names, resolving the release |
+| `NativeDepsContract::COMPILED_FEATURES` | The compiled scalo features that need a runtime package |
 | `NativeDepsContract::from_cargo_toml(path, base)` | Parse features out of `Cargo.toml` |
 | `NativeDepsContract::is_empty()` | True if no packages to install |
 | `BaseDistro` | The distro release the package names target |
