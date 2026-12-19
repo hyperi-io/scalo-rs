@@ -36,6 +36,8 @@ Only a Kafka backend has a ceiling, its producer's `message.max.bytes` less 128 
 
 `screen(entries)` runs `cap` and `refusal` over `(entry, tag)` pairs and splits them into `writable` and `refused`, each entry kept with its tag. Pass the entries from `writable` to `write_confirmed`, and settle or count each `Refused { entry, reason, tag }` your own way.
 
+`place_confirmed(entries, give_up, abandon).await` is the loop a caller would otherwise write: it screens, writes, and retries a failing write with backoff until a backend holds the entries, `give_up` (an `Option<tokio::time::Instant>`) comes, or the `abandon` future resolves. The `Placement` it returns lists the `placed` entries, the `dropped` ones with `DropReason::TooLarge` or `Disabled`, and an `end` of `Settled`, `GaveUp`, `Abandoned` or `Closed`. A retry counts in `pipeline_retries_total{stage="dlq"}`.
+
 ---
 
 ## Refusals and a source's acknowledgement

@@ -890,84 +890,38 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         dead: Vec<DeadLetter>,
         give_up: Option<tokio::time::Instant>,
     ) -> (Option<DeliveryStatus>, SinkEnd) {
-        let enabled = dlq.is_enabled();
-        let mut status = DeliveryStatus::Delivered;
-        let mut disabled_reasons: Vec<&'static str> = Vec::new();
-        let mut entries: Vec<crate::dlq::DlqEntry> = Vec::with_capacity(dead.len());
-        for d in dead {
+        use crate::dlq::{DropReason, PlacementEnd};
+
+        let entries = dead.into_iter().map(|d| {
             let entry = crate::dlq::DlqEntry::new(DLQ_SERVICE, d.entry.reason, d.entry.payload);
-            let entry = dlq.cap(match d.entry.key {
+            let entry = match d.entry.key {
                 Some(key) => entry.with_destination(key.as_ref()),
                 None => entry,
-            });
-            if !enabled {
-                disabled_reasons.push(d.screened.unwrap_or(PRODUCED_DEAD_LETTER));
-            } else if let Some(refused) = dlq.refusal(&entry) {
-                count_dropped_dead_letter(refused.as_str());
-                tracing::warn!(
-                    reason = refused.as_str(),
-                    "No DLQ backend can hold this dead letter; it is dropped"
-                );
-                status = status.max(DeliveryStatus::Dropped);
-                continue;
-            }
-            entries.push(entry);
-        }
-        if entries.is_empty() {
-            return (Some(status), SinkEnd::Sunk);
-        }
-
-        let mut failures = 0_u32;
-        loop {
-            let written = tokio::select! {
-                biased;
-                written = dlq.write_confirmed(entries.clone()) => written,
-                () = until(give_up) => return (Some(DeliveryStatus::Errored), SinkEnd::Expired),
-                () = self.retry.closed() => return (None, SinkEnd::Abandoned),
             };
-            match written {
-                Ok(()) if enabled => {
-                    note_recovered("dlq", failures);
-                    return (Some(status.max(DeliveryStatus::Rejected)), SinkEnd::Sunk);
-                }
-                Ok(()) => {
-                    for reason in disabled_reasons {
-                        count_dropped_dead_letter(reason);
-                    }
-                    return (Some(status.max(DeliveryStatus::Dropped)), SinkEnd::Sunk);
-                }
-                Err(e @ crate::dlq::DlqError::Closed) => {
-                    tracing::warn!(error = %e, "The DLQ has shut down; the block is not released");
-                    return (Some(DeliveryStatus::Errored), SinkEnd::Sunk);
-                }
-                Err(crate::dlq::DlqError::Refused(refused)) => {
-                    note_recovered("dlq", failures);
-                    let dropped = entries.iter().filter(|e| refused.contains(e)).count();
-                    for _ in 0..dropped {
-                        count_dropped_dead_letter(crate::transport::ack::TOO_LARGE);
-                    }
-                    if dropped > 0 {
-                        tracing::warn!(
-                            dropped,
-                            "The DLQ's broker refused a dead letter for its size; it is dropped"
-                        );
-                        status = status.max(DeliveryStatus::Dropped);
-                    }
-                    if dropped < entries.len() {
-                        status = status.max(DeliveryStatus::Rejected);
-                    }
-                    return (Some(status), SinkEnd::Sunk);
-                }
-                Err(e) => {
-                    failures = failures.saturating_add(1);
-                    note_transient("dlq", &e, failures);
-                    tokio::select! {
-                        biased;
-                        () = self.retry.closed() => return (None, SinkEnd::Abandoned),
-                        () = until(give_up) => return (Some(DeliveryStatus::Errored), SinkEnd::Expired),
-                        () = tokio::time::sleep(Backoff::TRANSIENT.delay(failures)) => {}
-                    }
-                }
+            (entry, d.screened.unwrap_or(PRODUCED_DEAD_LETTER))
+        });
+        let placement = dlq
+            .place_confirmed(entries, give_up, self.retry.closed())
+            .await;
+        for dropped in &placement.dropped {
+            count_dropped_dead_letter(match dropped.reason {
+                DropReason::TooLarge => crate::transport::ack::TOO_LARGE,
+                DropReason::Disabled => dropped.tag,
+            });
+        }
+        match placement.end {
+            PlacementEnd::Closed => (Some(DeliveryStatus::Errored), SinkEnd::Sunk),
+            PlacementEnd::GaveUp => (Some(DeliveryStatus::Errored), SinkEnd::Expired),
+            PlacementEnd::Abandoned => (None, SinkEnd::Abandoned),
+            PlacementEnd::Settled => {
+                let status = if !placement.placed.is_empty() {
+                    DeliveryStatus::Rejected
+                } else if !placement.dropped.is_empty() {
+                    DeliveryStatus::Dropped
+                } else {
+                    DeliveryStatus::Delivered
+                };
+                (Some(status), SinkEnd::Sunk)
             }
         }
     }
