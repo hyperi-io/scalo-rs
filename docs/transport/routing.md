@@ -33,7 +33,7 @@ for low-latency capture.
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Routed send
-    accDescr: A gRPC ingress sends each record with a destination name. RoutedSender looks the name up: events.land and events.load go to Kafka topics of those names, audit.land goes to a gRPC archiver, and any other name goes to the default Kafka catch-all.
+    accDescr: A gRPC ingress sends each record with a destination name. RoutedSender looks the name up. events.land and events.load go to Kafka topics of those names, audit.land goes to a gRPC archiver, and any other name goes to the default Kafka catch-all.
 
     ingress["gRPC ingress"]
     routed{"RoutedSender<br/>route for name?"}

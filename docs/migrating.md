@@ -47,7 +47,7 @@ prefix *you* declare via `ConfigOptions::env_prefix` (e.g. set `DFE` to read
 Removed with no in-lib replacement:
 
 | Removed | Use instead |
-| --------- | ------------- |
+| --- | --- |
 | `HYPERI_LIB_APP_NAME` | bare `APP_NAME` |
 | `HYPERI_E2E_CLUSTER` | removed -- scalo reads no cluster variable |
 | `HYPERI_TELEMETRY` | removed -- gate version checks via `version_check.enabled` |
@@ -57,13 +57,15 @@ all keys follow it.
 
 ## 4. Dropped features
 
+These features are gone, each with its replacement:
+
 | Removed | Replacement |
-| --------- | ------------- |
+| --- | --- |
 | `database` | none in-lib -- bring your own client |
-| `config-postgres` (Postgres config source) | none -- the config cascade is **7-layer** (was 8). Use the YAML, env and CLI layers |
+| `config-postgres` (Postgres config source) | none -- the config cascade is **7-layer** (was 8) |
 | `cache` | use `spool` / `tiered-sink` for durable buffering |
 
-If your `Cargo.toml` enabled any of these features, drop them.
+Without `config-postgres`, use the YAML, env and CLI layers. If your `Cargo.toml` enabled any of these features, drop them.
 
 ## 5. Version check has no baked-in endpoint
 

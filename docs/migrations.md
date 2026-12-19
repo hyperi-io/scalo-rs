@@ -1,3 +1,4 @@
+<!-- doc-age: history -->
 # Migrations
 
 API and behaviour changes that need a consumer adjustment, indexed by the
@@ -42,12 +43,13 @@ Every TLS client reads one `tls:` section (`ClientTlsConfig`) and every server `
 | `grpc.tls_domain` | `grpc.tls.server_name` |
 | `grpc.tls_client_{cert,key}_path` | `grpc.tls.client_{cert,key}_path` |
 | `transport.{otlp,syslog}.tls.ca_path` | `.tls.ca_paths` |
-| Vector compat `tls.{native_roots, exclusive, extra_roots, domain, client_cert, client_key}` | `tls.{trust, trust: bundle, ca_paths, server_name, client_cert_path, client_key_path}` |
+| Vector compat `tls.*` | `tls.*`, keys mapped below |
 | Kafka `ssl_ca_location` | `tls.ca_paths` plus `trust: bundle` |
 | Kafka `ssl_{certificate,key}_location` | `tls.client_{cert,key}_path` |
 | server `tls.ca_file` | `tls.ca_files` |
 | `http_server.tls_{cert,key}_path` | `http_server.tls`, a server section |
 
+- Vector compat `tls.{native_roots, exclusive, extra_roots, domain, client_cert, client_key}` becomes `tls.{trust, trust: bundle, ca_paths, server_name, client_cert_path, client_key_path}`.
 - HTTP with no `tls_*` key used reqwest's verifier, and now takes the section's defaults. `HttpClient` (`http_client.tls`), the HTTP DLQ (`http.tls` in the DLQ section) and the version check build through the same path. An empty OS store with no CA file fails no `HttpClient`: its `https://` calls fail as untrusted. An HTTP sink or DLQ with only `http://` endpoints builds no TLS.
 - gRPC, OTLP-gRPC and Vector compat run scalo's rustls over each stream, take every trust choice and pins, and need ALPN `h2`. scalo enables no tonic TLS feature.
 - `tls_handshakes_total{key_exchange}` reads `post_quantum` for `hybrid`. `tls_tls12_handshakes_total{role, profile}` is new.
@@ -142,13 +144,23 @@ The consumer laid the `KafkaProfile` keys over `KafkaConfig`'s explicit consumer
 
 | Surface | Was | Is |
 | --- | --- | --- |
-| Tiered sink | `compression: {zstd: {level: 1}}`, `CompressionCodec`, default zstd 1 | `compression: {codec: zstd}`, `Compression`, default zstd 3. snappy needs `compression-snappy` |
-| DLQ file, file output, `FileWriterConfig` | `compress_rotated: true` | `compress_rotated: {codec: gzip}`, the default. `zstd` writes `.zst` |
-| File transport | `compress_rotated: false` | `compress_rotated: {codec: none}`, the default |
-| HTTP send | `gzip: true`, level 1 | `compression: {codec: gzip}`, level 6, or `zstd` |
-| OTLP | `compression: gzip`, `OtlpCompression` | `compression: {codec: gzip}`, no level. `OtlpCompression` is gone |
-| gRPC | `compression: true` (gzip), `with_compression()` | `compression: {codec: gzip}` or `zstd`, no level, `with_compression(Compression)` |
-| Kafka producer | `sizing.producer.compression_type: lz4` | `sizing.producer.compression: {codec: lz4}`. A gzip producer now sets `compression.level` 6, librdkafka's own default |
+| Tiered sink | `compression: {zstd: {level: 1}}` | `compression: {codec: zstd}` |
+| DLQ file, file output, `FileWriterConfig` | `compress_rotated: true` | `compress_rotated: {codec: gzip}` |
+| File transport | `compress_rotated: false` | `compress_rotated: {codec: none}` |
+| HTTP send | `gzip: true`, level 1 | `compression: {codec: gzip}` |
+| OTLP | `compression: gzip` | `compression: {codec: gzip}` |
+| gRPC | `compression: true` (gzip) | `compression: {codec: gzip}` |
+| Kafka producer | `sizing.producer.compression_type: lz4` | `sizing.producer.compression: {codec: lz4}` |
+
+What each row also changes:
+
+- Tiered sink: `CompressionCodec` becomes `Compression`, the default goes from zstd 1 to zstd 3, and snappy needs `compression-snappy`.
+- DLQ file, file output and `FileWriterConfig`: `{codec: gzip}` is the default, and `zstd` writes `.zst`.
+- File transport: `{codec: none}` is the default.
+- HTTP send: the level is 6 where it was 1, and `zstd` is the other codec.
+- OTLP: there is no level, and `OtlpCompression` is gone.
+- gRPC: `zstd` is the other codec, there is no level, and `with_compression()` becomes `with_compression(Compression)`.
+- Kafka producer: a gzip producer now sets `compression.level` 6, librdkafka's own default.
 
 Behaviour that changes with no config:
 
@@ -172,7 +184,7 @@ A proxy that refused the CONNECT, as a 403 for a port it doesn't allow or a 407 
 
 ### `OtlpConfig.headers` and `OtelMetricsConfig.headers` hold `SensitiveString` values (API CHANGE)
 
-`OtlpConfig.headers` is a `BTreeMap<String, SensitiveString>`, where it was `BTreeMap<String, String>`, and `OtelMetricsConfig.headers` is a `HashMap<String, SensitiveString>`, where it was `HashMap<String, String>`. `Debug` and logs show each value redacted. The YAML and env shape is unchanged. `KafkaConfig` and `KafkaSizingConfig` redact credential values in every raw librdkafka map (`librdkafka_overrides`, `extra_config`, `sizing.producer_librdkafka`, `sizing.consumer_librdkafka`) in `Debug`. A credential key contains `password` or `secret`, or is `ssl.key.pem`, `sasl.oauthbearer.config` or a `sasl.oauthbearer.assertion.private.key` `pem` or `passphrase`.
+`OtlpConfig.headers` is a `BTreeMap<String, SensitiveString>`, where it was `BTreeMap<String, String>`, and `OtelMetricsConfig.headers` is a `HashMap<String, SensitiveString>`, where it was `HashMap<String, String>`. `Debug` and logs show each value redacted. The YAML and env form is unchanged. `KafkaConfig` and `KafkaSizingConfig` redact credential values in every raw librdkafka map (`librdkafka_overrides`, `extra_config`, `sizing.producer_librdkafka`, `sizing.consumer_librdkafka`) in `Debug`. A credential key contains `password` or `secret`, or is `ssl.key.pem`, `sasl.oauthbearer.config` or a `sasl.oauthbearer.assertion.private.key` `pem` or `passphrase`.
 
 **Consumer adjustment** -- a struct literal builds each value with `.into()` (`From<&str>` and `From<String>` exist). Code that reads a value calls `.expose()`.
 
@@ -868,7 +880,9 @@ The `cel::Program`, `cel::Value` and `cel::Context` types the expression API ret
 
 `KafkaProducer` (every profile constructor), `KafkaAdmin::new`, `TopicResolver::new` and the Kafka DLQ now apply the `provider` preset and run `KafkaConfig::validate(is_production())` before building a client, as `KafkaTransport::new` already did. The PLAIN floor also matches the mechanism case-insensitively, so `plain` over a plaintext transport is refused like `PLAIN`. `providers::validate` trims both of its arguments, since librdkafka skips leading whitespace in them, so `" PLAIN"` over `sasl_plaintext` is refused like `PLAIN`, and `" SASL_SSL"` with a blank mechanism is refused for want of one.
 
-`validate` also judges the raw librdkafka maps the client builders apply: `librdkafka_overrides`, `sizing.producer_librdkafka`, `sizing.consumer_librdkafka` and `extra_config`. Each value they give `security.protocol`, `sasl.mechanism` or `sasl.mechanisms` is held to the rules above, and a false `enable.ssl.certificate.verification` or an `ssl.endpoint.identification.algorithm` of `none` is refused in production like `ssl_skip_verify`. In production they may not give `sasl.oauthbearer.token.endpoint.url` anything but an `https://` URL, since `http://` or no scheme would send the OAUTHBEARER client secret in cleartext, or give `ssl.cipher.suites` a `NULL`, `eNULL` or `COMPLEMENTOFALL` suite that no leading `!` or `-` excludes, such as `eNULL`, `NULL-SHA` or `ECDHE-RSA-NULL-SHA`. Keys and values match in any case, a value is read past surrounding whitespace, and the refusal names the map and the key. The consumer runs the typed `security_protocol` over an override and the producer runs the override, so both are judged: an override to `ssl` does not lift a typed `plaintext`.
+`validate` also judges the raw librdkafka maps the client builders apply: `librdkafka_overrides`, `sizing.producer_librdkafka`, `sizing.consumer_librdkafka` and `extra_config`. Each value they give `security.protocol`, `sasl.mechanism` or `sasl.mechanisms` is held to the rules above, and a false `enable.ssl.certificate.verification` or an `ssl.endpoint.identification.algorithm` of `none` is refused in production like `ssl_skip_verify`.
+
+In production they may not give `sasl.oauthbearer.token.endpoint.url` anything but an `https://` URL, since `http://` or no scheme would send the OAUTHBEARER client secret in cleartext, or give `ssl.cipher.suites` a `NULL`, `eNULL` or `COMPLEMENTOFALL` suite that no leading `!` or `-` excludes, such as `eNULL`, `NULL-SHA` or `ECDHE-RSA-NULL-SHA`. Keys and values match in any case, a value is read past surrounding whitespace, and the refusal names the map and the key. The consumer runs the typed `security_protocol` over an override and the producer runs the override, so both are judged: an override to `ssl` does not lift a typed `plaintext`.
 
 **Consumer adjustment** -- a config these paths used to accept unchecked can now fail construction with `TransportError::Config` (`DlqError::Kafka` for the DLQ):
 
@@ -889,24 +903,30 @@ A `provider` preset that these paths silently ignored now takes effect. `produce
 
 The names scalo writes into artefacts, and the defaults it falls back on, named one organisation and one product. They are now scalo's own or the app's, and an app that relied on the old value sets it explicitly. Once it does, every name and default below is what it was, except that the secret schema also carries `x-scalo-secret`.
 
-| Old | New | To keep the old value |
-| --- | --- | --- |
-| Secret schema marker `x-dfe-secret` | `x-scalo-secret`, with `x-dfe-secret` still emitted beside it | Nothing: both are emitted. Move every reader to `x-scalo-secret`, tests that assert the marker included. scalo-py emits both in the same order and reads either -- see [reflectable-config-shape.md](reflectable-config-shape.md#secret-marker) |
-| Label and annotation keys `io.hyperi.profile`, `io.hyperi.app`, `io.hyperi.metrics_port`, `io.hyperi.contract.*` | `io.scalo.*`, under the new `OciLabels::label_namespace` | `oci_labels.label_namespace: "io.hyperi".into()` |
-| `pub const KEY_PREFIX` (`io.hyperi.contract`) | `pub const KEY_SEGMENT` (`contract`), under the label namespace | -- |
-| `ContractIdentity::as_dockerfile_labels()`, `as_yaml_annotations(indent)` | take the namespace: `as_dockerfile_labels(ns)`, `as_yaml_annotations(ns, indent)` | pass `"io.hyperi"` |
-| `oci_labels.vendor` default `HYPERI PTY LIMITED` | empty, and an empty value writes no label | `oci_labels.vendor: "HYPERI PTY LIMITED".into()` |
-| Copyright default `(c) 2026 HYPERI PTY LIMITED`, written to the generated Dockerfile's `# Copyright:` header line | empty, and an empty copyright writes no `# Copyright:` line | `oci_labels.copyright: "(c) 2026 HYPERI PTY LIMITED".into()`, which writes the header exactly as before |
-| Licence default `Apache-2.0` (scalo's own), written to the `# License:` header line and the `org.opencontainers.image.licenses` label | empty, and an empty licence writes neither | `oci_labels.licenses: "Apache-2.0".into()`, or the app's own licence. With neither licence nor copyright set, the header drops both lines and the `#` after them |
-| `DEFAULT_IMAGE_REGISTRY` (`ghcr.io/hyperi-io`) | removed. `image_registry` is required and `validate()` refuses an empty one | `image_registry: "ghcr.io/hyperi-io".into()`, or `deployment.image_registry` in the cascade |
-| `image_registry_from_cascade() -> String` | `-> Option<String>`, `None` when unset | `image_registry_from_cascade().unwrap_or_else(\|\| "ghcr.io/hyperi-io".into())` |
-| `argocd_repo_url_from_cascade(app) -> String`, falling back to `https://github.com/hyperi-io/<app>` | `argocd_repo_url_from_cascade() -> Option<String>`. `generate-artefacts` writes no `argocd-application.yaml` without it, and warns | `deployment.argocd.repo_url: https://github.com/hyperi-io/<app>`, in a config file the cascade reads when `generate-artefacts` loads it |
-| `ArgocdConfig::default().dest_namespace` `dfe` | empty, which deploys into a namespace named after `app_name`. New cascade key `deployment.argocd.dest_namespace` | `dest_namespace: "dfe".into()`, or `deployment.argocd.dest_namespace: dfe` for `generate-artefacts` |
-| `KafkaSource::consumer_group` groups `dfe-{service}-{source}` and `dfe-{service}` | `{service}-{source}` and `{service}`, led by `KafkaSource::with_group_prefix` | `KafkaSource::new(name).with_group_prefix("dfe-")` |
-| `FileDlqConfig::default().path` `/var/spool/dfe/dlq` | `/var/spool/scalo/dlq` | `dlq.file.path: /var/spool/dfe/dlq` |
-| `FileOutputConfig::default().path` `/var/spool/dfe/output` | `/var/spool/scalo/output` | `path: /var/spool/dfe/output` |
-| `FileWriterConfig::default().path` `/var/spool/dfe` | `/var/spool/scalo` (`io::DEFAULT_SPOOL_ROOT`) | `path: /var/spool/dfe` |
-| `KafkaDlqConfig.common_topic: String`, default `dfe.dlq` | `Option<String>`, default `None`, which resolves to `<service>.dlq` for the service `Dlq::spawn` is given, or `dlq`. A value that is set, the empty string included, is used as it is | `common_topic: Some("dfe.dlq".into())`, or `dlq.kafka.common_topic: dfe.dlq`. Code assigning a `String` wraps it in `Some` |
+Each entry gives the old value, the new one and how to keep the old one. The labels, markers and header lines:
+
+- The secret schema marker `x-dfe-secret` becomes `x-scalo-secret`, with `x-dfe-secret` still emitted beside it. To keep the old value, do nothing: both are emitted. Move every reader to `x-scalo-secret`, tests that assert the marker included. scalo-py emits both in the same order and reads either -- see [reflectable-config-shape.md](reflectable-config-shape.md#secret-marker).
+- The label and annotation keys `io.hyperi.profile`, `io.hyperi.app`, `io.hyperi.metrics_port` and `io.hyperi.contract.*` become `io.scalo.*`, under the new `OciLabels::label_namespace`. To keep the old value, set `oci_labels.label_namespace: "io.hyperi".into()`.
+- `pub const KEY_PREFIX` (`io.hyperi.contract`) becomes `pub const KEY_SEGMENT` (`contract`), under the label namespace. Nothing to set.
+- `ContractIdentity::as_dockerfile_labels()` and `as_yaml_annotations(indent)` take the namespace: `as_dockerfile_labels(ns)` and `as_yaml_annotations(ns, indent)`. To keep the old value, pass `"io.hyperi"`.
+- The `oci_labels.vendor` default `HYPERI PTY LIMITED` becomes empty, and an empty value writes no label. To keep the old value, set `oci_labels.vendor: "HYPERI PTY LIMITED".into()`.
+- The copyright default `(c) 2026 HYPERI PTY LIMITED`, written to the generated Dockerfile's `# Copyright:` header line, becomes empty, and an empty copyright writes no `# Copyright:` line. To keep the old value, set `oci_labels.copyright: "(c) 2026 HYPERI PTY LIMITED".into()`, which writes the header exactly as before.
+- The licence default `Apache-2.0` (scalo's own), written to the `# License:` header line and the `org.opencontainers.image.licenses` label, becomes empty, and an empty licence writes neither. To keep the old value, set `oci_labels.licenses: "Apache-2.0".into()`, or the app's own licence. With neither licence nor copyright set, the header drops both lines and the `#` after them.
+
+The image registry, Argo CD and Kafka consumer groups:
+
+- `DEFAULT_IMAGE_REGISTRY` (`ghcr.io/hyperi-io`) is removed. `image_registry` is required and `validate()` refuses an empty one. To keep the old value, set `image_registry: "ghcr.io/hyperi-io".into()`, or `deployment.image_registry` in the cascade.
+- `image_registry_from_cascade() -> String` becomes `-> Option<String>`, `None` when unset. To keep the old value, call `image_registry_from_cascade().unwrap_or_else(|| "ghcr.io/hyperi-io".into())`.
+- `argocd_repo_url_from_cascade(app) -> String`, falling back to `https://github.com/hyperi-io/<app>`, becomes `argocd_repo_url_from_cascade() -> Option<String>`. `generate-artefacts` writes no `argocd-application.yaml` without it, and warns. To keep the old value, set `deployment.argocd.repo_url: https://github.com/hyperi-io/<app>`, in a config file the cascade reads when `generate-artefacts` loads it.
+- The `ArgocdConfig::default().dest_namespace` `dfe` becomes empty, which deploys into a namespace named after `app_name`. The new cascade key is `deployment.argocd.dest_namespace`. To keep the old value, set `dest_namespace: "dfe".into()`, or `deployment.argocd.dest_namespace: dfe` for `generate-artefacts`.
+- The `KafkaSource::consumer_group` groups `dfe-{service}-{source}` and `dfe-{service}` become `{service}-{source}` and `{service}`, led by `KafkaSource::with_group_prefix`. To keep the old value, call `KafkaSource::new(name).with_group_prefix("dfe-")`.
+
+The spool paths and the DLQ topic:
+
+- The `FileDlqConfig::default().path` `/var/spool/dfe/dlq` becomes `/var/spool/scalo/dlq`. To keep the old value, set `dlq.file.path: /var/spool/dfe/dlq`.
+- The `FileOutputConfig::default().path` `/var/spool/dfe/output` becomes `/var/spool/scalo/output`. To keep the old value, set `path: /var/spool/dfe/output`.
+- The `FileWriterConfig::default().path` `/var/spool/dfe` becomes `/var/spool/scalo` (`io::DEFAULT_SPOOL_ROOT`). To keep the old value, set `path: /var/spool/dfe`.
+- `KafkaDlqConfig.common_topic: String`, default `dfe.dlq`, becomes `Option<String>`, default `None`, which resolves to `<service>.dlq` for the service `Dlq::spawn` is given, or `dlq`. A value that is set, the empty string included, is used as it is. To keep the old value, set `common_topic: Some("dfe.dlq".into())`, or `dlq.kafka.common_topic: dfe.dlq`. Code assigning a `String` wraps it in `Some`.
 
 **Consumer adjustment** -- set each value the app relied on, in code or config, before the bump. The ones that break something when missed:
 
@@ -1351,8 +1371,14 @@ slices one inbound `Bytes` into per-record views -- no payload copy).
 
 ### `TransportReceiver::recv` returns `WorkBatch<Token>` (BREAKING)
 
-| Old | `recv(max) -> TransportResult<RecvBatch<Token>>` (messages + dlq_entries) |
+The `recv` signature before and after:
+
+| Form | Signature |
+| --- | --- |
+| Old | `recv(max) -> TransportResult<RecvBatch<Token>>` |
 | New | `recv(max) -> TransportResult<WorkBatch<Token>>` |
+
+The old `RecvBatch` held messages and `dlq_entries`.
 
 `recv` now yields a `WorkBatch` natively -- no `RecvBatch` round-trip. The
 inbound-filter DLQ entries arrive on `WorkBatch.dlq_entries` alongside the
@@ -1387,10 +1413,15 @@ The four legacy `BatchEngine` run loops (`run` / `run_raw` / `run_async` /
 
 | New method | Use |
 | --- | --- |
-| `run_governed` | The default for a self-regulating app. Streams in byte-budget sub-blocks when the governor is on. Delegates to `run_workbatch` when off (byte-identical). |
-| `run_workbatch` | On-demand parse (default). The driver does not pre-parse. A transform calls `codec::parse` when it needs a field. Pass-through apps pay zero parse. |
-| `run_workbatch_parsed` | Opt-in hot path. The driver pre-parses the whole block (SIMD JSON / native MsgPack) on the pool and hands the closure a `ParsedBatch` (records + aligned `ParsedPayload`s + shared `FieldInterner`). Parse failures route to DLQ, no silent drop. |
-| `run_workbatch_streaming` | Explicit sub-block streaming with a caller-supplied byte size (peak memory bounded to one sub-block). |
+| `run_governed` | The default for a self-regulating app |
+| `run_workbatch` | On-demand parse (default) |
+| `run_workbatch_parsed` | Opt-in hot path, pre-parsed |
+| `run_workbatch_streaming` | Explicit sub-block streaming |
+
+- `run_governed`: streams in byte-budget sub-blocks when the governor is on. It delegates to `run_workbatch` when off (byte-identical).
+- `run_workbatch`: the driver does not pre-parse. A transform calls `codec::parse` when it needs a field. Pass-through apps pay zero parse.
+- `run_workbatch_parsed`: the driver pre-parses the whole block (SIMD JSON / native MsgPack) on the pool and hands the closure a `ParsedBatch` (records + aligned `ParsedPayload`s + shared `FieldInterner`). Parse failures route to DLQ, no silent drop.
+- `run_workbatch_streaming`: sub-block streaming with a caller-supplied byte size (peak memory bounded to one sub-block).
 
 `process` is now `Fn(WorkBatch<Token>) -> Result<WorkBatch<Token>, EngineError>`
 (or `Fn(ParsedBatch<'_, Token>) -> Result<WorkBatch<Token>, EngineError>` for
@@ -1548,6 +1579,10 @@ The metric `dfe_engine_filter_dlq_unrouted_total` is replaced by
 
 ### `TransportSender::send` takes owned `Bytes` (BREAKING)
 
+The `send` signature before and after:
+
+| Form | Signature |
+| --- | --- |
 | Old | `send(&self, key: &str, payload: &[u8]) -> SendResult` |
 | New | `send(&self, key: &str, payload: bytes::Bytes) -> SendResult` |
 
@@ -1582,6 +1617,10 @@ consolidates the byte-identical `from_cascade()` bodies the 5 transport configs
 
 ### `AdaptiveWorkerPool::fan_out_async` return type
 
+The return type before and after:
+
+| Form | Return type |
+| --- | --- |
 | Old | `Vec<Result<R, E>>` |
 | New | `Vec<Option<Result<R, E>>>` |
 
@@ -1609,6 +1648,10 @@ for (i, slot) in pool.fan_out_async(items, f).await.into_iter().enumerate() {
 
 ### `DbConnection.password` type
 
+The field type before and after:
+
+| Form | Type |
+| --- | --- |
 | Old | `String` |
 | New | `SensitiveString` |
 
@@ -1627,6 +1670,10 @@ In-crate URL builders already do this. The change exists so `Debug` + `serde` ro
 
 ### `Cache::set` signature
 
+The `set` signature before and after:
+
+| Form | Signature |
+| --- | --- |
 | Old | `fn set(&self, ...) -> ()` |
 | New | `fn set(&self, ...) -> Result<(), serde_json::Error>` |
 
