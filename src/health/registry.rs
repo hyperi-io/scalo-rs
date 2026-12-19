@@ -99,6 +99,8 @@ impl Drop for HealthRegistration {
 /// with 3-8 registered components, lock contention is negligible.
 pub struct HealthRegistry {
     components: Mutex<Vec<HealthEntry>>,
+    /// Names whose `Unhealthy` is reported but never fails readiness.
+    report_only: Mutex<Vec<String>>,
 }
 
 /// Global singleton instance.
@@ -109,6 +111,7 @@ impl HealthRegistry {
     fn new() -> Self {
         Self {
             components: Mutex::new(Vec::new()),
+            report_only: Mutex::new(Vec::new()),
         }
     }
 
@@ -212,16 +215,36 @@ impl HealthRegistry {
 
     /// Check if the service is ready to receive traffic.
     ///
-    /// Ready means no component is [`HealthStatus::Unhealthy`]. Degraded
+    /// Ready means no component is [`HealthStatus::Unhealthy`], leaving out
+    /// the names given to [`set_report_only`](Self::set_report_only). Degraded
     /// components are acceptable -- the service can still serve requests,
     /// just with reduced capability.
     ///
     /// Returns `true` if the registry is empty (vacuously true).
     #[must_use]
     pub fn is_ready() -> bool {
-        Self::snapshot_checks()
+        let report_only = Self::global()
+            .report_only
+            .lock()
+            .map_or_default(|names| names.clone());
+        Self::components()
             .iter()
-            .all(|check| check() != HealthStatus::Unhealthy)
+            .all(|(name, status)| *status != HealthStatus::Unhealthy || report_only.contains(name))
+    }
+
+    /// Report the components named in `names` without letting them fail
+    /// readiness: a sink that holds and retries through an outage keeps its pod
+    /// in the Service. Their status still shows in
+    /// [`components`](Self::components) and [`is_healthy`](Self::is_healthy).
+    /// Replaces any earlier list.
+    pub fn set_report_only<I, S>(names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if let Ok(mut report_only) = Self::global().report_only.lock() {
+            *report_only = names.into_iter().map(Into::into).collect();
+        }
     }
 
     /// Get per-component health status.
@@ -280,6 +303,9 @@ impl HealthRegistry {
         let registry = Self::global();
         if let Ok(mut components) = registry.components.lock() {
             components.clear();
+        }
+        if let Ok(mut report_only) = registry.report_only.lock() {
+            report_only.clear();
         }
     }
 }
@@ -468,5 +494,30 @@ mod tests {
 
         let json = HealthRegistry::to_json();
         assert_eq!(json["status"], "unhealthy");
+    }
+
+    /// A report-only component shows its status but never fails readiness.
+    #[test]
+    fn a_report_only_component_never_fails_readiness() {
+        let _guard = serial_test_guard();
+        let _sink = HealthRegistry::register_scoped("report-only-test", || HealthStatus::Unhealthy);
+        assert!(
+            !HealthRegistry::is_ready(),
+            "an unhealthy sink fails readiness"
+        );
+
+        HealthRegistry::set_report_only(["report-only-test"]);
+        assert!(HealthRegistry::is_ready(), "a report-only sink does not");
+        assert!(!HealthRegistry::is_healthy(), "and still reads unhealthy");
+        assert!(
+            HealthRegistry::components()
+                .contains(&("report-only-test".to_owned(), HealthStatus::Unhealthy))
+        );
+
+        HealthRegistry::set_report_only(Vec::<String>::new());
+        assert!(
+            !HealthRegistry::is_ready(),
+            "an emptied list gates it again"
+        );
     }
 }

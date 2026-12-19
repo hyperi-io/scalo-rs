@@ -115,6 +115,17 @@ degraded still serves. `is_healthy()` (registry: all `Healthy`) is strict, used
 for detailed status output, not the K8s probe. Both are registry-level methods,
 not on the enum.
 
+### Report-only components
+
+A sink that holds and retries through an outage should not pull its pod out of the Service. Name it under `health.report_only` and its `Unhealthy` never fails `/readyz`. It still reads `unhealthy` in `components()` and `is_healthy()`, and `to_json()` gives `degraded` overall while it is the only failure.
+
+```yaml
+health:
+  report_only: ["transport:kafka", "circuit_breaker"]
+```
+
+`ServiceRuntime` reads the section at startup. Outside it, `HealthRegistry::set_report_only(names)` sets the list.
+
 ### Per-component status
 
 ```rust

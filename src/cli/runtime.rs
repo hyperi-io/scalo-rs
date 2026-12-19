@@ -146,6 +146,9 @@ impl ServiceRuntime {
         // The whole `metrics` section is carried through, not just the
         // namespace: `metrics.otel.*` configures the OTLP push, and the app
         // name supplies `service.name` when config leaves it unset.
+        #[cfg(feature = "health")]
+        crate::health::HealthConfig::from_cascade()?.apply();
+
         let metrics_config = crate::metrics::MetricsSettings::from_cascade()?.into_config(app_name);
         let mut metrics = MetricsManager::with_config(metrics_config);
         metrics.registry().set_app_name(app_name);
