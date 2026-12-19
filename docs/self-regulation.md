@@ -142,7 +142,7 @@ self_regulation:
 - `enabled` is the one key most apps touch, and `false` builds nothing.
 - `profile` sizes the byte-budget envelope: start, ceiling, step and record cap. `throughput` starts big with a high ceiling, and `low_latency` starts small so blocks stay small. It's separate from `kafka.sizing.profile`, though the names match.
 - `pause_above` and `resume_below` are the hysteresis band, and the gap stops the latch flapping. An inverted or non-finite band falls back to `0.80` and `0.65` with a warning.
-- `max_hold_secs` bounds one hold. `0` restores the unbounded latch, which holds until the level falls to `resume_below`.
+- `max_hold_secs` bounds one hold. `0` holds until the level falls to `resume_below`. [`hop_depth`](transport/backends-grpc-holds.md#hold-ladder) takes a rung's hold instead.
 - `md_factor` is how hard to brake. `0.5` halves the budget a held block.
 - `target_rho` has no effect, because the budget shrinks only while the latch holds. A config that sets it still loads.
 

@@ -1169,6 +1169,96 @@ fn syslog_listen(
         })
 }
 
+/// What a governed receiver takes beyond its config and its governor
+/// (`governor` feature), for
+/// [`AnyReceiver::from_transport_config_governed`].
+///
+/// A gRPC receive server reads every field. Other backends build as
+/// [`AnyReceiver::from_transport_config_with_governor`] builds them.
+///
+/// ```rust,ignore
+/// let options = ReceiverOptions::default()
+///     .armed(true)
+///     .memory_guard(guard);
+/// let receiver =
+///     AnyReceiver::from_transport_config_governed(&config, &governor, &options).await?;
+/// ```
+#[cfg(feature = "governor")]
+#[derive(Clone, Default)]
+#[non_exhaustive]
+#[cfg_attr(
+    not(feature = "transport-grpc"),
+    allow(dead_code, reason = "only a gRPC receive server reads the options")
+)]
+pub struct ReceiverOptions {
+    armed: bool,
+    acknowledgements: super::ack::AcknowledgementsConfig,
+    memory_guard: Option<Arc<crate::memory::MemoryGuard>>,
+}
+
+#[cfg(feature = "governor")]
+impl std::fmt::Debug for ReceiverOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiverOptions")
+            .field("armed", &self.armed)
+            .field("acknowledgements", &self.acknowledgements)
+            .field("memory_guard", &self.memory_guard.is_some())
+            .finish()
+    }
+}
+
+#[cfg(feature = "governor")]
+impl ReceiverOptions {
+    /// Build the receive server armed, so no push is answered before its
+    /// records are released. Set it only when the caller releases every token
+    /// it takes, through the `BatchEngine` pipeline builder or `SourceAck`:
+    /// the factory never arms a receiver on its own. Default off.
+    #[must_use]
+    pub fn armed(mut self, armed: bool) -> Self {
+        self.armed = armed;
+        self
+    }
+
+    /// The `acknowledgements` section. Default enabled.
+    #[must_use]
+    pub fn acknowledgements(
+        mut self,
+        acknowledgements: super::ack::AcknowledgementsConfig,
+    ) -> Self {
+        self.acknowledgements = acknowledgements;
+        self
+    }
+
+    /// Lease the bytes of held responses on `guard`, which also sizes the
+    /// default held-byte ceiling at a quarter of its limit.
+    #[must_use]
+    pub fn memory_guard(mut self, guard: Arc<crate::memory::MemoryGuard>) -> Self {
+        self.memory_guard = Some(guard);
+        self
+    }
+}
+
+/// A gRPC receive server wired to `governor` and built as `options` say.
+#[cfg(all(feature = "governor", feature = "transport-grpc"))]
+fn governed_grpc<'a>(
+    config: &'a super::grpc::GrpcConfig,
+    governor: &crate::SelfRegulationGovernor,
+    options: &ReceiverOptions,
+) -> super::grpc::GrpcTransportBuilder<'a> {
+    let mut builder = super::grpc::GrpcTransport::builder(config)
+        .acknowledgements(options.acknowledgements)
+        .armed(options.armed)
+        .pressure(governor.pressure());
+    if let Some(guard) = &options.memory_guard {
+        builder = builder.memory_guard(Arc::clone(guard));
+    }
+    // Off the ladder the server keeps its own default hold.
+    if governor.next_hop_deadline().is_some() {
+        builder = builder.max_hold(governor.max_hold());
+    }
+    builder
+}
+
 impl AnyReceiver {
     /// Create a receiver from the config cascade.
     ///
@@ -1515,6 +1605,29 @@ impl AnyReceiver {
     #[cfg(feature = "governor")]
     pub async fn from_transport_config_with_governor(
         config: &super::TransportConfig,
+        governor: &crate::SelfRegulationGovernor,
+    ) -> TransportResult<Self> {
+        Self::from_transport_config_governed(config, governor, &ReceiverOptions::default()).await
+    }
+
+    /// Create a governed receiver from an explicit `TransportConfig`, built as
+    /// `options` say (`governor` feature).
+    ///
+    /// As [`from_transport_config_with_governor`](Self::from_transport_config_with_governor),
+    /// which is this with [`ReceiverOptions::default`]. A gRPC receive server
+    /// is built through [`GrpcTransport::builder`](super::grpc::GrpcTransport::builder)
+    /// with the options, so it listens already armed when `options` say so.
+    /// With `self_regulation.hop_depth` set its held responses are bounded at
+    /// the governor's [`max_hold`](crate::SelfRegulationGovernor::max_hold),
+    /// and the app gives the next hop
+    /// [`next_hop_deadline`](crate::SelfRegulationGovernor::next_hop_deadline).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`from_transport_config`](Self::from_transport_config).
+    #[cfg(feature = "governor")]
+    pub async fn from_transport_config_governed(
+        config: &super::TransportConfig,
         #[cfg_attr(
             not(any(
                 feature = "transport-kafka",
@@ -1525,6 +1638,8 @@ impl AnyReceiver {
             allow(unused_variables)
         )]
         governor: &crate::SelfRegulationGovernor,
+        #[cfg_attr(not(feature = "transport-grpc"), allow(unused_variables))]
+        options: &ReceiverOptions,
     ) -> TransportResult<Self> {
         match &config.transport_type {
             #[cfg(feature = "transport-kafka")]
@@ -1547,11 +1662,9 @@ impl AnyReceiver {
                     .grpc
                     .as_ref()
                     .ok_or_else(|| TransportError::Config("grpc config missing".into()))?;
-                let transport = super::grpc::GrpcTransport::with_pressure(
-                    grpc_config,
-                    Some(governor.pressure()),
-                )
-                .await?;
+                let transport = governed_grpc(grpc_config, governor, options)
+                    .start()
+                    .await?;
                 Ok(Self::Grpc(transport))
             }
 
@@ -1761,6 +1874,21 @@ mod governor_tests {
         feature = "transport-syslog"
     ))]
     fn governor(pinned_high: bool) -> crate::SelfRegulationGovernor {
+        governor_with(pinned_high, crate::SelfRegulationConfig::default())
+    }
+
+    /// [`governor`] built from `config`.
+    #[cfg(any(
+        feature = "transport-kafka",
+        feature = "transport-grpc",
+        feature = "transport-http",
+        feature = "transport-memory",
+        feature = "transport-syslog"
+    ))]
+    fn governor_with(
+        pinned_high: bool,
+        config: crate::SelfRegulationConfig,
+    ) -> crate::SelfRegulationGovernor {
         use crate::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
         // Pinned to the reservation counter so `pinned_high` is what decides
         // the pressure, not the host's own memory usage.
@@ -1777,9 +1905,7 @@ mod governor_tests {
         } else {
             guard.add_bytes(10); // 1% -> well below resume_below
         }
-        crate::SelfRegulationConfig::default()
-            .build(guard)
-            .expect("governor enabled by default")
+        config.build(guard).expect("governor enabled by default")
     }
 
     /// A factory-built Kafka receiver MUST carry an inbound gate when a governor
@@ -1888,6 +2014,121 @@ mod governor_tests {
 
         client.close().await.unwrap();
         server.close().await.unwrap();
+    }
+
+    /// A gRPC receiver the factory builds armed holds a push until its records
+    /// are released, leasing the held bytes on the memory guard, and one built
+    /// with the default options answers at enqueue.
+    #[cfg(feature = "transport-grpc")]
+    #[tokio::test]
+    async fn grpc_governed_receiver_built_armed_holds_a_push() {
+        use crate::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
+        use crate::transport::grpc::{GrpcConfig, GrpcTransport};
+        use crate::transport::traits::{TransportBase, TransportReceiver, TransportSender};
+        use crate::transport::types::SendResult;
+        use std::time::Duration;
+
+        let cfg = crate::transport::TransportConfig {
+            transport_type: crate::transport::types::TransportType::Grpc,
+            grpc: Some(GrpcConfig::server("127.0.0.1:0")),
+            ..Default::default()
+        };
+        let gov = governor(false);
+
+        for (armed, held) in [(true, true), (false, false)] {
+            let guard = std::sync::Arc::new(MemoryGuard::with_usage_source(
+                MemoryGuardConfig {
+                    limit_bytes: 1 << 20,
+                    ..Default::default()
+                },
+                UsageSource::Reservations,
+            ));
+            let options = ReceiverOptions::default()
+                .armed(armed)
+                .memory_guard(std::sync::Arc::clone(&guard));
+            let server = AnyReceiver::from_transport_config_governed(&cfg, &gov, &options)
+                .await
+                .expect("governed grpc receiver must construct");
+            assert_eq!(
+                server.ack_control().expect("grpc holds acks").is_armed(),
+                armed
+            );
+            // Irrefutable when transport-grpc is the only variant compiled in.
+            #[allow(irrefutable_let_patterns)]
+            let addr = if let AnyReceiver::Grpc(ref grpc) = server {
+                grpc.local_addr().expect("receiver bound")
+            } else {
+                panic!("must be Grpc variant");
+            };
+            let client = std::sync::Arc::new(
+                GrpcTransport::new(&GrpcConfig::client(&format!("http://{addr}")))
+                    .await
+                    .expect("grpc client"),
+            );
+            let sending = tokio::spawn({
+                let client = std::sync::Arc::clone(&client);
+                async move {
+                    client
+                        .send("events", bytes::Bytes::from_static(b"{\"x\":1}"))
+                        .await
+                }
+            });
+
+            let batch = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let batch = server.recv(1).await.expect("recv");
+                    if !batch.records.is_empty() {
+                        break batch;
+                    }
+                }
+            })
+            .await
+            .expect("the push reached the queue");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(sending.is_finished(), !held, "armed: {armed}");
+
+            if held {
+                assert!(guard.reserved_bytes() > 0, "held bytes are leased");
+                server
+                    .release(&batch.commit_tokens, DeliveryStatus::Delivered)
+                    .await
+                    .expect("release");
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), sending)
+                .await
+                .expect("answered")
+                .expect("send task");
+            std::assert_matches!(result, SendResult::Ok, "armed: {armed}, got {result:?}");
+            assert_eq!(guard.reserved_bytes(), 0, "the lease ends with the answer");
+
+            client.close().await.expect("client close");
+            server.close().await.expect("server close");
+        }
+    }
+
+    /// The builder the factory wires carries `armed` and a hold of the
+    /// governor's `hop_depth` rung, and keeps the server's default 25 s hold
+    /// with no depth.
+    #[cfg(feature = "transport-grpc")]
+    #[test]
+    fn governed_grpc_builder_carries_the_hold_of_its_rung() {
+        let config = crate::transport::grpc::GrpcConfig::server("127.0.0.1:0");
+        let options = ReceiverOptions::default().armed(true);
+        for (hop_depth, hold) in [(None, "25s"), (Some(1), "18s"), (Some(3), "9s")] {
+            let gov = governor_with(
+                false,
+                crate::SelfRegulationConfig {
+                    hop_depth,
+                    ..Default::default()
+                },
+            );
+            let builder = format!("{:?}", governed_grpc(&config, &gov, &options));
+            assert!(
+                builder.contains(&format!("max_hold: {hold}")),
+                "hop_depth {hop_depth:?}: {builder}"
+            );
+            assert!(builder.contains("armed: true"), "{builder}");
+        }
     }
 
     /// A factory-built HTTP receiver MUST shed with 503 under pressure (governor

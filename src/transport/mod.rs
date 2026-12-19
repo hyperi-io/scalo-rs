@@ -167,6 +167,8 @@ pub use custom::{
 };
 pub use delivery::{DeliveryGuarantee, DeliveryRequirement};
 pub use error::{TransportError, TransportResult};
+#[cfg(feature = "governor")]
+pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
 pub use resolver::ConnectResolver;

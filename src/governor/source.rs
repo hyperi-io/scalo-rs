@@ -346,7 +346,6 @@ impl UnifiedPressure {
     }
 
     /// The bound in force, `Duration::ZERO` when there is none.
-    #[cfg(test)]
     pub(crate) fn max_hold(&self) -> Duration {
         Duration::from_nanos(self.max_hold_nanos)
     }
