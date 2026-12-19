@@ -334,24 +334,28 @@ fn unroutable(destination: &str) -> SendResult {
     )))
 }
 
-/// Send a block by destination GROUP: one `send_batch` per resolved route,
-/// never one send per record.
+/// Where a block's records go.
+enum Plan<'a, S> {
+    /// The block holds no record.
+    Empty,
+    /// A record's key resolves to no sender: the answer for the whole block.
+    Unroutable(SendResult),
+    /// Every record goes to this one sender.
+    One(&'a S),
+    /// The records go to several senders: each with the positions of its
+    /// records in the block, in first-appearance order of the senders.
+    Mixed(Vec<(&'a S, Vec<usize>)>),
+}
+
+/// Resolve every record BEFORE anything reaches a sender: an unroutable record
+/// fails the whole block with nothing sent, so a retry cannot re-deliver a
+/// prefix that the deterministic routing will reject again.
 ///
 /// `resolve` maps a record's wire key to its sender -- the same resolution
 /// [`RoutedSender::send`] uses, passed in so the grouping is testable against
 /// any sender.
-///
-/// Every record is resolved BEFORE anything reaches a sender: an unroutable
-/// record fails the whole block with nothing sent, so a retry cannot re-deliver
-/// a prefix that the deterministic routing will reject again. Groups are then
-/// sent in first-appearance order and the first `Backpressured`/`Fatal`
-/// short-circuits, leaving the later groups unsent for the caller's retry --
-/// the trait's own short-circuit contract, at group granularity instead of
-/// record granularity. A block that resolves to ONE route is handed to that
-/// sender as the caller's own slice, with no per-group copy.
-async fn send_grouped<'a, S, F>(records: &[Record], resolve: F) -> SendResult
+fn plan<'a, S, F>(records: &[Record], resolve: F) -> Plan<'a, S>
 where
-    S: TransportSender + 'a,
     F: Fn(&str) -> Option<&'a S>,
 {
     // Grouping is by SENDER identity: an unknown key and a route literally
@@ -361,7 +365,7 @@ where
     for record in records {
         let destination = record.key.as_deref().unwrap_or("");
         let Some(resolved) = resolve(destination) else {
-            return unroutable(destination);
+            return Plan::Unroutable(unroutable(destination));
         };
         match one_sender {
             None => one_sender = Some(resolved),
@@ -370,34 +374,112 @@ where
     }
 
     let Some(first_sender) = one_sender else {
-        return SendResult::Ok; // empty block
+        return Plan::Empty;
     };
     if !mixed {
-        return first_sender.send_batch(records).await;
+        return Plan::One(first_sender);
     }
 
-    // Mixed block: one Vec per sink, input order preserved within each group.
-    // Record::clone bumps the payload refcount rather than copying it.
-    let mut groups: Vec<(&'a S, Vec<Record>)> = Vec::new();
-    for record in records {
+    let mut groups: Vec<(&'a S, Vec<usize>)> = Vec::new();
+    for (position, record) in records.iter().enumerate() {
         let destination = record.key.as_deref().unwrap_or("");
         let Some(sender) = resolve(destination) else {
-            return unroutable(destination);
+            return Plan::Unroutable(unroutable(destination));
         };
-        if let Some((_, group)) = groups.iter_mut().find(|(s, _)| std::ptr::eq(*s, sender)) {
-            group.push(record.clone());
+        if let Some((_, positions)) = groups.iter_mut().find(|(s, _)| std::ptr::eq(*s, sender)) {
+            positions.push(position);
         } else {
-            groups.push((sender, vec![record.clone()]));
+            groups.push((sender, vec![position]));
         }
     }
+    Plan::Mixed(groups)
+}
 
-    let mut handled = BlockOutcome::default();
-    for (sender, group) in groups {
-        if let Some(failed) = handled.add(sender.send_batch(&group).await) {
-            return failed;
+/// The records at `positions`. `Record::clone` bumps the payload refcount
+/// rather than copying it.
+fn pick(records: &[Record], positions: &[usize]) -> Vec<Record> {
+    positions.iter().map(|&at| records[at].clone()).collect()
+}
+
+/// Send a block by destination GROUP: one `send_batch` per resolved route,
+/// never one send per record.
+///
+/// Groups are sent in first-appearance order and the first
+/// `Backpressured`/`Fatal` short-circuits, leaving the later groups unsent for
+/// the caller's retry -- the trait's own short-circuit contract, at group
+/// granularity instead of record granularity. A block that resolves to ONE route
+/// is handed to that sender as the caller's own slice, with no per-group copy.
+async fn send_grouped<'a, S, F>(records: &[Record], resolve: F) -> SendResult
+where
+    S: TransportSender + 'a,
+    F: Fn(&str) -> Option<&'a S>,
+{
+    match plan(records, resolve) {
+        Plan::Empty => SendResult::Ok,
+        Plan::Unroutable(refused) => refused,
+        Plan::One(sender) => sender.send_batch(records).await,
+        Plan::Mixed(groups) => {
+            let mut handled = BlockOutcome::default();
+            for (sender, positions) in groups {
+                let group = pick(records, &positions);
+                if let Some(failed) = handled.add(sender.send_batch(&group).await) {
+                    return failed;
+                }
+            }
+            handled.finish()
         }
     }
-    handled.finish()
+}
+
+/// [`send_grouped`] answering each record: the results come back in the
+/// caller's record order, whichever group a record went to.
+///
+/// A group whose answers hold a stopping one (see
+/// [`SendResult::stops_block`]) leaves the later groups unsent, and each of their
+/// records takes that answer. An unroutable record sends nothing, and every
+/// record takes its `Fatal`.
+async fn send_each_grouped<'a, S, F>(records: &[Record], resolve: F) -> Vec<SendResult>
+where
+    S: TransportSender + 'a,
+    F: Fn(&str) -> Option<&'a S>,
+{
+    match plan(records, resolve) {
+        Plan::Empty => Vec::new(),
+        Plan::Unroutable(refused) => records.iter().map(|_| refused.clone()).collect(),
+        Plan::One(sender) => sender.send_batch_each(records).await,
+        Plan::Mixed(groups) => {
+            let mut answers: Vec<Option<SendResult>> = Vec::new();
+            answers.resize_with(records.len(), || None);
+            let mut stopped: Option<SendResult> = None;
+            for (sender, positions) in groups {
+                let group_answers = match &stopped {
+                    Some(stop) => positions.iter().map(|_| stop.clone()).collect(),
+                    None => sender.send_batch_each(&pick(records, &positions)).await,
+                };
+                if stopped.is_none() {
+                    stopped = group_answers
+                        .iter()
+                        .find(|answer| answer.stops_block())
+                        .cloned();
+                }
+                for (position, answer) in positions.into_iter().zip(group_answers) {
+                    answers[position] = Some(answer);
+                }
+            }
+            answers
+                .into_iter()
+                .map(|answer| answer.unwrap_or_else(unanswered))
+                .collect()
+        }
+    }
+}
+
+/// The `Fatal` for a record its sender gave no answer: a sender must answer
+/// every record it is handed.
+fn unanswered() -> SendResult {
+    SendResult::Fatal(TransportError::Internal(
+        "a sender answered fewer records than it was sent".into(),
+    ))
 }
 
 impl TransportSender for RoutedSender {
@@ -430,6 +512,24 @@ impl TransportSender for RoutedSender {
             return SendResult::Fatal(TransportError::Closed);
         }
         send_grouped(records, |destination| self.resolve(destination)).await
+    }
+
+    /// [`send_batch`](TransportSender::send_batch) answering each record: the
+    /// block is grouped by route as there, each group goes to its sender's own
+    /// `send_batch_each`, and the answers come back in the caller's record order.
+    ///
+    /// The first group to answer `Backpressured`, `RetryAfter` or `Fatal` leaves
+    /// the later groups unsent, and their records take that answer. A closed
+    /// sender answers every record `Fatal`, and so does a block holding an
+    /// unroutable record, with nothing sent.
+    async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return records
+                .iter()
+                .map(|_| SendResult::Fatal(TransportError::Closed))
+                .collect();
+        }
+        send_each_grouped(records, |destination| self.resolve(destination)).await
     }
 
     /// The weakest confirmation across every route and the default, since a
@@ -683,9 +783,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// A sender that records what reached it: one entry per `send_batch` call
-    /// holding that call's payloads in order, plus a count of per-record `send`
-    /// calls (which must stay 0 when the batch path is taken).
+    /// A sender that records what reached it: one entry per `send_batch` or
+    /// `send_batch_each` call holding that call's payloads in order, plus a
+    /// count of per-record `send` calls (which must stay 0 when the batch path
+    /// is taken). `send_batch_each` answers a `bad` payload `Reject` and every
+    /// record `Backpressured` on a backpressured sender.
     #[derive(Default)]
     struct CountingSender {
         batches: Mutex<Vec<Vec<Vec<u8>>>>,
@@ -759,6 +861,25 @@ mod tests {
             } else {
                 SendResult::Ok
             }
+        }
+
+        async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+            self.batches
+                .lock()
+                .expect("test mutex is never poisoned")
+                .push(records.iter().map(|r| r.payload.to_vec()).collect());
+            records
+                .iter()
+                .map(|record| {
+                    if self.backpressure {
+                        SendResult::Backpressured
+                    } else if record.payload.as_ref() == b"bad" {
+                        SendResult::Reject(TransportError::Send("refused".into()))
+                    } else {
+                        SendResult::Ok
+                    }
+                })
+                .collect()
         }
     }
 
@@ -906,6 +1027,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_batch_each_answers_every_record_in_the_callers_order() {
+        let refused = "Reject(";
+        // (case, archiver busy, block as (route, payload), answers by prefix, calls to loader, archiver and audit)
+        let cases = [
+            (
+                "one route takes the block whole",
+                false,
+                vec![("loader", "l1"), ("loader", "bad")],
+                vec!["Ok", refused],
+                [1, 0, 0],
+            ),
+            (
+                "a mixed block is answered in record order",
+                false,
+                vec![
+                    ("loader", "l1"),
+                    ("archiver", "bad"),
+                    ("loader", "l2"),
+                    ("archiver", "a2"),
+                ],
+                vec!["Ok", refused, "Ok", "Ok"],
+                [1, 1, 0],
+            ),
+            (
+                "a busy group leaves the later groups unsent",
+                true,
+                vec![
+                    ("loader", "l1"),
+                    ("archiver", "a1"),
+                    ("audit", "x1"),
+                    ("archiver", "a2"),
+                ],
+                vec!["Ok", "Backpressured", "Backpressured", "Backpressured"],
+                [1, 1, 0],
+            ),
+            (
+                "an unroutable record sends nothing and fails every record",
+                false,
+                vec![("loader", "l1"), ("nowhere", "n1")],
+                vec!["Fatal(Config(", "Fatal(Config("],
+                [0, 0, 0],
+            ),
+            ("an empty block", false, vec![], vec![], [0, 0, 0]),
+        ];
+        for (case, busy, block, want, calls) in cases {
+            let mut routes = HashMap::new();
+            routes.insert("loader".to_string(), CountingSender::default());
+            routes.insert(
+                "archiver".to_string(),
+                if busy {
+                    CountingSender::backpressured()
+                } else {
+                    CountingSender::default()
+                },
+            );
+            routes.insert("audit".to_string(), CountingSender::default());
+            let records: Vec<Record> = block
+                .iter()
+                .map(|&(key, payload)| rec(Some(key), payload.as_bytes()))
+                .collect();
+
+            let got = send_each_grouped(&records, |k| resolve_fake(&routes, None, k)).await;
+
+            assert_eq!(got.len(), want.len(), "{case}: {got:?}");
+            for (answer, prefix) in got.iter().zip(&want) {
+                assert!(format!("{answer:?}").starts_with(prefix), "{case}: {got:?}");
+            }
+            let sent = ["loader", "archiver", "audit"].map(|route| routes[route].calls().len());
+            assert_eq!(sent, calls, "{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn send_batch_keyless_records_go_to_the_default() {
         let routes = HashMap::new();
         let default = CountingSender::default();
@@ -948,10 +1142,12 @@ mod tests {
         let sender = RoutedSender::new(route_map, None);
 
         assert!(sender.send_batch(&[]).await.is_ok());
+        assert!(sender.send_batch_each(&[]).await.is_empty());
 
         // Still Ok after close -- an empty block never reaches a sender.
         sender.close().await.unwrap();
         assert!(sender.send_batch(&[]).await.is_ok());
+        assert!(sender.send_batch_each(&[]).await.is_empty());
     }
 
     #[tokio::test]
@@ -993,8 +1189,13 @@ mod tests {
         let sender = RoutedSender::new(route_map, None);
         sender.close().await.unwrap();
 
-        let records = vec![rec(Some("loader"), b"l1")];
+        let records = vec![rec(Some("loader"), b"l1"), rec(Some("loader"), b"l2")];
         assert!(sender.send_batch(&records).await.is_fatal());
+        let each = sender.send_batch_each(&records).await;
+        assert!(
+            each.len() == 2 && each.iter().all(SendResult::is_fatal),
+            "a closed sender answers every record Fatal: {each:?}"
+        );
     }
 
     #[tokio::test]

@@ -2528,7 +2528,7 @@ impl KafkaTransport {
     }
 }
 
-/// One record's progress through `send_batch`.
+/// One record's progress through `send_block`.
 enum Offered {
     /// Resolved without a delivery report: filtered, or refused at enqueue.
     Settled(SendResult),
@@ -2619,6 +2619,111 @@ impl KafkaTransport {
         timer.record();
         result
     }
+
+    /// Offer every record of the block to the producer, await each queued
+    /// record's delivery report, and answer one result per record in record order.
+    ///
+    /// A refusal that stops the block leaves the records after it unoffered,
+    /// and each takes the refusal's result. `send_batch` folds the answers with
+    /// [`block_result`], `send_batch_each` returns them.
+    async fn send_block(&self, records: &[Record]) -> Vec<SendResult> {
+        if records.is_empty() {
+            return Vec::new();
+        }
+        if self.closed.load(Ordering::Relaxed) {
+            return records
+                .iter()
+                .map(|_| SendResult::Fatal(TransportError::Closed))
+                .collect();
+        }
+        // One producer for the whole block, so a replacement mid-block leaves it alive until every report settles.
+        let Some(producer) = self.current_producer() else {
+            return records
+                .iter()
+                .map(|_| SendResult::Fatal(receive_only()))
+                .collect();
+        };
+
+        let traceparent = active_traceparent();
+        let block_headers = headers::for_send(&[], traceparent.as_deref());
+        let timer = Self::send_timer();
+
+        let mut offered = Vec::with_capacity(records.len());
+        let mut stopped: Option<SendResult> = None;
+        for record in records {
+            // A block of tens of thousands must not hold the runtime worker between awaits.
+            tokio::task::coop::consume_budget().await;
+            if let Some(settled) = self.filter_engine.outbound_one(&record.payload) {
+                offered.push(Offered::Settled(settled));
+                continue;
+            }
+            let destination = record.key.as_deref().unwrap_or("");
+            // A record with no headers of its own shares the block's trace header.
+            let own_headers;
+            let headers = if record.headers.is_empty() {
+                block_headers.as_ref()
+            } else {
+                own_headers = headers::for_send(&record.headers, traceparent.as_deref());
+                own_headers.as_ref()
+            };
+            match self
+                .enqueue(
+                    &producer.client,
+                    destination,
+                    &record.payload,
+                    headers,
+                    record.metadata.timestamp_ms,
+                )
+                .await
+            {
+                Ok(delivery) => offered.push(Offered::Queued(delivery)),
+                Err(settled) => {
+                    let stops = settled.stops_block();
+                    if stops {
+                        stopped = Some(settled.clone());
+                    }
+                    offered.push(Offered::Settled(settled));
+                    if stops {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(records.len());
+        for (record, offer) in records.iter().zip(offered) {
+            // Resolved reports are Ready at once, so this loop needs the same budget.
+            tokio::task::coop::consume_budget().await;
+            let result = match offer {
+                Offered::Settled(settled) => settled,
+                Offered::Queued(delivery) => {
+                    let destination = record.key.as_deref().unwrap_or("");
+                    let result = match delivery.await {
+                        Ok(report) => self.delivery_result(
+                            destination,
+                            record.payload.len(),
+                            report,
+                            producer.generation,
+                        ),
+                        // A report lost with the producer is an unknown outcome, never a delivery.
+                        Err(_) => SendResult::Fatal(TransportError::Send(
+                            "kafka delivery report lost: producer dropped".into(),
+                        )),
+                    };
+                    timer.record();
+                    result
+                }
+            };
+            results.push(result);
+        }
+        if let Some(stop) = stopped {
+            results.resize_with(records.len(), || stop.clone());
+        }
+        results
+            .into_iter()
+            .map(|result| self.settle_on_replaced(result, producer.generation))
+            .collect()
+    }
 }
 
 impl TransportSender for KafkaTransport {
@@ -2670,88 +2775,17 @@ impl TransportSender for KafkaTransport {
     /// default). With `idempotence: false`, a broker retry can reorder records
     /// within a partition.
     async fn send_batch(&self, records: &[Record]) -> SendResult {
-        if records.is_empty() {
-            return SendResult::Ok;
-        }
-        if self.closed.load(Ordering::Relaxed) {
-            return SendResult::Fatal(TransportError::Closed);
-        }
-        // One producer for the whole block, so a replacement mid-block leaves it alive until every report settles.
-        let Some(producer) = self.current_producer() else {
-            return SendResult::Fatal(receive_only());
-        };
+        block_result(self.send_block(records).await)
+    }
 
-        let traceparent = active_traceparent();
-        let block_headers = headers::for_send(&[], traceparent.as_deref());
-        let timer = Self::send_timer();
-
-        let mut offered = Vec::with_capacity(records.len());
-        for record in records {
-            // A block of tens of thousands must not hold the runtime worker between awaits.
-            tokio::task::coop::consume_budget().await;
-            if let Some(settled) = self.filter_engine.outbound_one(&record.payload) {
-                offered.push(Offered::Settled(settled));
-                continue;
-            }
-            let destination = record.key.as_deref().unwrap_or("");
-            // A record with no headers of its own shares the block's trace header.
-            let own_headers;
-            let headers = if record.headers.is_empty() {
-                block_headers.as_ref()
-            } else {
-                own_headers = headers::for_send(&record.headers, traceparent.as_deref());
-                own_headers.as_ref()
-            };
-            match self
-                .enqueue(
-                    &producer.client,
-                    destination,
-                    &record.payload,
-                    headers,
-                    record.metadata.timestamp_ms,
-                )
-                .await
-            {
-                Ok(delivery) => offered.push(Offered::Queued(delivery)),
-                Err(settled) => {
-                    let stop = matches!(settled, SendResult::Backpressured | SendResult::Fatal(_));
-                    offered.push(Offered::Settled(settled));
-                    // Records after a refusal are never offered. The refusal
-                    // pushed above already fails the block.
-                    if stop {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut results = Vec::with_capacity(offered.len());
-        for (record, offer) in records.iter().zip(offered) {
-            // Resolved reports are Ready at once, so this loop needs the same budget.
-            tokio::task::coop::consume_budget().await;
-            let result = match offer {
-                Offered::Settled(settled) => settled,
-                Offered::Queued(delivery) => {
-                    let destination = record.key.as_deref().unwrap_or("");
-                    let result = match delivery.await {
-                        Ok(report) => self.delivery_result(
-                            destination,
-                            record.payload.len(),
-                            report,
-                            producer.generation,
-                        ),
-                        // A report lost with the producer is an unknown outcome, never a delivery.
-                        Err(_) => SendResult::Fatal(TransportError::Send(
-                            "kafka delivery report lost: producer dropped".into(),
-                        )),
-                    };
-                    timer.record();
-                    result
-                }
-            };
-            results.push(result);
-        }
-        self.settle_on_replaced(block_result(results), producer.generation)
+    /// Queues the block as [`send_batch`](TransportSender::send_batch) does and
+    /// answers each record from its own delivery report, in record order.
+    ///
+    /// A record the producer refuses with `Backpressured` or `Fatal` stops
+    /// further offers, and every record after it is left unsent and takes that
+    /// same answer. A record already queued still reports its own delivery.
+    async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+        self.send_block(records).await
     }
 
     /// The broker acknowledged the record under the producer's `acks`.
@@ -6549,6 +6583,70 @@ mod tests {
             SendResult::Backpressured,
         ]);
         assert!(first_fatal.is_fatal());
+    }
+
+    /// `send_batch` answers the fold of what `send_batch_each` answers, and both
+    /// answer a closed transport and an empty block alike.
+    #[tokio::test]
+    async fn send_batch_folds_what_send_batch_each_answers_per_record() {
+        let config = KafkaConfig {
+            filters_out: vec![
+                crate::transport::filter::FilterRule {
+                    expression: "has(drop_me)".to_string(),
+                    action: crate::transport::filter::FilterAction::Drop,
+                },
+                crate::transport::filter::FilterRule {
+                    expression: "has(dead)".to_string(),
+                    action: crate::transport::filter::FilterAction::Dlq,
+                },
+            ],
+            ..unreachable_config()
+        };
+        let transport = KafkaTransport::new(&config).await.expect("construct");
+        let records = [
+            batch_record(b"{\"drop_me\":1}"),
+            batch_record(b"{\"dead\":1}"),
+            batch_record(b"{\"drop_me\":2}"),
+        ];
+
+        let each = transport.send_batch_each(&records).await;
+        let each: Vec<String> = each.iter().map(|result| format!("{result:?}")).collect();
+        assert_eq!(each, ["Ok", "FilteredDlq", "Ok"]);
+        assert!(transport.send_batch(&records).await.is_filtered_dlq());
+        assert!(transport.send_batch_each(&[]).await.is_empty());
+
+        transport.close().await.expect("close");
+        let closed = transport.send_batch_each(&records).await;
+        assert_eq!(closed.len(), records.len());
+        assert!(
+            closed
+                .iter()
+                .all(|r| matches!(r, SendResult::Fatal(TransportError::Closed))),
+            "{closed:?}"
+        );
+        assert!(transport.send_batch(&records).await.is_fatal());
+    }
+
+    /// A producer queue that holds one record refuses the second for the whole
+    /// queue-full wait, which stops the block: the third record is never
+    /// offered and still gets an answer.
+    #[tokio::test]
+    async fn send_batch_each_answers_the_records_a_refused_enqueue_left_unoffered() {
+        let config = unreachable_config()
+            .with_override("queue.buffering.max.messages", "1")
+            .with_override("message.timeout.ms", "6000");
+        let transport = KafkaTransport::new(&config).await.expect("construct");
+        let records = [
+            batch_record(b"{\"a\":1}"),
+            batch_record(b"{\"a\":2}"),
+            batch_record(b"{\"a\":3}"),
+        ];
+        let each =
+            tokio::time::timeout(Duration::from_secs(30), transport.send_batch_each(&records))
+                .await
+                .expect("the delivery report must arrive once message.timeout.ms expires");
+        assert_eq!(each.len(), records.len(), "{each:?}");
+        assert!(each.iter().all(SendResult::is_backpressured), "{each:?}");
     }
 
     #[tokio::test]

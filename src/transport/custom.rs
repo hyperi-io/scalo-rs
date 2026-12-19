@@ -111,6 +111,11 @@ pub trait DynTransportSender: Send + Sync {
     fn dyn_send_record<'a>(&'a self, record: &'a Record) -> BoxSendFuture<'a, SendResult>;
     /// [`TransportSender::send_batch`].
     fn dyn_send_batch<'a>(&'a self, records: &'a [Record]) -> BoxSendFuture<'a, SendResult>;
+    /// [`TransportSender::send_batch_each`].
+    fn dyn_send_batch_each<'a>(
+        &'a self,
+        records: &'a [Record],
+    ) -> BoxSendFuture<'a, Vec<SendResult>>;
     /// [`TransportSender::send_batch_by`].
     fn dyn_send_batch_by<'a>(
         &'a self,
@@ -151,6 +156,12 @@ impl<T: TransportSender> DynTransportSender for T {
     }
     fn dyn_send_batch<'a>(&'a self, records: &'a [Record]) -> BoxSendFuture<'a, SendResult> {
         Box::pin(self.send_batch(records))
+    }
+    fn dyn_send_batch_each<'a>(
+        &'a self,
+        records: &'a [Record],
+    ) -> BoxSendFuture<'a, Vec<SendResult>> {
+        Box::pin(self.send_batch_each(records))
     }
     fn dyn_send_batch_by<'a>(
         &'a self,
@@ -320,6 +331,15 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(payload);
             SendResult::Ok
+        }
+
+        /// Refuses every record without keeping it, so a caller shows it reached
+        /// this override rather than the trait's default.
+        async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+            records
+                .iter()
+                .map(|_| SendResult::Reject(TransportError::Send("kept refuses".into())))
+                .collect()
         }
     }
 
@@ -496,6 +516,13 @@ mod tests {
                 .send_batch_by(&[record(b"four")], deadline)
                 .await
                 .is_ok()
+        );
+        let each = sender
+            .send_batch_each(&[record(b"five"), record(b"six")])
+            .await;
+        assert!(
+            each.len() == 2 && each.iter().all(SendResult::is_reject),
+            "the sender's own send_batch_each answered: {each:?}"
         );
         assert!(sender.close().await.is_ok());
         let sent: Vec<bytes::Bytes> = payloads.lock().unwrap().clone();

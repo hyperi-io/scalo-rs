@@ -29,6 +29,7 @@ classDiagram
         <<trait>>
         +send(destination, payload)
         +send_batch(records)
+        +send_batch_each(records)
         +send_batch_by(records, deadline)
     }
     class TransportReceiver {
@@ -209,6 +210,7 @@ The public items of the `transport` module, each with its job.
 | `TransportBase` | `close`, `is_healthy`, `name`, `healthcheck` |
 | `TransportBase::delivery_guarantee()` | `Acknowledged`, `Written` or `FireAndForget` |
 | `TransportSender::send(destination, payload)` | async send, returns `SendResult` |
+| `TransportSender::send_batch_each(&records)` | a block answered with one `SendResult` per record |
 | `TransportSender::send_batch_by(&records, deadline)` | a block answered by a deadline |
 | `TransportSender::confirms_delivery()` | what an `Ok` proves |
 | `TransportSender::dead_letter_reason(&record)` | which records it would dead-letter |
@@ -233,7 +235,7 @@ The public items of the `transport` module, each with its job.
 
 </details>
 
-`send_batch_by` returns `Backpressured` once the `tokio::time::Instant` deadline passes, and every transport must report `delivery_guarantee()`. `HoldLadder` is covered in [backends-grpc-holds.md](backends-grpc-holds.md#hold-ladder) and `SendResult`'s `Ok`, `Backpressured`, `RetryAfter`, `Reject`, `FilteredDlq` and `Fatal` in [custom.md](custom.md#what-a-send-answers). `TransportConfig`'s `delivery: ack | flush | none` (default `ack`) rejects a sender below it.
+`send_batch_each` returns one `SendResult` per record in record order, so a caller dead-letters the record a destination refused and sends again the records it left unsent. `send_batch_by` returns `Backpressured` once the `tokio::time::Instant` deadline passes, and every transport must report `delivery_guarantee()`. `HoldLadder` is covered in [backends-grpc-holds.md](backends-grpc-holds.md#hold-ladder) and `SendResult`'s `Ok`, `Backpressured`, `RetryAfter`, `Reject`, `FilteredDlq` and `Fatal` in [custom.md](custom.md#what-a-send-answers). `TransportConfig`'s `delivery: ack | flush | none` (default `ack`) rejects a sender below it.
 
 `TransportType` is `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http`, `Syslog`, `Otlp` or `Custom(name)`. An app's own sender is built from config by type name with `register_sender(name, constructor)`, as `AnySender::Custom` over `DynTransportSender` ([custom.md](custom.md)).
 

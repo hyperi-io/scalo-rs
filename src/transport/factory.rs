@@ -162,6 +162,17 @@ impl TransportSender for AnySender {
         )
     }
 
+    /// Forward [`send_batch_each`](TransportSender::send_batch_each) to the
+    /// active backend, so Kafka keeps its per-record answers from the queued
+    /// block and every other backend uses the trait's default.
+    async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+        each_sender!(
+            self,
+            t => t.send_batch_each(records).await,
+            c => c.dyn_send_batch_each(records).await
+        )
+    }
+
     /// Forward [`send_batch_by`](TransportSender::send_batch_by), so a backend
     /// that hands the deadline to its own client keeps doing so.
     async fn send_batch_by(

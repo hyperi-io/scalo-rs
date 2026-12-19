@@ -12,7 +12,7 @@ use thiserror::Error;
 pub type TransportResult<T> = Result<T, TransportError>;
 
 /// Errors that can occur during transport operations.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum TransportError {
     /// Configuration error (missing or invalid config).
     #[error("transport config error: {0}")]
