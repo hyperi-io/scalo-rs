@@ -44,6 +44,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
+#[cfg(feature = "transport")]
+use crate::backoff::Backoff;
 use crate::concurrency::{
     BackgroundSink, BackgroundSinkConfig, BackgroundSinkHandle, DrainError, Overflow, SinkDrain,
     SinkError,
@@ -132,6 +134,62 @@ pub struct Refused<T> {
     pub reason: crate::transport::DeadLetterReason,
     /// The caller's tag.
     pub tag: T,
+}
+
+/// How [`Dlq::place_confirmed`] ended.
+#[cfg(feature = "transport")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlacementEnd {
+    /// Every entry is in [`Placement::placed`] or [`Placement::dropped`].
+    Settled,
+    /// The hold deadline came first. The entries not in
+    /// [`Placement::dropped`] are not placed.
+    GaveUp,
+    /// The abandon future resolved first. The entries not in
+    /// [`Placement::dropped`] are not placed.
+    Abandoned,
+    /// The DLQ's drain has exited. The entries not in
+    /// [`Placement::dropped`] are not placed.
+    Closed,
+}
+
+/// Why a dead letter was dropped rather than placed.
+#[cfg(feature = "transport")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DropReason {
+    /// Over what every backend takes: judged by [`Dlq::refusal`] before the
+    /// write, or refused by the broker for its size after it.
+    TooLarge,
+    /// The DLQ is disabled. It counted the entry in [`Dlq::dropped`].
+    Disabled,
+}
+
+/// A dead letter [`Dlq::place_confirmed`] dropped, with its tag.
+#[cfg(feature = "transport")]
+#[derive(Debug)]
+pub struct Dropped<T> {
+    /// The entry after [`Dlq::cap`].
+    pub entry: DlqEntry,
+    /// Why it was dropped.
+    pub reason: DropReason,
+    /// The caller's tag.
+    pub tag: T,
+}
+
+/// What [`Dlq::place_confirmed`] did with its entries, each with its tag.
+#[cfg(feature = "transport")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Placement<T> {
+    /// Capped entries a backend holds. Empty unless `end` is
+    /// [`PlacementEnd::Settled`].
+    pub placed: Vec<(DlqEntry, T)>,
+    /// Entries no retry lands, which the caller releases as dropped.
+    pub dropped: Vec<Dropped<T>>,
+    /// How the call ended.
+    pub end: PlacementEnd,
 }
 
 /// Minimum interval between dead-letter-drop ERROR logs. The counters
@@ -524,6 +582,119 @@ impl Dlq {
         screened
     }
 
+    /// Place `entries` in the DLQ and wait until it holds them: the call a
+    /// hand-rolled loop of [`screen`](Self::screen), [`write_confirmed`](Self::write_confirmed)
+    /// and a retry becomes.
+    ///
+    /// Each entry is capped and one no backend can ever hold is dropped, not
+    /// written ([`refusal`](Self::refusal)). The rest are written as one
+    /// confirmed batch. A write that fails is retried with backoff, counted in
+    /// `pipeline_retries_total{stage="dlq"}`, until it lands, `give_up` comes
+    /// (`None` is never), or `abandon` resolves (pass
+    /// `std::future::pending()` for never). A write whose only loss is entries
+    /// the broker refuses for their size drops those and places the rest. A
+    /// disabled DLQ drops every entry. The caller releases each placed entry
+    /// as rejected (dead-lettered) and each dropped one as dropped.
+    ///
+    /// Waiting on `give_up` and `abandon` cancels a write still in flight.
+    #[cfg(feature = "transport")]
+    pub async fn place_confirmed<T>(
+        &self,
+        entries: impl IntoIterator<Item = (DlqEntry, T)>,
+        give_up: Option<tokio::time::Instant>,
+        abandon: impl std::future::Future<Output = ()>,
+    ) -> Placement<T> {
+        let (writable, refused) = if self.enabled {
+            let screened = self.screen(entries);
+            (screened.writable, screened.refused)
+        } else {
+            let capped = entries
+                .into_iter()
+                .map(|(entry, tag)| (self.cap(entry), tag));
+            (capped.collect(), Vec::new())
+        };
+        let mut dropped: Vec<Dropped<T>> = refused
+            .into_iter()
+            .map(|refused| {
+                warn!(
+                    reason = refused.reason.as_str(),
+                    "No DLQ backend can hold this dead letter; it is dropped"
+                );
+                Dropped {
+                    entry: refused.entry,
+                    reason: DropReason::TooLarge,
+                    tag: refused.tag,
+                }
+            })
+            .collect();
+        let finish = |placed, dropped, end| Placement {
+            placed,
+            dropped,
+            end,
+        };
+        if writable.is_empty() {
+            return finish(Vec::new(), dropped, PlacementEnd::Settled);
+        }
+
+        let mut abandon = std::pin::pin!(abandon);
+        let mut failures = 0_u32;
+        loop {
+            let batch: Vec<DlqEntry> = writable.iter().map(|(entry, _)| entry.clone()).collect();
+            let written = tokio::select! {
+                biased;
+                written = self.write_confirmed(batch) => written,
+                () = until(give_up) => return finish(Vec::new(), dropped, PlacementEnd::GaveUp),
+                () = &mut abandon => return finish(Vec::new(), dropped, PlacementEnd::Abandoned),
+            };
+            match written {
+                Ok(()) if self.enabled => {
+                    note_recovered(failures);
+                    return finish(writable, dropped, PlacementEnd::Settled);
+                }
+                Ok(()) => {
+                    dropped.extend(writable.into_iter().map(|(entry, tag)| Dropped {
+                        entry,
+                        reason: DropReason::Disabled,
+                        tag,
+                    }));
+                    return finish(Vec::new(), dropped, PlacementEnd::Settled);
+                }
+                Err(e @ DlqError::Closed) => {
+                    warn!(error = %e, "The DLQ has shut down; its entries are not placed");
+                    return finish(Vec::new(), dropped, PlacementEnd::Closed);
+                }
+                Err(DlqError::Refused(refused)) => {
+                    note_recovered(failures);
+                    let (gone, kept): (Vec<_>, Vec<_>) = writable
+                        .into_iter()
+                        .partition(|(entry, _)| refused.contains(entry));
+                    if !gone.is_empty() {
+                        warn!(
+                            dropped = gone.len(),
+                            "The DLQ's broker refused a dead letter for its size; it is dropped"
+                        );
+                    }
+                    dropped.extend(gone.into_iter().map(|(entry, tag)| Dropped {
+                        entry,
+                        reason: DropReason::TooLarge,
+                        tag,
+                    }));
+                    return finish(kept, dropped, PlacementEnd::Settled);
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    note_transient(&e, failures);
+                    tokio::select! {
+                        biased;
+                        () = &mut abandon => return finish(Vec::new(), dropped, PlacementEnd::Abandoned),
+                        () = until(give_up) => return finish(Vec::new(), dropped, PlacementEnd::GaveUp),
+                        () = tokio::time::sleep(Backoff::TRANSIENT.delay(failures)) => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Cancel the internal child token (drain flushes its batch and
     /// exits), then await the drain. Cancelling here rather than only
     /// awaiting the join is what stops `shutdown` hanging when the
@@ -552,6 +723,36 @@ impl Dlq {
             .await
             .map_err(|e| DlqError::File(format!("DLQ drain join failed: {e}")))?;
         Ok(())
+    }
+}
+
+/// Sleep until `at`, or forever when there is none.
+#[cfg(feature = "transport")]
+async fn until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Count and log one failed attempt to place dead letters: a warning for the
+/// first of a run, a debug line after.
+#[cfg(feature = "transport")]
+fn note_transient(error: &DlqError, failures: u32) {
+    #[cfg(feature = "metrics")]
+    ::metrics::counter!("pipeline_retries_total", "stage" => "dlq").increment(1);
+    if failures == 1 {
+        warn!(error = %error, "placing dead letters failed on a transient condition; retrying with backoff");
+    } else {
+        debug!(error = %error, failures, "placing dead letters is still failing");
+    }
+}
+
+/// Log the first success after a run of failed attempts.
+#[cfg(feature = "transport")]
+fn note_recovered(failures: u32) {
+    if failures > 0 {
+        tracing::info!(failures, "placing dead letters recovered");
     }
 }
 
@@ -1136,6 +1337,83 @@ mod tests {
         assert_eq!(dlq.dropped(), 1, "the unconfirmed send counts as dropped");
     }
 
+    /// A placement lands what a backend holds, drops what a disabled DLQ
+    /// takes, holds the rest of an unplaced write back at the deadline or on
+    /// abandon, retries a failing write until it lands, and reports a DLQ whose
+    /// drain has exited.
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn place_confirmed_ends_as_its_hold_and_the_dlq_decide() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        // (scenario, end, entries placed, entries dropped as disabled)
+        let rows = [
+            ("lands", PlacementEnd::Settled, 2, 0),
+            ("disabled", PlacementEnd::Settled, 0, 2),
+            ("gives up", PlacementEnd::GaveUp, 0, 0),
+            ("abandoned", PlacementEnd::Abandoned, 0, 0),
+            ("retries until mended", PlacementEnd::Settled, 2, 0),
+            ("closed", PlacementEnd::Closed, 0, 0),
+        ];
+        for (scenario, want_end, want_placed, want_disabled) in rows {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shutdown = CancellationToken::new();
+            let dlq = if scenario == "disabled" {
+                Dlq::disabled()
+            } else {
+                spawn_dlq(&tmp_config(dir.path()), &shutdown)
+            };
+            let entries = || vec![(test_entry("a"), 1_u8), (test_entry("b"), 2)];
+            let hold = Instant::now() + Duration::from_secs(10);
+            if matches!(scenario, "gives up" | "abandoned" | "retries until mended") {
+                break_file_backend(dir.path());
+            }
+            if scenario == "retries until mended" {
+                let path = dir.path().to_path_buf();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    mend_file_backend(&path);
+                });
+            }
+            if scenario == "closed" {
+                dlq.shutdown().await.expect("shutdown");
+            }
+
+            let placement = match scenario {
+                "gives up" => {
+                    let soon = Instant::now() + Duration::from_millis(300);
+                    dlq.place_confirmed(entries(), Some(soon), std::future::pending())
+                        .await
+                }
+                "abandoned" => {
+                    dlq.place_confirmed(entries(), Some(hold), std::future::ready(()))
+                        .await
+                }
+                _ => {
+                    dlq.place_confirmed(entries(), Some(hold), std::future::pending())
+                        .await
+                }
+            };
+
+            let disabled = placement
+                .dropped
+                .iter()
+                .filter(|d| d.reason == DropReason::Disabled)
+                .count();
+            assert_eq!(placement.end, want_end, "{scenario}");
+            assert_eq!(placement.placed.len(), want_placed, "{scenario}");
+            assert_eq!(disabled, want_disabled, "{scenario}");
+            assert_eq!(placement.dropped.len(), want_disabled, "{scenario}");
+            if want_placed > 0 {
+                assert_eq!(dlq_lines(dir.path()), want_placed, "{scenario}");
+                let tags: Vec<u8> = placement.placed.iter().map(|(_, tag)| *tag).collect();
+                assert_eq!(tags, [1, 2], "{scenario}: each entry keeps its tag");
+            }
+            shutdown.cancel();
+        }
+    }
+
     /// Put back the service directory [`break_file_backend`] replaced.
     fn mend_file_backend(dir: &std::path::Path) {
         std::fs::remove_file(dir.join("svc")).expect("remove planted file");
@@ -1603,6 +1881,55 @@ mod tests {
             let written = serde_json::to_value(&capped).expect("json");
             assert_eq!(written["header_dropped"], serde_json::json!(["_tags"]));
             assert!(written.get("_json").is_some() && written.get("truncated").is_none());
+        }
+
+        /// An entry no backend can hold is dropped before the write, and stays
+        /// dropped when the write for the rest runs to the deadline.
+        #[tokio::test]
+        async fn place_confirmed_drops_the_too_large_and_keeps_them_when_it_gives_up() {
+            use std::time::Duration;
+
+            let mut kafka = unreachable_broker();
+            kafka.sizing.producer.message_max_bytes = Some(2_000);
+            let dlq = Dlq::spawn(
+                &kafka_only(300),
+                "svc",
+                Some(&kafka),
+                CancellationToken::new(),
+            )
+            .expect("spawn");
+            let big = || DlqEntry::new("svc", "err", vec![b'x'; 4_000]);
+            let small = || DlqEntry::new("svc", "err", vec![b'x'; 100]);
+
+            let only_big = dlq
+                .place_confirmed(vec![(big(), 1)], None, std::future::pending())
+                .await;
+            assert_eq!(only_big.end, PlacementEnd::Settled);
+            assert!(only_big.placed.is_empty());
+            assert_eq!(
+                only_big
+                    .dropped
+                    .iter()
+                    .map(|d| (d.tag, d.reason))
+                    .collect::<Vec<_>>(),
+                [(1, DropReason::TooLarge)]
+            );
+
+            let hold = tokio::time::Instant::now() + Duration::from_millis(600);
+            let both = dlq
+                .place_confirmed(
+                    vec![(big(), 1), (small(), 2)],
+                    Some(hold),
+                    std::future::pending(),
+                )
+                .await;
+            assert_eq!(
+                both.end,
+                PlacementEnd::GaveUp,
+                "no broker holds the small one"
+            );
+            assert_eq!(both.dropped.len(), 1, "the large one is still dropped");
+            assert!(both.placed.is_empty());
         }
 
         /// `screen` caps each entry before judging it and keeps each tag with

@@ -144,6 +144,7 @@ The methods and types of `Dlq`, with the longer notes after the table.
 | `cap(entry)` | The entry as the DLQ writes it |
 | `refusal(&entry)` | Why no backend can hold this entry, or `None` |
 | `screen(entries)` | `cap` then `refusal` over `(entry, tag)` pairs |
+| `place_confirmed(entries, give_up, abandon).await` | `screen`, then `write_confirmed` retried until the hold ends |
 | `shutdown().await` | Stop the drain and join it |
 | `is_enabled() / mode() / pending() / dropped()` | Introspection |
 | `DlqEntry::new(service, reason, payload)` | Entry builder |
