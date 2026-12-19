@@ -473,6 +473,210 @@ async fn fatal_is_not_retried() {
     assert_eq!(sender.call_count(), 1, "a fatal error is never retried");
 }
 
+/// A sender whose first `stale` sends fail `Fatal` with `cause`, then succeed.
+/// `needs_refresh` names only the cause "stale".
+struct StaleSender {
+    stale: usize,
+    cause: &'static str,
+    refresh_works: bool,
+    calls: Arc<AtomicUsize>,
+    refreshes: Arc<AtomicUsize>,
+}
+
+impl crate::transport::TransportBase for StaleSender {
+    async fn close(&self) -> TransportResult<()> {
+        Ok(())
+    }
+    fn is_healthy(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "stale"
+    }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
+}
+
+impl TransportSender for StaleSender {
+    async fn send(&self, _destination: &str, _payload: bytes::Bytes) -> SendResult {
+        SendResult::Ok
+    }
+
+    async fn send_batch(&self, _records: &[Record]) -> SendResult {
+        if self.calls.fetch_add(1, Ordering::SeqCst) < self.stale {
+            SendResult::Fatal(TransportError::Connection(self.cause.into()))
+        } else {
+            SendResult::Ok
+        }
+    }
+
+    fn needs_refresh(&self, cause: &TransportError) -> bool {
+        matches!(cause, TransportError::Connection(text) if text == "stale")
+    }
+
+    async fn refresh(&self) -> TransportResult<()> {
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        if self.refresh_works {
+            Ok(())
+        } else {
+            Err(TransportError::Connection("refresh refused".into()))
+        }
+    }
+}
+
+/// Names a cause to refresh and keeps the default `refresh`, which fails.
+struct NoRefreshSender {
+    calls: AtomicUsize,
+}
+
+impl crate::transport::TransportBase for NoRefreshSender {
+    async fn close(&self) -> TransportResult<()> {
+        Ok(())
+    }
+    fn is_healthy(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "no-refresh"
+    }
+
+    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+        crate::transport::DeliveryGuarantee::Acknowledged
+    }
+}
+
+impl TransportSender for NoRefreshSender {
+    async fn send(&self, _destination: &str, _payload: bytes::Bytes) -> SendResult {
+        SendResult::Ok
+    }
+
+    async fn send_batch(&self, _records: &[Record]) -> SendResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        SendResult::Fatal(TransportError::Connection("stale".into()))
+    }
+
+    fn needs_refresh(&self, _cause: &TransportError) -> bool {
+        true
+    }
+}
+
+fn answer(result: &SendResult) -> String {
+    match result {
+        SendResult::Ok => "ok".to_owned(),
+        SendResult::Fatal(TransportError::Connection(text)) => format!("fatal: {text}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// A `Fatal` cause the sender names is refreshed, then the block is sent again
+/// once, also through `AnySender::custom`. A cause it does not name, a refresh
+/// that fails and a sender that cannot refresh all leave the block `Fatal` with
+/// its first cause.
+#[tokio::test]
+async fn a_sender_that_asks_is_refreshed_and_the_block_sent_again_once() {
+    // (name, sends that fail, their cause, refresh works, answer, sends,
+    // refreshes, wrapped in AnySender::custom)
+    let cases = [
+        ("refresh then success", 1, "stale", true, "ok", 2, 1, false),
+        (
+            "refresh then refused again",
+            usize::MAX,
+            "stale",
+            true,
+            "fatal: stale",
+            2,
+            1,
+            false,
+        ),
+        (
+            "the refresh fails",
+            1,
+            "stale",
+            false,
+            "fatal: stale",
+            1,
+            1,
+            false,
+        ),
+        (
+            "a cause it does not name",
+            1,
+            "gone",
+            true,
+            "fatal: gone",
+            1,
+            0,
+            false,
+        ),
+        (
+            "refresh then success through AnySender::custom",
+            1,
+            "stale",
+            true,
+            "ok",
+            2,
+            1,
+            true,
+        ),
+        (
+            "refresh then refused again through AnySender::custom",
+            usize::MAX,
+            "stale",
+            true,
+            "fatal: stale",
+            2,
+            1,
+            true,
+        ),
+    ];
+    for (name, stale, cause, refresh_works, want, sends, refreshes, wrapped) in cases {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let refreshed = Arc::new(AtomicUsize::new(0));
+        let sender = StaleSender {
+            stale,
+            cause,
+            refresh_works,
+            calls: Arc::clone(&calls),
+            refreshes: Arc::clone(&refreshed),
+        };
+        let stack = if wrapped {
+            SinkStack::new(
+                Arc::new(crate::transport::AnySender::custom(sender)),
+                &fast_cfg(),
+            )
+        } else {
+            SinkStack::new(Arc::new(sender), &fast_cfg())
+        };
+
+        let outcome = stack.send_batch(batch()).await;
+        assert_eq!(answer(&outcome.result), want, "{name}: answer");
+        assert_eq!(calls.load(Ordering::SeqCst), sends, "{name}: sends");
+        assert_eq!(
+            refreshed.load(Ordering::SeqCst),
+            refreshes,
+            "{name}: refreshes"
+        );
+    }
+
+    let sender = Arc::new(NoRefreshSender {
+        calls: AtomicUsize::new(0),
+    });
+    let stack = SinkStack::new(Arc::clone(&sender), &fast_cfg());
+    let outcome = stack.send_batch(batch()).await;
+    assert_eq!(
+        answer(&outcome.result),
+        "fatal: stale",
+        "not supported: answer"
+    );
+    assert_eq!(
+        sender.calls.load(Ordering::SeqCst),
+        1,
+        "not supported: sends"
+    );
+}
+
 #[tokio::test]
 async fn exhausted_transient_returns_backpressured() {
     // Never recovers. With 2 retries the caller sees Backpressured (retryable),

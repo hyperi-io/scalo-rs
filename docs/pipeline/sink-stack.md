@@ -63,6 +63,7 @@ flowchart LR
 - Rate-limit and concurrency-limit only DELAY admission. They never drop.
 - Retry re-sends the WHOLE batch on a transient failure. Records are held behind an `Arc`, so a retry is a refcount bump, not a copy.
 - A fatal error stops immediately -- no point retrying a permanent failure.
+- A `Fatal` answer the sender's `needs_refresh` names, such as an expired credential or a dropped connection, is not final yet. The stack calls the sender's `refresh` and sends the block again once, with the usual retries. A second such answer, or a `refresh` that fails, comes back as `Fatal` with its cause. A sender that keeps the defaults never asks, so its `Fatal` stops at once. Blocks that fail together each call `refresh`.
 - A `RetryAfter(wait)` is retried after `wait` in place of the schedule's own, capped at `max_backoff_ms`. It adds no attempt, and once `max_retries` is spent it comes back to the caller.
 - A `Reject` is never retried. A rejected record joins the dead letters as `DeadLetterReason::Rejected`, and a rejected batch is sent again one record at a time, as a `FilteredDlq` one is.
 - The call returns a `SinkOutcome`: the `SendResult` for the records sent, and `dead_letters`, the records the sender would or did dead-letter. The caller writes the dead letters to its DLQ and fires its commit tokens only on `SendResult::Ok`. Retries may re-deliver records a failed attempt sent -- a prefix for the per-record default, any subset for Kafka's pipelined override (at-least-once: duplicates, never loss).

@@ -55,6 +55,11 @@
 //! - A `RetryAfter` is retried after the wait the destination named, capped at
 //!   `max_backoff_ms`, in place of the schedule's own wait. It never adds an
 //!   attempt beyond `max_retries`.
+//! - A `Fatal` answer the sender's
+//!   [`needs_refresh`](TransportSender::needs_refresh) names is not final yet:
+//!   the stack calls [`refresh`](TransportSender::refresh) and sends the block
+//!   again once. A second such answer, or a refresh that fails, leaves it
+//!   `Fatal`.
 //! - A `Reject` is never retried. A rejected single record is dead-lettered,
 //!   and a rejected batch is sent again one record at a time to find the ones
 //!   refused, as a `FilteredDlq` batch is. `salvage: bisect` sends halves of it
@@ -93,6 +98,10 @@ use crate::transport::{
 /// The sender's screen: why it would dead-letter a record, or `None`.
 type Screen = Arc<dyn Fn(&Record) -> Option<DeadLetterReason> + Send + Sync>;
 
+/// The sender's refresh: renew its connection or credential.
+type Refresh =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send>> + Send + Sync>;
+
 /// A batch of records to deliver, shared cheaply across retry attempts.
 ///
 /// Cloning is an `Arc` refcount bump, so a whole-batch retry never copies the
@@ -122,6 +131,7 @@ impl SinkBatch {
 
 /// Error surfaced by a single send attempt through the stack.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SinkError {
     /// Transient backpressure -- the attempt should be retried.
     #[error("sink transiently unavailable (backpressured)")]
@@ -139,6 +149,10 @@ pub enum SinkError {
     /// The destination refused the batch for good. Retrying refuses it again.
     #[error("sink rejected the batch: {0}")]
     Rejected(TransportError),
+    /// The sender named a `Fatal` cause its [`refresh`](TransportSender::refresh)
+    /// can mend. The stack refreshes the sender and sends the block again once.
+    #[error("sink needs a refreshed connection or credential: {0}")]
+    Refresh(TransportError),
 }
 
 /// What a send through the stack did with a block.
@@ -225,6 +239,7 @@ where
                 SendResult::Backpressured => Err(SinkError::Transient),
                 SendResult::RetryAfter(wait) => Err(SinkError::RetryAfter(wait)),
                 SendResult::Reject(e) => Err(SinkError::Rejected(e)),
+                SendResult::Fatal(e) if sender.needs_refresh(&e) => Err(SinkError::Refresh(e)),
                 SendResult::Fatal(e) => Err(SinkError::Fatal(e)),
             }
         })
@@ -308,6 +323,7 @@ const UNLIMITED_CONCURRENCY: usize = 1 << 20;
 pub struct SinkStack {
     svc: BoxCloneService<SinkBatch, (), BoxError>,
     screen: Screen,
+    refresh: Refresh,
     backoff: Backoff,
     max_retries: usize,
     salvage: Salvage,
@@ -323,6 +339,11 @@ impl SinkStack {
         let limiter = RateLimiter::new(cfg.rate_limit, "sink");
         let screened = Arc::clone(&sender);
         let screen: Screen = Arc::new(move |record| screened.dead_letter_reason(record));
+        let refreshed = Arc::clone(&sender);
+        let refresh: Refresh = Arc::new(move || {
+            let sender = Arc::clone(&refreshed);
+            Box::pin(async move { sender.refresh().await })
+        });
 
         // In-attempt control core (Error = BoxError), one of two shapes:
         //
@@ -371,6 +392,7 @@ impl SinkStack {
         Self {
             svc,
             screen,
+            refresh,
             backoff: cfg.backoff(),
             max_retries: cfg.max_retries,
             salvage: cfg.salvage,
@@ -484,8 +506,26 @@ impl SinkStack {
         SinkOutcome::ok(dead_letters)
     }
 
-    /// One batch through the stack and its retries.
+    /// One batch through the stack and its retries. A sender that asks for a
+    /// refresh is refreshed and the batch sent again, once.
     async fn deliver(&self, batch: SinkBatch) -> SendResult {
+        let mut result = self.attempts(&batch).await;
+        if result.as_ref().is_err_and(wants_refresh) {
+            match (self.refresh)().await {
+                Ok(()) => result = self.attempts(&batch).await,
+                Err(e) => {
+                    tracing::warn!(error = %e, "sink stack: the refresh failed, so the block fails");
+                }
+            }
+        }
+        match result {
+            Ok(()) => SendResult::Ok,
+            Err(e) => classify_final(e),
+        }
+    }
+
+    /// One batch through the stack, retrying a transient failure.
+    async fn attempts(&self, batch: &SinkBatch) -> Result<(), BoxError> {
         let svc = self.svc.clone();
 
         let attempt = || {
@@ -497,7 +537,7 @@ impl SinkStack {
         };
 
         let max_wait = self.backoff.max();
-        let result = attempt
+        attempt
             .retry(self.backoff.delays().take(self.max_retries))
             .when(is_transient)
             .adjust(move |e: &BoxError, candidate| {
@@ -508,12 +548,7 @@ impl SinkStack {
                 tracing::debug!(error = %e, wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX), "sink stack retrying a batch");
                 record_retry();
             })
-            .await;
-
-        match result {
-            Ok(()) => SendResult::Ok,
-            Err(e) => classify_final(e),
-        }
+            .await
     }
 
     /// Deliver a [`WorkBatch`]'s records through the stack -- the driver-path
@@ -648,14 +683,24 @@ where
 }
 
 /// Whether a boxed stack error is transient (retryable). `SinkError::Fatal`,
-/// `SinkError::DeadLetter` and `SinkError::Rejected` are not. Timeout
-/// (`Elapsed`), load-shed (`Overloaded`) and `RetryAfter` are transient and
-/// worth another attempt.
+/// `SinkError::DeadLetter`, `SinkError::Rejected` and `SinkError::Refresh` are
+/// not. Timeout (`Elapsed`), load-shed (`Overloaded`) and `RetryAfter` are
+/// transient and worth another attempt.
 fn is_transient(e: &BoxError) -> bool {
     !matches!(
         e.downcast_ref::<SinkError>(),
-        Some(SinkError::Fatal(_) | SinkError::DeadLetter | SinkError::Rejected(_))
+        Some(
+            SinkError::Fatal(_)
+                | SinkError::DeadLetter
+                | SinkError::Rejected(_)
+                | SinkError::Refresh(_)
+        )
     )
+}
+
+/// Whether the attempt ended on a sender asking to be refreshed.
+fn wants_refresh(e: &BoxError) -> bool {
+    matches!(e.downcast_ref::<SinkError>(), Some(SinkError::Refresh(_)))
 }
 
 /// The wait the destination asked for, when the attempt ended on one.
@@ -676,14 +721,14 @@ fn reject(record: Record, e: &TransportError, dead_letters: &mut Vec<DeadLetter>
 }
 
 /// Map a terminal boxed error back to a [`SendResult`] for the caller's commit
-/// decision. A fatal transport error is `Fatal` and a dead letter
-/// `FilteredDlq`. An exhausted transient (timeout / overload / backpressure) is
-/// `Backpressured` so the caller's outer loop can retry the whole block later
-/// without losing data.
+/// decision. A fatal transport error is `Fatal`, and so is a refresh that did
+/// not mend the sender. A dead letter is `FilteredDlq`. An exhausted transient
+/// (timeout / overload / backpressure) is `Backpressured` so the caller's outer
+/// loop can retry the whole block later without losing data.
 fn classify_final(e: BoxError) -> SendResult {
     match e.downcast::<SinkError>() {
         Ok(boxed) => match *boxed {
-            SinkError::Fatal(te) => SendResult::Fatal(te),
+            SinkError::Fatal(te) | SinkError::Refresh(te) => SendResult::Fatal(te),
             SinkError::DeadLetter => SendResult::FilteredDlq,
             SinkError::Transient => SendResult::Backpressured,
             SinkError::RetryAfter(wait) => SendResult::RetryAfter(wait),
