@@ -10,6 +10,7 @@
 //! first byte is the index of the entry it feeds, so the target and the seed
 //! writer share [`entries`] and can't drift apart.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ pub enum Feed {
     MsgPack,
     RecordFrame,
     Compressed(Codec),
+    Framed(Codec),
     Units,
 }
 
@@ -74,6 +76,11 @@ pub fn entries() -> Vec<Entry> {
         entries.push(entry(Feed::Compressed(codec), move |input| {
             if let Ok(bytes) = Compression::new(codec).decompress(input, LIMIT) {
                 assert!(bytes.len() <= LIMIT, "{codec} decompressed past its limit");
+            }
+        }));
+        entries.push(entry(Feed::Framed(codec), move |input| {
+            if let Ok(bytes) = Compression::new(codec).decode_limited(input, LIMIT) {
+                assert!(bytes.len() <= LIMIT, "{codec} decoded past its limit");
             }
         }));
     }
@@ -196,6 +203,21 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
                 .into_iter()
                 .map(|plain| compression.compress(plain).expect("seed input compresses"))
                 .collect()
+        }
+        Feed::Framed(codec) => {
+            let compression = Compression::new(codec);
+            let frame = |plain: &[u8]| {
+                let mut encoder = compression
+                    .encoder(Vec::new())
+                    .expect("seed encoder starts");
+                encoder.write_all(plain).expect("seed input encodes");
+                encoder.finish().expect("seed stream finishes")
+            };
+            vec![
+                frame(b"{\"a\":\"b\"}\n"),
+                frame(&[0; 64 * 1024]),
+                [frame(b"first"), frame(b"second")].concat(),
+            ]
         }
     }
 }

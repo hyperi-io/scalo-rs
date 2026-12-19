@@ -273,8 +273,25 @@ impl Compression {
         }))
     }
 
+    /// `src` decoded from the codec's framed format, as [`Encoder`] writes it,
+    /// reading every appended frame and refusing more than `limit` bytes.
+    /// [`Compression::decompress`] reads blocks, which for LZ4 and snappy are
+    /// not this format.
+    ///
+    /// # Errors
+    ///
+    /// `FileTooLarge` for output past `limit`, and an error for bytes that are
+    /// not whole frames of this codec, `UnexpectedEof` where the stream is cut
+    /// short.
+    pub fn decode_limited(self, src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+        let mut dst = Vec::new();
+        read_limited(self.decoder(src)?, &mut dst, limit)?;
+        Ok(dst)
+    }
+
     /// A stream that reads `inner` decompressed, from the codec's framed
-    /// format. Wrap it in [`Read::take`] to bound what untrusted input inflates to.
+    /// format, through every appended frame to the end. Wrap it in
+    /// [`Read::take`] to bound what untrusted input inflates to.
     ///
     /// # Errors
     ///
@@ -283,7 +300,7 @@ impl Compression {
         Ok(Decoder(match self.codec {
             Codec::None => DecoderKind::None(inner),
             Codec::Zstd => DecoderKind::Zstd(::zstd::stream::read::Decoder::new(inner)?),
-            Codec::Lz4 => DecoderKind::Lz4(lz4_flex::frame::FrameDecoder::new(inner)),
+            Codec::Lz4 => DecoderKind::Lz4(lz4_codec::Frames::new(inner)),
             Codec::Gzip => DecoderKind::Gzip(flate2::read::MultiGzDecoder::new(inner)),
             #[cfg(feature = "compression-snappy")]
             Codec::Snappy => DecoderKind::Snappy(snap::read::FrameDecoder::new(inner)),
@@ -357,7 +374,7 @@ pub struct Decoder<R: Read>(DecoderKind<R>);
 enum DecoderKind<R: Read> {
     None(R),
     Zstd(::zstd::stream::read::Decoder<'static, io::BufReader<R>>),
-    Lz4(lz4_flex::frame::FrameDecoder<R>),
+    Lz4(lz4_codec::Frames<R>),
     Gzip(flate2::read::MultiGzDecoder<R>),
     #[cfg(feature = "compression-snappy")]
     Snappy(snap::read::FrameDecoder<R>),
@@ -502,6 +519,168 @@ mod tests {
             .read_to_end(&mut gz)
             .unwrap();
         assert_eq!(gz, data, "flate2 reads our gzip block");
+    }
+
+    /// Yields one byte a read, so a frame boundary falls between reads.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some((&first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            let Some(slot) = buf.first_mut() else {
+                return Ok(0);
+            };
+            *slot = first;
+            self.0 = rest;
+            Ok(1)
+        }
+    }
+
+    /// `plain` as one finished stream, the frame a flush writes.
+    fn frame(compression: Compression, plain: &[u8]) -> Vec<u8> {
+        let mut encoder = compression.encoder(Vec::new()).unwrap();
+        encoder.write_all(plain).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Frames appended one after another, as an object flushed several times
+    /// holds them, read back as the inputs joined, with an empty frame between.
+    #[test]
+    fn a_stream_decoder_reads_every_appended_frame() {
+        let (first, last) = (sample(), b"the last frame".to_vec());
+        let expected = [&first[..], &last[..]].concat();
+        for codec in compiled() {
+            let compression = Compression::new(codec);
+            let object = [
+                frame(compression, &first),
+                frame(compression, b""),
+                frame(compression, &last),
+            ]
+            .concat();
+
+            let mut whole = Vec::new();
+            compression
+                .decoder(&object[..])
+                .unwrap()
+                .read_to_end(&mut whole)
+                .unwrap();
+            assert!(
+                whole == expected,
+                "{codec} whole reads: {} of {} bytes",
+                whole.len(),
+                expected.len()
+            );
+
+            let mut trickled = Vec::new();
+            compression
+                .decoder(Trickle(&object))
+                .unwrap()
+                .read_to_end(&mut trickled)
+                .unwrap();
+            assert!(
+                trickled == expected,
+                "{codec} one-byte reads: {} of {} bytes",
+                trickled.len(),
+                expected.len()
+            );
+        }
+    }
+
+    /// What `decode_limited` must do with one input.
+    enum Want {
+        Whole,
+        Kind(io::ErrorKind),
+        AnyError,
+        Anything,
+    }
+
+    /// Two appended frames cut, corrupted and inflated: each case ends in the
+    /// error pinned for it, and no output passes its limit or panics.
+    #[test]
+    fn decode_limited_bounds_hostile_streams() {
+        use io::ErrorKind::{FileTooLarge, UnexpectedEof};
+
+        let (first, last) = (sample(), b"the last frame".to_vec());
+        let expected = [&first[..], &last[..]].concat();
+        let bomb = vec![0; 4 << 20];
+        for codec in compiled() {
+            let compression = Compression::new(codec);
+            let object = [frame(compression, &first), frame(compression, &last)].concat();
+            let mid = object.len() / 2;
+            let (mut flipped, mut bad_header) = (object.clone(), object.clone());
+            flipped[mid] ^= 0xff;
+            bad_header[0] ^= 0xff;
+            // `none` passes bytes through, so none of these is malformed to it.
+            let framed = codec != Codec::None;
+            let cut = || {
+                if framed {
+                    Want::Kind(UnexpectedEof)
+                } else {
+                    Want::Anything
+                }
+            };
+            let broken = || {
+                if framed {
+                    Want::AnyError
+                } else {
+                    Want::Anything
+                }
+            };
+            let cases: [(&str, &[u8], usize, Want); 11] = [
+                ("whole", &object, expected.len(), Want::Whole),
+                (
+                    "one byte over",
+                    &object,
+                    expected.len() - 1,
+                    Want::Kind(FileTooLarge),
+                ),
+                ("empty", &[], 1 << 20, Want::Anything),
+                ("cut in the first frame", &object[..1], 1 << 20, cut()),
+                ("cut at half", &object[..mid], 1 << 20, cut()),
+                (
+                    "cut in the last frame",
+                    &object[..object.len() - 5],
+                    1 << 20,
+                    cut(),
+                ),
+                ("flipped byte", &flipped, 1 << 20, Want::Anything),
+                ("flipped header", &bad_header, 1 << 20, broken()),
+                (
+                    "trailing zeros",
+                    &[&object[..], &[0u8; 4][..]].concat(),
+                    1 << 20,
+                    Want::Anything,
+                ),
+                ("noise", &incompressible(300), 1 << 20, broken()),
+                (
+                    "inflates 64 times the limit",
+                    &frame(compression, &bomb),
+                    64 << 10,
+                    Want::Kind(FileTooLarge),
+                ),
+            ];
+            for (name, input, limit, want) in cases {
+                let result = compression.decode_limited(input, limit);
+                let met = match (&want, &result) {
+                    (Want::Whole, Ok(got)) => *got == expected,
+                    (Want::Kind(kind), Err(e)) => e.kind() == *kind,
+                    (Want::AnyError, result) => result.is_err(),
+                    (Want::Anything, _) => true,
+                    _ => false,
+                };
+                let outcome = result.as_ref().map(Vec::len);
+                assert!(met, "{codec} {name}: {outcome:?}");
+                if let Ok(got) = &result {
+                    assert!(
+                        got.len() <= limit,
+                        "{codec} {name}: {} past {limit}",
+                        got.len()
+                    );
+                }
+            }
+        }
     }
 
     /// Output past the limit, and bytes of the wrong codec, are refused.

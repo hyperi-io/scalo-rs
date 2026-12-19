@@ -52,12 +52,13 @@ Pick the entry point by what you compress:
 | `CompressorPool::new(compression)` | Callers compressing at once |
 | `Compression::compress(src)`, `decompress(src, limit)` | One block, with a context made for it |
 | `Compression::encoder(writer)`, `decoder(reader)` | Streams |
+| `Compression::decode_limited(src, limit)` | One stream read whole, refusing more than `limit` bytes |
 | `Codec::tag()`, `Codec::from_tag(byte)` | One stable byte per codec |
 | `Codec::extension()` | The file suffix an `Encoder` writes |
 
 - `compress_into(src, dst)` and `decompress_into(src, dst, limit)` on a `Compressor` reuse the codec context and `dst`. So a loop allocates only what `dst` grows by.
 - A `CompressorPool` suits concurrent sends. Each call takes an idle `Compressor` or makes one and returns it. So the pool holds as many as were ever busy together.
-- `Encoder::finish` writes the trailer. Wrap a decoder in `Read::take` for untrusted input.
+- `Encoder::finish` writes the trailer, and a stream decoder reads every frame appended after the first. Wrap a decoder in `Read::take` for untrusted input, or call `decode_limited`.
 - The tag byte is for a store scalo owns.
 
 zstd and gzip blocks and streams are one format. For LZ4 and snappy the block is the raw block (LZ4 with a 4-byte little-endian length in front, as `lz4_flex::compress_prepend_size` writes it) and the stream is the framed format, so each is read by the form that wrote it. `decompress_into` answers bytes that are not the codec's with `InvalidData`, and output past `limit` with `FileTooLarge`.
