@@ -43,6 +43,8 @@ mod expression;
 mod rules;
 
 #[cfg(feature = "http")]
+mod http_client_options;
+#[cfg(feature = "http")]
 mod http_client_signed;
 
 #[cfg(feature = "auth")]

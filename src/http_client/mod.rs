@@ -35,7 +35,7 @@
 //! on the built request, inside the retry loop, so a signature covers the final
 //! body and query and is regenerated on every attempt.
 //! [`Self::get_signed`](HttpClient::get_signed) and
-//! [`Self::send_signed`](HttpClient::send_signed) are the signed surface. The
+//! [`Self::send_signed`](HttpClient::send_signed) are the signed surface. [`Self::send_signed_with`](HttpClient::send_signed_with) adds per-call hooks, see [`SendOptions`]. The
 //! unsigned methods are the same loop with [`Unsigned`] in place of a signer.
 //!
 //! No error leaves the loop carrying the request URL: reqwest keeps a copy of
@@ -78,11 +78,13 @@
 //! ```
 
 pub mod config;
+pub mod options;
 mod proxy;
 mod secure_url;
 pub mod signer;
 
 pub use config::HttpClientConfig;
+pub use options::{Attempt, AttemptOutcome, Rejected, RetryDecision, SendOptions};
 pub use secure_url::{InsecureEndpoint, require_secure_url};
 pub use signer::{RequestSigner, SignError, Unsigned};
 
@@ -222,11 +224,12 @@ fn method_label(method: &Method) -> &'static str {
 }
 
 /// The `status` label of `http_client_requests_total` for a finished call:
-/// `success` for a 2xx answer, `error` for any other answer or no answer.
+/// `success` for a 2xx answer or a status the caller ignores, `error` for any
+/// other answer or no answer.
 #[cfg(feature = "metrics")]
-fn outcome_label(result: &Result<Response, HttpError>) -> &'static str {
+fn outcome_label(result: &Result<Response, HttpError>, options: &SendOptions) -> &'static str {
     match result {
-        Ok(resp) if resp.status().is_success() => "success",
+        Ok(resp) if resp.status().is_success() || options.ignores(resp.status()) => "success",
         _ => "error",
     }
 }
@@ -384,6 +387,22 @@ impl HttpClient {
         signer: &S,
         make: impl Fn() -> Result<reqwest::Request, HttpError>,
     ) -> Result<Response, HttpError> {
+        self.execute_with(method, idempotent, signer, &SendOptions::default(), make)
+            .await
+    }
+
+    /// [`execute_signed`](Self::execute_signed) with the caller's hooks: the
+    /// observer sees each attempt that was sent, an ignored status is
+    /// returned at once, and the classifier may overrule the status table.
+    async fn execute_with<S: RequestSigner>(
+        &self,
+        method: &'static str,
+        idempotent: bool,
+        signer: &S,
+        options: &SendOptions,
+        make: impl Fn() -> Result<reqwest::Request, HttpError>,
+    ) -> Result<Response, HttpError> {
+        let attempts = std::sync::atomic::AtomicU32::new(0);
         let attempt = || async {
             let mut request = make()?;
             if let Some(origins) = &self.origins {
@@ -392,8 +411,21 @@ impl HttpClient {
                     .map_err(|refused| HttpError::Origin(refused.0))?;
             }
             signer.sign(&mut request).await?;
-            let resp = self.inner.execute(request).await?;
-            if is_retryable_status(resp.status()) {
+            let number = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let started = std::time::Instant::now();
+            let sent = self.inner.execute(request).await;
+            options.observed(number, started.elapsed(), &sent);
+            let resp = sent?;
+            if options.ignores(resp.status()) || resp.status().is_success() {
+                return Ok(resp);
+            }
+            let (resp, decision) = options.classified(resp).await;
+            let retry = match decision {
+                RetryDecision::Retry => true,
+                RetryDecision::Stop => false,
+                _ => is_retryable_status(resp.status()),
+            };
+            if retry {
                 return Err(HttpError::Status(Box::new(resp)));
             }
             Ok(resp)
@@ -444,9 +476,20 @@ impl HttpClient {
         result: &Result<Response, HttpError>,
         start: std::time::Instant,
     ) {
+        Self::record_ignoring(method, result, start, &SendOptions::default());
+    }
+
+    /// [`record`](Self::record), counting a status the caller ignores as a success.
+    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+    fn record_ignoring(
+        method: &'static str,
+        result: &Result<Response, HttpError>,
+        start: std::time::Instant,
+        options: &SendOptions,
+    ) {
         #[cfg(feature = "metrics")]
         {
-            let status = outcome_label(result);
+            let status = outcome_label(result, options);
             metrics::counter!("http_client_requests_total", "method" => method, "status" => status)
                 .increment(1);
             metrics::histogram!("http_client_duration_seconds", "method" => method)
@@ -608,14 +651,44 @@ impl HttpClient {
         customise: impl Fn(RequestBuilder) -> RequestBuilder,
         signer: &S,
     ) -> Result<Response, HttpError> {
+        self.send_signed_with(
+            method,
+            url,
+            body,
+            customise,
+            signer,
+            &SendOptions::default(),
+        )
+        .await
+    }
+
+    /// [`send_signed`](Self::send_signed) with per-call hooks: an observer for
+    /// each attempt, a classifier that can retry or stop on a status or body the
+    /// client's own table would not, and statuses the caller expects.
+    ///
+    /// `send_signed` is this with [`SendOptions::default`], and behaves as it
+    /// always has. A classifier's `Retry` still needs a replayable method or
+    /// the `retry_non_idempotent` opt-in, and the retries it asks for are
+    /// bounded by `max_retries` like any other.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_signed`](Self::send_signed).
+    pub async fn send_signed_with<S: RequestSigner>(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Vec<u8>>,
+        customise: impl Fn(RequestBuilder) -> RequestBuilder,
+        signer: &S,
+        options: &SendOptions,
+    ) -> Result<Response, HttpError> {
         let label = method_label(&method);
         let idempotent = is_idempotent(&method);
         let start = std::time::Instant::now();
-        // One buffer for the whole call: an attempt clones the handle, not the
-        // body, so a retried upload does not copy itself again.
         let body = body.map(bytes::Bytes::from);
         let result = self
-            .execute_signed(label, idempotent, signer, || {
+            .execute_with(label, idempotent, signer, options, || {
                 let mut builder = self.inner.request(method.clone(), url);
                 if let Some(ref bytes) = body {
                     builder = builder.body(bytes.clone());
@@ -623,7 +696,7 @@ impl HttpClient {
                 customise(builder).build().map_err(HttpError::from)
             })
             .await;
-        Self::record(label, &result, start);
+        Self::record_ignoring(label, &result, start, options);
         result
     }
 
@@ -656,6 +729,26 @@ mod tests {
         for code in [200, 201, 301, 400, 401, 404, 409, 501] {
             assert!(!is_retryable_status(StatusCode::from_u16(code).unwrap()));
         }
+    }
+
+    /// A status the caller ignores is a success in the request counter, and an
+    /// unignored one is an error.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn an_ignored_status_counts_as_a_success() {
+        let answered = |status: u16| {
+            let mut response = http::Response::new(bytes::Bytes::new());
+            *response.status_mut() = StatusCode::from_u16(status).unwrap();
+            Ok(Response::from(response))
+        };
+        let options = SendOptions::new().ignore_statuses([404]);
+        for (status, want) in [(200, "success"), (404, "success"), (500, "error")] {
+            assert_eq!(outcome_label(&answered(status), &options), want, "{status}");
+        }
+        assert_eq!(
+            outcome_label(&answered(404), &SendOptions::default()),
+            "error"
+        );
     }
 
     #[test]
