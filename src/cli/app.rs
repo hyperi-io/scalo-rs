@@ -339,6 +339,10 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
             Ok(())
         }
 
+        StandardCommand::EmitDockerfile => emit(&app, Emit::Dockerfile),
+        StandardCommand::EmitCompose => emit(&app, Emit::Compose),
+        StandardCommand::EmitContract => emit(&app, Emit::Contract),
+
         StandardCommand::ConfigSchema(ref cfg_args) => {
             #[cfg(feature = "deployment")]
             {
@@ -857,6 +861,61 @@ fn generate_artefacts<A: ServiceApp>(
     }
 
     Ok(())
+}
+
+/// What an `emit-*` command prints.
+#[derive(Debug, Clone, Copy)]
+enum Emit {
+    Dockerfile,
+    Compose,
+    Contract,
+}
+
+/// Print one rendering of the app's deployment contract to stdout, which
+/// carries nothing else: warnings go to stderr.
+fn emit<A: ServiceApp>(app: &A, what: Emit) -> Result<(), CliError> {
+    #[cfg(feature = "deployment")]
+    {
+        print!("{}", render_emit(app, what)?);
+        Ok(())
+    }
+    #[cfg(not(feature = "deployment"))]
+    {
+        let _ = (app, what);
+        output::print_error("deployment feature not enabled -- no contract to emit");
+        Err(CliError::Service("deployment feature not enabled".into()))
+    }
+}
+
+/// The text `emit` prints. Loads the config best-effort first, as
+/// `generate-artefacts` does, so a contract that reads the cascade renders
+/// the same here.
+#[cfg(feature = "deployment")]
+fn render_emit<A: ServiceApp>(app: &A, what: Emit) -> Result<String, CliError> {
+    use crate::deployment::generate::{generate_compose_fragment, generate_dockerfile};
+
+    load_config_for_artefacts(app);
+    let contract = app.deployment_contract().ok_or_else(|| {
+        CliError::Service(format!(
+            "ServiceApp::deployment_contract() returned None for `{}`, so there is nothing to emit",
+            app.name()
+        ))
+    })?;
+    let refused = |e: crate::deployment::DeploymentError| {
+        CliError::Service(format!(
+            "{app}: the deployment contract is not one every generator can render -- {e}",
+            app = contract.app_name,
+        ))
+    };
+    let text = match what {
+        Emit::Dockerfile => generate_dockerfile(&contract, None).map_err(refused)?,
+        Emit::Compose => generate_compose_fragment(&contract).map_err(refused)?,
+        Emit::Contract => {
+            contract.validate().map_err(refused)?;
+            artefact_json(&contract, "deployment contract")?
+        }
+    };
+    Ok(ending_in_newline(text))
 }
 
 /// Emit just the reflectable config artefacts (`config-schema.*`,
@@ -1445,6 +1504,67 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         generate_into(&push_gated_app(vec![push]), out.path()).expect("a declared listener passes");
         assert!(out.path().join("deployment-contract.json").is_file());
+    }
+
+    /// Each `emit-*` command prints what its generator renders, the contract
+    /// as the file `generate-artefacts` writes, and a contract that fails
+    /// validation prints nothing.
+    #[cfg(feature = "deployment")]
+    #[test]
+    fn emit_renders_each_generator_for_the_apps_contract() {
+        use crate::deployment::generate::{generate_compose_fragment, generate_dockerfile};
+
+        let push = crate::deployment::PortContract::tcp("push", 50051)
+            .when_equals("config.transport", "grpc")
+            .bound_from("grpc.listen");
+        let app = push_gated_app(vec![push]);
+        let contract = app.contract.clone();
+
+        let out = tempfile::tempdir().unwrap();
+        generate_into(&app, out.path()).expect("a declared listener passes");
+        let written = std::fs::read_to_string(out.path().join("deployment-contract.json")).unwrap();
+
+        let cases = [
+            (
+                "dockerfile",
+                Emit::Dockerfile,
+                ending_in_newline(generate_dockerfile(&contract, None).unwrap()),
+            ),
+            (
+                "compose",
+                Emit::Compose,
+                ending_in_newline(generate_compose_fragment(&contract).unwrap()),
+            ),
+            ("contract", Emit::Contract, written),
+        ];
+        for (name, what, want) in cases {
+            let got = render_emit(&app, what).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(got, want, "{name}");
+        }
+
+        let mut bad = push_gated_app(vec![]);
+        bad.contract.app_name = String::new();
+        for what in [Emit::Dockerfile, Emit::Compose, Emit::Contract] {
+            let err = render_emit(&bad, what).expect_err("an invalid contract renders nothing");
+            assert!(
+                err.to_string().contains("not one every generator"),
+                "{what:?}: {err}"
+            );
+        }
+    }
+
+    /// An app with no contract has nothing to emit and says so.
+    #[cfg(feature = "deployment")]
+    #[test]
+    fn emit_without_a_contract_is_an_error() {
+        let app = ReadyApp {
+            common: common(),
+            listeners_bound: Arc::new(AtomicBool::new(false)),
+        };
+        for what in [Emit::Dockerfile, Emit::Compose, Emit::Contract] {
+            let err = render_emit(&app, what).expect_err("no contract, nothing to emit");
+            assert!(err.to_string().contains("returned None"), "{what:?}: {err}");
+        }
     }
 
     /// A service whose readiness check reads a flag it flips once running.
