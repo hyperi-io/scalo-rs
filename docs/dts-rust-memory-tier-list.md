@@ -136,6 +136,7 @@ Bytes you hold or build take `Bytes`, an `Arc` slice, a `Vec` you freeze, or an 
 flowchart LR
     accTitle: L4 Detail -- Structure for holding bytes
     accDescr: Bytes to share or slice take Bytes, an immutable batch to fan out takes an Arc slice or triomphe, bytes still being built take a Vec then freeze, and a small bounded collection takes smallvec or arrayvec.
+    %% merrow: accept landscape -- one question branches four ways, so it reads top to bottom
 
     holding{"Holding or<br/>building bytes?"}
     bytes_end(["Bytes"])
