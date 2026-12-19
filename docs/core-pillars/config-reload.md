@@ -33,6 +33,8 @@ config::registry::on_change("kafka", |new_section| {
 });
 ```
 
+`with_change_hook(hook)` calls `hook(&changed, &config)` after a reload that changed a top-level section, where `changed` lists the sections' names, sorted. It compares the old and new config as serialised JSON, so a reload that changed nothing calls no hook. The config type needs `Serialize`.
+
 See [reloader.rs](../../src/config/reloader.rs) and [shared.rs](../../src/config/shared.rs).
 `scalo::rules::reloader` builds one for a rule set in a section of the config file ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)), and the contract's `hot_paths` keeps an edit there from rolling the pods ([../deployment/ports.md#hot-paths](../deployment/ports.md#hot-paths)).
 
