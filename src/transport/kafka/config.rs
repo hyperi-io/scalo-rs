@@ -940,6 +940,13 @@ impl<'a> SecuritySetting<'a> {
         self.value.eq_ignore_ascii_case(expected)
     }
 
+    /// Whether the value names a SASL protocol (`sasl_plaintext`, `sasl_ssl`).
+    fn is_sasl_protocol(&self) -> bool {
+        self.value
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("sasl_"))
+    }
+
     /// Whether librdkafka reads the value as boolean false: `false` or `f` in
     /// any case, or `0`.
     fn is_false(&self) -> bool {
@@ -1983,23 +1990,47 @@ impl KafkaConfig {
         .chain(raw_settings(&raw_maps, SECURITY_PROTOCOL_KEYS))
         .collect();
 
-        // Universal floor (dev AND prod): PLAIN sends the password in cleartext,
-        // so it MUST ride an encrypted transport (sasl_ssl). SCRAM challenges are
-        // safe over a plaintext transport, so only PLAIN is gated here. Mirrors the
-        // opt-in provider presets + the Python contract (see the downstream
-        // Python consumer's own tracker).
-        if let Some(plain) = self
+        let mechanisms: Vec<SecuritySetting<'_>> = self
             .sasl_mechanism
             .as_deref()
             .map(|mechanism| SecuritySetting::field("sasl_mechanism", mechanism))
             .into_iter()
             .chain(raw_settings(&raw_maps, SASL_MECHANISM_KEYS))
-            .find(|mechanism| mechanism.is("PLAIN"))
+            .filter(|mechanism| !mechanism.value.is_empty())
+            .collect();
+
+        // Universal floor (dev AND prod): PLAIN sends the password in cleartext,
+        // so it MUST ride an encrypted transport (sasl_ssl). SCRAM challenges are
+        // safe over a plaintext transport, so only PLAIN and OAUTHBEARER are gated
+        // to sasl_ssl. The same rules as scalo-py's `kafka.providers.validate`.
+        if let Some(plain) = mechanisms.iter().find(|mechanism| mechanism.is("PLAIN"))
             && let Some(protocol) = protocols.iter().find(|protocol| !protocol.is("sasl_ssl"))
         {
             return Err(format!(
                 "kafka: SASL PLAIN requires security_protocol=sasl_ssl (got {protocol}, with \
                  {plain}) -- never send a PLAIN password over a plaintext transport"
+            ));
+        }
+        if let Some(needs_tls) = mechanisms
+            .iter()
+            .find(|mechanism| mechanism.is("OAUTHBEARER"))
+            && let Some(protocol) = protocols.iter().find(|protocol| !protocol.is("sasl_ssl"))
+        {
+            return Err(format!(
+                "kafka: OAUTHBEARER (from {}) requires security_protocol=sasl_ssl, which {} \
+                 does not set -- never send a token over plaintext",
+                needs_tls.origin, protocol.origin
+            ));
+        }
+        if let Some(mechanism) = mechanisms.first()
+            && let Some(protocol) = protocols
+                .iter()
+                .find(|protocol| !protocol.is_sasl_protocol())
+        {
+            return Err(format!(
+                "kafka: the SASL mechanism in {} needs a SASL security_protocol (sasl_plaintext \
+                 or sasl_ssl), which {} does not set",
+                mechanism.origin, protocol.origin
             ));
         }
         if let Some(compression) = self.sizing.producer.compression {
@@ -2457,6 +2488,51 @@ mod tests {
             opted_in.validate(true).is_ok(),
             "allow_insecure_transport opts into plaintext in prod"
         );
+    }
+
+    /// A mechanism needs a SASL protocol, and OAUTHBEARER needs sasl_ssl, in
+    /// any environment. PLAIN keeps its own message first.
+    #[test]
+    fn validate_refuses_a_mechanism_off_its_protocol() {
+        let cases = [
+            ("sasl_plaintext", "OAUTHBEARER", Some("OAUTHBEARER (from")),
+            ("ssl", "OAUTHBEARER", Some("OAUTHBEARER (from")),
+            (
+                "plaintext",
+                "SCRAM-SHA-512",
+                Some("needs a SASL security_protocol"),
+            ),
+            (
+                "ssl",
+                "SCRAM-SHA-256",
+                Some("needs a SASL security_protocol"),
+            ),
+            ("plaintext", "PLAIN", Some("SASL PLAIN requires")),
+            ("sasl_ssl", "OAUTHBEARER", None),
+            ("sasl_plaintext", "SCRAM-SHA-512", None),
+            ("ssl", "", None),
+        ];
+        for (protocol, mechanism, refused) in cases {
+            let config = KafkaConfig {
+                security_protocol: protocol.to_string(),
+                sasl_mechanism: Some(mechanism.to_string()),
+                allow_insecure_transport: true,
+                ..Default::default()
+            };
+            for production in [false, true] {
+                let result = config.validate(production);
+                match refused {
+                    Some(message) => assert!(
+                        result.as_ref().is_err_and(|e| e.contains(message)),
+                        "{protocol} + {mechanism:?} (production {production}): {result:?}"
+                    ),
+                    None => assert!(
+                        result.is_ok(),
+                        "{protocol} + {mechanism:?} (production {production}): {result:?}"
+                    ),
+                }
+            }
+        }
     }
 
     #[test]
