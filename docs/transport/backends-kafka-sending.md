@@ -14,6 +14,12 @@ How `send`, `send_batch`, `send_batch_each` and the producer behave on the Kafka
 
 ---
 
+## A sender-only config
+
+`KafkaConfig::producer_only(brokers)` sets the brokers you give and no consumer group or topics. `KafkaConfig::default()` dials `localhost:9092` under the group `scalo-consumer`, so a sender built from it can run against a broker nobody chose. `validate` refuses a config with no broker, from `brokers` or a raw `bootstrap.servers`.
+
+---
+
 ## Header caps
 
 A record carries at most 64 headers and 64 KiB of header names and values each way. The first header past either cap and every one after it is left off, counted in `transport_dropped_total{reason="headers_over_cap"}` and logged once per direction. `recv` puts every Kafka header on the record's `headers`, a header with no value as empty. A received header whose key is not UTF-8 is left off and counted under `reason="header_key_not_utf8"`.
