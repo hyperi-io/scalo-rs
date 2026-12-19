@@ -162,8 +162,11 @@ Other subsystems:
 
 - [api/README.md](api/README.md): section landing.
 - [api/auth.md](api/auth.md): credential acquisition and placement.
+- [api/auth-renewal.md](api/auth-renewal.md): `Cached` renewal, single-flight and the `AuthError` variants.
 - [api/wasm.md](api/wasm.md): WebAssembly component plugins under limits, loaded only when a trusted signer signed them.
 - [api/secrets.md](api/secrets.md): OpenBao/Vault, AWS Secrets Manager.
+- [api/secrets-runtime.md](api/secrets-runtime.md): secret caching, refresh, rotation events and health checks.
+- [api/secrets-backends.md](api/secrets-backends.md): OpenBao options and auth methods.
 - [api/http-server.md](api/http-server.md): axum server, probe wiring, route extensions.
 - [api/tls.md](api/tls.md): the one client and server TLS section, certificate reload from file or secret, handshake helper.
 - [tls-profiles.md](tls-profiles.md): the `cnsa2`, `cnsa2-strict` and `public-web` profiles, FIPS and failure messages.
@@ -176,6 +179,7 @@ Other subsystems:
 - [api/directory-config.md](api/directory-config.md): YAML directory store with optional `git2`.
 - [api/concurrency.md](api/concurrency.md): `BackgroundSink`, `PeriodicWorker`, `ActorHandle`.
 - [api/geoip-download.md](api/geoip-download.md): GeoIP database provisioning.
+- [api/geoip-download-migrating.md](api/geoip-download-migrating.md): moving an app's own GeoIP download module to scalo's.
 - [version-check.md](version-check.md): opt-out startup version check.
 
 Reference:

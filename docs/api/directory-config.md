@@ -14,8 +14,10 @@ written via tooling or git push).
 
 ## When to use which
 
+The table maps a need to the module that serves it.
+
 | Need | Use |
-| ------ | ----- |
+| --- | --- |
 | App config (Kafka brokers, ports, log level) | [Config cascade](../core-pillars/config.md) |
 | Per-environment overrides of app config | Cascade -- `settings.{env}.yaml` |
 | One YAML per logical object, ops adds/removes them | This module |
@@ -78,8 +80,7 @@ A write rewrites the whole file and keeps the order of its keys. Comments in
 the file are not kept. A key path through a value that is not a mapping is
 refused with `KeyPathConflict`, and the file is left as it was.
 
-File-level locking via `std::fs::File::{lock,unlock}` (stable since
-Rust 1.89) -- no third-party lock crate. A write holds an exclusive advisory lock while it writes the file, but `set` and `delete_key` read and modify the table before they take the lock, so two concurrent updates of one table can overwrite each other. Serialise updates outside the store.
+File-level locking uses `std::fs::File::{lock,unlock}` (stable in the toolchain `rust-version` in `Cargo.toml` pins), with no third-party lock crate. A write holds an exclusive advisory lock while it writes the file, but `set` and `delete_key` read and modify the table before they take the lock, so two concurrent updates of one table can overwrite each other. Serialise updates outside the store.
 
 `ReadOnly` rejects writes at the API.
 
@@ -115,10 +116,9 @@ removed. Use this for hot-reload of derived data structures.
 
 ---
 
-## Config shape
+## Config
 
-`DirectoryConfigStoreConfig` derives `Deserialize` with every field defaulted,
-so an app can read it from a section of its own config:
+`DirectoryConfigStoreConfig` derives `Deserialize` with every field defaulted, so an app can read it from a section of its own config:
 
 ```yaml
 rules_store:
@@ -134,8 +134,10 @@ rules_store:
 
 ## API surface
 
+Each row is one method on `DirectoryConfigStore` and what it does.
+
 | Item | Purpose |
-| ------ | --------- |
+| --- | --- |
 | `DirectoryConfigStore::new(config)` | Build a store (async -- loads every table) |
 | `.start()` | Start the background refresh |
 | `.stop()` | Stop the background refresh |
@@ -157,3 +159,11 @@ rules_store:
 - [../core-pillars/config.md](../core-pillars/config.md) -- app config cascade
 - [../feature-flags.md](../feature-flags.md) -- `directory-config`, `directory-config-git`
 - Source: [../../src/directory_config/](../../src/directory_config/)
+
+---
+
+## Moved sections
+
+These sections were renamed or moved, and each keeps its old anchor.
+
+<a name="config-shape"></a>The config section is now [Config](#config).

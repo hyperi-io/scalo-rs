@@ -14,9 +14,11 @@ reaching for `tokio::spawn` + a custom channel.
 
 ## Decision matrix
 
-| Workload shape | Use |
-| ---------------- | ----- |
-| Stateless function | Just call the function. No primitive needed. |
+The table maps a kind of workload to the tool that fits it.
+
+| Workload | Use |
+| --- | --- |
+| Stateless function | Just call the function, no primitive needed |
 | Per-request short-lived work | `tokio::spawn` + `JoinSet` |
 | Pure CPU batch | `rayon::par_iter` |
 | Read-heavy shared state | `Arc<RwLock<T>>` |
@@ -40,6 +42,9 @@ the I/O.
 The [DLQ](../pipeline/dlq.md) queues its entries through one. It suits any
 subsystem that needs durable side-channel writes without blocking the
 hot path.
+
+<details>
+<summary>BackgroundSink example</summary>
 
 ```rust
 use scalo::concurrency::{BackgroundSink, BackgroundSinkConfig, DrainError, Overflow, SinkDrain};
@@ -90,6 +95,8 @@ sink.flush().await?;
 shutdown_token.cancel();
 handle.join().await?;
 ```
+
+</details>
 
 Overflow modes: `Drop` (the default -- `try_push` returns
 `Err(Overflow)` immediately and bumps the dropped counter, so pick this
@@ -203,18 +210,23 @@ join.join().await?;
 
 ## API surface
 
+Each row is one function or trait on the three primitives and what it does.
+
+<details>
+<summary>Methods and traits</summary>
+
 | Item | Purpose |
-| ------ | --------- |
-| `BackgroundSink::spawn(drain, config, shutdown)` | Spawn the actor task, returning `(BackgroundSink, BackgroundSinkHandle)` |
+| --- | --- |
+| `BackgroundSink::spawn(drain, config, shutdown)` | Spawn the actor task, returning the sink and its handle |
 | `.try_push(msg)` | Hot-path push, returns immediately |
 | `.push_blocking(msg)` | Await capacity |
-| `.flush()` | Wait until every message queued before the call is written, then run `flush_durable`. `Err(SinkError::Drain)` with the first failure since the previous flush -- a size, tick, shutdown or barrier batch write, or `flush_durable`. Reported once: the next flush starts clean |
-| `SinkDrain::byte_size(&item)` | Bytes an item counts for against `max_bytes`. Default 0, so `max_bytes` never splits a batch |
+| `.flush()` | Wait until every queued message is written |
+| `SinkDrain::byte_size(&item)` | Bytes an item counts against `max_bytes` |
 | `.dropped() -> u64` | Count of dropped messages (overflow) |
 | `.pending() -> usize` | Current queue depth |
 | `BackgroundSinkHandle::join()` | Await the actor task exit (single-owner) |
 | `PeriodicTask` trait | Implement `tick()` |
-| `PeriodicWorker::spawn(task, interval, shutdown)` | Drive the schedule, first tick one interval in, returning `PeriodicWorker` |
+| `PeriodicWorker::spawn(task, interval, shutdown)` | Drive the schedule, first tick one interval in |
 | `PeriodicWorker::spawn_immediate(task, interval, shutdown)` | As `spawn`, first tick at once |
 | `PeriodicWorker::join()` | Await worker exit |
 | `Actor` trait | Implement `handle(&mut self, Command)` |
@@ -222,6 +234,12 @@ join.join().await?;
 | `.send(cmd)` | Await capacity, deliver command |
 | `.try_send(cmd)` | Non-blocking variant |
 | `ActorJoinHandle::join()` | Await the actor task exit (single-owner) |
+
+</details>
+
+`.flush()` waits until every message queued before the call is written, then runs `flush_durable`. It returns `Err(SinkError::Drain)` with the first failure since the previous flush: a size, tick, shutdown or barrier batch write, or `flush_durable`. A failure is reported once, and the next flush starts clean.
+
+`SinkDrain::byte_size` defaults to 0, so `max_bytes` never splits a batch. `PeriodicWorker::spawn` returns a `PeriodicWorker`.
 
 ---
 

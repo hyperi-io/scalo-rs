@@ -7,13 +7,13 @@ observability port.
 Read this first, because the distinction has bitten people. There are TWO
 servers and they are not interchangeable:
 
-| | Metrics server | `HttpServer` |
+| - | Metrics server | `HttpServer` |
 | --- | --- | --- |
 | Started by | `ServiceRuntime` automatically (`metrics` feature) | the app, explicitly |
 | Default bind | `--metrics-addr`, `0.0.0.0:9090` | `0.0.0.0:8080` |
 | Implementation | hand-rolled over tokio, no axum | axum |
-| Serves `/metrics` | YES | **no** |
-| Serves `/metrics/manifest` | YES | **no** |
+| Serves `/metrics` | yes | no |
+| Serves `/metrics/manifest` | yes | no |
 
 **The observability port -- the one the deployment contract advertises and
 Prometheus scrapes -- is the METRICS server, not this one.** `ServiceRuntime`
@@ -30,11 +30,13 @@ SIGTERM, or a console close or system shutdown on Windows, drains in-flight requ
 What `build_router` mounts:
 
 | Path | Wired by | What it returns |
-| ------ | ---------- | ----------------- |
-| `/livez` | on by default (`enable_health_endpoints`) | 200 if process is alive (no dep checks -- never restart on dep down) |
-| `/readyz` | same | 200 if `ready_flag` is true AND all registered checks pass, 503 otherwise |
+| --- | --- | --- |
+| `/livez` | on by default (`enable_health_endpoints`) | 200 while the process is alive |
+| `/readyz` | same | 200 when ready and every check passes, else 503 |
 | `/health/detailed` | `health` + `serde_json` | per-check JSON breakdown |
-| `/config` | opt-in via `enable_config_endpoint` | JSON dump of every registered config section, with secrets redacted |
+| `/config` | opt-in via `enable_config_endpoint` | JSON of every config section, secrets redacted |
+
+`/livez` runs no dependency checks, so a dependency being down never restarts the app. `/readyz` is ready when `ready_flag` is true and every registered check passes. `/config` dumps every registered config section as JSON, with secrets redacted.
 
 NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
@@ -81,6 +83,12 @@ flag.store(false, Ordering::Release); // not ready until init completes
 flag.store(true, Ordering::Release);
 ```
 
+### Graceful shutdown
+
+`serve_with_shutdown` takes any `Future<Output = ()>`, and the typical wiring is `shutdown_token.cancelled()`. axum drains in-flight requests, then the future returns.
+
+For test wiring or programmatic shutdown, `serve_with_handle` returns a `ShutdownHandle` you can call `.shutdown()` on plus a `ServerFuture` you await for the drain.
+
 ---
 
 ## TLS
@@ -107,19 +115,7 @@ HttpServer::new(config.http_server).with_tls(tls).serve(app).await?;
 
 ---
 
-## Graceful shutdown
-
-`serve_with_shutdown` takes any `Future<Output = ()>`, and the typical wiring
-is `shutdown_token.cancelled()`. axum drains in-flight requests, then
-the future returns.
-
-For test wiring or programmatic shutdown, `serve_with_handle` returns a
-`ShutdownHandle` you can call `.shutdown()` on plus a
-`ServerFuture` you await for the drain.
-
----
-
-## Config shape
+## Config
 
 ```yaml
 http_server:
@@ -142,18 +138,22 @@ A connection over `max_open_connections` is closed at accept and counted in `htt
 
 ## API surface
 
+Each row is one method on `HttpServer` and what it does.
+
 | Item | Purpose |
-| ------ | --------- |
+| --- | --- |
 | `HttpServer::new(config)` | Build from explicit config |
 | `HttpServer::bind(addr)` | Build with just a bind address |
 | `.with_tls(ServerTls)` | Terminate TLS with a loaded `ServerTls` (`tls` feature) |
-| `.serve(app)` | Run until SIGTERM or Ctrl-C (a console close or system shutdown on Windows), merging the probe and config routes |
+| `.serve(app)` | Run until SIGTERM or Ctrl-C, merging probe and config routes |
 | `.serve_with_shutdown(app, shutdown)` | Run until the shutdown future resolves |
 | `.serve_with_handle(app)` | Returns (`ShutdownHandle`, `ServerFuture`) |
 | `.set_ready(bool)` | Toggle the ready flag |
 | `.is_ready() -> bool` | Read the ready flag |
 | `.ready_flag() -> Arc<AtomicBool>` | Hand out the flag for external coordination |
 | `ShutdownHandle::shutdown()` | Trigger graceful shutdown from outside |
+
+`.serve(app)` also stops on a console close or system shutdown on Windows.
 
 ---
 
@@ -167,3 +167,11 @@ A connection over `max_open_connections` is closed at accept and counted in `htt
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- automatic wiring
 - [../pipeline/scaling.md](../pipeline/scaling.md) -- `/scaling/pressure` endpoint
 - Source: [../../src/http_server/](../../src/http_server/)
+
+---
+
+## Moved sections
+
+These sections were renamed or moved, and each keeps its old anchor.
+
+<a name="config-shape"></a>The config section is now [Config](#config).
