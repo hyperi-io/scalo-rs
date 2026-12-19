@@ -9,14 +9,14 @@ Everything in scalo that puts many records in one unit goes through `scalo::fram
 | `ndjson` | each record then `\n`, unless it ends in one | `application/x-ndjson` | yes | yes |
 | `lf` | each record then `\n` | `text/plain` | yes | yes |
 | `octet_counting` | `<length> <record>` per record, RFC 6587 | `text/plain` | yes | yes |
-| `json_concat` | records back to back, each an object or array | `application/json` | yes | no |
+| `json_concat` | records back to back, each any JSON value | `application/json` | yes | no |
 | `json_array` | `[r1,r2]` | `application/json` | no | no |
 | `json_wrapped` | `{"<key>":[r1,r2]}` | `application/json` | no | no |
 | `single` | one record as it is | `application/octet-stream` | no | no |
 
 Appends means two units back to back decode as the records of both, so a file can grow by appending. Streams means `StreamDecoder` hands records out before the input ends.
 
-`encode` returns how many records it framed. `single` frames one per call, so a sender loops until every record is out. The JSON framings find where each value ends and never parse one: `[1,nul]` frames as two records, and the parser downstream refuses the second.
+`encode` returns how many records it framed. `single` frames one per call, so a sender loops until every record is out. The JSON framings find where each value ends and never parse one: `json_array` frames `[1,nul]` as two records, and the parser downstream refuses the second.
 
 ---
 
@@ -27,7 +27,9 @@ Appends means two units back to back decode as the records of both, so a file ca
 - `max_decoded_bytes` bounds the unit `decode` takes, after content decoding. A gzip body meets the transport's own limit as it arrives and this one once inflated.
 - `max_record_bytes` bounds one record. A longer one goes to `Decoded::oversize`, or arrives from a stream as `Frame::Oversize` with its first `max_record_bytes`, and is never held whole.
 - `max_frame_bytes` bounds an octet count. A frame over `max_record_bytes` and within this is skipped whole. A larger count is not trusted: the bytes from it to the next `\n` are read as an LF line, and counting resumes after it.
-- `max_records` bounds the records one unit holds, oversize ones included. A unit with more is refused whole with `FramingError::TooManyRecords` at the first record past it, so the sender can retry it smaller and nothing past the limit is held. `DecodeLimits::DEFAULT_MAX_RECORDS` is 100000. A stream has no unit and does not read it.
+- `max_records` bounds the records one unit holds, oversize and malformed ones included. A unit with more is refused whole with `FramingError::TooManyRecords` at the first record past it, so the sender can retry it smaller and nothing past the limit is held. `DecodeLimits::DEFAULT_MAX_RECORDS` is 100000. A stream has no unit and does not read it.
+
+`json_concat` and `json_array` run on grippo's scanner, and a top-level number, string or literal is a record. A bad item goes to `Decoded::malformed` with the values around it still decoded: bytes no value starts with, and in `json_array` a stray comma, bytes before the `[` or after the `]`, and a unit that is not an array. A missing comma between two elements is not an item, and both are records. A unit that ends inside a value, or before the `]`, is `FramingError::UnexpectedEof`.
 
 ## Octet counting
 
