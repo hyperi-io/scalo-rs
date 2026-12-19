@@ -130,8 +130,8 @@ service-metrics = ["metrics"]
 directory-config = ["yaml", "serde_json/preserve_order", "tokio", "tracing"]
 directory-config-git = ["directory-config", "git2"]
 
-# `base64` encodes Basic auth for the signer, `bytes` holds the body across retries, and `tls` builds the client TLS from a profile.
-http = ["reqwest", "serde_json", "dep:backon", "dep:httpdate", "tokio", "base64", "bytes", "tls"]
+# `base64` encodes Basic auth for the signer, `bytes` holds the body across retries, `tls` builds the client TLS from a profile, and `hyper-util/client-proxy` reads the machine's proxy.
+http = ["reqwest", "serde_json", "dep:backon", "dep:httpdate", "tokio", "base64", "bytes", "tls", "dep:hyper-util", "hyper-util/client-proxy"]
 
 # reqwest gates its `query` and `form` encoders, so this feature alone pays for them. docs/api/auth.md
 auth = [
