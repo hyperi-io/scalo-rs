@@ -396,20 +396,6 @@ pub(crate) fn var(name: &str) -> Option<String> {
     }
 }
 
-/// Whether env var `name` holds a value that is non-empty UTF-8. One that
-/// isn't UTF-8 is warned about, since the config cascade would read it lossily.
-#[cfg(feature = "config")]
-pub(crate) fn non_empty_utf8(name: &str) -> bool {
-    match std::env::var_os(name) {
-        Some(value) if value.to_str().is_none() => {
-            warn_not_unicode(name);
-            false
-        }
-        Some(value) => !value.is_empty(),
-        None => false,
-    }
-}
-
 /// Warn that env var `name` holds a value that isn't UTF-8 and is ignored.
 #[cfg(any(feature = "config", feature = "cli", feature = "secrets"))]
 pub(crate) fn warn_not_unicode(name: &str) {
@@ -577,9 +563,9 @@ fn is_ci() -> bool {
 mod tests {
     use super::*;
 
-    /// A value that isn't UTF-8 reads as unset on every path: the reader, the
-    /// cascade's env check, a flat override and a standard name with a legacy
-    /// one behind it, which the set standard name still beats.
+    /// A value that isn't UTF-8 reads as unset on every path: the reader, a flat
+    /// override and a standard name with a legacy one behind it, which the set
+    /// standard name still beats.
     #[cfg(all(unix, feature = "config"))]
     #[test]
     fn an_env_value_that_is_not_utf8_reads_as_unset() {
@@ -594,8 +580,6 @@ mod tests {
             || {
                 assert_eq!(var("NONUTF_NAME"), None);
                 assert_eq!(var("NONUTF_OK").as_deref(), Some("fine"));
-                assert!(!non_empty_utf8("NONUTF_NAME"));
-                assert!(non_empty_utf8("NONUTF_OK"));
                 assert_eq!(
                     crate::config::flat_env::flat_env_string("NONUTF", "NAME"),
                     None

@@ -10,6 +10,7 @@
 //! reads from flat env vars, so [`apply_flat_vars`] and [`flat_var_docs`]
 //! cannot disagree.
 
+use super::empty_env::EmptyEnv;
 use super::env_compat::EnvVar;
 use super::flat_env::{EnvVarDoc, note_lookup};
 
@@ -59,12 +60,24 @@ impl<T> FlatVar<T> {
 }
 
 /// The first of `{prefix}_{suffix}`, each `{prefix}_{alias}` and then
-/// `{fallback}_{suffix}` that is set, `None` when its value is empty.
+/// `{fallback}_{suffix}` that is set, `None` when its value is empty and the
+/// global cascade doesn't read that name's empty value as set.
 ///
 /// A name set before the last of them wins, empty or not, and an alias or the
 /// fallback logs a deprecation warning. Every name is noted as a flat lookup,
 /// so `warn_single_underscore_env` leaves it alone.
 pub(crate) fn flat_env_lookup(
+    prefix: &str,
+    suffix: &str,
+    aliases: &[&str],
+    fallback: Option<&str>,
+) -> Option<String> {
+    flat_env_lookup_in(EmptyEnv::ambient(), prefix, suffix, aliases, fallback)
+}
+
+/// [`flat_env_lookup`] with `empty` deciding which empty values are set.
+fn flat_env_lookup_in(
+    empty: &EmptyEnv,
     prefix: &str,
     suffix: &str,
     aliases: &[&str],
@@ -81,19 +94,37 @@ pub(crate) fn flat_env_lookup(
     for name in &var.legacy {
         note_lookup(name);
     }
-    var.get().filter(|value| !value.is_empty())
+    let value = var.get()?;
+    (!value.is_empty()
+        || var
+            .which_name_used()
+            .is_some_and(|name| empty.reads_empty(name)))
+    .then_some(value)
 }
 
-/// Apply each row of `vars`, in order, whose env var is set and non-empty. A
-/// value that doesn't parse leaves its field as it was and logs the var's name.
+/// Apply each row of `vars`, in order, whose env var is set and non-empty, or
+/// empty where the global cascade reads it as set. A value that doesn't parse
+/// leaves its field as it was and logs the var's name.
 pub(crate) fn apply_flat_vars<T>(
     config: &mut T,
     prefix: &str,
     fallback: Option<&str>,
     vars: &[FlatVar<T>],
 ) {
+    apply_flat_vars_in(EmptyEnv::ambient(), config, prefix, fallback, vars);
+}
+
+/// [`apply_flat_vars`] with `empty` deciding which empty values are set.
+fn apply_flat_vars_in<T>(
+    empty: &EmptyEnv,
+    config: &mut T,
+    prefix: &str,
+    fallback: Option<&str>,
+    vars: &[FlatVar<T>],
+) {
     for var in vars {
-        let Some(value) = flat_env_lookup(prefix, var.suffix, var.aliases, fallback) else {
+        let Some(value) = flat_env_lookup_in(empty, prefix, var.suffix, var.aliases, fallback)
+        else {
             continue;
         };
         let key = format!("{prefix}_{}", var.suffix);
@@ -241,6 +272,96 @@ mod tests {
         ];
         for (case, vars, name, port) in cases {
             let probe = applied(vars);
+            assert_eq!((probe.name.as_str(), probe.port), (name, port), "{case}");
+        }
+    }
+
+    /// An empty var is read only where the rule says: by the name that set
+    /// it, whichever spelling that was, or for every var when the switch is off.
+    #[test]
+    fn flat_env_vars_read_empty_values_per_the_rule() {
+        let rule = |as_unset: bool, as_set: &[&str]| EmptyEnv {
+            as_unset,
+            as_set: as_set.iter().map(ToString::to_string).collect(),
+        };
+        let empty_name = [("PROBEVARS_NAME", "")];
+        // (case, rule, env, name, port)
+        let cases: [(&str, EmptyEnv, &[(&str, &str)], &str, u16); 10] = [
+            ("default", rule(true, &[]), &empty_name, "cascade", 80),
+            (
+                "named",
+                rule(true, &["PROBEVARS_NAME"]),
+                &empty_name,
+                "",
+                80,
+            ),
+            (
+                "another name",
+                rule(true, &["PROBEVARS_PORT"]),
+                &empty_name,
+                "cascade",
+                80,
+            ),
+            (
+                "named, but unparseable",
+                rule(true, &["PROBEVARS_PORT"]),
+                &[("PROBEVARS_PORT", "")],
+                "cascade",
+                80,
+            ),
+            (
+                "the alias named",
+                rule(true, &["PROBEVARS_LABEL"]),
+                &[("PROBEVARS_LABEL", "")],
+                "",
+                80,
+            ),
+            (
+                "the standard name named, the alias set",
+                rule(true, &["PROBEVARS_NAME"]),
+                &[("PROBEVARS_LABEL", "")],
+                "cascade",
+                80,
+            ),
+            (
+                "the fallback named",
+                rule(true, &["PROBEFALL_NAME"]),
+                &[("PROBEFALL_NAME", "")],
+                "",
+                80,
+            ),
+            (
+                "an empty name beats an alias",
+                rule(true, &[]),
+                &[("PROBEVARS_NAME", ""), ("PROBEVARS_LABEL", "old")],
+                "cascade",
+                80,
+            ),
+            (
+                "switch off",
+                rule(false, &[]),
+                &[("PROBEVARS_NAME", ""), ("PROBEVARS_PORT", "")],
+                "",
+                80,
+            ),
+            (
+                "named, a value still wins",
+                rule(true, &["PROBEVARS_NAME"]),
+                &[("PROBEVARS_NAME", "env")],
+                "env",
+                80,
+            ),
+        ];
+        for (case, rule, vars, name, port) in cases {
+            let mut probe = Probe {
+                name: "cascade".to_string(),
+                port: 80,
+                ..Probe::default()
+            };
+            let set: Vec<(&str, Option<&str>)> = vars.iter().map(|&(k, v)| (k, Some(v))).collect();
+            temp_env::with_vars(set, || {
+                apply_flat_vars_in(&rule, &mut probe, "PROBEVARS", Some("PROBEFALL"), VARS);
+            });
             assert_eq!((probe.name.as_str(), probe.port), (name, port), "{case}");
         }
     }

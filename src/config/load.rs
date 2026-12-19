@@ -17,6 +17,7 @@ use figment::providers::{Env, Serialized};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use super::empty_env::EmptyEnv;
 use super::env_text::EnvText;
 use super::flat_env::{ApplyFlatEnv, Normalize};
 use super::managed::{self, ManagedLayer, ManagedSource};
@@ -233,11 +234,14 @@ fn read_typed<T>(
 where
     T: DeserializeOwned + Serialize,
 {
+    let empty = EmptyEnv::ambient();
     let options = ConfigOptions {
         env_prefix: env_prefix.to_string(),
         search_standard_paths: file.is_none(),
         load_dotenv: file.is_none(),
         managed: source.cloned(),
+        env_empty_as_unset: empty.as_unset,
+        env_empty_as_set: empty.as_set.clone(),
         ..ConfigOptions::default()
     };
     // The text is parsed first so its errors are `Yaml`, located, before the
@@ -411,13 +415,18 @@ pub fn log_deferred() {
 /// figment's `prefixed` strips exactly `{prefix}_`, so `{prefix}__KAFKA__X`
 /// arrives as `_kafka.x`, a key nothing reads. Trimming the separator left
 /// behind makes both spellings reach `kafka.x`, and no key starts with `_`.
+/// A variable set to the empty string is merged only where the global
+/// cascade's options read it as set.
 fn merge_nested_env<T>(config: &mut T, env_prefix: &str) -> Result<(), ConfigError>
 where
     T: DeserializeOwned + Serialize,
 {
+    let empty = EmptyEnv::ambient();
     let prefix = format!("{env_prefix}_");
     let set = std::env::vars_os().any(|(key, value)| {
-        !value.is_empty() && key.to_str().is_some_and(|key| key.starts_with(&prefix))
+        key.to_str().is_some_and(|key| {
+            key.starts_with(&prefix) && (!value.is_empty() || empty.reads_empty(key))
+        })
     });
     if !set {
         return Ok(());
@@ -428,7 +437,7 @@ where
     let merged = crate::sensitive::expose_during(|| {
         let env = Env::raw()
             .filter_map(move |key| {
-                if !key.starts_with(&prefix) || !crate::env::non_empty_utf8(key.as_str()) {
+                if !key.starts_with(&prefix) || !empty.has_value(key.as_str()) {
                     return None;
                 }
                 Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
@@ -616,6 +625,30 @@ mod tests {
             let app: App = load_typed(None, "LOADTEST").unwrap();
             assert_eq!(app.kafka.username, "cascade-user");
             assert!(app.sasl_enabled);
+        });
+    }
+
+    /// The global cascade's options pick which empty variables the nested env
+    /// merge reads as set: the one named clears its key and the rest keep the file's.
+    #[test]
+    fn an_empty_variable_the_cascade_names_is_set() {
+        let (_dir, path) = file("kafka:\n  username: file-user\n  password: hunter2\n");
+        let vars = [
+            ("EMPTYSET__KAFKA__PASSWORD", Some("")),
+            ("EMPTYSET__KAFKA__USERNAME", Some("")),
+        ];
+        temp_env::with_vars(vars, || {
+            crate::config::setup(ConfigOptions {
+                env_prefix: "EMPTYSET".to_string(),
+                search_standard_paths: false,
+                load_dotenv: false,
+                env_empty_as_set: vec!["EMPTYSET__KAFKA__PASSWORD".to_string()],
+                ..ConfigOptions::default()
+            })
+            .unwrap();
+            let app: App = load_typed(Some(&path), "EMPTYSET").unwrap();
+            assert_eq!(app.kafka.password.expose(), "", "named");
+            assert_eq!(app.kafka.username, "file-user", "not named");
         });
     }
 

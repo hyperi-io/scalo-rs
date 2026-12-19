@@ -68,6 +68,7 @@
 //! let port = cfg.get_int("database.port").unwrap_or(5432);
 //! ```
 
+mod empty_env;
 pub mod env_compat;
 mod env_text;
 mod extract_error;
@@ -105,6 +106,7 @@ use figment::providers::{Env, Serialized};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+use self::empty_env::EmptyEnv;
 use self::env_text::EnvText;
 use self::extract_error::Redacted;
 use self::managed::ManagedLayer;
@@ -180,6 +182,10 @@ impl fmt::Debug for ConfigError {
 
 /// Configuration options.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent on/off switches that scalo-py's get_config takes too"
+)]
 pub struct ConfigOptions {
     /// Environment variable prefix (e.g., "MYAPP" for MYAPP_DATABASE_HOST).
     pub env_prefix: String,
@@ -239,6 +245,24 @@ pub struct ConfigOptions {
     ///
     /// Default: None, so nothing is read.
     pub managed: Option<ManagedSource>,
+
+    /// Env var names, in full as set in the environment (`MYAPP_DATABASE__PASSWORD`),
+    /// whose empty value sets the key to the empty string, while
+    /// `env_empty_as_unset` skips every other empty var. Names match exactly.
+    ///
+    /// Flat lookups such as `flat_env_string` read the global cascade's list.
+    ///
+    /// Default: none.
+    pub env_empty_as_set: Vec<String>,
+
+    /// Whether an env var set to the empty string is skipped, so the layers
+    /// beneath it decide the key, as in scalo-py. Off, every empty var sets
+    /// the key to the empty string.
+    ///
+    /// Flat lookups such as `flat_env_string` read the global cascade's switch.
+    ///
+    /// Default: true
+    pub env_empty_as_unset: bool,
 }
 
 impl Default for ConfigOptions {
@@ -252,6 +276,8 @@ impl Default for ConfigOptions {
             load_dotenv: true,
             load_home_dotenv: false,
             managed: None,
+            env_empty_as_set: Vec::new(),
+            env_empty_as_unset: true,
         }
     }
 }
@@ -275,6 +301,8 @@ pub struct Config {
     app_env_default: Option<String>,
     /// The env layers' text, for a field that refuses a parsed env value.
     env_text: EnvText,
+    /// Which empty env vars the env layers and the flat lookups read as set.
+    empty_env: EmptyEnv,
 }
 
 impl Config {
@@ -399,15 +427,21 @@ impl Config {
         //
         // Both separators after the prefix are accepted: TEST__DATABASE__HOST,
         // the spelling charts emit for secret env vars, reaches database.host.
-        // An empty value counts as unset, as it does in `load_typed`.
+        // An empty value counts as unset, as it does in `load_typed`, unless
+        // `env_empty_as_set` names it or `env_empty_as_unset` is off.
+        let empty_env = EmptyEnv {
+            as_unset: opts.env_empty_as_unset,
+            as_set: opts.env_empty_as_set,
+        };
         let mut env_text = EnvText::default();
         if opts.env_prefix.is_empty() {
             load::FileNote::NoEnvPrefix.log_or_hold();
         } else {
             let prefix = format!("{}_", opts.env_prefix);
+            let reads = empty_env.clone();
             let env = Env::raw()
                 .filter_map(move |key| {
-                    if !key.starts_with(&prefix) || !crate::env::non_empty_utf8(key.as_str()) {
+                    if !key.starts_with(&prefix) || !reads.has_value(key.as_str()) {
                         return None;
                     }
                     Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
@@ -423,6 +457,7 @@ impl Config {
             env_prefix: opts.env_prefix,
             app_env_default,
             env_text,
+            empty_env,
         })
     }
 
@@ -828,6 +863,8 @@ mod tests {
         assert!(opts.load_dotenv);
         assert!(!opts.load_home_dotenv);
         assert!(opts.managed.is_none());
+        assert_eq!(opts.env_empty_as_set, [] as [String; 0]);
+        assert!(opts.env_empty_as_unset);
     }
 
     #[test]
@@ -997,6 +1034,95 @@ mod tests {
                     config.get_string("database.host").as_deref(),
                     case["value"].as_str(),
                     "{name}"
+                );
+            });
+        }
+    }
+
+    /// An empty env var is unset unless `env_empty_as_set` names it, spelt as
+    /// set in the environment, or `env_empty_as_unset` is off. scalo-py reads
+    /// the same options the same way.
+    #[test]
+    fn empty_env_vars_follow_the_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.yaml");
+        std::fs::write(&settings, "database:\n  host: file-host\n").unwrap();
+
+        // (case, env_empty_as_unset, env_empty_as_set, env, database.host)
+        #[allow(clippy::type_complexity, reason = "a case table")]
+        let cases: [(&str, bool, &[&str], &[(&str, &str)], &str); 9] = [
+            (
+                "default",
+                true,
+                &[],
+                &[("P_DATABASE__HOST", "")],
+                "file-host",
+            ),
+            (
+                "named",
+                true,
+                &["P_DATABASE__HOST"],
+                &[("P_DATABASE__HOST", "")],
+                "",
+            ),
+            (
+                "named, double underscore spelling",
+                true,
+                &["P__DATABASE__HOST"],
+                &[("P__DATABASE__HOST", "")],
+                "",
+            ),
+            (
+                "another name",
+                true,
+                &["P_DATABASE__PORT"],
+                &[("P_DATABASE__HOST", "")],
+                "file-host",
+            ),
+            (
+                "the other spelling",
+                true,
+                &["P__DATABASE__HOST"],
+                &[("P_DATABASE__HOST", "")],
+                "file-host",
+            ),
+            (
+                "named, a value still wins",
+                true,
+                &["P_DATABASE__HOST"],
+                &[("P_DATABASE__HOST", "env-host")],
+                "env-host",
+            ),
+            ("switch off", false, &[], &[("P_DATABASE__HOST", "")], ""),
+            (
+                "switch off, named too",
+                false,
+                &["P_DATABASE__HOST"],
+                &[("P_DATABASE__HOST", "")],
+                "",
+            ),
+            ("switch off, unset", false, &[], &[], "file-host"),
+        ];
+        for (case, as_unset, as_set, env, host) in cases {
+            let vars: Vec<(&str, Option<&str>)> = env
+                .iter()
+                .map(|&(name, value)| (name, Some(value)))
+                .collect();
+            temp_env::with_vars(vars, || {
+                let config = Config::new(ConfigOptions {
+                    env_prefix: "P".into(),
+                    config_paths: vec![settings.clone()],
+                    search_standard_paths: false,
+                    load_dotenv: false,
+                    env_empty_as_unset: as_unset,
+                    env_empty_as_set: as_set.iter().map(ToString::to_string).collect(),
+                    ..Default::default()
+                })
+                .unwrap();
+                assert_eq!(
+                    config.get_string("database.host").as_deref(),
+                    Some(host),
+                    "{case}"
                 );
             });
         }

@@ -38,6 +38,8 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 
+use super::empty_env::EmptyEnv;
+
 /// Every `{PREFIX}_{SUFFIX}` name a flat lookup has asked for, set or not.
 static LOOKED_UP: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -62,27 +64,32 @@ pub(super) fn was_looked_up(key: &str) -> bool {
 // Runtime helper functions
 // ---------------------------------------------------------------------------
 
+/// The value of `key`, noting it as a flat lookup. An empty value is `None`
+/// unless the global cascade's options read it as set.
+fn flat_value(key: &str) -> Option<String> {
+    note_lookup(key);
+    crate::env::var(key).filter(|v| !v.is_empty() || EmptyEnv::ambient().reads_empty(key))
+}
+
 /// Read a flat env var `{PREFIX}_{SUFFIX}` as a `String`.
 ///
-/// Returns `None` if the variable is unset or empty.
+/// Returns `None` if the variable is unset or empty. An empty one is
+/// `Some("")` where the global cascade's `ConfigOptions::env_empty_as_set`
+/// names it, or its `env_empty_as_unset` is off.
 /// Logs at debug level when an override is applied.
 #[must_use]
 pub fn flat_env_string(prefix: &str, suffix: &str) -> Option<String> {
     let key = format!("{prefix}_{suffix}");
-    note_lookup(&key);
-    match crate::env::var(&key) {
-        Some(v) if !v.is_empty() => {
-            tracing::debug!(env_var = %key, "flat env override applied");
-            Some(v)
-        }
-        _ => None,
-    }
+    let value = flat_value(&key)?;
+    tracing::debug!(env_var = %key, "flat env override applied");
+    Some(value)
 }
 
 /// Read a flat env var as a comma-separated list.
 ///
 /// Trims whitespace from each element and filters out empty strings.
-/// Returns `None` if the variable is unset or empty.
+/// Returns `None` if the variable is unset or empty, as [`flat_env_string`]
+/// does, and an empty list for an empty one the cascade's options read as set.
 #[must_use]
 pub fn flat_env_list(prefix: &str, suffix: &str) -> Option<Vec<String>> {
     flat_env_string(prefix, suffix).map(|v| {
@@ -139,14 +146,9 @@ pub fn flat_env_parsed<T: FromStr>(prefix: &str, suffix: &str) -> Option<T> {
 #[must_use]
 pub fn flat_env_string_sensitive(prefix: &str, suffix: &str) -> Option<String> {
     let key = format!("{prefix}_{suffix}");
-    note_lookup(&key);
-    match crate::env::var(&key) {
-        Some(v) if !v.is_empty() => {
-            tracing::debug!(env_var = %key, "flat env override applied (sensitive, value masked)");
-            Some(v)
-        }
-        _ => None,
-    }
+    let value = flat_value(&key)?;
+    tracing::debug!(env_var = %key, "flat env override applied (sensitive, value masked)");
+    Some(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +394,36 @@ mod tests {
     fn test_flat_env_string_empty() {
         temp_env::with_var("TEST_PREFIX_EMPTY", Some(""), || {
             assert_eq!(flat_env_string("TEST_PREFIX", "EMPTY"), None);
+        });
+    }
+
+    /// The global cascade's options pick which empty flat vars are set, for
+    /// every helper that reads one: before `setup` the default holds.
+    #[test]
+    fn flat_lookups_read_empty_vars_per_the_cascade_options() {
+        let vars = [("FLATEMPTY_NAMED", Some("")), ("FLATEMPTY_OTHER", Some(""))];
+        temp_env::with_vars(vars, || {
+            assert_eq!(flat_env_string("FLATEMPTY", "NAMED"), None, "default");
+            crate::config::setup(crate::config::ConfigOptions {
+                env_prefix: "FLATEMPTY".to_string(),
+                search_standard_paths: false,
+                load_dotenv: false,
+                env_empty_as_set: vec!["FLATEMPTY_NAMED".to_string()],
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                flat_env_string("FLATEMPTY", "NAMED"),
+                Some(String::new()),
+                "named"
+            );
+            assert_eq!(
+                flat_env_string_sensitive("FLATEMPTY", "NAMED"),
+                Some(String::new())
+            );
+            assert_eq!(flat_env_list("FLATEMPTY", "NAMED"), Some(Vec::new()));
+            assert_eq!(flat_env_string("FLATEMPTY", "OTHER"), None, "not named");
+            assert_eq!(flat_env_parsed::<u64>("FLATEMPTY", "NAMED"), None);
         });
     }
 
