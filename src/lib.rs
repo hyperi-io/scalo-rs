@@ -8,7 +8,7 @@
 
 //! # scalo
 //!
-//! scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
+//! Pre-integrated config, telemetry, CNSA 2.0 post-quantum TLS and deployment artefacts for at-scale services. It handles the enterprise requirements around your app and still runs locally.
 //!
 //! Opinionated, drop-in, working out of the box. The patterns from blog posts, watercooler chats and beers with your Google mates as actual library -- not a framework you assemble from twenty crates and 8 weeks of munging.
 //!

@@ -1,21 +1,23 @@
 # scalo
 
-scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
+Pre-integrated config, telemetry, CNSA 2.0 post-quantum TLS and deployment artefacts for at-scale services. It handles the enterprise requirements around your app and still runs locally.
 
-It all comes wired together, secrets included. Pick the features you need, and each one plugs into the same config and the same metrics.
+scalo pre-integrates what an enterprise app or service at scale needs into a single crate: auto-configuration, best-practice logging, telemetry, CNSA 2.0 post-quantum TLS as standard and generated deployment artefacts, all integrated and opinionated. Focus on what your app needs to do, then attach scalo for the enterprise requirements you'll be asked to meet. It still falls back to local for simple use cases and testing.
 
-It is built for the hot path. For APIs, orchestrators and integration glue there is a Python sister library, [scalo-py](https://github.com/hyperi-io/scalo-py), with the same conventions and a different API.
+scalo is built for the hot path. For APIs, orchestrators and integration glue there is a Python sister library, [scalo-py](https://github.com/hyperi-io/scalo-py), with the same conventions and a different API.
 
-## What it gives you
+## What scalo does
 
-- A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
-- Structured logs, JSON in a container and readable text at a terminal. Passwords, tokens, keys, URL passwords, gitleaks-detected secrets and named personal-data fields are written as a redaction token such as `[CREDENTIAL_FIELD_REDACTED]`.
-- Prometheus and OpenTelemetry metrics with the `metrics` feature, with `/livez` and `/readyz` served on the same listener as `/metrics`.
-- `MemoryGuard`, which reads the cgroup memory limit and tells the hot path when to stop taking work, so a service sheds load before the kernel OOM-kills it.
-- Transports for Kafka, gRPC, HTTP, files, pipes and in-memory, behind one sender and receiver interface.
-- `TieredSink`, which wraps any sender with a timeout and a circuit breaker and spills to a disk spool when the downstream is slow or gone, then drains it. A dead letter queue takes the records a downstream rejects for good, to a file, Kafka or HTTP.
-- Secrets from files, OpenBao or Vault, and AWS Secrets Manager, cached with a TTL. Call `refresh_all` on your own schedule and it re-reads them, announcing any that rotated.
-- A deployment contract: fill in one struct and scalo writes your Dockerfile and the JSON the scalo-service Helm chart renders from.
+Config and logging are on by default, and each feature you add [wires itself in](https://github.com/hyperi-io/scalo-rs/blob/main/docs/auto-wiring.md).
+
+- Reads [config](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/config.md) in seven layers, and [secrets](https://github.com/hyperi-io/scalo-rs/blob/main/docs/api/secrets.md) from files, OpenBao, Vault or AWS.
+- Writes [logs](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/logging.md) that mask the secrets it recognises, and serves Prometheus and OTLP [metrics](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/metrics.md).
+- Gives a service [`run`, `config-check` and `generate-artefacts` commands](https://github.com/hyperi-io/scalo-rs/blob/main/docs/runtime/service-runtime.md), their flags layered over the config cascade.
+- Applies CNSA 2.0 post-quantum [TLS](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-profiles.md) as standard to every client and server it builds.
+- Generates the Dockerfile, Helm chart input and [KEDA](https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/keda.md) scaling from a [deployment contract](https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/contract.md) you declare.
+- For transport use -- applies [backpressure](https://github.com/hyperi-io/scalo-rs/blob/main/docs/backpressure.md) as memory fills, and a [tiered sink](https://github.com/hyperi-io/scalo-rs/blob/main/docs/pipeline/tiered-sink.md) spills to disk when downstream stalls.
+- Moves records over Kafka, gRPC, HTTP, file, pipe or memory through [one interface](https://github.com/hyperi-io/scalo-rs/blob/main/docs/transport/backends.md).
+- Use only what you need with [Cargo features](https://github.com/hyperi-io/scalo-rs/blob/main/docs/feature-flags.md).
 
 ## Example
 
@@ -29,14 +31,15 @@ use scalo::{config, env, logger};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let environment = env::Environment::detect();
-    logger::setup_default()?;
     config::setup(config::ConfigOptions {
         env_prefix: "MYAPP".into(),
         ..Default::default()
     })?;
+    logger::setup_default()?;
 
     let db_host = config::get().get_string("database.host").unwrap_or_default();
     tracing::info!(?environment, %db_host, "started");
+    logger::flush();
     Ok(())
 }
 ```
@@ -50,14 +53,14 @@ The default is `config` and `logger`. Everything else is opt-in, so you pay only
 | Feature | Adds |
 | --- | --- |
 | `config`, `logger` | The cascade and the logger (default) |
-| `metrics` | Prometheus `/metrics` and the health probes, OTLP metric push and span export, process gauges |
+| `metrics` | Prometheus, health probes, OTLP push and spans |
 | `memory` | The cgroup-aware memory guard |
-| `cli-service` | `ServiceApp` and the service runtime, with metrics, memory and shutdown |
-| `transport-kafka`, `transport-grpc`, `transport-http`, `transport-file`, `transport-pipe`, `transport-memory` | One transport each |
+| `cli-service` | `ServiceApp`, its CLI and the service runtime |
+| `transport-<name>` | one transport each: kafka, grpc, http, file, pipe, memory |
 | `tiered-sink`, `spool`, `dlq` | Resilient delivery, the disk spool, the dead letter queue |
 | `worker` | The adaptive worker pool and the SIMD batch engine |
 | `secrets-vault`, `secrets-aws` | One secrets backend each |
-| `deployment` | The deployment contract and its Dockerfile and manifest generators |
+| `deployment` | the contract and its Dockerfile generators |
 | `full` | All of the above and more |
 
 The full list, what each pulls in and which combinations matter are at <https://github.com/hyperi-io/scalo-rs/blob/main/docs/feature-flags.md>. `transport-kafka` links librdkafka, so the build host needs it, and so does the image unless the build links it statically: <https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/native-deps.md>.
