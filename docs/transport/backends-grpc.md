@@ -1,0 +1,53 @@
+# gRPC backend
+
+The gRPC backend's setup and how it sends. Receiving, held responses and the Vector-compat shim have their own pages: [receiving](backends-grpc-receiving.md), [held responses and the hold ladder](backends-grpc-holds.md) and [Vector-compat](backends-grpc-vector-compat.md). The other backends are compared in [backends.md](backends.md).
+
+---
+
+## Setup
+
+`tonic`, pure Rust. Each gRPC backend can be client-only (`endpoint` set), server-only (`listen` set), or both. Default recv-buffer 10k, max-message 16 MiB, no compression. The [transport filter engine](filter-engine.md) is wired in the same as every other backend.
+
+```yaml
+transport:
+  output:
+    type: grpc
+    grpc:
+      endpoint: "http://my-app:6000"
+      max_message_size: 16777216
+      compression: {codec: none}   # or gzip, or zstd with the compression feature. No level: tonic fixes it
+```
+
+`compression` is the codec the client sends with ([../compression.md](../compression.md)). A server reads gzip from any client, and zstd as well when the build has `compression`, whatever its own setting.
+
+An `https://` endpoint runs TLS with the `tls` section every transport reads ([../api/tls.md](../api/tls.md#client-trust)), or its defaults when there is none: profile, trust, CA files, `server_name` in place of the endpoint's host, client certificate and pins. A section beside an `http://` endpoint is refused. The channel runs scalo's rustls client over each stream it dials, through the proxy when one is set, and needs ALPN `h2`.
+
+---
+
+## Sending over gRPC
+
+- Cancellation safety: `recv` reads from an internal mpsc, safe to drop. `send` is a single unary RPC -- drop cancels cleanly.
+- Joined calls: `send_batch` joins small blocks for one endpoint into one call by default ([grpc.md](grpc.md)).
+- Send deadline: `send_timeout_ms` (default 30 s, `0` for none) bounds the whole of each `send`, and of each request of a `send_batch`, DNS, connect and TLS handshake included, and a send past it is `Backpressured`. A dial whose DNS lookup, TCP connect or TLS handshake has not finished by nine tenths of the limit is abandoned, so the send that started it reports the failure and the next send dials afresh.
+- Dead connections: the client sends an HTTP/2 PING once a connection has read nothing for `send_timeout_ms` (30 s when it is `0`), and closes the connection when the PING goes unanswered for as long again. A receiver that stays connected but stops answering is dropped that way, and the next send dials afresh.
+
+---
+
+## Send failures and size limits
+
+- Send failures: `Unavailable`, `ResourceExhausted`, `DeadlineExceeded` (`send_timeout_ms`), `Cancelled` (a server cutting the RPC at its deadline), and a connection that fails before the server answers are `Backpressured`, so an absent, restarting or overrun receiver is waited out. A failed TLS handshake (the server's certificate, name or key, or no version, suite or group in common) is `Fatal(Config)` naming the `TlsFailure`. A server turning our client certificate away under TLS 1.3 reaches the client as a closed connection, so it stays `Backpressured`. Any other status the server returns is `Fatal`.
+
+  A send answered `Unavailable` with the `scalo-hold-expired` trailer, or ended by `DeadlineExceeded` or `Cancelled`, may still be delivered by the receiver, so the retry can duplicate it: it counts in `transport_redelivered_total{reason="hold_expired"|"deadline"}`.
+- Message-size ceiling: `max_message_size` bounds the encoded request, measured uncompressed, as the receiver's decoder measures it. `send` returns `FilteredDlq` for a record over it without making the RPC, and for a record the receiver rejects with `OutOfRange` (its limit is lower, or compression grew the frame past it). `send_batch` sends a block over it, or over `max_batch_records` records and headers, as several `RouteBatch` requests, in order, each within both limits. Set a sender's `max_batch_records` no higher than its receiver's. A failure after the first leaves the earlier ones accepted, and the retry of the whole block sends them again.
+
+  A record over the limit on its own is left out and counted in `transport_message_too_large_total`. The rest of the block is sent and the result is `FilteredDlq`, never `Ok`, and it names no record. An outbound `dlq` filter match in the block answers the same way. The record left out is DROPPED: it is counted in `pipeline_dead_letters_dropped_total{reason="too_large"}`, once the rest of the block is sent when there is a rest. To dead-letter it instead, take out every record `dead_letter_reason` names before the call, as the pipeline's `.sender(&sender)` does.
+
+---
+
+## Connect resolver
+
+`GrpcTransport::builder(&config).resolver(Arc::new(routes))` dials the endpoint where a `ConnectResolver` says, under the port rule in [http.md](http.md#connect-resolver), with TLS and `:authority` on the endpoint's host. Each RPC then goes out on a connection of its own, closed once it is answered, so a changed answer takes the next call. A host the resolver has no answer for is `Backpressured`, and a `proxy` other than `none` beside a resolver fails the build.
+
+---
+
+Source: [../../src/transport/grpc/](../../src/transport/grpc/).

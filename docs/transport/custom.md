@@ -80,6 +80,9 @@ An app that builds its sender itself skips the registry: `AnySender::custom(Chan
 
 A sender that writes NDJSON lines to a TCP peer. Its settings sit in a section named after its type, and its constructor reads them with `config.section()`. An absent section reads as an empty map, so serde defaults apply.
 
+<details>
+<summary>The line sender in full</summary>
+
 ```rust
 use std::time::Duration;
 use scalo::transport::{
@@ -143,6 +146,8 @@ impl TransportSender for LineSender {
 register_sender("line_tcp", |config| LineSender::connect(config))?;
 ```
 
+</details>
+
 ```yaml
 transport:
   output:
@@ -158,6 +163,8 @@ transport:
 ---
 
 ## What a send answers
+
+Each `SendResult` variant tells the caller what to do with its records.
 
 | Answer | Means | The caller |
 | --- | --- | --- |

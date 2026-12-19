@@ -7,14 +7,14 @@ Targets are set in their listed order, each by the first row that matches and re
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Rule evaluation
-    accDescr: A record is evaluated target by target in the listed order, and the first row in declared order that matches and resolves a value sets each target. A matching row that resolves no value is skipped. With a clamp, the clamped target's final value is kept when it is in the allowed set and replaced by the default, and counted, when it is not.
+    accDescr: A record is evaluated target by target in the listed order, and the first row in declared order that matches and resolves a value sets each target. A matching row that resolves no value is skipped. With a clamp, the clamped target's final value is kept when it is in the allowed set, and the default is set when it is not. Only a disallowed value that is replaced is counted.
 
     record(["Record"])
     target_1["Target 1<br/>first resolved"]
     target_2["Target 2<br/>first resolved"]
     clamp{"Value<br/>allowed?"}
     kept(["Value kept"])
-    defaulted(["Default set,<br/>counted"])
+    defaulted(["Default set"])
 
     record --> target_1
     target_1 --> target_2
@@ -27,7 +27,7 @@ flowchart LR
     class clamp decision
 ```
 
-*Figure 1. L4 Detail -- Rule evaluation. The clamp step runs only for `evaluate_clamped`.* Up: [Pipeline](README.md).
+*Figure 1. L4 Detail -- Rule evaluation. The clamp step runs only for `evaluate_clamped`, and it counts a replaced value but not a default set for a missing one.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 ---
 
@@ -56,13 +56,15 @@ rules:
 
 | Key | Holds |
 | --- | --- |
-| `name` | The `rule_set` metric label: 1 to 128 letters, digits and `._:/@-`, starting with a letter or digit |
-| `targets` | The fields the set assigns, in evaluation order, at most `MAX_TARGETS` (8) |
-| `lookups.<table>` | A map of text to text. At most `max_lookup_entries` entries (100,000 by default), no empty key or value |
-| `rules[].id` | Stable, unique id: the `rule` metric label and how an editor names the row. Same characters as `name` |
-| `rules[].match` | A native test. With neither `match` nor `when` the row always matches |
+| `name` | The `rule_set` metric label |
+| `targets` | The fields the set assigns, in evaluation order |
+| `lookups.<table>` | A map of text to text |
+| `rules[].id` | Stable, unique id, also the `rule` metric label |
+| `rules[].match` | A native test |
 | `rules[].when` | A CEL Fast condition, in place of `match` |
 | `rules[].set` | Exactly one entry: the target field and its action |
+
+`name` is 1 to 128 letters, digits and `._:/@-`, starting with a letter or digit. `targets` holds at most `MAX_TARGETS` (8). A lookup table has at most `max_lookup_entries` entries (100,000 by default), with no empty key or value. `rules[].id` is also how an editor names the row, and takes the same characters as `name`. With neither `match` nor `when` the row always matches.
 
 Rows are listed in one sequence and grouped by target when they compile, each target keeping declared order. Field paths are dotted (`tags.event.category`) and reach into objects, not arrays.
 
@@ -70,16 +72,18 @@ Rows are listed in one sequence and grouped by target when they compile, each ta
 
 Every test but `exists` reads the field's text: a string as written, a boolean as `true` or `false`, and a number as serde_json prints it. So `1.50` reads `1.5`, `1e2` reads `100.0` and `-0` reads `-0.0`, from raw JSON bytes (`JsonPayload`) and from a `serde_json::Value` alike. An integer reads as written. A missing field, null, an object or an array fails every test, and so passes a negated one. With duplicate keys in raw bytes the first one is read.
 
-| `op` | Operands | Holds when the text |
+| `op` | Operands | Holds when |
 | --- | --- | --- |
-| `equals` | `value` | is `value`. For a number, a `value` that is a JSON number is read as serde_json prints it, so `equals "1.50"` matches `1.5`. A string matches `value` as written |
-| `starts_with` | `value` | starts with `value` |
-| `ends_with` | `value` | ends with `value` |
-| `contains` | `value` | contains `value` (a `memchr` finder built at compile) |
-| `prefix_and_suffix` | `prefix`, `suffix` | starts with `prefix` and ends with `suffix` |
-| `length` | `min`, `max`, either open | is `min` to `max` characters long |
-| `exists` | none | is present and not empty, or the field is an object or array |
-| `regex` | `value` | matches the pattern, compiled by `strmatch`. Refused unless the CEL Fast profile sets `allow_regex` |
+| `equals` | `value` | The text is `value` |
+| `starts_with` | `value` | The text starts with `value` |
+| `ends_with` | `value` | The text ends with `value` |
+| `contains` | `value` | The text contains `value` |
+| `prefix_and_suffix` | `prefix`, `suffix` | The text starts with `prefix` and ends with `suffix` |
+| `length` | `min`, `max`, either open | The text is `min` to `max` characters long |
+| `exists` | - | The field is present and not empty, or an object or array |
+| `regex` | `value` | The text matches the pattern |
+
+For `equals` on a number, a `value` that is a JSON number is read as serde_json prints it, so `equals "1.50"` matches `1.5`. A string matches `value` as written. `contains` uses a `memchr` finder built at compile. `regex` is compiled by `strmatch`, and refused unless the CEL Fast profile sets `allow_regex`.
 
 `negate: true` inverts any test. `all: [...]` holds when every part does, takes `negate` too, and nests at most 16 deep. A test given an operand it does not take is refused.
 
@@ -89,7 +93,8 @@ A route filter table written with separate match types maps onto these:
 
 | Match type | Here |
 | --- | --- |
-| `exact`, `starts_with`, `ends_with`, `contains`, `prefix_and_suffix` | the op of the same name, `exact` as `equals` |
+| `exact` | `equals` |
+| `starts_with`, `ends_with`, `contains`, `prefix_and_suffix` | the op of the same name |
 | `not_contains`, `not_starts_with`, `not_ends_with` | the op with `negate: true` |
 | `length_min`, `length_max`, `length_range` | `length` with `min`, `max` or both |
 
@@ -101,7 +106,9 @@ The profile scanner reads the condition as cel's lexer does. A function name ins
 
 ### Actions
 
-| Action | Value | When it finds nothing |
+What each action sets, and what happens when it finds nothing.
+
+| Action | Value | If nothing found |
 | --- | --- | --- |
 | `{ value: text }` | the literal | never, so a literal row shadows the rows its test covers |
 | `{ from: field }` | the field's text | no match, the next row runs |
@@ -132,10 +139,12 @@ One pass reports every finding, so an editor shows them all at once. A `RuleDiag
 | Field | Holds |
 | --- | --- |
 | `severity` | `Error` stops the set compiling, `Warning` does not |
-| `location` | The config location, e.g. `rules[2].match.value`, `targets[0]`, `lookups.aliases` |
+| `location` | The config location |
 | `rule` | The id of the row it concerns |
 | `message` | What is wrong |
-| `span` | For `when`, the byte range in the condition: the function name the profile scanner refused, or the character the parser stopped at |
+| `span` | For `when`, the byte range in the condition |
+
+A location is such as `rules[2].match.value`, `targets[0]` or `lookups.aliases`. A span covers the function name the profile scanner refused, or the character the parser stopped at.
 
 Warnings are reported once the set has no errors. Errors: a duplicate or malformed id, a row setting zero or several targets or one the set does not list, `match` beside `when`, a missing or stray operand, `regex` with the profile off, a pattern that does not compile, a lookup naming no table, an empty literal, a table over its bound, a CEL condition the profile rejects or that does not parse. Warnings: a row an earlier row of the same target always fires before, because the earlier row sets a literal and is unconditional, has the same test, or is a plain `exists` on the field the later row needs. `RuleSet::warnings()` keeps the warnings of a compiled set.
 
@@ -164,9 +173,11 @@ A record is anything that implements `FieldSource`. `JsonPayload` reads raw JSON
 
 | Outcome | Holds |
 | --- | --- |
-| `get(target)` / `value(target)` | The assignment, `None` when no row set it and the clamp left the record's value |
+| `get(target)` / `value(target)` | The assignment, or `None` |
 | `iter()` | Each assigned field with its value and row, in target order |
-| `clamp()` | `Kept`, `Replaced { was, rule }` or `Defaulted`, `None` without a clamp |
+| `clamp()` | `Kept`, `Replaced { was, rule }` or `Defaulted` |
+
+`get` and `value` give `None` when no row set the target and the clamp left the record's value. `clamp()` gives `None` without a clamp.
 
 `set.target(field)` returns a `TargetId`, an index into the set it came from. On another set it names that set's target at the same position, or nothing when that set has fewer targets, so a caller that keeps one must resolve it again after a reload.
 
@@ -183,7 +194,9 @@ Every row counts the records it set its target on, and the clamp counts what it 
 | `set.usage()` | Per row: id, target, hits, clamped, since the set compiled |
 | `set.record_clamped()` | Replaced values no row set |
 | `rules_hits_total{rule_set, rule}` | With the `metrics` feature, cumulative across reloads |
-| `rules_clamped_total{rule_set, rule}` | With the `metrics` feature. `rule="(record)"` for a value the record carried |
+| `rules_clamped_total{rule_set, rule}` | With the `metrics` feature |
+
+On `rules_clamped_total`, `rule="(record)"` is a value the record carried.
 
 `set.evaluate` adds each count to a shared atomic. `set.batch()` counts in a local tally and adds it once on `flush()` or drop, so threads evaluating in parallel share no counter per record.
 
@@ -216,7 +229,7 @@ let rules = shared.get();
 
 On each change the section is read and compiled, and the new set replaces the old only when it compiles. A file that fails to read, parse or compile leaves the running set in place, logs the error and counts `config_reloads_total{result="error"}`.
 
-List the section in the deployment contract's `hot_paths` ([../deployment/contract.md](../deployment/ports.md#hot-paths)). The scalo-service chart then leaves it out of the pod's config checksum, so an edit reaches the mounted file and this reloader without rolling the pods.
+List the section in the deployment contract's `hot_paths` ([Hot paths](../deployment/ports.md#hot-paths)). The scalo-service chart then leaves it out of the pod's config checksum, so an edit reaches the mounted file and this reloader without rolling the pods.
 
 ---
 

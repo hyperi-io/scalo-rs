@@ -34,7 +34,7 @@ The new client is built on the blocking pool, and the replaced one is closed the
 
 A fenced static member (`FENCED_INSTANCE_ID`: another consumer holds its `group.instance.id`) is not rebuilt, because the new client would fence that consumer back. Every `recv` returns `TransportError::Recv` and `/readyz` fails: this instance has to stop.
 
-`/readyz` fails from construction until a broker first accepts the client, whether no broker answers or one rejects its credentials or TLS setup. That covers the consumer and the producer alike: see [Refused credentials](transport/backends.md#refused-credentials).
+`/readyz` fails from construction until a broker first accepts the client, whether no broker answers or one rejects its credentials or TLS setup. That covers the consumer and the producer alike: see [Refused credentials](transport/backends-kafka-outages.md#refused-credentials).
 
 Any other error `recv` returns leaves `/readyz` alone. A caller that treats an error plus an unhealthy transport as closed would otherwise stop over a topic that is only briefly gone, as a removed source's is.
 

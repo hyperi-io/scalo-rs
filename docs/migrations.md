@@ -203,7 +203,7 @@ The `transport-syslog` feature sends records to a syslog receiver as RFC 5424 or
 
 ### File writers rotate by size, sync on request, set file modes and cut a partial last line (API and BEHAVIOUR CHANGE)
 
-`io::NdjsonWriter` no longer uses `file-rotate`, and `chrono` leaves the `io` feature. The DLQ file backend, the file output and now the file transport write through it. `FileWriterConfig`, `FileDlqConfig` and `FileOutputConfig` gain a flattened `write: FileWriteOptions`, so its keys sit beside `rotation`: `max_bytes` (rotate before a write that would pass it), `max_files` (rotated files kept), `durable` (sync each write, and the folder after a create or rotation, off by default), `file_mode` and `dir_mode` (unset by default, so the umask decides as before). `RotationPeriod` gains `Never`. `FileTransportConfig` gains `rotation` (default `never`), `max_age_days` (default none), `compress_rotated` (default off) and the same `write` keys. See [transport/backends.md](transport/backends.md#file).
+`io::NdjsonWriter` no longer uses `file-rotate`, and `chrono` leaves the `io` feature. The DLQ file backend, the file output and now the file transport write through it. `FileWriterConfig`, `FileDlqConfig` and `FileOutputConfig` gain a flattened `write: FileWriteOptions`, so its keys sit beside `rotation`: `max_bytes` (rotate before a write that would pass it), `max_files` (rotated files kept), `durable` (sync each write, and the folder after a create or rotation, off by default), `file_mode` and `dir_mode` (unset by default, so the umask decides as before). `RotationPeriod` gains `Never`. `FileTransportConfig` gains `rotation` (default `never`), `max_age_days` (default none), `compress_rotated` (default off) and the same `write` keys. See [transport/backends-file.md](transport/backends-file.md#rotation).
 
 Behaviour that changes with no config:
 
@@ -293,7 +293,7 @@ Without `--config`, a file named only by `{PREFIX}_CONFIG` reached an app's sect
 
 ### A Kafka-only DLQ answers a broker size refusal as `DlqError::Refused` (API CHANGE)
 
-A topic `max.message.bytes` below the producer's failed `write_confirmed` as `Kafka`, so the pipeline held its block for good. It now answers `Refused(RefusedEntries)`, and the pipeline drops and counts the entries it names. See [dlq.md](pipeline/dlq.md#the-kafka-barrier).
+A topic `max.message.bytes` below the producer's failed `write_confirmed` as `Kafka`, so the pipeline held its block for good. It now answers `Refused(RefusedEntries)`, and the pipeline drops and counts the entries it names. See [dlq-kafka.md](pipeline/dlq-kafka.md#the-kafka-barrier).
 
 **Consumer adjustment** -- an exhaustive `match` on `DlqError` adds `Refused`, and a `write_confirmed` caller releases the entries `refused.contains` names.
 
@@ -345,7 +345,7 @@ The cap was read by nothing, so a Kafka receive took whatever `recv(max)` or `ba
 
 ### A pipeline sink hands refused records back to the DLQ (additive)
 
-`BlockPieces::refusals()` gives a `run_with_pieces` sink an owned `Refusals` handle. A record the downstream refuses for good goes back through `refusals.dead_letter(&record, reason)`, and the loop writes it to the DLQ before the source is released. `BatchEngine::set_dlq` and `set_filter_dlq_policy` set the DLQ and the policy on an engine already behind an `Arc`, as `ServiceRuntime` hands it out. See [acknowledgements.md](pipeline/acknowledgements.md#dead-letters).
+`BlockPieces::refusals()` gives a `run_with_pieces` sink an owned `Refusals` handle. A record the downstream refuses for good goes back through `refusals.dead_letter(&record, reason)`, and the loop writes it to the DLQ before the source is released. `BatchEngine::set_dlq` and `set_filter_dlq_policy` set the DLQ and the policy on an engine already behind an `Arc`, as `ServiceRuntime` hands it out. See [acknowledgements-dlq.md](pipeline/acknowledgements-dlq.md#dead-letters).
 
 **Consumer adjustment** -- a sink that dropped and counted refused records hands them back instead. An app on `ServiceRuntime` that wants the DLQ calls `set_dlq` before its first run.
 
@@ -363,19 +363,19 @@ A service built on `cli-service` now compiles the health registry, so every tran
 
 ### A Kafka transport is not ready until a broker accepts it (BEHAVIOUR CHANGE)
 
-The `transport:kafka` health check is unhealthy from construction until a broker first accepts each client the transport has, producer and consumer apart: a broker `UP` in that client's statistics, a delivered record or a received one. `is_healthy()` and `healthcheck()` are unchanged, so a boot probe does not fail on a broker that is slow to answer. See [backends.md](transport/backends.md#broker-outages).
+The `transport:kafka` health check is unhealthy from construction until a broker first accepts each client the transport has, producer and consumer apart: a broker `UP` in that client's statistics, a delivered record or a received one. `is_healthy()` and `healthcheck()` are unchanged, so a boot probe does not fail on a broker that is slow to answer. See [backends-kafka-outages.md](transport/backends-kafka-outages.md#broker-outages).
 
 **Consumer adjustment** -- a pod whose Kafka is unreachable at start stays out of its Service until a broker answers. A client with `statistics.interval.ms: 0` reports no broker `UP`, so the check does not wait for that client's first contact.
 
 ### A refused Kafka client runs on, not ready, and rebuilds (BEHAVIOUR CHANGE)
 
-A bad CA, client certificate or SASL password no longer turns a Kafka send into `Fatal(Config)` or a receive into an error. Sends come back `Backpressured`, receives return empty batches, `healthcheck()` returns a non-fatal `Connection` error and readiness fails. The transport rebuilds its clients on a backoff and each rebuild re-reads the CA bundle and certificate files, so fixing a file, or fixing the broker side, recovers without a restart. The SASL password is read once at construction, so a client-side password change needs a restart. The producer and the consumer are refused, rebuilt and proven apart, so one role still succeeding on an older connection does not hide the other's refusal. See [backends.md](transport/backends.md#refused-credentials).
+A bad CA, client certificate or SASL password no longer turns a Kafka send into `Fatal(Config)` or a receive into an error. Sends come back `Backpressured`, receives return empty batches, `healthcheck()` returns a non-fatal `Connection` error and readiness fails. The transport rebuilds its clients on a backoff and each rebuild re-reads the CA bundle and certificate files, so fixing a file, or fixing the broker side, recovers without a restart. The SASL password is read once at construction, so a client-side password change needs a restart. The producer and the consumer are refused, rebuilt and proven apart, so one role still succeeding on an older connection does not hide the other's refusal. See [backends-kafka-outages.md](transport/backends-kafka-outages.md#refused-credentials).
 
 **Consumer adjustment** -- an app that exited on a `Fatal` send or a receive error to surface a bad setup now runs on: alert on `/readyz` or `transport_auth_refused_total` instead.
 
 ### A dead-lettered record is never counted as sent (API CHANGE)
 
-`send_batch` on the trait's default, Kafka and gRPC answers `FilteredDlq`, not `Ok`, when it dead-lettered a record and sent the rest. For gRPC that covers a record left out of a block for size and an outbound `dlq` filter match. The answer names no record. See [acknowledgements.md](pipeline/acknowledgements.md#a-block-answered-filtereddlq).
+`send_batch` on the trait's default, Kafka and gRPC answers `FilteredDlq`, not `Ok`, when it dead-lettered a record and sent the rest. For gRPC that covers a record left out of a block for size and an outbound `dlq` filter match. The answer names no record. See [acknowledgements-dlq.md](pipeline/acknowledgements-dlq.md#a-block-answered-filtereddlq).
 
 `SinkStack::send_batch` and `send_workbatch` return a `SinkOutcome`: the `SendResult` for the records sent, and `dead_letters`, the records the sender names in `dead_letter_reason` or refuses when sent. A `FilteredDlq` answer is no longer `Ok`, so the stack resends that batch one record at a time to find the record.
 
@@ -397,13 +397,13 @@ A bad CA, client certificate or SASL password no longer turns a Kafka send into 
 
 ### A Kafka client refused after it had worked goes not ready (BEHAVIOUR CHANGE)
 
-A client a broker accepted, then refuses for `auth_refusal_grace_secs` (default 120) with no success between, is refused again: readiness fails and the clients are rebuilt until one is accepted. Before, it stayed ready and delivered nothing until a restart. See [backends.md](transport/backends.md#refused-credentials).
+A client a broker accepted, then refuses for `auth_refusal_grace_secs` (default 120) with no success between, is refused again: readiness fails and the clients are rebuilt until one is accepted. Before, it stayed ready and delivered nothing until a restart. See [backends-kafka-outages.md](transport/backends-kafka-outages.md#refused-credentials).
 
 **Consumer adjustment** -- a pod goes not ready about two minutes into a CA, certificate or password rotation the broker refuses. Raise `auth_refusal_grace_secs` where a broker restart takes longer.
 
 ### Kafka producers no longer create topics (BEHAVIOUR CHANGE)
 
-Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ's) now sets `allow.auto.create.topics: false`. A transport send to a missing topic backpressures, and fails readiness, until the topic exists, even on a broker that creates topics on demand. A `KafkaProducer` or DLQ record for a missing topic fails undelivered. A topic deleted under a producer that had written to it stays deleted. See [backends.md](transport/backends.md#sending-to-kafka).
+Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ's) now sets `allow.auto.create.topics: false`. A transport send to a missing topic backpressures, and fails readiness, until the topic exists, even on a broker that creates topics on demand. A `KafkaProducer` or DLQ record for a missing topic fails undelivered. A topic deleted under a producer that had written to it stays deleted. See [backends-kafka-sending.md](transport/backends-kafka-sending.md#topic-creation).
 
 **Consumer adjustment** -- a stack that relied on a producer creating its own topic, a DLQ topic included, now fails to send until the topic exists. Create its topics before the producer writes, or set `allow_auto_create_topics: true` on that producer's Kafka config.
 
@@ -419,7 +419,7 @@ Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ'
 
 ### A DLQ entry is written as a DFE event (BEHAVIOUR CHANGE)
 
-A `DlqEntry` no longer writes base64 under `payload`. A whole JSON object, at most 63 levels deep, goes under `_json` with its header fields beside it. Anything else goes under `_raw`, as text or as base64 with `_raw_encoding`. See [dlq.md](pipeline/dlq.md#entry-format).
+A `DlqEntry` no longer writes base64 under `payload`. A whole JSON object, at most 63 levels deep, goes under `_json` with its header fields beside it. Anything else goes under `_raw`, as text or as base64 with `_raw_encoding`. See [dlq-entry.md](pipeline/dlq-entry.md#entry-format).
 
 **Consumer adjustment** -- `DlqEntry` gained a private field, so a struct literal outside scalo no longer compiles: use `DlqEntry::new` and the builders. A reader of DLQ files or topics reads `_json` or `_raw` in place of `payload`. An object comes back trimmed, its line breaks as spaces.
 
@@ -791,7 +791,7 @@ The scalo-service chart wrote the config file and each file set into its ConfigM
 
 The `TieredSink` drainer's send of a spooled record had no time limit, and is now bounded by `send_timeout_ms`, the hot path's limit (default 1000 ms). A downstream slower than that used to finish its drain. Now the send is cut off and counts as a circuit failure, and the record stays uncommitted at the head of the spool for the next pass.
 
-A downstream slower than the limit on every send never drains the spool, and each retry can duplicate a record it did take. See [pipeline/tiered-sink.md](pipeline/tiered-sink.md#drain-strategies).
+A downstream slower than the limit on every send never drains the spool, and each retry can duplicate a record it did take. See [pipeline/tiered-sink-drain.md](pipeline/tiered-sink-drain.md#drain-strategies).
 
 **Consumer adjustment** -- set `send_timeout_ms` above the downstream's real latency for one record, its worst case included.
 
@@ -966,7 +966,7 @@ A held partition with nothing committed measured its lag to the high watermark, 
 
 A caller that buffers records before writing them wrote the records of a revoked partition anyway, and the partition's next owner read and wrote them again from the committed offset, so every rebalance under a live buffer duplicated what it moved. `KafkaTransport::lease(topic, partition)` now returns the `PartitionLease` the consumer holds a partition under, and `holds(topic, partition, lease)` says whether it still stands. A revoke or a consumer rebuild ends a lease, and a partition given back is under a new one, so a copy read before an eager revoke never passes for the copy read again. `discarded_after_revoke(n)` counts what the caller discards in the new `transport_revoke_discarded_total{transport="kafka",stage="buffer"}`. `PartitionLease` and the three methods are new public API.
 
-`recv` leaves out a record read before a revoke of its partition in the same poll whether or not acknowledgements are armed, where it did so only armed. Handed out, a caller wrote a copy the next owner writes too. Each one counts in `transport_revoke_discarded_total{stage="receive"}`. The next owner reads it from the committed offset, or, where nothing is committed yet, from where `auto.offset.reset` points, so a consumer on `latest` loses such a record from a partition its group has never committed to. See [transport/backends.md](transport/backends.md#kafka).
+`recv` leaves out a record read before a revoke of its partition in the same poll whether or not acknowledgements are armed, where it did so only armed. Handed out, a caller wrote a copy the next owner writes too. Each one counts in `transport_revoke_discarded_total{stage="receive"}`. The next owner reads it from the committed offset, or, where nothing is committed yet, from where `auto.offset.reset` points, so a consumer on `latest` loses such a record from a partition its group has never committed to. See [transport/backends-kafka-receiving.md](transport/backends-kafka-receiving.md#revokes-and-partition-leases).
 
 **Consumer adjustment** -- none to keep today's behaviour. A caller that holds records across `recv` calls stores each record's lease beside its offset when `recv` returns it, discards the records `holds` rejects right before each write, and counts them with `discarded_after_revoke`. Unarmed, it leaves their offsets out of `commit`. Armed, it releases their tokens as for any record it drops.
 
@@ -1009,7 +1009,7 @@ A `KafkaTransport` armed through `AckControl::arm` commits each partition only u
 
 `Dlq::refusal(&entry)` names an entry no backend can ever hold: over a Kafka-only DLQ's `message.max.bytes` once base64-encoded. The pipeline drops such an entry, counts it in `pipeline_dead_letters_dropped_total{reason="too_large"}` and releases its piece `Dropped`. Any other failed DLQ write it retries with backoff while the block stays held, where it used to release the block `Errored`. A Kafka partition an `Errored` release pins is counted in the new `transport_ack_withheld` gauge.
 
-**Consumer adjustment** -- a hand-rolled loop that writes dead letters with `write_confirmed` screens each entry with `refusal` first and releases the refused ones `Dropped`, then retries the write on any error but `DlqError::Closed` rather than releasing `Errored`. See [pipeline/dlq.md](pipeline/dlq.md#queue-admission-semantics).
+**Consumer adjustment** -- a hand-rolled loop that writes dead letters with `write_confirmed` screens each entry with `refusal` first and releases the refused ones `Dropped`, then retries the write on any error but `DlqError::Closed` rather than releasing `Errored`. See [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md#queue-admission-semantics).
 
 ### Kafka producers default to zstd at level 3 (BEHAVIOUR CHANGE)
 
@@ -1039,7 +1039,7 @@ The producer profile constants `PRODUCER_HIGH_THROUGHPUT`, `PRODUCER_EXACTLY_ONC
 
 ### `kafka.send_timeout_ms` is the Kafka ack wait (BEHAVIOUR CHANGE)
 
-The key was parsed and used nowhere. It is now how long a `flush()` or the shutdown waits for the broker's acks, replacing the fixed 30 s v2.12.10 shipped. The default stays 5000, so the default wait is 5 s. `0` skips the ack wait, but the purge after it still waits up to 5 s for the purged entries' delivery reports. See [pipeline/dlq.md](pipeline/dlq.md#the-kafka-barrier).
+The key was parsed and used nowhere. It is now how long a `flush()` or the shutdown waits for the broker's acks, replacing the fixed 30 s v2.12.10 shipped. The default stays 5000, so the default wait is 5 s. `0` skips the ack wait, but the purge after it still waits up to 5 s for the purged entries' delivery reports. See [pipeline/dlq-kafka.md](pipeline/dlq-kafka.md#the-kafka-barrier).
 
 **Consumer adjustment** -- a flush over the Kafka backend now takes up to `send_timeout_ms` plus 5 s while the broker is slow or down, 10 s at the default. A consumer that exposes `KafkaDlqConfig` to its operators can set `send_timeout_ms: 30000` to keep the 30 s wait. One that builds it from `KafkaDlqConfig::default()` gets 5 s until it exposes the field.
 
@@ -1051,7 +1051,7 @@ In v2.12.10 a Kafka loss found by `flush()` came back as `Err(DlqError::File("ba
 
 ### `Dlq` shutdown waits for Kafka acks and counts what was lost (BEHAVIOUR CHANGE)
 
-Dropping the Kafka producer discards what it still holds, queued or in flight. The drain used to exit without waiting, so every shutdown threw away the entries the broker had not acked yet, and counted none of them. It now waits for the acks the way a `flush()` does before it exits. Entries only Kafka held that the broker refused or never acked go to the next backend in `Cascade` with a backend after Kafka, and are counted in `dropped()` and `dlq_dropped_total{reason="backends_failed"}` otherwise. See [pipeline/dlq.md](pipeline/dlq.md#shutdown).
+Dropping the Kafka producer discards what it still holds, queued or in flight. The drain used to exit without waiting, so every shutdown threw away the entries the broker had not acked yet, and counted none of them. It now waits for the acks the way a `flush()` does before it exits. Entries only Kafka held that the broker refused or never acked go to the next backend in `Cascade` with a backend after Kafka, and are counted in `dropped()` and `dlq_dropped_total{reason="backends_failed"}` otherwise. See [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md#shutdown).
 
 **Consumer adjustment** -- none in code. `shutdown()`, or the drain's exit on the cancelled token, can take `kafka.send_timeout_ms` plus 5 s while the broker is down. Fit that inside the pod's termination grace period. `shutdown()` still returns `Ok`. Read `dropped()` after it, or call `flush()` first for the loss as an `Err`. The count lands only if the drain finishes: a runtime that shuts down under it drops it mid-wait. A caller that never calls `flush()` now sees Kafka delivery failures in `dropped()` once the DLQ has shut down.
 
@@ -1069,7 +1069,7 @@ Dropping the Kafka producer discards what it still holds, queued or in flight. T
 
 ### `BatchEngine` run loops drain the source at shutdown (BEHAVIOUR CHANGE)
 
-`run_governed`, `run_workbatch`, `run_workbatch_parsed` and `run_workbatch_streaming` returned as soon as the shutdown token was cancelled, leaving the source open. A push source (gRPC, HTTP) acknowledges a record once it is queued, so what it held was lost. They now close the source and run what it still returns through `process`, the sink and the commit until `recv` reports `Closed`. See [pipeline/batch-engine.md](pipeline/batch-engine.md#shutdown).
+`run_governed`, `run_workbatch`, `run_workbatch_parsed` and `run_workbatch_streaming` returned as soon as the shutdown token was cancelled, leaving the source open. A push source (gRPC, HTTP) acknowledges a record once it is queued, so what it held was lost. They now close the source and run what it still returns through `process`, the sink and the commit until `recv` reports `Closed`. See [pipeline/batch-engine-run-loops.md](pipeline/batch-engine-run-loops.md#shutdown).
 
 - The source is closed when the method returns. A second `close()` is harmless on every scalo transport.
 - A block the sink refuses transiently (`Backpressure`, `Timeout`) is retried for up to 10 s after the loop sees shutdown, whether it was refused before shutdown or during the drain. Before, retries stopped the moment the token fired, so one busy moment in the sink at shutdown lost everything the source still held.
@@ -1081,7 +1081,7 @@ Dropping the Kafka producer discards what it still holds, queued or in flight. T
 
 ### HTTP server keeps what it acknowledged at `close()` (BEHAVIOUR CHANGE)
 
-The HTTP receive server answers 200 once a record is queued for `recv`. `close()` left the queue open, so a request in flight still got 200, and the next `recv` returned `Closed` with records still queued. See [transport/backends.md](transport/backends.md#http).
+The HTTP receive server answers 200 once a record is queued for `recv`. `close()` left the queue open, so a request in flight still got 200, and the next `recv` returned `Closed` with records still queued. See [transport/backends-http.md](transport/backends-http.md#acknowledgement-and-shutdown).
 
 - `close()` answers every POST from then on with 503 and `Retry-After: 1`, which a sender retries. `recv` returns the records already queued, then `Closed`.
 - `close()` stops the server, so the listener is free when it returns. Open connections finish their in-flight requests.
@@ -1098,7 +1098,7 @@ The HTTP receive server answers 200 once a record is queued for `recv`. `close()
 
 ### Vector-compat `PushEvents` is queued whole or not at all (BEHAVIOUR CHANGE)
 
-The Vector-compat source queued a request's events one at a time, so a request the receiver closed under part-way had its first events queued, and Vector's retry of the whole request delivered them twice. It now converts every event, then reserves room for all of them before queueing any. A refusal because the receiver closed is `Unavailable` with the message `receiver closed`, not `receiver buffer full`, and queues nothing. A request with more events than `recv_buffer_size` is still queued one event at a time. See [transport/backends.md](transport/backends.md#transport-grpc-vector-compat).
+The Vector-compat source queued a request's events one at a time, so a request the receiver closed under part-way had its first events queued, and Vector's retry of the whole request delivered them twice. It now converts every event, then reserves room for all of them before queueing any. A refusal because the receiver closed is `Unavailable` with the message `receiver closed`, not `receiver buffer full`, and queues nothing. A request with more events than `recv_buffer_size` is still queued one event at a time. See [transport/backends-grpc-vector-compat.md](transport/backends-grpc-vector-compat.md#pushevents-intake).
 
 **Consumer adjustment** -- none.
 
@@ -1124,7 +1124,7 @@ The manifest listed only `transport` for every transport series. `transport_sent
 
 ### gRPC `close()` keeps what the server acknowledged (BEHAVIOUR CHANGE)
 
-The gRPC server acknowledges a record once it is queued for `recv`. `close()` used to make the next `recv` return `Closed` with records still queued, and kept acknowledging pushes until the serve task noticed the shutdown, so a sender saw `Ok` for records nothing delivered. See [transport/backends.md](transport/backends.md#grpc).
+The gRPC server acknowledges a record once it is queued for `recv`. `close()` used to make the next `recv` return `Closed` with records still queued, and kept acknowledging pushes until the serve task noticed the shutdown, so a sender saw `Ok` for records nothing delivered. See [transport/backends-grpc-receiving.md](transport/backends-grpc-receiving.md#batches-and-shutdown).
 
 - `close()` refuses every push from then on with `Unavailable`, which a sender retries. `recv` returns the records already queued, then `Closed`.
 - `close()` and dropping the transport both stop the server, so the listener is free when `close()` returns. The serve task used to outlive the transport for as long as a client held an RPC open. Open connections still finish their in-flight RPCs.
@@ -1135,7 +1135,7 @@ The gRPC server acknowledges a record once it is queued for `recv`. `close()` us
 
 ### gRPC `RouteBatch` larger than `recv_buffer_size` lands whole (BEHAVIOUR CHANGE)
 
-The server reserves queue room for a whole batch before it queues any of it, and the bounded queue refuses a reservation larger than its capacity every time. A batch with more records than the receiver's `recv_buffer_size` was answered `ResourceExhausted` on every try, and the sender retried it forever. Such a batch is now held whole in a slot beside the queue, one batch at a time: it lands in one step, or is refused with nothing queued while an earlier one is still waiting. `recv` hands it over before the queue. See [transport/backends.md](transport/backends.md#grpc).
+The server reserves queue room for a whole batch before it queues any of it, and the bounded queue refuses a reservation larger than its capacity every time. A batch with more records than the receiver's `recv_buffer_size` was answered `ResourceExhausted` on every try, and the sender retried it forever. Such a batch is now held whole in a slot beside the queue, one batch at a time: it lands in one step, or is refused with nothing queued while an earlier one is still waiting. `recv` hands it over before the queue. See [transport/backends-grpc-receiving.md](transport/backends-grpc-receiving.md#batches-and-shutdown).
 
 **Consumer adjustment** -- none. A receiver now holds up to `recv_buffer_size` records plus one such batch.
 
@@ -1147,7 +1147,7 @@ A server that cuts an RPC at its deadline answers `Cancelled`, as tonic's server
 
 ### gRPC clients drop a connection whose peer stops answering (BEHAVIOUR CHANGE)
 
-Neither `GrpcTransport` nor `VectorCompatClient` sent HTTP/2 PINGs, so a peer that stayed connected but stopped answering kept the connection, and every later send rode it. Both now PING a connection that has read nothing for `send_timeout_ms`, and close it when the PING goes unanswered for as long again, so the next send dials afresh. The limit is 30 s for `VectorCompatClient`, and for a `GrpcTransport` with `send_timeout_ms: 0`. A `VectorCompatClient::send_events` on such a connection now returns an error instead of waiting while the connection stays open. See [transport/backends.md](transport/backends.md#grpc).
+Neither `GrpcTransport` nor `VectorCompatClient` sent HTTP/2 PINGs, so a peer that stayed connected but stopped answering kept the connection, and every later send rode it. Both now PING a connection that has read nothing for `send_timeout_ms`, and close it when the PING goes unanswered for as long again, so the next send dials afresh. The limit is 30 s for `VectorCompatClient`, and for a `GrpcTransport` with `send_timeout_ms: 0`. A `VectorCompatClient::send_events` on such a connection now returns an error instead of waiting while the connection stays open. See [transport/backends-grpc.md](transport/backends-grpc.md#sending-over-grpc).
 
 **Consumer adjustment** -- none.
 
@@ -1175,7 +1175,7 @@ The service runtime builds the app metric set, with the `info` gauge, and a serv
 
 ### `flush()` reports refused tick, size and shutdown writes (BEHAVIOUR CHANGE)
 
-`BackgroundSink::flush()`, and `Dlq::flush()` built on it, now return `Err` when any batch written since the previous flush was refused. That covers batches written on the `flush_interval` tick, on a full `batch_size`, and during the shutdown drain. Before, a flush reported only the batch the barrier wrote itself, so those losses showed in `dropped()` alone. See [pipeline/dlq.md](pipeline/dlq.md#queue-admission-semantics).
+`BackgroundSink::flush()`, and `Dlq::flush()` built on it, now return `Err` when any batch written since the previous flush was refused. That covers batches written on the `flush_interval` tick, on a full `batch_size`, and during the shutdown drain. Before, a flush reported only the batch the barrier wrote itself, so those losses showed in `dropped()` alone. See [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md#queue-admission-semantics).
 
 A refusal is reported once: the first flush after it returns the error and the next starts clean. `dropped()` counts as before. For the Kafka DLQ backend, what `Ok` means changes as well -- see the next entry.
 
@@ -1183,7 +1183,7 @@ A refusal is reported once: the first flush after it returns the error and the n
 
 ### Kafka DLQ `flush()` waits for broker acks (BEHAVIOUR CHANGE)
 
-`Dlq::flush()` over the Kafka backend now returns once the broker has acknowledged every entry the barrier covers, waiting up to 30 s on tokio's blocking pool. Before, `Ok` meant queued to the producer: the drain never ran a backend's durable flush, and a delivery the broker refused reached neither `flush()` nor `dropped()`. See [pipeline/dlq.md](pipeline/dlq.md#the-kafka-barrier).
+`Dlq::flush()` over the Kafka backend now returns once the broker has acknowledged every entry the barrier covers, waiting up to 30 s on tokio's blocking pool. Before, `Ok` meant queued to the producer: the drain never ran a backend's durable flush, and a delivery the broker refused reached neither `flush()` nor `dropped()`. See [pipeline/dlq-kafka.md](pipeline/dlq-kafka.md#the-kafka-barrier).
 
 - In `KafkaOnly`, `FanOut`, or `Cascade` with nothing after Kafka, a delivery the broker refused since the previous flush fails the flush with `Err(DlqError::File(..))` and is counted in `dropped()` and `dlq_dropped_total{reason="backends_failed"}`, like a refused write. In `Cascade` with a backend after Kafka it goes to that backend instead -- see [Cascade hands a failed Kafka delivery to the next backend](#cascade-hands-a-failed-kafka-delivery-to-the-next-backend-behaviour-change).
 - Entries still unacknowledged after 30 s are purged from the producer and handled the same way. The purge adds up to 5 s. An entry in flight to a stalled broker at the purge can still be written, so under a stalled broker `dropped()` is an upper bound and re-placing entries reported lost can duplicate them on the DLQ topic. It never under-reports.

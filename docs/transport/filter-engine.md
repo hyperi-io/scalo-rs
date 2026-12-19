@@ -5,7 +5,7 @@ the way out of every transport -- Kafka, gRPC, Memory, File, Pipe,
 HTTP -- before they reach app code. It's embedded in every
 backend, a no-op check when no rules are configured, and tiered so the
 common case (field-presence or equality on a top-level field) runs
-without invoking the [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) engine at all.
+without invoking the [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) engine at all. The config keys are in [filter-config.md](filter-config.md), and the Rust API and per-backend wiring are in [filter-engine-api.md](filter-engine-api.md).
 
 ---
 
@@ -56,21 +56,25 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Filter tiers. Each tier's arrow to a gate is the gate that tier needs, under `transport.filter_tiers`.* Up: [Transport](README.md).
 
-| Tier | Operations | Config gate |
-| ------ | ------------ | ------------- |
-| **1** | Whatever grippo lowers: `has()`, `==`, `!=`, `<` and the other comparisons against a literal, `startsWith`, `endsWith`, `contains`, `in` and `&&` / `\|\|` / `!` trees of them, on dotted paths such as `a.b` | Always on |
-| **2** | What grippo refuses: `size()`, `int()`, a comparison between two fields, a ternary | `transport.filter_tiers.allow_cel_filters_in` / `_out` |
-| **3** | `matches()` (regex), `exists()`, `filter()`, `map()`, `all()`, `exists_one()` (or `existsOne()`), `timestamp()`, `duration()` | `transport.filter_tiers.allow_complex_filters_in` / `_out` (implies tier-2) |
+| Tier | Runs as | Config gate |
+| --- | --- | --- |
+| Tier 1 | grippo's lowered program | Always on |
+| Tier 2 | Compiled CEL | `allow_cel_filters_in` / `_out` |
+| Tier 3 | Complex CEL | `allow_complex_filters_in` / `_out` |
+
+The gates sit under `transport.filter_tiers`, and the tier-3 gate implies tier 2.
+
+- Tier 1 is whatever grippo lowers: `has()`, `==`, `!=`, `<` and the other comparisons against a literal, `startsWith`, `endsWith`, `contains`, `in` and `&&` / `||` / `!` trees of them, on dotted paths such as `a.b`.
+- Tier 2 is what grippo refuses: `size()`, `int()`, a comparison between two fields, a ternary.
+- Tier 3 is `matches()` (regex), `exists()`, `filter()`, `map()`, `all()`, `exists_one()` (or `existsOne()`), `timestamp()` and `duration()`.
 
 Each tier costs more than the one before. `benches/filter_benchmark.rs` measures them.
 
 Tier 1 runs grippo's lowered program over the raw JSON bytes, with no CEL interpreter. Its answer is cel's: `!=` on a missing field is an error, which `cel_on_error` decides, `has(name)` on a root field reads as presence, and `has(a.b)` with `a` absent reads false.
 
-Tier 2 compiles the CEL expression once at startup, then evaluates
-against fields extracted via SIMD.
+Tier 2 compiles the CEL expression once at startup, then evaluates against fields extracted via SIMD.
 
-Tier 3 enables CEL's regex / iteration / time profile (which adds
-expensive operations and DoS surface -- hence the separate gate). A Tier 3 rule grippo lowers with its regex, a `matches()` alone, runs lowered.
+Tier 3 enables CEL's regex / iteration / time profile (which adds expensive operations and DoS surface -- hence the separate gate). A Tier 3 rule grippo lowers with its regex, a `matches()` alone, runs lowered.
 
 Tier 2 and Tier 3 need the `expression` Cargo feature. Without it, a rule that classifies above Tier 1 fails at startup.
 
@@ -119,182 +123,7 @@ See [src/transport/filter/classify.rs](../../src/transport/filter/classify.rs).
   CEL syntax, on empty expressions, and on Tier 2/3 rules over the AST
   budget (`transport.filter_tiers.budget`). A pipe built directly with
   `PipeTransport::new` starts but rejects traffic -- see
-  [Where it's embedded](#where-its-embedded).
-
----
-
-## Config
-
-Two distinct cascade keys gate filter behaviour. Operators have to set
-both correctly because they apply at different layers.
-
-### `<backend>.filters_{in,out}` -- the rules themselves
-
-Per-transport rule lists, carried on each backend's config struct (`KafkaConfig`, `GrpcConfig`, `MemoryConfig`, `FileTransportConfig`, `PipeTransportConfig`, `HttpTransportConfig`). Each rule has an `expression` (CEL text) and an `action` (`drop`, the default, or `dlq`). Rules apply at the named transport, in the named direction. They sit in the backend section under whatever cascade key the app reads -- here, a receiver built by `AnyReceiver::from_config("transport.input")`:
-
-```yaml
-transport:
-  input:
-    type: kafka
-    kafka:
-      brokers: ["kafka:9092"]
-      topics: ["events"]
-      filters_in:
-        - expression: 'has(_internal)'
-          action: drop
-        - expression: 'status == "poison"'
-          action: dlq
-        - expression: 'severity > 3 && source != "internal"'
-          action: dlq
-      filters_out:
-        - expression: 'has(debug)'
-          action: drop
-```
-
-### `transport.filter_tiers.*` -- the tier gates
-
-Top-level gate controlling which tiers any transport is allowed to
-compile. Defaults to all Tier 2/3 gates closed -- first-time deployments
-get Tier 1 only.
-
-```yaml
-transport:
-  filter_tiers:
-    allow_cel_filters_in: false       # Tier 2 (compiled CEL) inbound
-    allow_cel_filters_out: false      # Tier 2 outbound
-    allow_complex_filters_in: false   # Tier 3 (regex/iteration/time) inbound
-    allow_complex_filters_out: false  # Tier 3 outbound
-```
-
-If a configured filter rule classifies above the allowed tier, the
-transport's constructor returns `TransportError::Config(...)` and the
-transport fails to start. **Fail-loud, not fail-silently** -- a
-misconfigured drop/dlq rule never runs as an empty filter engine that
-lets every message through. `PipeTransport::new` rejects traffic
-instead -- see [Where it's embedded](#where-its-embedded).
-
-`transport.filter_tiers.budget` bounds Tier 2/3 cost: `max_ast_nodes` (default 200) and `max_iteration_depth` (default 2) are checked at startup, and `max_payload_bytes` (default 1 MiB) at evaluation. A payload over `max_payload_bytes` skips the CEL rule and counts in `transport_filter_cel_payload_skip_total` (with the `metrics` feature). A payload the rule can't evaluate (a field missing, a type mismatch, a result that isn't a bool) counts in `transport_filter_cel_eval_errors_total`. A screened record counts each once, at the send, or at the screen when a `dlq` rule takes it out.
-
-`transport.filter_tiers.cel_on_error` sets what a skipped or unevaluable payload does, in every tier. `pass`, the default, lets it through as if the rule didn't match. `match` takes the rule's action, so an allow-list written as a negated drop, such as `!(severity == "high")` with `action: drop`, never passes a record it couldn't judge, MsgPack included, and a `dlq` rule dead-letters it.
-
-### `expression.*` -- the app-wide CEL function profile
-
-The top-level `expression` section sets which CEL functions are usable in the app's own expressions (transforms, validators):
-
-```yaml
-expression:
-  allow_regex: false        # regex matches() function
-  allow_iteration: false    # filter/map/all/exists/exists_one/existsOne
-  allow_time: false         # time-related functions
-```
-
-Transport filters meet it in two ways:
-
-- Tier 2 compiles under this profile.
-- Tier 3 compiles with regex, iteration and time all unlocked, so these three flags do not apply to it. The tier gate is the only switch a Tier 3 filter needs.
-
-The profile's function allowlist applies to both tiers.
-
-### The tier gate decides
-
-A filter rule like `'tag.matches("^prod-")'` classifies as Tier 3 and compiles when `transport.filter_tiers.allow_complex_filters_in` is `true`, whatever `expression.allow_regex` says. Setting `expression.allow_regex: false` does not stop regex transport filters -- close the Tier 3 gate for that.
-
-### Reload semantics
-
-The tier-gate config (`transport.filter_tiers.*`) is read **at
-transport construction time** via
-`TransportFilterTierConfig::from_cascade()`. A `ConfigReloader` update
-to those keys does **not** propagate to an already-running transport
--- the old gates remain in effect until the transport is reconstructed.
-
-This is intentional: a misconfigured reload that flips a gate would
-otherwise tear down a working transport mid-stream. Operators wanting
-the new gate config to take effect should restart the service (or, in
-K8s, roll the pod). Rule lists load the same way, so a rule change
-needs a restart too.
-
-A first-time deployment should start with all gates off -- only Tier 1
-filters work. Flip a gate on once Tier 2 or Tier 3 is needed
-and the operator has reviewed the cost (Tier 3 has no CPU bound, see
-[Known limitations](#known-limitations)).
-
----
-
-## API surface
-
-```rust
-use scalo::transport::filter::{
-    TransportFilterEngine, FilterDisposition,
-    FilteredBatch, FilteredDlqEntry,
-    FilterAction, FilterDirection, FilterRule, FilterTier,
-};
-
-// Built once per transport from config:
-let engine = TransportFilterEngine::new(
-    &filters_in,
-    &filters_out,
-    &tier_config,
-)?;
-
-// On the hot path:
-match engine.apply_inbound(&payload) {
-    FilterDisposition::Pass => process(payload),
-    FilterDisposition::Drop => continue,
-    FilterDisposition::Dlq  => continue,   // a transport's recv() returns it in WorkBatch.dlq_entries
-}
-
-// DLQ entries come back inline from recv() -- route them per batch:
-let batch = transport.recv(max).await?;
-for entry in batch.dlq_entries {
-    dlq_sender.send(entry).await?;
-}
-
-// A sender's answer for one payload: None sends it, Some(SendResult::Ok)
-// for a `drop` match, Some(SendResult::FilteredDlq) for a `dlq` match:
-if let Some(settled) = engine.outbound_one(&payload) {
-    return settled;
-}
-
-// A block: the records to send, borrowed, and the answer once they are sent:
-let (to_send, handled) = engine.partition_outbound(&records, |r| &r.payload);
-
-// Cheap fast-paths:
-if !engine.has_inbound_filters() {
-    /* short-circuit, skip evaluation */
-}
-```
-
-`has_inbound_filters` and `has_outbound_filters` are marked
-`#[inline]` so the no-filter branch becomes a single check on the hot
-path.
-
-`FilteredBatch::passthrough` constructs a batch when filters are off,
-so transport code doesn't fork for the empty case.
-
----
-
-## Where it's embedded
-
-Every transport backend builds the engine at construction time from
-its own config section's `filters_in` / `filters_out` plus the
-`transport.filter_tiers` gates, read through
-`TransportFilterTierConfig::from_cascade()`:
-
-| Transport | Source |
-| ----------- | -------- |
-| Kafka | [src/transport/kafka/mod.rs](../../src/transport/kafka/mod.rs) |
-| gRPC | [src/transport/grpc/mod.rs](../../src/transport/grpc/mod.rs) |
-| Memory | [src/transport/memory/mod.rs](../../src/transport/memory/mod.rs) |
-| File | [src/transport/file.rs](../../src/transport/file.rs) |
-| Pipe | [src/transport/pipe.rs](../../src/transport/pipe.rs) |
-| HTTP | [src/transport/http.rs](../../src/transport/http.rs) |
-| Syslog | [src/transport/syslog/mod.rs](../../src/transport/syslog/mod.rs) |
-| OTLP (outbound only) | [src/transport/otlp/mod.rs](../../src/transport/otlp/mod.rs) |
-
-`PipeTransport::new` returns the transport rather than a `Result`, so a rule that fails to compile cannot fail its constructor. The pipe starts unhealthy instead: `send` returns `SendResult::Fatal` and `recv` returns `TransportError::Config`, both carrying the compile error, until it is rebuilt with valid rules. `AnySender` and `AnyReceiver` fail construction on the same rule, as for every other backend.
-
-The engine is a no-op when both filter vectors are empty -- there's no
-per-message overhead beyond the inlined `has_*_filters` check.
+  [Where it's embedded](filter-engine-api.md#where-its-embedded).
 
 ---
 
@@ -307,7 +136,7 @@ warning, and every bypass counts in
 `transport_filter_msgpack_bypass_total{direction}` (with the `metrics`
 feature).
 
-This is a deliberate choice -- running JSON-shaped filters against
+This is a deliberate choice -- running filters written for JSON against
 binary payloads would either falsely match or always reject. The engine
 has no MsgPack evaluator, so a pipeline that needs to filter MsgPack
 converts it to JSON upstream.
@@ -316,32 +145,63 @@ converts it to JSON upstream.
 
 ## Known limitations
 
-| Limitation | Effect |
-| ------ | ------- |
-| String comparison is not constant-time | A timing attack on a high-entropy field value is possible, at low risk |
-| Expressions are logged as written | Each rule's text is logged at INFO at startup, so treat expressions as non-secret |
-| MsgPack payloads pass unfiltered | A one-shot warning per direction and `transport_filter_msgpack_bypass_total` make the bypass visible. Under `cel_on_error: match` the first rule takes its action on them |
-| Tier 2/3 CEL has no time budget | `transport.filter_tiers.budget` caps AST size and iteration depth at startup and payload size at evaluation. `program.execute(&ctx)` runs with no time cap, so a costly filter within those caps can hold the ingest thread. A time cap needs support in the upstream `cel` crate |
+- String comparison is not constant-time. A timing attack on a high-entropy field value is possible, at low risk.
+- Expressions are logged as written. Each rule's text is logged at INFO at startup, so treat expressions as non-secret.
+- MsgPack payloads pass unfiltered. A one-shot warning per direction and `transport_filter_msgpack_bypass_total` make the bypass visible. Under `cel_on_error: match` the first rule takes its action on them.
+- Tier 2/3 CEL has no time budget. `transport.filter_tiers.budget` caps AST size and iteration depth at startup and payload size at evaluation. `program.execute(&ctx)` runs with no time cap, so a costly filter within those caps can hold the ingest thread. A time cap needs support in the upstream `cel` crate.
 
-A pipeline that mixes JSON and MsgPack should read the MsgPack row.
-
----
-
-## Tests and benchmarks
-
-- Unit tests in every file of the module (budget, classify, compiled, config, metrics, mod).
-- Integration tests in `tests/transport_filter.rs` -- round-trip,
-  adversarial inputs, Unicode, 100-rule lists, MsgPack heuristic.
-- Benchmarks: `benches/filter_benchmark.rs` -- criterion groups
-  covering the no-filter baseline, tier-1 `has`, `==`, `startsWith` and a
-  dotted path, first-match-at-N, tier-2 compound, tier-3 regex.
+A pipeline that mixes JSON and MsgPack should read the MsgPack item.
 
 ---
 
 ## Related
 
+- [filter-config.md](filter-config.md) -- rule lists, tier gates, the budget, reload
+- [filter-engine-api.md](filter-engine-api.md) -- the Rust API, where each backend embeds it, tests and benchmarks
 - [transport/README.md](README.md) -- trait architecture, factory, `AnySender`
 - [transport/backends.md](backends.md) -- per-backend wiring
 - [pipeline/dlq.md](../pipeline/dlq.md) -- DLQ sink backends
 - [core-pillars/config.md](../core-pillars/config.md) -- cascade
 - [feature-flags.md](../feature-flags.md) -- `transport`, `expression`
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+### Config
+
+The config sections moved to [filter-config.md](filter-config.md).
+
+### `<backend>.filters_{in,out}` -- the rules themselves
+
+The rules moved to [filter-config.md](filter-config.md#backendfilters_inout----the-rules-themselves).
+
+### `transport.filter_tiers.*` -- the tier gates
+
+The tier gates moved to [filter-config.md](filter-config.md#transportfilter_tiers----the-tier-gates).
+
+### `expression.*` -- the app-wide CEL function profile
+
+The CEL function profile moved to [filter-config.md](filter-config.md#expression----the-app-wide-cel-function-profile).
+
+### The tier gate decides
+
+The tier gate decides moved to [filter-config.md](filter-config.md#the-tier-gate-decides).
+
+### Reload semantics
+
+Reload semantics moved to [filter-config.md](filter-config.md#reload-semantics).
+
+### API surface
+
+The API surface moved to [filter-engine-api.md](filter-engine-api.md#api-surface).
+
+### Where it's embedded
+
+Where it's embedded moved to [filter-engine-api.md](filter-engine-api.md#where-its-embedded).
+
+### Tests and benchmarks
+
+Tests and benchmarks moved to [filter-engine-api.md](filter-engine-api.md#tests-and-benchmarks).

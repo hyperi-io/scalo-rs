@@ -1,0 +1,44 @@
+# DLQ Entry
+
+The JSON object the [DLQ](dlq.md) writes for each dead letter, and the cap on its payload.
+
+---
+
+## Entry format
+
+Each entry is one JSON object, a DFE event a loader can land in a DLQ table:
+
+```json
+{
+  "timestamp": 1762740000000,
+  "service": "loader",
+  "reason": "invalid IP address 'lambda.amazonaws.com'",
+  "attempts": 0,
+  "destination": "acme.aws_cloudtrail",
+  "source": {"topic": "dfe.aws-cloudtrail_land", "partition": 0, "offset": 42},
+  "_org_id": "acme",
+  "_source": "aws-cloudtrail",
+  "_json": {"_org_id": "acme", "_source": "aws-cloudtrail", "sourceIPAddress": "lambda.amazonaws.com"}
+}
+```
+
+- A payload that is one whole, valid JSON object, at most 63 levels deep, goes under `_json` trimmed, with the line breaks between its tokens turned to spaces so a file line holds one entry. Its `_org_id`, `_source`, `_timestamp_received` and `_tags` are copied beside it. The entry then nests at most 64 deep, which a loader parses.
+- Any other payload goes under `_raw`, byte for byte: valid UTF-8 as text, unless its JSON escapes would make it longer than base64, and binary or truncated bytes as base64 with `"_raw_encoding": "base64"`.
+- A deeper object keeps its header and adds `"_raw_reason": "depth"`. A truncated object keeps the header fields read before the cut. A header value nested past 63 levels, or one that would push the payload and header past `max_payload_bytes`, is left out and named in `header_dropped`.
+- `timestamp` is when the entry was made, in epoch milliseconds. `truncated`, `original_bytes`, `header_dropped`, `destination` and `source` appear only when set.
+
+---
+
+## Payload cap
+
+A dead letter is often in the DLQ because it was too large, and a cut payload is written as base64, a third larger again, so a Kafka backend would refuse it the same way. So every send cuts a payload over `max_payload_bytes` (default 512 KiB, `DEFAULT_MAX_PAYLOAD_BYTES`) to that length less the header values copied with it, on every backend, and the entry has `"truncated": true` and `"original_bytes"`, the length it had. Each cut counts in `dlq_payload_truncated_total`. Set `max_payload_bytes: null` to keep every payload whole, for a file DLQ that is replayed, say.
+
+The copied header shares the cap with the payload, whole or cut. A payload that fits keeps all its bytes and the header values take what is left, so a header copy is dropped before a payload that fits is cut. 512 KiB base64'd is 699,052 bytes, under Kafka's and librdkafka's default `message.max.bytes`, and `_raw` never takes more than the base64 of its payload, so an entry's payload and header stay within that, its other fields aside.
+
+---
+
+## Related
+
+- [dlq.md](dlq.md) -- the backends and the `max_payload_bytes` key
+- [dlq-delivery.md](dlq-delivery.md) -- `cap`, `refusal` and `screen`
+- [`../../src/dlq/entry.rs`](../../src/dlq/entry.rs) -- `DlqEntry`, `DlqSource`

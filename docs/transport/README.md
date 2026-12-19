@@ -1,6 +1,6 @@
 # Transports
 
-The transport layer is the boundary between an app and any message-carrying backend. Apps depend on the traits, and config picks the concrete backend at start, so a binary compiles every transport it may be pointed at. Every backend embeds the [filter engine](filter-engine.md) and its metrics, and W3C trace propagation with the `transport-trace` feature. Each backend is described in [backends.md](backends.md).
+The transport layer is the boundary between an app and any message-carrying backend. Apps depend on the traits, and config picks the concrete backend at start, so a binary compiles every transport it may be pointed at. Every backend embeds the [filter engine](filter-engine.md). Every backend but memory emits transport metrics, and Kafka, gRPC and HTTP propagate W3C trace context with the `transport-trace` feature. Each backend is described in [backends.md](backends.md).
 
 | Fact | Value |
 | --- | --- |
@@ -58,7 +58,7 @@ Each trait adds one job to the one it extends.
 | `TransportReceiver` | `recv` and `commit`, with `type Token: CommitToken` | no |
 | `Transport` | nothing, a blanket impl for sender plus receiver | - |
 
-`TransportBase` isn't object-safe because `close()` and `healthcheck()` return `impl Future`, and a receiver's `Token` differs per backend.
+`TransportBase` isn't object-safe because `close()` and `healthcheck()` return `impl Future`. `TransportReceiver` adds an associated `Token` type that differs per backend.
 
 `TransportSender::send` returns `impl Future<Output = SendResult> + Send`, a native async fn in a trait, and receivers do the same on `recv` and `commit`. A native async fn in a trait isn't object-safe, because the opaque return type means `Box<dyn TransportSender>` won't compile.
 
@@ -130,7 +130,7 @@ provenance.
 | HTTP | No-op -- the server answered when the record was queued |
 | Pipe | No-op -- stdin cannot be read again |
 
-## Releasing and closing
+### Releasing and closing
 
 `release(&tokens, status)` is `commit` with the merged delivery status of every piece built from the tokens' records. `Delivered`, `Dropped` and `Rejected` release the source, and `Errored` withholds it so the records are delivered again. The default commits when the status allows it.
 
@@ -138,9 +138,9 @@ A source that can hold its acknowledgement exposes `ack_control()` (`AckControl`
 
 Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka, gRPC, HTTP and file are ack-capable, HTTP and file only with the section present. Pipe, memory and syslog have nothing to hold, so under those three the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
 
-After `close()` on a receiver, `recv` returns the records the source had acknowledged to their senders, then `TransportError::Closed`. A receiving service therefore shuts down with `close()`, then `recv` until `Closed`, then its final flush, and the `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine.md](../pipeline/batch-engine.md#shutdown)).
+After `close()` on a receiver, `recv` returns the records the source had acknowledged to their senders, then `TransportError::Closed`. A receiving service therefore shuts down with `close()`, then `recv` until `Closed`, then its final flush, and the `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)).
 
-The memory transport, and a gRPC or HTTP server that is unarmed or has acknowledgements off, hold acknowledged records until `recv` takes them. An armed gRPC or HTTP server has acknowledged nothing it still queues: `recv` returns those records too, and each push is answered once its records are released, or refused for a retry at the drain deadline (gRPC) or `max_hold_ms` (HTTP) ([backends.md](backends.md#grpc)). Kafka and file report `Closed` at once and re-deliver what was not committed. Pipe acknowledges nothing, and reports `Closed` at once too.
+The memory transport, and a gRPC or HTTP server that is unarmed or has acknowledgements off, hold acknowledged records until `recv` takes them. An armed gRPC or HTTP server has acknowledged nothing it still queues: `recv` returns those records too, and each push is answered once its records are released, or refused for a retry at the drain deadline (gRPC) or `max_hold_ms` (HTTP) ([backends-grpc-receiving.md](backends-grpc-receiving.md#batches-and-shutdown)). Kafka and file report `Closed` at once and re-deliver what was not committed. Pipe acknowledges nothing, and reports `Closed` at once too.
 
 ---
 
@@ -156,14 +156,13 @@ pub struct WorkBatch<T: CommitToken> {
 pub struct Record {
     pub payload: Bytes,                     // refcounted, zero-copy
     pub key: Option<Arc<str>>,              // routing destination
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<Header>,               // (Arc<str>, Bytes) pairs
     pub metadata: RecordMeta,               // timestamp_ms + format
 }
 ```
 
 Generic over `Token` -- pinned to the receiving transport. Payload is
-raw bytes, parsed by the app. Format auto-detected from the first
-byte (`{`/`[` -> JSON, `0x80..0x9f`/`0xdc..0xdf` -> MsgPack). See
+raw bytes, parsed by the app. `PayloadFormat::detect` reads a payload as MsgPack when its first byte is `0x80..=0x9f` or `0xdc..=0xdf` and it isn't valid UTF-8, and anything else as JSON. See
 [../pipeline/dlq.md](../pipeline/dlq.md) for how messages flow
 into the DLQ when downstream processing fails.
 
@@ -191,6 +190,10 @@ process(batch.records).await;
 
 With no inbound filter configured, `dlq_entries` is empty. Full design and tier model in [filter-engine.md](filter-engine.md).
 
+---
+
+## Routing
+
 `RoutedSender` wraps N `AnySender`s in a `HashMap<String, AnySender>` plus an optional default. `send(destination, payload)` picks the backend by destination. It suits a stage that originates data and routes per record, and a sink stage sends 1:1. See [routing.md](routing.md).
 
 ---
@@ -199,7 +202,7 @@ With no inbound filter configured, `dlq_entries` is empty. Full design and tier 
 
 The public items of the `transport` module, each with its job.
 
-<details><summary>All 24 items</summary>
+<details><summary>Traits, factories and message types</summary>
 
 | Item | Purpose |
 | --- | --- |
@@ -230,7 +233,7 @@ The public items of the `transport` module, each with its job.
 
 </details>
 
-`send_batch_by` returns `Backpressured` once the `tokio::time::Instant` deadline passes, and every transport must report `delivery_guarantee()`. `HoldLadder` is covered in [backends.md](backends.md#hold-ladder) and `SendResult`'s `Ok`, `Backpressured`, `RetryAfter`, `Reject`, `FilteredDlq` and `Fatal` in [custom.md](custom.md#what-a-send-answers). `TransportConfig`'s `delivery: ack | flush | none` (default `ack`) rejects a sender below it.
+`send_batch_by` returns `Backpressured` once the `tokio::time::Instant` deadline passes, and every transport must report `delivery_guarantee()`. `HoldLadder` is covered in [backends-grpc-holds.md](backends-grpc-holds.md#hold-ladder) and `SendResult`'s `Ok`, `Backpressured`, `RetryAfter`, `Reject`, `FilteredDlq` and `Fatal` in [custom.md](custom.md#what-a-send-answers). `TransportConfig`'s `delivery: ack | flush | none` (default `ack`) rejects a sender below it.
 
 `TransportType` is `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http`, `Syslog`, `Otlp` or `Custom(name)`. An app's own sender is built from config by type name with `register_sender(name, constructor)`, as `AnySender::Custom` over `DynTransportSender` ([custom.md](custom.md)).
 
@@ -244,15 +247,38 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 
 ## Related
 
-- [backends.md](backends.md) -- seven concrete backends, config and deps
-- [syslog.md](syslog.md) -- syslog sent over TCP, TLS, UDP and RELP, received over TCP, TLS and UDP
+<details>
+<summary>Related pages</summary>
+
+- [backends.md](backends.md) -- the concrete backends, config and deps
+- [backends-kafka.md](backends-kafka.md) -- Kafka setup, providers, TLS and the security floor
+- [backends-kafka-sending.md](backends-kafka-sending.md) -- Kafka `send_batch`, header caps, topic creation
+- [backends-kafka-receiving.md](backends-kafka-receiving.md) -- Kafka `recv`, `commit`, acknowledgements, partition leases
+- [backends-kafka-lag.md](backends-kafka-lag.md) -- Kafka lag and statistics series
+- [backends-kafka-outages.md](backends-kafka-outages.md) -- broker outages, refused credentials, testing against a broker
+- [backends-grpc.md](backends-grpc.md) -- gRPC setup, sending, failures, connect resolver
+- [backends-grpc-receiving.md](backends-grpc-receiving.md) -- the gRPC server: TLS, limits, batches, shutdown
+- [backends-grpc-holds.md](backends-grpc-holds.md) -- held responses and the hold ladder
+- [backends-grpc-vector-compat.md](backends-grpc-vector-compat.md) -- the Vector-compat shim
+- [backends-file.md](backends-file.md) -- the file backend, rotation, durability
+- [backends-http.md](backends-http.md) -- the HTTP backend, receive limits, acknowledgement
+- [syslog.md](syslog.md) -- syslog sent over TCP, TLS, UDP and RELP, the message format and config
+- [syslog-failures.md](syslog-failures.md) -- how each syslog connection failure answers, RELP, the connect resolver
+- [syslog-receiving.md](syslog-receiving.md) -- the syslog listeners, who they let in, UDP loss
 - [grpc.md](grpc.md) -- gRPC `send_batch` blocks joined into one call
 - [http.md](http.md) -- HTTP sending: credentials, framing, failover, proxy, status answers
-- [otlp.md](otlp.md) -- OTLP log records to a collector, send only
+- [otlp.md](otlp.md) -- OTLP log records and metrics to a collector, send only
 - [filter-engine.md](filter-engine.md) -- tiered [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filtering
+- [filter-config.md](filter-config.md) -- filter rules, tier gates, the budget, reload
+- [filter-engine-api.md](filter-engine-api.md) -- the filter API, where each backend embeds it, tests
 - [routing.md](routing.md) -- `RoutedSender` for originators
+- [routing-sends.md](routing-sends.md) -- named destinations, fan-out and batches
 - [custom.md](custom.md) -- writing a custom sender, the delivery guarantee
+- [delivery-path.md](delivery-path.md) -- inline delivery, the gRPC fan-in buffer, the benched alternatives
+- [parallel-fanout.md](parallel-fanout.md) -- the parked parallel fan-out design and its numbers
 - [../auto-wiring.md](../auto-wiring.md) -- factory in the pillar model
 - [../integration.md](../integration.md) -- ServiceApp wiring recipe
 - [../feature-flags.md](../feature-flags.md) -- per-backend features
 - [../pipeline/dlq.md](../pipeline/dlq.md) -- DLQ sinks
+
+</details>

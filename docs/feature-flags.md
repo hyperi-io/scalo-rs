@@ -85,7 +85,7 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 | `transport-grpc-vector-compat` | Vector.dev wire-compat for a transform consumer |
 | `transport-syslog` | Syslog sent over TCP, TLS, UDP and RELP, and received over TCP, TLS and UDP ([transport/syslog.md](transport/syslog.md)). Pulls `tls`, `jiff`, `sysinfo`, `tokio-util`, `concurrency`, `socket2`, `quinn-udp` and `grippo/field` (the listener IP filter) |
 | `transport-otlp` | OTLP log records and metrics to a collector over gRPC or HTTP/protobuf, send only ([transport/otlp.md](transport/otlp.md)). Pulls `tls`, `reqwest`, `tonic`, `opentelemetry-proto` and `opentelemetry-resource-detectors`, and needs no `protoc` |
-| `transport-all` | All seven backends |
+| `transport-all` | every built-in backend |
 
 Pick backends explicitly. `transport-all` is a convenience for tests. In
 production apps list what you use.

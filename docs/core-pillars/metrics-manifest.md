@@ -78,7 +78,7 @@ and both manifest subcommands describe it for you, with app info (feature
 `service-metrics`) and the worker pool and batch engine sets when those features are
 compiled in, so a service's `register_metrics` override describes only its own.
 
-`ServiceMetrics::register` describes the tiered sink's series when `tiered-sink` is compiled in, and the standalone spool's when `spool` is. The tiered sink's are listed in [../pipeline/tiered-sink.md](../pipeline/tiered-sink.md#metrics).
+`ServiceMetrics::register` describes the tiered sink's series when `tiered-sink` is compiled in, and the standalone spool's when `spool` is. The tiered sink's are listed in [../pipeline/tiered-sink-metrics.md](../pipeline/tiered-sink-metrics.md).
 
 ---
 

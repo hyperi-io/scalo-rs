@@ -52,7 +52,7 @@ Data plane:
 - [kafka-consumer.md](kafka-consumer.md): rebalance protocol, static membership, fatal-client rebuild, internal group ACLs, the partition-limited diagnostic.
 - [kafka-clients.md](kafka-clients.md): which clients a transport builds, topic auto-discovery, the raw librdkafka overrides.
 
-## Core pillars, runtime and transport
+## Core pillars and runtime
 
 Core pillars:
 
@@ -78,22 +78,44 @@ Runtime:
 - [runtime/memory.md](runtime/memory.md): `MemoryGuard`, cgroup-aware backpressure.
 - [runtime/allocator.md](runtime/allocator.md): the allocator is the binary's pick, `set_heap_source`, the jemalloc crates.
 
-Transport:
+## Transport
+
+<details>
+<summary>The transport pages</summary>
 
 - [transport/README.md](transport/README.md): trait architecture, factory, `AnySender`, commit tokens.
-- [transport/backends.md](transport/backends.md): Kafka, gRPC, Memory, File, Pipe, HTTP, Syslog, OTLP.
-- [transport/syslog.md](transport/syslog.md): RFC 5424 and 3164 over TCP, TLS, UDP and RELP, and how each failure answers.
+- [transport/backends.md](transport/backends.md): the backends compared, with Memory and Pipe.
+- [transport/backends-kafka.md](transport/backends-kafka.md): Kafka setup, providers, TLS and the security floor.
+- [transport/backends-kafka-sending.md](transport/backends-kafka-sending.md): Kafka `send_batch`, header caps, topic creation.
+- [transport/backends-kafka-receiving.md](transport/backends-kafka-receiving.md): Kafka `recv`, `commit`, acknowledgements, partition leases.
+- [transport/backends-kafka-lag.md](transport/backends-kafka-lag.md): Kafka lag and statistics series.
+- [transport/backends-kafka-outages.md](transport/backends-kafka-outages.md): broker outages, refused credentials, testing against a broker.
+- [transport/backends-grpc.md](transport/backends-grpc.md): gRPC setup, sending, failures, the connect resolver.
+- [transport/backends-grpc-receiving.md](transport/backends-grpc-receiving.md): the gRPC server: TLS, limits, batches, shutdown.
+- [transport/backends-grpc-holds.md](transport/backends-grpc-holds.md): held responses and the hold ladder.
+- [transport/backends-grpc-vector-compat.md](transport/backends-grpc-vector-compat.md): the Vector-compat shim.
+- [transport/backends-file.md](transport/backends-file.md): the file backend, rotation, durability.
+- [transport/backends-http.md](transport/backends-http.md): the HTTP backend, receive limits, acknowledgement.
+- [transport/syslog.md](transport/syslog.md): RFC 5424 and 3164 over TCP, TLS, UDP and RELP, the message format and config.
+- [transport/syslog-failures.md](transport/syslog-failures.md): how each syslog connection failure answers, RELP, the connect resolver.
+- [transport/syslog-receiving.md](transport/syslog-receiving.md): the syslog listeners, who they let in, UDP loss.
 - [transport/grpc.md](transport/grpc.md): gRPC `send_batch` blocks joined into one call.
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.
-- [transport/otlp.md](transport/otlp.md): OTLP log records to a collector over gRPC or HTTP, and how each answer maps.
+- [transport/otlp.md](transport/otlp.md): OTLP log records and metrics to a collector over gRPC or HTTP, and how each answer maps.
 - [transport/filter-engine.md](transport/filter-engine.md): 3-tier filter (SIMD / compiled [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) / complex CEL).
-- [transport/routing.md](transport/routing.md): `RoutedSender`, the named sink set: routes, fan-out.
-- [transport/delivery-path.md](transport/delivery-path.md): inline delivery, the gRPC fan-in buffer, the benched alternatives and their numbers, parked parallel fan-out.
+- [transport/filter-config.md](transport/filter-config.md): filter rules, tier gates, the budget, reload.
+- [transport/filter-engine-api.md](transport/filter-engine-api.md): the filter API, where each backend embeds it, tests.
+- [transport/routing.md](transport/routing.md): `RoutedSender`, the named sink set: routes, defaults, backpressure.
+- [transport/routing-sends.md](transport/routing-sends.md): named destinations, fan-out and batches.
+- [transport/delivery-path.md](transport/delivery-path.md): inline delivery, the gRPC fan-in buffer, the benched alternatives and their numbers.
+- [transport/parallel-fanout.md](transport/parallel-fanout.md): the parked parallel fan-out design and its numbers.
 - [transport/custom.md](transport/custom.md): writing a custom sender, registering it by type name, the delivery guarantee.
 - [compression.md](compression.md): the `compression` key every surface reads, the codecs each takes, the block and stream engines.
 - [transport/framing.md](transport/framing.md): NDJSON, JSON array, RFC 6587 and the other batch framings, decode limits, streams, your own framing.
 
-## Deployment, pipeline and reference
+</details>
+
+## Deployment and pipeline
 
 Deployment:
 
@@ -110,16 +132,28 @@ Pipeline:
 
 - [pipeline/README.md](pipeline/README.md): section landing.
 - [pipeline/acknowledgements.md](pipeline/acknowledgements.md): when a source's acknowledgement is released.
+- [pipeline/acknowledgements-dlq.md](pipeline/acknowledgements-dlq.md): dead letters and a block answered `FilteredDlq`.
 - [pipeline/batch-engine.md](pipeline/batch-engine.md): SIMD parse, pre-route filter, field interning.
+- [pipeline/batch-engine-run-loops.md](pipeline/batch-engine-run-loops.md): the async run loops, shutdown, the pipeline builder.
 - [pipeline/worker-pool.md](pipeline/worker-pool.md): `AdaptiveWorkerPool`, pressure-based scaling.
 - [pipeline/tiered-sink.md](pipeline/tiered-sink.md): resilient delivery, disk spillover, circuit breaker.
+- [pipeline/tiered-sink-drain.md](pipeline/tiered-sink-drain.md): the background drain, its dead letters, a codec change.
+- [pipeline/tiered-sink-spill.md](pipeline/tiered-sink-spill.md): spool sizing, `when_full`, sync, batching, acks.
+- [pipeline/tiered-sink-metrics.md](pipeline/tiered-sink-metrics.md): the tiered sink's series and alerts.
 - [pipeline/sink-stack.md](pipeline/sink-stack.md): outbound control stack: timeout / load-shed / concurrency / retry / rate-limit.
 - [pipeline/dlq.md](pipeline/dlq.md): file, Kafka, HTTP backends.
+- [pipeline/dlq-delivery.md](pipeline/dlq-delivery.md): queue admission, `flush`, confirmed writes, shutdown.
+- [pipeline/dlq-kafka.md](pipeline/dlq-kafka.md): the Kafka backend's acknowledgement barrier.
+- [pipeline/dlq-entry.md](pipeline/dlq-entry.md): the entry format and the payload cap.
 - [pipeline/spool.md](pipeline/spool.md): disk-backed async FIFO.
+- [pipeline/spool-durability.md](pipeline/spool-durability.md): recovery, locks, quarantine, full disk, format upgrades.
+- [pipeline/spool-compression.md](pipeline/spool-compression.md): codecs and how to choose one.
 - [pipeline/strmatch.md](pipeline/strmatch.md): grippo's regex->fast-path matcher (Byte / Literal / LiteralSet / Regex), re-exported.
 - [pipeline/parse.md](pipeline/parse.md): grippo's layered parse driver: the `parse` cascade keys and parsers by name.
 - [pipeline/rules.md](pipeline/rules.md): ordered first-match rules that set target fields: native tests or CEL Fast, clamp, hit counters, hot reload.
 - [pipeline/scaling.md](pipeline/scaling.md): `ScalingPressure`, KEDA external scaler signal.
+
+## Other subsystems and reference
 
 Other subsystems:
 
@@ -139,7 +173,7 @@ Other subsystems:
 
 Reference:
 
-- [reflectable-config-shape.md](reflectable-config-shape.md): the schema and capability catalogue scalo and scalo-py both emit.
+- [reflectable-config-shape.md](reflectable-config-shape.md): the schema and capability catalogue scalo and scalo-py both emit. <!-- doclint-disable-line DOC-REG-1 -->
 - [migrations.md](migrations.md), [migrations/](migrations/): API and behaviour changes by scalo version.
 - [migrating.md](migrating.md): moving from hyperi-rustlib to scalo.
 - [dependency-duplication.md](dependency-duplication.md): duplicate crate versions in the dependency tree.

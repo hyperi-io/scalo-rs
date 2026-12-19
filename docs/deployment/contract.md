@@ -175,15 +175,14 @@ let contract = DeploymentContract {
 Name what the app sets and end with `..DeploymentContract::default()`. Every
 other field takes the default in the table below, so a field a later scalo
 release adds does not break the build. `DeploymentContract::default()` alone
-leaves `app_name`, `env_prefix`, `metric_prefix` and `image_registry` empty,
-and `validate()` rejects it until they are set.
+leaves `app_name`, `env_prefix`, `metric_prefix` and `image_registry` empty. `validate()` rejects it until `app_name` and `image_registry` are set, and the app sets the two prefixes itself.
 
 ### What validate() checks
 
 Every generator runs `validate()` first, and the port rules are in [ports.md](ports.md#what-every-port-must-be). Beyond the ports it needs:
 
 - each writable path to have a unique name of 1 to 50 lowercase letters, digits and inner hyphens, a unique absolute path, and a size when it is persistent
-- each hot path to be a unique dotted path beside a config file ([Hot paths](#hot-paths))
+- each hot path to be a unique dotted path beside a config file ([Hot paths](ports.md#hot-paths))
 - each `security.capabilities_add` entry to be an upper-case capability name such as `NET_ADMIN`
 - a `singleton` to leave KEDA off
 - every `x-scalo-dial` in `config_schema` to be `big` or `small`, with every `$ref` the dial search follows resolving
@@ -388,8 +387,6 @@ The public items of `scalo::deployment`, each with its job.
 </details>
 
 `validate()` runs first in the Dockerfile, runtime-stage, Compose and manifest generators. `PortContract` is built with `tcp` or `udp`, gated with `when_*` and linked with `bound_from`. A `UDP` protocol, in any case, reaches Compose as `"514:514/udp"` and `EXPOSE` and `expose_ports` as `514/udp`, and `validate()` rejects any protocol but TCP, UDP or SCTP. `DIAL_TIERS` is `big` and `small`. `BenchLoad` is the load a bench offered, and `MemoryReading` the source a sample read. `OciLabels` holds `title`, `description`, `vendor`, `licenses` and `copyright`.
-
-
 
 In CI, `<app> generate-artefacts --output-dir ci/`, which needs the `cli-service` and `deployment` features, emits the contract. A chart assembler turns it into the thin
 chart the service ships, and `validate_dockerfile` confirms a committed

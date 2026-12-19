@@ -1,6 +1,6 @@
 # HTTP -- sending and body framing
 
-The HTTP sender POSTs records to `endpoint`, and to `failover` endpoints in order when it can't. Every key is opt-in. The defaults post one record per request as `application/octet-stream`, refuse redirects and use no proxy. The receive side splits bodies by the same `framing` ([below](#receiving-body-framing)). Its other keys, and the shared ones, are in [backends.md](backends.md#http).
+The HTTP sender POSTs records to `endpoint`, and to `failover` endpoints in order when it can't. Every key is opt-in. The defaults post one record per request as `application/octet-stream`, refuse redirects and use no proxy. The receive side splits bodies by the same `framing` ([below](#receiving-body-framing)). Its other keys, and the shared ones, are in [backends-http.md](backends-http.md).
 
 ```yaml
 transport:
@@ -31,11 +31,11 @@ transport:
 - `user_agent` unset sends no `User-Agent`.
 - Logs, errors and `Debug` show each URL without its user name and password.
 
-## Body shape
+## Request body
 
 `framing` is any [framing](framing.md) by name: `ndjson`, `json_array`, `json_wrapped` (records under `key`), `json_concat`, `single`, or one an app registered with `register_framing`. The body's `Content-Type` is the framing's. A block becomes one body per run of records with the same key, posted to `{endpoint}/{key}`. `single` posts each record as its own request.
 
-An app's own shape is a `Framing` registered by name at startup, then named in config. The [framing guide](framing.md) has a worked example, and this one posts records as a JSON-lines array under a `data` key that also carries a count:
+An app's own framing is a `Framing` registered by name at startup, then named in config. The [framing guide](framing.md) has a worked example, and this one posts records as a JSON-lines array under a `data` key that also carries a count:
 
 ```rust
 use std::sync::Arc;
@@ -68,7 +68,7 @@ register_framing("counted", Arc::new(Counted))?;
 // transport.output.http.framing: { type: counted }
 ```
 
-`compression` compresses each body and sends the codec as `Content-Encoding`: `gzip` (level 6 unless `level` is set) or `zstd` (level 3). The receiver must decode it, as scalo's own HTTP receive side does ([backends.md](backends.md#http)). LZ4 and snappy have no HTTP content coding, so they are refused at build. See [../compression.md](../compression.md).
+`compression` compresses each body and sends the codec as `Content-Encoding`: `gzip` (level 6 unless `level` is set) or `zstd` (level 3). The receiver must decode it, as scalo's own HTTP receive side does ([backends-http.md](backends-http.md#receive-limits)). LZ4 and snappy have no HTTP content coding, so they are refused at build. See [../compression.md](../compression.md).
 
 ## Receiving: body framing
 
@@ -76,18 +76,20 @@ On the receive side `framing` splits each body into records. `single`, the defau
 
 - `json_array`: one record per element, when every element parses. An array nested deeper than 65, one holding an element that doesn't parse or anything after its `]`, and a body that is not an array stay one record, for the consumer's parser to refuse. `[]` is answered 200 and queues nothing.
 - `ndjson`: one record per non-blank line, trimmed, when there are two or more and the first is a whole JSON value. A pretty-printed object, a first line that is not JSON or nests deeper than 64, and a single line stay one record. A later bad line is a record of its own.
-- `json`: receive only, for a path that takes both shapes. A body splits as `json_array`, and one that doesn't splits as `ndjson`, so lines that are each an array split too. A sender built with it is refused.
+- `json`: receive only, for a path that takes both formats. A body splits as `json_array`, and one that doesn't splits as `ndjson`, so lines that are each an array split too. A sender built with it is refused.
 - Any other framing, an app's own included: the records it decodes. A body it can't decode stays one record.
 
 A body of more than 100000 records is 413, with a text body naming the cap, and nothing of it is queued, so its sender retries it smaller. A scalo sender reads that 413 as `MessageTooLarge`.
 
 ## Answers, failover and the deadline
 
+Each status maps to an answer, and the answer tells the caller what to do with its records.
+
 | Status | Answer | The caller |
 | --- | --- | --- |
 | one in `success_status`, or any 2xx when it is empty | `Ok` | releases the records |
 | 400, 413, 422 | `Reject` (413 as `MessageTooLarge`) | dead-letters them, never resends |
-| 408, 429, 5xx, a 2xx not in `success_status` | `RetryAfter(wait)` with a `Retry-After` in seconds, else `Backpressured` | sends them again |
+| 408, 429, 5xx, a 2xx not in `success_status` | `RetryAfter(wait)` from `Retry-After`, else `Backpressured` | sends them again |
 | any other 3xx or 4xx | `Fatal(Config)` | keeps them until the endpoint or its credential is fixed |
 
 - A refused, reset or timed-out connection is `Backpressured`. A request that can't be built (a key that makes a bad URL) is `Reject`.
@@ -101,7 +103,8 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 
 ## Proxy, redirects and logs
 
-- `proxy: none`, the default, connects directly whatever `HTTP_PROXY` says. `system` takes `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment, then fills what they leave unset from the machine WinHTTP proxy on Windows (`netsh winhttp set proxy`) or the System Settings proxies on macOS. A URL sends every request through that proxy, and `user:password@` in it is basic proxy auth, never logged. Only an `http://` proxy is taken. An https endpoint goes through a CONNECT tunnel. A CONNECT the proxy refuses is `Backpressured`, so the batch is held and sent again: the proxy's policy is the operator's to fix and the records are fine, and many proxies allow CONNECT to port 443 only. Each refusal adds to `transport_proxy_refused_total`, the first of a run is logged with the proxy's status and the endpoint's port, and `is_healthy()` and the `transport:http` health check report not-ready until a send goes through. The gRPC transport takes the same `proxy` key.
+- `proxy: none`, the default, connects directly whatever `HTTP_PROXY` says. `system` takes `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment, then fills what they leave unset from the machine WinHTTP proxy on Windows (`netsh winhttp set proxy`) or the System Settings proxies on macOS. A URL sends every request through that proxy, and `user:password@` in it is basic proxy auth, never logged.
+- Only an `http://` proxy is taken. An https endpoint goes through a CONNECT tunnel. A CONNECT the proxy refuses is `Backpressured`, so the batch is held and sent again: the proxy's policy is the operator's to fix and the records are fine, and many proxies allow CONNECT to port 443 only. Each refusal adds to `transport_proxy_refused_total`, the first of a run is logged with the proxy's status and the endpoint's port, and `is_healthy()` and the `transport:http` health check report not-ready until a send goes through. The gRPC transport takes the same `proxy` key.
 - Redirects are refused: a 3xx is `Fatal(Config)`, and the `Location` is never requested. `follow_redirects: true` follows up to 5 redirects within the endpoint's own scheme, host and port, so a credential never goes to a host the config didn't name. A 307 or 308 resends the body. A 301, 302 or 303 turns the POST into a body-less GET, which an intake answers with an error.
 
 - `info` once at build: the endpoints, the `auth` kind, the header names, framing, compression, proxy kind and redirect setting.
@@ -117,6 +120,14 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 - The sender keeps no idle connection, so a changed answer takes the next request, at the cost of a TCP and TLS handshake each.
 - A `proxy` other than `none` fails the build, since the proxy looks the name up itself.
 
-The gRPC and syslog transports' builders take the same resolver ([backends.md](backends.md#sending-over-grpc), [syslog.md](syslog.md#connect-resolver)).
+The gRPC and syslog transports' builders take the same resolver ([backends-grpc.md](backends-grpc.md#connect-resolver), [syslog-failures.md](syslog-failures.md#connect-resolver)).
 
 Source: [../../src/transport/http/send.rs](../../src/transport/http/send.rs), [../../src/transport/http/split.rs](../../src/transport/http/split.rs), [../../src/transport/resolver.rs](../../src/transport/resolver.rs).
+
+---
+
+## Moved sections
+
+These sections moved to the pages named below, and each heading keeps its old anchor.
+
+<a name="body-shape"></a>The request body section is now [Request body](#request-body).

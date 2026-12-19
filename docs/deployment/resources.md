@@ -49,7 +49,6 @@ An app with a file DLQ builds its contract with `.with_dlq(&dlq_config)` (featur
 
 `service_account: ServiceAccount::None` (`"none"` in the JSON) is for an app with no Kubernetes client and no use for a token. The scalo-service chart then creates no ServiceAccount and leaves `serviceAccountName` off the pod, so it runs as the namespace's `default` account with the token still unmounted. Values can still set `serviceAccount.create` either way, or `serviceAccount.name` to run as an account the operator supplies.
 
-
 ## Memory
 
 `memory` is what the service held under the standard load, measured on the release binary by `bench-memory` (feature `bench-memory`). Nothing else writes it. `generate-artefacts` takes it only from a profile file and rejects a contract that sets it in code.
@@ -89,4 +88,3 @@ The 25 percent is a constant in `_resources.tpl`, because a bench window samples
 A contract with no `memory` block keeps the library default of 128Mi requested and 512Mi limited. The generated compose fragment defaults its memory limit to the same `max_bytes` plus 25 percent (`MemoryProfile::limit_bytes`) and keeps `1G` without a profile. Helm reads the figures as floats, so the chart passes them through `int64` before `toString`, or `104857600` renders as `1.048576e+08`.
 
 A plain byte count is a Kubernetes memory quantity, so no unit is added.
-

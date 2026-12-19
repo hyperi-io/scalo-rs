@@ -6,10 +6,10 @@ The hot path: what happens to a batch between arriving on a transport and landin
 | --- | --- |
 | Default | off, every stage is a feature |
 | Features | one per stage, listed in feature-flags.md |
-| Built by | the app, in `run_service` |
+| Built by | `ServiceRuntime` (pool, engine), the app (sinks, DLQ) |
 | Delivery | set by source acks and sink confirmation |
 
-The stage features are `worker-batch`, `worker-pool`, `tiered-sink`, `sink-stack`, `spool` and `dlq` ([feature-flags.md](../feature-flags.md)). The effective delivery guarantee for each source and sink pair is in [batch-engine.md](batch-engine.md#delivery-guarantee-the-pipeline-builder).
+The stage features are `worker-batch`, `worker-pool`, `tiered-sink`, `sink-stack`, `spool` and `dlq` ([feature-flags.md](../feature-flags.md)). The effective delivery guarantee for each source and sink pair is in [batch-engine-run-loops.md](batch-engine-run-loops.md#delivery-guarantee-the-pipeline-builder).
 
 The batch engine hands processed records to the app's sink, a tiered sink or a sink stack around a transport sender, and two side paths carry spool writes and dead letters.
 
@@ -47,21 +47,38 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Pipeline stages. The paths to the spool and the DLQ are the spill and the dead letters `with_dlq` writes.* Up: [L3 Components -- scalo](../architecture.md). Down: [L4 Detail -- Batch engine stages](batch-engine.md), [L4 Detail -- Tiered sink delivery](tiered-sink.md), [L4 Detail -- Sink stack layer order](sink-stack.md).
 
-The engine runs the transform on the `AdaptiveWorkerPool`. A tiered sink and a sink stack are two ways to wrap the sender: the tiered sink adds the spill and a circuit breaker, the sink stack timeouts, limits and retries.
+The engine runs the transform on the `AdaptiveWorkerPool`. A tiered sink and a sink stack are two ways to wrap the sender: the tiered sink adds the spill and a circuit breaker, the sink stack timeouts, limits and retries. The tiered sink's drain sends the spill back through the sender and writes the dead letters it can't deliver to the DLQ.
+
+Processing a batch:
 
 | Doc | Covers |
 | --- | --- |
 | [batch-engine.md](batch-engine.md) | SIMD parse, pre-route filter, field interning |
+| [batch-engine-run-loops.md](batch-engine-run-loops.md) | the async run loops, shutdown, the pipeline builder |
 | [worker-pool.md](worker-pool.md) | `AdaptiveWorkerPool`, pressure-based scaling |
-| [tiered-sink.md](tiered-sink.md) | resilient delivery, disk spillover, circuit breaker |
-| [sink-stack.md](sink-stack.md) | timeout / load-shed / concurrency / retry / rate-limit |
-| [spool.md](spool.md) | disk-backed async FIFO |
-| [dlq.md](dlq.md) | file, Kafka and HTTP backends |
 | [strmatch.md](strmatch.md) | grippo's regex to fast-path matcher, re-exported |
 | [parse.md](parse.md) | grippo's parse driver, configured from the cascade |
 | [grippo.md](grippo.md) | grippo re-exported as `scalo::grippo` |
 | [rules.md](rules.md) | first-match rules that set target fields |
 | [scaling.md](scaling.md) | `ScalingPressure`, KEDA external scaler signal |
 
-For why the pipeline throttles the way it does, read
-[../backpressure.md](../backpressure.md) first.
+Delivering it:
+
+| Doc | Covers |
+| --- | --- |
+| [acknowledgements.md](acknowledgements.md) | when a source's acknowledgement is released |
+| [acknowledgements-dlq.md](acknowledgements-dlq.md) | dead letters and a block answered `FilteredDlq` |
+| [tiered-sink.md](tiered-sink.md) | resilient delivery, disk spillover, circuit breaker |
+| [tiered-sink-drain.md](tiered-sink-drain.md) | the background drain, its dead letters, a codec change |
+| [tiered-sink-spill.md](tiered-sink-spill.md) | spool sizing, `when_full`, sync, batching, acks |
+| [tiered-sink-metrics.md](tiered-sink-metrics.md) | the tiered sink's series and alerts |
+| [sink-stack.md](sink-stack.md) | timeout / load-shed / concurrency / retry / rate-limit |
+| [spool.md](spool.md) | disk-backed async FIFO |
+| [spool-durability.md](spool-durability.md) | recovery, locks, quarantine, full disk, format upgrades |
+| [spool-compression.md](spool-compression.md) | codecs and how to choose one |
+| [dlq.md](dlq.md) | file, Kafka and HTTP backends |
+| [dlq-delivery.md](dlq-delivery.md) | queue admission, `flush`, confirmed writes, shutdown |
+| [dlq-kafka.md](dlq-kafka.md) | the Kafka backend's acknowledgement barrier |
+| [dlq-entry.md](dlq-entry.md) | the entry format and the payload cap |
+
+For why the pipeline throttles the way it does, read [../backpressure.md](../backpressure.md) first.
