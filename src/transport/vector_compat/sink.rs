@@ -16,10 +16,16 @@ use std::time::Duration;
 use super::convert::json_to_event_wrapper;
 use super::proto::vector;
 use crate::compression::{Accepts, Codec, Compression};
+use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
 use crate::tls::ClientTlsConfig;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::grpc::GrpcConfig;
 use crate::transport::tonic_channel::{self, lazy_channel};
+use crate::transport::work_batch::Record;
+
+/// The field a payload that is not a JSON object is wrapped under: where
+/// Vector's own decoders put bytes they cannot read.
+const WRAP_FIELD: &str = "message";
 
 /// The codecs a push to a Vector source takes: none, gzip, and zstd with the
 /// `compression` feature. tonic applies them and fixes the level.
@@ -198,6 +204,28 @@ impl VectorCompatClient {
         Ok(())
     }
 
+    /// Send records as Vector log events, and hand back the ones that nest too
+    /// deeply to send.
+    ///
+    /// A payload that parses as a JSON object is sent as it is. Any other
+    /// payload (an array, a scalar, text that is not JSON) is sent as an event
+    /// with one field, `message`, holding the payload as text. A payload nested
+    /// deeper than [`MAX_PARSE_DEPTH`] is never parsed: it comes back in the
+    /// returned vector, the rest are sent, and the caller decides what the
+    /// deep ones cost. Nothing is sent for an empty or entirely deep slice.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_events`](Self::send_events). When it fails nothing is known
+    /// to have landed, so the caller holds every record it passed.
+    pub async fn send_records(&self, records: &[Record]) -> TransportResult<Vec<Record>> {
+        let (events, too_deep) = split_records(records);
+        if !events.is_empty() {
+            self.send_events(&events).await?;
+        }
+        Ok(too_deep)
+    }
+
     /// Whether a failed push is a refusal that no resend of the same events
     /// can clear.
     ///
@@ -259,6 +287,28 @@ impl VectorCompatClient {
             .map_err(|e| TransportError::Connection(format!("Vector health check failed: {e}")))?;
 
         Ok(response.into_inner().status == vector::ServingStatus::Serving as i32)
+    }
+}
+
+/// The events to send for `records`, and the records too deep to parse.
+fn split_records(records: &[Record]) -> (Vec<serde_json::Value>, Vec<Record>) {
+    let mut events = Vec::with_capacity(records.len());
+    let mut too_deep = Vec::new();
+    for record in records {
+        if json_depth_within(&record.payload, MAX_PARSE_DEPTH) {
+            events.push(event_of(&record.payload));
+        } else {
+            too_deep.push(record.clone());
+        }
+    }
+    (events, too_deep)
+}
+
+/// A payload as the JSON object Vector's protocol carries.
+fn event_of(payload: &[u8]) -> serde_json::Value {
+    match serde_json::from_slice::<serde_json::Value>(payload) {
+        Ok(object @ serde_json::Value::Object(_)) => object,
+        _ => serde_json::json!({ WRAP_FIELD: String::from_utf8_lossy(payload) }),
     }
 }
 
@@ -655,5 +705,114 @@ mod tests {
             "the second send's dial should reach the server within 500 ms of it accepting \
              (the filler plus one dial)"
         );
+    }
+
+    fn record(payload: &[u8]) -> Record {
+        Record {
+            payload: bytes::Bytes::copy_from_slice(payload),
+            key: None,
+            headers: Vec::new(),
+            metadata: crate::transport::work_batch::RecordMeta {
+                timestamp_ms: None,
+                format: crate::transport::PayloadFormat::Json,
+            },
+        }
+    }
+
+    /// `depth` nested arrays round a `1`.
+    fn nested(depth: usize) -> Vec<u8> {
+        format!("{}1{}", "[".repeat(depth), "]".repeat(depth)).into_bytes()
+    }
+
+    /// An object is sent as it is. Anything else is sent as text under
+    /// `message`. A payload past the depth bound is held back unparsed.
+    #[test]
+    fn a_record_becomes_an_event_or_comes_back_as_too_deep() {
+        let deep = nested(MAX_PARSE_DEPTH + 1);
+        let records = [
+            record(br#"{"id":"e1","n":1}"#),
+            record(b"[1,2,3]"),
+            record(b"42"),
+            record(b"not json at all"),
+            record(b""),
+            record(&[0xff, b'x']),
+            record(&deep),
+            record(&nested(MAX_PARSE_DEPTH)),
+        ];
+
+        let (events, too_deep) = split_records(&records);
+
+        let sent: Vec<serde_json::Value> = events.iter().take(6).cloned().collect();
+        assert_eq!(
+            sent,
+            [
+                serde_json::json!({"id": "e1", "n": 1}),
+                serde_json::json!({"message": "[1,2,3]"}),
+                serde_json::json!({"message": "42"}),
+                serde_json::json!({"message": "not json at all"}),
+                serde_json::json!({"message": ""}),
+                serde_json::json!({"message": "\u{fffd}x"}),
+            ]
+        );
+        assert_eq!(
+            events.len(),
+            7,
+            "the deepest payload within the bound is sent"
+        );
+        assert_eq!(
+            too_deep,
+            [record(&deep)],
+            "the deep payload comes back whole"
+        );
+    }
+
+    /// Records reach a Vector-compatible source as events, the deep one is
+    /// returned and not sent, and a slice with nothing to send makes no push.
+    #[tokio::test]
+    async fn send_records_pushes_the_events_and_returns_the_deep_records() {
+        use crate::transport::grpc::{GrpcConfig, GrpcTransport};
+        use crate::transport::{TransportBase, TransportReceiver};
+
+        let server = GrpcTransport::new(&GrpcConfig::server("127.0.0.1:0").with_vector_compat())
+            .await
+            .expect("Vector-compat server");
+        let addr = server.local_addr().expect("server bound");
+        let client = VectorCompatClient::connect_lazy(&format!("http://{addr}")).expect("client");
+        let deep = record(&nested(MAX_PARSE_DEPTH + 1));
+
+        let returned = client
+            .send_records(&[
+                record(br#"{"id":"e1"}"#),
+                deep.clone(),
+                record(b"plain text"),
+            ])
+            .await
+            .expect("push");
+        let nothing = client
+            .send_records(std::slice::from_ref(&deep))
+            .await
+            .expect("no push");
+
+        assert_eq!(returned, std::slice::from_ref(&deep));
+        assert_eq!(nothing, [deep]);
+        let received = server.recv(10).await.expect("recv").records;
+        let payloads: Vec<serde_json::Value> = received
+            .iter()
+            .map(|r| serde_json::from_slice(&r.payload).expect("a JSON event"))
+            .collect();
+        assert_eq!(payloads.len(), 2, "the deep record was not sent");
+        assert_eq!(payloads[0]["id"], "e1");
+        assert_eq!(payloads[1]["message"], "plain text");
+        let _ = server.close().await;
+    }
+
+    /// A failed push sends the caller back every record it passed.
+    #[tokio::test]
+    async fn send_records_fails_as_send_events_does() {
+        let client = VectorCompatClient::connect_lazy("http://127.0.0.1:1").expect("client");
+
+        let failed = client.send_records(&[record(b"{}")]).await;
+
+        std::assert_matches!(failed, Err(TransportError::Send(_)));
     }
 }
