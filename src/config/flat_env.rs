@@ -234,11 +234,31 @@ pub fn load_config<T>(config_path: Option<&str>, env_prefix: &str) -> Result<T, 
 where
     T: serde::de::DeserializeOwned + ApplyFlatEnv + Normalize,
 {
+    load_config_with(config_path, env_prefix, &super::ConfigOptions::default())
+}
+
+/// [`load_config`] with the cascade's options, for a caller that has not run
+/// [`setup`](super::setup). `options` is used as given, except that the
+/// arguments set `env_prefix`, `search_standard_paths` and `load_dotenv`, and
+/// `config_path` joins `config_paths`. The flat spellings read the global
+/// cascade's `env_empty_as_set` and `env_empty_as_unset`, not these.
+///
+/// # Errors
+///
+/// As [`load_config`].
+pub fn load_config_with<T>(
+    config_path: Option<&str>,
+    env_prefix: &str,
+    options: &super::ConfigOptions,
+) -> Result<T, super::ConfigError>
+where
+    T: serde::de::DeserializeOwned + ApplyFlatEnv + Normalize,
+{
     let mut opts = super::ConfigOptions {
         env_prefix: env_prefix.to_string(),
         search_standard_paths: config_path.is_none(),
         load_dotenv: config_path.is_none(),
-        ..Default::default()
+        ..options.clone()
     };
 
     // The named file joins the settings layer. A path that names no file would
@@ -725,6 +745,32 @@ mod tests {
         let err =
             load_config::<Loaded>(Some("/nonexistent/loader.yaml"), "FLATLOADTEST").unwrap_err();
         std::assert_matches!(err, super::super::ConfigError::LoadError { .. }, "{err:?}");
+    }
+
+    /// The options a direct call passes pick which empty nested variables are
+    /// read as set.
+    #[test]
+    fn load_config_with_takes_the_empty_env_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loader.yaml");
+        std::fs::write(&path, "host: from-the-file\n").unwrap();
+        // (case, env_empty_as_unset, env_empty_as_set, host)
+        let cases: [(&str, bool, &[&str], &str); 3] = [
+            ("defaults", true, &[], "from-the-file"),
+            ("var named", true, &["FLATWITH__HOST"], ""),
+            ("as_unset off", false, &[], ""),
+        ];
+        temp_env::with_var("FLATWITH__HOST", Some(""), || {
+            for (case, as_unset, as_set, host) in cases {
+                let options = super::super::ConfigOptions {
+                    env_empty_as_unset: as_unset,
+                    env_empty_as_set: as_set.iter().map(ToString::to_string).collect(),
+                    ..Default::default()
+                };
+                let loaded: Loaded = load_config_with(path.to_str(), "FLATWITH", &options).unwrap();
+                assert_eq!(loaded.host, host, "{case}");
+            }
+        });
     }
 
     /// Flat env wins over the file.

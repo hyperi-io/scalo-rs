@@ -67,7 +67,47 @@ pub fn load_typed<T>(path: Option<&str>, env_prefix: &str) -> Result<T, ConfigEr
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    with_file(path, |file| load(file, env_prefix, None, Unknown::Note))
+    with_file(path, |file| {
+        load(file, env_prefix, None, Unknown::Note, EmptyEnv::ambient())
+    })
+}
+
+/// [`load_typed`] for a caller that has not run [`setup`](super::setup), with
+/// the options a cascade would take. It reads `env_empty_as_set`,
+/// `env_empty_as_unset` and `managed`, which it merges as
+/// [`load_typed_managed`] does. The prefix, `.env` and the config locations
+/// come from the arguments, as they do for [`load_typed`], so those fields
+/// are ignored.
+///
+/// The options set which empty variables the nested env merge reads as set.
+/// The cascade built here becomes the global one when none is set up yet, and
+/// the flat spellings read that cascade's options, so a later call's options
+/// reach the flat spellings only through the first.
+///
+/// # Errors
+///
+/// As [`load_typed_managed`].
+pub fn load_typed_with<T>(
+    path: Option<&str>,
+    env_prefix: &str,
+    options: &ConfigOptions,
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    let empty = EmptyEnv {
+        as_unset: options.env_empty_as_unset,
+        as_set: options.env_empty_as_set.clone(),
+    };
+    with_file(path, |file| {
+        load(
+            file,
+            env_prefix,
+            options.managed.as_ref(),
+            Unknown::Note,
+            &empty,
+        )
+    })
 }
 
 /// [`load_typed`] on the file at `path`, refusing a nested key no field of `T`
@@ -84,7 +124,7 @@ where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
     with_file(Some(path), |file| {
-        load(file, env_prefix, None, Unknown::Refuse)
+        load(file, env_prefix, None, Unknown::Refuse, EmptyEnv::ambient())
     })
 }
 
@@ -114,7 +154,13 @@ where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
     with_file(path, |file| {
-        load(file, env_prefix, Some(managed), Unknown::Note)
+        load(
+            file,
+            env_prefix,
+            Some(managed),
+            Unknown::Note,
+            EmptyEnv::ambient(),
+        )
     })
 }
 
@@ -139,7 +185,13 @@ where
         label: file_label,
         text,
     };
-    load(Some(file), env_prefix, Some(managed), Unknown::Note)
+    load(
+        Some(file),
+        env_prefix,
+        Some(managed),
+        Unknown::Note,
+        EmptyEnv::ambient(),
+    )
 }
 
 /// A named config file's contents, read once, and the label its errors name.
@@ -200,8 +252,9 @@ where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
     with_file(path, |file| {
-        let (cascade, read) = read_typed(file, env_prefix, managed, Unknown::Note)?;
-        let config = finish(read?, env_prefix)?;
+        let empty = EmptyEnv::ambient();
+        let (cascade, read) = read_typed(file, env_prefix, managed, Unknown::Note, empty)?;
+        let config = finish(read?, env_prefix, empty)?;
         Ok(Loaded { config, cascade })
     })
 }
@@ -211,14 +264,15 @@ fn load<T>(
     env_prefix: &str,
     source: Option<&ManagedSource>,
     unknown: Unknown,
+    empty: &EmptyEnv,
 ) -> Result<T, ConfigError>
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
-    let (cascade, read) = read_typed(file, env_prefix, source, unknown)?;
+    let (cascade, read) = read_typed(file, env_prefix, source, unknown, empty)?;
     // The first cascade set up is kept, so a reload leaves it in place.
     let _ = CONFIG.set(cascade);
-    finish(read?, env_prefix)
+    finish(read?, env_prefix, empty)
 }
 
 /// The cascade, and `T` read from the named file's text or from that cascade.
@@ -230,11 +284,11 @@ fn read_typed<T>(
     env_prefix: &str,
     source: Option<&ManagedSource>,
     unknown: Unknown,
+    empty: &EmptyEnv,
 ) -> Result<(Config, Result<T, ConfigError>), ConfigError>
 where
     T: DeserializeOwned + Serialize,
 {
-    let empty = EmptyEnv::ambient();
     let options = ConfigOptions {
         env_prefix: env_prefix.to_string(),
         search_standard_paths: file.is_none(),
@@ -258,14 +312,14 @@ where
 }
 
 /// Nested env, flat env and [`Normalize`], on `T` as [`read_typed`] read it.
-fn finish<T>(mut config: T, env_prefix: &str) -> Result<T, ConfigError>
+fn finish<T>(mut config: T, env_prefix: &str, empty: &EmptyEnv) -> Result<T, ConfigError>
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
     if env_prefix.is_empty() {
         FileNote::NoEnvPrefix.log_or_hold();
     } else {
-        merge_nested_env(&mut config, env_prefix)?;
+        merge_nested_env(&mut config, env_prefix, empty)?;
         config.apply_flat_env(env_prefix);
     }
     config.normalize();
@@ -415,13 +469,17 @@ pub fn log_deferred() {
 /// figment's `prefixed` strips exactly `{prefix}_`, so `{prefix}__KAFKA__X`
 /// arrives as `_kafka.x`, a key nothing reads. Trimming the separator left
 /// behind makes both spellings reach `kafka.x`, and no key starts with `_`.
-/// A variable set to the empty string is merged only where the global
-/// cascade's options read it as set.
-fn merge_nested_env<T>(config: &mut T, env_prefix: &str) -> Result<(), ConfigError>
+/// A variable set to the empty string is merged only where `empty` reads it
+/// as set.
+fn merge_nested_env<T>(
+    config: &mut T,
+    env_prefix: &str,
+    empty: &EmptyEnv,
+) -> Result<(), ConfigError>
 where
     T: DeserializeOwned + Serialize,
 {
-    let empty = EmptyEnv::ambient();
+    let empty = empty.clone();
     let prefix = format!("{env_prefix}_");
     let set = std::env::vars_os().any(|(key, value)| {
         key.to_str().is_some_and(|key| {
@@ -649,6 +707,48 @@ mod tests {
             let app: App = load_typed(Some(&path), "EMPTYSET").unwrap();
             assert_eq!(app.kafka.password.expose(), "", "named");
             assert_eq!(app.kafka.username, "file-user", "not named");
+        });
+    }
+
+    /// With no `setup` first, the options a direct call passes pick which empty
+    /// nested variables are read as set, by exact name, or all of them.
+    #[test]
+    fn a_direct_call_takes_the_empty_env_options() {
+        let (_dir, path) = file("kafka:\n  username: file-user\n  password: hunter2\n");
+        let vars = [
+            ("DIRECTSET__KAFKA__PASSWORD", Some("")),
+            ("DIRECTSET__KAFKA__USERNAME", Some("")),
+        ];
+        // (case, env_empty_as_unset, env_empty_as_set, password, username)
+        let cases: [(&str, bool, &[&str], &str, &str); 4] = [
+            ("defaults", true, &[], "hunter2", "file-user"),
+            (
+                "one var named",
+                true,
+                &["DIRECTSET__KAFKA__PASSWORD"],
+                "",
+                "file-user",
+            ),
+            (
+                "a different case is not the name",
+                true,
+                &["directset__kafka__password"],
+                "hunter2",
+                "file-user",
+            ),
+            ("as_unset off", false, &[], "", ""),
+        ];
+        temp_env::with_vars(vars, || {
+            for (case, as_unset, as_set, password, username) in cases {
+                let options = ConfigOptions {
+                    env_empty_as_unset: as_unset,
+                    env_empty_as_set: as_set.iter().map(ToString::to_string).collect(),
+                    ..ConfigOptions::default()
+                };
+                let app: App = load_typed_with(Some(&path), "DIRECTSET", &options).unwrap();
+                assert_eq!(app.kafka.password.expose(), password, "{case}: password");
+                assert_eq!(app.kafka.username, username, "{case}: username");
+            }
         });
     }
 
