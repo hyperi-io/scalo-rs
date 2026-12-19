@@ -1,12 +1,12 @@
 // Project:   scalo
 // File:      src/compression/zstd_codec.rs
-// Purpose:   Zstandard blocks with a reused context
+// Purpose:   Zstandard blocks with a reused context, and the stream encoder
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::io;
+use std::io::{self, Write};
 
 use ::zstd::bulk;
 
@@ -70,4 +70,14 @@ impl Block {
             .map(drop)
             .map_err(invalid)
     }
+}
+
+/// A zstd stream writer at `level` whose frames end with a content checksum.
+pub(super) fn encoder<W: Write>(
+    inner: W,
+    level: i32,
+) -> io::Result<::zstd::stream::write::Encoder<'static, W>> {
+    let mut encoder = ::zstd::stream::write::Encoder::new(inner, level)?;
+    encoder.include_checksum(true)?;
+    Ok(encoder)
 }

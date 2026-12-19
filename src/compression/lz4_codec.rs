@@ -1,20 +1,23 @@
 // Project:   scalo
 // File:      src/compression/lz4_codec.rs
-// Purpose:   LZ4 blocks with a 4-byte length in front, and a reader for appended frames
+// Purpose:   LZ4 blocks with a 4-byte length in front, and a writer and reader for frames
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 use lz4_flex::block;
-use lz4_flex::frame::FrameDecoder;
+use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 
 use super::engine::{invalid, over_limit};
 
 /// Bytes of the little-endian length `lz4_flex::compress_prepend_size` writes.
 const LEN: usize = 4;
+
+/// The first four bytes of an LZ4 frame, `0x184D2204` little-endian.
+const FRAME_MAGIC: [u8; 4] = [0x04, 0x22, 0x4D, 0x18];
 
 /// The hash table, kept between blocks.
 #[derive(Default)]
@@ -40,6 +43,10 @@ impl Block {
 
 /// A block [`Block::compress_into`] wrote. Decompression keeps no state.
 pub(super) fn decompress_into(src: &[u8], dst: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+    // A frame's magic reads as a 407 MB length, so a smaller limit would report `FileTooLarge`.
+    if src.starts_with(&FRAME_MAGIC) {
+        return Err(invalid("an lz4 frame, where a block was expected"));
+    }
     let (size, body) = block::uncompressed_size(src).map_err(invalid)?;
     if size > limit {
         return Err(over_limit(limit));
@@ -63,24 +70,71 @@ pub(super) fn decompress_into(src: &[u8], dst: &mut Vec<u8>, limit: usize) -> io
     Ok(())
 }
 
+/// A frame writer whose frames end with an xxHash32 of their content.
+pub(super) fn encoder<W: Write>(inner: W) -> FrameEncoder<W> {
+    FrameEncoder::with_frame_info(FrameInfo::new().content_checksum(true), inner)
+}
+
 /// Reads every frame of the source. `FrameDecoder` reads 0 at the end of each
 /// frame, which `read_to_end` takes for the end of the stream, so this reads
-/// on while the source has bytes.
-pub(super) struct Frames<R: Read>(FrameDecoder<BufReader<R>>);
+/// on while the source has bytes. It also reads 0 where the source ends at a
+/// block boundary or inside a block header, so [`Source`] notes that read and
+/// a stream cut short is `UnexpectedEof`.
+pub(super) struct Frames<R: Read>(FrameDecoder<Source<R>>);
 
 impl<R: Read> Frames<R> {
     pub(super) fn new(inner: R) -> Self {
-        Self(FrameDecoder::new(BufReader::new(inner)))
+        Self(FrameDecoder::new(Source {
+            inner: BufReader::new(inner),
+            in_frame: false,
+            ran_dry: false,
+        }))
     }
 }
 
 impl<R: Read> Read for Frames<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
             let read = self.0.read(buf)?;
-            if read > 0 || buf.is_empty() || self.0.get_mut().fill_buf()?.is_empty() {
+            if read > 0 {
                 return Ok(read);
             }
+            let source = self.0.get_mut();
+            let more = !source.inner.fill_buf()?.is_empty();
+            if !more && source.in_frame && source.ran_dry {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the lz4 stream ends inside a frame",
+                ));
+            }
+            source.in_frame = false;
+            if !more {
+                return Ok(0);
+            }
         }
+    }
+}
+
+/// The input of [`Frames`], which notes what the decoder does to it.
+struct Source<R> {
+    inner: BufReader<R>,
+    /// The decoder has read bytes since the last frame it finished.
+    in_frame: bool,
+    /// The decoder asked for bytes and the input had none.
+    ran_dry: bool,
+}
+
+impl<R: Read> Read for Source<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.in_frame = true;
+        } else if !buf.is_empty() {
+            self.ran_dry = true;
+        }
+        Ok(read)
     }
 }

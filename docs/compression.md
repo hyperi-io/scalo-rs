@@ -61,7 +61,7 @@ Pick the entry point by what you compress:
 - `Encoder::finish` writes the trailer, and a stream decoder reads every frame appended after the first. Wrap a decoder in `Read::take` for untrusted input, or call `decode_limited`.
 - The tag byte is for a store scalo owns.
 
-zstd and gzip blocks and streams are one format. For LZ4 and snappy the block is the raw block (LZ4 with a 4-byte little-endian length in front, as `lz4_flex::compress_prepend_size` writes it) and the stream is the framed format, so each is read by the form that wrote it. `decompress_into` answers bytes that are not the codec's with `InvalidData`, and output past `limit` with `FileTooLarge`.
+zstd and gzip blocks and streams are one format. For LZ4 and snappy the block is the raw block (LZ4 with a 4-byte little-endian length in front, as `lz4_flex::compress_prepend_size` writes it) and the stream is the framed format, so each is read by the form that wrote it. `decompress_into` answers bytes that are not the codec's with `InvalidData`, and output past `limit` with `FileTooLarge`. An empty input decompresses to nothing under every codec. `decode_limited` returns `UnexpectedEof` for a stream cut short, and the LZ4 and zstd encoders end each frame with a content checksum, so a flipped byte fails the read, while a frame written without one still decodes.
 
 ```rust
 use scalo::compression::{Codec, Compression, Compressor};
