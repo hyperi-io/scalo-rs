@@ -108,6 +108,8 @@ attempt could get past it.
 
 ---
 
+<a name="config-shape"></a>
+
 ## Config
 
 ```yaml
@@ -146,7 +148,7 @@ such a client, and a client that only downloads keeps the default.
 
 ## API surface
 
-Each row is one method on `HttpClient` and what it does.
+Every request method but `.client()` keeps the retry loop and the request metrics.
 
 | Item | Purpose |
 | --- | --- |
@@ -163,13 +165,13 @@ Each row is one method on `HttpClient` and what it does.
 | `.client() -> &reqwest::Client` | The underlying `reqwest::Client` |
 | `.config() -> &HttpClientConfig` | Read back the effective config |
 
-`with_redirect_policy` takes any `reqwest::redirect::Policy`. `.get_with` decorates the builder with `f` (headers, query) and keeps retry and metrics, unlike `.client()`. `.get_signed` has `signer` put the credential on each attempt. `.send_signed` takes any method and a raw body, decorates it with `f`, signs per attempt, and its retries follow the method. `.client()` serves requests the helpers don't cover, with no retry and no metrics.
+`with_redirect_policy` takes any `reqwest::redirect::Policy`. `.get_with` decorates the builder with `f` (headers, query) and keeps retry and metrics, unlike `.client()`. `.get_signed` has `signer` put the credential on each attempt. `.send_signed` takes any method and a raw body, decorates it with `f` and signs per attempt. Its retries follow the method. `.client()` serves requests the helpers don't cover, with no retry and no metrics.
 
 ---
 
 ## When to use which
 
-The table maps a need to the call that serves it.
+`HttpClient` covers every row except a webhook receiver and gRPC.
 
 | Need | Use |
 | --- | --- |
@@ -181,7 +183,7 @@ The table maps a need to the call that serves it.
 | Webhook receiver | Different concern: [HTTP-SERVER](http-server.md) |
 | gRPC | Different concern: [backends](../transport/backends.md) |
 
-The credential's placement comes from [auth.md](auth.md). A `RequestSigner`'s hook runs after the request is built. A streaming download's body streams, and the retry still applies to the request. `scalo::response_body::read_capped` refuses a body that declares or reads past `limit` bytes.
+The credential's placement comes from [auth.md](auth.md). A `RequestSigner`'s hook runs after the request is built. A streaming download's body streams. The retry still applies to the request. `scalo::response_body::read_capped` refuses a body that declares or reads past `limit` bytes.
 
 ---
 
@@ -192,11 +194,3 @@ The credential's placement comes from [auth.md](auth.md). A `RequestSigner`'s ho
 - [../core-pillars/metrics.md](../core-pillars/metrics.md) -- the request metrics
 - [../feature-flags.md](../feature-flags.md) -- `http`
 - Source: [../../src/http_client/](../../src/http_client/)
-
----
-
-## Moved sections
-
-These sections were renamed or moved, and each keeps its old anchor.
-
-<a name="config-shape"></a>The config section is now [Config](#config).

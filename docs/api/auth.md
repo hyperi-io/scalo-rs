@@ -79,7 +79,7 @@ let resp = http
 
 Share one `Arc<Cached<_>>` across every call site that wants the same
 credential. A hit is an atomic load and a pointer clone: no lock, no
-allocation, and it never parks. [auth-renewal.md](auth-renewal.md) covers how `Cached` renews a credential and shares a failure.
+allocation and it never parks. [auth-renewal.md](auth-renewal.md) covers how `Cached` renews a credential and shares a failure.
 
 ---
 
@@ -181,9 +181,11 @@ link-local address.
   named as such rather than cached as an empty credential.
 - `expires_in` is read whether the provider sent it as a number or as a
   numeric string. Both are in the wild.
-- A response with no `expires_in` takes the configured fallback rather
-  than renewing on every call.
-- The renewal point is the lifetime less the renew margin, so a request
+- A response with no `expires_in` is taken to last an hour
+  (`TokenReading::with_expires_in_fallback` changes it) rather than
+  renewing on every call.
+- The renewal point is the lifetime less a 60 s margin
+  (`TokenReading::with_renew_margin` changes it). A request
   signed now is not signed with a credential that expires in flight.
   Never less than half the lifetime, though: a margin at or over the
   lifetime would make every request its own serialised exchange.
@@ -200,7 +202,7 @@ link-local address.
 
 ## Placements
 
-Each placement puts the held credential on a request in one way.
+Each placement reads the held credential from a source and puts it on every attempt of a request.
 
 | Placement | Puts the credential |
 | --- | --- |
@@ -209,7 +211,7 @@ Each placement puts the held credential on a request in one way.
 | `QueryPlacement::new(name, source)` | `?<name>=<secret>` |
 | `BasicPlacement::new(username, source)` | HTTP basic auth, credential as the password |
 
-A header placement's prefix is empty for the providers wanting a bare key. A query placement appends the credential to the built URL, encoded, so the URL a caller holds never has it.
+A header placement's prefix is empty for the providers wanting a bare key. A query placement appends the credential to the built URL, encoded. The URL a caller holds never has it.
 
 A header placement marks its value sensitive, so the `http` crate's
 `Debug` renders it as `Sensitive` wherever a request is formatted. A
@@ -246,6 +248,12 @@ Both headers land on one request and cost one exchange.
 
 ---
 
+## Renewal and failures
+
+<a name="renewal-and-single-flight"></a><a name="when-the-exchange-fails"></a>[Renewal and single-flight](auth-renewal.md#renewal-and-single-flight) covers how `Cached` renews a credential. [When the exchange fails](auth-renewal.md#when-the-exchange-fails) covers how a failure is shared and which `AuthError` variants are transient.
+
+---
+
 ## What stays with the consumer
 
 - Templating and secret resolution. An exchange takes rendered
@@ -264,18 +272,7 @@ Both headers land on one request and cost one exchange.
 ## Related
 
 - [auth-renewal.md](auth-renewal.md) -- renewal, single-flight and failures
-
 - [http-client.md](http-client.md) -- the retry loop and the `RequestSigner` hook
 - [secrets.md](secrets.md) -- where a resolved secret comes from
 - [../feature-flags.md](../feature-flags.md) -- `auth`
 - Source: [../../src/auth/](../../src/auth/)
-
----
-
-## Moved sections
-
-These sections moved to [auth-renewal.md](auth-renewal.md), and each heading keeps its old anchor.
-
-<a name="renewal-and-single-flight"></a>The renewal policy is now in [Renewal and single-flight](auth-renewal.md#renewal-and-single-flight).
-
-<a name="when-the-exchange-fails"></a>Failure handling is now in [When the exchange fails](auth-renewal.md#when-the-exchange-fails).

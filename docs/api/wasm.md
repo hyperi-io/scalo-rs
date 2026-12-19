@@ -137,7 +137,7 @@ A manifest with no wasm layer, or with two, is refused. Layers of other media ty
 
 ## Metrics
 
-Bare names, labelled by `plugin`.
+Bare names. Every metric but the four `wasm_pool_*` gauges is labelled by `plugin`.
 
 | Metric | Type | Labels |
 | --- | --- | --- |
@@ -158,4 +158,4 @@ Bare names, labelled by `plugin`.
 
 ## Weight
 
-`wasm` pulls wasmtime and Cranelift, `wasmtime-wasi` (whose `p2` compiles wasmtime's async support, which the sync calls never use), `sigstore-verify` pinned exactly at 0.17.0 with no TLS or TUF, `sha2` and `arc-swap`. It adds second copies of `jiff` 0.2 and the RustCrypto 0.10 line (`digest`, `const-oid`, `block-buffer`) beside scalo's own, through sigstore's X.509 stack. `wasm-test-support` adds `wat`, for WAT test guests, and is never in a shipping build. `wasm-oci` adds `oci-client`, which brings `oci-spec` and `chrono`, and reqwest's `query` and `stream` features.
+`wasm` pulls wasmtime and Cranelift, `wasmtime-wasi`, `sigstore-verify`, `sha2` and `arc-swap`. The `p2` feature of `wasmtime-wasi` compiles wasmtime's async support, which the sync calls never use. `sigstore-verify` is pinned exactly in `Cargo.toml`, with no TLS or TUF. `wasm` adds a second, older copy of the RustCrypto `digest`, `const-oid` and `block-buffer` crates beside scalo's own. They arrive through the older `sha2` that wasmtime and Cranelift use and through sigstore's X.509 crates. `wasm-test-support` adds `wat` for WAT test guests and is never in a shipping build. `wasm-oci` adds `oci-client` (which brings `oci-spec` and `chrono`) and reqwest's `query` and `stream` features.

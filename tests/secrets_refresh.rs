@@ -397,7 +397,7 @@ mod openbao {
     }
 }
 
-/// The YAML under "Config shape" in `docs/api/secrets.md` parses into
+/// The YAML under "Config" in `docs/api/secrets.md` parses into
 /// `SecretsConfig` and means what the doc says it means.
 #[cfg(all(feature = "config", feature = "secrets-vault", feature = "secrets-aws"))]
 mod documented_config {
@@ -436,7 +436,7 @@ mod documented_config {
 
     #[test]
     fn the_documented_config_example_parses_as_described() {
-        let Some(yaml) = documented_yaml("## Config shape") else {
+        let Some(yaml) = documented_yaml("\n## Config\n") else {
             return;
         };
         let secrets = scalo::yaml::from_str::<Root>(

@@ -4,7 +4,7 @@ An app that carried its own `geoip_download` moves to scalo's by the mapping bel
 
 | App-side | scalo |
 | --- | --- |
-| `GeoIpConfig.enabled` | same field, now honoured, defaults to `true` |
+| `GeoIpConfig.enabled` | same field, honoured, defaults to `true` |
 | `GeoIpConfig.cache_capacity` | stays in the app |
 | `city_db_path`, `asn_db_path` | `Option<PathBuf>`, was `Option<String>` (same YAML) |
 | `auto_download.data_dir` | `PathBuf`, was `String` (same YAML) |
@@ -15,7 +15,7 @@ An app that carried its own `geoip_download` moves to scalo's by the mapping bel
 | `GeoIpDownloadError::NoDatabases(String)` | `NoDatabases { provider, kind }` |
 | tar member missing, as `Io(NotFound)` | `ArchiveMemberMissing { member }` |
 
-`enabled` is now honoured by `ensure_databases`. `cache_capacity` stays in the app because it is a lookup-cache size, not a provisioning input. Set `data_dir` explicitly if the old default matters. In `Http(HttpError)`, `HttpError` is `scalo::http_client::HttpError`. The credential fields' `.as_deref()` becomes `.map(SensitiveString::expose)`.
+`enabled` is honoured by `ensure_databases`. `cache_capacity` stays in the app because it is a lookup-cache size, not a provisioning input. Set `data_dir` explicitly if the old default matters. In `Http(HttpError)`, `HttpError` is `scalo::http_client::HttpError`. The credential fields' `.as_deref()` becomes `.map(SensitiveString::expose)`.
 
 An app keeping its own `enabled` and `cache_capacity` nests the scalo type:
 
@@ -29,4 +29,4 @@ pub struct GeoIpConfig {
 }
 ```
 
-The YAML is unchanged, and call sites become `ensure_databases(&config.geoip.databases)`.
+The YAML is unchanged. Call sites become `ensure_databases(&config.geoip.databases)`.

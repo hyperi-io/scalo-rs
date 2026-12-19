@@ -8,19 +8,19 @@ How `SecretsManager` caches a value, refreshes it, reports a rotation and answer
 
 `get()` serves a cached value until `ttl_secs` passes, then goes back to the backend. If the backend fails, `get()` serves the expired value for up to `stale_grace_secs` more before returning the error, unless the failure is authoritative, which drops the cached value. The disk tier is written only with an `encryption_key`, or with `allow_plaintext_disk_cache` outside production. Without either the cache is memory-only.
 
-`SecretsManager` reads and writes the disk tier on tokio's blocking pool with no cache lock held, so a slow cache volume stalls only the lookup waiting on it. An entry is keyed on the source's name and a digest of what it reads: the file's absolute path, or the OpenBao address, namespace, path and key, or the AWS region, endpoint, secret id and key. Two apps sharing a cache directory with a same-named source that points elsewhere never read each other's entry.
+`SecretsManager` reads and writes the disk tier on tokio's blocking pool with no cache lock held. A slow cache volume stalls only the lookup waiting on it. An entry is keyed on the source's name and a digest of what it reads. That is the file's absolute path, the OpenBao address, namespace, path and key, or the AWS region, endpoint, secret id and key. Two apps sharing a cache directory with a same-named source that points elsewhere never read each other's entry.
 
-`SecretsError::is_authoritative()` is true for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused, so no cached copy is served. For OpenBao that means a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token, served stale. For AWS it means `ResourceNotFoundException`, `AccessDeniedException`, or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../tests/fixtures/secrets_stale_parity.json).
+`SecretsError::is_authoritative()` is true for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused. No cached copy is served. For OpenBao that means a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token, served stale. For AWS it means `ResourceNotFoundException`, `AccessDeniedException` or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../tests/fixtures/secrets_stale_parity.json).
 
 ---
 
 ## Refreshing
 
-`refresh_all()` re-fetches every source in `secrets.sources` from its backend, fresh entries included, and replaces the cached values, so the next `get()` returns them. A source that fails is named in the returned `SecretsError::RefreshFailed` and keeps its cached value, unless the failure is authoritative, which drops it. The other sources still refresh. Unlike `get()`, `refresh_all()` never answers a failed source from the stale cache.
+`refresh_all()` re-fetches every source in `secrets.sources` from its backend, fresh entries included. It replaces the cached values. The next `get()` returns them. A source that fails is named in the returned `SecretsError::RefreshFailed` and keeps its cached value, unless the failure is authoritative, which drops it. The other sources still refresh. Unlike `get()`, `refresh_all()` never answers a failed source from the stale cache.
 
-Paths read with `get_file()` are not refreshed. Fetches of one source run one at a time across `get()` and `refresh_all()`, so the cache ends on the value read last, and a `get()` that waited returns what the fetch before it cached. `clear_cache()` drops the cache without re-fetching.
+Paths read with `get_file()` aren't refreshed. Fetches of one source run one at a time across `get()` and `refresh_all()`. The cache ends on the value read last. A `get()` that waited returns what the fetch before it cached. `clear_cache()` drops the cache without re-fetching.
 
-`spawn_refresh(shutdown)` runs `refresh_all()` in the background until the `CancellationToken` fires. Each wait is `refresh_interval_secs` plus up to `refresh_jitter_secs`, drawn afresh every time so replicas do not refresh in step, and the first refresh comes after one wait. A failed source is logged and the next refresh runs on schedule. It starts nothing and returns `None` when the interval is `0`, caching is off, or `sources` is empty. `mgr` is an `Arc<SecretsManager>`, and the handle it returns ends once the token fires.
+`spawn_refresh(shutdown)` runs `refresh_all()` in the background until the `CancellationToken` fires. Each wait is `refresh_interval_secs` and up to `refresh_jitter_secs` more, drawn afresh every time so replicas don't refresh in step. The first refresh comes after one wait. A failed source is logged and the next refresh runs on schedule. It starts nothing and returns `None` when the interval is `0`, caching is off, or `sources` is empty. `mgr` is an `Arc<SecretsManager>`. The handle it returns ends once the token fires.
 
 ```rust
 let stats = mgr.cache_stats();    // memory and disk entries, hits, misses, stale hits
@@ -39,15 +39,15 @@ let refresher = mgr.spawn_refresh(shutdown.clone()); // ... and keep doing it on
 - a backend failure is returned to the caller, never answered from a stale value
 - `get()` and `refresh_all()` send no rotation events, because there is no previous version to compare against
 
-The TTL, grace period, directory, encryption and file-mode settings have no effect while it is off.
+The TTL, grace period, directory, encryption and file-mode settings have no effect when it is off.
 
 ---
 
 ## Rotation events
 
-A `RotationEvent` is sent whenever a fetch from the backend returns a version that differs from the one the cache last held for that source, expired or not. `refresh_all()` fetches every source, and `get()` fetches on a cache miss or an expired entry, so both report a rotation, once. A fresh cache hit never reaches the backend and reports nothing. The event has both versions.
+A `RotationEvent` is sent whenever a fetch from the backend returns a version that differs from the one the cache last held for that source, expired or not. `refresh_all()` fetches every source. `get()` fetches on a cache miss or an expired entry. Both report a rotation, once. A fresh cache hit never reaches the backend and reports nothing. The event has both versions.
 
-Only backends that report a version can rotate: OpenBao (the KV v2 version number) and AWS Secrets Manager (the version id). A file source reports none, and with caching off there is no previous version, so neither produces an event.
+Only backends that report a version can rotate: OpenBao (the KV v2 version number) and AWS Secrets Manager (the version id). A file source reports none. With caching off there is no previous version. Neither produces an event.
 
 ```rust
 use tokio::sync::broadcast::error::RecvError;
@@ -72,7 +72,7 @@ Use this for client builders that hold a credential (Kafka client, database pool
 
 ## Health checks
 
-`health_check()` calls into each enabled backend and returns a map of backend name to up/down status. A `HealthRegistry` check is synchronous and must be cheap, so poll the backends from a task and let the check read the last answer. `/readyz` then reflects backend availability:
+`health_check()` calls into each enabled backend and returns a map of backend name to up/down status. A `HealthRegistry` check is synchronous and must be cheap. Poll the backends from a task and let the check read the last answer. `/readyz` then reflects backend availability:
 
 ```rust
 use std::sync::Arc;

@@ -7,7 +7,7 @@ observability port.
 Read this first, because the distinction has bitten people. There are TWO
 servers and they are not interchangeable:
 
-| - | Metrics server | `HttpServer` |
+| | Metrics server | `HttpServer` |
 | --- | --- | --- |
 | Started by | `ServiceRuntime` automatically (`metrics` feature) | the app, explicitly |
 | Default bind | `--metrics-addr`, `0.0.0.0:9090` | `0.0.0.0:8080` |
@@ -36,7 +36,7 @@ What `build_router` mounts:
 | `/health/detailed` | `health` + `serde_json` | per-check JSON breakdown |
 | `/config` | opt-in via `enable_config_endpoint` | JSON of every config section, secrets redacted |
 
-`/livez` runs no dependency checks, so a dependency being down never restarts the app. `/readyz` is ready when `ready_flag` is true and every registered check passes. `/config` dumps every registered config section as JSON, with secrets redacted.
+`/livez` runs no dependency checks. A dependency being down never restarts the app. `/readyz` is ready when `ready_flag` is true and every registered check passes. `/config` dumps every registered config section as JSON, with secrets redacted.
 
 NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
@@ -85,7 +85,7 @@ flag.store(true, Ordering::Release);
 
 ### Graceful shutdown
 
-`serve_with_shutdown` takes any `Future<Output = ()>`, and the typical wiring is `shutdown_token.cancelled()`. axum drains in-flight requests, then the future returns.
+`serve_with_shutdown` takes any `Future<Output = ()>`. The typical wiring is `shutdown_token.cancelled()`. axum drains in-flight requests, then the future returns.
 
 For test wiring or programmatic shutdown, `serve_with_handle` returns a `ShutdownHandle` you can call `.shutdown()` on plus a `ServerFuture` you await for the drain.
 
@@ -115,6 +115,8 @@ HttpServer::new(config.http_server).with_tls(tls).serve(app).await?;
 
 ---
 
+<a name="config-shape"></a>
+
 ## Config
 
 ```yaml
@@ -138,7 +140,7 @@ A connection over `max_open_connections` is closed at accept and counted in `htt
 
 ## API surface
 
-Each row is one method on `HttpServer` and what it does.
+The three `serve` methods differ in what stops the server: a signal, a future or a handle.
 
 | Item | Purpose |
 | --- | --- |
@@ -167,11 +169,3 @@ Each row is one method on `HttpServer` and what it does.
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- automatic wiring
 - [../pipeline/scaling.md](../pipeline/scaling.md) -- `/scaling/pressure` endpoint
 - Source: [../../src/http_server/](../../src/http_server/)
-
----
-
-## Moved sections
-
-These sections were renamed or moved, and each keeps its old anchor.
-
-<a name="config-shape"></a>The config section is now [Config](#config).

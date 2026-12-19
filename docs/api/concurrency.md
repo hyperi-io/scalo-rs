@@ -14,7 +14,7 @@ reaching for `tokio::spawn` + a custom channel.
 
 ## Decision matrix
 
-The table maps a kind of workload to the tool that fits it.
+Three rows name a primitive from this page. The rest name a standard tool.
 
 | Workload | Use |
 | --- | --- |
@@ -210,7 +210,7 @@ join.join().await?;
 
 ## API surface
 
-Each row is one function or trait on the three primitives and what it does.
+The rows run through `BackgroundSink`, then `PeriodicWorker`, then `ActorHandle`.
 
 <details>
 <summary>Methods and traits</summary>
@@ -220,7 +220,7 @@ Each row is one function or trait on the three primitives and what it does.
 | `BackgroundSink::spawn(drain, config, shutdown)` | Spawn the actor task, returning the sink and its handle |
 | `.try_push(msg)` | Hot-path push, returns immediately |
 | `.push_blocking(msg)` | Await capacity |
-| `.flush()` | Wait until every queued message is written |
+| `.flush()` | Wait for messages queued before it and report drain errors |
 | `SinkDrain::byte_size(&item)` | Bytes an item counts against `max_bytes` |
 | `.dropped() -> u64` | Count of dropped messages (overflow) |
 | `.pending() -> usize` | Current queue depth |
@@ -237,9 +237,9 @@ Each row is one function or trait on the three primitives and what it does.
 
 </details>
 
-`.flush()` waits until every message queued before the call is written, then runs `flush_durable`. It returns `Err(SinkError::Drain)` with the first failure since the previous flush: a size, tick, shutdown or barrier batch write, or `flush_durable`. A failure is reported once, and the next flush starts clean.
+`.flush()` waits until the actor has processed every message queued before the call, then runs `flush_durable`. It returns `Err(SinkError::Drain)` with the first failure since the previous flush: a size, tick, shutdown or barrier batch write, or `flush_durable`. That failure is reported once. The next flush starts clean.
 
-`SinkDrain::byte_size` defaults to 0, so `max_bytes` never splits a batch. `PeriodicWorker::spawn` returns a `PeriodicWorker`.
+`SinkDrain::byte_size` defaults to 0. `max_bytes` then never splits a batch. `PeriodicWorker::spawn` returns a `PeriodicWorker`.
 
 ---
 

@@ -166,7 +166,7 @@ Other subsystems:
 - [api/wasm.md](api/wasm.md): WebAssembly component plugins under limits, loaded only when a trusted signer signed them.
 - [api/secrets.md](api/secrets.md): OpenBao/Vault, AWS Secrets Manager.
 - [api/secrets-runtime.md](api/secrets-runtime.md): secret caching, refresh, rotation events and health checks.
-- [api/secrets-backends.md](api/secrets-backends.md): OpenBao options and auth methods.
+- [api/secrets-backends.md](api/secrets-backends.md): OpenBao and AWS options, auth methods, TLS and environment.
 - [api/http-server.md](api/http-server.md): axum server, probe wiring, route extensions.
 - [api/tls.md](api/tls.md): the one client and server TLS section, certificate reload from file or secret, handshake helper.
 - [tls-profiles.md](tls-profiles.md): the `cnsa2`, `cnsa2-strict` and `public-web` profiles, FIPS and failure messages.

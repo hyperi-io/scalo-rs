@@ -3,8 +3,8 @@
 `SecretsManager` is the runtime-side reader for secrets the app needs at
 runtime -- passwords, API tokens, TLS keys. Backends include a file
 provider that's always available, OpenBao/Vault, and AWS Secrets
-Manager. The manager caches values with a TTL and broadcasts rotation
-events when a refresh finds that a source's version has changed.
+Manager. The manager caches values with a TTL and broadcasts a rotation
+event when a fetch from the backend finds that a source's version has changed.
 
 Where `SensitiveString` (`scalo::SensitiveString`) covers values that arrive
 through the config cascade, `SecretsManager` covers values that need
@@ -15,7 +15,7 @@ of deploys.
 
 ## Backends
 
-The table lists each backend, the feature that enables it and when to use it.
+The `secrets` feature alone gives the file backend. OpenBao and AWS Secrets Manager each have a feature of their own.
 
 | Backend | Feature | Backed by | Use when |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ The table lists each backend, the feature that enables it and when to use it.
 | AWS Secrets Manager | `secrets-aws` | `aws-sdk-secretsmanager` | AWS-native deployments |
 | `secrets-all` | - | Vault + AWS | When you need both |
 
-The backing crates are [`vaultrs`](https://crates.io/crates/vaultrs) and [`aws-sdk-secretsmanager`](https://crates.io/crates/aws-sdk-secretsmanager). The file backend is always wired when the `secrets` feature is on. Backend-specific providers are opt-in.
+The backing crates are [`vaultrs`](https://crates.io/crates/vaultrs) and [`aws-sdk-secretsmanager`](https://crates.io/crates/aws-sdk-secretsmanager).
 
 ---
 
@@ -61,7 +61,7 @@ syntax instead of each hand-rolling its own env/vault lookup:
 | `env:VAR` | the environment variable `VAR` (hard error if unset) |
 | anything else | the literal string |
 
-In a `vault:<mount>/<path>:<key>` spec the first segment is the KV mount, and the KV v2 `data` segment is optional. `vault:<name>:<key>` suits a path with no mount segment. A `file:` spec is read fresh every time so a rotated mount is seen, and a zero-byte file is refused. An `aws:` spec can name one key out of a JSON secret. An ARN is refused because it has colons of its own, so use the secret name or an `aws` source in `secrets.sources`. An empty key (`aws:name:`) is refused too.
+In a `vault:<mount>/<path>:<key>` spec the first segment is the KV mount. The KV v2 `data` segment is optional. `vault:<name>:<key>` suits a path with no mount segment. A `file:` spec is read fresh every time so a rotated mount is seen. A zero-byte file is refused. An `aws:` spec can name one key out of a JSON secret. An ARN is refused because it has colons of its own. Use the secret name or an `aws` source in `secrets.sources`. An empty key (`aws:name:`) is refused too.
 
 Every `aws:` lookup in a process shares one AWS client for each region and endpoint pair, so the SDK config loads once rather than once per spec. Every `vault:` lookup against one OpenBao connection shares one logged-in client. A rotated `~/.vault-token` is read by the next lookup and gets a client of its own, and an AppRole or Kubernetes token that expires is replaced by a fresh login. Neither caches the value it reads.
 
@@ -77,6 +77,8 @@ let password = resolve(spec).await?;
 `resolve` passes any spec it can't read through as a literal, so `Vault:kv/db:pw` reaches a driver as a password. Call `check_spec(spec)` at config load to catch that first: it rejects a malformed spec, a provider this build lacks, and a prefix wrong only in case or leading space, without reading any provider. Its messages never quote more than the prefix. `is_reference(spec)` says whether a spec names a provider rather than carrying the value.
 
 ---
+
+<a name="config-shape"></a>
 
 ## Config
 
@@ -122,13 +124,13 @@ Each entry under `sources` is a name `get()` takes, routed to one backend:
 
 For `openbao`, `path` is `<mount>/<path>` with the KV v2 `data` segment optional. For `aws`, the optional `key` picks one key out of a JSON secret. A source whose backend's feature is off fails with `SecretsError::ProviderNotConfigured`.
 
-The `cache` block takes these fields.
+`encryption_key` is the only `cache` field that defaults to unset.
 
 | Field | Default | Effect |
 | --- | --- | --- |
 | `enabled` | `true` | `false` turns the cache off |
 | `ttl_secs` | `3600` | Seconds a value is served without a backend call |
-| `stale_grace_secs` | `86400` | Seconds past the TTL a value is served if the backend fails |
+| `stale_grace_secs` | `86400` | Seconds past the TTL `get()` serves on a backend failure |
 | `directory` | `<platform cache dir>/scalo/secrets` | Disk tier directory, created when the manager is built |
 | `encryption_key` | unset | Encrypts the disk tier with AES-256-GCM |
 | `allow_plaintext_disk_cache` | `false` | Writes the disk tier unencrypted without a key |
@@ -137,29 +139,21 @@ The `cache` block takes these fields.
 | `refresh_interval_secs` | `1800` | Seconds between `spawn_refresh()` runs, `0` is off |
 | `refresh_jitter_secs` | `300` | Up to this many seconds added to each of those waits |
 
-The platform cache directory is `~/.cache` on Linux. With no `encryption_key` the disk tier is skipped and the cache is memory-only, and `allow_plaintext_disk_cache` writes it unencrypted instead, which a production profile rejects. [Turning caching off](secrets-runtime.md#turning-caching-off) covers `enabled: false`.
+The platform cache directory is `~/.cache` on Linux. With no `encryption_key` the disk tier is skipped and the cache is memory-only. `allow_plaintext_disk_cache` writes it unencrypted instead, which production rejects. [Turning caching off](secrets-runtime.md#turning-caching-off) covers `enabled: false`.
 
-The `openbao` block's options and its `auth.method` fields are in [secrets-backends.md](secrets-backends.md).
+The `openbao` block's options, its `auth.method` fields, the TLS rules for an `https://` address and the `aws` block are in [secrets-backends.md](secrets-backends.md).
 
-An `https://` address connects on the `tls` section's profile, `cnsa2` by default, like every other scalo client. An OpenBao on a P-256 or RSA chain needs an [exception](../tls-exceptions.md) naming its signature, and under one a redirect to another origin is refused. `ca_cert`, else `VAULT_CACERT` and `VAULT_CAPATH`, adds CA files to `tls.ca_paths`. `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` set the client certificate when `tls` names none. A `tls` section beside `skip_verify`, an `http://` address or a `server_name` fails the build.
+---
 
-```yaml
-openbao:
-  address: https://openbao.example.com:8200
-  tls:
-    exception:
-      name: k3s
-      reason: the cluster CA signs P-256
-      signatures: [ecdsa_secp256r1_sha256]
-```
+## Caching, rotation and health
 
-`aws` takes `region` and `endpoint_url`, both optional. An unset region is left to the AWS SDK's own resolution chain.
+<a name="caching"></a><a name="turning-caching-off"></a><a name="rotation-events"></a><a name="health-checks"></a>[secrets-runtime.md](secrets-runtime.md) covers caching, turning caching off, rotation events and health checks.
 
 ---
 
 ## API surface
 
-Each row is one item.
+`.get()`, `.get_file()`, `.refresh_all()`, `.health_check()`, `resolve()` and `resolve_optional()` are async. The rest are plain calls.
 
 <details>
 <summary>Methods, functions and types</summary>
@@ -188,10 +182,9 @@ Each row is one item.
 
 </details>
 
-- `SecretsConfig::from_cascade()` builds the config to pass to `SecretsManager::new`.
 - `.refresh_all()` reports a rotated version, as any `get()` that reaches the backend does.
 - `.spawn_refresh(shutdown)` runs `refresh_all()` every `refresh_interval_secs` plus jitter.
-- `SecretsManager` takes no custom backend, so `SecretProvider` has the built-in backends only.
+- Only the built-in backends implement `SecretProvider`. `SecretsManager` takes no custom one.
 - `resolve(spec)` takes a `vault:<mount>/<path>:<key>`, `bao:`, `openbao:`, `file:`, `aws:`, `env:` or literal credential spec.
 - `check_spec(spec)` checks a spec's format, prefix spelling and provider feature.
 
@@ -201,21 +194,10 @@ Each row is one item.
 
 ## Related
 
-- [secrets-backends.md](secrets-backends.md) -- OpenBao options and auth methods
+- [secrets-backends.md](secrets-backends.md) -- OpenBao and AWS options, auth methods, TLS and environment
 - [secrets-runtime.md](secrets-runtime.md) -- caching, rotation events and health checks
-
 - [../core-pillars/config.md](../core-pillars/config.md) -- `SensitiveString` for config-time secrets
 - [../core-pillars/health.md](../core-pillars/health.md) -- wiring backend health into `/readyz`
 - [../auto-wiring.md](../auto-wiring.md) -- singleton model
 - [../feature-flags.md](../feature-flags.md) -- `secrets`, `secrets-vault`, `secrets-aws`, `secrets-all`
 - Source: [../../src/secrets/](../../src/secrets/)
-
----
-
-## Moved sections
-
-These sections were renamed or moved, and each keeps its old anchor.
-
-<a name="config-shape"></a>The config section is now [Config](#config).
-
-<a name="caching"></a><a name="turning-caching-off"></a><a name="rotation-events"></a><a name="health-checks"></a>Caching, turning caching off, rotation events and health checks are now in [secrets-runtime.md](secrets-runtime.md).

@@ -58,7 +58,7 @@ if let Some(city) = paths.city {
 
 ## Providers
 
-Each provider differs in credentials, the databases it serves and the download format. `-` means none.
+`-` means none. `custom` downloads nothing. Its Auth and Format are `-`.
 
 | Provider (`provider:`) | Auth | City | ASN | Format |
 | --- | --- | --- | --- | --- |
@@ -77,6 +77,8 @@ checked. That is the escape hatch for an operator who mounts the
 databases themselves.
 
 ---
+
+<a name="config-shape"></a>
 
 ## Config
 
@@ -107,7 +109,7 @@ call unconditionally and let config decide.
 
 ## API surface
 
-Each row is one public item and what it does.
+`ensure_databases` is the entry point. The other rows are the types it takes and returns.
 
 | Item | Purpose |
 | --- | --- |
@@ -127,8 +129,7 @@ Each row is one public item and what it does.
 - `SensitiveString` for the credentials.
 - The config cascade for `from_cascade()`.
 
-The only additions are `flate2` and `tar`, the two archive formats the
-providers publish in.
+It adds `flate2` and `tar` for the two archive formats the providers publish in, `jiff` for the month in a DB-IP file name and reqwest's `query` feature.
 
 Bodies stream to a sibling temp file rather than into memory -- a city
 MMDB runs to hundreds of megabytes and a memory-capped pod cannot hold
@@ -138,6 +139,10 @@ same-directory rename, so a reader never sees a half-written database.
 
 ---
 
+## Migrating from a local copy
+
+The mapping from an app's own `geoip_download` module to scalo's is in [geoip-download-migrating.md](geoip-download-migrating.md).
+
 ---
 
 ## Related
@@ -146,13 +151,3 @@ same-directory rename, so a reader never sees a half-written database.
 - [secrets.md](secrets.md) -- where the credentials should come from
 - [../feature-flags.md](../feature-flags.md) -- `geoip-download`
 - Source: [../../src/geoip_download/](../../src/geoip_download/)
-
----
-
-## Moved sections
-
-These sections were renamed or moved, and each keeps its old anchor.
-
-<a name="config-shape"></a>The config section is now [Config](#config).
-
-<a name="migrating-from-a-local-copy"></a>The migration mapping is now in [geoip-download-migrating.md](geoip-download-migrating.md).
