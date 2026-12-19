@@ -87,6 +87,11 @@ pub struct SyslogListenConfig {
     /// Records queued for `recv`. A full queue stops TCP and TLS reads, and
     /// drops datagrams, counted. Default 10000.
     pub recv_buffer_size: usize,
+    /// Payload bytes the queue holds, a second bound beside
+    /// `recv_buffer_size`. Past it TCP and TLS reads stop and a datagram is
+    /// dropped, counted with `reason="bytes"`. An empty queue always takes one
+    /// message. 0 turns it off. Default 0.
+    pub max_queued_bytes: u64,
     /// How long `recv` waits for a first record, in ms. Default 100.
     pub recv_timeout_ms: u64,
     /// Inbound message filters, applied on `recv`.
@@ -112,6 +117,7 @@ impl Default for SyslogListenConfig {
             udp_recv_buffer_bytes: 8 * 1024 * 1024,
             udp_batch_size: 64,
             recv_buffer_size: 10_000,
+            max_queued_bytes: 0,
             recv_timeout_ms: 100,
             filters_in: Vec::new(),
         }

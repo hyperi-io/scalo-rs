@@ -14,9 +14,13 @@
 //! UDP takes one message per
 //! datagram (RFC 5426). Each record is a slice of the buffer it was read into.
 //!
-//! Records wait in a queue of `recv_buffer_size` for [`recv`](TransportReceiver::recv).
-//! A full queue stops TCP and TLS reads, so the sender's writes back up, and
-//! drops a datagram, counted in `transport_dropped_total{reason="queue_full"}`.
+//! Records wait in a queue of `recv_buffer_size` for [`recv`](TransportReceiver::recv),
+//! and of `max_queued_bytes` when that is set. A full queue stops TCP and TLS
+//! reads, so the sender's writes back up, and drops a datagram, counted in
+//! `transport_dropped_total{reason="queue_full"}`, or `reason="bytes"` past
+//! `max_queued_bytes`. A receiver built with a pressure governor
+//! (`with_pressure`, `governor` feature) stops TCP and TLS reads while the
+//! governor holds intake, and drops a datagram with `reason="gate"`.
 //! No syslog protocol here answers the sender, so `commit` does nothing.
 //!
 //! Each listener checks a sender before reading it: the IP filter, the
@@ -44,7 +48,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -55,6 +59,7 @@ use crate::transport::core::{Lifecycle, Meter};
 use crate::transport::delivery::DeliveryGuarantee;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
+use crate::transport::queue_bytes::QueueBytes;
 use crate::transport::traits::{CommitToken, RecvBatch, TransportBase, TransportReceiver};
 use crate::transport::types::{Message, PayloadFormat};
 use crate::transport::work_batch::WorkBatch;
@@ -76,13 +81,132 @@ impl std::fmt::Display for SyslogToken {
     }
 }
 
+/// How often a TCP or TLS reader held by the pressure governor asks it again.
+#[cfg(feature = "governor")]
+const GATE_POLL: Duration = Duration::from_millis(50);
+
+/// The payload bytes waiting in the queue, and what wakes a reader waiting
+/// for room in them.
+struct Budget {
+    queued: QueueBytes,
+    freed: Notify,
+    /// Readers waiting for room take turns, so a release wakes one task and
+    /// not every blocked connection.
+    turn: tokio::sync::Mutex<()>,
+    bounded: bool,
+}
+
+impl Budget {
+    fn new(limit: u64) -> Self {
+        Self {
+            queued: QueueBytes::new(limit),
+            freed: Notify::new(),
+            turn: tokio::sync::Mutex::new(()),
+            bounded: limit > 0,
+        }
+    }
+
+    /// Count the payloads `recv` took out, and wake the reader waiting on room.
+    fn release(&self, taken: &[Message<SyslogToken>]) {
+        if !self.bounded || taken.is_empty() {
+            return;
+        }
+        self.queued
+            .release(taken.iter().map(|m| m.payload.len() as u64).sum());
+        self.freed.notify_waiters();
+    }
+}
+
 /// The queue every listener puts its records on.
 struct Inbox {
     tx: mpsc::Sender<Message<SyslogToken>>,
     sequence: AtomicU64,
+    budget: Arc<Budget>,
+    /// Holds intake while it latches, when the receiver has a governor.
+    #[cfg(feature = "governor")]
+    pressure: Option<Arc<crate::governor::UnifiedPressure>>,
 }
 
 impl Inbox {
+    fn new(tx: mpsc::Sender<Message<SyslogToken>>, budget: Arc<Budget>) -> Self {
+        Self {
+            tx,
+            sequence: AtomicU64::new(0),
+            budget,
+            #[cfg(feature = "governor")]
+            pressure: None,
+        }
+    }
+
+    /// This inbox, held by `pressure` while it latches.
+    #[cfg(feature = "governor")]
+    fn gated(mut self, pressure: Option<Arc<crate::governor::UnifiedPressure>>) -> Self {
+        self.pressure = pressure;
+        self
+    }
+
+    /// Count `len` payload bytes in, waiting for `recv` to free room while the
+    /// byte budget is full. False once the queue is closed.
+    async fn admit(&self, len: u64) -> bool {
+        if self.budget.queued.admit(len) {
+            return true;
+        }
+        let _turn = tokio::select! {
+            turn = self.budget.turn.lock() => turn,
+            () = self.tx.closed() => return false,
+        };
+        loop {
+            let freed = self.budget.freed.notified();
+            if self.budget.queued.admit(len) {
+                return true;
+            }
+            tokio::select! {
+                () = freed => {}
+                () = self.tx.closed() => return false,
+            }
+        }
+    }
+
+    /// Queue `payload`, waiting for room in the queue and in the byte budget.
+    /// False once the queue is closed.
+    async fn send(&self, payload: Bytes, peer: SocketAddr, timestamp_ms: i64) -> bool {
+        let len = payload.len() as u64;
+        if !self.admit(len).await {
+            return false;
+        }
+        if self
+            .tx
+            .send(self.message(payload, peer, timestamp_ms))
+            .await
+            .is_err()
+        {
+            self.budget.queued.release(len);
+            return false;
+        }
+        true
+    }
+
+    /// Whether the pressure governor holds intake now.
+    #[cfg(feature = "governor")]
+    fn held(&self) -> bool {
+        self.pressure.as_ref().is_some_and(|p| p.should_hold())
+    }
+
+    /// Wait while the pressure governor holds intake. False when the queue
+    /// closes or `shutdown` fires first.
+    #[cfg(feature = "governor")]
+    async fn until_open(&self, shutdown: &CancellationToken) -> bool {
+        while self.held() {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return false,
+                () = self.tx.closed() => return false,
+                () = tokio::time::sleep(GATE_POLL) => {}
+            }
+        }
+        true
+    }
+
     fn message(&self, payload: Bytes, peer: SocketAddr, timestamp_ms: i64) -> Message<SyslogToken> {
         Message {
             key: None,
@@ -156,6 +280,7 @@ impl Listener {
 /// [`SyslogListenConfig`].
 pub struct SyslogReceiver {
     receiver: tokio::sync::Mutex<mpsc::Receiver<Message<SyslogToken>>>,
+    budget: Arc<Budget>,
     bound: Bound,
     recv_timeout: Duration,
     guarantee: DeliveryGuarantee,
@@ -184,6 +309,36 @@ impl SyslogReceiver {
     /// cannot be read or an inbound filter that does not compile, and
     /// `TransportError::Connection` for an address that cannot be bound.
     pub async fn new(config: &SyslogListenConfig) -> TransportResult<Self> {
+        Self::start(
+            config,
+            #[cfg(feature = "governor")]
+            None,
+        )
+        .await
+    }
+
+    /// Like [`new`](Self::new), with the listeners consulting `pressure`
+    /// (`governor` feature): while
+    /// [`UnifiedPressure::should_hold`](crate::governor::UnifiedPressure::should_hold)
+    /// holds, TCP and TLS stop reading and a datagram is dropped, counted in
+    /// `transport_dropped_total{reason="gate"}`. `None` is the same as
+    /// [`new`](Self::new).
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    #[cfg(feature = "governor")]
+    pub async fn with_pressure(
+        config: &SyslogListenConfig,
+        pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+    ) -> TransportResult<Self> {
+        Self::start(config, pressure).await
+    }
+
+    async fn start(
+        config: &SyslogListenConfig,
+        #[cfg(feature = "governor")] pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+    ) -> TransportResult<Self> {
         let addresses = config.addresses()?;
         let ip_filter = Arc::new(IpFilter::new(&config.ip_filter)?);
         let tls = match &config.tls {
@@ -221,10 +376,11 @@ impl SyslogReceiver {
         };
 
         let (tx, rx) = mpsc::channel(config.recv_buffer_size);
-        let inbox = Arc::new(Inbox {
-            tx,
-            sequence: AtomicU64::new(0),
-        });
+        let budget = Arc::new(Budget::new(config.max_queued_bytes));
+        let inbox = Inbox::new(tx, Arc::clone(&budget));
+        #[cfg(feature = "governor")]
+        let inbox = inbox.gated(pressure);
+        let inbox = Arc::new(inbox);
         let connection = Arc::new(Connection::new(config));
         let shutdown = CancellationToken::new();
         let mut listeners = Vec::new();
@@ -259,11 +415,13 @@ impl SyslogReceiver {
             carriage_returns = ?config.carriage_returns,
             max_message_bytes = config.max_message_bytes,
             max_connections = config.max_connections,
+            max_queued_bytes = config.max_queued_bytes,
             ip_filter = ?config.ip_filter.mode,
             "syslog receiver listening"
         );
         Ok(Self {
             receiver: tokio::sync::Mutex::new(rx),
+            budget,
             bound,
             recv_timeout: Duration::from_millis(config.recv_timeout_ms),
             guarantee,
@@ -393,6 +551,7 @@ impl TransportReceiver for SyslogReceiver {
             };
             messages.push(message);
         }
+        self.budget.release(&messages);
         let batch = self.filter_engine.partition_batch(
             messages,
             |m| m.payload.as_ref(),

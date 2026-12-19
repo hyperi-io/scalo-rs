@@ -27,7 +27,9 @@ A TCP or TLS connection carries octet-counted frames and LF lines mixed, read by
 
 Records wait in a queue of `recv_buffer_size` for `recv`. A full queue stops the TCP and TLS reads, so the sender's writes back up. A datagram the full queue cannot take is dropped and counted in `transport_dropped_total{reason="queue_full"}`. No protocol here answers the sender, so the guarantee is `written`, or `fire_and_forget` with a UDP listener, and `commit` does nothing. `close` stops the listeners and closes every connection, and `recv` hands over what is queued, then `Closed`.
 
-A connection closes after `idle_timeout_ms` with no frame, and when a frame begun has not ended `frame_timeout_ms` after its first byte, so a sender trickling an oversize frame loses its connection. The frame clock runs only while the socket is awaited, never while a full queue holds the reader. Both closes count in `transport_connections_closed_total` with `reason` `idle` or `frame_timeout`.
+`max_queued_bytes` bounds the queue in payload bytes as well: past it the TCP and TLS reads stop, and a datagram is dropped with `reason="bytes"`. A receiver built with a pressure governor, as `from_transport_config_with_governor` does, also stops the TCP and TLS reads while the governor holds intake, and drops each datagram with `reason="gate"`.
+
+A connection closes after `idle_timeout_ms` with no frame, and when a frame begun has not ended `frame_timeout_ms` after its first byte, so a sender trickling an oversize frame loses its connection. The frame clock runs only while the socket is awaited, never while a full queue or a held governor holds the reader. Both closes count in `transport_connections_closed_total` with `reason` `idle` or `frame_timeout`.
 
 With the `health` feature each listener registers `transport:syslog:tcp`, `transport:syslog:tls` or `transport:syslog:udp`, healthy while its task runs. A listener whose task ends, by a panic or an abort, reads unhealthy there and makes `transport:syslog` and `is_healthy()` false, so `/readyz` fails.
 
@@ -57,6 +59,7 @@ With the `health` feature each listener registers `transport:syslog:tcp`, `trans
 | `udp_recv_buffer_bytes` | 8388608 | `SO_RCVBUF` |
 | `udp_batch_size` | 64 | datagrams read per wake |
 | `recv_buffer_size` | 10000 | records queued for `recv` |
+| `max_queued_bytes` | 0 | payload bytes queued for `recv`, 0 is off |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 | `filters_in` | - | inbound filters on each record |
 
@@ -68,6 +71,7 @@ The keys that need more than a cell:
 - `max_frame_bytes` is the largest octet count trusted. A larger count is read as an LF line. It is at least `max_message_bytes`.
 - `carriage_returns: keep` leaves the `\r`s before an LF line's `\n` in the record, and a line of one `\r` is a record.
 - `tcp_keepalive_secs` sends keepalive probes after this long quiet, then every this long.
+- `max_queued_bytes` is the payload bytes the queue holds beside `recv_buffer_size`. An empty queue takes one message whatever its size, so a message over the bound still lands. 0 leaves only the record count.
 - `filters_in` are inbound filters on each record ([filter-engine.md](filter-engine.md)).
 
 The timeouts and limits:

@@ -308,10 +308,7 @@ async fn run(
 ) -> (Vec<String>, Option<Closed>) {
     let (mut client, server) = tokio::io::duplex(1024);
     let (tx, mut rx) = mpsc::channel(1);
-    let inbox = Inbox {
-        tx,
-        sequence: AtomicU64::new(0),
-    };
+    let inbox = Inbox::new(tx, Arc::new(Budget::new(0)));
     let peer: SocketAddr = PEER.parse().unwrap();
     inbox
         .tx
@@ -536,6 +533,228 @@ async fn tcp_and_udp_records_arrive_as_sent() {
     assert_eq!(queued.records.len(), 1, "queued before close, handed over");
     std::assert_matches!(receiver.recv(10).await, Err(TransportError::Closed));
     assert!(!receiver.is_healthy());
+}
+
+/// Which listener a row of the byte bound and gate table sends to.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+#[derive(Clone, Copy)]
+enum Via {
+    Tcp,
+    Udp,
+}
+
+/// A client of one listener, sending the table's messages in order.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+enum Sender {
+    Tcp(TcpStream),
+    Udp(UdpSocket, SocketAddr),
+}
+
+#[cfg(all(feature = "governor", feature = "metrics"))]
+impl Sender {
+    async fn connect(receiver: &SyslogReceiver, via: Via) -> Self {
+        match via {
+            Via::Tcp => Self::Tcp(
+                TcpStream::connect(receiver.tcp_addr().unwrap())
+                    .await
+                    .unwrap(),
+            ),
+            Via::Udp => Self::Udp(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                receiver.udp_addr().unwrap(),
+            ),
+        }
+    }
+
+    /// Send messages `first` to `first + count`, a line or a datagram each.
+    async fn send(&mut self, first: usize, count: usize) {
+        for n in first..first + count {
+            let line = message_of_60(n);
+            match self {
+                Self::Tcp(stream) => stream
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .unwrap(),
+                Self::Udp(socket, to) => {
+                    socket.send_to(line.as_bytes(), *to).await.unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// Messages the byte bound and governor gate table sends before it reads.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+const SENT: usize = 3;
+
+/// One row of the byte bound and governor gate table.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+struct Bounded {
+    name: &'static str,
+    via: Via,
+    max_queued_bytes: u64,
+    /// Built with a pressure governor whose latch starts held.
+    held: bool,
+    /// How many of the `SENT` messages are queued when `recv` first runs.
+    queued: usize,
+    /// The `transport_dropped_total` counts for `bytes`, `gate` and `queue_full`.
+    dropped: [u64; 3],
+    /// What the first `recv` returns, and what arrives after the latch is
+    /// released and one more message is sent.
+    first: &'static [usize],
+    then: &'static [usize],
+}
+
+/// A message of 60 payload bytes, the `n`th.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+fn message_of_60(n: usize) -> String {
+    format!("<14>m{n}{}", "x".repeat(54))
+}
+
+/// The `transport_dropped_total` count with `reason` in a Prometheus render.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+fn dropped_for(rendered: &str, reason: &str) -> u64 {
+    let reason = format!(r#"reason="{reason}""#);
+    rendered
+        .lines()
+        .filter(|l| l.starts_with("transport_dropped_total{") && l.contains(&reason))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// The queue's byte bound stops a TCP read and drops a UDP datagram, counted
+/// `bytes`. A held governor does the same, counted `gate` for UDP, and both
+/// let go when the queue frees or the latch releases. With no bound and no
+/// hold, the count of records is the only limit.
+#[cfg(all(feature = "governor", feature = "metrics"))]
+#[tokio::test]
+async fn the_byte_bound_and_the_governor_gate_stop_reads_and_drop_datagrams() {
+    use crate::governor::{AckHeldSource, Hysteresis, PressureSource, UnifiedPressure};
+
+    // The defaults are a queue with no byte bound and a governor not holding.
+    let base = |name, via| Bounded {
+        name,
+        via,
+        max_queued_bytes: 0,
+        held: false,
+        queued: SENT,
+        dropped: [0; 3],
+        first: &[0, 1, 2],
+        then: &[3],
+    };
+    let cases = [
+        Bounded {
+            max_queued_bytes: 100,
+            queued: 1,
+            first: &[0],
+            then: &[1, 2, 3],
+            ..base("tcp: bytes stop the read", Via::Tcp)
+        },
+        Bounded {
+            max_queued_bytes: 100,
+            queued: 1,
+            dropped: [2, 0, 0],
+            first: &[0],
+            ..base("udp: bytes drop a datagram", Via::Udp)
+        },
+        Bounded {
+            held: true,
+            queued: 0,
+            first: &[],
+            then: &[0, 1, 2, 3],
+            ..base("tcp: the gate stops the read", Via::Tcp)
+        },
+        Bounded {
+            held: true,
+            queued: 0,
+            dropped: [0, 3, 0],
+            first: &[],
+            ..base("udp: the gate drops a datagram", Via::Udp)
+        },
+        base("tcp: no bound, no hold", Via::Tcp),
+        base("udp: no bound, no hold", Via::Udp),
+    ];
+    let payloads = |indexes: &[usize]| -> Vec<Bytes> {
+        indexes
+            .iter()
+            .map(|&n| Bytes::from(message_of_60(n)))
+            .collect()
+    };
+    let mut failed = Vec::new();
+    for case in cases {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let render = recorder.handle();
+        // A current-thread runtime runs the listeners on this thread, which sees the recorder.
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let local = Some("127.0.0.1:0".to_string());
+        let config = SyslogListenConfig {
+            tcp_address: local.clone().filter(|_| matches!(case.via, Via::Tcp)),
+            udp_address: local.filter(|_| matches!(case.via, Via::Udp)),
+            max_queued_bytes: case.max_queued_bytes,
+            recv_timeout_ms: 150,
+            ..keep_cr()
+        };
+        let latch = Arc::new(AtomicU64::new(if case.held { 100 } else { 0 }));
+        let source = AckHeldSource::new(Arc::clone(&latch), 100);
+        let pressure = Arc::new(UnifiedPressure::new(
+            vec![Arc::new(source) as Arc<dyn PressureSource>],
+            Hysteresis::new(0.8, 0.5).unwrap(),
+        ));
+        let governed = case.held || case.max_queued_bytes == 0;
+        let receiver = if governed {
+            SyslogReceiver::with_pressure(&config, Some(pressure)).await
+        } else {
+            SyslogReceiver::new(&config).await
+        }
+        .unwrap();
+        let mut sender = Sender::connect(&receiver, case.via).await;
+        sender.send(0, SENT).await;
+
+        let counts = || {
+            let rendered = render.render();
+            ["bytes", "gate", "queue_full"].map(|reason| dropped_for(&rendered, reason))
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until
+            && (receiver.receiver.lock().await.len() != case.queued || counts() != case.dropped)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let first: Vec<Bytes> = receiver
+            .recv(10)
+            .await
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|r| r.payload)
+            .collect();
+        latch.store(0, Ordering::Relaxed);
+        sender.send(SENT, 1).await;
+        let then: Vec<Bytes> = take(&receiver, case.then.len())
+            .await
+            .into_iter()
+            .map(|(payload, _)| payload)
+            .collect();
+        let left = receiver.recv(10).await.unwrap().records.len();
+        let dropped = counts();
+        if first != payloads(case.first)
+            || then != payloads(case.then)
+            || left != 0
+            || dropped != case.dropped
+        {
+            failed.push(format!(
+                "{}: first {} of {:?}, then {} of {:?}, {left} left, dropped {dropped:?} of {:?}",
+                case.name,
+                first.len(),
+                case.first,
+                then.len(),
+                case.then,
+                case.dropped
+            ));
+        }
+        receiver.close().await.unwrap();
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n"));
 }
 
 /// A listener whose task ends reads not ready: the receiver's `transport:syslog`
@@ -936,7 +1155,7 @@ fn every_listen_key_reaches_the_config_through_the_cascade() {
          max_message_bytes: 1000\n      max_frame_bytes: 2000\n      carriage_returns: keep\n      \
          tcp_keepalive_secs: 3\n      idle_timeout_ms: 4\n      frame_timeout_ms: 5\n      \
          udp_recv_buffer_bytes: 6\n      udp_batch_size: 7\n      recv_buffer_size: 8\n      \
-         recv_timeout_ms: 9\n      first_byte_timeout_ms: 10\n      max_connections: 11\n      \
+         max_queued_bytes: 12\n      recv_timeout_ms: 9\n      first_byte_timeout_ms: 10\n      max_connections: 11\n      \
          ip_filter:\n        mode: denylist\n        cidrs: [\"10.0.0.0/8\"]\n      \
          filters_in:\n        - expression: 'level == \"debug\"'\n          action: drop\n",
     )
@@ -993,6 +1212,7 @@ fn every_listen_key_reaches_the_config_through_the_cascade() {
         udp_recv_buffer_bytes: 6,
         udp_batch_size: 70,
         recv_buffer_size: 8,
+        max_queued_bytes: 12,
         recv_timeout_ms: 9,
         first_byte_timeout_ms: 100,
         max_connections: 110,
