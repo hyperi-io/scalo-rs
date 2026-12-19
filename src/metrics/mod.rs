@@ -636,12 +636,17 @@ fn install_recorders(
     }
 }
 
+/// How long [`MetricsManager::stop_server`] waits for open connections.
+pub const SERVER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Metrics manager handling Prometheus and/or OTel exposition.
 pub struct MetricsManager {
     #[cfg(feature = "metrics")]
     handle: Option<PrometheusHandle>,
     config: MetricsConfig,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    /// The listener task, awaited on stop so the port is closed when `stop_server` returns.
+    server_task: Option<tokio::task::JoinHandle<()>>,
     process_metrics: Option<ProcessMetrics>,
     container_metrics: Option<ContainerMetrics>,
     readiness_fn: ReadinessSlot,
@@ -691,6 +696,7 @@ impl MetricsManager {
             registry,
             config,
             shutdown_tx: None,
+            server_task: None,
             process_metrics: None,
             container_metrics: None,
             readiness_fn: ReadinessSlot::default(),
@@ -765,6 +771,7 @@ impl MetricsManager {
             registry,
             config,
             shutdown_tx: None,
+            server_task: None,
             process_metrics,
             container_metrics,
             readiness_fn: ReadinessSlot::default(),
@@ -1079,7 +1086,7 @@ impl MetricsManager {
 
         let registry = self.registry();
 
-        tokio::spawn(async move {
+        self.server_task = Some(tokio::spawn(async move {
             run_server(
                 listener,
                 handle,
@@ -1090,7 +1097,7 @@ impl MetricsManager {
                 scaling_pressure,
             )
             .await;
-        });
+        }));
 
         Ok(())
     }
@@ -1146,9 +1153,9 @@ impl MetricsManager {
 
         let app = self.build_router(handle.clone(), extra_routes);
 
-        tokio::spawn(async move {
+        self.server_task = Some(tokio::spawn(async move {
             run_axum_server(listener, app, handle, shutdown_rx).await;
-        });
+        }));
 
         Ok(())
     }
@@ -1232,12 +1239,23 @@ impl MetricsManager {
 
     /// Stop the metrics server, and the gauge refresh unless OTLP push runs.
     ///
+    /// Returns once the listener is closed, waiting up to
+    /// [`SERVER_STOP_WAIT`] for open connections to finish before aborting them.
+    ///
     /// # Errors
     ///
     /// Returns an error if the server is not running.
     pub async fn stop_server(&mut self) -> Result<(), MetricsError> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+            if let Some(mut task) = self.server_task.take()
+                && tokio::time::timeout(SERVER_STOP_WAIT, &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
             if !self.exporting() {
                 self.gauge_refresh = None;
             }
