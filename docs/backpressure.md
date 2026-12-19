@@ -21,6 +21,8 @@ fires once on the rising (false->true) edge, `resume()` once on the falling
 edge. While the latch stays held, repeated `evaluate()` calls return
 `Admit::Hold` without re-calling `pause()`.
 
+`ObservingActuator::new` and `inbound_gate` take a literal or an owned label. `wait_admit(poll)` awaits the gate from the task that owns the source. `UnifiedPressure::set_band` moves the band on a config reload and calls no actuator.
+
 The same gate and the same `Admit::{Yes, Hold}` decision drive every
 transport's intake. Only the actuator differs:
 

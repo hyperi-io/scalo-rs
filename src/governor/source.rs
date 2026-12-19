@@ -266,7 +266,8 @@ pub struct UnifiedPressure {
     /// Behind a lock so a source can join a latch already shared by the
     /// transports it gates.
     sources: parking_lot::RwLock<Vec<Arc<dyn PressureSource>>>,
-    hyst: Hysteresis,
+    /// Behind a lock so a reload can move the band under a latch the gates share.
+    hyst: parking_lot::RwLock<Hysteresis>,
     /// `0` while released. While held, the clock reading the hold armed at,
     /// plus one, so one compare-exchange ends exactly the hold that was read.
     hold: AtomicU64,
@@ -294,7 +295,7 @@ impl UnifiedPressure {
     pub fn new(sources: Vec<Arc<dyn PressureSource>>, hyst: Hysteresis) -> Self {
         Self {
             sources: parking_lot::RwLock::new(sources),
-            hyst,
+            hyst: parking_lot::RwLock::new(hyst),
             hold: AtomicU64::new(0),
             max_hold_nanos: nanos(Duration::from_secs(DEFAULT_MAX_HOLD_SECS)),
             expired_holds: AtomicU64::new(0),
@@ -348,6 +349,22 @@ impl UnifiedPressure {
     /// The bound in force, `Duration::ZERO` when there is none.
     pub(crate) fn max_hold(&self) -> Duration {
         Duration::from_nanos(self.max_hold_nanos)
+    }
+
+    /// Move the hysteresis band, as a config reload does.
+    ///
+    /// The new band counts from the next [`should_hold`](Self::should_hold), for
+    /// every gate on the latch. The latch itself is left as it is, so a hold ends
+    /// at the next evaluation only if the level is already at or under the new
+    /// `resume_below`. No actuator is called here: each gate pauses or resumes
+    /// its source in its own `evaluate`, which keeps one evaluator per gate.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Hysteresis::new`], and the band in force stays.
+    pub fn set_band(&self, band: Hysteresis) -> Result<(), String> {
+        *self.hyst.write() = Hysteresis::new(band.pause_above, band.resume_below)?;
+        Ok(())
     }
 
     /// Add a source after construction.
@@ -457,16 +474,17 @@ impl UnifiedPressure {
         let level = self.level();
         #[cfg(feature = "metrics")]
         self.publish_level(level);
+        let band = *self.hyst.read();
         let hold = self.hold.load(Ordering::Acquire);
         if hold == 0 {
-            if level >= self.hyst.pause_above {
+            if level >= band.pause_above {
                 let armed = self.clock.now_nanos().saturating_add(1);
                 self.hold.store(armed, Ordering::Release);
                 return true;
             }
             return false;
         }
-        if level <= self.hyst.resume_below {
+        if level <= band.resume_below {
             self.hold.store(0, Ordering::Release);
             return false;
         }
@@ -517,7 +535,7 @@ impl UnifiedPressure {
         if due {
             tracing::warn!(
                 pressure = level,
-                resume_below = self.hyst.resume_below,
+                resume_below = self.hyst.read().resume_below,
                 held_secs = held_for.as_secs_f64(),
                 signal,
                 "self-regulation: hold reached max_hold with pressure still above resume_below; \
@@ -1100,5 +1118,71 @@ mod tests {
             series("self_regulation_max_hold_releases_total{signal=\"memory\"} "),
             Some(1.0)
         );
+    }
+
+    /// A new band counts from the next evaluation, on a released latch and a held one.
+    #[test]
+    fn a_new_band_counts_from_the_next_evaluation() {
+        // (name, level that arms the latch first, level after, band, holds after)
+        let cases = [
+            (
+                "a higher pause_above stops arming",
+                None,
+                0.85,
+                (0.90, 0.65),
+                false,
+            ),
+            ("a lower pause_above arms", None, 0.70, (0.60, 0.40), true),
+            (
+                "a higher resume_below ends a hold",
+                Some(0.85),
+                0.70,
+                (0.95, 0.75),
+                false,
+            ),
+            (
+                "a lower resume_below keeps a hold",
+                Some(0.85),
+                0.70,
+                (0.90, 0.50),
+                true,
+            ),
+        ];
+        for (name, armed_at, level, (pause_above, resume_below), want) in cases {
+            let (latch, mem, _now) = timed_latch(armed_at.unwrap_or(0.10));
+            if armed_at.is_some() {
+                assert!(latch.should_hold(), "{name}: armed");
+            }
+            mem.set(level);
+            latch
+                .set_band(Hysteresis::new(pause_above, resume_below).unwrap())
+                .unwrap();
+            assert_eq!(latch.should_hold(), want, "{name}");
+        }
+    }
+
+    /// A band the constructor would refuse is refused here, and the old one stays.
+    #[test]
+    fn a_refused_band_leaves_the_band_in_force() {
+        let refusals = [
+            ("inverted", 0.50, 0.60),
+            ("equal", 0.70, 0.70),
+            ("not a number", f64::NAN, 0.50),
+            ("out of range", 1.50, 0.50),
+        ];
+        for (name, pause_above, resume_below) in refusals {
+            let (latch, mem, _now) = timed_latch(0.85);
+            assert!(latch.should_hold(), "{name}: armed");
+            mem.set(0.70);
+            let band = Hysteresis {
+                pause_above,
+                resume_below,
+            };
+            assert!(latch.set_band(band).is_err(), "{name}");
+            assert!(
+                latch.should_hold(),
+                "{name}: 0.70 is still inside 0.80/0.65"
+            );
+        }
     }
 }

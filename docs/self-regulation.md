@@ -107,7 +107,7 @@ The budget ignores how busy a stage is, for the reason in [kafka-path.md](kafka-
 
 ## Observe
 
-- `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the inbound gate holds. Its `source` label names the actuator, and the standard Kafka attachment always uses `kafka`, so two Kafka receivers share one series. HTTP, gRPC and syslog check `should_hold()` directly and register no gate, so these gauges and the health component cover gated pull sources.
+- `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the gate holds. Its `source` label names the actuator, and the Kafka attachment always uses `kafka`, so two Kafka receivers share one series unless given owned labels. HTTP, gRPC and syslog check `should_hold()` and register no gate, so the gauges and health component cover gated pull sources.
 - `self_regulation_inbound_pauses_total` (counter) counts pause edges, never each evaluation, with the same `source` label.
 - `self_regulation_byte_budget` (gauge) is the current AIMD byte budget, written at start and on every change.
 - `self_regulation_receive_saturation` (gauge, 0 to 1) is how full the latest governed receive came back: the larger of records over the record limit, and an EMA of bytes over the byte limit (`ema_alpha`, 0.3 by default). `ByteBudgetController::saturation()` returns the same value.
