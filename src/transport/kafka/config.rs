@@ -840,6 +840,20 @@ pub(crate) fn librdkafka_alias(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Merge raw librdkafka maps, lowest first, so the last layer to name a
+/// property wins.
+///
+/// A key a layer names drops its other librdkafka name from the layers below
+/// it, so the result holds both names only where one layer set both. Keys
+/// outside the alias table pass through.
+#[must_use]
+pub fn merge_librdkafka_layers(layers: &[BTreeMap<String, String>]) -> BTreeMap<String, String> {
+    let raw: Vec<RawLayer<'_>> = layers.iter().map(raw_layer).collect();
+    let mut map = BTreeMap::new();
+    overlay_raw_layers(&mut map, &raw);
+    map
+}
+
 /// Lay raw override layers over a resolved map, lowest first.
 ///
 /// A key a layer names drops its alias from the layers below it. A layer that
@@ -4073,6 +4087,111 @@ mod tests {
             assert_eq!(librdkafka_alias(property), Some(alias));
         }
         assert_eq!(librdkafka_alias("fetch.min.bytes"), None);
+    }
+
+    /// The public merge keeps the last layer's value, drops the alias a lower
+    /// layer set, and leaves what it has no rule for as it stands.
+    #[test]
+    fn merge_librdkafka_layers_applies_aliases_and_precedence() {
+        type Layer = &'static [(&'static str, &'static str)];
+        let cases: &[(&str, &[Layer], Layer)] = &[
+            ("no layers", &[], &[]),
+            ("one empty layer", &[&[]], &[]),
+            (
+                "an empty layer above changes nothing",
+                &[&[("a", "1")], &[]],
+                &[("a", "1")],
+            ),
+            (
+                "the last layer wins a key",
+                &[&[("a", "1")], &[("a", "2")]],
+                &[("a", "2")],
+            ),
+            (
+                "keys outside the table merge",
+                &[&[("a", "1")], &[("b", "2")]],
+                &[("a", "1"), ("b", "2")],
+            ),
+            (
+                "the property name replaces the alias below it",
+                &[&[("linger.ms", "5")], &[("queue.buffering.max.ms", "50")]],
+                &[("queue.buffering.max.ms", "50")],
+            ),
+            (
+                "the alias name replaces the property below it",
+                &[&[("queue.buffering.max.ms", "50")], &[("linger.ms", "5")]],
+                &[("linger.ms", "5")],
+            ),
+            (
+                "a layer naming both keeps both",
+                &[
+                    &[("linger.ms", "5")],
+                    &[("linger.ms", "7"), ("queue.buffering.max.ms", "9")],
+                ],
+                &[("linger.ms", "7"), ("queue.buffering.max.ms", "9")],
+            ),
+            (
+                "the alias replaces the lower property and keeps unrelated keys",
+                &[
+                    &[("acks", "all"), ("a", "1")],
+                    &[("request.required.acks", "1")],
+                ],
+                &[("a", "1"), ("request.required.acks", "1")],
+            ),
+            (
+                "a middle layer's alias survives an unrelated top layer",
+                &[
+                    &[("acks", "all")],
+                    &[("request.required.acks", "1")],
+                    &[("a", "1")],
+                ],
+                &[("a", "1"), ("request.required.acks", "1")],
+            ),
+            (
+                "the top of three layers wins across names",
+                &[
+                    &[("acks", "all")],
+                    &[("request.required.acks", "1")],
+                    &[("acks", "0")],
+                ],
+                &[("acks", "0")],
+            ),
+            (
+                "a blank value is a value",
+                &[&[("a", "1")], &[("a", "")]],
+                &[("a", "")],
+            ),
+        ];
+        for &(name, layers, expected) in cases {
+            let layers: Vec<BTreeMap<String, String>> = layers
+                .iter()
+                .map(|layer| {
+                    layer
+                        .iter()
+                        .map(|&(k, v)| (k.to_string(), v.to_string()))
+                        .collect()
+                })
+                .collect();
+            let expected: BTreeMap<String, String> = expected
+                .iter()
+                .map(|&(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            assert_eq!(merge_librdkafka_layers(&layers), expected, "{name}");
+        }
+
+        for &(alias, property) in LIBRDKAFKA_ALIASES {
+            for (low, high) in [(alias, property), (property, alias)] {
+                let layers = [
+                    BTreeMap::from([(low.to_string(), "low".to_string())]),
+                    BTreeMap::from([(high.to_string(), "high".to_string())]),
+                ];
+                assert_eq!(
+                    merge_librdkafka_layers(&layers),
+                    BTreeMap::from([(high.to_string(), "high".to_string())]),
+                    "{low} then {high}"
+                );
+            }
+        }
     }
 
     /// `librdkafka_overrides` is laid over the sizing raw map, so it wins a
