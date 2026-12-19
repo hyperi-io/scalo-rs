@@ -102,6 +102,8 @@ The three credentials are `SensitiveString`: redacted in `Debug`, in
 `Serialize`, and in the emitted JSON schema. Supply them through the
 secrets layer rather than as literals in a config file.
 
+`data_dir` defaults to `/var/lib/geoip`, which sits on a read-only root in most images. An app whose writable volume is elsewhere calls `AutoDownloadConfig::set_default_data_dir("/var/lib/app/geoip")` once at startup, before the config loads. That value is then what `AutoDownloadConfig::default()` returns and what a `geoip` section reads when it omits `data_dir`, so the app needs no overlay of its own. A `data_dir` key in the config still wins. A second call returns its directory in `Err` and changes nothing.
+
 `enabled: false` makes `ensure_databases` a no-op, so an app can wire the
 call unconditionally and let config decide.
 
@@ -116,7 +118,7 @@ call unconditionally and let config decide.
 | `ensure_databases(&GeoIpConfig) -> Result<DatabasePaths, GeoIpDownloadError>` | Resolve and, if needed, download |
 | `DatabasePaths { city, asn }` | `Option<PathBuf>` each |
 | `GeoIpConfig` / `GeoIpConfig::from_cascade()` | Provisioning config |
-| `AutoDownloadConfig` | Download and credential settings |
+| `AutoDownloadConfig` / `AutoDownloadConfig::set_default_data_dir(dir)` | Download and credential settings, and the app's default `data_dir` |
 | `GeoIpProvider` | Provider enum |
 | `GeoIpDownloadError` | Error type, absorbed by `ensure_databases` |
 

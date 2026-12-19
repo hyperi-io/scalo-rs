@@ -35,13 +35,18 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use crate::sensitive::SensitiveString;
 
-/// Default directory for downloaded MMDB files.
+/// Directory for downloaded MMDB files when neither the `data_dir` key nor
+/// [`AutoDownloadConfig::set_default_data_dir`] names one.
 const DEFAULT_DATA_DIR: &str = "/var/lib/geoip";
+
+/// The directory an app set as the default for every config that omits `data_dir`.
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Default staleness threshold, in days, before a re-download is attempted.
 const DEFAULT_MAX_AGE_DAYS: u32 = 30;
@@ -101,7 +106,9 @@ pub struct AutoDownloadConfig {
     /// the files that already exist on disk.
     pub enabled: bool,
 
-    /// Directory the downloaded MMDB files are written to.
+    /// Directory the downloaded MMDB files are written to. Defaults to
+    /// `/var/lib/geoip`, or to the directory
+    /// [`set_default_data_dir`](Self::set_default_data_dir) set.
     pub data_dir: PathBuf,
 
     /// MaxMind account id, required by
@@ -123,11 +130,31 @@ pub struct AutoDownloadConfig {
     pub max_database_bytes: u64,
 }
 
+impl AutoDownloadConfig {
+    /// Sets the `data_dir` that [`Default`] gives, and so what a config section
+    /// reads when it omits `data_dir`, for an image whose writable volume is
+    /// not `/var/lib/geoip`.
+    ///
+    /// Process-wide and set once, before the config loads. A `data_dir` key in
+    /// the config still wins.
+    ///
+    /// # Errors
+    ///
+    /// `dir` itself, when an earlier call already set a default. Nothing
+    /// changes.
+    pub fn set_default_data_dir(dir: impl Into<PathBuf>) -> Result<(), PathBuf> {
+        APP_DATA_DIR.set(dir.into())
+    }
+}
+
 impl Default for AutoDownloadConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
+            data_dir: APP_DATA_DIR
+                .get()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
             maxmind_account_id: None,
             maxmind_license_key: None,
             ipinfo_token: None,
