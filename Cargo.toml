@@ -121,7 +121,7 @@ metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep
 # `opentelemetry-http` and the rest after it carry an export to an `https://` collector on
 # scalo's client TLS, which also needs `tls`. All are in the graph through opentelemetry-otlp.
 otel = ["dep:opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "dep:opentelemetry-resource-detectors", "tracing", "serde_json", "dep:opentelemetry-http", "dep:tonic", "tonic/channel", "tonic/codegen", "dep:hyper-util", "dep:http", "tokio"]
-otel-metrics = ["otel", "metrics-process", "concurrency", "metrics-util", "metrics-exporter-opentelemetry", "opentelemetry_sdk/rt-tokio", "tokio", "dashmap"]
+otel-metrics = ["otel", "metrics-process", "concurrency", "metrics-util", "metrics-exporter-opentelemetry", "opentelemetry_sdk/rt-tokio", "tokio", "dashmap", "grippo/tokio"]
 otel-tracing = ["otel", "opentelemetry_sdk/rt-tokio", "tokio", "tracing-subscriber", "tracing-opentelemetry"]
 
 service-metrics = ["metrics"]
@@ -220,7 +220,7 @@ transport-memory = ["transport"]
 # Kafka config and token types with no librdkafka.
 transport-kafka-config = ["transport", "base64", "dep:zeroize"]
 # `rustls-native-certs` reads the OS store into ssl.ca.pem for `trust: native` beside CA files. `arc-swap` holds the consumer a rebuild replaces.
-transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap", "dep:rustix"]
+transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch", "tokio-util", "dep:rustls-native-certs", "dep:arc-swap", "dep:rustix", "grippo/tokio"]
 # Kafka fixtures for consumer test suites. Needs a Docker daemon at test time.
 transport-kafka-test-support = ["transport-kafka", "deployment-test-support", "dep:tempfile", "tokio/process"]
 # Shaped senders and delivery approaches for tests and benches: src/transport/test_support/mod.rs

@@ -184,14 +184,6 @@ mod spare;
 ))]
 mod capped_read;
 
-#[cfg(any(
-    all(feature = "worker-batch", feature = "transport"),
-    feature = "metrics",
-    feature = "otel-metrics",
-    feature = "transport-kafka"
-))]
-mod off_worker;
-
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 mod otel_backoff;
 

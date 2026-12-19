@@ -411,7 +411,7 @@ pub(super) fn note_recovered(stage: &'static str, failures: u32) {
 
 /// Runs a block's `process` call so it can't hold a runtime worker.
 #[cfg(feature = "transport")]
-pub(super) use crate::off_worker::off_worker;
+pub(super) use grippo::tokio::off_worker;
 
 /// Settle one recv result: the batch, `None` after waiting out a transient
 /// failure (or on shutdown), or the error that ends the loop.

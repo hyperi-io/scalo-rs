@@ -155,7 +155,7 @@ pub(super) fn apply(profile: CryptoProfile, tls12: Option<&str>) -> TransportRes
     // Again on each client, since a gauge set before the recorder existed is lost.
     publish(held);
     admit(held, profile, tls12)?;
-    let offered = crate::off_worker::off_worker(|| OFFERED.get_or_init(|| offered(profile)));
+    let offered = grippo::tokio::off_worker(|| OFFERED.get_or_init(|| offered(profile)));
     held_by(
         held,
         offered.as_ref().map_err(String::as_str),
@@ -427,7 +427,7 @@ pub(super) fn check_lists(lists: &KafkaLists, exception: &str) -> TransportResul
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .entry(lists.clone())
-        .or_insert_with(|| crate::off_worker::off_worker(|| refusal(lists)))
+        .or_insert_with(|| grippo::tokio::off_worker(|| refusal(lists)))
         .clone();
     checked
         .map_err(|why| TransportError::Config(format!("kafka: tls.exception `{exception}`: {why}")))
