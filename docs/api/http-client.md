@@ -169,8 +169,11 @@ Every request method but `.client()` keeps the retry loop and the request metric
 | `.delete(url)` | DELETE request |
 | `.client() -> &reqwest::Client` | The underlying `reqwest::Client` |
 | `.config() -> &HttpClientConfig` | Read back the effective config |
+| `require_secure_url(url, allow_insecure)` | Refuse a plaintext URL off loopback, with an opt-in |
 
 `with_redirect_policy` takes any `reqwest::redirect::Policy`. `.get_with` decorates the builder with `f` (headers, query) and keeps retry and metrics, unlike `.client()`. `.get_signed` has `signer` put the credential on each attempt. `.send_signed` takes any method and a raw body, decorates it with `f` and signs per attempt. Its retries follow the method. `.client()` serves requests the helpers don't cover, with no retry and no metrics.
+
+`require_secure_url` accepts `https`, or any URL on `localhost`, 127.0.0.0/8 or `::1`, and returns `InsecureEndpoint` for anything else. The error never holds the URL, so a credential in the query stays out of the log.
 
 ---
 
