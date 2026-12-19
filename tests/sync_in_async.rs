@@ -100,8 +100,13 @@ fn scan_file(path: &Path) -> Vec<String> {
             last_was_cfg_test = true;
         }
 
-        // `mod <name> {` immediately after `#[cfg(test)]` enters a test mod.
-        if last_was_cfg_test && code.starts_with("mod ") {
+        // `mod <name> {`, with or without a `pub` visibility, immediately after
+        // `#[cfg(test)]` enters a test mod.
+        let opens_mod = code.starts_with("mod ")
+            || (code.starts_with("pub")
+                && code.contains(" mod ")
+                && code.trim_end().ends_with('{'));
+        if last_was_cfg_test && opens_mod {
             pending_test_mod = true;
             last_was_cfg_test = false;
         }

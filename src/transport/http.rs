@@ -1701,7 +1701,7 @@ impl Drop for HttpTransport {
 impl super::traits::FromCascade for HttpTransportConfig {}
 
 #[cfg(test)]
-mod tests {
+pub(in crate::transport) mod tests {
     use super::*;
     #[cfg(feature = "http-server")]
     use std::sync::atomic::AtomicBool;
@@ -3010,7 +3010,7 @@ mod tests {
 
     /// POST `body` to `receiver` in a task, giving the status and `Retry-After`.
     #[cfg(feature = "http-server")]
-    fn post(
+    pub(in crate::transport) fn post(
         receiver: &HttpTransport,
         body: &'static str,
     ) -> tokio::task::JoinHandle<(u16, Option<String>)> {
@@ -3033,7 +3033,10 @@ mod tests {
 
     /// Receive until `n` records have arrived.
     #[cfg(feature = "http-server")]
-    async fn recv_n(receiver: &HttpTransport, n: usize) -> WorkBatch<HttpToken> {
+    pub(in crate::transport) async fn recv_n(
+        receiver: &HttpTransport,
+        n: usize,
+    ) -> WorkBatch<HttpToken> {
         let mut all = receiver.recv(n).await.expect("recv");
         while all.records.len() < n {
             let more = receiver.recv(n - all.records.len()).await.expect("recv");
