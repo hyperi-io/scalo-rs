@@ -39,7 +39,7 @@ The handler sleeps the pre-stop delay before it cancels the token, so the pod se
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Shutdown sequence
-    accDescr: On SIGTERM or SIGINT, or a console close or system shutdown on Windows, the handler starts the drain deadline, sleeps for the pre-stop delay when it is above 0, counts the eviction on Kubernetes when metrics are on, then cancels the shared token. Application tasks watch the token, drain and return, and then main returns. A drain still running at the deadline, or one a second signal interrupts, exits the process with held records unacknowledged.
+    accDescr: On SIGTERM or SIGINT, or a console close or system shutdown on Windows, the handler starts the drain deadline, sleeps for the pre-stop delay when it is above 0, counts the eviction on Kubernetes when metrics are on, then cancels the shared token. Application tasks watch the token, drain and return, and then main returns. The drain deadline or a second signal, at any point before the process exits, exits it with held records unacknowledged.
 
     signal(["Shutdown<br/>signal"])
     sleep["Pre-stop sleep,<br/>count eviction"]
@@ -55,7 +55,9 @@ flowchart LR
     classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
-*Figure 1. L4 Detail -- Shutdown sequence. The sleep runs only for a delay above 0, and the count only on Kubernetes with metrics on. The drain deadline or a second signal cuts the drain short, and a second signal cuts the sleep short too.* Up: [Core pillars](README.md).
+*Figure 1. L4 Detail -- Shutdown sequence. The drain deadline or a second signal forces the early exit.* Up: [Core pillars](README.md).
+
+The sleep runs only for a delay above 0 and the count only on Kubernetes with metrics on. The drain deadline starts before the sleep. A deadline at or under the delay cuts the sleep short. A second signal cuts it short too.
 
 The shutdown module does signal + delay + cancel + drain bound and nothing else. Nothing in
 the shutdown path touches readiness, so `/readyz` answers from the readiness
@@ -84,9 +86,9 @@ shutdown:
 
 The seconds count from the first signal, pre-stop delay included. 0 waits however long the drain takes.
 
-`run_app` takes the grace from the app's `deployment_contract()`, the `termination_grace_seconds` the chart renders as `terminationGracePeriodSeconds`: 45 s gives a 35 s deadline, 90 s gives 80 s. With no contract, or `install_signal_handler` called on its own, the grace is the 45 s contract default. A grace of 10 s or less leaves no deadline. The chart's `terminationGracePeriodSeconds` value does not reach the process, so set `shutdown.drain_deadline_secs` beside it.
+`run_app` takes the grace from the app's `deployment_contract()` (needs the `deployment` feature, which `cli-service` does not pull), the `termination_grace_seconds` the chart renders as `terminationGracePeriodSeconds`: 45 s gives a 35 s deadline, 90 s gives 80 s. With no contract, or `install_signal_handler` called on its own, the grace is the 45 s contract default. A grace of 10 s or less leaves no deadline. The chart's `terminationGracePeriodSeconds` value does not reach the process, so set `shutdown.drain_deadline_secs` beside it.
 
-At the deadline the service logs one WARN line with `deadline_secs`, `held_records` and `held_bytes`, flushes OTLP metrics and spans (2 s each at most), and exits with status 0. A second SIGTERM or Ctrl-C logs one WARN line with the held counts and exits with status 0 at once, with no flush.
+At the deadline the service logs one WARN line with `deadline_secs`, `held_records` and `held_bytes`, flushes OTLP metrics and spans (2 s each at most), and exits with status 0. A second SIGTERM or Ctrl-C logs one WARN line with the held counts and exits with status 0 at once, with no OTLP flush.
 
 Either way no destructor runs, so nothing held is released: a Kafka offset stays uncommitted and is read again after the restart, and a gRPC or HTTP sender gets no answer and sends again. The held counts sum every live source's `transport_ack_held` and `transport_ack_held_bytes` as last published.
 
@@ -156,12 +158,12 @@ The tables list the public items and the one environment variable.
 | --- | --- |
 | `shutdown::install_signal_handler() -> CancellationToken` | Installs the signal handler, returns the global token |
 | `shutdown::token() -> CancellationToken` | Clone the global token |
-| `shutdown::trigger()` | Cancel the global token, idempotent |
+| `shutdown::trigger()` | Cancel the global token if it exists, idempotent |
 | `shutdown::is_shutdown() -> bool` | Check cancellation state without awaiting |
 | `CancellationToken::cancelled().await` | The await point every module loop uses |
 | `CancellationToken::child_token()` | Scoped cancellation not affecting the parent |
 
-`install_signal_handler` installs the SIGTERM/SIGINT handler (Ctrl+C, console close and system shutdown on Windows) and spawns the wait task. It bounds the drain at `shutdown.drain_deadline_secs` and a second signal. `token()` creates the global token lazily if no handler is installed. `trigger()` is for tests, integration drivers or an internal watchdog.
+`install_signal_handler` installs the SIGTERM/SIGINT handler (Ctrl+C, console close and system shutdown on Windows) and spawns the wait task. It bounds the drain at `shutdown.drain_deadline_secs` and a second signal. `token()` creates the global token lazily if no handler is installed. `trigger()` cancels only a token that `token()` or `install_signal_handler()` has already created. Before either it does nothing. It is for tests, integration drivers or an internal watchdog.
 
 | Var | Effect |
 | --- | --- |

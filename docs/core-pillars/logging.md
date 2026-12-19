@@ -46,7 +46,7 @@ setup(LoggerOptions {
 | `LOG_SCRUB_HASH_KEY` | The key `logger.hash_redaction` hashes with |
 | `SERVICE_NAME` / `SERVICE_VERSION` | Injected into JSON lines |
 
-The detail behind the table:
+Each variable works as follows.
 
 - `LOG_LEVEL` takes `trace`, `debug`, `info`, `warn` or `warning`, `error`, `critical` or `fatal`, any case. A `CommonArgs` service rejects an unknown name at start, and `setup_default()` skips it with a warning and takes the level from `RUST_LOG`, then `logger.level`, then `info`.
 - `RUST_LOG` directives suit per-module filters (`hyper=warn,my_app=debug`). It is read as the level when `LOG_LEVEL` is unset or unknown and it names a bare level.
@@ -84,7 +84,7 @@ The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_by
 
 A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut, because container runtimes split a line past 16 KiB. A JSON line keeps its framing: the end of `fields.message` goes and `"truncated":true` follows it. A text line loses its colour and ends `truncated=true`.
 
-At process exit the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Before a panic message it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. Before a panic message, on every platform, it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
 
 ---
 
@@ -184,16 +184,16 @@ The table lists the public items of the logger module, with the detail behind th
 
 </details>
 
-Setup and settings:
+### Setup and settings
 
 - `setup_with_layers` takes extra `Box<dyn Layer<Registry> + Send + Sync>` layers, each seeing every level.
 - `LoggerOptions` holds `level`, `format`, `add_source`, `enable_masking`, `sensitive_fields`, `span_events`, `throttle`, `service_name` and `service_version`.
-- `logger::flush()` runs at exit and on panic by itself.
+- `logger::flush()` runs by itself before a panic message and, on Unix, at exit.
 - `logger::level_handle() -> Option<LevelHandle>` gives `set(level)` and `current()` on the running level of the printed output and the span export.
 - `LoggerSettings` holds `level`, `format`, `color`, `hash_redaction`, `scrub`, `buffer`, `queue_max_lines`, `queue_max_bytes` and `max_line_bytes` under the `logger` config key, read by `LoggerSettings::from_cascade()`.
 - `ThrottleConfig` holds `enabled`, `burst`, `rate`, `max_signatures` and `excluded_fields`.
 
-Masking and events:
+### Masking and events
 
 - `logger::is_credential_name(name, parent) -> bool` judges by the default list, and `parent` qualifies a bare `key` or `value`.
 - `logger::mask_url_userinfo(text, mask, keep_user) -> Cow<str>` masks with `keep_user: false` taking the whole `user:password`. `logger::url_passwords(text) -> Vec<&str>` returns what it masks, in order.
@@ -202,6 +202,18 @@ Masking and events:
 
 ---
 
+## Testing
+
 The subscriber installs globally, once per process. Tests needing a fresh logger should not call `setup_default` -- capture a `tracing` `MakeWriter`, or skip logger init (the macros are no-ops with no subscriber). For env-var mutation use `temp-env` -- `std::env::set_var` is `unsafe` in edition 2024 and this crate denies unsafe code (`#![deny(unsafe_code)]`).
 
-Related: [masking.md](masking.md) for the masking rules, [config.md](config.md) for `SensitiveString` value-level redaction, [metrics.md](metrics.md) for the sampled log and metric counter pair, [tracing.md](tracing.md) for the spans and `#[instrument]` that feed OTel, [../auto-wiring.md](../auto-wiring.md) for the singleton install pattern, and [../feature-flags.md](../feature-flags.md) for `logger`. The source is [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs) and [`src/logger/masking.rs`](../../src/logger/masking.rs), and grippo's [`scrub`](https://docs.rs/grippo/latest/grippo/scrub/) module.
+---
+
+## Related
+
+- [masking.md](masking.md) -- the masking rules
+- [config.md](config.md) -- `SensitiveString` value-level redaction
+- [metrics.md](metrics.md) -- the sampled log and metric counter pair
+- [tracing.md](tracing.md) -- the spans and `#[instrument]` that feed OTel
+- [../auto-wiring.md](../auto-wiring.md) -- the singleton install pattern
+- [../feature-flags.md](../feature-flags.md) -- the `logger` feature
+- Source: [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs), [`src/logger/masking.rs`](../../src/logger/masking.rs) and grippo's [`scrub`](https://docs.rs/grippo/latest/grippo/scrub/) module

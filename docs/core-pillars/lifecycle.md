@@ -1,8 +1,6 @@
 # Lifecycle -- idle until configured
 
-A data-plane app is often deployed before anything has given it work: an
-archiver with no archived source, a fetcher with no sources, a transform whose
-source has not been written yet. Refusing to boot is the wrong answer -- the pod
+A data-plane app is often deployed before it has work configured, such as a fetcher with no sources yet. Refusing to boot is the wrong answer -- the pod
 crash-loops, and because config is validated before the probe surface exists,
 there is no `/livez` to explain why.
 
@@ -20,7 +18,7 @@ The table shows what an app does for each kind of config.
 | structurally invalid | refuse loudly, exit non-zero |
 | valid but EMPTY of work | idle: start, stay Ready, wait |
 
-Structurally invalid means a bad address, unparseable or contradictory. Empty of work means no sources, no topics, no destination.
+Structurally invalid covers unparseable or contradictory config, such as a bad address. Empty of work means valid config with no sources or destinations.
 
 The emptiness predicate belongs to the app, because the app is what knows what "no
 work" means. The behaviour belongs to scalo, so every app idles the same way.
@@ -74,7 +72,7 @@ flowchart LR
     class state decision
 ```
 
-*Figure 1. L4 Detail -- Idle gate. A config change wakes the park, and the reload re-reads the config before the gate asks again.* Up: [Core pillars](README.md).
+*Figure 1. L4 Detail -- Idle gate. The reload loop runs when the config changes.* Up: [L4 Detail -- Service lifecycle](../runtime/service-runtime.md).
 
 ---
 
@@ -96,7 +94,7 @@ Ready is deliberate: a deploy's readiness gate fails any pod that is not
 `n/n Ready`, so an idle app that reported not-ready would fail the deploy it was
 meant to survive.
 
-The gate parks on [`ConfigWatch`](config.md) -- the same file poll and
+The gate parks on [`ConfigWatch`](config-reload.md#hot-reload) -- the same file poll and
 SIGHUP (Unix only) the reloader uses -- re-reads through the app's `load_config`, and
 re-evaluates the predicate. A load that fails while idle is logged and the
 previous config kept. Shutdown while idle exits 0 rather than starting work on
@@ -118,7 +116,7 @@ The table lists the public items of the `lifecycle` feature and what each does.
 | `WorkState::{Active, Idle(reason)}` | Whether the config names work |
 | `WorkState::idle_if(empty, reason)` | The form almost every predicate takes |
 | `IdleGate` | Gauge + health component + state, held by `run_app` |
-| `lifecycle::wait_for_config_change(path) -> GateWake` | The park. Returns `ConfigChanged` or `ShuttingDown` |
+| `wait_for_config_change(Option<&Path>) -> GateWake` | The async park. Returns `ConfigChanged` or `ShuttingDown` |
 | `lifecycle::WORK_COMPONENT` | `"work_config"` -- the registered health component |
 
 `on_config_loaded` runs with the logger up, so startup config warnings go there. It does nothing by default.
@@ -131,6 +129,6 @@ edit.
 ## Related
 
 - [health.md](health.md) -- why `Degraded` is ready and `Unhealthy` is not
-- [config.md](config.md) -- the cascade and the reloader the gate shares
-- [metrics.md](metrics.md) -- `pipeline_idle` beside `pipeline_ready`
+- [config-reload.md](config-reload.md) -- the reloader and `ConfigWatch` the gate shares
+- [metrics-manifest.md](metrics-manifest.md) -- the manifest that lists `pipeline_idle` and `pipeline_ready`
 - Source: [`src/lifecycle/mod.rs`](../../src/lifecycle/mod.rs)

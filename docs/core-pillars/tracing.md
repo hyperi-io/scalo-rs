@@ -106,8 +106,7 @@ fetch_data().await;
 let response = handle(req).instrument(span).await;
 ```
 
-No lint catches this: `clippy::await_holding_lock` covers lock guards, not span
-guards.
+`clippy::await_holding_lock` checks lock guards only, so no lint catches this.
 
 ---
 
@@ -155,8 +154,6 @@ monitoring for export loss.
 ---
 
 ## API surface
-
-The public items of the module:
 
 - `OtelTracingConfig` has the fields `enabled`, `endpoint`, `protocol`, `service_name`, `sample_ratio`, `batch_scheduled_delay_ms`, `batch_max_queue_size`, `batch_max_export_batch_size`, `export_timeout_ms` and `tls`.
 - `OtelTracingProtocol::{Grpc, Http}` is the OTLP transport choice.
