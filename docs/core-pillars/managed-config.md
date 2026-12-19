@@ -20,7 +20,7 @@ scalo::config::setup(ConfigOptions { managed: Some(source.clone()), ..Default::d
 let config: AppConfig = scalo::config::load_typed_managed(path, "EXAMPLE", &source)?;
 ```
 
-A `ServiceApp` returns the source from `managed_source()`, so `run_app` puts the layer in the cascade, and its `load_config` calls `load_typed_managed`.
+A `ServiceApp` returns the source from `managed_source()` and `run_app` puts the layer in the global cascade. The app's own `load_config` must call `load_typed_managed` for the layer to reach its config struct.
 
 Without a `ManagedSource` nothing is read, and an empty field reads nothing on its OS. The store is read at every load, so a reload that calls `load_typed_managed` again picks up a policy change. Nothing watches the store, and nothing is ever written back.
 
@@ -35,7 +35,7 @@ scalo reads `HKLM\SOFTWARE\Policies\<windows_key>`. Administrators and SYSTEM al
 | `REG_MULTI_SZ` | A list of strings, each taken as written |
 | Anything else (`REG_EXPAND_SZ`, `REG_BINARY`, ...) | Skipped with a warning naming the value |
 
-A `REG_SZ` value of `warn`, `8080`, `true`, `[a, b]` or `[{url="https://a"}]` reads as it would in an env var.
+A `REG_SZ` value of `warn`, `8080`, `true`, `[a, b]` or `[{url="https://a"}]` is typed as it would be in an env var. It gets no fallback to the raw text though. An unquoted `0123` or `true` fails to load into a `String` field. Quote a value that must stay text.
 
 An ADMX template writes these values from a policy. The same settings by hand:
 

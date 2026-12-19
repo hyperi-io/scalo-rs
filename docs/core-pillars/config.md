@@ -26,7 +26,7 @@ The table lists the layers, highest priority first.
 | 6 | `defaults.yaml` | Fallback baseline |
 | 7 | Hard-coded defaults | `log_level=info`, `log_format=auto` |
 
-Each layer in detail:
+Each layer works as follows.
 
 - Environment variables take the prefix from `ConfigOptions::env_prefix` and a double underscore for nesting (`MY_APP__KAFKA__BROKERS`). An empty prefix reads no env var and logs a warning, so `PATH`, `HOME` and the rest never reach config. A value is parsed: `8080` is a number, `true` a bool, `[a, b]` a list. A field that refuses the parsed value gets the text as set, trimmed, so `0123` reaches a `String` field as `0123` and a `u16` as 123. Every value loses its surrounding whitespace, and one in double quotes is read as a JSON string, its quotes and escapes removed. A secret that must keep either belongs in a file or a secret reference, not a bare env var.
   - An env var set to the empty string is skipped, so the layers beneath it decide the key. `ConfigOptions::env_empty_as_set` lists the full var names (`MY_APP__KAFKA__PASSWORD`) whose empty value sets the key to `""`, and `env_empty_as_unset: false` does that for every var, as scalo-py's `get_config` options of the same names do. The flat lookups (`flat_env_string` and the rest) read the global cascade's two options.
@@ -44,9 +44,9 @@ Each YAML layer reads every location below that holds the file and merges them i
 <config_paths dir>/<name>.yaml        <config_paths dir>/<name>.yml
 ```
 
-The first four locations are the standard ones, and `ConfigOptions::search_standard_paths` (default true) turns them all off, so only `config_paths` is read. `CommonArgs::to_config_options`, `config::load_typed` and `flat_env::load_config` turn it off, and `.env` with it, when a file is named: the named file is the whole config, and nothing in the working directory, `/config/` or a user's home reaches a service that names it.
+The first four locations are the standard ones. `ConfigOptions::search_standard_paths` (default true) turns them all off so only `config_paths` is read. `CommonArgs::to_config_options`, `config::load_typed` and `flat_env::load_config` turn it off when a file is named, and `.env` goes with it. The named file is then the whole config. Nothing in the working directory, `/config/` or a user's home reaches a service that names it.
 
-A service that must never read those, as a privileged one must not, names its file, and nothing sets the global cascade up before it does: the first cascade set up wins, so one built earlier with the search on keeps reading the standard locations. `run_app` sets it up first, from `--config` or `{PREFIX}_CONFIG`, and the flag wins when both are set.
+A privileged service that must never read those names its file and nothing sets the global cascade up before it does. The first cascade set up wins. One built earlier with the search on keeps reading the standard locations. `run_app` sets it up first from `--config` or `{PREFIX}_CONFIG`. The flag wins when both are set.
 
 A `ConfigOptions::config_paths` entry that is a directory is searched like the locations above. An entry that is a file, which is what `--config` passes, joins the `settings` layer only and merges after every other `settings.yaml`, so it outranks those and `defaults.yaml`. `settings.{env}.yaml` and env vars still outrank it. An entry that does not exist, or a file that cannot be read or parsed, fails `config::setup` with `ConfigError::LoadError`, so `--config` with a typo stops the service at start.
 
@@ -56,22 +56,24 @@ A `ConfigOptions::config_paths` entry that is a directory is searched like the l
 
 ## YAML parsing rules
 
-Every YAML file the cascade reads, every file `load_typed` reads, and every table the directory store reads goes through `scalo::yaml` (feature `yaml`, on with `config`). The rules are the same everywhere:
+Every YAML file the cascade reads, every file `load_typed` reads, and every table the directory store reads goes through `scalo::yaml` (feature `yaml`, on with `config`). The rules are the same everywhere.
 
-Text, nulls and empty files:
+### Text, nulls and empty files
 
 - `yes`, `no`, `on` and `off` read as text. Only `true` and `false` are booleans.
 - An empty, comment-only or `~` file reads as `None` for an `Option`, else what the type reads from `{}`: a `#[serde(default)]` struct takes its defaults.
 - `key:` or `key: ~` into a `String` field is an error at that line. `Option<String>` reads it as `None` and `SensitiveString` as empty. `#[serde(deserialize_with = "scalo::yaml::de::null_as_empty")]` opts a `String` field in.
 - `key:` or `key: ~` into a list, map or struct field is an error at that line. Write `[]` or `{}`, or make the field an `Option`.
 
-Keys, anchors and numbers:
+### Keys, anchors and numbers
 
 - A key repeated in one mapping is an error.
 - `<<: *anchor` is merged into the mapping.
 - `.inf` and `.nan` in the cascade or an untyped value are an error. A typed `f64` field reads them.
 - `0123` and `1_000` in the cascade or an untyped value read as the numbers `123` and `1000`, which a `String` field read through the cascade rejects. A file parsed straight into a struct keeps the text in a `String` field. Quote values that must stay text.
 - More than one document (`---`) is an error.
+
+### Limits, lints and env typing
 
 A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line with a secret-looking value masked, for a person at a terminal.
 
@@ -95,7 +97,7 @@ let brokers = cfg.get_string_list("kafka.brokers").unwrap();
 let timeout = cfg.get_duration("kafka.session_timeout").unwrap_or(Duration::from_secs(30));
 ```
 
-`get_string` / `get_int` / `get_bool` / `get_duration` / `get_string_list` cover
+`get_string` / `get_int` / `get_float` / `get_bool` / `get_duration` / `get_string_list` cover
 the primitive lookups.
 
 ### Typed deserialisation (dominant pattern)
@@ -115,7 +117,7 @@ fn load_config(&self, path: Option<&str>) -> Result<LoaderConfig, CliError> {
 }
 ```
 
-`config::load_typed_cascade(path, prefix, managed)` does the same and returns `Loaded { config, cascade }`, the cascade by value, instead of setting up the global one. `load_typed` and `load_typed_managed` build theirs through it.
+`config::load_typed_cascade(path, prefix, managed)` does the same and returns `Loaded<T>`, with the `config` and the `cascade` by value, instead of setting up the global one. `load_typed` and `load_typed_managed` build their cascade the same way.
 
 Each form reads the named file once, and the text it read is both `T` and the cascade's settings layer. An app that reads and checks the file itself, its owner or mode say, passes that text to `config::load_typed_managed_text(text, file_label, prefix, managed)`, so a file swapped after the check is never loaded. `file_label` names the file in errors and log lines.
 
@@ -141,8 +143,7 @@ Most other modules' `from_cascade()` read through `scalo::cascade::section` the 
 
 ## Sensitive fields
 
-Masking is applied at the serialisation boundary, not at the call site. Three
-concentric defences:
+Masking runs at the serialisation boundary. Three concentric defences:
 
 1. `#[serde(skip_serializing)]` on secret fields -- explicit but easy to forget.
 2. Name-based redaction -- the registry dump masks a field whose last words spell a credential term: grippo's list plus `key`, `cert`, `dsn`, `private`, `encryption` and `auth_code`. So `api_key` is masked, and `private_ip` and `tls_cert_path` stay in clear. The logger, and the config dump `config-check` prints, judge a name by `logger::is_credential_name` (see [masking.md](masking.md#sensitive-field-masking)).
@@ -258,6 +259,8 @@ The table lists the public calls of the config module, grouped by use.
 
 ---
 
+## Testing
+
 Build a `Config` directly in a test to avoid touching the global:
 
 ```rust
@@ -272,4 +275,12 @@ let cfg = Config::new(ConfigOptions {
 
 For tests mutating env vars, use the `temp-env` crate -- `std::env::set_var` is `unsafe` in edition 2024 and this crate denies unsafe code (`#![deny(unsafe_code)]`). The global cascade keeps the environment of the first test in a process to set it up, so under plain `cargo test` a later test reads an earlier one's variables. A test of an app's loader calls `load_typed_cascade` and reads its sections from the returned `cascade`, which holds only the environment it was built in.
 
-Related: [config-reload.md](config-reload.md) for the reloader and the `/config` endpoint, [managed-config.md](managed-config.md) for the managed policy layer, [masking.md](masking.md#sensitive-field-masking) for sensitive-field masking in logs, [auto-wiring.md](../auto-wiring.md) for config in the singleton model, [integration.md](../integration.md) for the `ServiceApp::load_config` recipe, and [feature-flags.md](../feature-flags.md) for `config` and `config-reload`. The source is [`src/config/mod.rs`](../../src/config/mod.rs) and [`src/config/registry.rs`](../../src/config/registry.rs), and the reloader is in [`src/config/reloader.rs`](../../src/config/reloader.rs).
+## Related
+
+- [config-reload.md](config-reload.md) -- the reloader and the `/config` endpoint
+- [managed-config.md](managed-config.md) -- the managed policy layer
+- [masking.md](masking.md#sensitive-field-masking) -- sensitive-field masking in logs
+- [auto-wiring.md](../auto-wiring.md) -- config in the singleton model
+- [integration.md](../integration.md) -- the `ServiceApp::load_config` recipe
+- [feature-flags.md](../feature-flags.md) -- the `config` and `config-reload` features
+- Source: [`src/config/mod.rs`](../../src/config/mod.rs), [`src/config/registry.rs`](../../src/config/registry.rs) and [`src/config/reloader.rs`](../../src/config/reloader.rs)

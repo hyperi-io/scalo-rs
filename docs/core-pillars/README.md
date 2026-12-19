@@ -10,7 +10,7 @@ would otherwise write, identically, and get subtly wrong.
 - [config-reload.md](config-reload.md) -- hot reload and the `/config` endpoint
 - [managed-config.md](managed-config.md) -- opt-in Group Policy and MDM config layer
 - [logging.md](logging.md) -- tracing setup, JSON/text autodetect, writer queue, flood control
-- [masking.md](masking.md) -- field-name and text masking, hashed tokens, credentials in text
+- [masking.md](masking.md) -- field-name and text masking, hashed tokens, scrub options, credentials in text
 - [metrics.md](metrics.md) -- Prometheus exporter, endpoints, OTel mode
 - [metrics-manifest.md](metrics-manifest.md) -- the manifest catalogue and counting each series once
 - [transport-metrics.md](transport-metrics.md) -- transport throughput, outage and acknowledgement series

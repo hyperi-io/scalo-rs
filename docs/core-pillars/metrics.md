@@ -19,10 +19,10 @@ The table lists the gauges the refresh sets and where each is read.
 
 | Gauge | Unit | Where |
 | --- | --- | --- |
-| `process_cpu_seconds_total` | `s` | everywhere sysinfo reads it |
-| `process_resident_memory_bytes` | `By` | everywhere sysinfo reads it |
-| `process_virtual_memory_bytes` | `By` | everywhere sysinfo reads it |
-| `process_start_time_seconds` | `s` | everywhere |
+| `process_cpu_seconds_total` | `s` | everywhere sysinfo reads the process |
+| `process_resident_memory_bytes` | `By` | everywhere sysinfo reads the process |
+| `process_virtual_memory_bytes` | `By` | everywhere sysinfo reads the process |
+| `process_start_time_seconds` | `s` | everywhere sysinfo reads the process |
 | `process_open_fds` | `1` | Linux |
 | `process_open_handles` | `1` | Windows |
 | `container_memory_limit_bytes` | `By` | Linux, cgroup v1 or v2 |
@@ -138,18 +138,6 @@ The OTLP resource names the replica, so each pod of a service writes its own ser
 
 ---
 
-## Moved sections
-
-### The manifest
-
-The manifest catalogue is in [metrics-manifest.md](metrics-manifest.md).
-
-### Transport throughput
-
-The transport series are in [transport-metrics.md](transport-metrics.md).
-
----
-
 ## API surface
 
 The table lists the public items of the metrics module, with the detail behind the long ones after it.
@@ -162,7 +150,6 @@ The table lists the public items of the metrics module, with the detail behind t
 | `MetricsManager::new(namespace)` | Construct + install recorder |
 | `MetricsManager::with_config(MetricsConfig)` | Custom namespace, intervals, OTel config |
 | `MetricsManager::with_otlp_transport(config, transport)` | OTLP push through the app's OTLP transport |
-| `MetricsManager::new_for_test(namespace)` | No global install, safe for parallel tests |
 | `counter` / `gauge` / `histogram` | Construct + auto-register |
 | `counter_with_labels` / `gauge_with_labels` | Same, with manifest label keys + group |
 | `histogram_with_labels` | Same, plus the bucket spec |
@@ -176,23 +163,22 @@ The table lists the public items of the metrics module, with the detail behind t
 | `start_server_with_routes(addr, extra)` | Built-in router plus service routes |
 | `shutdown_otel()` | Flush OTLP push |
 | `ServiceMetrics::register(&mgr)` | Canonical data-plane metric set |
-| `groups::UsageMetrics::record(org, bytes)` | `usage_ingested_bytes_total{org_id}` |
+| `groups::UsageMetrics::record(&self, org, bytes)` | `usage_ingested_bytes_total{org_id}` |
 | `latency_buckets()` / `size_buckets()` | Standard histogram bucket presets |
 | `Counter`, `Gauge`, `Histogram`, `counter!` and the rest | Re-exported from the `metrics` crate |
 
 </details>
 
-Constructors and metadata:
+### Constructors and metadata
 
-- `with_otlp_transport` takes `MetricsConfig` and `Arc<OtlpTransport>`, and needs feature `transport-otlp`.
-- `new_for_test` is crate-private, for scalo's own tests.
+- `with_otlp_transport` takes `MetricsConfig` and `Arc<OtlpTransport>`. It needs features `otel-metrics` and `transport-otlp`.
 - The `*_with_labels` constructors take `name`, `description`, `labels` and `group`, and `histogram_with_labels` also takes `buckets: Option<&[f64]>`.
 - `set_scaling_pressure` takes `Arc<ScalingPressure>` and `set_memory_guard` takes `Arc<MemoryGuard>`.
 
-Registry, server and the rest:
+### Registry, server and the rest
 
 - `registry()` is for embedding `/metrics/manifest` in custom routers, and `render_handle()` is for axum routes.
-- `start_server_with_routes` merges the service routes.
+- `start_server_with_routes` merges the service routes and needs features `metrics` and `http-server`.
 - `shutdown_otel()` also stops the gauge refresh when no server runs.
 - `ServiceMetrics::register(&mgr)` needs feature `metrics` or `otel-metrics`.
 - `groups::UsageMetrics::record` writes once per org per settled batch (feature `service-metrics`, group `usage`).
@@ -204,4 +190,14 @@ Registry, server and the rest:
 
 The global recorder installs once per process. The first `MetricsManager` installs it, and every later one renders that installed recorder, which every metric in the process reaches, so two managers in one test process both render what was recorded. They share one namespace prefix, the first manager's. A recorder installed from outside scalo leaves a manager's `render()` empty, with a warning. scalo's own tests use the crate-private `new_for_test()`, which skips the install but keeps the registry, descriptor push and namespacing.
 
-Related: [metrics-manifest.md](metrics-manifest.md) for the manifest, [transport-metrics.md](transport-metrics.md) for the transport series, [config.md](config.md) for `MetricsConfig` sourced from the cascade, [logging.md](logging.md) for the sampled log and counter pair, [health.md](health.md) for the `HealthRegistry` that `/readyz` consults, and [tracing.md](tracing.md) for OTel tracing, which is configured apart from OTel metrics. [../runtime/service-runtime.md](../runtime/service-runtime.md) shows `ServiceRuntime` wiring the manager. See also [../auto-wiring.md](../auto-wiring.md) and [../feature-flags.md](../feature-flags.md). The source is [`src/metrics/mod.rs`](../../src/metrics/mod.rs), [`src/metrics/manifest.rs`](../../src/metrics/manifest.rs) and [`src/metrics/service.rs`](../../src/metrics/service.rs).
+---
+
+## Related
+
+- [config.md](config.md) -- `MetricsConfig` sourced from the cascade
+- [logging.md](logging.md) -- the sampled log and counter pair
+- [health.md](health.md) -- the `HealthRegistry` that `/readyz` consults
+- [tracing.md](tracing.md) -- OTel tracing, which is configured apart from OTel metrics
+- [../runtime/service-runtime.md](../runtime/service-runtime.md) -- `ServiceRuntime` wiring the manager
+- [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md)
+- Source: [`src/metrics/mod.rs`](../../src/metrics/mod.rs), [`src/metrics/manifest.rs`](../../src/metrics/manifest.rs) and [`src/metrics/service.rs`](../../src/metrics/service.rs)

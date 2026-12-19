@@ -6,7 +6,9 @@ The transport layer counts events and bytes in both directions, and counts the o
 
 ## Throughput
 
-The transport layer counts both events AND bytes, in both directions. All carry the `transport` label (backend kind: `kafka` / `grpc` / `http` / `file` / `pipe` / `syslog` / `otlp`), and the memory transport counts none. A record sent through a `RoutedSender` counts once, under the transport that sent it, and only once it has landed. Bytes are payload bytes, summed `payload.len()`.
+The transport layer counts both events and bytes in both directions. All carry the `transport` label (backend kind: `kafka` / `grpc` / `http` / `file` / `pipe` / `syslog` / `otlp`) and the memory transport counts none. `otlp` sends only and has no ingress series. A record sent through a `RoutedSender` counts once under the transport that sent it, and only once it has landed.
+
+Bytes are payload bytes, summed `payload.len()`. HTTP counts the body as sent, framed and compressed. Syslog counts the formatted message bytes. A gRPC `RouteBatch` send also labels `transport_sent_total` with `path="batch"`.
 
 The table lists each series with its direction.
 
@@ -21,7 +23,7 @@ The table lists each series with its direction.
 | `transport_coalesced_records_total` | egress | records those calls carried |
 | `transport_coalesced_timeouts_total` | egress | blocks answered `Backpressured` at the timeout |
 
-The coalesced series in detail:
+The coalesced series work as follows.
 
 - `transport_coalesced_calls_total` counts gRPC `RouteBatch` calls that joined `send_batch` blocks ([../transport/grpc.md](../transport/grpc.md)).
 - `transport_coalesced_blocks_total` over the calls gives the blocks joined per call.
@@ -62,23 +64,25 @@ These series count what a listener, a proxy or a full queue cost.
 - `http_server_connections_closed_total` (`server`, `reason`) counts HTTP connections closed at accept. `reason="over_limit"` is past the open-connection cap, and `reason="handshakes_over_limit"` past the TLS handshake cap, which `HttpServer` alone emits, as `server="http"`. `server` is `http` for `HttpServer`, `transport` for the HTTP transport receiver, and `metrics` for the metrics server under `start_server_with_routes`, while `start_server` counts its refusals in `metrics_server_connections_refused_total`.
 - `transport_dropped_total` (`transport`, `reason`) counts what a transport dropped: datagrams, frames, record headers or header bytes. The syslog receiver and sender emit it, and Kafka emits `reason="headers_over_cap"` and `reason="header_key_not_utf8"`.
 
-The `reason` values of `transport_connections_closed_total`:
+### Reasons for `transport_connections_closed_total`
 
 - `ip_filter` for a sender its IP filter does not take and `over_limit` past its connection cap, both as accepted.
 - `no_first_byte` when nothing arrived within the first-byte timeout.
 - `idle` after no frame for its idle timeout.
 - `frame_timeout` when a frame begun did not end in time.
 
-The `reason` values of `transport_dropped_total`:
+### Reasons for `transport_dropped_total`
 
 - `queue_full` for a datagram the full `recv` queue could not take.
 - `empty` for an empty datagram.
 - `ip_filter` for a datagram from a sender the IP filter does not take.
 - `cut_off` for a TCP or TLS frame cut off at the end of the input.
 - `header_not_printable_ascii` (syslog sender) is one count per header byte left out because RFC 5424 takes printable ASCII only.
-- `kernel` for datagrams the kernel dropped on a full socket buffer before any read, from `/proc/net/udp` every 10 s on Linux.
+- `kernel` for datagrams the kernel dropped on a full socket buffer before any read, from `/proc/net/udp` and `/proc/net/udp6` every 10 s on Linux.
 - `headers_over_cap` (Kafka) is one count per record header left off past 64 headers or 64 KiB, sent or received.
-- `header_key_not_utf8` (Kafka) is for a received header whose key is not UTF-8. The record itself goes on.
+- `header_key_not_utf8` (Kafka) is for a received header whose key is not UTF-8.
+
+For both Kafka header drops the record itself goes on.
 
 ---
 
@@ -88,7 +92,7 @@ The `reason` values of `transport_dropped_total`:
 - `pipeline_retries_total` (`stage`) counts `BatchEngine` run-loop steps retried after a transient failure, `stage` being `recv`, `sink`, or `dlq` for the pipeline's DLQ writes.
 - `transport_redelivered_total` (`transport`, `reason`) counts sends retried after an outcome the receiver may still deliver, so possible duplicates. `reason="hold_expired"` is when a held response ran out of budget, `reason="deadline"` when the send's deadline passed, and `reason="reconnect"` when a RELP session dropped mid-batch. gRPC emits the first two, and syslog emits `deadline` and `reconnect`.
 
-A rising `transport_recv_errors_total{class="transient"}` or `pipeline_retries_total` with flat throughput is an outage being ridden out. Behaviour per backend: [../transport/backends.md](../transport/backends.md).
+A rising `transport_recv_errors_total{class="transient"}` or `pipeline_retries_total` with flat throughput is an outage being ridden out.
 
 ---
 
@@ -97,14 +101,14 @@ A rising `transport_recv_errors_total{class="transient"}` or `pipeline_retries_t
 What a source holds until delivery, and the guarantee the pipeline gives ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md)):
 
 - `pipeline_delivery_guarantee` (`guarantee`, `reason`, optional `listener`) is 1 for the guarantee the pipeline gives: `at_least_once`, `at_least_once_local` or `best_effort`, and why. `listener` names the listener when an app publishes one series per listener: a pipeline built with `.listener(name)`, or `EffectiveGuarantee::publish_for`.
-- `pipeline_dead_letters_dropped_total` (`reason`) counts dead letters dropped with nowhere to go: the pipeline has no DLQ or a disabled one, a gRPC `send_batch` left a record over its size ceiling out of a block, or an app dropped a record a downstream peer refused for good.
+- `pipeline_dead_letters_dropped_total` (`reason`) counts dead letters dropped with nowhere to go. That is the pipeline having no DLQ or a disabled one, a gRPC `send_batch` leaving a record over its size ceiling out of a block, or an app dropping a record a downstream peer refused for good.
 - `batch_engine_messages_received_total`, `_parsed_total` and `_filtered_total` (no labels) count records a `BatchEngine` took in, parsed, and dropped at a pre-route filter, counted once per chunk. The raw path parses nothing and leaves `_parsed_total` alone.
 - `batch_engine_max_chunk_size` (no labels) is a gauge, the configured `batch_processing.max_chunk_size`.
 - `engine_filter_dlq_discarded_total` (no labels) counts dead letters a `BatchEngine` run loop discarded under `FilterDlqPolicy::DiscardWithMetric`.
 
-The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_filter`, `dead_letter` for one an inbound filter or `process` produced, or `rejected` (`transport::DEAD_LETTER_REJECTED`) for one a downstream peer refused for good, such as a Vector-compat source answering `DataLoss`, `InvalidArgument` or `OutOfRange`.
+The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_filter`, `dead_letter` (from an inbound filter or `process`) or `rejected` (`transport::DEAD_LETTER_REJECTED`). A downstream peer causes `rejected` by refusing a record for good, such as a Vector-compat source answering `DataLoss`, `InvalidArgument` or `OutOfRange`.
 
-The tiered sink and spool series:
+### Tiered sink and spool series
 
 - `tiered_sink_dead_letters_total` (`reason`, `outcome`) counts records a tiered sink's drain or full spool could not deliver: `outcome="dlq"` once its DLQ confirmed one, `dropped` otherwise. See [tiered-sink-metrics.md](../pipeline/tiered-sink-metrics.md).
 - `tiered_sink_drain_held` (no labels) is a gauge, `1` while a tiered sink's drain holds at a spilled entry it cannot read. See [tiered-sink-drain.md](../pipeline/tiered-sink-drain.md#changing-the-codec).
@@ -118,7 +122,7 @@ The tiered sink and spool series:
 - `transport_message_too_large_total` (`transport`) counts records over a transport's size ceiling. A `send` of such a record answers `FilteredDlq`.
 - `transport_truncated_total` (`transport`) counts messages cut to a sender's size ceiling and sent. Syslog over UDP counts a message over `max_message_bytes`.
 
-What `transport_message_too_large_total` counts, by backend:
+### Too-large records by backend
 
 - gRPC counts a record over `max_message_size` that `send` rejects before sending or the receiver rejects with `OutOfRange`, and one `send_batch` leaves out of a block for being over `max_message_size` or `max_batch_records` by itself, which answers the block `FilteredDlq` and counts in `pipeline_dead_letters_dropped_total{reason="too_large"}`.
 - File counts a line over `max_line_bytes` on receive, and returns it as a dead letter.
@@ -134,6 +138,6 @@ What `transport_message_too_large_total` counts, by backend:
 - `transport_ack_released_total` (`transport`, `outcome`) counts releases, by merged status: records for Kafka, requests for gRPC, HTTP and `Tickets`.
 - `transport_ack_latency_seconds` (`transport`, `outcome`) is receipt to release.
 - `transport_ack_refused_total` (`transport`, `reason`) counts requests refused before their acknowledgement was held.
-- `transport_redelivered_total` (`transport`, `reason`) counts sends retried after the receiver may have taken them.
+- `transport_redelivered_total` counts sends retried after a held response ran out of budget. See [Retries and redelivery](#retries-and-redelivery).
 
 Kafka emits the `transport_ack_*` series once armed. An armed gRPC server or HTTP receiver emits them with `transport="grpc"` or `transport="http"`, one count per request, from admission to answer. Its outcomes and refusal reasons are in [backends-grpc-holds.md](../transport/backends-grpc-holds.md#tokens-and-counters). `Tickets` emits them for an app's own listener, under the name it was given.

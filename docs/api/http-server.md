@@ -162,8 +162,9 @@ The three `serve` methods differ in what stops the server: a signal, a future or
 ## Related
 
 - [../core-pillars/health.md](../core-pillars/health.md) -- health probes semantics
-- [../core-pillars/metrics.md](../core-pillars/metrics.md) -- `/metrics` + `/metrics/manifest`
-- [../core-pillars/config.md](../core-pillars/config.md) -- `/config` endpoint
+- [../core-pillars/metrics.md](../core-pillars/metrics.md) -- `/metrics`
+- [../core-pillars/metrics-manifest.md](../core-pillars/metrics-manifest.md) -- `/metrics/manifest`
+- [../core-pillars/config-reload.md](../core-pillars/config-reload.md) -- `/config` endpoint
 - [../core-pillars/shutdown.md](../core-pillars/shutdown.md) -- pre-stop, K8s drain flow
 - [tls.md](tls.md) -- server TLS, certificate reload, the shared handshake helper
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- automatic wiring

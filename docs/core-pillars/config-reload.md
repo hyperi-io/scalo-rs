@@ -34,17 +34,13 @@ config::registry::on_change("kafka", |new_section| {
 ```
 
 See [reloader.rs](../../src/config/reloader.rs) and [shared.rs](../../src/config/shared.rs).
-`scalo::rules::reloader` builds one for a rule set in a section of the config file ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)), and the contract's `hot_paths` keeps an edit there from rolling the pods ([../deployment/contract.md](../deployment/ports.md#hot-paths)).
+`scalo::rules::reloader` builds one for a rule set in a section of the config file ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)), and the contract's `hot_paths` keeps an edit there from rolling the pods ([../deployment/ports.md#hot-paths](../deployment/ports.md#hot-paths)).
 
 ---
 
 ## `/config` admin endpoint
 
-Set `enable_config_endpoint = true` in `HttpServerConfig` and the app's
-`HttpServer` mounts `GET /config`, returning JSON with every registered section,
-its effective values and its defaults, secrets redacted by name and by
-`SensitiveString`'s `Serialize` impl. The metrics server does not serve it, and
-`ServiceRuntime` starts no `HttpServer`.
+Set `enable_config_endpoint = true` in `HttpServerConfig` to mount `GET /config` on the app's `HttpServer`. It returns JSON with every registered section, its effective values and its defaults. Secrets are redacted by name and by `SensitiveString`'s `Serialize` impl. The metrics server does not serve it and `ServiceRuntime` starts no `HttpServer`.
 
 Opt-in, **off by default** -- it would otherwise expose config on a port reachable
 inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs).

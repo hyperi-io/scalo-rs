@@ -87,11 +87,11 @@ compiled in, so a service's `register_metrics` override describes only its own.
 A name with no labels is one series, whichever handle writes it, so two call sites
 for one event double the count:
 
-- `records_received_total` is counted by `ServiceMetrics::records_received`, once per record, and not by `AppMetrics::record_received` or an `increment` on `AppMetrics::records_received`. That field is the same series, for an app that sets the total with `absolute`.
-- `transport_*` for a scalo transport is counted by the transport itself, under its own `transport` label, and not by the matching `ServiceMetrics::transport_*` method.
+- `records_received_total` is counted by `ServiceMetrics::records_received` once per record. `AppMetrics::record_received` or an `increment` on `AppMetrics::records_received` would count it twice. That field is the same series, for an app that sets the total with `absolute`.
+- `transport_*` for a scalo transport is counted by the transport itself under its own `transport` label. The matching `ServiceMetrics::transport_*` method would count it twice.
 - `transport_*` for a sink or source scalo does not provide is counted by the `ServiceMetrics::transport_*` methods.
-- `transport_sent_*` for a record a `RoutedSender` sends is counted by the transport it routes to, once the record has landed, and not by the `RoutedSender`, which adds no series.
-- `info` is counted by the first `AppMetrics::new` on a `MetricsManager`, which in a service is the runtime's, and not by a later `AppMetrics::new`, which leaves it alone.
+- `transport_sent_*` for a record a `RoutedSender` sends is counted by the transport it routes to once the record has landed. The `RoutedSender` adds no series.
+- `info` is counted by the first `AppMetrics::new` on a `MetricsManager`, which in a service is the runtime's. A later `AppMetrics::new` leaves it alone.
 
 A counter emitted both with and without labels is two series under one name, and a
 `sum()` across labels adds them. Emit it one way.

@@ -8,11 +8,13 @@ The logger redacts credentials and personal data in every line before it is writ
 
 Applied at the write boundary, so it is the catch-all regardless of how a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`, grippo's `scrub::field` rule: a name does when its last words spell one of the `default_sensitive_fields()`, case-insensitively. The name is read word by word, so separators and camelCase do not hide a field: `db_password`, `x-api-key`, `api.key` and `secretAccessKey` all match. A term of six letters or more also ends a last word part-way, as in `PGPASSWORD`. A term earlier in the name does not count, so `token_count`, `tokenizer`, `mapping`, `author`, `bypass` and `session_count` stay in clear.
 
+Two cases differ. A trailing qualifier such as `value`, `header`, `pem`, `hash` or `raw` is dropped first. That makes `password_hash` and `ssl.key.pem` match. And `password`, `passwd`, `passphrase`, `pw`, `authorization` and `authorisation` match as any whole word, as in `password_confirmation`.
+
 Letters in any script count, case-folded, and a lookalike letter reads as the one it imitates, so `ПАРОЛЬ` matches `пароль` and `pаssword`, with a Cyrillic `а`, matches `password`. A field with no letter or digit can match no name: `setup` refuses it with `LoggerError::SensitiveField`, and `MaskingLayer` and `mask_sensitive_string` skip it with one warning.
 
 The default list covers passwords, tokens, API keys, secrets, keys a qualifying word makes a credential (`signing_key`, `tls_key`, `ssh_key` and the rest, where `routing_key` is not one), auth and session values, certificates, connection strings, and personal data (`ssn`, `credit_card`, `card_number`, `cvv`, `pin`, `email`, `phone`). `tfn` and `medicare` are not on it, and `logger.scrub.pii.regions: [au]` masks them by value. scalo-py's logger uses the same list and the same rule, and both are checked against one corpus, `tests/fixtures/credential_masking_parity.json`.
 
-JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Every string, the message included, is then masked by gitleaks' secret rules and as text, as below.
+JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Under a key holding the word `headers`, such as `request_headers`, every pair's value is masked whatever the header's name. That includes `["accept", "application/json"]`. Every string, the message included, is then masked by gitleaks' secret rules and as text, as below.
 
 Extend rather than replace:
 
@@ -65,29 +67,11 @@ Beyond URL passwords and bearer tokens, masking reads names, not values. grippo'
 
 With `logger.hash_redaction: true` a secret or personal value becomes `[<RULE>_<32 hex>]`, the first 16 bytes of HMAC-SHA384 over it, so one address logs as one `[EMAIL_...]` token a search can follow. The key is `LOG_SCRUB_HASH_KEY` (16 bytes or more, else `setup` fails with `LoggerError::HashKey`), or a random key per process when unset. Share the key with scalo-py and both hash alike. A value masked for its field name is hashed the same way, as `[CREDENTIAL_FIELD_<32 hex>]`.
 
-The `logger.scrub` options add to what masking checks. Every option is off or empty by default, and one that names nothing fails `setup` with `LoggerError::Scrub`.
+---
 
-Matching:
+## Scrub options
 
-- `pii.regions` masks national ids for these regions. `au` masks the ABN, ACN, Medicare and TFN, each confirmed by its check digit and a keyword before it, as in `TFN 123 456 782`.
-- `secrets.config_file` is a gitleaks-format TOML whose rules run beside the bundled ones.
-
-Allowlists:
-
-- `allow` holds allowlists in gitleaks' format (`regexes`, `stopwords`, `regexTarget`, `condition`) that spare a find of any check.
-- `allow_rules` is the same, each with `rules` naming the rule ids it spares.
-- `allow_marker` set to `honour` lets a `gitleaks:allow` in a line spare it from the secret rules. It is `ignore` by default, since whoever writes part of a line can write the marker.
-
-Observing and leaving alone:
-
-- `observe_rules` lists rule ids whose finds are left in place, and `log_redactions_total` doesn't count them.
-- `except_fields` lists JSON field paths left in clear, exact or everything below a `.*`, such as `fields.request_digest`.
-- `log_fp` lists log values left alone by default to check like any other, such as `epoch_ms`, or `all`.
-- `skip_log_fp` lists log values to leave alone, such as `digit_columns`, the one checked by default.
-
-The keys and their formats are scalo-py's, so one `logger.scrub` block serves both.
-
-With `metrics` on, each masked value adds to `log_redactions_total`, labelled by the rule that found it.
+The `logger.scrub` options add to what masking checks. Every option is off or empty by default. An option that names nothing fails `setup` with `LoggerError::Scrub`. The keys and their formats are scalo-py's so one `logger.scrub` block serves both. With `metrics` on, each masked value adds to `log_redactions_total`, labelled by the rule that found it.
 
 ```yaml
 logger:
@@ -96,6 +80,24 @@ logger:
       regions: [au]
     except_fields: [fields.request_digest]
 ```
+
+### Matching
+
+- `pii.regions` masks national ids for these regions. `au` masks the ABN, ACN, Medicare and TFN, each confirmed by its check digit and a keyword before it, as in `TFN 123 456 782`.
+- `secrets.config_file` is a gitleaks-format TOML whose rules run beside the bundled ones.
+
+### Allowlists
+
+- `allow` holds allowlists in gitleaks' format (`regexes`, `stopwords`, `regexTarget`, `condition`) that spare a find of any check.
+- `allow_rules` is the same, each with `rules` naming the rule ids it spares.
+- `allow_marker` set to `honour` lets a `gitleaks:allow` in a line spare it from the secret rules. It is `ignore` by default, since whoever writes part of a line can write the marker.
+
+### Observing and leaving alone
+
+- `observe_rules` lists rule ids whose finds are left in place, and `log_redactions_total` doesn't count them.
+- `except_fields` lists JSON field paths left in clear, exact or everything below a `.*`, such as `fields.request_digest`.
+- `log_fp` lists log values left alone by default to check like any other, such as `epoch_ms`, or `all`.
+- `skip_log_fp` lists log values to leave alone, such as `digit_columns`, the one checked by default.
 
 ---
 

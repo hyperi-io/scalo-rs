@@ -21,7 +21,7 @@ The table lists each probe, what it means, when it fails and what Kubernetes doe
 | `/livez` | Liveness -- process alive | Never (always 200) | Kill + restart pod |
 | `/readyz` | Readiness -- started + deps OK + app says ready | Not started, `Unhealthy` component, or callback false | Remove from Service endpoints (no traffic), don't restart |
 
-`/readyz` fails when the runtime has not handed control to the app yet, OR the registry has an `Unhealthy` component, OR the readiness callback returns false.
+`/readyz` fails when the runtime has not handed control to the app yet, the registry has an `Unhealthy` component, or the readiness callback returns false. While the service is parked at the [idle gate](lifecycle.md) the callback is skipped and `/readyz` answers 200 unless a component is `Unhealthy`.
 
 That is the whole surface. There are no aliases and no startup endpoint --
 every retired path returns 404. A `startupProbe` targets `/livez`.
@@ -111,9 +111,8 @@ pub enum HealthStatus { Healthy, Degraded, Unhealthy }
 `Degraded` fits a half-open circuit, an active fallback or elevated latency.
 
 `is_ready()` (registry: no component `Unhealthy`) is the readiness predicate --
-degraded still serves. `is_healthy()` (registry: all `Healthy`) is strict, used
-for detailed status output, not the K8s probe. Both are registry-level methods,
-not on the enum.
+degraded still serves. `is_healthy()` (registry: all `Healthy`) is strict and feeds
+detailed status output. Both methods live on `HealthRegistry`.
 
 ### Report-only components
 
@@ -204,6 +203,7 @@ The table lists the public health items and what each does.
 | Item | Purpose |
 | --- | --- |
 | `HealthRegistry::register(name, fn)` | Add a component health-check callback |
+| `HealthRegistry::register_scoped(name, fn)` | Add a check removed when its `HealthRegistration` drops |
 | `HealthRegistry::is_healthy() -> bool` | All components `Healthy` |
 | `HealthRegistry::is_ready() -> bool` | No components `Unhealthy` |
 | `HealthRegistry::components()` | Snapshot as `Vec<(String, HealthStatus)>` |
