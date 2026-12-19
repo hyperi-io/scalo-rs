@@ -219,6 +219,12 @@ fn restriction_reason(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grippo::expr::{Node, NodeKind, Options};
+
+    /// cel's syntax tree of `expr`, with `matches()` allowed so every call parses.
+    fn parse(expr: &str) -> Result<Node, grippo::expr::RefusalError> {
+        grippo::expr::parse(expr, &Options::default().with_allow_regex(true))
+    }
 
     fn is_ident_char(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
@@ -512,7 +518,7 @@ mod tests {
         };
         for name in ["exists", "exists_one", "existsOne"] {
             let expr = format!("[1, 2].{name}(v, v > 1)");
-            assert!(cel::Program::compile(&expr).is_ok(), "{expr} is not CEL");
+            assert!(parse(&expr).is_ok(), "{expr} is not CEL");
             let refused = check_profile(&expr);
             assert_eq!(refused.len(), 1, "{expr}: {refused:?}");
             assert!(
@@ -682,7 +688,7 @@ mod tests {
 
     /// Every form is valid CEL that runs the call, so the profile has to refuse it.
     fn assert_refused(form: &str, expr: &str, name: &str) {
-        if let Err(e) = cel::Program::compile(expr) {
+        if let Err(e) = parse(expr) {
             panic!("{form}: {expr:?} is not valid CEL, so it proves nothing: {e}");
         }
         let errors = check_profile(expr);
@@ -739,10 +745,7 @@ mod tests {
             "x == 1 // \"\n",
             "x == 1 // matches(\r || x == 2",
         ] {
-            assert!(
-                cel::Program::compile(expr).is_ok(),
-                "{expr:?} is not valid CEL"
-            );
+            assert!(parse(expr).is_ok(), "{expr:?} is not valid CEL");
             assert_eq!(check_profile(expr), [] as [String; 0], "{expr:?}");
         }
     }
@@ -760,7 +763,7 @@ mod tests {
         let errors = check_profile(expr);
         assert_eq!(errors.len(), 1, "{expr:?}: {errors:?}");
         assert!(errors[0].contains("can't read"), "{expr:?}: {errors:?}");
-        assert!(cel::Program::compile(expr).is_err(), "{expr:?} parsed");
+        assert!(parse(expr).is_err(), "{expr:?} parsed");
     }
 
     /// With no closing triple quote, cel reads an empty literal and opens a new
@@ -768,7 +771,7 @@ mod tests {
     #[test]
     fn an_unclosed_triple_quote_is_an_empty_literal_then_a_new_one() {
         let expr = r#""""a" || x.matches("a")"#;
-        assert!(cel::Program::compile(expr).is_err(), "{expr:?} parsed");
+        assert!(parse(expr).is_err(), "{expr:?} parsed");
         let found = scan_profile(expr, &ProfileConfig::default());
         let named: Vec<&str> = found
             .iter()
@@ -867,28 +870,6 @@ mod tests {
         }
     }
 
-    /// Whether any macro in `e` expanded to a comprehension.
-    fn iterates(e: &cel::IdedExpr) -> bool {
-        use cel::common::ast::{EntryExpr, Expr, IdedEntryExpr};
-        fn entry(e: &IdedEntryExpr) -> bool {
-            match &e.expr {
-                EntryExpr::StructField(f) => iterates(&f.value),
-                EntryExpr::MapEntry(m) => iterates(&m.key) || iterates(&m.value),
-            }
-        }
-        match &e.expr {
-            Expr::Comprehension(_) => true,
-            Expr::Call(c) => {
-                c.target.as_deref().is_some_and(iterates) || c.args.iter().any(iterates)
-            }
-            Expr::List(l) => l.elements.iter().any(iterates),
-            Expr::Map(m) => m.entries.iter().any(entry),
-            Expr::Struct(s) => s.entries.iter().any(entry),
-            Expr::Select(s) => iterates(&s.operand),
-            Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => false,
-        }
-    }
-
     /// Mix `cases` expressions from `seed` and, for each one cel parses, require
     /// the scan to report exactly the calls cel's parser read that the default
     /// profile refuses. Returns how many cel parsed.
@@ -899,19 +880,22 @@ mod tests {
             let head: String = (0..=rng.below(10)).map(|_| rng.pick(PIECES)).collect();
             let shape = rng.pick(SHAPES);
             let expr = shape.replace("{h}", &head).replace("{c}", rng.pick(CALLS));
-            let Ok(program) = cel::Program::compile(&expr) else {
+            let Ok(tree) = parse(&expr) else {
                 continue;
             };
             parsed += 1;
-            let references = program.references();
             // Operators are named with punctuation, and a leading-dot call keeps its dot.
-            let called: Vec<&str> = references
-                .functions()
-                .into_iter()
-                .map(|f| f.trim_start_matches('.'))
+            let called: Vec<&str> = tree
+                .walk()
+                .filter_map(|node| match &node.kind {
+                    NodeKind::Call { function, .. } => Some(function.trim_start_matches('.')),
+                    _ => None,
+                })
                 .filter(|f| f.bytes().all(is_ident_char) && !ALLOWED_FUNCTIONS.contains(f))
                 .collect();
-            let iterated = iterates(program.expression());
+            let iterated = tree
+                .walk()
+                .any(|node| matches!(node.kind, NodeKind::Comprehension { .. }));
             let flagged: Vec<&str> = scan_profile(&expr, &ProfileConfig::default())
                 .iter()
                 .filter_map(|d| d.span.map(|s| &expr[s.start..s.end]))
