@@ -19,7 +19,7 @@ flowchart LR
     accDescr: The memory guard, and the held-answer bytes of a governed gRPC or HTTP receive server, feed the UnifiedPressure latch as HARD sources. While the latch holds, the inbound gate pauses the receiver and the byte budget controller shrinks the sub-block size the batch engine uses.
 
     memory["MemoryGuard"]
-    ackheld["Held answers<br/>gRPC, HTTP receive"]
+    ackheld["Held answers<br/>gRPC, HTTP"]
     latch["UnifiedPressure<br/>latch"]
     gate["InboundGate"]
     budget["ByteBudget<br/>Controller"]

@@ -58,7 +58,7 @@ flowchart LR
     state{"work_state?"}
     run["run_service"]
     park["Park on<br/>config change"]
-    reload["Reload: load_config,<br/>on_config_loaded"]
+    reload["Reload<br/>on_config_loaded"]
     exit(["Exit 0"])
 
     load --> build

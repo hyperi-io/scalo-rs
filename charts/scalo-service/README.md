@@ -7,13 +7,13 @@ An assembler builds the thin chart from the service's contract and the scalo-ser
 ```mermaid
 flowchart LR
   accTitle: L4 Detail -- scalo-service thin chart
-  accDescr: The app writes its deployment contract. An assembler combines it with the scalo-service skeleton and schema into a thin chart. The thin chart depends on the scalo-service library and renders the Kubernetes manifests.
-  A[app generate-artefacts] --> C[deployment-contract.json]
+  accDescr: The app writes its deployment contract. An assembler combines it with the scalo-service skeleton and schema into a thin chart. The thin chart depends on the scalo-service library, which renders the Kubernetes manifests.
+  A["app generate-<br/>artefacts"] --> C["deployment-<br/>contract.json"]
   C --> S[assembler]
-  K[scalo-service skeleton + schema] --> S
+  K["skeleton<br/>and schema"] --> S
   S --> T[thin chart]
-  T -->|depends on| L[scalo-service library]
-  T --> M[Kubernetes manifests]
+  T --> L["scalo-service<br/>library"]
+  L --> M["Kubernetes<br/>manifests"]
   classDef default fill:#F8FAFC,stroke:#64748B,stroke-width:1px,color:#0F172A
 ```
 
