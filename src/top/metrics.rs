@@ -8,13 +8,18 @@
 
 //! Prometheus text exposition format parser and HTTP scraper.
 //!
-//! Parses the plain-text format from `/metrics` endpoints into typed samples.
+//! Reads the plain-text format from `/metrics` endpoints into typed samples
+//! through grippo's Prometheus reader.
 //! Uses raw TCP for HTTP GET to avoid async runtime conflicts in the TUI loop.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
+
+use grippo::format::prometheus::{PrometheusLine, PrometheusReader};
+use grippo::parse::Fields;
+use grippo::path::keys;
 
 use super::TopError;
 
@@ -73,6 +78,17 @@ pub enum MetricType {
 }
 
 impl MetricType {
+    /// The type a `# TYPE` line names. Any other name is untyped.
+    fn from_type_name(name: &str) -> Self {
+        match name {
+            "counter" => Self::Counter,
+            "gauge" => Self::Gauge,
+            "histogram" => Self::Histogram,
+            "summary" => Self::Summary,
+            _ => Self::Untyped,
+        }
+    }
+
     /// Short display label.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -98,189 +114,66 @@ pub struct ScrapeResult {
 
 /// Parse Prometheus text exposition format into metric samples.
 ///
-/// Handles `# HELP`, `# TYPE`, and metric lines. Skips blank lines
-/// and unknown comments.
+/// Reads each line with grippo's [`PrometheusReader`], so `# HELP`, `# TYPE`,
+/// quoted UTF-8 names and `OpenMetrics` exemplars are read as grippo reads
+/// them. A line the reader rejects is skipped, so one bad line never drops a
+/// scrape.
 #[must_use]
 pub fn parse_prometheus(text: &str) -> ScrapeResult {
     let mut result = ScrapeResult::default();
-    let mut types: HashMap<String, MetricType> = HashMap::new();
+    let mut reader = PrometheusReader::new();
+    let mut fields = Fields::new();
 
     for line in text.lines() {
-        let line = line.trim();
-
-        if line.is_empty() {
-            continue;
-        }
-
-        // # HELP metric_name Some description
-        if let Some(rest) = line.strip_prefix("# HELP ") {
-            if let Some((name, help)) = rest.split_once(' ') {
-                result.help.insert(name.to_string(), help.to_string());
+        fields.clear();
+        match reader.line(line.as_bytes(), &mut fields) {
+            Ok(PrometheusLine::Sample(_)) => result.samples.extend(sample_from(&fields)),
+            Ok(PrometheusLine::Directive) => {
+                if let Some(family) = reader.family()
+                    && let Some(help) = &family.help
+                {
+                    result.help.insert(family.name.clone(), help.clone());
+                }
             }
-            continue;
-        }
-
-        // # TYPE metric_name type
-        if let Some(rest) = line.strip_prefix("# TYPE ") {
-            if let Some((name, type_str)) = rest.split_once(' ') {
-                let mt = match type_str {
-                    "counter" => MetricType::Counter,
-                    "gauge" => MetricType::Gauge,
-                    "histogram" => MetricType::Histogram,
-                    "summary" => MetricType::Summary,
-                    _ => MetricType::Untyped,
-                };
-                types.insert(name.to_string(), mt);
-            }
-            continue;
-        }
-
-        // Skip other comments
-        if line.starts_with('#') {
-            continue;
-        }
-
-        // Parse metric line: name{labels} value [timestamp]
-        if let Some(sample) = parse_metric_line(line, &types) {
-            result.samples.push(sample);
+            Ok(_) | Err(_) => {}
         }
     }
 
     result
 }
 
-/// Parse a single metric line.
-fn parse_metric_line(line: &str, types: &HashMap<String, MetricType>) -> Option<MetricSample> {
-    let (name_and_labels, rest) = if let Some(brace_start) = line.find('{') {
-        // Has labels: metric_name{labels} value
-        let brace_end = brace_start + 1 + unquoted(&line[brace_start + 1..], '}').next()?;
-        let name = &line[..brace_start];
-        let label_str = &line[brace_start + 1..brace_end];
-        let after_brace = line[brace_end + 1..].trim();
-        let labels = parse_labels(label_str);
-        ((name.to_string(), labels), after_brace.to_string())
-    } else {
-        // No labels: metric_name value
-        let (name, value_str) = line.split_once(' ')?;
-        ((name.to_string(), HashMap::new()), value_str.to_string())
-    };
+/// The sample the reader wrote into `fields`, or `None` without a numeric value.
+fn sample_from(fields: &Fields<'_>) -> Option<MetricSample> {
+    let mut name: Option<String> = None;
+    let mut value: Option<f64> = None;
+    let mut metric_type = MetricType::Untyped;
+    let mut labels: HashMap<String, String> = HashMap::new();
 
-    let (name, labels) = name_and_labels;
-
-    // Parse value (first token, ignore optional timestamp)
-    let value_str = rest.split_whitespace().next()?;
-    let value = parse_value(value_str)?;
-
-    // Look up metric type from earlier # TYPE declaration
-    // Strip suffixes for histogram/summary sub-metrics
-    let base_name = strip_metric_suffix(&name);
-    let metric_type = types
-        .get(&name)
-        .or_else(|| types.get(base_name))
-        .copied()
-        .unwrap_or(MetricType::Untyped);
-
-    Some(MetricSample {
-        name,
-        labels,
-        value,
-        metric_type,
-    })
-}
-
-/// Parse label pairs from `key="value",key2="value2"` format.
-fn parse_labels(label_str: &str) -> HashMap<String, String> {
-    let mut labels = HashMap::new();
-
-    for pair in split_label_pairs(label_str) {
-        if let Some((key, value)) = pair.split_once('=') {
-            let key = key.trim();
-            let value = value.trim();
-            let quoted = value.strip_circumfix('"', '"').unwrap_or(value);
-            if !key.is_empty() {
-                labels.insert(key.to_string(), unescape(quoted));
+    for (field, field_value) in fields.iter() {
+        let Ok(text) = std::str::from_utf8(&field_value.bytes) else {
+            continue;
+        };
+        match field {
+            "name" => name = Some(text.to_owned()),
+            "value" => value = text.parse().ok(),
+            "type" => metric_type = MetricType::from_type_name(text),
+            _ => {
+                let mut parts = keys(field);
+                if parts.next().as_deref() == Some("labels")
+                    && let Some(label) = parts.next()
+                {
+                    labels.insert(label.into_owned(), text.to_owned());
+                }
             }
         }
     }
 
-    labels
-}
-
-/// Byte offsets of each `target` in `s` outside a quoted label value, where
-/// `\"` and `\\` inside quotes don't end the value.
-fn unquoted(s: &str, target: char) -> impl Iterator<Item = usize> + '_ {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    s.char_indices().filter_map(move |(i, c)| {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            _ if c == target && !in_quotes => return Some(i),
-            _ => {}
-        }
-        None
+    Some(MetricSample {
+        name: name?,
+        labels,
+        value: value?,
+        metric_type,
     })
-}
-
-/// A label value with the exposition format's `\\`, `\"` and `\n` escapes undone.
-fn unescape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
-}
-
-/// Split label string by commas, respecting quoted values.
-fn split_label_pairs(s: &str) -> Vec<&str> {
-    let mut pairs = Vec::new();
-    let mut start = 0;
-
-    for i in unquoted(s, ',') {
-        let pair = s[start..i].trim();
-        if !pair.is_empty() {
-            pairs.push(pair);
-        }
-        start = i + 1;
-    }
-
-    // Last pair
-    let last = s[start..].trim();
-    if !last.is_empty() {
-        pairs.push(last);
-    }
-
-    pairs
-}
-
-/// Parse a Prometheus value (handles NaN, +Inf, -Inf).
-fn parse_value(s: &str) -> Option<f64> {
-    match s {
-        "NaN" => Some(f64::NAN),
-        "+Inf" => Some(f64::INFINITY),
-        "-Inf" => Some(f64::NEG_INFINITY),
-        _ => s.parse().ok(),
-    }
-}
-
-/// Strip histogram/summary suffixes to find base metric name.
-fn strip_metric_suffix(name: &str) -> &str {
-    for suffix in &["_bucket", "_count", "_sum", "_total", "_created", "_info"] {
-        if let Some(base) = name.strip_suffix(suffix) {
-            return base;
-        }
-    }
-    name
 }
 
 /// Fetch metrics from an HTTP endpoint using raw TCP.
@@ -454,17 +347,69 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_skips_blank_and_comments() {
+    fn test_parse_skips_blank_comments_and_bad_lines() {
         let text = concat!(
             "# This is a random comment\n",
             "\n",
             "metric_a 1\n",
+            "metric_bad not_a_number\n",
+            "metric_open{a=\"1\" 5\n",
+            "# TYPE metric_c nonsense\n",
             "\n",
             "# Another comment\n",
             "metric_b 2\n",
         );
         let result = parse_prometheus(text);
-        assert_eq!(result.samples.len(), 2);
+        let names: Vec<&str> = result.samples.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["metric_a", "metric_b"]);
+    }
+
+    /// A sample takes the type of the family the last `# TYPE` named, and a
+    /// type name the formats leave out reads as untyped.
+    #[test]
+    fn test_parse_type_mapping() {
+        let cases = [
+            ("summary", "m_sum 3", MetricType::Summary),
+            ("summary", r#"m{quantile="0.5"} 3"#, MetricType::Summary),
+            ("counter", "m_total 3", MetricType::Counter),
+            ("untyped", "m 3", MetricType::Untyped),
+            ("unknown", "m 3", MetricType::Untyped),
+            ("gaugehistogram", "m_gcount 3", MetricType::Untyped),
+            ("gauge", "other 3", MetricType::Untyped),
+        ];
+        for (kind, sample, expected) in cases {
+            let result = parse_prometheus(&format!("# TYPE m {kind}\n{sample}\n"));
+            assert_eq!(result.samples.len(), 1, "{kind} {sample}");
+            assert_eq!(result.samples[0].metric_type, expected, "{kind} {sample}");
+        }
+    }
+
+    #[test]
+    fn test_parse_help_escapes() {
+        let result = parse_prometheus("# HELP m line one\\nline two \\\\ done\nm 1\n");
+        assert_eq!(result.help.get("m").unwrap(), "line one\nline two \\ done");
+    }
+
+    /// A quoted name and a quoted label name holding a dot, as Prometheus 3 writes them.
+    #[test]
+    fn test_parse_quoted_utf8_names() {
+        let result = parse_prometheus("{\"my.metric\", \"my.label\"=\"x\", plain=\"y\"} 7\n");
+        assert_eq!(result.samples.len(), 1);
+        let sample = &result.samples[0];
+        assert_eq!(sample.name, "my.metric");
+        assert_eq!(sample.labels.get("my.label").unwrap(), "x");
+        assert_eq!(sample.labels.get("plain").unwrap(), "y");
+        assert_eq!(sample.labels.len(), 2);
+    }
+
+    /// An `OpenMetrics` exemplar's labels and value stay out of the sample.
+    #[test]
+    fn test_parse_exemplar_ignored() {
+        let text = "m_bucket{le=\"1\"} 5 # {trace_id=\"abc\"} 0.5 1625000000\n";
+        let sample = &parse_prometheus(text).samples[0];
+        assert_eq!(sample.labels.len(), 1);
+        assert_eq!(sample.labels.get("le").unwrap(), "1");
+        assert_eq!(sample.value, 5.0);
     }
 
     #[test]

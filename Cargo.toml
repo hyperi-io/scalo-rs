@@ -176,7 +176,7 @@ cli-service = ["cli", "health", "metrics", "memory", "scaling", "shutdown", "gov
 
 # Folded into cli-service: docs/core-pillars/lifecycle.md
 lifecycle = ["config", "tokio", "tracing"]
-top = ["cli-service", "ratatui"]
+top = ["cli-service", "ratatui", "grippo/format-prometheus"]
 # `bench-memory` and `ServiceApp::bench_pipeline`: docs/deployment/contract.md#memory
 bench-memory = ["cli-service", "deployment", "transport-memory"]
 
