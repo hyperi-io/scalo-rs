@@ -446,9 +446,9 @@ rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["
 rdkafka = { version = ">=0.40.0, <0.41", default-features = false, features = ["cmake-build", "ssl-vendored", "zstd", "libz", "tokio"], optional = true }
 # Reads MDM managed preferences for the managed config layer.
 plist = { version = ">=1.10.5, <2", default-features = false, optional = true }
-# Reads the system proxy for `proxy: system`. Held to the 0.7 line hyper-util's
+# Reads the system proxy for `proxy: system`. Held to the line hyper-util's
 # `client-proxy-system` takes, so a consumer's macOS build compiles one copy.
-system-configuration = { version = ">=0.7.0, <0.8", optional = true }
+system-configuration = { version = ">=0.8.0, <0.9", optional = true }
 
 # The process's user, which owns an operator's OpenSSL config for the Kafka TLS floor.
 [target.'cfg(unix)'.dependencies]
