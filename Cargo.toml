@@ -120,9 +120,9 @@ metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep
 # `metrics` enables `otel-metrics`, never the reverse: the other direction is a cargo feature cycle.
 # `opentelemetry-http` and the rest after it carry an export to an `https://` collector on
 # scalo's client TLS, which also needs `tls`. All are in the graph through opentelemetry-otlp.
-otel = ["dep:opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "dep:opentelemetry-resource-detectors", "tracing", "tracing-opentelemetry", "serde_json", "dep:opentelemetry-http", "dep:tonic", "tonic/channel", "tonic/codegen", "dep:hyper-util", "dep:http", "tokio"]
+otel = ["dep:opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "dep:opentelemetry-resource-detectors", "tracing", "serde_json", "dep:opentelemetry-http", "dep:tonic", "tonic/channel", "tonic/codegen", "dep:hyper-util", "dep:http", "tokio"]
 otel-metrics = ["otel", "metrics-process", "concurrency", "metrics-util", "metrics-exporter-opentelemetry", "opentelemetry_sdk/rt-tokio", "tokio", "dashmap"]
-otel-tracing = ["otel", "opentelemetry_sdk/rt-tokio", "tokio", "tracing-subscriber"]
+otel-tracing = ["otel", "opentelemetry_sdk/rt-tokio", "tokio", "tracing-subscriber", "tracing-opentelemetry"]
 
 service-metrics = ["metrics"]
 
