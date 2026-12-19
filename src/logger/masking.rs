@@ -12,10 +12,10 @@
 //! redacts sensitive field values before writing to the underlying
 //! destination, through a grippo [`Scrubber`].
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
-use std::fmt::Write as _;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -405,7 +405,9 @@ impl<W: io::Write> MaskingWriter<W> {
                 self.service_name.as_deref(),
                 self.service_version.as_deref(),
             );
-            escape_line_breaks(&mut self.line);
+            if let Cow::Owned(escaped) = grippo::text::escape_line_breaks(&self.line) {
+                self.line = escaped;
+            }
         } else if let Some(scrubber) = self.scrubber.as_deref() {
             redact_text_line(&mut self.line, scrubber);
         }
@@ -527,37 +529,6 @@ thread_local! {
     /// This thread's key index and splice buffer for JSON lines.
     static KEYS: std::cell::RefCell<(KeyIndex, Vec<u8>)> =
         const { std::cell::RefCell::new((KeyIndex::new(), Vec::new())) };
-}
-
-/// Whether `c` is a C1 control or a line or paragraph separator, which some
-/// readers split a line on.
-fn breaks_lines(c: char) -> bool {
-    matches!(c, '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
-}
-
-/// Write each [`breaks_lines`] char in `line` as a `\uXXXX` escape. In a JSON
-/// line they sit only inside strings, where the escape is the same char.
-fn escape_line_breaks(line: &mut Vec<u8>) -> bool {
-    // Their UTF-8 encodings open with 0xC2 or 0xE2.
-    if !line.iter().any(|&b| b == 0xc2 || b == 0xe2) {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(line) else {
-        return false;
-    };
-    if !text.chars().any(breaks_lines) {
-        return false;
-    }
-    let mut out = String::with_capacity(text.len() + 12);
-    for c in text.chars() {
-        if breaks_lines(c) {
-            let _ = write!(out, "\\u{:04x}", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-    *line = out.into_bytes();
-    true
 }
 
 /// Append `line` to `out` without its ANSI control sequences (`ESC [` ...
