@@ -10,6 +10,9 @@
 //!
 //! Provides container-aware path resolution that works identically in
 //! Kubernetes, Docker, and local development environments.
+//!
+//! With the `tokio` feature it also sizes the Tokio runtime:
+//! `worker_threads` and `multi_thread`.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -156,6 +159,47 @@ impl Default for RuntimePaths {
     }
 }
 
+/// The fewest Tokio workers [`worker_threads`] returns.
+///
+/// `available_parallelism` rounds a fractional CPU quota down to 1, and on one
+/// worker a synchronous Kafka poll starves `/livez`, so the probe restarts a
+/// healthy pod.
+#[cfg(feature = "tokio")]
+const MIN_WORKER_THREADS: usize = 2;
+
+/// The Tokio worker count: `TOKIO_WORKER_THREADS` when it parses to above 0,
+/// else [`std::thread::available_parallelism`], never below 2.
+#[cfg(feature = "tokio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+#[must_use]
+pub fn worker_threads() -> usize {
+    worker_threads_from(
+        std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+    )
+}
+
+/// [`worker_threads`] over given inputs.
+#[cfg(feature = "tokio")]
+fn worker_threads_from(requested: Option<&str>, available: usize) -> usize {
+    requested
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|threads| *threads > 0)
+        .unwrap_or(available)
+        .max(MIN_WORKER_THREADS)
+}
+
+/// A multi-thread Tokio runtime builder with [`worker_threads`] workers and
+/// every driver enabled.
+#[cfg(feature = "tokio")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
+#[must_use]
+pub fn multi_thread() -> tokio::runtime::Builder {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.worker_threads(worker_threads()).enable_all();
+    builder
+}
+
 /// The bare-metal app name: `explicit`, then `APP_NAME`, then the program name, then [`DEFAULT_APP_NAME`].
 fn resolve_app_name(explicit: Option<&str>) -> String {
     app_name_from(
@@ -223,6 +267,36 @@ mod tests {
         // Local paths should be in home directory, not /app
         assert!(!paths.config_dir.starts_with("/app"));
         assert!(!paths.data_dir.starts_with("/app"));
+    }
+
+    /// `TOKIO_WORKER_THREADS` sets the count when it parses to above 0, nothing
+    /// else does and the count never falls below 2. The builder starts that
+    /// many workers with the time driver on.
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn worker_threads_follow_the_env_and_floor_at_two() {
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let fallback = available.max(2);
+        let cases = [
+            ("unset", None, fallback),
+            ("0 is not a count", Some("0"), fallback),
+            ("junk", Some("many"), fallback),
+            ("a negative number", Some("-3"), fallback),
+            ("blank", Some(""), fallback),
+            ("1 is raised to the floor", Some("1"), 2),
+            ("2", Some("2"), 2),
+            ("8", Some("8"), 8),
+        ];
+        for (name, value, want) in cases {
+            temp_env::with_var("TOKIO_WORKER_THREADS", value, || {
+                assert_eq!(worker_threads(), want, "{name}");
+                let runtime = multi_thread().build().expect("the runtime builds");
+                assert_eq!(runtime.metrics().num_workers(), want, "{name}: workers");
+                runtime.block_on(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                });
+            });
+        }
     }
 
     #[test]

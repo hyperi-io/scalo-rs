@@ -158,10 +158,13 @@ The main public items of `env.rs` and `runtime.rs`:
 | `RuntimePaths::discover_for_app(env, app_name)` | Paths for `env`, bare-metal dirs named `app_name` |
 | `RuntimePaths::ensure_dirs()` | `mkdir -p` everything |
 | `RuntimePaths::all_exist()` | Whether every path exists |
+| `runtime::worker_threads()` | Tokio workers: `TOKIO_WORKER_THREADS`, else CPUs, min 2 |
+| `runtime::multi_thread()` | Tokio builder at that count, all drivers on |
 
 </details>
 
 - `runtime_context()` returns `&'static RuntimeContext`.
+- `runtime::worker_threads()` and `runtime::multi_thread()` need the `tokio` feature. A count of 1, from the env or from a fractional CPU quota, becomes 2, so a blocking Kafka poll can't starve `/livez`.
 - `Environment` has `is_container()`, `is_kubernetes()`, `is_docker()` and `is_bare_metal()`. `RuntimeContext` has `is_kubernetes()`, `is_container()` and `is_bare_metal()`.
 - `get_app_env()`, `is_production()` and `is_helm()` are described in [app-env.md](app-env.md).
 
