@@ -197,8 +197,10 @@ pub trait TransportSender: TransportBase {
     /// Send raw bytes to a destination.
     ///
     /// The `destination` semantics depend on the transport:
-    /// - Kafka: topic name (NOT a message/partition key -- scalo does not
-    ///   model per-record partition keys at this layer)
+    /// - Kafka: topic name, and no message key. A record's key goes through
+    ///   [`send_record`](Self::send_record) and
+    ///   [`send_batch`](Self::send_batch), see
+    ///   [`PARTITION_KEY_HEADER`](super::work_batch::PARTITION_KEY_HEADER)
     /// - gRPC: metadata routing key
     /// - HTTP: URL path suffix or ignored
     /// - File: filename suffix or ignored

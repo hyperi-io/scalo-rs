@@ -55,6 +55,8 @@ mod classify;
 mod destinations;
 mod floor_probe;
 mod headers;
+#[cfg(all(test, feature = "transport-kafka-test-support", unix))]
+mod key_tests;
 mod metrics;
 mod openssl_floor;
 mod producer;
@@ -162,16 +164,21 @@ fn active_traceparent() -> Option<String> {
     }
 }
 
-/// Build one produce record for `destination`, carrying `headers` when set and
-/// `timestamp_ms` as the message timestamp. A time before the epoch is left
-/// unset, since a broker rejects a negative timestamp other than -1.
+/// Build one produce record for `destination`, carrying `headers` when set,
+/// `key` as the message key, and `timestamp_ms` as the message timestamp. A
+/// time before the epoch is left unset, since a broker rejects a negative
+/// timestamp other than -1.
 fn produce_record<'a>(
     destination: &'a str,
     payload: &'a [u8],
+    key: Option<&'a [u8]>,
     headers: Option<&OwnedHeaders>,
     timestamp_ms: Option<i64>,
-) -> FutureRecord<'a, str, [u8]> {
+) -> FutureRecord<'a, [u8], [u8]> {
     let mut record = FutureRecord::to(destination).payload(payload);
+    if let Some(key) = key {
+        record = record.key(key);
+    }
     record.timestamp = timestamp_ms.filter(|ms| *ms >= 0);
     match headers {
         Some(h) => record.headers(h.clone()),
@@ -2391,13 +2398,19 @@ impl KafkaTransport {
         producer: &FutureProducer<StatsContext>,
         destination: &str,
         payload: &[u8],
+        key: Option<&[u8]>,
         headers: Option<&OwnedHeaders>,
         timestamp_ms: Option<i64>,
     ) -> Result<DeliveryFuture, SendResult> {
         let mut queue_full_since: Option<std::time::Instant> = None;
         loop {
-            match producer.send_result(produce_record(destination, payload, headers, timestamp_ms))
-            {
+            match producer.send_result(produce_record(
+                destination,
+                payload,
+                key,
+                headers,
+                timestamp_ms,
+            )) {
                 Ok(delivery) => return Ok(delivery),
                 Err((err, _)) => {
                     let queue_full =
@@ -2607,7 +2620,13 @@ impl KafkaTransport {
 
         let traceparent = active_traceparent();
         let headers = headers::for_send(record_headers, traceparent.as_deref());
-        let record = produce_record(destination, payload, headers.as_ref(), None);
+        let record = produce_record(
+            destination,
+            payload,
+            headers::partition_key(record_headers),
+            headers.as_ref(),
+            None,
+        );
 
         let timer = Self::send_timer();
 
@@ -2676,6 +2695,7 @@ impl KafkaTransport {
                     &producer.client,
                     destination,
                     &record.payload,
+                    headers::partition_key(&record.headers),
                     headers,
                     record.metadata.timestamp_ms,
                 )
@@ -2737,7 +2757,8 @@ impl TransportSender for KafkaTransport {
     }
 
     /// Sends the record's payload to its `key` with its headers as Kafka
-    /// headers. Like [`send`](TransportSender::send), it sets no message
+    /// headers, and its [`partition_key`](Record::partition_key) as the
+    /// message key. Like [`send`](TransportSender::send), it sets no message
     /// timestamp.
     async fn send_record(&self, record: &Record) -> SendResult {
         let destination = record.key.as_deref().unwrap_or("");
@@ -2754,8 +2775,10 @@ impl TransportSender for KafkaTransport {
     /// MessageSets from it and the block costs roughly one linger window plus
     /// the broker round-trip. Records keep the default's routing: each goes to
     /// its own `key` (empty when `None`), payload, headers and `timestamp_ms`
-    /// as the message timestamp. A record carries at most 64 headers and 64 KiB
-    /// of header names and values.
+    /// as the message timestamp, and its [`partition_key`](Record::partition_key)
+    /// as the message key, so records with one key share a partition. A record
+    /// carries at most 64 headers and 64 KiB of header names and values, and
+    /// the key header is neither sent nor counted.
     ///
     /// ## Result -- never `Ok` unless every record is handled
     ///
@@ -4066,9 +4089,18 @@ mod tests {
             ("before the epoch", Some(-5), None),
         ];
         for (case, timestamp_ms, want) in cases {
-            let record = produce_record("topic", b"x", None, timestamp_ms);
+            let record = produce_record("topic", b"x", None, None, timestamp_ms);
             assert_eq!(record.timestamp, want, "{case}");
         }
+    }
+
+    /// A produce record keeps the message key it is given, and has none by default.
+    #[test]
+    fn a_produce_record_takes_the_message_key() {
+        let keyed = produce_record("topic", b"x", Some(b"snap-7"), None, None);
+        assert_eq!(keyed.key, Some(&b"snap-7"[..]));
+        let unkeyed = produce_record("topic", b"x", None, None, None);
+        assert_eq!(unkeyed.key, None);
     }
 
     #[test]
