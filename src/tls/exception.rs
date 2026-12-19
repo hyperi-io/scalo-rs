@@ -15,7 +15,9 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use super::lists::{Found, Lists, find, profile_lists, scheme_item, schemes, suite_item, suites};
 use crate::crypto::catalogue::{self, Entry};
 use crate::crypto::presets::{self, Preset};
-use crate::crypto::{CryptoProfile, ExceptionAxis, ExceptionError, TlsException};
+use crate::crypto::{
+    CryptoProfile, ExceptionAxis, ExceptionError, TlsException, built_in_exceptions,
+};
 
 /// A [`TlsException`] resolved to the items it adds to a profile.
 #[derive(Debug, PartialEq, Eq)]
@@ -395,6 +397,14 @@ pub fn names_report() -> String {
         let exception = TlsException::new("extends", "r").extends([entry.name()]);
         let _ = writeln!(out, "  {}: {}", entry.name(), gives(&exception));
     }
+    let _ = writeln!(
+        out,
+        "\nbuilt-in exceptions  (written `exception: <name>`, what each gives profile {})",
+        CryptoProfile::default()
+    );
+    for exception in built_in_exceptions() {
+        let _ = writeln!(out, "  {}: {}", exception.name(), gives(&exception));
+    }
     out
 }
 
@@ -524,6 +534,25 @@ mod tests {
                 ]),
             ),
             (
+                "the public-rest built-in",
+                TlsException::built_in("public-rest").unwrap(),
+                Ok([
+                    none(),
+                    none(),
+                    names(&["x25519"]),
+                    names(&[
+                        "ecdsa_secp256r1_sha256",
+                        "ecdsa_secp521r1_sha512",
+                        "rsa_pss_rsae_sha512",
+                        "rsa_pss_rsae_sha384",
+                        "rsa_pss_rsae_sha256",
+                        "rsa_pkcs1_sha512",
+                        "rsa_pkcs1_sha384",
+                        "rsa_pkcs1_sha256",
+                    ]),
+                ]),
+            ),
+            (
                 "an unknown version",
                 base().versions(["tls11"]),
                 Err("TLS exception `edge` versions: `tls11` is not one this build has"),
@@ -614,6 +643,19 @@ mod tests {
                 .unwrap_err()
                 .contains("preset `public_pki` adds nothing to profile public-web"),
         );
+        let public_rest = TlsException::built_in("public-rest").unwrap();
+        assert!(
+            web(&public_rest)
+                .unwrap_err()
+                .contains("`x25519` is already in profile public-web, and an exception only adds"),
+            "public-rest adds nothing public-web lacks, and says so rather than skip"
+        );
+        assert!(
+            Widening::resolve(CryptoProfile::Cnsa2Strict, &public_rest)
+                .unwrap_err()
+                .to_string()
+                .contains("profile cnsa2-strict takes no exception"),
+        );
     }
 
     /// The settings put an exception's items after the profile's own, take
@@ -697,6 +739,22 @@ mod tests {
                 .openssl()
                 .unwrap()
         };
+        let public_rest = || OpenSslAdditions {
+            groups: vec!["x25519".to_string()],
+            sigalgs: [
+                "ecdsa_secp256r1_sha256",
+                "ecdsa_secp521r1_sha512",
+                "rsa_pss_rsae_sha512",
+                "rsa_pss_rsae_sha384",
+                "rsa_pss_rsae_sha256",
+                "rsa_pkcs1_sha512",
+                "rsa_pkcs1_sha384",
+                "rsa_pkcs1_sha256",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            ..OpenSslAdditions::default()
+        };
         // (case, exception, what it renders to)
         let cases = [
             (
@@ -733,22 +791,12 @@ mod tests {
             (
                 "groups and public_pki",
                 base().groups(["x25519"]).signatures(["public_pki"]),
-                OpenSslAdditions {
-                    groups: vec!["x25519".to_string()],
-                    sigalgs: [
-                        "ecdsa_secp256r1_sha256",
-                        "ecdsa_secp521r1_sha512",
-                        "rsa_pss_rsae_sha512",
-                        "rsa_pss_rsae_sha384",
-                        "rsa_pss_rsae_sha256",
-                        "rsa_pkcs1_sha512",
-                        "rsa_pkcs1_sha384",
-                        "rsa_pkcs1_sha256",
-                    ]
-                    .map(str::to_string)
-                    .to_vec(),
-                    ..OpenSslAdditions::default()
-                },
+                public_rest(),
+            ),
+            (
+                "the public-rest built-in",
+                TlsException::built_in("public-rest").unwrap(),
+                public_rest(),
             ),
         ];
         for (case, exception, want) in cases {
@@ -905,6 +953,8 @@ mod tests {
             "  mozilla-modern: ciphers TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256; \
              groups X25519MLKEM768, x25519, secp256r1; signatures ecdsa_secp256r1_sha256",
             "  iana-recommended: versions TLSv1_2;",
+            "built-in exceptions  (written `exception: <name>`, what each gives profile cnsa2)",
+            "  public-rest: groups x25519; signatures ecdsa_secp256r1_sha256,",
         ] {
             assert!(report.contains(part), "{part}\n{report}");
         }

@@ -87,6 +87,8 @@ Per axis, what the exception does on a Kafka client:
 - `extends` fails the load, since every entry adds a TLS 1.3 suite to `cnsa2`: name the entry's TLS 1.2 suites, groups and signatures instead.
 - `ciphers` names suites as on rustls (`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`), which scalo maps to OpenSSL's names. They replace the two default suites. A TLS 1.3 suite fails the load, because only the floor file sets those.
 
+The `public-rest` built-in ([tls-exceptions.md](tls-exceptions.md#built-in-exceptions)) appends `x25519` to `ssl.curves.list` and the `public_pki` schemes to `ssl.sigalgs.list`, and leaves `ssl.cipher.suites` as it was.
+
 A TLS 1.2 suite with no OpenSSL name fails the load. Once the floor is in place, each distinct set of widened lists is tried once a process on a librdkafka client that is built and dropped without connecting, so a name this OpenSSL lacks fails the load with OpenSSL's own error and the list it was in. An exception needs scalo's `tls` feature, and fails the load without it.
 
 The exception logs one warning per connection, named `kafka <brokers>`, with its reason and the four lists. scalo doesn't see librdkafka's handshakes, so Kafka connections add nothing to `tls_handshakes_total` or `tls_client_handshakes_total`.
