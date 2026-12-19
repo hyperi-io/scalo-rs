@@ -375,6 +375,27 @@ pub trait TransportSender: TransportBase {
         let _ = record;
         None
     }
+
+    /// Whether `cause`, the error of a `Fatal` answer from this sender, means
+    /// its connection or credential has gone stale and
+    /// [`refresh`](Self::refresh) can mend it.
+    ///
+    /// The sink stack calls `refresh` once on such an answer and sends the
+    /// block again once. The default is `false`, so a sender that never asks
+    /// keeps every `Fatal` as it is.
+    fn needs_refresh(&self, cause: &TransportError) -> bool {
+        let _ = cause;
+        false
+    }
+
+    /// Renew the connection or credential [`needs_refresh`](Self::needs_refresh)
+    /// named. Blocks that fail together each call it, so it must tolerate that.
+    ///
+    /// The default fails with [`TransportError::Config`], which leaves the block
+    /// failed with its first cause.
+    fn refresh(&self) -> impl Future<Output = TransportResult<()>> + Send {
+        async { Err(TransportError::Config("this sender cannot refresh".into())) }
+    }
 }
 
 /// Limits for a single byte-aware [`TransportReceiver::recv_limited`] poll.

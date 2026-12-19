@@ -214,6 +214,7 @@ The public items of the `transport` module, each with its job.
 | `TransportSender::send_batch_by(&records, deadline)` | a block answered by a deadline |
 | `TransportSender::confirms_delivery()` | what an `Ok` proves |
 | `TransportSender::dead_letter_reason(&record)` | which records it would dead-letter |
+| `TransportSender::needs_refresh(&cause)` and `refresh()` | whether a `Fatal` cause is a stale connection or credential, and how to renew it, for the sink stack to refresh once and send again |
 | `TransportReceiver::recv(max)` | async batch receive, a `WorkBatch<Token>` |
 | `TransportReceiver::commit(&tokens)` | ack tokens through the same transport |
 | `TransportReceiver::release(&tokens, status)` | ack with the merged delivery status |

@@ -198,6 +198,14 @@ impl TransportSender for AnySender {
             c => c.dyn_dead_letter_reason(record)
         )
     }
+
+    fn needs_refresh(&self, cause: &TransportError) -> bool {
+        each_sender!(self, t => t.needs_refresh(cause), c => c.dyn_needs_refresh(cause))
+    }
+
+    async fn refresh(&self) -> TransportResult<()> {
+        each_sender!(self, t => t.refresh().await, c => c.dyn_refresh().await)
+    }
 }
 
 impl AnySender {
