@@ -278,6 +278,38 @@ pub trait TransportSender: TransportBase {
         }
     }
 
+    /// Send a block and answer each record on its own.
+    ///
+    /// The result holds exactly one entry per record, in record order. A
+    /// caller dead-letters the `Reject`ed records, sends the `Backpressured`
+    /// and `RetryAfter` ones again, and releases the `Ok` ones without
+    /// resending them.
+    ///
+    /// The default sends each record with [`send_record`](Self::send_record).
+    /// `Ok`, `FilteredDlq` and `Reject` do not stop the block. The first
+    /// `Backpressured`, `RetryAfter` or `Fatal` does: every record after it is
+    /// left unsent and takes that same answer. A transport that queues the block
+    /// before it awaits any delivery report overrides this, as it does
+    /// [`send_batch`](Self::send_batch).
+    fn send_batch_each(&self, records: &[Record]) -> impl Future<Output = Vec<SendResult>> + Send {
+        async move {
+            let mut results = Vec::with_capacity(records.len());
+            for record in records {
+                let result = self.send_record(record).await;
+                let stops = result.stops_block();
+                results.push(result);
+                if stops {
+                    break;
+                }
+            }
+            if let Some(stop) = results.last().filter(|r| r.stops_block()) {
+                let stop = stop.clone();
+                results.resize_with(records.len(), || stop.clone());
+            }
+            results
+        }
+    }
+
     /// Send a block, answering by `deadline` whatever the destination does.
     ///
     /// The default runs [`send_batch`](Self::send_batch) under
@@ -681,8 +713,8 @@ mod send_tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
-    /// Answers each record by its payload: `reject`, `wait`, `busy`, `dlq` or
-    /// `ok`, and never answers `hang`. Counts every send.
+    /// Answers each record by its payload: `reject`, `wait`, `busy`, `fatal`,
+    /// `dlq` or `ok`, and never answers `hang`. Counts every send.
     #[derive(Default)]
     struct Scripted {
         sends: AtomicUsize,
@@ -710,6 +742,7 @@ mod send_tests {
                 "reject" => SendResult::Reject(TransportError::Send("refused".into())),
                 "wait" => SendResult::RetryAfter(Duration::from_secs(7)),
                 "busy" => SendResult::Backpressured,
+                "fatal" => SendResult::Fatal(TransportError::Config("gone".into())),
                 "dlq" => SendResult::FilteredDlq,
                 "hang" => std::future::pending().await,
                 _ => SendResult::Ok,
@@ -751,6 +784,54 @@ mod send_tests {
             let sender = Scripted::default();
             let got = sender.send_batch(&block(&payloads)).await;
             assert!(format!("{got:?}").starts_with(want), "{case}: {got:?}");
+            assert_eq!(sender.sends.load(Ordering::SeqCst), sent, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_per_record_default_answers_each_record_and_stops_at_a_retry_or_fatal() {
+        let rejected = r#"Reject(Send("refused"))"#;
+        let gone = r#"Fatal(Config("gone"))"#;
+        // (case, block, answer per record as text, records sent)
+        let cases = [
+            ("all sent", vec!["ok", "ok"], vec!["Ok", "Ok"], 2),
+            (
+                "a reject does not stop the block",
+                vec!["ok", "reject", "ok"],
+                vec!["Ok", rejected, "Ok"],
+                3,
+            ),
+            (
+                "a dead letter does not stop it",
+                vec!["dlq", "ok"],
+                vec!["FilteredDlq", "Ok"],
+                2,
+            ),
+            (
+                "busy leaves the rest unsent",
+                vec!["ok", "busy", "ok", "reject"],
+                vec!["Ok", "Backpressured", "Backpressured", "Backpressured"],
+                2,
+            ),
+            (
+                "a named wait is repeated whole",
+                vec!["wait", "ok"],
+                vec!["RetryAfter(7s)", "RetryAfter(7s)"],
+                1,
+            ),
+            (
+                "fatal keeps its error",
+                vec!["ok", "fatal", "ok"],
+                vec!["Ok", gone, gone],
+                2,
+            ),
+            ("an empty block", vec![], vec![], 0),
+        ];
+        for (case, payloads, want, sent) in cases {
+            let sender = Scripted::default();
+            let got = sender.send_batch_each(&block(&payloads)).await;
+            let got: Vec<String> = got.iter().map(|result| format!("{result:?}")).collect();
+            assert_eq!(got, want, "{case}");
             assert_eq!(sender.sends.load(Ordering::SeqCst), sent, "{case}");
         }
     }

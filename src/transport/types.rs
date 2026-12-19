@@ -200,7 +200,7 @@ impl<T: CommitToken> Message<T> {
 ///
 /// `Fatal` is none of these: the transport itself cannot go on (closed,
 /// misconfigured), so the caller stops, or keeps the records until it is fixed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SendResult {
     /// Message accepted.
     Ok,
@@ -265,6 +265,16 @@ impl SendResult {
             Self::RetryAfter(wait) => Some(*wait),
             _ => None,
         }
+    }
+
+    /// Whether a block answered record by record stops here: `Backpressured`,
+    /// `RetryAfter` and `Fatal` leave the records after them unsent, while `Ok`,
+    /// `FilteredDlq` and `Reject` let the block go on.
+    pub(crate) fn stops_block(&self) -> bool {
+        matches!(
+            self,
+            Self::Backpressured | Self::RetryAfter(_) | Self::Fatal(_)
+        )
     }
 }
 

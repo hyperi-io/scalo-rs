@@ -475,26 +475,10 @@ fn answer(replies: Vec<oneshot::Sender<Joined>>, result: SendResult) {
     let mut replies = replies.into_iter();
     let last = replies.next_back();
     for reply in replies {
-        let _ = reply.send(Joined::Answered(copy_of(&result)));
+        let _ = reply.send(Joined::Answered(result.clone()));
     }
     if let Some(reply) = last {
         let _ = reply.send(Joined::Answered(result));
-    }
-}
-
-/// `result` again, for another caller in the same call.
-fn copy_of(result: &SendResult) -> SendResult {
-    match result {
-        SendResult::Ok => SendResult::Ok,
-        SendResult::Backpressured => SendResult::Backpressured,
-        SendResult::RetryAfter(wait) => SendResult::RetryAfter(*wait),
-        SendResult::Reject(other) => SendResult::Reject(TransportError::Send(other.to_string())),
-        SendResult::FilteredDlq => SendResult::FilteredDlq,
-        SendResult::Fatal(TransportError::Send(message)) => {
-            SendResult::Fatal(TransportError::Send(message.clone()))
-        }
-        // A RouteBatch fails Fatal only with Send, so any other keeps its text.
-        SendResult::Fatal(other) => SendResult::Fatal(TransportError::Send(other.to_string())),
     }
 }
 
