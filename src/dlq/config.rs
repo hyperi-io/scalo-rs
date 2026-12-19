@@ -71,7 +71,7 @@ pub enum DlqMode {
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
 
 /// Top-level DLQ configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct DlqConfig {
@@ -259,7 +259,7 @@ impl ApplyFlatEnv for DlqConfig {
 /// File-based DLQ configuration.
 ///
 /// Writes NDJSON files with automatic rotation and cleanup.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct FileDlqConfig {
@@ -327,7 +327,7 @@ impl FileDlqConfig {
 
 /// Kafka-based DLQ configuration.
 #[cfg(feature = "dlq-kafka")]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct KafkaDlqConfig {
