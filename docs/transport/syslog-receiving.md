@@ -29,6 +29,8 @@ Records wait in a queue of `recv_buffer_size` for `recv`. A full queue stops the
 
 A connection closes after `idle_timeout_ms` with no frame, and when a frame begun has not ended `frame_timeout_ms` after its first byte, so a sender trickling an oversize frame loses its connection. The frame clock runs only while the socket is awaited, never while a full queue holds the reader. Both closes count in `transport_connections_closed_total` with `reason` `idle` or `frame_timeout`.
 
+With the `health` feature each listener registers `transport:syslog:tcp`, `transport:syslog:tls` or `transport:syslog:udp`, healthy while its task runs. A listener whose task ends, by a panic or an abort, reads unhealthy there and makes `transport:syslog` and `is_healthy()` false, so `/readyz` fails.
+
 ---
 
 ## Listen config
