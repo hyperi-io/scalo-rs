@@ -21,6 +21,11 @@ pub struct HttpClientConfig {
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
 
+    /// Longest wait in seconds for the next bytes of a response, reset by each
+    /// read. Ends a stalled body before `timeout_secs`. Default: None (off).
+    #[serde(default)]
+    pub read_timeout_secs: Option<u64>,
+
     /// Maximum number of retries for transient errors. Default: 3.
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
@@ -78,6 +83,7 @@ impl Default for HttpClientConfig {
         Self {
             timeout_secs: default_timeout_secs(),
             connect_timeout_secs: default_connect_timeout_secs(),
+            read_timeout_secs: None,
             max_retries: default_max_retries(),
             min_retry_interval_ms: default_min_retry_interval_ms(),
             max_retry_interval_ms: default_max_retry_interval_ms(),
@@ -110,6 +116,7 @@ mod tests {
         let config = HttpClientConfig::default();
         assert_eq!(config.timeout_secs, 30);
         assert_eq!(config.connect_timeout_secs, 10);
+        assert_eq!(config.read_timeout_secs, None);
         assert_eq!(config.max_retries, 3);
         assert_eq!(config.min_retry_interval_ms, 100);
         assert_eq!(config.max_retry_interval_ms, 30_000);
