@@ -46,7 +46,8 @@
 //!   toggle pause/resume.
 //! - **A hold is bounded in time.** Memory already resident can keep the
 //!   level above `resume_below` with nothing coming in. After `max_hold`
-//!   (default 30 s, `self_regulation.max_hold_secs`) the latch admits one
+//!   (default 30 s, `self_regulation.max_hold_secs`, or the ladder rung of
+//!   `self_regulation.hop_depth` when that is set) the latch admits one
 //!   window and re-arms if the level is still at `pause_above`, so a source
 //!   is never paused for good. Each [`InboundGate`] on the latch resumes once
 //!   per expired hold and stays open until a receive returns records or 2 s

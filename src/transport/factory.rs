@@ -1173,7 +1173,9 @@ fn syslog_listen(
 /// (`governor` feature), for
 /// [`AnyReceiver::from_transport_config_governed`].
 ///
-/// A gRPC receive server reads every field. Other backends build as
+/// A gRPC receive server reads `armed`, `acknowledgements` and `memory_guard`.
+/// An HTTP receive server reads `armed` and `acknowledgements`, and leases no
+/// held bytes on a memory guard. Other backends build as
 /// [`AnyReceiver::from_transport_config_with_governor`] builds them.
 ///
 /// ```rust,ignore
@@ -1188,11 +1190,11 @@ fn syslog_listen(
 #[non_exhaustive]
 #[cfg_attr(
     not(feature = "transport-grpc"),
-    allow(dead_code, reason = "only a gRPC receive server reads the options")
+    allow(dead_code, reason = "only a gRPC receive server reads every option")
 )]
 pub struct ReceiverOptions {
     armed: bool,
-    acknowledgements: super::ack::AcknowledgementsConfig,
+    acknowledgements: Option<super::ack::AcknowledgementsConfig>,
     memory_guard: Option<Arc<crate::memory::MemoryGuard>>,
 }
 
@@ -1219,18 +1221,21 @@ impl ReceiverOptions {
         self
     }
 
-    /// The `acknowledgements` section. Default enabled.
+    /// The `acknowledgements` section. Unset, each backend keeps its own
+    /// default: enabled for gRPC, off for HTTP, so an armed HTTP receiver holds
+    /// only once this enables it.
     #[must_use]
     pub fn acknowledgements(
         mut self,
         acknowledgements: super::ack::AcknowledgementsConfig,
     ) -> Self {
-        self.acknowledgements = acknowledgements;
+        self.acknowledgements = Some(acknowledgements);
         self
     }
 
     /// Lease the bytes of held responses on `guard`, which also sizes the
-    /// default held-byte ceiling at a quarter of its limit.
+    /// default held-byte ceiling at a quarter of its limit. Only a gRPC
+    /// receive server reads it.
     #[must_use]
     pub fn memory_guard(mut self, guard: Arc<crate::memory::MemoryGuard>) -> Self {
         self.memory_guard = Some(guard);
@@ -1246,15 +1251,33 @@ fn governed_grpc<'a>(
     options: &ReceiverOptions,
 ) -> super::grpc::GrpcTransportBuilder<'a> {
     let mut builder = super::grpc::GrpcTransport::builder(config)
-        .acknowledgements(options.acknowledgements)
         .armed(options.armed)
         .pressure(governor.pressure());
+    if let Some(acknowledgements) = options.acknowledgements {
+        builder = builder.acknowledgements(acknowledgements);
+    }
     if let Some(guard) = &options.memory_guard {
         builder = builder.memory_guard(Arc::clone(guard));
     }
     // Off the ladder the server keeps its own default hold.
     if governor.next_hop_deadline().is_some() {
         builder = builder.max_hold(governor.max_hold());
+    }
+    builder
+}
+
+/// An HTTP receive server wired to `governor` and built as `options` say.
+#[cfg(all(feature = "governor", feature = "transport-http"))]
+fn governed_http<'a>(
+    config: &'a super::http::HttpTransportConfig,
+    governor: &crate::SelfRegulationGovernor,
+    options: &ReceiverOptions,
+) -> super::http::HttpTransportBuilder<'a> {
+    let mut builder = super::http::HttpTransport::builder(config)
+        .armed(options.armed)
+        .pressure(governor.pressure());
+    if let Some(acknowledgements) = options.acknowledgements {
+        builder = builder.acknowledgements(acknowledgements);
     }
     builder
 }
@@ -1614,12 +1637,13 @@ impl AnyReceiver {
     /// `options` say (`governor` feature).
     ///
     /// As [`from_transport_config_with_governor`](Self::from_transport_config_with_governor),
-    /// which is this with [`ReceiverOptions::default`]. A gRPC receive server
-    /// is built through [`GrpcTransport::builder`](super::grpc::GrpcTransport::builder)
-    /// with the options, so it listens already armed when `options` say so.
-    /// With `self_regulation.hop_depth` set its held responses are bounded at
-    /// the governor's [`max_hold`](crate::SelfRegulationGovernor::max_hold),
-    /// and the app gives the next hop
+    /// which is this with [`ReceiverOptions::default`]. A gRPC or HTTP receive
+    /// server is built through its transport's `builder` with the options, so
+    /// it listens already armed when `options` say so. With
+    /// `self_regulation.hop_depth` set a gRPC server's held responses are
+    /// bounded at the governor's
+    /// [`max_hold`](crate::SelfRegulationGovernor::max_hold), and the app gives
+    /// the next hop
     /// [`next_hop_deadline`](crate::SelfRegulationGovernor::next_hop_deadline).
     ///
     /// # Errors
@@ -1638,7 +1662,10 @@ impl AnyReceiver {
             allow(unused_variables)
         )]
         governor: &crate::SelfRegulationGovernor,
-        #[cfg_attr(not(feature = "transport-grpc"), allow(unused_variables))]
+        #[cfg_attr(
+            not(any(feature = "transport-grpc", feature = "transport-http")),
+            allow(unused_variables)
+        )]
         options: &ReceiverOptions,
     ) -> TransportResult<Self> {
         match &config.transport_type {
@@ -1674,11 +1701,9 @@ impl AnyReceiver {
                     .http
                     .as_ref()
                     .ok_or_else(|| TransportError::Config("http config missing".into()))?;
-                let transport = super::http::HttpTransport::with_pressure(
-                    http_config,
-                    Some(governor.pressure()),
-                )
-                .await?;
+                let transport = governed_http(http_config, governor, options)
+                    .start()
+                    .await?;
                 Ok(Self::Http(transport))
             }
 
@@ -1858,7 +1883,7 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        feature = "transport-http",
+        all(feature = "transport-http", feature = "http-server"),
         feature = "transport-memory",
         feature = "transport-syslog"
     ))]
@@ -1869,7 +1894,7 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        feature = "transport-http",
+        all(feature = "transport-http", feature = "http-server"),
         feature = "transport-memory",
         feature = "transport-syslog"
     ))]
@@ -1881,7 +1906,7 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        feature = "transport-http",
+        all(feature = "transport-http", feature = "http-server"),
         feature = "transport-memory",
         feature = "transport-syslog"
     ))]
@@ -2183,6 +2208,75 @@ mod governor_tests {
         let records = receiver.recv(10).await.unwrap().records;
         assert!(records.is_empty(), "shed request must not be queued");
         receiver.close().await.unwrap();
+    }
+
+    /// An HTTP receiver the factory builds armed with acknowledgements on holds
+    /// a POST until its records are released. Armed with acknowledgements
+    /// unset, unarmed, or built from the default options, it keeps the HTTP
+    /// default of answering at enqueue.
+    #[cfg(all(feature = "transport-http", feature = "http-server"))]
+    #[tokio::test]
+    async fn http_governed_receiver_built_armed_holds_a_post() {
+        use crate::transport::ack::AcknowledgementsConfig;
+        use crate::transport::http::tests::{post, recv_n};
+        use crate::transport::traits::{TransportBase, TransportReceiver};
+        use std::time::Duration;
+
+        let cfg = crate::transport::TransportConfig {
+            transport_type: crate::transport::types::TransportType::Http,
+            http: Some(crate::transport::http::HttpTransportConfig {
+                listen: Some("127.0.0.1:0".to_string()),
+                recv_timeout_ms: 200,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let gov = governor(false);
+
+        let rows = [
+            ("armed, acks on", true, Some(true), true),
+            ("armed, acks unset", true, None, false),
+            ("unarmed, acks on", false, Some(true), false),
+            ("default options", false, None, false),
+        ];
+        for (name, armed, acks, held) in rows {
+            let mut options = ReceiverOptions::default().armed(armed);
+            if let Some(enabled) = acks {
+                options = options.acknowledgements(AcknowledgementsConfig::new(enabled));
+            }
+            let receiver = AnyReceiver::from_transport_config_governed(&cfg, &gov, &options)
+                .await
+                .expect("governed http receiver must construct");
+            let control = receiver.ack_control().expect("http holds acks");
+            assert_eq!(control.is_armed(), armed, "{name}");
+            assert_eq!(control.enabled(), acks.unwrap_or(false), "{name}");
+            // Irrefutable when transport-http is the only variant compiled in.
+            #[allow(irrefutable_let_patterns)]
+            let AnyReceiver::Http(ref http) = receiver else {
+                panic!("must be Http variant");
+            };
+
+            let answer = post(http, "{\"x\":1}");
+            let batch = tokio::time::timeout(Duration::from_secs(5), recv_n(http, 1))
+                .await
+                .expect("the POST reached the queue");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(answer.is_finished(), !held, "{name}");
+
+            if held {
+                assert_eq!(control.held().count, 1, "{name}");
+                http.release(&batch.commit_tokens, DeliveryStatus::Delivered)
+                    .await
+                    .expect("release");
+            }
+            let (code, _) = tokio::time::timeout(Duration::from_secs(1), answer)
+                .await
+                .expect("answered")
+                .expect("post task");
+            assert_eq!(code, 200, "{name}");
+
+            receiver.close().await.expect("receiver close");
+        }
     }
 
     /// A factory-built syslog receiver drops a UDP datagram while the governor is
