@@ -46,20 +46,19 @@ Only evidence from inside the container counts. A docker host is `BareMetal`: it
 
 ## Field detection
 
-Each field comes from one source:
+The fields use these sources and fallbacks:
 
 | Field | Source |
 | --- | --- |
 | `environment` | `Environment::detect()` |
 | `pod_name` | `POD_NAME` env, then `HOSTNAME` in a container |
-| `namespace` | `POD_NAMESPACE` env, then the service account file |
+| `namespace` | `POD_NAMESPACE` env, then the service account `namespace` |
 | `node_name` | `NODE_NAME` env |
 | `container_id` | `HOSTNAME` env when in any container |
 | `memory_limit_bytes` | `/sys/fs/cgroup/memory.max` (cgroup v2) |
 | `cpu_quota_cores` | `/sys/fs/cgroup/cpu.max` (cgroup v2) |
 
-- `pod_name` falls back to `HOSTNAME` in container environments.
-- `namespace` falls back to `/var/run/secrets/kubernetes.io/serviceaccount/namespace`.
+- The service account file is `/var/run/secrets/kubernetes.io/serviceaccount/namespace`.
 - `memory_limit_bytes` is `None` if the value is `"max"`.
 - `cpu_quota_cores` is parsed as `quota / period`, and is `None` if `"max"`.
 
