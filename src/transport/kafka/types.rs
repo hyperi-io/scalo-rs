@@ -43,7 +43,7 @@ pub use config::{
     LOW_LATENCY_CONSUMER_DEFAULTS, MESSAGE_MAX_BYTES, PARTITION_FETCH_BYTES, PRODUCER_DEFAULTS,
     PRODUCER_DEVTEST, PRODUCER_EXACTLY_ONCE, PRODUCER_HIGH_THROUGHPUT, PRODUCER_LOW_LATENCY,
     PRODUCTION_PROFILE, ProducerKnobs, SelfRegulationProfile, SuppressionRule,
-    merge_with_overrides,
+    merge_librdkafka_layers, merge_with_overrides,
 };
 pub use lease::PartitionLease;
 pub use providers::{

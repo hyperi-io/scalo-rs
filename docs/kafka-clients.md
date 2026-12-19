@@ -57,3 +57,7 @@ The producer is built from a SEPARATE `ClientConfig`, not the consumer's: consum
 That builder is public as `transport::kafka::producer_client_config(&config, profile_defaults)`, for an app that owns its producer context: it passes its own profile keys as `profile_defaults`, and an operator's override still wins over them. It returns a `TransportResult`, `TransportError::Config` when a layer sets a TLS list or the OpenSSL TLS floor refuses a TLS client ([tls-kafka.md](tls-kafka.md)).
 
 The consumer is built in the same order: connection and group, the `KafkaProfile` keys, the explicit consumer fields (`enable_auto_commit`, `session_timeout_ms` and the rest), the consumer sizing map, then `kafka.librdkafka_overrides`. A field set to the profile's value changes nothing, and `enable_auto_commit: true` turns auto-commit on over both profiles' `false`. The three fetch sizes are set under `sizing.consumer` only.
+
+## Merging raw maps
+
+`transport::kafka::merge_librdkafka_layers(&[low, high])` merges raw librdkafka maps the way the layers above do, for an app that holds several, such as a shared file under a per-service one. The last layer wins a key and drops the other name a lower layer used for it. It does no sizing and no compression-level settling.
