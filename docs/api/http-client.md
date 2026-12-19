@@ -164,6 +164,7 @@ Every request method but `.client()` keeps the retry loop and the request metric
 | `.get_with(url, f)` | GET with the builder decorated by `f` |
 | `.get_signed(url, signer)` | GET, signed on each attempt |
 | `.send_signed(method, url, body, f, signer)` | Any method, raw body, signed per attempt |
+| `.send_signed_with(method, url, body, f, signer, opts)` | `send_signed` with the hooks of a `SendOptions` |
 | `.post_json(url, &body)` | POST with JSON body and content-type |
 | `.put_json(url, &body)` | PUT with JSON body |
 | `.delete(url)` | DELETE request |
@@ -172,6 +173,8 @@ Every request method but `.client()` keeps the retry loop and the request metric
 | `require_secure_url(url, allow_insecure)` | Refuse a plaintext URL off loopback, with an opt-in |
 
 `with_redirect_policy` takes any `reqwest::redirect::Policy`. `.get_with` decorates the builder with `f` (headers, query) and keeps retry and metrics, unlike `.client()`. `.get_signed` has `signer` put the credential on each attempt. `.send_signed` takes any method and a raw body, decorates it with `f` and signs per attempt. Its retries follow the method. `.client()` serves requests the helpers don't cover, with no retry and no metrics.
+
+`SendOptions` holds the hooks of `.send_signed_with`, each off by default, and `.send_signed` is the call with none. `.observe` is called after each attempt sent, with its number, time, and status and headers or error. `.classify` is called with the status, headers and first `body_limit` bytes (16 KiB) of every non-2xx answer, and answers `Retry`, `Stop` or `Default`: `Retry` follows the same backoff, `Retry-After`, replay rule and `max_retries` as any retry, and an answer it lets through carries only that much body. `.ignore_statuses` lists statuses returned at once, never retried or classified, and counted as a success in `http_client_requests_total`. A rate limit is awaited before the call, and a header's metric is set in the observer.
 
 `require_secure_url` accepts `https`, or any URL on `localhost`, 127.0.0.0/8 or `::1`, and returns `InsecureEndpoint` for anything else. The error never holds the URL, so a credential in the query stays out of the log.
 
