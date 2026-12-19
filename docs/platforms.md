@@ -19,7 +19,7 @@ Linux is scalo's core platform: the DFE services run there, and every feature do
 | Managed config layer | - | MDM managed preferences | Group Policy in the registry |
 | CPU floor check (`require_cpu_floor!`) | refuses a CPU below x86-64-v3 + PCLMULQDQ | - | - |
 
-A `-` means the OS has no such thing. A Windows service calls `shutdown::trigger()` on its own stop control. On Linux the `version_check` instance id comes from the Kubernetes CA first, then `/etc/machine-id` outside a container, then a stored id. The CPU floor check runs in x86_64 builds with AVX2 enabled, before `main`.
+A `-` means scalo does nothing there. A Windows service calls `shutdown::trigger()` on its own stop control. On Linux the `version_check` instance id comes from the Kubernetes CA first, then `/etc/machine-id` outside a container, then a stored id. The CPU floor check runs in x86_64 builds with AVX2 enabled, before `main`.
 
 On Windows `process_virtual_memory_bytes` is the private commit (sysinfo's `PrivateUsage`), not the address space Linux and macOS report, so don't chart it against resident memory across OSes.
 

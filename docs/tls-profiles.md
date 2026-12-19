@@ -1,6 +1,6 @@
 # TLS profiles
 
-scalo has one default TLS profile, `cnsa2`, and every TLS client and server it builds uses it unless the config names `cnsa2-strict`, or `public-web` on a client. A peer that can't do `cnsa2` gets a TLS exception ([tls-exceptions.md](tls-exceptions.md)) on that one connection, in config or code. The exception needs a reason, which is logged at start, and each handshake on it is labelled with its name.
+scalo has one default TLS profile, `cnsa2`. Every TLS client and server it builds uses it unless the config names `cnsa2-strict`, or `public-web` on a client. A peer that can't do `cnsa2` gets a TLS exception ([tls-exceptions.md](tls-exceptions.md)) on that one connection, in config or code. The exception needs a reason, which is logged at start. Each handshake on it is labelled with its name.
 
 | Profile | What it is | Exceptions |
 | --- | --- | --- |
@@ -9,26 +9,26 @@ scalo has one default TLS profile, `cnsa2`, and every TLS client and server it b
 | `public-web` | Clients only, for any public site | Reasoned exception |
 
 - `cnsa2` prefers ML-KEM-1024 key exchange, then the SecP384r1MLKEM1024 hybrid, then classical P-384. It accepts ECDSA P-384 or ML-DSA-87 certificates, on TLS 1.3 with AES-256-GCM.
-- `cnsa2-strict` is the IETF CNSA 2.0 TLS profile (draft-becker-cnsa2-tls-profile-07): ML-KEM-1024 only, ML-DSA-87 certificates only.
-- `public-web` is for clients only, for reaching any public site: `cnsa2` first, then TLS 1.2, AES-128-GCM, X25519 and P-256, and the RSA and ECDSA chains public CAs issue. A server or Kafka connection naming it fails at load.
+- `cnsa2-strict` is the IETF CNSA 2.0 TLS profile (draft-becker-cnsa2-tls-profile): ML-KEM-1024 only, ML-DSA-87 certificates only.
+- `public-web` is for clients only, for reaching any public site: `cnsa2` first, then TLS 1.2, AES-128-GCM, X25519, P-256 and the RSA and ECDSA chains public CAs issue. A server or Kafka connection naming it fails at load.
 
 `cnsa2` is CNSA 2.0 post-quantum key exchange with a classical fallback, and it accepts P-384 certificates. Never describe a `cnsa2` connection as CNSA 2.0 compliant. Only `cnsa2-strict` is the CNSA 2.0 TLS profile, for hops where both ends hold ML-DSA-87 certificates.
 
-Clients inside other libraries keep those libraries' TLS: Vault through `vaultrs` and AWS Secrets Manager through the AWS SDK. The connection keys (trust, CA files, client certificate, pins) are in [api/tls.md](api/tls.md). Which peers connect is in [tls-profiles-peers.md](tls-profiles-peers.md), and what each profile costs is in [tls-profiles-cost.md](tls-profiles-cost.md).
+AWS Secrets Manager keeps the AWS SDK's TLS. Vault runs on the profile like every other scalo client ([api/secrets.md](api/secrets.md)). The connection keys (trust, CA files, client certificate, pins) are in [api/tls.md](api/tls.md). Which peers connect is in [tls-profiles-peers.md](tls-profiles-peers.md) and what each profile costs is in [tls-profiles-cost.md](tls-profiles-cost.md).
 
 ## The profiles
 
-The table lists each profile's versions, suites, groups and signatures.
+Per profile, as shipped:
 
 | | `cnsa2` (default) | `cnsa2-strict` | `public-web` (clients only) |
 | --- | --- | --- | --- |
 | Versions | TLS 1.3 | TLS 1.3 | TLS 1.3, TLS 1.2 |
-| Cipher suites | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` | both TLS 1.3 suites, then ECDHE suites |
+| Cipher suites | `TLS_AES_256_GCM_SHA384` | `TLS_AES_256_GCM_SHA384` | two TLS 1.3 suites, then four TLS 1.2 ECDHE suites |
 | Groups, in order | `MLKEM1024`, `SecP384r1MLKEM1024`, `secp384r1` | `MLKEM1024` | `cnsa2`'s, then `X25519MLKEM768`, `x25519`, `secp256r1` |
 | Signatures verified | `ecdsa_secp384r1_sha384`, `mldsa87` | `mldsa87` | `cnsa2`'s, then `public_pki` |
 | Exceptions | yes | none: setting one fails the load | yes |
 
-`public-web`'s TLS 1.3 suites are `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`, then ECDHE-ECDSA and ECDHE-RSA with AES-256-GCM and AES-128-GCM.
+`public-web`'s TLS 1.3 suites are `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`. Its TLS 1.2 suites are ECDHE-ECDSA and ECDHE-RSA with AES-256-GCM and AES-128-GCM.
 
 Each profile is a row of lists in one table, by IANA name, and an exception's names are appended to them. `<app> tls names` prints each profile's lists and every name an exception can use. `tests/fixtures/crypto_profiles_parity.json` holds the same lists for scalo-py.
 
@@ -56,9 +56,9 @@ A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behin
 
 ## FIPS
 
-FIPS 140-3 is a build mode, not a profile. AWS-LC 4 is FIPS 140-3 validated (CMVP #5596 static and #5595 dynamic) at one release only, and the `aws-lc-fips-sys` crate builds a newer one, so no current scalo build is the validated module. `profile: fips` fails at config load, naming the reason, and never falls back to another profile.
+FIPS 140-3 is a build mode, not a profile. AWS-LC is FIPS 140-3 validated (CMVP #5596 static and #5595 dynamic) at 4.0.0 only. The `aws-lc-fips-sys` crate builds a newer one. So no current scalo build is the validated module. `profile: fips` fails at config load and names the reason. It never falls back to another profile.
 
-Kafka runs the profile on librdkafka's OpenSSL, through three lists and an `OPENSSL_CONF` floor file, and takes an exception's groups, signatures and TLS 1.2 suites. The rules, the managed Kafka services and the settings for librdkafka in a child process are in [tls-kafka.md](tls-kafka.md).
+Kafka runs the profile on librdkafka's OpenSSL, through three lists and an `OPENSSL_CONF` floor file. It takes an exception's groups, signatures and TLS 1.2 suites. The rules, the managed Kafka services and the settings for librdkafka in a child process are in [tls-kafka.md](tls-kafka.md).
 
 ## Retired names
 

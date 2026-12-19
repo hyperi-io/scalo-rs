@@ -30,7 +30,7 @@ The file sets OpenSSL's system default, so it reaches every OpenSSL user in the 
 
 ## Admission and self-test
 
-Each Kafka TLS client is admitted on the file and on whether its exception enables TLS 1.2. For each state of `OPENSSL_CONF`, a client with no TLS 1.2 exception is "TLS 1.3 only", and one with `versions: tls12` is the second case:
+Each Kafka TLS client is admitted on the file and on whether its exception enables TLS 1.2. Under each state of `OPENSSL_CONF`, "TLS 1.3 only" is a client with no TLS 1.2 exception and `versions: tls12` is one with it:
 
 - `OPENSSL_CONF` unset, or set but empty:
   - TLS 1.3 only: fails the load, naming `OPENSSL_CONF` and `set_openssl_conf`.
@@ -68,13 +68,13 @@ A broker with only TLS 1.2 under the floor fails with `TlsFailure::BrokerNeedsTl
 the broker has no TLS 1.3, which profile cnsa2 needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF naming an OpenSSL config of your own
 ```
 
-`tests/kafka_tls_floor.rs` runs the floor rows against Apache Kafka in Docker, with a TLS 1.3 listener on an RSA-2048 chain and the two MSK suites.
+`tests/kafka_tls_floor.rs` runs the floor rows against Apache Kafka in Docker, with a TLS 1.3 listener on an RSA-2048 chain and the two suites Amazon MSK offers ([tls-kafka-managed.md](tls-kafka-managed.md)).
 
 ## Exceptions on Kafka
 
-A Kafka connection takes `tls.exception` with the names, presets and load errors of [tls-exceptions.md](tls-exceptions.md), and these limits:
+A Kafka connection takes `tls.exception` with the names, presets and load errors of [tls-exceptions.md](tls-exceptions.md) and these limits.
 
-The table lists how each exception axis lands on a Kafka client.
+Per axis, what the exception does on a Kafka client:
 
 | Axis | On Kafka |
 | --- | --- |

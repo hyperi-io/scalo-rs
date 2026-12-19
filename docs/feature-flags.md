@@ -1,6 +1,6 @@
 # Feature flags
 
-The defaults are the minimum (`config`, `logger`), so the "I-just-want-config" use case avoids most transitive deps. Every other feature is opt-in.
+The defaults are the minimum (`config`, `logger`) so the "I-just-want-config" use case avoids most transitive deps. Every other feature is opt-in.
 
 What a feature does is in the subsystem doc each row links. This page says which features to enable and what each costs.
 
@@ -48,7 +48,7 @@ flowchart LR
 
 - `metrics-core` -- scalo's dependency on the `metrics` crate. No exporter and no `scalo::metrics` API.
 - `metrics-process` -- Above + `sysinfo`, which the cgroup-aware process gauges (RSS, CPU, FDs) use. Exposes no API on its own: the gauges come with `metrics` or `otel-metrics`.
-- `metrics` -- Above + Prometheus exporter, `/metrics` HTTP endpoint, manifest dump, and `otel-metrics` and `otel-tracing` for OTLP metric push and span export.
+- `metrics` -- Above + Prometheus exporter, `/metrics` HTTP endpoint, manifest dump and `otel-metrics` and `otel-tracing` for OTLP metric push and span export.
 
 Pick `metrics` for service binaries. scalo's series, the tiered sink's and the transports' among them, are compiled only when `metrics` is on somewhere in the build. A library that emits series of its own depends on the `metrics` crate directly and leaves the exporter to the service. See [core-pillars/metrics.md](core-pillars/metrics.md#feature-tiers).
 
@@ -61,10 +61,10 @@ Pick `metrics` for service binaries. scalo's series, the tiered sink's and the t
 ### CLI
 
 - `cli` -- `clap`-based `CommonArgs`, `StandardCommand`, `VersionInfo`, output helpers.
-- `cli-service` -- Above + `ServiceApp` trait, `run_app`, `ServiceRuntime` (pulls `health + metrics + memory + scaling + shutdown + governor + lifecycle`). `health` is what lets a transport, a circuit or a paused gate fail `/readyz`. No transport comes with it: add the `transport-*` backends, and `sink-stack` for `outbound_sink_stack`. The worker pool is opt-in: add `worker-pool`, or `worker-batch` for the pool plus `BatchEngine`.
+- `cli-service` -- Above + `ServiceApp` trait, `run_app`, `ServiceRuntime` (pulls `health + metrics + memory + scaling + shutdown + governor + lifecycle`). `health` is what lets a transport, a circuit or a paused gate fail `/readyz`. No transport comes with it: add the `transport-*` backends and `sink-stack` for `outbound_sink_stack`. The worker pool is opt-in: add `worker-pool`, or `worker-batch` for the pool plus `BatchEngine`.
 - `lifecycle` -- Idle-until-configured gate (`WorkState`, `IdleGate`, `pipeline_idle`), folded into `cli-service`.
-- `bench-memory` -- Above + the `bench-memory` subcommand and `ServiceApp::bench_pipeline`, which measure the contract's `memory` block (pulls `deployment` and `transport-memory`). See [deployment/resources.md](deployment/resources.md#memory).
-- `top` -- Above + `ratatui` TUI metrics dashboard.
+- `bench-memory` -- `cli-service` + the `bench-memory` subcommand and `ServiceApp::bench_pipeline`, which measure the contract's `memory` block (pulls `deployment` and `transport-memory`). See [deployment/resources.md](deployment/resources.md#memory).
+- `top` -- Pulls `cli-service` and `grippo/format-prometheus`, which reads the scrape, for the `ratatui` TUI metrics dashboard.
 
 ---
 
@@ -82,7 +82,7 @@ Pulls in everything except the features listed in [Features outside full](featur
 
 Some features pull in `*-sys` crates that link C libraries. The hyperi-ci release build links them statically, so only libgit2 needs a runtime package. A local `cargo build --release` links through pkg-config.
 
-The table lists, for each feature, the `-sys` crate and the packages a build and a run need.
+Per feature, the `-sys` crate and the packages a build and a run need:
 
 | Feature | `-sys` crate | Build package | Runtime package |
 | --- | --- | --- | --- |
@@ -90,23 +90,25 @@ The table lists, for each feature, the `-sys` crate and the packages a build and
 | `transport-kafka-config` | - | - | - |
 | `directory-config-git` | `libgit2-sys`, `libz-sys` | `libgit2-dev`, `zlib1g-dev` | `libgit2-1.9` (release-specific) |
 | `spool` / `compression` | `zstd-sys` | bundled source | statically linked |
-| `secrets-aws` | `aws-lc-sys` | compiled from source | statically linked |
+| `tls`, `secrets-aws` | `aws-lc-sys` | compiled from source | statically linked |
+
+`http`, `transport-grpc`, `transport-http`, `transport-syslog`, `transport-otlp`, `secrets-vault`, `dlq-http` and `version-check` pull `tls`. So each compiles `aws-lc-sys` too.
 
 For `transport-kafka` the build also uses `rustls-native-certs` (pure Rust) to read the OS store for `trust: native` beside CA files. A release build uses hyperi-ci's static librdkafka and OpenSSL prefix. A dev build uses `librdkafka-dev`, no older than the librdkafka in the resolved `rdkafka-sys` version's `+` suffix. On macOS it needs `cmake` (bundled source).
 
-The libgit2 package name has the library version in it, so it differs per base release - the value above is for the default base. The build variables, the full table and the `NativeDepsContract` that wires this into generated artefacts are in [deployment/native-deps.md](deployment/native-deps.md).
+The libgit2 package name has the library version in it. So it differs per base release - the value above is for the default base. The build variables, the full table and the `NativeDepsContract` that wires this into generated artefacts are in [deployment/native-deps.md](deployment/native-deps.md).
 
 ---
 
 ## Recommended bundles
 
-The list gives each kind of app, the features it takes and what it gets.
+Pick the smallest bundle that covers the app. The last one adds tracing to any of them.
 
 - Tiny library or CLI tool -- `config`, `logger` (the defaults). No metrics endpoint, no transport, no worker pool.
 - Tooling-style CLI -- `cli`, `config`, `logger`. `clap` types, no service scaffolding.
-- Light service (HTTP only) -- `cli-service`, `http-server`, `transport-http`. `cli-service` brings `health`, `metrics`, `memory`, `scaling`, `shutdown`, `governor` and `lifecycle`. Add `sink-stack` if the sender sits in the outbound control stack, and `worker-pool` or `worker-batch` if the service processes batches on the pool the runtime builds.
+- Light service (HTTP only) -- `cli-service`, `http-server`, `transport-http`. `cli-service` brings `health`, `metrics`, `memory`, `scaling`, `shutdown`, `governor` and `lifecycle`. Add `sink-stack` if the sender sits in the outbound control stack and `worker-pool` or `worker-batch` if the service processes batches on the pool the runtime builds.
 - Full data-plane service -- `cli-service`, `config-reload`, `transport-kafka`, `transport-grpc`, `tiered-sink`, `dlq-kafka`, `spool`, `http-server`, `service-metrics`, `deployment`, `version-check`, `expression`. A receiver-style service: Kafka and gRPC transports, a tiered sink that spills to disk, a Kafka DLQ and an HTTP server. [integration.md](integration.md) walks through it.
-- Plus distributed tracing -- add `transport-trace`, and `otel-tracing` where `metrics` is off. `otel-tracing`, which `metrics` and so `cli-service` pull, exports spans, and `transport-trace` propagates `traceparent` on the wire.
+- Plus distributed tracing -- add `transport-trace` and `otel-tracing` where `metrics` is off. `otel-tracing`, which `metrics` and so `cli-service` pull, exports spans. `transport-trace` propagates `traceparent` on the wire.
 
 ---
 

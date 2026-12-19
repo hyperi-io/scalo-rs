@@ -40,8 +40,8 @@
 //!
 //! Retired profile names fail at config load. FIPS 140-3 is a build mode,
 //! not a profile: `fips` fails at config load on a build without it, and no
-//! scalo build has it yet. `docs/tls-profiles.md` has the lists and what
-//! each connects to.
+//! scalo build has it yet. `docs/tls-profiles.md` has the lists and
+//! `docs/tls-profiles-peers.md` what each connects to.
 
 #[cfg(feature = "tls")]
 pub(crate) mod catalogue;

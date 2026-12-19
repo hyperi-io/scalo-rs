@@ -306,7 +306,7 @@ What you skipped:
 | Dockerfile, container manifest, Compose fragment | `deployment_contract()` + `generate_*` |
 | Kubernetes Deployment, Services, KEDA ScaledObject | `deployment_contract()` + `KedaContract` |
 
-`ServiceRuntime` starts the `MetricsManager` server, and `/config` needs an `HttpServer` the app starts. `ServiceRuntime` also wires `shutdown`, `memory` and `worker_pool`, and `run_service` composes `tiered_sink`. `MemoryBudget` is a per-producer byte cap under the `MemoryGuard`. The scalo-service chart renders the Kubernetes objects, with a KEDA TriggerAuthentication beside the ScaledObject.
+`ServiceRuntime` starts the `MetricsManager` server. `/config` needs an `HttpServer` the app starts. `ServiceRuntime` also wires `shutdown`, `memory` and `worker_pool`. `run_service` composes `tiered_sink`. `MemoryBudget` is a per-producer byte cap under the `MemoryGuard`. The scalo-service chart renders the Kubernetes objects, with a KEDA TriggerAuthentication beside the ScaledObject.
 
 See [auto-wiring.md](auto-wiring.md) for the full
 "if-you-call-X-you-get-Y" model.

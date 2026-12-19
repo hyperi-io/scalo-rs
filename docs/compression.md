@@ -1,6 +1,6 @@
 # Compression
 
-Every scalo surface that compresses reads one config key, and runs one engine where scalo does the compressing.
+Every scalo surface that compresses takes the same `{codec, level}` value under its own key and runs one engine where scalo does the compressing.
 
 ```yaml
 compression: {codec: zstd, level: 3}
@@ -36,11 +36,15 @@ Each surface lists its codecs in an `Accepts`, and refuses anything else when it
 
 ## Engines and features
 
-The engines need features. The `compression` feature compiles the zstd, LZ4 and gzip engines, and tonic's gzip and zstd. `compression-snappy` adds snappy. tonic's zstd, and the zstd C library under it, comes only with `compression`, so gRPC zstd needs it. `tiered-sink`, `io` and `transport-http` each pull `compression`. Where a dependency applies a fixed codec, the feature pulls only that codec: `transport-grpc` turns on tonic's gzip, `transport-otlp` tonic's gzip and `flate2`, and `geoip-download` `flate2`.
+The engines need features. The `compression` feature compiles the zstd, LZ4 and gzip engines and tonic's gzip and zstd. `compression-snappy` adds snappy. tonic's zstd and the zstd C library under it come only with `compression`. So gRPC zstd needs it. `spool`, `tiered-sink`, `io` and `transport-http` each pull `compression`. Where a dependency applies a fixed codec, the feature pulls only that codec:
+
+- `transport-grpc` turns on tonic's gzip.
+- `transport-otlp` turns on tonic's gzip and `flate2`.
+- `geoip-download` takes `flate2`.
 
 ## Compressor API
 
-The table lists each entry point and what it is for.
+Pick the entry point by what you compress:
 
 | API | For |
 | --- | --- |
@@ -51,8 +55,8 @@ The table lists each entry point and what it is for.
 | `Codec::tag()`, `Codec::from_tag(byte)` | One stable byte per codec |
 | `Codec::extension()` | The file suffix an `Encoder` writes |
 
-- `compress_into(src, dst)` and `decompress_into(src, dst, limit)` on a `Compressor` reuse the codec context and `dst`, so a loop allocates only what `dst` grows by.
-- A `CompressorPool` suits concurrent sends. Each call takes an idle `Compressor` or makes one, and returns it, so the pool holds as many as were ever busy together.
+- `compress_into(src, dst)` and `decompress_into(src, dst, limit)` on a `Compressor` reuse the codec context and `dst`. So a loop allocates only what `dst` grows by.
+- A `CompressorPool` suits concurrent sends. Each call takes an idle `Compressor` or makes one and returns it. So the pool holds as many as were ever busy together.
 - `Encoder::finish` writes the trailer. Wrap a decoder in `Read::take` for untrusted input.
 - The tag byte is for a store scalo owns.
 

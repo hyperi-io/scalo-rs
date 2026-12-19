@@ -8,7 +8,7 @@ every module that needs it picks it up via a macro or a global getter.
 
 ## The singletons
 
-The table lists, for each pillar, how its singleton is held, what sets it up and how a module reads it.
+Per pillar, how its singleton is held, what sets it up and how a module reads it:
 
 | Pillar | Singleton mechanism | Initialiser | Reader |
 | --- | --- | --- | --- |
@@ -23,9 +23,9 @@ The table lists, for each pillar, how its singleton is held, what sets it up and
 - Config also reads through `Config::unmarshal_key_registered`.
 - The logger reads through the `tracing::info!`, `warn!`, `error!`, `debug!` and `trace!` macros.
 - Metrics reads through the `metrics::counter!`, `gauge!` and `histogram!` macros.
-- `MetricsManager` sets the OTel meter provider (`otel-metrics`), and `logger::setup` adds the span layer (`otel-tracing`). Context propagates through `tracing::span!` and `#[instrument]`.
-- The `HealthRegistry` is created on first use. `/readyz` aggregates it, and `is_ready()` and `is_healthy()` read it.
-- The `CancellationToken` comes from `tokio-util`, and `ServiceRuntime::build` calls `shutdown::install_signal_handler()`.
+- `MetricsManager` sets the OTel meter provider (`otel-metrics`). `logger::setup` adds the span layer (`otel-tracing`). Context propagates through `tracing::span!` and `#[instrument]`.
+- The `HealthRegistry` is created on first use. `/readyz` aggregates it. `is_ready()` and `is_healthy()` read it.
+- The `CancellationToken` comes from `tokio-util`. `ServiceRuntime::build` calls `shutdown::install_signal_handler()`.
 - `RuntimeContext::detect()` runs once, on first read.
 
 These are the pillar singletons. The other process-wide state is the
@@ -93,7 +93,7 @@ The pillars:
 - Logger -- already installed by `run_app` before `ServiceRuntime::build` runs.
 - Config -- already loaded by `app.load_config` before `ServiceRuntime::build` runs.
 - Metrics -- `MetricsManager::with_config(...)` built from the `metrics` config section, bare names unless `metrics.namespace` sets a prefix, with the scalo runtime metric set described.
-- Health -- not touched. `HealthRegistry` is created on first use, and modules `register` themselves.
+- Health -- not touched. `HealthRegistry` is created on first use. Modules `register` themselves.
 - Shutdown -- `CancellationToken` created, SIGTERM/SIGINT handlers attached (Ctrl+C, console close and system shutdown on Windows), K8s pre-stop delay configured.
 - Runtime context -- `env::runtime_context()` detects once, results cached.
 
@@ -101,7 +101,7 @@ The feature-gated parts:
 
 - Memory guard -- `MemoryGuard` constructed if `memory` feature on.
 - Scaling pressure -- `ScalingPressure` built if `scaling` feature on, with `app.scaling_components(config)`. With `service-metrics` on, the served value is written to the `scaling_pressure` gauge once a second.
-- Worker pool -- `AdaptiveWorkerPool` constructed if `worker-pool` feature on.
+- Worker pool -- with `worker-pool` on, `AdaptiveWorkerPool` is built from the `worker_pool` config section. If that fails, the runtime logs a warning and `runtime.worker_pool` is `None`.
 - Metrics server -- started on `--metrics-addr` (default `0.0.0.0:9090`) if `metrics` feature on, serving `/metrics` `/metrics/manifest` `/livez` `/readyz` `/scaling/pressure` -- and nothing else.
 - Idle gate -- `app.work_state(config)` evaluated after the runtime is up if `lifecycle` feature on. A workless config parks instead of entering `run_service` ([core-pillars/lifecycle.md](core-pillars/lifecycle.md)).
 

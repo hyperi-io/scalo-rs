@@ -6,7 +6,7 @@ What each [TLS profile](tls-profiles.md), key-exchange group, certificate chain 
 
 ## Method
 
-Measured on a 12th Gen Intel i7-1255U with 12 threads, AES-NI, VAES, SHA-NI and AVX2, idle (the load average at zero), on 5 Dec 2026, pinned to performance core CPU 2 with `taskset -c 2`. rustls 0.23.48 on the aws-lc-rs provider, release build of `benches/tls_profiles.rs` (`cargo bench --bench tls_profiles --all-features`). Each handshake is full TLS 1.3, resumption off, on a two-certificate chain, with client and server in one thread over memory, so time is CPU time. Server and client CPU are medians of 2,000 handshakes timed per side. Both ends is criterion's median.
+Measured on a 12th Gen Intel i7-1255U (12 threads, with AES-NI, VAES, SHA-NI and AVX2) on 5 Dec 2026. The host was idle, with the load average at zero. The run was pinned to performance core CPU 2 with `taskset -c 2`. rustls 0.23.48 on the aws-lc-rs provider, release build of `benches/tls_profiles.rs` (`cargo bench --bench tls_profiles --all-features`). Each handshake is full TLS 1.3, resumption off, on a two-certificate chain, with client and server in one thread over memory. So time is CPU time. Server and client CPU are medians of 2,000 handshakes timed per side. Both ends is criterion's median.
 
 ## Profiles
 
@@ -56,7 +56,7 @@ Bulk, 1 MiB in 16 KiB records, sealed and opened in one thread:
 
 - 1,000 new connections a second cost the server 0.14 of a core on `cnsa2` and 0.24 on `cnsa2-strict`.
 - On an ECDSA chain the client does about three quarters of the work. It verifies two signatures where the server makes one.
-- ML-DSA-87 signing is the server's dearest step, 270 us against 162 us for P-384. `cnsa2-strict` is the fastest profile over both ends, the dearest for the server, and sends 23 KB a handshake.
+- ML-DSA-87 signing is the server's dearest step, 270 us against 162 us for P-384. `cnsa2-strict` is the fastest profile over both ends, the dearest for the server. It sends 23 KB a handshake.
 - ML-KEM costs the server next to nothing: 135 us on X25519MLKEM768 against 142 us on X25519. ML-KEM-1024 adds 3 KB on the wire.
 - The P-384 key-exchange fallback doubles the server's cost over the hybrids, 293 us against 135-155 us.
-- AES-256-GCM is 11% slower than AES-128-GCM, and one core seals and opens about 2 GB/s.
+- AES-256-GCM is 11% slower than AES-128-GCM. One core seals and opens about 2 GB/s.

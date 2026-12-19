@@ -67,7 +67,7 @@ version_check:
 | `tls` | `cnsa2`, OS roots | Client TLS for an `https://` `api_url` |
 
 - An explicit `enabled: false` wins over any app default.
-- `api_url` has no baked-in default. The binary supplies its own, and without one the check is inert.
+- `api_url` has no baked-in default. The binary supplies its own. Without one the check is inert.
 - `instance_id` overrides the derived one.
 - `tls` is the section every client takes ([api/tls.md](api/tls.md)). A releases endpoint on a public CA chain needs `exception: { name: ..., reason: ..., signatures: public_pki }`. `server_name` is refused, because the endpoint's host is the name checked.
 
