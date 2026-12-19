@@ -232,7 +232,7 @@ pub struct DeploymentContract {
     pub hot_paths: Vec<String>,
 
     /// The file `OPENSSL_CONF` names in the image and the pod, where a Kafka
-    /// client writes its OpenSSL TLS floor (`docs/tls-profiles.md`). Empty
+    /// client writes its OpenSSL TLS floor (`docs/tls-kafka.md`). Empty
     /// sets no `OPENSSL_CONF`, for an app with no Kafka client whose child
     /// processes should read the distro's OpenSSL config. Left out of the
     /// serialised contract at its default.

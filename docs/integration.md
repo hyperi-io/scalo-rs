@@ -116,6 +116,8 @@ repeated key is an error, a null into a `String` field is an error -- see
 
 ## 3. Implement `ServiceApp`
 
+<details><summary>The full ServiceApp implementation</summary>
+
 ```rust
 use scalo::cli::{
     CliError, CommonArgs, ServiceApp, ServiceRuntime, StandardCommand,
@@ -190,6 +192,8 @@ impl ServiceApp for LoaderCli {
     }
 }
 ```
+
+</details>
 
 Notes on the trait surface:
 
@@ -288,19 +292,21 @@ For the loader app above, the code you actually write is:
 What you skipped:
 
 | Skipped | Source |
-| --------- | -------- |
+| --- | --- |
 | `tracing-subscriber` setup, JSON/text autodetect | `logger::setup_default` |
-| `figment` cascade, env-var nesting, `.env` loading, sensitive masking | `config::load_typed` |
+| `figment` cascade, env nesting, `.env`, sensitive masking | `config::load_typed` |
 | Prometheus exporter, `/metrics` endpoint, process metrics | `MetricsManager::new` |
-| axum server with the probe routes and `/metrics` | the `MetricsManager` server `ServiceRuntime` starts. `/config` needs an `HttpServer` the app starts |
+| axum server, probe routes and `/metrics` | the `MetricsManager` server |
 | OTel SDK setup, OTLP exporter, traceparent propagation | `otel-tracing` + `transport-trace` |
 | `HealthRegistry`, `/livez` / `/readyz` | `health` + the metrics server |
-| SIGTERM/SIGINT, K8s pre-stop delay, cancellation propagation | `shutdown` (wired by `ServiceRuntime`) |
-| `MemoryGuard`, cgroup-aware OOM prevention, and `MemoryBudget`, a per-producer byte cap under it | `memory` (wired by `ServiceRuntime`) |
-| Rayon pool sizing, pressure-based scaling | `worker_pool` (wired by `ServiceRuntime`) |
-| Disk-spillover spool, circuit breaker, drain back on recovery | `tiered_sink` (composed in `run_service`) |
+| SIGTERM/SIGINT, K8s pre-stop delay, cancellation propagation | `shutdown` |
+| `MemoryGuard`, cgroup-aware OOM prevention, `MemoryBudget` | `memory` |
+| Rayon pool sizing, pressure-based scaling | `worker_pool` |
+| Disk-spillover spool, circuit breaker, drain on recovery | `tiered_sink` |
 | Dockerfile, container manifest, Compose fragment | `deployment_contract()` + `generate_*` |
-| Kubernetes Deployment, Services, KEDA ScaledObject + TriggerAuthentication | `deployment_contract()` + `KedaContract`, rendered by the scalo-service chart |
+| Kubernetes Deployment, Services, KEDA ScaledObject | `deployment_contract()` + `KedaContract` |
+
+`ServiceRuntime` starts the `MetricsManager` server. `/config` needs an `HttpServer` the app starts. `ServiceRuntime` also wires `shutdown`, `memory` and `worker_pool`. `run_service` composes `tiered_sink`. `MemoryBudget` is a per-producer byte cap under the `MemoryGuard`. The scalo-service chart renders the Kubernetes objects, with a KEDA TriggerAuthentication beside the ScaledObject.
 
 See [auto-wiring.md](auto-wiring.md) for the full
 "if-you-call-X-you-get-Y" model.
@@ -312,12 +318,10 @@ See [auto-wiring.md](auto-wiring.md) for the full
 Each app below is a public DFE service built on scalo. Read whichever is
 closest to what you're building:
 
-| App | Best for |
-| ----- | ---------- |
-| [dfe-loader](https://github.com/hyperi-io/dfe-loader) | Kafka or gRPC in, ClickHouse out -- the most complete `cli-service` integration |
-| [dfe-receiver](https://github.com/hyperi-io/dfe-receiver) | Multi-protocol push ingress, handing events on as JSON |
-| [dfe-fetcher](https://github.com/hyperi-io/dfe-fetcher) | Pull-mode ingress from cloud and SaaS APIs, databases and files |
-| [dfe-archiver](https://github.com/hyperi-io/dfe-archiver) | Compressed files in a local path or object store |
-| [dfe-transform-vrl](https://github.com/hyperi-io/dfe-transform-vrl) | VRL transforms run in-process |
-| [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector) | A Vector pipeline run as a supervised transform stage |
-| [dfe-transform-elastic](https://github.com/hyperi-io/dfe-transform-elastic) | Beats and Elastic Agent events turned into DFE-normalised events |
+- [dfe-loader](https://github.com/hyperi-io/dfe-loader) -- Kafka or gRPC in, ClickHouse out. The most complete `cli-service` integration.
+- [dfe-receiver](https://github.com/hyperi-io/dfe-receiver) -- Multi-protocol push ingress, handing events on as JSON.
+- [dfe-fetcher](https://github.com/hyperi-io/dfe-fetcher) -- Pull-mode ingress from cloud and SaaS APIs, databases and files.
+- [dfe-archiver](https://github.com/hyperi-io/dfe-archiver) -- Compressed files in a local path or object store.
+- [dfe-transform-vrl](https://github.com/hyperi-io/dfe-transform-vrl) -- VRL transforms run in-process.
+- [dfe-transform-vector](https://github.com/hyperi-io/dfe-transform-vector) -- A Vector pipeline run as a supervised transform stage.
+- [dfe-transform-elastic](https://github.com/hyperi-io/dfe-transform-elastic) -- Beats and Elastic Agent events turned into DFE-normalised events.

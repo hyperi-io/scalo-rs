@@ -132,7 +132,7 @@ Notes on the keys:
 - `severity` is `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info` or `debug`.
 - `hostname_header` and `msg_id_header` give `-` when a record lacks the header, and `msg_id_header` takes the place of the key.
 - `proxy` applies to `tcp`, `tls` and `relp`, as an HTTP CONNECT tunnel with TLS inside it ([http.md](http.md#proxy-redirects-and-logs)).
-- `tls.profile` is `cnsa2` or `cnsa2-strict` ([../tls-profiles.md](../tls-profiles.md)), and `tls.exception` widens `cnsa2` ([../tls-profiles.md](../tls-profiles.md#exceptions)).
+- `tls.profile` is `cnsa2` or `cnsa2-strict` ([../tls-profiles.md](../tls-profiles.md)), and `tls.exception` widens `cnsa2` ([../tls-exceptions.md](../tls-exceptions.md)).
 - `tls.trust` is `native`, `platform` or `bundle` ([../api/tls.md](../api/tls.md)).
 - `tls.client_cert_path` and `tls.client_key_path` are given both or neither, and `tls.pin_sha256` is checked after the chain ([key pins](../api/tls.md#client-trust)).
 

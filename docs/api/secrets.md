@@ -242,7 +242,7 @@ A source whose backend's feature is off fails with `SecretsError::ProviderNotCon
 | `approle` (or `app_role`) | `role_id`, `secret_id`, `mount` (default `approle`) |
 | `kubernetes` | `role`, `token_path` (default the pod's service account token), `mount` (default `kubernetes`) |
 
-An `https://` address connects on the `tls` section's profile, `cnsa2` by default, like every other scalo client. An OpenBao on a P-256 or RSA chain needs an [exception](../tls-profiles.md#exceptions) naming its signature, and under one a redirect to another origin is refused. `ca_cert`, else `VAULT_CACERT` and `VAULT_CAPATH`, adds CA files to `tls.ca_paths`. `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` set the client certificate when `tls` names none. A `tls` section beside `skip_verify`, an `http://` address or a `server_name` fails the build.
+An `https://` address connects on the `tls` section's profile, `cnsa2` by default, like every other scalo client. An OpenBao on a P-256 or RSA chain needs an [exception](../tls-exceptions.md) naming its signature, and under one a redirect to another origin is refused. `ca_cert`, else `VAULT_CACERT` and `VAULT_CAPATH`, adds CA files to `tls.ca_paths`. `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` set the client certificate when `tls` names none. A `tls` section beside `skip_verify`, an `http://` address or a `server_name` fails the build.
 
 ```yaml
 openbao:
