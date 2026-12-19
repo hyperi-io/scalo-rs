@@ -1258,6 +1258,19 @@ impl AnyReceiver {
             .armed())
     }
 
+    /// Records past a Kafka receiver's read position, summed over its assigned
+    /// partitions (`KafkaTransport::total_position_lag`), or `None` for a
+    /// backend with no partitions.
+    #[must_use]
+    pub fn position_lag(&self) -> Option<i64> {
+        match self {
+            #[cfg(feature = "transport-kafka")]
+            Self::Kafka(t) => Some(t.total_position_lag()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// Arm a source whose acknowledgements are on.
     #[cfg(feature = "config")]
     fn armed(self) -> Self {
@@ -1668,6 +1681,36 @@ mod tests {
             .commit(&[])
             .await
             .expect("commit with empty slice must succeed");
+    }
+
+    /// Only a Kafka receiver has a position lag, and one with nothing assigned
+    /// reads `Some(0)` rather than `None`.
+    #[tokio::test]
+    async fn position_lag_is_some_for_kafka_and_none_for_the_rest() {
+        let memory = MemoryTransport::new(&MemoryConfig::default())
+            .expect("memory transport must construct with default config");
+        #[cfg_attr(not(feature = "transport-kafka"), allow(unused_mut))]
+        let mut cases: Vec<(&str, AnyReceiver, Option<i64>)> =
+            vec![("a memory receiver", AnyReceiver::Memory(memory), None)];
+        #[cfg(feature = "transport-kafka")]
+        {
+            let kafka = crate::transport::kafka::KafkaConfig::for_testing(
+                "localhost:9092",
+                "position-lag-test",
+                Vec::new(),
+            );
+            let receiver = crate::transport::kafka::KafkaTransport::receiver(&kafka)
+                .await
+                .expect("a Kafka receiver builds broker-free");
+            cases.push((
+                "a Kafka receiver with nothing assigned",
+                AnyReceiver::Kafka(receiver),
+                Some(0),
+            ));
+        }
+        for (name, receiver, want) in cases {
+            assert_eq!(receiver.position_lag(), want, "{name}");
+        }
     }
 }
 
