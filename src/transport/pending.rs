@@ -28,10 +28,13 @@ use tokio::time::Instant;
 
 use crate::transport::ack::{AckControl, AckKind, HeldAcks, HeldBytes, HeldSlot};
 use crate::transport::finalizer::DeliveryStatus;
-use crate::transport::hold::{HoldLadder, hold_budget};
+#[cfg(any(feature = "transport-grpc", test))]
+use crate::transport::hold::HoldLadder;
+use crate::transport::hold::hold_budget;
 
 /// The longest a response is held, and the whole budget for a sender that sets
 /// no deadline of its own: the top of the default hold ladder.
+#[cfg(any(feature = "transport-grpc", test))]
 pub(crate) const DEFAULT_MAX_HOLD: Duration = HoldLadder::DEFAULT.top();
 
 /// How a held request ends.
