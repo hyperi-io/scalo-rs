@@ -538,6 +538,110 @@ async fn tcp_and_udp_records_arrive_as_sent() {
     assert!(!receiver.is_healthy());
 }
 
+/// A listener whose task ends reads not ready: the receiver's `transport:syslog`
+/// entry and that listener's `transport:syslog:<name>` entry go `Unhealthy`, the
+/// other listeners' entries stay `Healthy`, and every entry leaves the registry
+/// with the receiver.
+#[cfg(feature = "health")]
+#[tokio::test]
+async fn a_listener_whose_task_ends_reads_not_ready() {
+    use crate::health::{
+        HealthRegistry,
+        HealthStatus::{Healthy, Unhealthy},
+    };
+
+    let both = || SyslogListenConfig {
+        tcp_address: Some("127.0.0.1:0".into()),
+        udp_address: Some("127.0.0.1:0".into()),
+        ..keep_cr()
+    };
+    let udp_only = || SyslogListenConfig {
+        udp_address: Some("127.0.0.1:0".into()),
+        ..keep_cr()
+    };
+    let (tcp, udp) = ("transport:syslog:tcp", "transport:syslog:udp");
+    // (case, config, listeners whose task is aborted, the receiver healthy after,
+    // each listener's entry after)
+    let cases = [
+        (
+            "no task ended",
+            both(),
+            vec![],
+            true,
+            vec![(tcp, Healthy), (udp, Healthy)],
+        ),
+        (
+            "the TCP accept task aborted",
+            both(),
+            vec![0],
+            false,
+            vec![(tcp, Unhealthy), (udp, Healthy)],
+        ),
+        (
+            "the UDP task aborted",
+            both(),
+            vec![1],
+            false,
+            vec![(tcp, Healthy), (udp, Unhealthy)],
+        ),
+        (
+            "both aborted",
+            both(),
+            vec![0, 1],
+            false,
+            vec![(tcp, Unhealthy), (udp, Unhealthy)],
+        ),
+        (
+            "a lone UDP listener aborted",
+            udp_only(),
+            vec![0],
+            false,
+            vec![(udp, Unhealthy)],
+        ),
+    ];
+    for (name, config, aborted, healthy, entries) in cases {
+        let receiver = SyslogReceiver::new(&config).await.unwrap();
+        assert_eq!(receiver.listeners.len(), entries.len(), "{name}: listeners");
+        for index in aborted {
+            let task = receiver.listeners[index].task.clone();
+            task.abort();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !task.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name}: the aborted task never ended"));
+        }
+
+        assert_eq!(receiver.is_healthy(), healthy, "{name}: receiver");
+        let ids: Vec<u64> = receiver.listeners.iter().map(Listener::health_id).collect();
+        let overall = receiver.lifecycle.registration_id();
+        let status = if healthy { Healthy } else { Unhealthy };
+        assert_eq!(
+            HealthRegistry::entry(overall),
+            Some(("transport:syslog".to_string(), status)),
+            "{name}: transport:syslog"
+        );
+        for (id, (entry, status)) in ids.iter().zip(&entries) {
+            assert_eq!(
+                HealthRegistry::entry(*id),
+                Some(((*entry).to_string(), *status)),
+                "{name}: {entry}"
+            );
+        }
+
+        drop(receiver);
+        for id in ids.iter().chain([&overall]) {
+            assert_eq!(
+                HealthRegistry::entry(*id),
+                None,
+                "{name}: left the registry"
+            );
+        }
+    }
+}
+
 /// A TLS connection frames as TCP does, behind the handshake.
 #[tokio::test]
 async fn tls_records_arrive_after_the_handshake() {
