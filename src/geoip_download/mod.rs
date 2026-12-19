@@ -84,6 +84,10 @@ pub enum GeoIpDownloadError {
     #[error("download of {url} returned HTTP {status}")]
     UnexpectedStatus { url: String, status: u16 },
 
+    /// No bytes arrived for `secs` seconds, before the headers or mid-body.
+    #[error("download of {url} stalled: no bytes for {secs}s")]
+    Stalled { url: String, secs: u64 },
+
     /// A filesystem operation failed.
     #[error("IO error: {0}")]
     Io(#[from] io::Error),
