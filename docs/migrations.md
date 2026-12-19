@@ -70,7 +70,6 @@ librdkafka has no version property, and `ssl.cipher.suites` reaches TLS 1.2 only
 
 **Consumer adjustment** -- a `match` on either enum adds the arm. A caller that matched the message text to wait out an old owner matches the variant instead.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.38
 
 ### The spool and the tiered sink sync on a timer, hold OS locks, and cap the disk (BEHAVIOUR CHANGE)
@@ -189,7 +188,6 @@ A proxy that refused the CONNECT, as a 403 for a port it doesn't allow or a 407 
 
 **Consumer adjustment** -- a struct literal builds each value with `.into()` (`From<&str>` and `From<String>` exist). Code that reads a value calls `.expose()`.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.34
 
 ### The HTTP transport holds a batch every endpoint refuses at TLS (BEHAVIOUR CHANGE)
@@ -297,7 +295,6 @@ A block under `coalesce.max_batch_bytes` (64 KiB), encoded, now waits for one of
 
 **Consumer adjustment** -- none. `<key>.grpc.coalesce.enabled: false` sends each `send_batch` as its own call, the request it sent before. A receiver whose `max_message_size` is below the sender's refuses a joined call that each block alone would fit, and each block then goes again on its own, so set the two limits alike to save those requests.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.33
 
 ### `run_app` reads the file `{PREFIX}_CONFIG` names (BEHAVIOUR CHANGE)
@@ -356,7 +353,6 @@ The cap was read by nothing, so a Kafka receive took whatever `recv(max)` or `ba
 
 ---
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.32
 
 ### A pipeline sink hands refused records back to the DLQ (additive)
@@ -461,7 +457,6 @@ With TLS on and no CA set by `ssl_ca_location`, `ssl.ca.location` or `ssl.ca.pem
 
 **Consumer adjustment** -- none. An app on 2.14.24 that trusts a private Kafka CA through `SSL_CERT_FILE` takes this release.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.24
 
 ### The spool's size cap counts queued bytes (BEHAVIOUR CHANGE)
@@ -608,7 +603,6 @@ Each `pre_route_filters` entry reads its own `field`. They read `routing_field` 
 
 **Consumer adjustment** -- none for a deployed service. A local run that relied on a `.env` beside a named file exports those values in the shell instead.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.22
 
 ### Tests hold their memory to the contract (API CHANGE)
@@ -743,7 +737,6 @@ Text-format lines, and every string in a JSON line including the message, now ma
 
 Current rule: a name is masked when its last words spell a default field, so `token_count`, `tokenizer`, `mapping` and `author` stay in clear, and `tfn` and `medicare` are no longer in the list. See [core-pillars/masking.md](core-pillars/masking.md#sensitive-field-masking).
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.13
 
 ### YAML parses through `scalo::yaml` (BEHAVIOUR CHANGE)
@@ -875,7 +868,6 @@ The `cel::Program`, `cel::Value` and `cel::Context` types the expression API ret
 
 **Consumer adjustment** -- an app that declares `cel` itself moves it to `>=0.14.5, <0.15` in the same change as the bump. Otherwise it builds a second cel whose types do not match the ones the expression API returns. Check stored routing rules and computed fields for `.contains(` on a list or map field, and rewrite them with `in`.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.14.0
 
 ### An `acknowledgements` section under an HTTP or file source warns (behaviour)
@@ -958,7 +950,6 @@ A hold that reached `self_regulation.max_hold_secs` resumed each `InboundGate` o
 
 **Consumer adjustment** -- code that drives its own `InboundGate` calls `note_received(records)` after each receive. Without it each window stays open for 2 s.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.13.2
 
 ### Kafka lag and assignment are published from the first assignment (BEHAVIOUR CHANGE)
@@ -999,7 +990,6 @@ A caller that buffers records before writing them wrote the records of a revoked
 
 **Consumer adjustment** -- none to keep today's behaviour. A caller that holds records across `recv` calls stores each record's lease beside its offset when `recv` returns it, discards the records `holds` rejects right before each write, and counts them with `discarded_after_revoke`. Unarmed, it leaves their offsets out of `commit`. Armed, it releases their tokens as for any record it drops.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.13.0
 
 ### Cascade hands a failed Kafka delivery to the next backend (BEHAVIOUR CHANGE)
@@ -1065,7 +1055,6 @@ The producer profile constants `PRODUCER_HIGH_THROUGHPUT`, `PRODUCER_EXACTLY_ONC
 - `EffectiveGuarantee::publish_for(listener)` publishes `pipeline_delivery_guarantee` with a `listener` label, for an app with one source and sink pair per listener.
 - `BackgroundSink` counts a push its full queue refuses in `<prefix>_dropped_total{reason="overflow"}`, where the series had no label. For the DLQ that is `dlq_dropped_total`, whose other drops already carry `reason`, so the metric no longer mixes a labelled and an unlabelled series. A query that sums the metric is unchanged. One that matched the unlabelled series by exact labels now needs `reason="overflow"`.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.12.11
 
 ### `kafka.send_timeout_ms` is the Kafka ack wait (BEHAVIOUR CHANGE)
@@ -1202,7 +1191,6 @@ The service runtime builds the app metric set, with the `info` gauge, and a serv
 
 **Consumer adjustment** -- a service that wants its commit in `info` names it in `ServiceApp::version_info` with `with_commit`, or builds with `GIT_COMMIT` set. Its own `AppMetrics::new` call can stay. It no longer changes `info`.
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.12.10
 
 ### `flush()` reports refused tick, size and shutdown writes (BEHAVIOUR CHANGE)
@@ -1350,7 +1338,6 @@ fn main() {
 scalo intentionally takes **no allocator dependency** (the global
 allocator is the binary's choice, and scalo is `#![forbid(unsafe_code)]`).
 
-<!-- prose-disable-next-line DOC-LEN-1 -- a release lists every change it makes, one ### each -->
 ## 2.9.1
 
 The data plane flips onto a single zero-copy currency -- `WorkBatch` (a block
