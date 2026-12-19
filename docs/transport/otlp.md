@@ -98,4 +98,17 @@ let provider = SdkMeterProvider::builder()
 
 `MetricsManager` pushes through the transport with `metrics.otel.via_transport: true`, which builds one from `transport.otlp`, or with `MetricsManager::with_otlp_transport(config, transport)`, which shares the app's own. Push then needs no `/metrics` server, and the process and container gauges refresh with it ([../core-pillars/metrics.md](../core-pillars/metrics.md#otel-mode)).
 
+## Log rows
+
+`log_rows` turns a received `ExportLogsServiceRequest`, decoded from protobuf or OTLP/JSON, into one `LogRow` per log record. A row has the columns of the OpenTelemetry Collector's ClickHouse exporter logs table, in its order, with the values the exporter writes. `serde_json::to_writer(&mut body, &row)` gives one `JSONEachRow` line, each map column a JSON object.
+
+- `Timestamp`: `time_unix_nano`, else `observed_time_unix_nano` when it's zero, as `YYYY-MM-DD hh:mm:ss.fffffffff` in UTC. Zero in both is the epoch. A count past `i64::MAX` nanoseconds (2262-04-11) stays at the column's last instant.
+- `TraceId` and `SpanId`: lowercase hex, empty when absent, all zero or not 16 and 8 bytes. `TraceFlags` and `SeverityNumber` are the low 8 bits of `flags` and of the number.
+- `ServiceName`: the resource's first `service.name` of any type, else empty.
+- Text values: a string as sent, a bool, int or float as its text (`NaN`, `Infinity`, `1e+21`), bytes as base64, a missing value empty. A map or array is JSON with sorted keys, the last of a repeated key kept, bytes as base64 strings and no HTML escaping. A NaN or an infinity inside one empties the whole value.
+- `ResourceAttributes`, `ScopeAttributes` and `LogAttributes`: the pairs in request order, each value text as above. The rows of a resource share its list, and the rows of a scope share theirs.
+- `ResourceSchemaUrl`, `ScopeSchemaUrl`, `ScopeName`, `ScopeVersion` and `EventName`: as sent, empty when the resource or scope is missing.
+
+A row has no `ObservedTimestamp` and keeps `SeverityText` as sent. An app that departs from the exporter, such as a severity name derived from the number or hex for bytes, changes the row before it serialises it.
+
 Source: [../../src/transport/otlp/](../../src/transport/otlp/), [../../src/transport/connect_to.rs](../../src/transport/connect_to.rs).

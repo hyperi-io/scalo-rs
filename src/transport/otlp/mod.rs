@@ -22,6 +22,9 @@
 //! `service.name`, the replica identity and the configured attributes. An app
 //! that needs another mapping registers a custom transport.
 //!
+//! [`log_rows`] goes the other way: it maps a received `ExportLogsServiceRequest` to
+//! rows of the OpenTelemetry ClickHouse exporter's logs table.
+//!
 //! ```rust,ignore
 //! use scalo::transport::{OtlpConfig, OtlpTransport, TransportSender};
 //!
@@ -30,6 +33,7 @@
 //! ```
 
 mod config;
+mod log_table;
 mod metrics;
 mod record;
 #[cfg(test)]
@@ -37,6 +41,7 @@ mod tests;
 
 pub use crate::transport::TIME_UNIX_NANO_HEADER;
 pub use config::{OTLP_ACCEPTS, OtlpConfig, OtlpProtocol};
+pub use log_table::{LogRow, log_rows};
 pub use metrics::OtlpMetricExporter;
 pub use record::SEVERITY_HEADER;
 
