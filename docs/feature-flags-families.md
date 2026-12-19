@@ -12,7 +12,7 @@ Each backend is its own feature and `transport-all` turns on all eight.
 - `transport-kafka-config` -- `transport::kafka`'s config and token types with no client: `KafkaConfig` and `validate`, the provider presets, `KafkaToken`, `PartitionLease` and the profile constants. Builds and links no librdkafka. `transport-kafka` includes it.
 - `transport-grpc-vector-compat` -- Vector.dev wire-compat for a transform consumer.
 - `transport-syslog` -- Syslog sent over TCP, TLS, UDP and RELP and received over TCP, TLS and UDP ([transport/syslog.md](transport/syslog.md)). Pulls `tls`, `jiff`, `sysinfo`, `tokio-util`, `concurrency`, `socket2`, `quinn-udp` and `grippo/field` (the listener IP filter).
-- `transport-otlp` -- OTLP log records and metrics to a collector over gRPC or HTTP/protobuf, send only ([transport/otlp.md](transport/otlp.md)). Pulls `tls`, `reqwest`, `tonic`, `opentelemetry-proto` and `opentelemetry-resource-detectors` and needs no `protoc`.
+- `transport-otlp` -- OTLP log records and metrics to a collector over gRPC or HTTP/protobuf, send only ([transport/otlp.md](transport/otlp.md)). Pulls `tls`, `reqwest`, `tonic`, `opentelemetry-proto`, `opentelemetry-resource-detectors`, `base64` and `jiff` and needs no `protoc`. It maps a received log request to ClickHouse exporter table rows.
 - `transport-all` -- All eight backends.
 
 `transport-grpc`, `transport-http`, `transport-syslog` and `transport-otlp` pull `transport-proxy`, the `proxy` setting (`none`, `system` or an `http://` URL) they share ([transport/http.md](transport/http.md#proxy-redirects-and-logs)). It adds `system-configuration` on macOS and `windows` on Windows.

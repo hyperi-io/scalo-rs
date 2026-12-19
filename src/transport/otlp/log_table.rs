@@ -1,0 +1,804 @@
+// Project:   scalo
+// File:      src/transport/otlp/log_table.rs
+// Purpose:   OTLP log records as rows of the OpenTelemetry ClickHouse exporter's logs table
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! # Log records as exporter table rows
+//!
+//! [`log_rows`] maps an OTLP `ExportLogsServiceRequest`, decoded from protobuf
+//! or OTLP/JSON, to one [`LogRow`] per log record. A row holds the columns the
+//! OpenTelemetry Collector's ClickHouse exporter writes to its logs table, with
+//! the values it writes, and serialises to one `JSONEachRow` line.
+//!
+//! The exporter's rules, which the mapper follows:
+//!
+//! - `Timestamp` is the record's time, else its observed time when that is
+//!   zero, as `YYYY-MM-DD hh:mm:ss.fffffffff` in UTC.
+//! - `TraceId` and `SpanId` are lowercase hex, empty when absent, all zero or
+//!   not 16 and 8 bytes. `TraceFlags` is the low 8 bits of `flags`.
+//! - `ServiceName` is the resource's `service.name`, of any value type.
+//! - A body or attribute value is text: bytes as base64, a map or array as
+//!   JSON with sorted keys, a missing value as an empty string.
+//!
+//! A row has no `ObservedTimestamp`, and `SeverityText` stays as sent. An app
+//! that keeps another mapping, such as a severity name derived from the
+//! number, changes the row before it serialises it.
+//!
+//! ```rust,ignore
+//! use scalo::transport::otlp::log_rows;
+//!
+//! for row in log_rows(&request) {
+//!     serde_json::to_writer(&mut insert_body, &row)?;
+//!     insert_body.push(b'\n');
+//! }
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+use serde::Serialize;
+use serde::ser::{SerializeMap as _, Serializer};
+
+/// The resource attribute that names the service.
+const SERVICE_NAME: &str = "service.name";
+
+/// `DateTime64(9)` text: UTC to the nanosecond.
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.9f";
+
+const TRACE_ID_BYTES: usize = 16;
+const SPAN_ID_BYTES: usize = 8;
+
+/// One log record as a row of the exporter's logs table.
+///
+/// The fields are the table's columns in order, and a map column keeps its
+/// pairs in the order the request sent them. Serialised, the field names are
+/// the column names and each map column is a JSON object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct LogRow {
+    /// `DateTime64(9)` text in UTC.
+    pub timestamp: String,
+    pub trace_id: String,
+    pub span_id: String,
+    pub trace_flags: u8,
+    pub severity_text: String,
+    pub severity_number: u8,
+    pub service_name: String,
+    pub body: String,
+    pub resource_schema_url: String,
+    #[serde(serialize_with = "pairs_as_object")]
+    pub resource_attributes: Arc<[(String, String)]>,
+    pub scope_schema_url: String,
+    pub scope_name: String,
+    pub scope_version: String,
+    #[serde(serialize_with = "pairs_as_object")]
+    pub scope_attributes: Arc<[(String, String)]>,
+    #[serde(serialize_with = "pairs_as_object")]
+    pub log_attributes: Arc<[(String, String)]>,
+    pub event_name: String,
+}
+
+/// One row for each log record in `request`, in request order.
+///
+/// The rows of a resource share its attribute list, and the rows of a scope
+/// share its list.
+#[must_use]
+pub fn log_rows(request: &ExportLogsServiceRequest) -> Vec<LogRow> {
+    let count: usize = request
+        .resource_logs
+        .iter()
+        .flat_map(|resource_logs| &resource_logs.scope_logs)
+        .map(|scope_logs| scope_logs.log_records.len())
+        .sum();
+    let mut rows: Vec<LogRow> = Vec::with_capacity(count);
+    for resource_logs in &request.resource_logs {
+        let resource: &[KeyValue] = resource_logs
+            .resource
+            .as_ref()
+            .map_or(&[][..], |resource| resource.attributes.as_slice());
+        let service_name: String = resource
+            .iter()
+            .find(|attribute| attribute.key == SERVICE_NAME)
+            .map_or_else(String::new, |attribute| as_string(attribute.value.as_ref()));
+        let resource_attributes = attribute_pairs(resource);
+        for scope_logs in &resource_logs.scope_logs {
+            let scope = scope_logs.scope.as_ref();
+            let scope_attributes =
+                attribute_pairs(scope.map_or(&[][..], |scope| scope.attributes.as_slice()));
+            for record in &scope_logs.log_records {
+                let [trace_flags, ..] = record.flags.to_le_bytes();
+                let [severity_number, ..] = record.severity_number.to_le_bytes();
+                rows.push(LogRow {
+                    timestamp: timestamp_text(
+                        record.time_unix_nano,
+                        record.observed_time_unix_nano,
+                    ),
+                    trace_id: id_hex(&record.trace_id, TRACE_ID_BYTES),
+                    span_id: id_hex(&record.span_id, SPAN_ID_BYTES),
+                    trace_flags,
+                    severity_text: record.severity_text.clone(),
+                    severity_number,
+                    service_name: service_name.clone(),
+                    body: as_string(record.body.as_ref()),
+                    resource_schema_url: resource_logs.schema_url.clone(),
+                    resource_attributes: Arc::clone(&resource_attributes),
+                    scope_schema_url: scope_logs.schema_url.clone(),
+                    scope_name: scope.map_or_else(String::new, |scope| scope.name.clone()),
+                    scope_version: scope.map_or_else(String::new, |scope| scope.version.clone()),
+                    scope_attributes: Arc::clone(&scope_attributes),
+                    log_attributes: attribute_pairs(&record.attributes),
+                    event_name: record.event_name.clone(),
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// The record's time, else its observed time, as `DateTime64(9)` text.
+///
+/// A count past `i64::MAX` nanoseconds, the column's last instant, stays there.
+fn timestamp_text(time_unix_nano: u64, observed_time_unix_nano: u64) -> String {
+    let nanos: u64 = if time_unix_nano == 0 {
+        observed_time_unix_nano
+    } else {
+        time_unix_nano
+    };
+    let nanos: i64 = i64::try_from(nanos).unwrap_or(i64::MAX);
+    // Any i64 count of nanoseconds is inside jiff's range.
+    let at: jiff::Timestamp =
+        jiff::Timestamp::from_nanosecond(i128::from(nanos)).unwrap_or_default();
+    at.strftime(TIMESTAMP_FORMAT).to_string()
+}
+
+/// Lowercase hex of an id, empty unless it is `len` bytes and not all zero.
+fn id_hex(id: &[u8], len: usize) -> String {
+    if id.len() != len || id.iter().all(|byte| *byte == 0) {
+        return String::new();
+    }
+    let mut text = String::with_capacity(len * 2);
+    for byte in id {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn attribute_pairs(attributes: &[KeyValue]) -> Arc<[(String, String)]> {
+    attributes
+        .iter()
+        .map(|attribute| (attribute.key.clone(), as_string(attribute.value.as_ref())))
+        .collect()
+}
+
+fn pairs_as_object<S: Serializer>(
+    pairs: &Arc<[(String, String)]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut map = serializer.serialize_map(Some(pairs.len()))?;
+    for (key, value) in pairs.iter() {
+        map.serialize_entry(key, value)?;
+    }
+    map.end()
+}
+
+/// A value as the exporter writes it into a string column.
+fn as_string(value: Option<&AnyValue>) -> String {
+    match value.and_then(|value| value.value.as_ref()) {
+        None | Some(Value::StringValueStrindex(_)) => String::new(),
+        Some(Value::StringValue(text)) => text.clone(),
+        Some(Value::BoolValue(flag)) => flag.to_string(),
+        Some(Value::IntValue(number)) => number.to_string(),
+        Some(Value::DoubleValue(number)) => float_text(*number),
+        Some(Value::BytesValue(bytes)) => STANDARD.encode(bytes),
+        Some(nested @ (Value::ArrayValue(_) | Value::KvlistValue(_))) => {
+            let mut json = String::new();
+            // The exporter's JSON encoder fails on a NaN or an infinity and writes nothing.
+            match write_json(&mut json, Some(nested)) {
+                Ok(()) => json,
+                Err(NotFinite) => String::new(),
+            }
+        }
+    }
+}
+
+/// A float as the exporter prints it: shortest digits, no exponent from 1e-6
+/// up to 1e21, and `e+21` or `e-7` outside that.
+fn float_text(number: f64) -> String {
+    if number.is_nan() {
+        return "NaN".to_string();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        }
+        .to_string();
+    }
+    let magnitude: f64 = number.abs();
+    if magnitude > 0.0 && !(1e-6..1e21).contains(&magnitude) {
+        let text: String = format!("{number:e}");
+        return match text.split_once('e') {
+            Some((mantissa, exponent)) if !exponent.starts_with('-') => {
+                format!("{mantissa}e+{exponent}")
+            }
+            _ => text,
+        };
+    }
+    number.to_string()
+}
+
+/// A NaN or an infinity, which JSON has no text for.
+struct NotFinite;
+
+/// JSON as the exporter's encoder writes a map or array: map keys sorted with
+/// the last of a repeated key kept, bytes as base64 strings, an empty value as
+/// `null`, and no HTML escaping.
+fn write_json(out: &mut String, value: Option<&Value>) -> Result<(), NotFinite> {
+    match value {
+        None | Some(Value::StringValueStrindex(_)) => out.push_str("null"),
+        Some(Value::StringValue(text)) => write_json_string(out, text),
+        Some(Value::BoolValue(flag)) => out.push_str(if *flag { "true" } else { "false" }),
+        Some(Value::IntValue(number)) => {
+            let _ = write!(out, "{number}");
+        }
+        Some(Value::DoubleValue(number)) => {
+            if !number.is_finite() {
+                return Err(NotFinite);
+            }
+            out.push_str(&float_text(*number));
+        }
+        Some(Value::BytesValue(bytes)) => write_json_string(out, &STANDARD.encode(bytes)),
+        Some(Value::ArrayValue(array)) => {
+            out.push('[');
+            for (index, element) in array.values.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json(out, element.value.as_ref())?;
+            }
+            out.push(']');
+        }
+        Some(Value::KvlistValue(list)) => {
+            let by_key: BTreeMap<&str, Option<&Value>> = list
+                .values
+                .iter()
+                .map(|pair| {
+                    let element = pair.value.as_ref().and_then(|value| value.value.as_ref());
+                    (pair.key.as_str(), element)
+                })
+                .collect();
+            out.push('{');
+            for (index, (key, element)) in by_key.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(out, key);
+                out.push(':');
+                write_json(out, element)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// A JSON string with Go's escapes: `\b`, `\f`, `\n`, `\r` and `\t` by name,
+/// other control characters and U+2028 and U+2029 as `\u` escapes.
+fn write_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            control if control < ' ' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(control));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry_proto::tonic::common::v1::ArrayValue;
+    use serde_json::{Value as Json, json};
+
+    use super::*;
+
+    /// A case: its name, the resource and scope JSON, the record JSON, and the
+    /// columns that differ from the row of a bare record.
+    type Case = (&'static str, Json, Json, Json, Json);
+
+    /// The exporter's logs table columns, in DDL order.
+    const COLUMNS: [&str; 16] = [
+        "Timestamp",
+        "TraceId",
+        "SpanId",
+        "TraceFlags",
+        "SeverityText",
+        "SeverityNumber",
+        "ServiceName",
+        "Body",
+        "ResourceSchemaUrl",
+        "ResourceAttributes",
+        "ScopeSchemaUrl",
+        "ScopeName",
+        "ScopeVersion",
+        "ScopeAttributes",
+        "LogAttributes",
+        "EventName",
+    ];
+
+    /// The row of a log record with every field unset.
+    fn bare_row() -> Json {
+        json!({
+            "Timestamp": "1970-01-01 00:00:00.000000000",
+            "TraceId": "",
+            "SpanId": "",
+            "TraceFlags": 0,
+            "SeverityText": "",
+            "SeverityNumber": 0,
+            "ServiceName": "",
+            "Body": "",
+            "ResourceSchemaUrl": "",
+            "ResourceAttributes": {},
+            "ScopeSchemaUrl": "",
+            "ScopeName": "",
+            "ScopeVersion": "",
+            "ScopeAttributes": {},
+            "LogAttributes": {},
+            "EventName": "",
+        })
+    }
+
+    /// `bare_row` with the columns `changes` names replaced.
+    fn row_with(changes: &Json) -> Json {
+        let mut row = bare_row();
+        let (Some(row_map), Some(change_map)) = (row.as_object_mut(), changes.as_object()) else {
+            unreachable!("invariant: a row and its changes are JSON objects");
+        };
+        for (column, value) in change_map {
+            assert!(
+                COLUMNS.contains(&column.as_str()),
+                "{column} is not a column"
+            );
+            row_map.insert(column.clone(), value.clone());
+        }
+        row
+    }
+
+    /// An OTLP/JSON request of one resource, one scope and `record`.
+    fn request_of(resource: &Json, scope: &Json, record: &Json) -> Json {
+        let mut scope_logs = scope.clone();
+        scope_logs["logRecords"] = json!([record]);
+        json!({ "resourceLogs": [{ "resource": resource, "scopeLogs": [scope_logs] }] })
+    }
+
+    fn decode(request: Json) -> ExportLogsServiceRequest {
+        serde_json::from_value(request).expect("fixture is OTLP/JSON")
+    }
+
+    fn line_of(row: &LogRow) -> String {
+        serde_json::to_string(row).expect("a row serialises")
+    }
+
+    /// The `JSONEachRow` lines of `rows`, parsed back.
+    fn lines(rows: &[LogRow]) -> Vec<Json> {
+        rows.iter()
+            .map(|row| serde_json::from_str(&line_of(row)).expect("a row is JSON"))
+            .collect()
+    }
+
+    fn one_row(request: Json) -> Json {
+        let mut rows = lines(&log_rows(&decode(request)));
+        assert_eq!(rows.len(), 1, "one log record, one row");
+        rows.remove(0)
+    }
+
+    fn check(cases: Vec<Case>) {
+        for (case, resource, scope, record, changes) in cases {
+            let row = one_row(request_of(&resource, &scope, &record));
+            assert_eq!(row, row_with(&changes), "{case}");
+        }
+    }
+
+    fn string_attribute(key: &str, value: &str) -> Json {
+        json!({ "key": key, "value": { "stringValue": value } })
+    }
+
+    #[test]
+    fn a_log_record_is_the_row_the_exporter_writes() {
+        let resource = json!({ "attributes": [
+            string_attribute("service.name", "checkout"),
+            string_attribute("k8s.pod.name", "checkout-1"),
+            { "key": "retries", "value": { "intValue": "-9223372036854775808" } },
+        ]});
+        let scope = json!({
+            "scope": {
+                "name": "app.http",
+                "version": "1.2.3",
+                "attributes": [{ "key": "lib.on", "value": { "boolValue": true } }],
+            },
+            "schemaUrl": "https://opentelemetry.io/schemas/1.27.0",
+        });
+        let record = json!({
+            "timeUnixNano": "1700000000123456789",
+            "observedTimeUnixNano": "1700000001000000000",
+            "severityNumber": 17,
+            "severityText": "ERROR",
+            "body": { "stringValue": "payment failed" },
+            "attributes": [
+                string_attribute("http.route", "/pay"),
+                { "key": "ratio", "value": { "doubleValue": 0.25 } },
+                { "key": "payload", "value": { "bytesValue": "/wA=" } },
+            ],
+            "flags": 1,
+            "traceId": "5b8efff798038103d269b633813fc60c",
+            "spanId": "eee19b7ec3c1b174",
+            "eventName": "payment.failed",
+        });
+        let mut request = request_of(&resource, &scope, &record);
+        request["resourceLogs"][0]["schemaUrl"] = json!("https://opentelemetry.io/schemas/1.26.0");
+
+        let rows = log_rows(&decode(request));
+        assert_eq!(rows.len(), 1);
+        let text = line_of(&rows[0]);
+        let mut at = 0;
+        for column in COLUMNS {
+            let found = text[at..].find(&format!("\"{column}\":"));
+            assert!(
+                found.is_some(),
+                "{column} is missing or out of order in {text}"
+            );
+            at += found.unwrap_or_default();
+        }
+        assert_eq!(
+            lines(&rows),
+            vec![json!({
+                "Timestamp": "2023-11-14 22:13:20.123456789",
+                "TraceId": "5b8efff798038103d269b633813fc60c",
+                "SpanId": "eee19b7ec3c1b174",
+                "TraceFlags": 1,
+                "SeverityText": "ERROR",
+                "SeverityNumber": 17,
+                "ServiceName": "checkout",
+                "Body": "payment failed",
+                "ResourceSchemaUrl": "https://opentelemetry.io/schemas/1.26.0",
+                "ResourceAttributes": {
+                    "service.name": "checkout",
+                    "k8s.pod.name": "checkout-1",
+                    "retries": "-9223372036854775808",
+                },
+                "ScopeSchemaUrl": "https://opentelemetry.io/schemas/1.27.0",
+                "ScopeName": "app.http",
+                "ScopeVersion": "1.2.3",
+                "ScopeAttributes": { "lib.on": "true" },
+                "LogAttributes": { "http.route": "/pay", "ratio": "0.25", "payload": "/wA=" },
+                "EventName": "payment.failed",
+            })]
+        );
+    }
+
+    #[test]
+    fn time_ids_flags_and_severity_follow_the_exporter() {
+        let nothing = json!({});
+        let cases: Vec<Case> = vec![
+            (
+                "an unset record is an epoch row of empty columns",
+                nothing.clone(),
+                nothing.clone(),
+                json!({}),
+                json!({}),
+            ),
+            (
+                "a zero time falls back to the observed time",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "observedTimeUnixNano": "1700000000000000001" }),
+                json!({ "Timestamp": "2023-11-14 22:13:20.000000001" }),
+            ),
+            (
+                "a set time wins over the observed time",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "timeUnixNano": "1700000000000000000", "observedTimeUnixNano": "5" }),
+                json!({ "Timestamp": "2023-11-14 22:13:20.000000000" }),
+            ),
+            (
+                "a time past the column's last instant stays at it",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "timeUnixNano": "18446744073709551615" }),
+                json!({ "Timestamp": "2262-04-11 23:47:16.854775807" }),
+            ),
+            (
+                "an all-zero id is empty",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "traceId": "00000000000000000000000000000000", "spanId": "0000000000000000" }),
+                json!({}),
+            ),
+            (
+                "an id of the wrong length is empty",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "traceId": "5b8e", "spanId": "eee19b7ec3c1b174ff" }),
+                json!({}),
+            ),
+            (
+                "trace flags are the low 8 bits of flags",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "flags": 0x0000_0101 }),
+                json!({ "TraceFlags": 1 }),
+            ),
+            (
+                "a severity number keeps no derived text",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "severityNumber": 13 }),
+                json!({ "SeverityNumber": 13 }),
+            ),
+            (
+                "a severity number past 255 keeps its low 8 bits",
+                nothing.clone(),
+                nothing,
+                json!({ "severityNumber": 300 }),
+                json!({ "SeverityNumber": 44 }),
+            ),
+        ];
+        check(cases);
+    }
+
+    #[test]
+    fn service_name_and_scope_follow_the_exporter() {
+        let nothing = json!({});
+        let cases: Vec<Case> = vec![
+            (
+                "a resource with no service.name has an empty ServiceName",
+                json!({ "attributes": [string_attribute("host.name", "h1")] }),
+                nothing.clone(),
+                json!({}),
+                json!({ "ResourceAttributes": { "host.name": "h1" } }),
+            ),
+            (
+                "a service.name that is a number is its text",
+                json!({ "attributes": [{ "key": "service.name", "value": { "intValue": 42 } }] }),
+                nothing.clone(),
+                json!({}),
+                json!({ "ServiceName": "42", "ResourceAttributes": { "service.name": "42" } }),
+            ),
+            (
+                "a service.name that is a bool is its text",
+                json!({ "attributes": [{ "key": "service.name", "value": { "boolValue": false } }] }),
+                nothing.clone(),
+                json!({}),
+                json!({ "ServiceName": "false", "ResourceAttributes": { "service.name": "false" } }),
+            ),
+            (
+                "a service.name with no value is empty",
+                json!({ "attributes": [{ "key": "service.name" }] }),
+                nothing.clone(),
+                json!({}),
+                json!({ "ResourceAttributes": { "service.name": "" } }),
+            ),
+            (
+                "the first of a repeated service.name is the ServiceName",
+                json!({ "attributes": [
+                    string_attribute("service.name", "first"),
+                    string_attribute("service.name", "second"),
+                ]}),
+                nothing.clone(),
+                json!({}),
+                json!({
+                    "ServiceName": "first",
+                    "ResourceAttributes": { "service.name": "second" },
+                }),
+            ),
+            (
+                "an empty scope has empty scope columns",
+                nothing.clone(),
+                json!({ "scope": {} }),
+                json!({}),
+                json!({}),
+            ),
+            (
+                "a missing scope still has its schema URL",
+                nothing.clone(),
+                json!({ "schemaUrl": "https://example.test/s" }),
+                json!({}),
+                json!({ "ScopeSchemaUrl": "https://example.test/s" }),
+            ),
+        ];
+        check(cases);
+    }
+
+    #[test]
+    fn bodies_and_attributes_are_the_exporters_text() {
+        let nothing = json!({});
+        let cases: Vec<Case> = vec![
+            (
+                "a bytes body is base64",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "body": { "bytesValue": "/wA=" } }),
+                json!({ "Body": "/wA=" }),
+            ),
+            (
+                "a map body is JSON with sorted keys",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "body": { "kvlistValue": { "values": [
+                    { "key": "b", "value": { "intValue": 1 } },
+                    { "key": "a", "value": { "stringValue": "x" } },
+                ]}}}),
+                json!({ "Body": r#"{"a":"x","b":1}"# }),
+            ),
+            (
+                "a nested map attribute is JSON, bytes as base64",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "attributes": [{ "key": "req", "value": { "kvlistValue": { "values": [
+                    { "key": "z", "value": { "arrayValue": { "values": [
+                        { "boolValue": true },
+                        { "stringValue": "s" },
+                        { "doubleValue": 1.5 },
+                        { "bytesValue": "AQI=" },
+                        {},
+                    ]}}},
+                    { "key": "a", "value": { "kvlistValue": { "values": [
+                        { "key": "n", "value": { "intValue": "7" } },
+                    ]}}},
+                ]}}}]}),
+                json!({ "LogAttributes": {
+                    "req": r#"{"a":{"n":7},"z":[true,"s",1.5,"AQI=",null]}"#,
+                }}),
+            ),
+            (
+                "the last of a repeated map key is kept",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "body": { "kvlistValue": { "values": [
+                    { "key": "k", "value": { "intValue": 1 } },
+                    { "key": "k", "value": { "intValue": 2 } },
+                ]}}}),
+                json!({ "Body": r#"{"k":2}"# }),
+            ),
+            (
+                "nested strings escape as the exporter's JSON does",
+                nothing.clone(),
+                nothing.clone(),
+                json!({ "body": { "arrayValue": { "values": [
+                    { "stringValue": "a\"b\\c\u{8}\u{c}\n\r\t\u{1}<&>\u{2028}\u{2029}\u{7f}" },
+                ]}}}),
+                json!({ "Body": "[\"a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001<&>\\u2028\\u2029\u{7f}\"]" }),
+            ),
+            (
+                "a string attribute is left as sent",
+                nothing.clone(),
+                nothing,
+                json!({ "attributes": [string_attribute("msg", "a \"b\" <c>"), { "key": "none" }] }),
+                json!({ "LogAttributes": { "msg": "a \"b\" <c>", "none": "" } }),
+            ),
+        ];
+        check(cases);
+    }
+
+    #[test]
+    fn rows_follow_the_request_and_share_their_scope() {
+        let record = |body: &str| json!({ "body": { "stringValue": body } });
+        let request = decode(json!({ "resourceLogs": [
+            { "resource": { "attributes": [string_attribute("service.name", "one")] },
+              "scopeLogs": [
+                { "scope": { "name": "s1" }, "logRecords": [record("a"), record("b")] },
+                { "scope": { "name": "s2" }, "logRecords": [record("c")] },
+              ]},
+            { "scopeLogs": [{ "logRecords": [record("d")] }] },
+        ]}));
+        let rows = log_rows(&request);
+        let seen: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.body.as_str(),
+                    row.service_name.as_str(),
+                    row.scope_name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("a", "one", "s1"),
+                ("b", "one", "s1"),
+                ("c", "one", "s2"),
+                ("d", "", "")
+            ]
+        );
+        assert!(Arc::ptr_eq(
+            &rows[0].resource_attributes,
+            &rows[2].resource_attributes
+        ));
+        assert!(Arc::ptr_eq(
+            &rows[0].scope_attributes,
+            &rows[1].scope_attributes
+        ));
+        assert_eq!(
+            log_rows(&ExportLogsServiceRequest::default()),
+            Vec::<LogRow>::new()
+        );
+    }
+
+    #[test]
+    fn a_repeated_attribute_key_stays_in_the_row() {
+        let record =
+            json!({ "attributes": [string_attribute("k", "1"), string_attribute("k", "2")] });
+        let rows = log_rows(&decode(request_of(&json!({}), &json!({}), &record)));
+        let line = line_of(&rows[0]);
+        assert!(
+            line.contains(r#""LogAttributes":{"k":"1","k":"2"}"#),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_float_prints_as_the_exporter_prints_it() {
+        for (number, text) in [
+            (0.0, "0"),
+            (-0.0, "-0"),
+            (1.0, "1"),
+            (0.1, "0.1"),
+            (-2.5, "-2.5"),
+            (100.0, "100"),
+            (123_456_789.125, "123456789.125"),
+            (1e-6, "0.000001"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e300, "1.5e+300"),
+            (1e-7, "1e-7"),
+            (-2.5e-9, "-2.5e-9"),
+            (1.5e-10, "1.5e-10"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(float_text(number), text, "{number:?}");
+        }
+    }
+
+    #[test]
+    fn a_non_finite_float_is_text_alone_and_empties_a_nested_value() {
+        let double = |number: f64| AnyValue {
+            value: Some(Value::DoubleValue(number)),
+        };
+        let array = |values: Vec<AnyValue>| AnyValue {
+            value: Some(Value::ArrayValue(ArrayValue { values })),
+        };
+        assert_eq!(as_string(Some(&double(f64::NAN))), "NaN");
+        assert_eq!(as_string(Some(&double(f64::NEG_INFINITY))), "-Infinity");
+        assert_eq!(
+            as_string(Some(&array(vec![double(1.0), double(f64::INFINITY)]))),
+            ""
+        );
+        assert_eq!(as_string(Some(&array(vec![double(1.0)]))), "[1]");
+        assert_eq!(as_string(None), "");
+    }
+}
