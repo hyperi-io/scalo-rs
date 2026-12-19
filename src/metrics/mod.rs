@@ -1390,7 +1390,7 @@ struct GaugeRefresh {
 impl PeriodicTask for GaugeRefresh {
     async fn tick(&mut self) -> Result<(), TickError> {
         // The sysinfo refresh and cgroup reads are blocking file I/O.
-        crate::off_worker::off_worker(|| {
+        grippo::tokio::off_worker(|| {
             if let Some(pm) = &self.process_metrics {
                 pm.update();
             }
