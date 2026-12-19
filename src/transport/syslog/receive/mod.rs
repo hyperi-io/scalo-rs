@@ -45,6 +45,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
 use self::ip_filter::IpFilter;
@@ -105,6 +106,52 @@ struct Bound {
     udp: Option<SocketAddr>,
 }
 
+/// One listener's task, and its `transport:syslog:<name>` health entry while
+/// the receiver lives.
+struct Listener {
+    task: AbortHandle,
+    #[cfg(feature = "health")]
+    _health: crate::health::HealthRegistration,
+}
+
+impl Listener {
+    /// Register `task` as the `name` listener: healthy until the task ends,
+    /// by shutdown, a panic or an abort.
+    #[cfg_attr(
+        not(feature = "health"),
+        allow(unused_variables, reason = "the name is only a health entry's")
+    )]
+    fn new(name: &'static str, task: AbortHandle) -> Self {
+        Self {
+            #[cfg(feature = "health")]
+            _health: {
+                let task = task.clone();
+                crate::health::HealthRegistry::register_scoped(
+                    format!("transport:{}:{name}", SyslogReceiver::TRANSPORT),
+                    move || {
+                        if task.is_finished() {
+                            crate::health::HealthStatus::Unhealthy
+                        } else {
+                            crate::health::HealthStatus::Healthy
+                        }
+                    },
+                )
+            },
+            task,
+        }
+    }
+
+    /// The registry entry this listener owns.
+    #[cfg(all(test, feature = "health"))]
+    #[allow(
+        clippy::used_underscore_binding,
+        reason = "the field is held only for its Drop, and the tests read its id"
+    )]
+    fn health_id(&self) -> u64 {
+        self._health.id()
+    }
+}
+
 /// Receives syslog messages over TCP, TLS and UDP. Build it from a
 /// [`SyslogListenConfig`].
 pub struct SyslogReceiver {
@@ -116,6 +163,15 @@ pub struct SyslogReceiver {
     /// Stops the listeners and every connection.
     shutdown: CancellationToken,
     lifecycle: Lifecycle,
+    /// A listener whose task has ended reads as not ready.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "held for its health entries, which the tests read"
+        )
+    )]
+    listeners: Vec<Listener>,
 }
 
 impl SyslogReceiver {
@@ -171,9 +227,10 @@ impl SyslogReceiver {
         });
         let connection = Arc::new(Connection::new(config));
         let shutdown = CancellationToken::new();
-        for (listener, tls) in [(tcp, None), (secure, tls)] {
+        let mut listeners = Vec::new();
+        for (name, listener, tls) in [("tcp", tcp, None), ("tls", secure, tls)] {
             if let Some(listener) = listener {
-                tokio::spawn(tcp::accept(
+                let task = tokio::spawn(tcp::accept(
                     listener,
                     tls,
                     Arc::clone(&connection),
@@ -181,12 +238,15 @@ impl SyslogReceiver {
                     Arc::clone(&inbox),
                     shutdown.clone(),
                 ));
+                listeners.push(Listener::new(name, task.abort_handle()));
             }
         }
         if let Some(udp) = udp {
             kernel_drops::watch(udp.socket(), shutdown.clone());
-            tokio::spawn(udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone()));
+            let task = tokio::spawn(udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone()));
+            listeners.push(Listener::new("udp", task.abort_handle()));
         }
+        let tasks: Vec<AbortHandle> = listeners.iter().map(|l| l.task.clone()).collect();
         let guarantee = if bound.udp.is_some() {
             DeliveryGuarantee::FireAndForget
         } else {
@@ -209,7 +269,8 @@ impl SyslogReceiver {
             guarantee,
             filter_engine,
             shutdown,
-            lifecycle: Lifecycle::new::<Self>(|| true),
+            lifecycle: Lifecycle::new::<Self>(move || tasks.iter().all(|t| !t.is_finished())),
+            listeners,
         })
     }
 
