@@ -684,7 +684,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
     {
         #[cfg(feature = "memory")]
         let _lease = self.engine.lease_ingress_batch(&batch);
-        let mut out = off_worker(|| process(batch, &BatchScope::new()))?;
+        let scope = BatchScope::new();
+        let mut out = off_worker(|| process(batch, &scope))?;
+        scope.settle(&mut out);
         dead.extend(
             std::mem::take(&mut out.dlq_entries)
                 .into_iter()
@@ -747,7 +749,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             let sub_block: WorkBatch<R::Token> = WorkBatch::from_records(sub_records);
             #[cfg(feature = "memory")]
             let _lease = self.engine.lease_ingress_batch(&sub_block);
-            let mut out = off_worker(|| process(sub_block, &BatchScope::new()))?;
+            let scope = BatchScope::new();
+            let mut out = off_worker(|| process(sub_block, &scope))?;
+            scope.settle(&mut out);
             let mut dead: Vec<DeadLetter> = std::mem::take(&mut out.dlq_entries)
                 .into_iter()
                 .map(|entry| DeadLetter {

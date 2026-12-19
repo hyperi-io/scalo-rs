@@ -149,7 +149,7 @@ run_workbatch_streaming(receiver, shutdown, process, sink, commit, sub_block_byt
 
 `set_byte_budget(budget)` wires the governor's byte budget, which `ServiceRuntime` does when self-regulation is on. `auto_wire(metrics, memory_guard)` is called by `ServiceRuntime`, and apps never call it directly. `stats()` gives atomic counters (received, processed, errors, dlq, filtered, bytes_received, bytes_written and batches_flushed).
 
-`process` takes the block and a `&BatchScope<'_>`, the per-batch context the driver lends for that call. It holds nothing yet, so `|batch, _scope|` is the usual form.
+`process` takes the block and a `&BatchScope<'_>`, the per-batch context the driver lends for that call. `scope.dropped(n)` counts `n` records the closure left out on purpose in `records_filtered_total`, and `scope.dead_letter(entry)` hands a record back as a dead letter, routed with the entries on the returned batch. A closure that reports nothing writes `|batch, _scope|`.
 
 The transform closure is `Fn(...) -> Result<O, E>` with `E: Send + From<String>` -- DLQ and parse-error reasons are surfaced as `E::from(reason)` so the app's error type controls how they flow downstream.
 
