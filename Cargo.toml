@@ -156,7 +156,7 @@ tiered-sink = ["transport", "io", "concurrency", "compression", "dep:windows", "
 sink-stack = ["transport", "tower", "dep:backon", "governor", "tokio", "tracing"]
 
 # `libc` and `windows` read the process's resident memory on macOS and Windows. docs/runtime/memory.md
-memory = ["sysinfo", "tracing", "libc", "dep:windows"]
+memory = ["sysinfo", "tracing", "libc", "dep:windows", "dep:arc-swap"]
 
 # `gcra` is the `governor` crate, renamed so it does not clash with this feature. docs/self-regulation.md
 governor = ["memory", "tokio", "parking_lot", "dep:gcra"]

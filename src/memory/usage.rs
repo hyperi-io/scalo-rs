@@ -33,6 +33,7 @@
 //!   is left where the OS exposes none of the above.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -209,6 +210,27 @@ fn task_resident_size() -> Option<u64> {
     None
 }
 
+/// Bytes leases took from one usage reading's window and have not given back.
+///
+/// A lease keeps the window it was charged to, so giving the bytes back lands
+/// there and nowhere else. Once a sample replaces the window the ledger no
+/// longer holds it, because the new reading already counts what it held.
+#[derive(Debug, Default)]
+pub(crate) struct Window {
+    held: AtomicU64,
+}
+
+impl Window {
+    /// Give back `bytes`, never more than the window holds.
+    pub(crate) fn give_back(&self, bytes: u64) {
+        let _ = self
+            .held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                Some(held.saturating_sub(bytes))
+            });
+    }
+}
+
 /// A [`UsageSource`] plus the short-interval cache that keeps its file read off
 /// the per-payload path.
 pub(crate) struct UsageReader {
@@ -231,6 +253,9 @@ pub(crate) struct UsageReader {
     /// `charged` when the cached sample was taken. A sample moves this mark
     /// rather than zeroing a balance, so no release can reach back across it.
     charged_at_sample: AtomicU64,
+    /// Where leases charge: replaced at every sample, so a lease's bytes leave
+    /// the ledger when the reading takes them over and not before.
+    window: arc_swap::ArcSwap<Window>,
     /// File reads taken, so a test can count them.
     #[cfg(test)]
     samples: std::sync::atomic::AtomicUsize,
@@ -254,6 +279,7 @@ impl UsageReader {
             charged: AtomicU64::new(0),
             released: AtomicU64::new(0),
             charged_at_sample: AtomicU64::new(0),
+            window: arc_swap::ArcSwap::from_pointee(Window::default()),
             #[cfg(test)]
             samples: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -317,13 +343,59 @@ impl UsageReader {
         // Loaded before `charged`, so neither total can be ahead of it.
         let charged_at_sample = self.charged_at_sample.load(Ordering::Acquire);
         let released = self.released.load(Ordering::Acquire);
+        let leased = self.window.load().held.load(Ordering::Relaxed);
         self.charged
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
-                let ledger = since_sample(charged, charged_at_sample, released);
+                let ledger =
+                    since_sample(charged, charged_at_sample, released).saturating_add(leased);
                 let fits = sampled.saturating_add(ledger).saturating_add(bytes) <= limit;
                 fits.then(|| charged.wrapping_add(bytes))
             })
             .is_ok()
+    }
+
+    /// Charge a lease `bytes` if `sampled` plus the ledger, this charge
+    /// included, stays within `limit`, and return the window it was charged to.
+    pub(crate) fn try_admit_lease(
+        &self,
+        sampled: u64,
+        bytes: u64,
+        limit: u64,
+    ) -> Option<Arc<Window>> {
+        let marked = self.marked_ledger();
+        self.charge_window(bytes, |held| {
+            sampled
+                .saturating_add(marked)
+                .saturating_add(held)
+                .saturating_add(bytes)
+                <= limit
+        })
+    }
+
+    /// Charge a lease `bytes` with no limit, and return the window it was
+    /// charged to.
+    pub(crate) fn admit_lease(&self, bytes: u64) -> Arc<Window> {
+        // With no limit to fail, the charge always lands.
+        self.charge_window(bytes, |_| true).unwrap_or_default()
+    }
+
+    /// Charge the current window when `fits` its held bytes. A sample that
+    /// replaces the window mid-charge may not count these bytes, so the charge
+    /// is moved to the new window.
+    fn charge_window(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> Option<Arc<Window>> {
+        loop {
+            let window = self.window.load_full();
+            window
+                .held
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    fits(held).then(|| held.saturating_add(bytes))
+                })
+                .ok()?;
+            if Arc::ptr_eq(&window, &self.window.load()) {
+                return Some(window);
+            }
+            window.give_back(bytes);
+        }
     }
 
     /// Discharge released bytes, oldest charge first, never more than is
@@ -343,8 +415,15 @@ impl UsageReader {
             });
     }
 
-    /// Bytes charged since the cached sample and not yet released.
+    /// Bytes charged since the cached sample and not yet released, by
+    /// callers that name no lease and by leases.
     fn ledger(&self) -> u64 {
+        self.marked_ledger()
+            .saturating_add(self.window.load().held.load(Ordering::Relaxed))
+    }
+
+    /// The ledger of charges that name no lease.
+    fn marked_ledger(&self) -> u64 {
         // Loaded before `charged`, so neither total can be ahead of it.
         let charged_at_sample = self.charged_at_sample.load(Ordering::Acquire);
         let released = self.released.load(Ordering::Acquire);
@@ -360,6 +439,7 @@ impl UsageReader {
         // brakes early where an under-count is the overshoot that OOM-kills.
         let charged = self.charged.load(Ordering::Relaxed);
         self.charged_at_sample.store(charged, Ordering::Release);
+        self.window.store(Arc::new(Window::default()));
         match self.source.read() {
             Some(bytes) => {
                 self.cached_bytes.store(bytes, Ordering::Relaxed);

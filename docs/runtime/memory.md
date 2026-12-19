@@ -61,6 +61,8 @@ A release names no lease, so it discharges the oldest charges first. A lease tak
 
 `try_reserve(n)` checks a projected admission (`usage() + n <= limit`), and how it charges depends on the source. With a kernel source (rungs 1 to 5) it charges the ledger and leaves the reservation counter alone, because the kernel uncharges the bytes when they're freed, so callers behind it in the same cache window see the admission. With a heap source it checks the heap figure live and charges nothing. On rung 6 it charges the reservation counter, so each admission needs a `release`.
 
+`lease(n)` and `lease_unchecked(n)` are the same two charges as a `MemoryLease`, which gives its bytes back on drop and discharges the reading window it was charged in, so a newer lease's drop is never spent on an older one. `MemoryLease::carry(bytes)` ties the lease to a `Bytes` block until its last clone or slice drops.
+
 ## Thresholds and the hot path
 
 ```yaml
@@ -125,6 +127,8 @@ The public items of the `memory` module and their job.
 | `MemoryGuard::try_reserve(n) -> bool` | projected-admission check |
 | `MemoryGuard::add_bytes(n)` | unchecked lease tracking |
 | `MemoryGuard::release(n)` | end a lease, oldest charge first |
+| `MemoryGuard::lease(n)`, `lease_unchecked(n)` | the same, as a `MemoryLease` that drops its own bytes |
+| `MemoryLease::carry(Bytes) -> Bytes` | hold the lease for the block's life |
 | `MemoryGuard::under_pressure() -> bool` | the hot-path probe |
 | `MemoryGuard::pressure() -> MemoryPressure` | three levels for logs and labels |
 | `MemoryGuard::pressure_ratio() -> f64` | usage over the effective limit |
