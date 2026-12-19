@@ -1,14 +1,13 @@
 // Project:   scalo
-// File:      src/transport/grpc/queue_bytes.rs
-// Purpose:   The payload bytes a gRPC listener holds in its receive queue
+// File:      src/transport/queue_bytes.rs
+// Purpose:   The payload bytes a receive queue holds, against a limit
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Payload bytes pushed into the receive queue and not yet taken by `recv`,
-//! bounded so a pusher's large messages can't outgrow what the record count
-//! suggests.
+//! Payload bytes put in a receive queue and not yet taken by `recv`, bounded
+//! so a sender's large messages can't outgrow what the record count suggests.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

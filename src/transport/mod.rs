@@ -93,6 +93,8 @@ pub mod hold;
 ))]
 pub(crate) mod pending;
 pub mod propagation;
+#[cfg(any(feature = "transport-grpc", feature = "transport-syslog"))]
+pub(crate) mod queue_bytes;
 mod resolver;
 mod traits;
 mod types;

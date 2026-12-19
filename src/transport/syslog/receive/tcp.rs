@@ -222,8 +222,8 @@ pub(super) fn keep_alive(stream: &TcpStream, idle: Duration) -> std::io::Result<
 /// connection, the queue closes, or shutdown.
 ///
 /// A frame begun has `frame_timeout` to end, counted while the socket is
-/// awaited, so a wait on a full queue is not. A connection between frames
-/// closes after `idle` with none.
+/// awaited, so a wait on a full queue or a held governor is not. A connection
+/// between frames closes after `idle` with none.
 pub(super) async fn read<S: AsyncRead + Unpin>(
     mut stream: S,
     peer: SocketAddr,
@@ -236,6 +236,10 @@ pub(super) async fn read<S: AsyncRead + Unpin>(
     let mut frame_at: Option<Instant> = None;
     loop {
         let frames = drain(&mut decoder, peer, inbox).await?;
+        #[cfg(feature = "governor")]
+        if !inbox.until_open(shutdown).await {
+            return None;
+        }
         let now = Instant::now();
         if frames > 0 {
             idle_at = connection.idle.map(|idle| now + idle);
@@ -294,12 +298,7 @@ async fn drain(decoder: &mut StreamDecoder, peer: SocketAddr, inbox: &Inbox) -> 
         match frame {
             Frame::Record(payload) => {
                 let len = payload.len() as u64;
-                if inbox
-                    .tx
-                    .send(inbox.message(payload, peer, timestamp_ms))
-                    .await
-                    .is_err()
-                {
+                if !inbox.send(payload, peer, timestamp_ms).await {
                     return None;
                 }
                 records += 1;

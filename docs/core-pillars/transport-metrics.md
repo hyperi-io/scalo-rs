@@ -73,7 +73,7 @@ These series count what a listener, a proxy or a full queue cost.
 
 ### Reasons for `transport_dropped_total`
 
-- `queue_full` for a datagram the full `recv` queue could not take.
+- `queue_full` for a datagram the full `recv` queue could not take, `bytes` for one past the syslog receiver's `max_queued_bytes`, and `gate` for one that arrived while the pressure governor held its intake.
 - `empty` for an empty datagram.
 - `ip_filter` for a datagram from a sender the IP filter does not take.
 - `cut_off` for a TCP or TLS frame cut off at the end of the input.

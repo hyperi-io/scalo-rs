@@ -1153,6 +1153,22 @@ fn extract_tokens<T>(tokens: &[AnyToken], pick: impl Fn(&AnyToken) -> Option<T>)
     tokens.iter().filter_map(pick).collect()
 }
 
+/// The `syslog.listen` section a syslog receiver is built from.
+#[cfg(feature = "transport-syslog")]
+fn syslog_listen(
+    config: &super::TransportConfig,
+) -> TransportResult<&super::syslog::SyslogListenConfig> {
+    config
+        .syslog
+        .as_ref()
+        .and_then(|syslog| syslog.listen.as_ref())
+        .ok_or_else(|| {
+            TransportError::Config(
+                "syslog listen config missing: set syslog.listen to receive".into(),
+            )
+        })
+}
+
 impl AnyReceiver {
     /// Create a receiver from the config cascade.
     ///
@@ -1417,16 +1433,7 @@ impl AnyReceiver {
 
             #[cfg(feature = "transport-syslog")]
             TransportType::Syslog => {
-                let listen = config
-                    .syslog
-                    .as_ref()
-                    .and_then(|syslog| syslog.listen.as_ref())
-                    .ok_or_else(|| {
-                        TransportError::Config(
-                            "syslog listen config missing: set syslog.listen to receive".into(),
-                        )
-                    })?;
-                let transport = super::syslog::SyslogReceiver::new(listen).await?;
+                let transport = super::syslog::SyslogReceiver::new(syslog_listen(config)?).await?;
                 Ok(Self::Syslog(transport))
             }
             TransportType::Otlp => Err(TransportError::Config(
@@ -1492,13 +1499,15 @@ impl AnyReceiver {
     /// - **HTTP / gRPC**: the embedded receive server is built with
     ///   `with_pressure(Some(governor.pressure()))`, so it sheds with 503 /
     ///   `Status::unavailable` while the pressure latch holds.
+    /// - **Syslog**: the receiver is built with
+    ///   `with_pressure(Some(governor.pressure()))`, so its TCP and TLS
+    ///   listeners stop reading and its UDP listener drops datagrams while the
+    ///   latch holds.
     ///
-    /// Backends with no inbound brake the governor works (memory, pipe, file,
-    /// syslog) construct exactly as in
+    /// Backends with no inbound brake the governor works (memory, pipe, file)
+    /// construct exactly as in
     /// [`from_transport_config`](Self::from_transport_config). The byte-budget
-    /// lever reaches memory, pipe and file through the governed driver. The
-    /// syslog receiver's brake is its own queue of `recv_buffer_size` records:
-    /// a full one stops its TCP and TLS reads and drops datagrams.
+    /// lever reaches them through the governed driver.
     ///
     /// # Errors
     ///
@@ -1510,7 +1519,8 @@ impl AnyReceiver {
             not(any(
                 feature = "transport-kafka",
                 feature = "transport-grpc",
-                feature = "transport-http"
+                feature = "transport-http",
+                feature = "transport-syslog"
             )),
             allow(unused_variables)
         )]
@@ -1559,14 +1569,23 @@ impl AnyReceiver {
                 Ok(Self::Http(transport))
             }
 
+            #[cfg(feature = "transport-syslog")]
+            TransportType::Syslog => {
+                let transport = super::syslog::SyslogReceiver::with_pressure(
+                    syslog_listen(config)?,
+                    Some(governor.pressure()),
+                )
+                .await?;
+                Ok(Self::Syslog(transport))
+            }
+
             // Backends with no inbound brake: construct identically to the
             // non-governor path. The byte-budget lever reaches these via the
             // governed driver, not an inbound gate.
             #[cfg(any(
                 feature = "transport-memory",
                 feature = "transport-pipe",
-                feature = "transport-file",
-                feature = "transport-syslog"
+                feature = "transport-file"
             ))]
             _ => Self::from_transport_config(config).await,
 
@@ -1727,7 +1746,8 @@ mod governor_tests {
         feature = "transport-kafka",
         feature = "transport-grpc",
         feature = "transport-http",
-        feature = "transport-memory"
+        feature = "transport-memory",
+        feature = "transport-syslog"
     ))]
     use super::*;
 
@@ -1737,7 +1757,8 @@ mod governor_tests {
         feature = "transport-kafka",
         feature = "transport-grpc",
         feature = "transport-http",
-        feature = "transport-memory"
+        feature = "transport-memory",
+        feature = "transport-syslog"
     ))]
     fn governor(pinned_high: bool) -> crate::SelfRegulationGovernor {
         use crate::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
@@ -1921,6 +1942,47 @@ mod governor_tests {
         let records = receiver.recv(10).await.unwrap().records;
         assert!(records.is_empty(), "shed request must not be queued");
         receiver.close().await.unwrap();
+    }
+
+    /// A factory-built syslog receiver drops a UDP datagram while the governor is
+    /// pinned HIGH, and queues it with the governor below its band.
+    #[cfg(feature = "transport-syslog")]
+    #[tokio::test]
+    async fn syslog_governed_receiver_drops_datagrams_under_pressure() {
+        use crate::transport::traits::TransportReceiver;
+
+        let cfg = crate::transport::TransportConfig {
+            transport_type: crate::transport::types::TransportType::Syslog,
+            syslog: Some(crate::transport::SyslogConfig {
+                listen: Some(crate::transport::syslog::SyslogListenConfig {
+                    udp_address: Some("127.0.0.1:0".into()),
+                    recv_timeout_ms: 300,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut got = Vec::new();
+        for pinned_high in [true, false] {
+            let gov = governor(pinned_high);
+            assert_eq!(gov.pressure().should_hold(), pinned_high);
+            let receiver = AnyReceiver::from_transport_config_with_governor(&cfg, &gov)
+                .await
+                .expect("governed syslog receiver must construct");
+            // Irrefutable when transport-syslog is the only variant compiled in.
+            #[allow(irrefutable_let_patterns)]
+            let addr = if let AnyReceiver::Syslog(ref syslog) = receiver {
+                syslog.udp_addr().expect("receiver bound")
+            } else {
+                panic!("must be Syslog variant");
+            };
+            socket.send_to(b"<14>under pressure", addr).await.unwrap();
+            got.push(receiver.recv(10).await.unwrap().records.len());
+            receiver.close().await.unwrap();
+        }
+        assert_eq!(got, [0, 1], "records queued while held, then not");
     }
 
     /// Backends with no inbound brake (memory) construct identically through the

@@ -69,7 +69,6 @@ pub mod config;
 pub(crate) use super::pending;
 mod incoming;
 pub mod proto;
-pub(crate) mod queue_bytes;
 pub mod token;
 
 pub use super::hold::{HoldLadder, HoldLadderError, Rung, hold_budget};
@@ -83,6 +82,7 @@ use super::core::{Lifecycle, Meter};
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::proxy::Refusals;
+use super::queue_bytes::QueueBytes;
 use super::tonic_channel::ChannelTls;
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender};
 use super::types::{Message, PayloadFormat, SendResult};
@@ -351,7 +351,7 @@ pub struct GrpcTransport {
     oversize: Arc<OversizeSlot>,
 
     /// Payload bytes queued for `recv`, against `max_queued_bytes`.
-    queue_bytes: Arc<queue_bytes::QueueBytes>,
+    queue_bytes: Arc<QueueBytes>,
 
     /// Responses held until their records are released (None if client-only
     /// mode).
@@ -833,7 +833,7 @@ impl GrpcTransport {
         let mut local_addr = None;
         let sequence = Arc::new(AtomicU64::new(0));
         let oversize = Arc::new(OversizeSlot::default());
-        let queue_bytes = Arc::new(queue_bytes::QueueBytes::new(config.max_queued_bytes));
+        let queue_bytes = Arc::new(QueueBytes::new(config.max_queued_bytes));
 
         // Set up client (lazy connection -- doesn't fail until first RPC)
         let wire = config
@@ -1895,7 +1895,7 @@ struct TransportServiceImpl {
     /// Where a `RouteBatch` too large for `sender` waits for `recv`.
     oversize: Arc<OversizeSlot>,
     /// Payload bytes queued for `recv`.
-    queue_bytes: Arc<queue_bytes::QueueBytes>,
+    queue_bytes: Arc<QueueBytes>,
     /// Responses held until their records are released.
     pending: Option<Arc<PendingRegistry>>,
     /// Optional pressure governor (`governor` feature). `None` -> handlers

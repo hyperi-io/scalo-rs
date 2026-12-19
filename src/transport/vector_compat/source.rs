@@ -17,10 +17,10 @@ use super::proto::vector;
 use crate::transport::core::Meter;
 use crate::transport::finalizer::DeliveryStatus;
 use crate::transport::grpc::pending::PendingRegistry;
-use crate::transport::grpc::queue_bytes::QueueBytes;
 use crate::transport::grpc::{
     GrpcToken, GrpcTransport, admit, answer, note_refusal, receiver_closed, sender_deadline,
 };
+use crate::transport::queue_bytes::QueueBytes;
 use crate::transport::types::{Message, PayloadFormat};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;

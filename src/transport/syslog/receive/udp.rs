@@ -92,8 +92,9 @@ impl Listener {
     }
 
     /// Queue each datagram as one record until `shutdown`. A datagram from a
-    /// sender `filter` refuses, or one the full queue cannot take, is dropped
-    /// and counted: UDP has no way to refuse or to ask the sender to wait. An
+    /// sender `filter` refuses, one the full queue cannot take, or one that
+    /// arrives while the pressure governor holds intake, is dropped and
+    /// counted: UDP has no way to refuse or to ask the sender to wait. An
     /// empty datagram is no record, and is counted.
     pub(super) async fn read(
         mut self,
@@ -115,6 +116,8 @@ impl Listener {
                 continue;
             }
             let timestamp_ms = crate::clock::epoch_millis();
+            #[cfg(feature = "governor")]
+            let held = inbox.held();
             let (mut records, mut bytes, mut closed) = (0_u64, 0_u64, false);
             let read = self.batch.receive(&self.socket, |data, peer| {
                 if closed {
@@ -131,6 +134,11 @@ impl Listener {
                     }
                     return;
                 }
+                #[cfg(feature = "governor")]
+                if held {
+                    count_dropped("gate");
+                    return;
+                }
                 let permit = match inbox.tx.try_reserve() {
                     Ok(permit) => permit,
                     Err(TrySendError::Full(())) => {
@@ -142,6 +150,10 @@ impl Listener {
                         return;
                     }
                 };
+                if !inbox.budget.queued.admit(data.len() as u64) {
+                    count_dropped("bytes");
+                    return;
+                }
                 if pack.capacity() < data.len() {
                     pack.reserve(BLOCK);
                 }
