@@ -86,7 +86,9 @@ mod aws;
 pub use cache::SecretCache;
 pub use error::{SecretsError, SecretsResult};
 pub use provider::{FileProvider, SecretProvider};
-pub use resolve::{CredentialError, check_spec, is_reference, resolve, resolve_optional};
+pub use resolve::{
+    CredentialError, check_spec, is_reference, resolve, resolve_optional, resolve_reference,
+};
 pub use types::{
     CacheConfig, RotationEvent, SecretMetadata, SecretSource, SecretValue, SecretsConfig,
 };

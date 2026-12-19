@@ -89,6 +89,37 @@ pub async fn resolve(spec: &str) -> Result<String, CredentialError> {
     }
 }
 
+/// Resolve `spec` as a reference only: the strict form of [`resolve`], for a
+/// field that must never hold the credential itself.
+///
+/// A spec that [`is_reference`] doesn't accept is an error, where [`resolve`]
+/// returns it as the value. Then [`check_spec`] rejects a malformed spec, and
+/// [`resolve`] reads the provider. No error repeats the spec when it names no
+/// provider, because that text is most often the secret pasted into the field.
+///
+/// The future is boxed: the AWS provider's future nests deep enough that
+/// holding it inline overflows rustc's layout depth inside a caller's async
+/// block.
+///
+/// # Errors
+/// [`CredentialError::BadSpec`] when `spec` names no provider or is malformed,
+/// and any error of [`resolve`] when the lookup fails.
+pub fn resolve_reference(
+    spec: &str,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<String, CredentialError>> + Send + '_>> {
+    Box::pin(async move {
+        if !is_reference(spec) {
+            return Err(CredentialError::BadSpec(format!(
+                "not a 'provider:path[:key]' reference -- use one of {}. The value is not \
+                 repeated here because a spec naming no provider is usually the secret itself",
+                PREFIXES.join(", ")
+            )));
+        }
+        check_spec(spec)?;
+        resolve(spec).await
+    })
+}
+
 /// The provider prefixes [`resolve`] matches, each exactly as written.
 const PREFIXES: [&str; 6] = ["vault", "bao", "openbao", "file", "aws", "env"];
 
@@ -675,6 +706,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A strict resolve returns a reference's value and refuses anything else,
+    /// with no error that repeats a spec naming no provider or its parts.
+    #[tokio::test]
+    async fn resolve_reference_refuses_what_resolve_would_use_as_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "mounted-secret").unwrap();
+        let file_spec = format!("file:{}", path.display());
+
+        // (name, spec, the value it resolves to, or None when it is refused)
+        let cases: [(&str, &str, Option<&str>); 9] = [
+            ("a file reference", &file_spec, Some("mounted-secret")),
+            ("a literal", "eyJhbGciOiJIUzI1NiJ9.pasted-token", None),
+            (
+                "a connection string",
+                "postgres://user:pw-12345@host/db",
+                None,
+            ),
+            ("an empty spec", "", None),
+            ("an unknown provider", "gcp:projects/p/secrets/s", None),
+            ("a near miss in case", "FILE:/run/secrets/pw-12345", None),
+            ("a near miss with leading space", " env:PW_12345", None),
+            ("a vault spec with no key", "vault:kv/pw-12345", None),
+            ("an empty file path", "file:", None),
+        ];
+        for (name, spec, want) in cases {
+            let got = resolve_reference(spec).await;
+            match (want, got) {
+                (Some(want), Ok(value)) => assert_eq!(value, want, "{name}"),
+                (None, Err(err)) => {
+                    let text = err.to_string();
+                    for part in ["pasted-token", "pw-12345", "projects/p", "eyJ"] {
+                        assert!(!text.contains(part), "{name}: leaked {part:?} in {text}");
+                    }
+                }
+                (want, got) => panic!("{name}: wanted {want:?}, got {got:?}"),
+            }
+        }
+
+        let no_provider = resolve_reference("hunter2").await.unwrap_err();
+        std::assert_matches!(no_provider, CredentialError::BadSpec(ref m) if m.contains("vault, bao, openbao, file, aws, env"));
+        let missing = resolve_reference("env:SCALO_REFERENCE_UNSET_XYZ").await;
+        std::assert_matches!(missing, Err(CredentialError::MissingEnvVar { .. }));
     }
 
     #[tokio::test]

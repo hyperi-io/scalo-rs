@@ -535,12 +535,12 @@ impl TransportSender for RoutedSender {
     /// The weakest confirmation across every route and the default, since a
     /// block can reach any of them.
     fn confirms_delivery(&self) -> SinkConfirmation {
-        weakest(
-            self.routes
-                .values()
-                .chain(self.default.as_ref())
-                .map(AnySender::confirms_delivery),
-        )
+        self.routes
+            .values()
+            .chain(self.default.as_ref())
+            .map(AnySender::confirms_delivery)
+            .reduce(SinkConfirmation::weakest)
+            .unwrap_or_default()
     }
 
     /// The answer of the sender this record's key routes to, as `send_batch`
@@ -549,18 +549,6 @@ impl TransportSender for RoutedSender {
         self.resolve(record.key.as_deref().unwrap_or(""))?
             .dead_letter_reason(record)
     }
-}
-
-/// The weakest of `confirmations`, or `None` when there are none.
-fn weakest(confirmations: impl Iterator<Item = SinkConfirmation>) -> SinkConfirmation {
-    let rank = |c: &SinkConfirmation| match c {
-        SinkConfirmation::None => 0,
-        SinkConfirmation::Local => 1,
-        SinkConfirmation::Remote => 2,
-    };
-    confirmations
-        .min_by_key(rank)
-        .unwrap_or(SinkConfirmation::None)
 }
 
 #[cfg(test)]
