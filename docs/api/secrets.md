@@ -76,6 +76,8 @@ let password = resolve(spec).await?;
 
 `resolve` passes any spec it can't read through as a literal, so `Vault:kv/db:pw` reaches a driver as a password. Call `check_spec(spec)` at config load to catch that first: it rejects a malformed spec, a provider this build lacks, and a prefix wrong only in case or leading space, without reading any provider. Its messages never quote more than the prefix. `is_reference(spec)` says whether a spec names a provider rather than carrying the value.
 
+`resolve_reference(spec)` is the strict `resolve`: a spec that isn't a reference is an error where `resolve` would return it as the value, then `check_spec` runs, then `resolve`. Its not-a-reference error never repeats the spec, since an unprefixed spec is usually the secret pasted into the field. The future is boxed.
+
 ---
 
 <a name="config-shape"></a>
@@ -177,6 +179,7 @@ The `openbao` block's options, its `auth.method` fields, the TLS rules for an `h
 | `resolve_optional(Option<spec>) -> Option<String>` | As `resolve`, but `None`/empty in -> `None` out |
 | `check_spec(spec) -> Result<(), CredentialError>` | Load-time check of a spec, no provider call |
 | `is_reference(spec) -> bool` | Whether a spec names a provider, near misses included |
+| `resolve_reference(spec) -> Result<String>` | Strict `resolve`: a non-reference is an error |
 | `CredentialError` | Failure modes for `resolve` / `resolve_optional` |
 | `SecretsError::is_authoritative()` | True when the backend said the secret is gone or refused |
 
