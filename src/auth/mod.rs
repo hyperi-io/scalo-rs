@@ -68,9 +68,9 @@ pub mod error;
 pub mod placement;
 pub mod source;
 
-pub use error::AuthError;
+pub use error::{AuthError, endpoint_name};
 pub use placement::{BasicPlacement, HeaderPlacement, Placement, QueryPlacement};
 pub use source::{
     AnyCredentialSource, Cached, ClientCredentials, Credential, CredentialSource, Exchange,
-    MetadataServer, Static, TokenPost, TokenReading,
+    MetadataServer, Static, TokenPost, TokenReading, exchange_deadline, require_secure_endpoint,
 };

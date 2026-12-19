@@ -30,10 +30,11 @@ use reqwest::header::HeaderName;
 use scalo::auth::{
     AnyCredentialSource, AuthError, BasicPlacement, Cached, ClientCredentials, Credential,
     CredentialSource, Exchange, HeaderPlacement, MetadataServer, Placement, QueryPlacement, Static,
-    TokenPost, TokenReading,
+    TokenPost, TokenReading, endpoint_name, exchange_deadline, require_secure_endpoint,
 };
 use scalo::http_client::{HttpClient, HttpClientConfig, HttpError, SignError};
 use scalo::sensitive::SensitiveString;
+use scalo::tls::origins::Origins;
 
 /// An address no connection is ever accepted on. A port bound and dropped can
 /// be taken by another test's server before the request reaches it.
@@ -795,6 +796,78 @@ async fn a_form_that_cannot_be_minted_is_an_error_and_posts_nothing() {
         0,
         "nothing was posted"
     );
+}
+
+/// A render that names the endpoint posts to the URL it rendered, and a URL
+/// that is neither https nor loopback is handed back with nothing posted.
+#[tokio::test]
+async fn a_rendered_token_url_is_posted_to_and_an_insecure_one_is_refused() {
+    let (addr, state) = fixture().await;
+    // (rendered URL, the exchange's outcome, whether the fixture was posted to)
+    for (url, outcome, posted) in [
+        (format!("http://{addr}/token/long"), "token", true),
+        (format!("http://{addr}/token/refused"), "refused", true),
+        ("http://idp.example/token".to_owned(), "endpoint", false),
+        ("not a url".to_owned(), "endpoint", false),
+    ] {
+        let before = state.lock().unwrap().token_exchanges;
+        let rendered = url.clone();
+        let source = TokenPost::minted_to(&client(), move || {
+            std::future::ready(Ok((
+                rendered.clone(),
+                vec![("assertion".to_owned(), "header.jti-1.signature".to_owned())],
+            )))
+        })
+        .expect("the client builds");
+
+        let result = source.acquire().await;
+
+        let after = state.lock().unwrap().token_exchanges;
+        assert_eq!(after - before, u32::from(posted), "{url}");
+        match (outcome, result) {
+            ("token", Ok(credential)) => assert_eq!(credential.secret.expose(), "tok-1"),
+            ("refused", Err(AuthError::Refused { .. }))
+            | ("endpoint", Err(AuthError::Endpoint { .. })) => {}
+            (outcome, result) => panic!("{url}: wanted {outcome}, got {:?}", result.map(|_| ())),
+        }
+    }
+}
+
+/// The guard, the endpoint name, the exchange deadline and the origin set a
+/// service builds its own exchange from are public.
+#[test]
+fn the_endpoint_guard_name_deadline_and_origins_are_public() {
+    for (url, secure) in [
+        ("https://idp.example/token", true),
+        ("http://127.0.0.1:1/token", true),
+        ("http://idp.example/token", false),
+        ("idp.example/token", false),
+    ] {
+        assert_eq!(require_secure_endpoint(url).is_ok(), secure, "{url}");
+    }
+    assert_eq!(
+        endpoint_name("https://u:pw@idp.example:8443/token?secret=s"),
+        "https://idp.example:8443/token"
+    );
+    let http = HttpClient::new(HttpClientConfig {
+        timeout_secs: 2,
+        max_retries: 1,
+        max_retry_interval_ms: 500,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(exchange_deadline(&http), Duration::from_millis(4500));
+
+    let origins = Origins::parse(["https://api.example.com"]).unwrap();
+    for (url, admitted) in [
+        ("https://api.example.com/v1?x=1", true),
+        ("https://api.example.com:8443/", false),
+        ("http://api.example.com/", false),
+    ] {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert_eq!(origins.check(&parsed).is_ok(), admitted, "{url}");
+    }
+    assert!(Origins::parse(["api.example.com"]).is_err());
 }
 
 /// A minted post whose render numbers each assertion it signs, `jti-1` first.

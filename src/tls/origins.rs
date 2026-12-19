@@ -21,11 +21,11 @@ use reqwest::redirect::Policy;
 /// A request or redirect to an origin outside the client's.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0} is not one of the client's origins")]
-pub(crate) struct OriginRefused(pub(crate) String);
+pub struct OriginRefused(pub String);
 
 /// The origins a client may reach.
 #[derive(Debug, Clone)]
-pub(crate) struct Origins(Arc<[String]>);
+pub struct Origins(Arc<[String]>);
 
 impl Origins {
     /// The origins of `urls`.
@@ -33,7 +33,7 @@ impl Origins {
     /// # Errors
     ///
     /// Text naming the first entry that isn't an `http` or `https` URL.
-    pub(crate) fn parse<'a>(urls: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+    pub fn parse<'a>(urls: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
         let origins: Arc<[String]> = urls
             .into_iter()
             .map(|url| {
@@ -52,7 +52,7 @@ impl Origins {
     /// # Errors
     ///
     /// [`OriginRefused`], naming the origin and never the path or query.
-    pub(crate) fn check(&self, url: &Url) -> Result<(), OriginRefused> {
+    pub fn check(&self, url: &Url) -> Result<(), OriginRefused> {
         let wanted = origin(url);
         if self.0.contains(&wanted) {
             Ok(())
@@ -62,7 +62,8 @@ impl Origins {
     }
 
     /// `inner`, with a hop to any other origin failing first.
-    pub(crate) fn redirects(&self, inner: Policy) -> Policy {
+    #[must_use]
+    pub fn redirects(&self, inner: Policy) -> Policy {
         let origins = self.clone();
         Policy::custom(move |attempt| match origins.check(attempt.url()) {
             Ok(()) => inner.redirect(attempt),

@@ -80,7 +80,7 @@ mod openssl_interop_tests;
     feature = "version-check",
     feature = "secrets-vault"
 ))]
-pub(crate) mod origins;
+pub mod origins;
 mod pin;
 mod profile;
 mod server;
