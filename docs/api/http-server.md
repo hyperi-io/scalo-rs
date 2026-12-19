@@ -42,7 +42,7 @@ NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
 see [../core-pillars/metrics.md](../core-pillars/metrics.md).
 
-Two `HttpServerConfig` fields parse and do nothing, and are `#[deprecated]` until removal at GA. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive because axum 0.8 `serve()` has no such setting. `enable_http2: false` serves HTTP/1 only.
+Two `HttpServerConfig` fields parse and do nothing, and are `#[deprecated]` until removal at GA. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive because axum's `serve()` has no such setting. `enable_http2: false` serves HTTP/1 only.
 
 ---
 
@@ -157,6 +157,10 @@ The three `serve` methods differ in what stops the server: a signal, a future or
 
 `.serve(app)` also stops on a console close or system shutdown on Windows.
 
+## Checking a caller's credential
+
+`scalo::http_server::inbound` checks the credential an inbound request carries, in constant time. `BearerTokens::verify` takes the `Authorization` value. `SignedRequest::verify` takes the signature header, the timestamp header, the method, the path as received and the body, for an HMAC-SHA256 over `<timestamp>.<METHOD> <path>.<body>`, and `pre_check` runs its header and timestamp checks before the body is read. Both return a `Rejection` labelled as `auth_failures_total{reason}`, and `record_rejection` counts one and logs the `auth.failure` event, the first of each reason in 10 s. The HTTP transport's `recv_auth` uses them, see [../transport/backends-http.md](../transport/backends-http.md#receive-credentials-and-path-captures).
+
 ---
 
 ## Related
@@ -169,4 +173,5 @@ The three `serve` methods differ in what stops the server: a signal, a future or
 - [tls.md](tls.md) -- server TLS, certificate reload, the shared handshake helper
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- automatic wiring
 - [../pipeline/scaling.md](../pipeline/scaling.md) -- `/scaling/pressure` endpoint
-- Source: [../../src/http_server/](../../src/http_server/)
+
+Source: [../../src/http_server/](../../src/http_server/)

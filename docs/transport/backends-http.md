@@ -40,6 +40,17 @@ transport:
 
 ---
 
+## Receive credentials and path captures
+
+- `recv_auth` is `none` (default), `bearer` with a list of `tokens`, or `signed_request` with a `secret`. A token or secret must be at least 16 bytes and not the `***REDACTED***` placeholder, or the transport is refused at construction. A refused POST is answered 401, counted in `auth_failures_total{reason}` and logged as an `auth.failure` event, the first of each reason in 10 s. Only bearer mode sends `WWW-Authenticate`.
+- A bearer token, and a signed request's two headers and its timestamp window, are checked before the body is read or any budget is reserved. A signature needs the body, so a forged one costs the read. Checks compare in constant time (see [`http_server::inbound`](../../src/http_server/inbound.rs)).
+- `signed_request` is an HMAC-SHA256 over `<timestamp>.<METHOD> <path>.<body>`, with the path as received (not percent-decoded, no query) and the body as sent. The tag is in `X-Signature` as 64 hex digits or as base64 (standard or URL-safe, padded or not), `sha256=` optional, and Unix seconds are in `X-Timestamp` within `tolerance_secs` (default 300) of now. Both header names are keys.
+- A signed request can be sent again until its timestamp leaves `tolerance_secs`, because no signature is remembered. A sink that must refuse a repeat needs the sender's idempotency key.
+- `recv_tls` puts the listener behind TLS, with the keys of the `tls` section of [`HttpServer`](../api/http-server.md). With `recv_auth` set and no `recv_tls`, startup logs a warning: either the credential crosses the network in clear, or TLS ends in front of the listener.
+- `recv_path: /ingest/{tenant}` captures that segment. Each capture is a record header named after it, and `recv_key_param: tenant` makes it the record's routing key. A path that matches no route is 404. In bearer mode the caller asserts the capture, so a capture must not separate tenants. Under `signed_request` the signature covers the path, so a request signed for one path is refused on another.
+
+---
+
 ## Sending and TLS
 
 - Client TLS: the `tls` section ([../api/tls.md](../api/tls.md#client-trust)), with `pin_sha256` for key pins. Unset, it is `cnsa2` with `native` trust. `server_name` is refused: the endpoint's host is the name checked.

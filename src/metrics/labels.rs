@@ -122,6 +122,8 @@ pub enum AuthFailureReason {
     InvalidGrant,
     /// RFC 6749 `invalid_scope` -- requested scope rejected.
     InvalidScope,
+    /// RFC 6750 `invalid_token` -- a bearer token that matches none accepted.
+    InvalidToken,
     /// Token couldn't be parsed (structurally malformed).
     MalformedToken,
     /// Token explicitly revoked.
@@ -143,6 +145,7 @@ impl AuthFailureReason {
             Self::InvalidClient => "invalid_client",
             Self::InvalidGrant => "invalid_grant",
             Self::InvalidScope => "invalid_scope",
+            Self::InvalidToken => "invalid_token",
             Self::MalformedToken => "malformed_token",
             Self::RevokedToken => "revoked_token",
             Self::RateLimited => "rate_limited",
@@ -238,6 +241,7 @@ mod tests {
             AuthFailureReason::InvalidClient.as_label(),
             AuthFailureReason::InvalidGrant.as_label(),
             AuthFailureReason::InvalidScope.as_label(),
+            AuthFailureReason::InvalidToken.as_label(),
             AuthFailureReason::MalformedToken.as_label(),
             AuthFailureReason::RevokedToken.as_label(),
             AuthFailureReason::RateLimited.as_label(),

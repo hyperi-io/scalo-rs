@@ -56,12 +56,14 @@
 //! transport.send("events", bytes::Bytes::from_static(b"{\"msg\":\"hello\"}")).await;
 //! ```
 
+mod receive_auth;
 mod send;
 #[cfg(test)]
 mod send_tests;
 #[cfg(feature = "http-server")]
 mod split;
 
+pub use receive_auth::HttpReceiveAuth;
 pub use send::{HttpAuth, HttpEndpoint};
 
 /// The receive-only `framing`: a JSON array or NDJSON, told apart by the body.
@@ -268,9 +270,33 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub listen: Option<String>,
 
-    /// Path to accept POSTs on for receive mode. Default: "/ingest".
+    /// Path to accept POSTs on for receive mode. Default: "/ingest". A
+    /// `{name}` segment captures what the caller put there (`/ingest/{tenant}`),
+    /// and `{*name}` the rest of the path.
     #[serde(default = "default_recv_path")]
     pub recv_path: String,
+
+    /// Credential every POST must carry: `none` (default), `bearer` or
+    /// `signed_request`. A POST without it is answered 401. A bearer token,
+    /// and a signed request's headers and timestamp, are checked before the
+    /// body is read, and the signature once it is in. The credential crosses
+    /// the network in clear unless `recv_tls` is set or TLS ends in front of
+    /// the listener.
+    #[serde(default)]
+    pub recv_auth: HttpReceiveAuth,
+
+    /// TLS for the receive listener: certificate and key, with client
+    /// certificates and reload, as the `tls` section of
+    /// [`HttpServerConfig`](crate::http_server::HttpServerConfig). Unset, the
+    /// listener is plain HTTP.
+    #[serde(default)]
+    pub recv_tls: Option<Box<crate::tls_config::ServerTlsConfig>>,
+
+    /// With `{name}` captures in `recv_path`, the capture whose value is each
+    /// record's routing key. Unset, no capture is the key. Every capture is
+    /// also a record header named after it.
+    #[serde(default)]
+    pub recv_key_param: Option<String>,
 
     /// Requests queued for `recv` at once, each with all its records
     /// (bounded channel capacity). Default: 10000.
@@ -407,6 +433,9 @@ impl Default for HttpTransportConfig {
             max_retry_after_ms: default_max_retry_after_ms(),
             listen: None,
             recv_path: default_recv_path(),
+            recv_auth: HttpReceiveAuth::None,
+            recv_tls: None,
+            recv_key_param: None,
             recv_buffer_size: default_buffer_size(),
             recv_timeout_ms: default_recv_timeout_ms(),
             filters_in: Vec::new(),
@@ -447,6 +476,9 @@ impl std::fmt::Debug for HttpTransportConfig {
             .field("max_retry_after_ms", &self.max_retry_after_ms)
             .field("listen", &self.listen)
             .field("recv_path", &self.recv_path)
+            .field("recv_auth", &self.recv_auth)
+            .field("recv_tls", &self.recv_tls)
+            .field("recv_key_param", &self.recv_key_param)
             .field("recv_buffer_size", &self.recv_buffer_size)
             .field("recv_timeout_ms", &self.recv_timeout_ms)
             .field("filters_in", &self.filters_in)
@@ -749,81 +781,60 @@ impl HttpTransport {
             .transpose()?;
 
         #[cfg(feature = "http-server")]
-        let (receiver, local_addr, in_flight, shutdown_tx, server_handle) = if let Some(listen) =
-            &config.listen
-        {
-            let addr: std::net::SocketAddr = listen
-                .parse()
-                .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
-            let in_flight = Arc::new(in_flight_budget(config)?);
-            let split = split::BodySplit::new(&config.framing)?;
+        let (receiver, local_addr, in_flight, shutdown_tx, server_handle) =
+            if let Some(listen) = &config.listen {
+                let addr: std::net::SocketAddr = listen
+                    .parse()
+                    .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
+                let in_flight = Arc::new(in_flight_budget(config)?);
+                let split = split::BodySplit::new(&config.framing)?;
 
-            // Held bytes near the ceiling hold the same latch the governor's
-            // other sources do. Nothing is held while unarmed or disabled.
-            #[cfg(feature = "governor")]
-            if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
-                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                    pending.held_bytes(),
-                    pending.max_held_bytes(),
-                )));
-            }
+                // Held bytes near the ceiling hold the same latch the governor's
+                // other sources do. Nothing is held while unarmed or disabled.
+                #[cfg(feature = "governor")]
+                if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
+                    pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                        pending.held_bytes(),
+                        pending.max_held_bytes(),
+                    )));
+                }
 
-            let (tx, rx) = tokio::sync::mpsc::channel(config.recv_buffer_size);
-            let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+                let (tx, rx) = tokio::sync::mpsc::channel(config.recv_buffer_size);
+                let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
 
-            let sequence = Arc::new(AtomicU64::new(0));
-            let recv_path = config.recv_path.clone();
+                let app = build_receiver_router(
+                    ReceiverState {
+                        auth: config.recv_auth.compile()?,
+                        key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
+                        sender: tx,
+                        sequence: Arc::new(AtomicU64::new(0)),
+                        in_flight: Arc::clone(&in_flight),
+                        max_body_bytes: config.max_body_bytes,
+                        split,
+                        decoders: Arc::new(BodyDecoders::new()?),
+                        pending: pending.clone(),
+                        #[cfg(feature = "governor")]
+                        pressure: pressure.clone(),
+                    },
+                    &config.recv_path,
+                    config.body_timeout_ms,
+                );
 
-            let app = build_receiver_router(
-                ReceiverState {
-                    sender: tx,
-                    sequence,
-                    in_flight: Arc::clone(&in_flight),
-                    max_body_bytes: config.max_body_bytes,
-                    split,
-                    decoders: Arc::new(BodyDecoders::new()?),
-                    pending: pending.clone(),
-                    #[cfg(feature = "governor")]
-                    pressure: pressure.clone(),
-                },
-                &recv_path,
-                config.body_timeout_ms,
-            );
+                let (bound, handle) = Box::pin(serve_receiver(config, addr, app, sd_rx)).await?;
 
-            let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
-                TransportError::Connection(format!("failed to bind to {addr}: {e}"))
-            })?;
-            let bound = listener.local_addr().map_err(|e| {
-                TransportError::Connection(format!("failed to read bound address for {addr}: {e}"))
-            })?;
-
-            let limits = crate::http_server::serve::Limits {
-                max_open_connections: config.max_connections,
-                header_read_timeout: (config.header_read_timeout_ms > 0)
-                    .then(|| std::time::Duration::from_millis(config.header_read_timeout_ms)),
-                http2: true,
+                (
+                    Some(tokio::sync::Mutex::new(Inbox {
+                        queue: rx,
+                        partial: None,
+                    })),
+                    Some(bound),
+                    Some(in_flight),
+                    Some(sd_tx),
+                    Some(handle),
+                )
+            } else {
+                (None, None, None, None, None)
             };
-            let handle = tokio::spawn(async move {
-                crate::http_server::serve::serve(listener, app, limits, "transport", async {
-                    sd_rx.await.ok();
-                })
-                .await;
-                Ok::<(), std::io::Error>(())
-            });
-
-            (
-                Some(tokio::sync::Mutex::new(Inbox {
-                    queue: rx,
-                    partial: None,
-                })),
-                Some(bound),
-                Some(in_flight),
-                Some(sd_tx),
-                Some(handle),
-            )
-        } else {
-            (None, None, None, None, None)
-        };
 
         // When the governor feature is on but http-server is off there is no
         // receive server to attach the pressure governor to. Consume it so the
@@ -982,8 +993,13 @@ fn build_receiver_router(
     use axum::routing::post;
 
     let max_body_bytes = state.max_body_bytes;
+    let route = if recv_path.contains('{') {
+        post(ingest_with_captures)
+    } else {
+        post(ingest_handler)
+    };
     let router = axum::Router::new()
-        .route(recv_path, post(ingest_handler))
+        .route(recv_path, route)
         // Reject oversized bodies with 413 before the handler buffers them.
         .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes));
     // Bounds the body read alone, so a held answer can still wait max_hold_ms.
@@ -995,6 +1011,104 @@ fn build_receiver_router(
         router
     };
     router.with_state(state)
+}
+
+/// Bind `addr` and serve `app` until `shutdown`, behind TLS when `recv_tls` is set.
+#[cfg(feature = "http-server")]
+async fn serve_receiver(
+    config: &HttpTransportConfig,
+    addr: std::net::SocketAddr,
+    app: axum::Router,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+) -> TransportResult<(
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+)> {
+    use crate::tls::{ServerTls, ServerTlsOptions};
+
+    let tls = match &config.recv_tls {
+        Some(tls_config) => Some(
+            ServerTls::load_with(
+                tls_config,
+                ServerTlsOptions::http().with_connection(format!("http receive {addr}")),
+            )
+            .await
+            .map_err(|e| TransportError::Config(format!("HTTP recv_tls: {e}")))?,
+        ),
+        None => None,
+    };
+    #[cfg(feature = "logger")]
+    if tls.is_none() && config.recv_auth != HttpReceiveAuth::None {
+        tracing::warn!(
+            %addr,
+            "HTTP recv_auth is set with no recv_tls: the credential crosses the network in clear unless TLS ends in front of this listener"
+        );
+    }
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| TransportError::Connection(format!("failed to bind to {addr}: {e}")))?;
+    let bound = listener.local_addr().map_err(|e| {
+        TransportError::Connection(format!("failed to read bound address for {addr}: {e}"))
+    })?;
+    let limits = crate::http_server::serve::Limits {
+        max_open_connections: config.max_connections,
+        header_read_timeout: (config.header_read_timeout_ms > 0)
+            .then(|| std::time::Duration::from_millis(config.header_read_timeout_ms)),
+        http2: true,
+    };
+    let stopped = async move {
+        shutdown.await.ok();
+    };
+    let handle = match tls {
+        Some(tls) => {
+            let listener = crate::http_server::TlsListener::with_max_handshakes(
+                listener,
+                tls,
+                config.max_connections,
+            )
+            .map_err(|e| TransportError::Connection(format!("TLS listener on {addr}: {e}")))?;
+            tokio::spawn(drive_receiver(listener, app, limits, stopped))
+        }
+        None => tokio::spawn(drive_receiver(listener, app, limits, stopped)),
+    };
+    Ok((bound, handle))
+}
+
+#[cfg(feature = "http-server")]
+async fn drive_receiver<L>(
+    listener: L,
+    app: axum::Router,
+    limits: crate::http_server::serve::Limits,
+    stopped: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()>
+where
+    L: axum::serve::Listener,
+    L::Addr: Clone + Send + Sync + 'static,
+{
+    crate::http_server::serve::serve(listener, app, limits, "transport", stopped).await;
+    Ok(())
+}
+
+/// The capture `recv_key_param` names, which must be a `{name}` or `{*name}`
+/// segment of `path`.
+#[cfg(feature = "http-server")]
+fn key_param(path: &str, param: Option<&str>) -> TransportResult<Option<Arc<str>>> {
+    let Some(name) = param else {
+        return Ok(None);
+    };
+    let captured = path.split('/').any(|segment| {
+        segment
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .is_some_and(|capture| capture.trim_start_matches('*') == name)
+    });
+    if captured {
+        Ok(Some(Arc::from(name)))
+    } else {
+        Err(TransportError::Config(format!(
+            "recv_key_param {name:?} is not a {{name}} capture in recv_path {path:?}"
+        )))
+    }
 }
 
 /// The receive queue, and the rest of the request `recv` last took part of.
@@ -1016,6 +1130,10 @@ struct Queued {
 #[cfg(feature = "http-server")]
 #[derive(Clone)]
 struct ReceiverState {
+    /// The credential each POST must carry, from `recv_auth`.
+    auth: Option<Arc<receive_auth::ReceiveCheck>>,
+    /// The `recv_path` capture that is each record's routing key.
+    key_param: Option<Arc<str>>,
     sender: tokio::sync::mpsc::Sender<Queued>,
     sequence: Arc<AtomicU64>,
     /// Body bytes read or queued, see [`HttpTransportConfig::max_in_flight_bytes`].
@@ -1121,8 +1239,78 @@ async fn ingest_handler(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     request: axum::extract::Request,
 ) -> axum::response::Response {
+    ingest(state, addr, Captures::default(), request).await
+}
+
+/// [`ingest_handler`] for a `recv_path` with `{name}` captures, which become
+/// a header each on every record and, for `recv_key_param`, its key.
+#[cfg(feature = "http-server")]
+async fn ingest_with_captures(
+    axum::extract::State(state): axum::extract::State<ReceiverState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    params: axum::extract::RawPathParams,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    let mut captures = Captures::default();
+    for (name, value) in &params {
+        if state.key_param.as_deref() == Some(name) {
+            captures.key = Some(Arc::from(value));
+        }
+        captures.headers.push((
+            Arc::from(name),
+            bytes::Bytes::copy_from_slice(value.as_bytes()),
+        ));
+    }
+    ingest(state, addr, captures, request).await
+}
+
+/// What a request's path gave its records.
+#[cfg(feature = "http-server")]
+#[derive(Default)]
+struct Captures {
+    key: Option<Arc<str>>,
+    headers: Vec<super::work_batch::Header>,
+}
+
+/// A refused credential: counted, logged and answered 401.
+#[cfg(feature = "http-server")]
+fn unauthorized(
+    check: &receive_auth::ReceiveCheck,
+    addr: std::net::SocketAddr,
+    rejection: crate::http_server::inbound::Rejection,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    crate::http_server::inbound::record_rejection("http_receive", rejection, Some(addr.ip()));
+    if check.challenges() {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response()
+    } else {
+        axum::http::StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+#[cfg(feature = "http-server")]
+async fn ingest(
+    state: ReceiverState,
+    addr: std::net::SocketAddr,
+    captures: Captures,
+    request: axum::extract::Request,
+) -> axum::response::Response {
     use axum::extract::FromRequest as _;
     use axum::response::IntoResponse as _;
+
+    // A bearer token and a signed request's headers and timestamp, before any
+    // budget is reserved or body read. A signature needs the body, so a forged
+    // one costs the read below.
+    if let Some(auth) = &state.auth
+        && let Err(rejection) = auth.before_body(request.headers())
+    {
+        return unauthorized(auth, addr, rejection);
+    }
 
     // Pressure-driven shedding (governor feature, opt-in), before any body
     // byte is read -- consistent with the channel-full 503 below (NOT 429).
@@ -1170,11 +1358,28 @@ async fn ingest_handler(
         tracing::Span::current().record("traceparent", tp);
     }
 
+    // A signature covers the request line and body, so they outlive the request the body read takes.
+    let signed = state
+        .auth
+        .as_ref()
+        .filter(|auth| auth.needs_body())
+        .map(|_| {
+            (
+                request.headers().clone(),
+                request.method().clone(),
+                request.uri().path().to_owned(),
+            )
+        });
     // Under the DefaultBodyLimit layer, a body over max_body_bytes is a 413.
     let body = match axum::body::Bytes::from_request(request, &()).await {
         Ok(body) => body,
         Err(rejection) => return rejection.into_response(),
     };
+    if let (Some(auth), Some((headers, method, path))) = (&state.auth, &signed)
+        && let Err(rejection) = auth.with_body(headers, method.as_str(), path, &body)
+    {
+        return unauthorized(auth, addr, rejection);
+    }
     if body.is_empty() {
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
@@ -1213,7 +1418,7 @@ async fn ingest_handler(
 
     let body_len = body.len();
     let parts = split_body(state.split.clone(), body).await;
-    match queue(&state, permit, parts, body_len, addr) {
+    match queue(&state, permit, parts, body_len, addr, &captures) {
         Ok(None) => axum::http::StatusCode::OK.into_response(),
         Ok(Some(held)) => held_answer(held.outcome().await),
         Err(refused) => refused,
@@ -1317,21 +1522,27 @@ fn queue(
     parts: Split,
     body_len: usize,
     addr: std::net::SocketAddr,
+    captures: &Captures,
 ) -> Result<Option<Held>, axum::response::Response> {
     use axum::response::IntoResponse as _;
 
     let source = addr.to_string();
     let timestamp_ms = Some(crate::clock::epoch_millis());
     let message = |payload: bytes::Bytes, seq: u64| Message {
-        key: None,
+        key: captures.key.clone(),
         format: PayloadFormat::detect(&payload),
         payload,
         token: HttpToken::with_source(seq, source.clone()),
         timestamp_ms,
-        headers: Vec::new(),
+        headers: captures.headers.clone(),
     };
     let (messages, held): (Vec<Message<HttpToken>>, _) = match parts {
         Split::Whole(body) => {
+            if let Some(more) = reserve(&state.in_flight, capture_cost(captures, 1)) {
+                permit.merge(more);
+            } else {
+                return Err(budget_spent());
+            }
             let (seq, held) = admit(state, 1, body_len as u64)?;
             (vec![message(body, seq)], held)
         }
@@ -1341,7 +1552,8 @@ fn queue(
             // Each record's message and source address are memory the body's bytes do not count.
             let overhead = records
                 .len()
-                .saturating_mul(size_of::<Message<HttpToken>>() + source.len());
+                .saturating_mul(size_of::<Message<HttpToken>>() + source.len())
+                .saturating_add(capture_cost(captures, records.len()));
             let Some(more) = reserve(&state.in_flight, overhead) else {
                 return Err(budget_spent());
             };
@@ -1390,6 +1602,19 @@ fn queue(
             Err(shed_503())
         }
     }
+}
+
+/// Memory `records` records hold for the path captures: a header vector each,
+/// and the name and value bytes once, which every record shares.
+#[cfg(feature = "http-server")]
+fn capture_cost(captures: &Captures, records: usize) -> usize {
+    let held_once: usize = captures
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum();
+    let vector = captures.headers.len() * size_of::<super::work_batch::Header>();
+    records.saturating_mul(vector).saturating_add(held_once)
 }
 
 /// `bytes` more of the in-flight budget, or `None` when they do not fit.
@@ -2603,6 +2828,453 @@ pub(in crate::transport) mod tests {
         (status, answer, got, budget_whole)
     }
 
+    /// The shared secret of the signed-request tests, 16 bytes or more.
+    #[cfg(feature = "http-server")]
+    const SIGNING_SECRET: &str = "shared-secret-0123456789";
+
+    /// What a sender puts in `X-Signature`: the tag over
+    /// `<timestamp>.POST <path>.<body>`, in hex.
+    #[cfg(feature = "http-server")]
+    fn sign_request(timestamp: &str, path: &str, body: &[u8]) -> String {
+        use aws_lc_rs::hmac;
+
+        let key = hmac::Key::new(hmac::HMAC_SHA256, SIGNING_SECRET.as_bytes());
+        let mut context = hmac::Context::with_key(&key);
+        context.update(format!("{timestamp}.POST {path}.").as_bytes());
+        context.update(body);
+        crate::http_server::inbound::hex_lower(context.sign().as_ref())
+    }
+
+    /// A receiver with `recv_auth` set, answering at enqueue.
+    #[cfg(feature = "http-server")]
+    async fn guarded_receiver(recv_auth: HttpReceiveAuth) -> HttpTransport {
+        HttpTransport::new(&HttpTransportConfig {
+            recv_auth,
+            ..receiver_config(50)
+        })
+        .await
+        .expect("receiver")
+    }
+
+    /// Every record `recv` takes, over several calls.
+    #[cfg(feature = "http-server")]
+    async fn drain(receiver: &HttpTransport) -> Vec<crate::transport::work_batch::Record> {
+        let mut got = Vec::new();
+        loop {
+            let batch = receiver.recv(100).await.unwrap();
+            if batch.records.is_empty() {
+                return got;
+            }
+            got.extend(batch.records);
+        }
+    }
+
+    /// A bearer receiver answers 401 to a missing, malformed, wrong or
+    /// wrong-length token before it reads the body, queues nothing for them,
+    /// and takes the right one.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn bearer_recv_auth_admits_only_a_listed_token() {
+        let receiver = guarded_receiver(HttpReceiveAuth::Bearer {
+            tokens: vec!["alpha-token-0123456".into(), "beta-token-01234567".into()],
+        })
+        .await;
+        let addr = receiver.local_addr().expect("receiver bound");
+        let client = reqwest::Client::new();
+
+        let not_text = reqwest::header::HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap();
+        let value = |text: &str| Some(reqwest::header::HeaderValue::from_str(text).unwrap());
+        let cases: Vec<(&str, Option<reqwest::header::HeaderValue>, u16)> = vec![
+            ("no header", None, 401),
+            ("header not text", Some(not_text), 401),
+            ("wrong token", value("Bearer gamma-token-01234"), 401),
+            (
+                "longer token",
+                value("Bearer alpha-token-0123456-extra"),
+                401,
+            ),
+            ("shorter token", value("Bearer alpha"), 401),
+            ("wrong scheme", value("Basic alpha-token-0123456"), 401),
+            ("no token", value("Bearer "), 401),
+            ("first token", value("Bearer alpha-token-0123456"), 200),
+            ("second token", value("bearer beta-token-01234567"), 200),
+        ];
+        for (name, header, want) in cases {
+            let mut request = client.post(format!("http://{addr}/ingest")).body("{}");
+            if let Some(header) = header {
+                request = request.header("Authorization", header);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), want, "{name}");
+            if want == 401 {
+                assert!(
+                    response.headers().contains_key("www-authenticate"),
+                    "{name}: a 401 names the scheme"
+                );
+            }
+        }
+        assert_eq!(
+            drain(&receiver).await.len(),
+            2,
+            "only the two admitted POSTs queue"
+        );
+        let in_flight = receiver.in_flight.as_ref().expect("receiving");
+        assert_eq!(
+            in_flight.available_permits(),
+            receiver_config(0).max_in_flight_bytes
+        );
+        receiver.close().await.unwrap();
+    }
+
+    /// A signed-request receiver verifies the signature over the body as it
+    /// travelled, then the timestamp window.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn signed_recv_auth_checks_signature_then_timestamp() {
+        type Case<'a> = (&'a str, Option<String>, Option<String>, &'a [u8], u16);
+
+        let receiver = guarded_receiver(HttpReceiveAuth::SignedRequest {
+            secret: SIGNING_SECRET.into(),
+            signature_header: "X-Signature".into(),
+            timestamp_header: "X-Timestamp".into(),
+            tolerance_secs: 300,
+        })
+        .await;
+        let addr = receiver.local_addr().expect("receiver bound");
+        let client = reqwest::Client::new();
+        let sign = |timestamp: &str, body: &[u8]| sign_request(timestamp, "/ingest", body);
+        let now = crate::clock::epoch_millis() / 1000;
+        let fresh = now.to_string();
+        let stale = (now - 3600).to_string();
+        let body = br#"{"event":1}"#.as_slice();
+
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "signed",
+                Some(sign(&fresh, body)),
+                Some(fresh.clone()),
+                body,
+                200,
+            ),
+            (
+                "prefixed",
+                Some(format!("sha256={}", sign(&fresh, body))),
+                Some(fresh.clone()),
+                body,
+                200,
+            ),
+            ("unsigned", None, Some(fresh.clone()), body, 401),
+            ("no timestamp", Some(sign(&fresh, body)), None, body, 401),
+            (
+                "body changed",
+                Some(sign(&fresh, body)),
+                Some(fresh.clone()),
+                b"{}",
+                401,
+            ),
+            (
+                "wrong signature",
+                Some("00".into()),
+                Some(fresh.clone()),
+                body,
+                401,
+            ),
+            (
+                "stale",
+                Some(sign(&stale, body)),
+                Some(stale.clone()),
+                body,
+                401,
+            ),
+        ];
+        for (name, signature, timestamp, payload, want) in cases {
+            let mut request = client
+                .post(format!("http://{addr}/ingest"))
+                .body(payload.to_vec());
+            if let Some(signature) = signature {
+                request = request.header("X-Signature", signature);
+            }
+            if let Some(timestamp) = timestamp {
+                request = request.header("X-Timestamp", timestamp);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status().as_u16(), want, "{name}");
+            assert!(
+                !response.headers().contains_key("www-authenticate"),
+                "{name}: a signing caller is not offered a bearer challenge"
+            );
+        }
+        assert_eq!(
+            drain(&receiver).await.len(),
+            2,
+            "only the two signed POSTs queue"
+        );
+        receiver.close().await.unwrap();
+    }
+
+    /// `{name}` captures reach each record as a header, one of them as its
+    /// routing key, and a path that does not match the route is 404.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn path_captures_become_headers_and_the_key() {
+        type Seen<'a> = (Option<&'a str>, Vec<(&'a str, &'a [u8])>);
+        let receiver = HttpTransport::new(&HttpTransportConfig {
+            recv_path: "/ingest/{tenant}/{*rest}".into(),
+            recv_key_param: Some("tenant".into()),
+            framing: crate::framing::FramingConfig {
+                framing_type: "ndjson".into(),
+                ..crate::framing::FramingConfig::default()
+            },
+            ..receiver_config(50)
+        })
+        .await
+        .expect("receiver");
+        let addr = receiver.local_addr().expect("receiver bound");
+        let client = reqwest::Client::new();
+
+        let post = |path: &str| {
+            client
+                .post(format!("http://{addr}{path}"))
+                .body("{\"a\":1}\n{\"a\":2}")
+                .send()
+        };
+        let status =
+            |response: reqwest::Result<reqwest::Response>| response.unwrap().status().as_u16();
+        assert_eq!(status(post("/ingest/acme/eu/west").await), 200);
+        assert_eq!(status(post("/ingest/a%20b/x").await), 200);
+        assert_eq!(status(post("/ingest").await), 404);
+        assert_eq!(status(post("/other/acme/x").await), 404);
+
+        let records = drain(&receiver).await;
+        let seen: Vec<Seen<'_>> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.key.as_deref(),
+                    r.headers.iter().map(|(n, v)| (&**n, v.as_ref())).collect(),
+                )
+            })
+            .collect();
+        let acme: Seen<'_> = (
+            Some("acme"),
+            vec![("tenant", &b"acme"[..]), ("rest", &b"eu/west"[..])],
+        );
+        let spaced: Seen<'_> = (
+            Some("a b"),
+            vec![("tenant", &b"a b"[..]), ("rest", &b"x"[..])],
+        );
+        assert_eq!(seen, [acme.clone(), acme, spaced.clone(), spaced]);
+        receiver.close().await.unwrap();
+    }
+
+    /// A signature covers the path, so a request signed for one tenant's path
+    /// and sent to another's is refused, and the right path routes by its key.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_signature_binds_the_path_that_picks_the_route() {
+        let receiver = HttpTransport::new(&HttpTransportConfig {
+            recv_path: "/ingest/{tenant}".into(),
+            recv_key_param: Some("tenant".into()),
+            recv_auth: HttpReceiveAuth::SignedRequest {
+                secret: SIGNING_SECRET.into(),
+                signature_header: "X-Signature".into(),
+                timestamp_header: "X-Timestamp".into(),
+                tolerance_secs: 300,
+            },
+            ..receiver_config(50)
+        })
+        .await
+        .expect("receiver");
+        let addr = receiver.local_addr().expect("receiver bound");
+        let client = reqwest::Client::new();
+        let now = (crate::clock::epoch_millis() / 1000).to_string();
+        let body = br#"{"event":1}"#.as_slice();
+
+        let cases = [
+            ("signed for a, sent to a", "/ingest/a", "/ingest/a", 200),
+            ("signed for a, sent to b", "/ingest/a", "/ingest/b", 401),
+            ("signed for b, sent to a", "/ingest/b", "/ingest/a", 401),
+            ("query is not signed", "/ingest/a", "/ingest/a?x=1", 200),
+            (
+                "encoded path is signed as received",
+                "/ingest/a%20b",
+                "/ingest/a%20b",
+                200,
+            ),
+            (
+                "decoded form is another path",
+                "/ingest/a b",
+                "/ingest/a%20b",
+                401,
+            ),
+        ];
+        for (name, signed_for, sent_to, want) in cases {
+            let response = client
+                .post(format!("http://{addr}{sent_to}"))
+                .header("X-Signature", sign_request(&now, signed_for, body))
+                .header("X-Timestamp", &now)
+                .body(body.to_vec())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), want, "{name}");
+        }
+        let keys: Vec<Option<String>> = drain(&receiver)
+            .await
+            .iter()
+            .map(|r| r.key.as_deref().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            keys,
+            [Some("a".into()), Some("a".into()), Some("a b".into())]
+        );
+        receiver.close().await.unwrap();
+    }
+
+    /// The charge for the path captures is one header vector a record plus the
+    /// name and value bytes once, and none without captures.
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn capture_cost_charges_the_shared_bytes_once() {
+        let header = size_of::<super::super::work_batch::Header>();
+        let captures = Captures {
+            key: None,
+            headers: vec![
+                (Arc::from("tenant"), bytes::Bytes::from_static(b"acme")),
+                (Arc::from("rest"), bytes::Bytes::from_static(b"eu")),
+            ],
+        };
+        let once = "tenant".len() + "acme".len() + "rest".len() + "eu".len();
+        assert_eq!(capture_cost(&captures, 1), 2 * header + once);
+        assert_eq!(capture_cost(&captures, 10), 20 * header + once);
+        assert_eq!(capture_cost(&captures, 0), once);
+        assert_eq!(capture_cost(&Captures::default(), 10), 0);
+    }
+
+    /// With `recv_tls` set the receive listener speaks TLS, a plain request
+    /// to it is not served, and a client that trusts its CA meets `recv_auth`.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn recv_tls_puts_the_credential_behind_tls() {
+        use crate::tls::ServerTlsConfig;
+        use crate::tls::test_pki::{TestCa, connect, connector, write};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let ca = TestCa::new("recv tls ca");
+        let leaf = ca.server("http");
+        let dir = tempfile::TempDir::new().unwrap();
+        let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+        write(&cert, &leaf.cert_pem);
+        write(&key, &leaf.key_pem);
+        let receiver = HttpTransport::new(&HttpTransportConfig {
+            recv_tls: Some(Box::new(ServerTlsConfig {
+                reload_interval_secs: 0,
+                ..ServerTlsConfig::from_files(cert, key)
+            })),
+            recv_auth: HttpReceiveAuth::Bearer {
+                tokens: vec!["alpha-token-0123456".into()],
+            },
+            ..receiver_config(50)
+        })
+        .await
+        .expect("receiver");
+        let addr = receiver.local_addr().expect("receiver bound");
+
+        let post = |token: &str| {
+            format!(
+                "POST /ingest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+        };
+        let mut answers = Vec::new();
+        for token in ["wrong-token-0123456", "alpha-token-0123456"] {
+            let mut stream = connect(&connector(&ca.pem(), None, &[b"http/1.1"]), addr)
+                .await
+                .expect("a client that trusts the CA handshakes");
+            stream.write_all(post(token).as_bytes()).await.unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).await.ok();
+            answers.push(text.lines().next().unwrap_or_default().to_owned());
+        }
+        assert_eq!(answers, ["HTTP/1.1 401 Unauthorized", "HTTP/1.1 200 OK"]);
+
+        let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+        plain
+            .write_all(post("alpha-token-0123456").as_bytes())
+            .await
+            .unwrap();
+        let mut text = Vec::new();
+        let read = plain.read_to_end(&mut text);
+        tokio::time::timeout(std::time::Duration::from_secs(2), read)
+            .await
+            .ok();
+        assert!(
+            !text.starts_with(b"HTTP/1.1 200"),
+            "a plain request must not be served: {}",
+            String::from_utf8_lossy(&text)
+        );
+        receiver.close().await.unwrap();
+    }
+
+    /// A `recv_key_param` that no capture carries, and a `recv_auth` that
+    /// admits no one, are refused at construction.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn receive_config_that_cannot_work_is_refused() {
+        let cases = [
+            (
+                "key param not in the path",
+                HttpTransportConfig {
+                    recv_key_param: Some("tenant".into()),
+                    ..receiver_config(50)
+                },
+                "recv_key_param",
+            ),
+            (
+                "key param with no capture",
+                HttpTransportConfig {
+                    recv_path: "/ingest/{org}".into(),
+                    recv_key_param: Some("tenant".into()),
+                    ..receiver_config(50)
+                },
+                "recv_key_param",
+            ),
+            (
+                "bearer with no token",
+                HttpTransportConfig {
+                    recv_auth: HttpReceiveAuth::Bearer { tokens: vec![] },
+                    ..receiver_config(50)
+                },
+                "recv_auth",
+            ),
+            (
+                "bearer with a short token",
+                HttpTransportConfig {
+                    recv_auth: HttpReceiveAuth::Bearer {
+                        tokens: vec!["short".into()],
+                    },
+                    ..receiver_config(50)
+                },
+                "under 16 bytes",
+            ),
+            (
+                "recv_tls with no certificate",
+                HttpTransportConfig {
+                    recv_tls: Some(Box::default()),
+                    ..receiver_config(50)
+                },
+                "recv_tls",
+            ),
+        ];
+        for (name, config, want) in cases {
+            let err = HttpTransport::new(&config)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{name}: constructed"));
+            assert!(err.to_string().contains(want), "{name}: {err}");
+        }
+    }
+
     /// Test recv without listen returns config error.
     #[cfg(feature = "http-server")]
     #[tokio::test]
@@ -2960,6 +3632,8 @@ pub(in crate::transport) mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         rx.close();
         let state = ReceiverState {
+            auth: None,
+            key_param: None,
             sender: tx,
             sequence: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(tokio::sync::Semaphore::new(1024)),

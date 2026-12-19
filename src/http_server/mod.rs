@@ -13,6 +13,8 @@
 //! - Graceful shutdown
 //! - Configurable request timeout, in-flight cap, Tower middleware
 //! - Health endpoints (`/livez` and `/readyz` -- no aliases)
+//! - [`inbound`]: constant-time bearer and HMAC signed-request checks for a
+//!   request's credential
 //! - TLS with certificate reload, with the `tls` feature: the `tls` section,
 //!   or `HttpServer::with_tls` for any `ServerTls`
 //!
@@ -42,6 +44,7 @@
 
 mod config;
 mod error;
+pub mod inbound;
 pub(crate) mod serve;
 mod server;
 #[cfg(feature = "tls")]
