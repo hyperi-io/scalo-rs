@@ -86,6 +86,8 @@ shutdown:
 
 The seconds count from the first signal, pre-stop delay included. 0 waits however long the drain takes.
 
+A supervisor that sizes its child's SIGTERM grace reads the same number through `shutdown::drain_deadline(grace)`, which returns `None` for no deadline.
+
 `run_app` takes the grace from the app's `deployment_contract()` (needs the `deployment` feature, which `cli-service` does not pull), the `termination_grace_seconds` the chart renders as `terminationGracePeriodSeconds`: 45 s gives a 35 s deadline, 90 s gives 80 s. With no contract, or `install_signal_handler` called on its own, the grace is the 45 s contract default. A grace of 10 s or less leaves no deadline. The chart's `terminationGracePeriodSeconds` value does not reach the process, so set `shutdown.drain_deadline_secs` beside it.
 
 At the deadline the service logs one WARN line with `deadline_secs`, `held_records` and `held_bytes`, flushes OTLP metrics and spans (2 s each at most), and exits with status 0. A second SIGTERM or Ctrl-C logs one WARN line with the held counts and exits with status 0 at once, with no OTLP flush.
