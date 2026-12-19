@@ -247,7 +247,9 @@ pub(crate) fn held_by_sources() -> HeldAcks {
 }
 
 /// What a sink's `Ok` proves about delivery.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// Ordered weakest first: `None` < `Local` < `Remote`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum SinkConfirmation {
     /// Nothing beyond the call returning: the write counts as delivered, and
@@ -258,6 +260,14 @@ pub enum SinkConfirmation {
     Local,
     /// Confirmed by the next hop (a broker ack, a server's answer).
     Remote,
+}
+
+impl SinkConfirmation {
+    /// The weaker of two confirmations: what a sender reaching either one proves.
+    #[must_use]
+    pub fn weakest(self, other: Self) -> Self {
+        self.min(other)
+    }
 }
 
 /// Why a sender would dead-letter a record instead of sending it, or why no
@@ -1050,6 +1060,37 @@ mod tests {
         assert!(!off.enabled);
         let empty: AcknowledgementsConfig = serde_json::from_str("{}").expect("parses");
         assert!(empty.enabled, "an empty section keeps the default");
+    }
+
+    /// `None` < `Local` < `Remote`, and `weakest` is the lower of two in either
+    /// order, with the default as the floor.
+    #[test]
+    fn sink_confirmations_order_weakest_first() {
+        use SinkConfirmation::{Local, None, Remote};
+        let cases = [
+            ("none under local", None, Local, None),
+            ("local under remote", Local, Remote, Local),
+            ("none under remote", None, Remote, None),
+            ("equal", Remote, Remote, Remote),
+            ("the argument order does not matter", Remote, Local, Local),
+        ];
+        for (name, a, b, want) in cases {
+            assert_eq!(a.weakest(b), want, "{name}");
+            assert_eq!(b.weakest(a), want, "{name}, swapped");
+        }
+        assert!(None < Local && Local < Remote, "declared order");
+        assert_eq!(
+            [Remote, Local, Remote]
+                .into_iter()
+                .reduce(SinkConfirmation::weakest),
+            Some(Local),
+            "the weakest of a set"
+        );
+        assert_eq!(
+            SinkConfirmation::default(),
+            None,
+            "the default is the floor"
+        );
     }
 
     /// The documented label values of `pipeline_dead_letters_dropped_total`.
