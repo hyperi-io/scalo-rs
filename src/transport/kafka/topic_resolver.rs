@@ -80,7 +80,8 @@ impl TopicResolver {
     /// 1. Fetch all topics from the broker via `KafkaAdmin::list_topics()`
     /// 2. Apply suppression rules (e.g. drop `_land` when `_load` exists)
     /// 3. Filter with include/exclude regex patterns
-    /// 4. Sort and deduplicate
+    /// 4. Add `topic_pins`, which none of the above can remove
+    /// 5. Sort and deduplicate
     ///
     /// # Errors
     ///
@@ -90,15 +91,12 @@ impl TopicResolver {
         let all_topics = KafkaAdmin::new(&self.config)?.list_topics()?;
         tracing::debug!(total = all_topics.len(), "Fetched broker topic list");
 
-        let after_suppression = apply_suppression_rules(all_topics, &self.suppression_rules);
-
-        let mut resolved: Vec<String> = after_suppression
-            .into_iter()
-            .filter(|t| self.filters.passes(t))
-            .collect();
-
-        resolved.sort();
-        resolved.dedup();
+        let resolved = settle_topics(
+            all_topics,
+            &self.suppression_rules,
+            &self.filters,
+            &self.config.topic_pins,
+        );
 
         tracing::info!(count = resolved.len(), topics = ?resolved, "Resolved Kafka topics");
         Ok(resolved)
@@ -119,6 +117,33 @@ impl std::fmt::Debug for TopicResolver {
             .field("include_patterns", &self.config.topic_include)
             .field("exclude_patterns", &self.config.topic_exclude)
             .finish_non_exhaustive()
+    }
+}
+
+/// The topics a listing leaves after the suppression rules and the filters,
+/// with `pins` added whatever the broker lists, sorted and without repeats.
+fn settle_topics(
+    all_topics: Vec<String>,
+    rules: &[SuppressionRule],
+    filters: &TopicFilters,
+    pins: &[String],
+) -> Vec<String> {
+    let mut resolved: Vec<String> = apply_suppression_rules(all_topics, rules)
+        .into_iter()
+        .filter(|t| filters.passes(t))
+        .collect();
+    add_pins(&mut resolved, pins);
+    resolved.sort();
+    resolved.dedup();
+    resolved
+}
+
+/// Append each of `pins` that `topics` does not hold.
+pub(super) fn add_pins(topics: &mut Vec<String>, pins: &[String]) {
+    for pin in pins {
+        if !topics.contains(pin) {
+            topics.push(pin.clone());
+        }
     }
 }
 
@@ -572,6 +597,61 @@ mod tests {
             took < std::time::Duration::from_secs(2),
             "the refresh loop ended {took:?} after shutdown"
         );
+    }
+
+    /// A pin survives every filter and a broker that does not list it, the
+    /// settled list is sorted without repeats, and an explicit list keeps its
+    /// order and gains only the pins it lacks.
+    #[test]
+    fn pins_survive_the_filters_the_suppression_and_a_missing_topic() {
+        type Names = &'static [&'static str];
+        let rules = vec![SuppressionRule {
+            preferred_suffix: "_load".into(),
+            suppressed_suffix: "_land".into(),
+        }];
+        // (broker lists, include, exclude, pins, settled)
+        let cases: [(Names, Names, Names, Names, Names); 8] = [
+            (&["b", "a"], &[], &[], &[], &["a", "b"]),
+            (&["a", "test_a"], &[], &["^test_"], &[], &["a"]),
+            (
+                &["a", "test_a"],
+                &[],
+                &["^test_"],
+                &["test_a"],
+                &["a", "test_a"],
+            ),
+            (&["a", "b"], &["^a"], &[], &["b"], &["a", "b"]),
+            (
+                &["x_land", "x_load"],
+                &[],
+                &[],
+                &["x_land"],
+                &["x_land", "x_load"],
+            ),
+            (&["a"], &[], &[], &["absent"], &["a", "absent"]),
+            (&["a"], &[], &[], &["a", "a"], &["a"]),
+            (&[], &[], &["^z"], &["zed", "also"], &["also", "zed"]),
+        ];
+        for (broker, include, exclude, pins, settled) in cases {
+            let filters = TopicFilters::new(&strings(include), &strings(exclude)).unwrap();
+            let got = settle_topics(strings(broker), &rules, &filters, &strings(pins));
+            assert_eq!(
+                got, settled,
+                "{broker:?} include {include:?} exclude {exclude:?} pins {pins:?}"
+            );
+        }
+
+        let lists: [(&[&str], &[&str], &[&str]); 4] = [
+            (&["b", "a"], &[], &["b", "a"]),
+            (&["b", "a"], &["a"], &["b", "a"]),
+            (&["b", "a"], &["c", "a", "c"], &["b", "a", "c"]),
+            (&[], &["c"], &["c"]),
+        ];
+        for (topics, pins, expected) in lists {
+            let mut list = strings(topics);
+            add_pins(&mut list, &strings(pins));
+            assert_eq!(list, expected, "{topics:?} + {pins:?}");
+        }
     }
 
     #[test]

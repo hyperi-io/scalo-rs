@@ -1662,11 +1662,9 @@ impl KafkaTransport {
 
             (discovered, refresh, token)
         } else {
-            (
-                config.topics.clone(),
-                None,
-                tokio_util::sync::CancellationToken::new(),
-            )
+            let mut listed = config.topics.clone();
+            topic_resolver::add_pins(&mut listed, &config.topic_pins);
+            (listed, None, tokio_util::sync::CancellationToken::new())
         };
 
         let subscribed_topics = effective_topics;
