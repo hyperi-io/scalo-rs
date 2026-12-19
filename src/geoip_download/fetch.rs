@@ -20,6 +20,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use reqwest::header::AUTHORIZATION;
@@ -36,6 +37,15 @@ const PART_EXT: &str = "part";
 
 /// Extension of the fully-materialised file awaiting its rename.
 const STAGE_EXT: &str = "staged";
+
+/// Seconds without a byte, in the headers or the body, before a transfer is
+/// abandoned. Shortened under test so the stall cases finish in seconds.
+#[cfg(not(test))]
+const STALL_SECS: u64 = 30;
+#[cfg(test)]
+const STALL_SECS: u64 = 2;
+
+const STALL: Duration = Duration::from_secs(STALL_SECS);
 
 /// How the downloaded bytes are packaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,8 +173,8 @@ impl Transfer {
         Ok(self.dest)
     }
 
-    /// Stream the response body to `part`, returning the byte count, and stop
-    /// once it passes `max_bytes`.
+    /// Stream the response body to `part`, returning the byte count. Stops once
+    /// it passes `max_bytes`, or once `STALL` goes by without a byte.
     async fn stream_to(&self, part: &Path, max_bytes: u64) -> Result<u64, GeoIpDownloadError> {
         // Built per download, so the steady-state path where both databases are
         // fresh constructs no client at all.
@@ -173,10 +183,18 @@ impl Transfer {
         // The cascade timeout is sized for API calls. An MMDB transfer needs
         // minutes, so this one is not operator-tunable.
         config.timeout_secs = DOWNLOAD_TIMEOUT_SECS;
+        // A transfer that fails is tried again on the next refresh, so the client
+        // retries a transient failure once at most.
+        config.max_retries = config.max_retries.min(1);
         config.user_agent = Some(format!("scalo/{}", crate::VERSION));
         let client = HttpClient::new(config)?;
 
-        let mut response = client.get_signed(&self.url, &self.credential).await?;
+        // HttpClientConfig has no read timeout, so the headers get the stall
+        // window around the whole call, retries and redirects included.
+        let mut response =
+            tokio::time::timeout(STALL, client.get_signed(&self.url, &self.credential))
+                .await
+                .map_err(|_elapsed| self.stalled())??;
 
         // HttpClient hands back a persistent 4xx/5xx as Ok so the caller can
         // inspect it, so the status check is ours to make.
@@ -189,7 +207,11 @@ impl Transfer {
 
         let mut file = fs::File::create(part)?;
         let mut written = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(HttpError::from)? {
+        while let Some(chunk) = tokio::time::timeout(STALL, response.chunk())
+            .await
+            .map_err(|_elapsed| self.stalled())?
+            .map_err(HttpError::from)?
+        {
             written += chunk.len() as u64;
             if written > max_bytes {
                 return Err(GeoIpDownloadError::TooLarge {
@@ -201,6 +223,13 @@ impl Transfer {
         }
         io::Write::flush(&mut file)?;
         Ok(written)
+    }
+
+    fn stalled(&self) -> GeoIpDownloadError {
+        GeoIpDownloadError::Stalled {
+            url: self.url.clone(),
+            secs: STALL_SECS,
+        }
     }
 }
 
@@ -598,6 +627,102 @@ mod tests {
             "the database in place was replaced"
         );
         assert!(!with_extension(&dest, STAGE_EXT).exists());
+    }
+
+    /// Serve one connection from a loopback listener: read the request, write
+    /// `head`, then each of `parts` after `gap`, then hold the socket open and
+    /// send nothing more.
+    async fn drip(head: String, parts: Vec<Vec<u8>>, gap: Duration) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request_len = socket.read(&mut [0u8; 1024]).await.unwrap();
+            assert_ne!(request_len, 0, "the client sent no request");
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for part in parts {
+                tokio::time::sleep(gap).await;
+                socket.write_all(&part).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+        format!("http://{address}/db")
+    }
+
+    /// A transfer from `url` ends in `Stalled` within the stall window plus a
+    /// margin, far short of the total cap, and leaves no file and no secret.
+    async fn assert_gives_up(url: String) {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("db.mmdb");
+        let started = std::time::Instant::now();
+        let err = Transfer {
+            url,
+            dest: dest.clone(),
+            archive: Archive::Raw,
+            credential: Credential::QueryToken {
+                name: "token",
+                value: "token-wxyz".into(),
+            },
+        }
+        .run(ROOM)
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        std::assert_matches!(
+            err,
+            GeoIpDownloadError::Stalled {
+                secs: STALL_SECS,
+                ..
+            },
+            "{err:?}"
+        );
+        assert!(
+            elapsed < STALL + Duration::from_secs(5),
+            "gave up after {elapsed:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("token-wxyz"), "{rendered}");
+        assert!(!dest.exists());
+        assert!(!with_extension(&dest, PART_EXT).exists());
+    }
+
+    /// A server that accepts the connection and never answers.
+    #[tokio::test]
+    async fn a_download_with_no_headers_is_given_up_on() {
+        assert_gives_up(drip(String::new(), Vec::new(), Duration::ZERO).await).await;
+    }
+
+    /// A server that sends the headers and a few bytes, then goes quiet.
+    #[tokio::test]
+    async fn a_download_that_goes_quiet_mid_body_is_given_up_on() {
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 1048576\r\n\r\n".to_string();
+        assert_gives_up(drip(head, vec![b"abc".to_vec()], Duration::ZERO).await).await;
+    }
+
+    /// The stall window restarts on every chunk: a body that takes longer than
+    /// the window in total still lands while bytes keep arriving inside it.
+    #[tokio::test]
+    async fn a_slow_download_that_keeps_sending_lands() {
+        let database = super::super::mmdb::sample();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+            database.len()
+        );
+        let parts: Vec<Vec<u8>> = database
+            .chunks(database.len().div_ceil(4))
+            .map(<[u8]>::to_vec)
+            .collect();
+        let gap = Duration::from_millis(600);
+        assert!(gap * 4 > STALL, "the whole body must outlast the window");
+        let url = drip(head, parts, gap).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("db.mmdb");
+        let landed = transfer(url, dest, Archive::Raw).run(ROOM).await.unwrap();
+        assert_eq!(fs::read(&landed).unwrap(), database);
     }
 
     #[test]

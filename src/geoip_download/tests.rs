@@ -397,6 +397,14 @@ fn error_messages_name_the_problem() {
         status: 403,
     };
     assert!(err.to_string().contains("403"));
+
+    let err = GeoIpDownloadError::Stalled {
+        url: "https://example.invalid/db".to_string(),
+        secs: 30,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("https://example.invalid/db"), "{msg}");
+    assert!(msg.contains("30s"), "{msg}");
 }
 
 #[test]
