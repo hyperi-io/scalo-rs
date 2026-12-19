@@ -20,6 +20,10 @@ How `send`, `send_batch`, `send_batch_each` and the producer behave on the Kafka
 
 ---
 
+## Message key
+
+A record's `partition_key` (`Record::with_partition_key`, the `x-scalo-partition-key` header) is the Kafka message key on `send_record` and `send_batch`, so records with one key hash to one partition. The key header is not sent, and it takes no header slot under the caps below. A record with none is sent unkeyed, as is `send`. `Record::key` stays the destination topic, and the other transports treat the header as any other.
+
 ## Header caps
 
 A record carries at most 64 headers and 64 KiB of header names and values each way. The first header past either cap and every one after it is left off, counted in `transport_dropped_total{reason="headers_over_cap"}` and logged once per direction. `recv` puts every Kafka header on the record's `headers`, a header with no value as empty. A received header whose key is not UTF-8 is left off and counted under `reason="header_key_not_utf8"`.

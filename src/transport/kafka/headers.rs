@@ -27,7 +27,7 @@ use rdkafka::bindings::{rd_kafka_header_get_all, rd_kafka_headers_t, rd_kafka_re
 use rdkafka::message::{BorrowedHeaders, Header, Headers, OwnedHeaders};
 
 use crate::transport::propagation::TRACEPARENT_HEADER;
-use crate::transport::work_batch::Header as RecordHeader;
+use crate::transport::work_batch::{Header as RecordHeader, PARTITION_KEY_HEADER};
 
 /// A received header whose key is not UTF-8.
 pub(super) struct BadKey;
@@ -159,7 +159,8 @@ impl Budget {
 ///
 /// `traceparent`, the active span's, goes first and counts toward the caps,
 /// and it replaces any record header of that name, so a record read from one
-/// hop and sent on does not carry two. `None` when there is nothing to send.
+/// hop and sent on does not carry two. The partition key header is left off,
+/// because it is the message's key. `None` when there is nothing to send.
 fn bounded_send(
     headers: &[RecordHeader],
     traceparent: Option<&str>,
@@ -178,7 +179,9 @@ fn bounded_send(
         kept += 1;
     }
     for (name, value) in headers {
-        if traceparent.is_some() && &**name == TRACEPARENT_HEADER {
+        if (traceparent.is_some() && &**name == TRACEPARENT_HEADER)
+            || &**name == PARTITION_KEY_HEADER
+        {
             continue;
         }
         if budget.admit(name.len(), value.len()) {
@@ -197,13 +200,24 @@ fn bounded_send(
 /// Most bytes librdkafka adds to a header for its name and value lengths.
 const HEADER_FRAMING: usize = 6;
 
+/// The message key `headers` carry for the record, which goes on the message
+/// as its key and not as a header.
+pub(super) fn partition_key(headers: &[RecordHeader]) -> Option<&[u8]> {
+    headers
+        .iter()
+        .find(|(name, _)| &**name == PARTITION_KEY_HEADER)
+        .map(|(_, value)| value.as_ref())
+}
+
 /// The bytes `headers` add to a record's size on the wire, counting only the
 /// headers the caps let through. An active `traceparent` is left to the
-/// record's framing allowance.
+/// record's framing allowance, and the partition key is the message's key, not
+/// a header.
 pub(super) fn wire_len(headers: &[RecordHeader]) -> usize {
     let mut budget = Budget::new();
     headers
         .iter()
+        .filter(|(name, _)| &**name != PARTITION_KEY_HEADER)
         .take_while(|(name, value)| budget.admit(name.len(), value.len()))
         .map(|(name, value)| name.len() + value.len() + HEADER_FRAMING)
         .sum()
@@ -393,6 +407,26 @@ mod tests {
         let (out, dropped) = bounded_send(&headers, None);
         assert_eq!(dropped, 0);
         assert_eq!(wire(out.as_ref()), headers);
+    }
+
+    /// The partition key is the message's key: it is read for the key, left
+    /// off the headers and off their caps and size, wherever it sits.
+    #[test]
+    fn the_partition_key_header_is_the_message_key_and_not_a_header() {
+        let key = h(PARTITION_KEY_HEADER, b"snap-7");
+        let others = pairs(MAX_HEADERS, 1);
+        let mut full = vec![key.clone()];
+        full.extend(others.clone());
+
+        assert_eq!(partition_key(&full), Some(b"snap-7".as_slice()));
+        assert_eq!(partition_key(&others), None);
+        let (out, dropped) = bounded_send(&full, None);
+        assert_eq!(dropped, 0, "the key costs no header slot");
+        assert_eq!(wire(out.as_ref()), others);
+        let (only, _) = bounded_send(std::slice::from_ref(&key), None);
+        assert!(only.is_none(), "a lone key sends no headers");
+        assert_eq!(wire_len(&full), wire_len(&others));
+        assert_eq!(wire_len(std::slice::from_ref(&key)), 0);
     }
 
     #[test]

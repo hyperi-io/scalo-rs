@@ -179,7 +179,8 @@ pub use traits::{
 };
 pub use types::{Message, SendResult, TransportConfig, TransportType};
 pub use work_batch::{
-    Header, Record, RecordCodecError, RecordMeta, TIME_UNIX_NANO_HEADER, WorkBatch,
+    Header, PARTITION_KEY_HEADER, Record, RecordCodecError, RecordMeta, TIME_UNIX_NANO_HEADER,
+    WorkBatch,
 };
 
 #[cfg(feature = "transport-kafka")]

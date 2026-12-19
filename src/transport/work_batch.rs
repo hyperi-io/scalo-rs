@@ -110,6 +110,18 @@ pub const DEDUP_KEY_HEADER: &str = "x-scalo-dedup-key";
 static DEDUP_KEY_NAME: std::sync::LazyLock<Arc<str>> =
     std::sync::LazyLock::new(|| Arc::from(DEDUP_KEY_HEADER));
 
+/// Header name carrying a record's message key for a transport that places
+/// records by one.
+///
+/// Kafka puts its value on the message as the key, so records with one key hash
+/// to one partition, and leaves the header itself off the wire. Every other
+/// transport treats it as any other header. [`Record::key`] stays the routing
+/// destination.
+pub const PARTITION_KEY_HEADER: &str = "x-scalo-partition-key";
+
+static PARTITION_KEY_NAME: std::sync::LazyLock<Arc<str>> =
+    std::sync::LazyLock::new(|| Arc::from(PARTITION_KEY_HEADER));
+
 impl Record {
     /// The value of the first header called `name`, or `None` when the record
     /// has none. A source can repeat a header name, and only the first is read.
@@ -126,6 +138,22 @@ impl Record {
     #[must_use]
     pub fn dedup_key(&self) -> Option<&[u8]> {
         self.header(DEDUP_KEY_HEADER).map(Bytes::as_ref)
+    }
+
+    /// The message key a keyed transport places this record by, if one was set
+    /// (via the [`PARTITION_KEY_HEADER`] header).
+    #[must_use]
+    pub fn partition_key(&self) -> Option<&Bytes> {
+        self.header(PARTITION_KEY_HEADER)
+    }
+
+    /// Attach (or replace) the partition key header, builder-style.
+    #[must_use]
+    pub fn with_partition_key(mut self, key: impl Into<Bytes>) -> Self {
+        self.headers.retain(|(k, _)| &**k != PARTITION_KEY_HEADER);
+        self.headers
+            .push((Arc::clone(&PARTITION_KEY_NAME), key.into()));
+        self
     }
 
     /// Attach (or replace) the dedup key header, builder-style.
@@ -706,6 +734,29 @@ mod tests {
         );
         // Pre-existing unrelated headers are preserved.
         assert!(r2.headers.iter().any(|(k, _)| &**k == "h"));
+    }
+
+    #[test]
+    fn partition_key_round_trips_via_header() {
+        assert!(record(b"x").partition_key().is_none());
+        let r = record(b"x").with_partition_key("snap-7");
+        assert_eq!(
+            r.partition_key().map(Bytes::as_ref),
+            Some(b"snap-7".as_slice())
+        );
+        // Setting again replaces, and the dedup key and other headers stay.
+        let r2 = r.with_dedup_key("d1").with_partition_key("snap-8");
+        assert_eq!(
+            r2.partition_key().map(Bytes::as_ref),
+            Some(b"snap-8".as_slice())
+        );
+        assert_eq!(r2.dedup_key(), Some(b"d1".as_slice()));
+        let count = |name: &str| r2.headers.iter().filter(|(k, _)| &**k == name).count();
+        assert_eq!(count(PARTITION_KEY_HEADER), 1);
+        assert_eq!(count("h"), 1);
+        // The header survives the spill frame.
+        let back = Record::decode(&r2.encode()).unwrap();
+        assert_eq!(back.partition_key(), r2.partition_key());
     }
 
     #[test]
