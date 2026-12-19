@@ -166,6 +166,7 @@ The Vector-compat shim moved to [backends-grpc-vector-compat.md](backends-grpc-v
 ### Sending over gRPC
 
 Sending over gRPC moved to [backends-grpc.md](backends-grpc.md#sending-over-grpc).
+
 ### Providers
 
 Providers moved to [backends-kafka.md](backends-kafka.md#providers).
