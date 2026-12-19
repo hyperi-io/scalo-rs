@@ -6114,7 +6114,6 @@ dependencies = [
  "base64 0.23.1",
  "bench-harness",
  "bytes",
- "cel",
  "clap",
  "crc32c",
  "criterion",

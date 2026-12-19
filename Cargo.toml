@@ -471,8 +471,6 @@ prost-build = { version = ">=0.14.6, <0.15", optional = true }
 prost-types = { version = ">=0.14.6, <0.15", optional = true }
 
 [dev-dependencies]
-# An independent CEL parser the expression tests check scalo's profile scan against.
-cel = { version = ">=0.16.1, <0.17", default-features = false }
 # `testing` carries InMemoryMetricExporter, which proves what the OTel recorder exports.
 opentelemetry_sdk = { version = ">=0.33.1, <0.34", features = ["testing"] }
 tokio = { version = ">=1.54.1, <2", features = ["full", "test-util"] }

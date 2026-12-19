@@ -656,7 +656,11 @@ fn compile_refuses_a_restricted_call_after_any_literal_or_comment_form() {
         "[1].all\x0c(v, v > 0)",
     ] {
         assert!(
-            cel::Program::compile(expr).is_ok(),
+            grippo::expr::parse(
+                expr,
+                &grippo::expr::Options::default().with_allow_regex(true)
+            )
+            .is_ok(),
             "{expr:?} is not valid CEL"
         );
         match compile(expr) {
