@@ -19,7 +19,7 @@ use super::error::DlqError;
 use crate::framing::{Framing, Ndjson};
 
 /// Configuration for the HTTP DLQ backend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct HttpDlqConfig {
