@@ -66,6 +66,7 @@
 //! http_client:
 //!   timeout_secs: 30
 //!   connect_timeout_secs: 10
+//!   read_timeout_secs: 15
 //!   max_retries: 3
 //!   min_retry_interval_ms: 100
 //!   max_retry_interval_ms: 30000
@@ -299,6 +300,9 @@ impl HttpClient {
             .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
             .redirect(redirects);
 
+        if let Some(secs) = config.read_timeout_secs {
+            builder = builder.read_timeout(Duration::from_secs(secs));
+        }
         if let Some(ref ua) = config.user_agent {
             builder = builder.user_agent(ua.clone());
         }
@@ -941,6 +945,41 @@ mod tests {
                 "200 OK".to_string()
             }
         })
+    }
+
+    /// A body that stops after one byte ends at `read_timeout_secs`, long
+    /// before `timeout_secs`.
+    #[tokio::test]
+    async fn read_timeout_ends_a_stalled_body() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nx");
+            std::thread::sleep(Duration::from_secs(20));
+        });
+        let client = HttpClient::new(HttpClientConfig {
+            read_timeout_secs: Some(1),
+            max_retries: 0,
+            ..HttpClientConfig::default()
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let response = client.get(&format!("http://{addr}/")).await.unwrap();
+        let error = response.bytes().await.unwrap_err();
+
+        assert!(error.is_timeout(), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// A client with `origins` reaches only them: a request elsewhere fails

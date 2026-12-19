@@ -116,6 +116,7 @@ attempt could get past it.
 http_client:
   timeout_secs: 30
   connect_timeout_secs: 10
+  read_timeout_secs: 15
   max_retries: 3
   min_retry_interval_ms: 100
   max_retry_interval_ms: 30000
@@ -128,6 +129,8 @@ http_client:
 
 `max_retries: 0` disables retries. `user_agent` unset leaves reqwest's
 own default.
+
+`read_timeout_secs` ends a response whose next bytes take longer than that to arrive, and each read resets it. Unset, only `timeout_secs` bounds a stalled body.
 
 `tls` is the client section every scalo TLS client reads ([tls.md](tls.md), [../tls-profiles.md](../tls-profiles.md)), minus `server_name`: the URL's host is the name checked. The client builds it when created, so it needs a root store, or `trust: bundle` with CA files.
 
