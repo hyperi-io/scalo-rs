@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 
-use grippo::json::{Kind, Paths, Slot};
+use grippo::json::{Kind, Paths, Slot, number_form};
 use grippo::path::Path;
 
 /// A dotted field path, split once when the rule set compiles.
@@ -181,7 +181,7 @@ impl FieldSource for JsonPayload<'_> {
         match raw.kind() {
             Kind::Null => Lookup::Null,
             Kind::Bool => Lookup::Text(Cow::Borrowed(raw.text())),
-            Kind::Number => Lookup::Number(normalised_number(Cow::Borrowed(raw.text()))),
+            Kind::Number => Lookup::Number(number_form(raw.text())),
             Kind::Str => raw.to_str().map_or(Lookup::Missing, Lookup::Text),
             // Map, List, and any kind grippo adds later: present but not comparable.
             _ => Lookup::Composite,
@@ -191,22 +191,6 @@ impl FieldSource for JsonPayload<'_> {
     fn json(&self) -> Option<Cow<'_, [u8]>> {
         Some(Cow::Borrowed(self.bytes))
     }
-}
-
-/// A JSON number's text as serde_json prints it, so the raw and parsed paths
-/// agree: `1.50` reads `1.5` and `1e2` reads `100.0`. A plain integer is
-/// already in that form and skips the parse.
-pub(crate) fn normalised_number(raw: Cow<'_, str>) -> Cow<'_, str> {
-    let digits = raw.trim_prefix('-');
-    let plain_integer = (1..=18).contains(&digits.len())
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && (digits == "0" || !digits.starts_with('0'))
-        && raw != "-0";
-    if plain_integer {
-        return raw;
-    }
-    raw.parse::<serde_json::Number>()
-        .map_or(raw, |number| Cow::Owned(number.to_string()))
 }
 
 impl FieldSource for serde_json::Value {

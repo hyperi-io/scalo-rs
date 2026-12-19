@@ -19,6 +19,7 @@ use super::usage::Usage;
 use super::{CompileOptions, MAX_TARGETS};
 use crate::expression::{Diagnostic, Span};
 use crate::strmatch::StrMatcher;
+use grippo::json::number_form;
 
 /// Longest rule id, rule set name or lookup table name.
 const MAX_ID_LEN: usize = 128;
@@ -759,9 +760,9 @@ impl<'o> Builder<'o> {
         }
         let value = || m.value.as_deref().map(Box::<str>::from);
         let test = match op {
-            MatchOp::Equals => value().map(|text| Test::Equals {
-                number: super::field::normalised_number(std::borrow::Cow::Borrowed(&*text)).into(),
-                text,
+            MatchOp::Equals => value().map(|text| {
+                let number: Box<str> = number_form(&text).into();
+                Test::Equals { number, text }
             }),
             MatchOp::StartsWith => value().map(Test::StartsWith),
             MatchOp::EndsWith => value().map(Test::EndsWith),
