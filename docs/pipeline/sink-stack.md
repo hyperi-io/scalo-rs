@@ -85,6 +85,9 @@ The keys, their defaults and what each does:
 | `min_backoff_ms` | `100` | First retry wait, doubled on each retry, +/-20% jitter |
 | `max_backoff_ms` | `30000` | Ceiling no wait passes, a `RetryAfter` included |
 | `rate_limit` | off | Token-bucket admission rate (see `RateLimitConfig`) |
+| `salvage` | `per_record` | `bisect` resends halves, not single records |
+
+`salvage: bisect` finds one refused record in a block of 8 in 6 sends after the block's own where `per_record` takes 8, and costs more when most records are refused. It reports through the same dead letters and results as `per_record`.
 
 A call rate below 1 per second, such as one call every 2 s, has no `rps` value. `RateLimiter::spaced(interval, label)` admits one call per `interval` with a burst of 1 and no jitter, and takes an owned label.
 

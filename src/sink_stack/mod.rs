@@ -57,7 +57,8 @@
 //!   attempt beyond `max_retries`.
 //! - A `Reject` is never retried. A rejected single record is dead-lettered,
 //!   and a rejected batch is sent again one record at a time to find the ones
-//!   refused, as a `FilteredDlq` batch is.
+//!   refused, as a `FilteredDlq` batch is. `salvage: bisect` sends halves of it
+//!   instead.
 //! - Records the sender would or did dead-letter come back in
 //!   [`SinkOutcome::dead_letters`], never counted as sent. The caller writes
 //!   them to its DLQ and fires its commit tokens only on [`SendResult::Ok`]. Retries
@@ -70,7 +71,7 @@ mod adaptive;
 mod config;
 
 pub use adaptive::{AdaptiveLimiter, Outcome, Permit};
-pub use config::{AdaptiveConfig, SinkStackConfig};
+pub use config::{AdaptiveConfig, Salvage, SinkStackConfig};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -309,6 +310,7 @@ pub struct SinkStack {
     screen: Screen,
     backoff: Backoff,
     max_retries: usize,
+    salvage: Salvage,
 }
 
 impl SinkStack {
@@ -371,6 +373,7 @@ impl SinkStack {
             screen,
             backoff: cfg.backoff(),
             max_retries: cfg.max_retries,
+            salvage: cfg.salvage,
         }
     }
 
@@ -412,7 +415,20 @@ impl SinkStack {
             reject(record.clone(), e, &mut dead_letters);
             return SinkOutcome::ok(dead_letters);
         }
-        // Resending repeats the records already sent: duplicates, never loss.
+        if self.salvage == Salvage::Bisect && batch.len() > 1 {
+            self.salvage_bisect(&batch, dead_letters).await
+        } else {
+            self.salvage_per_record(&batch, dead_letters).await
+        }
+    }
+
+    /// Resend a refused block one record at a time. This repeats the records
+    /// already sent: duplicates, never loss.
+    async fn salvage_per_record(
+        &self,
+        batch: &SinkBatch,
+        mut dead_letters: Vec<DeadLetter>,
+    ) -> SinkOutcome {
         for record in batch.0.iter().cloned() {
             match self.deliver(SinkBatch::new(vec![record.clone()])).await {
                 SendResult::Ok => {}
@@ -421,6 +437,42 @@ impl SinkStack {
                     reason: DeadLetterReason::Rejected,
                 }),
                 SendResult::Reject(e) => reject(record, &e, &mut dead_letters),
+                failed => {
+                    return SinkOutcome {
+                        result: failed,
+                        dead_letters,
+                    };
+                }
+            }
+        }
+        SinkOutcome::ok(dead_letters)
+    }
+
+    /// Resend a refused block as halves, and a refused half as its own halves,
+    /// until each refused record stands alone. One refused record in a block of
+    /// 8 costs 6 sends after the block's own where one at a time costs 8, and a
+    /// block of mostly refused records costs more than one at a time. Like the
+    /// per-record resend, it repeats records already sent.
+    async fn salvage_bisect(
+        &self,
+        batch: &SinkBatch,
+        mut dead_letters: Vec<DeadLetter>,
+    ) -> SinkOutcome {
+        let (left, right) = batch.0.split_at(batch.len() / 2);
+        let mut parts: Vec<&[Record]> = vec![right, left];
+        while let Some(part) = parts.pop() {
+            match self.deliver(SinkBatch::new(part.to_vec())).await {
+                SendResult::Ok => {}
+                SendResult::FilteredDlq | SendResult::Reject(_) if part.len() > 1 => {
+                    let (left, right) = part.split_at(part.len() / 2);
+                    parts.push(right);
+                    parts.push(left);
+                }
+                SendResult::FilteredDlq => dead_letters.push(DeadLetter {
+                    record: part[0].clone(),
+                    reason: DeadLetterReason::Rejected,
+                }),
+                SendResult::Reject(e) => reject(part[0].clone(), &e, &mut dead_letters),
                 failed => {
                     return SinkOutcome {
                         result: failed,
