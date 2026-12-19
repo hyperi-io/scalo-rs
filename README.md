@@ -1,5 +1,9 @@
 # scalo
 
+Pre-integrated config, telemetry, CNSA 2.0 post-quantum TLS and deployment artefacts for at-scale services. It handles the enterprise requirements around your app and still runs locally.
+
+scalo pre-integrates what an enterprise app or service at scale needs into a single crate: auto-configuration, best-practice logging, telemetry, CNSA 2.0 post-quantum TLS as standard and generated deployment artefacts, all integrated and opinionated. Focus on what your app needs to do, then attach scalo for the enterprise requirements you'll be asked to meet. It still falls back to local for simple use cases and testing.
+
 <!-- BADGES:START -->
 [![Build Status](https://github.com/hyperi-io/scalo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hyperi-io/scalo-rs/actions)
 [![Crates.io](https://img.shields.io/crates/v/scalo?logo=rust)](https://crates.io/crates/scalo)
@@ -7,129 +11,78 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](https://www.apache.org/licenses/LICENSE-2.0)
 <!-- BADGES:END -->
 
-scalo is one Rust crate that takes a data service from config file to container image. It generates the Dockerfile and the deployment contract a Helm chart renders from. Services get layered config, redacted logs, Prometheus and OpenTelemetry metrics, health probes, secrets, a memory guard and Kafka, gRPC and HTTP transports.
-
-It all comes wired together, secrets included. In a DFE deployment every Rust service is built on it, so they all read config, log, report and shed load the same way.
-
 ![scalo for Rust showing structured logs, layered config, built-in metrics, deployment artefacts from code and redacted secrets](https://hyperi.io/wp-content/uploads/capture/scalo-rs.b55a712a.gif)
 
-More at <https://hyperi.io/open-source/scalo-rs/>.
+## What scalo does
 
-## What it gives you
+Config and logging are on by default, and each feature you add [wires itself in](docs/auto-wiring.md).
 
-- A seven-layer config cascade, from CLI args and env vars down to YAML files and defaults, read the same way in a laptop shell and a Kubernetes pod.
-- Structured logs, JSON in a container and readable text at a terminal, with passwords, tokens, keys, gitleaks-detected secrets and named personal-data fields written as a redaction token such as `[CREDENTIAL_FIELD_REDACTED]`.
-- Prometheus and OpenTelemetry metrics, with `/livez` and `/readyz` on the same listener as `/metrics`.
-- A cgroup-aware memory guard, so a service stops taking work before the kernel OOM-kills it.
-- Kafka, gRPC, HTTP, file, pipe and in-memory transports behind one sender and receiver interface.
-- A tiered sink that spills to a disk spool when the downstream is slow or gone, and a dead letter queue to a file, Kafka or HTTP.
-- Secrets from files, OpenBao or Vault, and AWS Secrets Manager, cached with a TTL and re-read when you call `refresh_all`.
-- A deployment contract: fill in one struct and scalo writes the Dockerfile and the JSON the scalo-service Helm chart renders from.
+- Reads [config](docs/core-pillars/config.md) in seven layers, and [secrets](docs/api/secrets.md) from files, OpenBao, Vault or AWS.
+- Writes [logs](docs/core-pillars/logging.md) that mask the secrets it recognises, and serves Prometheus and OTLP [metrics](docs/core-pillars/metrics.md).
+- Gives a service [`run`, `config-check` and `generate-artefacts` commands](docs/runtime/service-runtime.md), their flags layered over the config cascade.
+- Applies CNSA 2.0 post-quantum [TLS](docs/tls-profiles.md) as standard to every client and server it builds.
+- Generates the Dockerfile, Helm chart input and [KEDA](docs/deployment/keda.md) scaling from a [deployment contract](docs/deployment/contract.md) you declare.
+- For transport use -- applies [backpressure](docs/backpressure.md) as memory fills, and a [tiered sink](docs/pipeline/tiered-sink.md) spills to disk when downstream stalls.
+- Moves records over Kafka, gRPC, HTTP, file, pipe or memory through [one interface](docs/transport/backends.md).
+- Use only what you need with [Cargo features](docs/feature-flags.md).
 
-## Quick Start
+## Quick start
 
 ```sh
-cargo add scalo anyhow tracing
+cargo add scalo tracing
 ```
 
-Default features are `config` and `logger`. Add the rest explicitly -- pick the
-slice you need and pay for what you use.
-
 ```rust
-use scalo::{config, logger, env};
+use scalo::{config, env, logger};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let environment = env::Environment::detect();
-    logger::setup_default()?;
     config::setup(config::ConfigOptions {
         env_prefix: "MYAPP".into(),
         ..Default::default()
     })?;
+    logger::setup_default()?;
 
-    tracing::info!("Running in {environment:?}");
+    let db_host = config::get().get_string("database.host").unwrap_or_default();
+    tracing::info!(?environment, %db_host, "started");
+    logger::flush();
     Ok(())
 }
 ```
 
-Every feature flag, what each pulls in and which combinations matter are in
-[docs/feature-flags.md](docs/feature-flags.md). The ones most people reach for:
-`metrics` (Prometheus, OTLP and the health probes), `transport-kafka`, `worker`
-(adaptive pool plus SIMD batching), `memory` (the cgroup-aware guard),
-`secrets-vault`.
+`MYAPP_DATABASE__HOST=db.local cargo run` logs `started` with `db_host=db.local`. A `database.host` in `settings.yaml` is the fallback, and the env var overrides it. By default it logs JSON when piped or in a container, and readable text at a terminal.
 
-**A release build links librdkafka and OpenSSL statically**, from a static-only
-prefix hyperi-ci builds once per library release, so the image needs no C
-runtime packages beyond libgit2 for `directory-config-git`. A local dev build
-links the system `librdkafka-dev` instead. The prefix, the build variables and
-a worked Dockerfile are in
-[docs/deployment/native-deps.md](docs/deployment/native-deps.md). The `deployment`
-feature derives the image's packages from the contract, so a generated
-Dockerfile has the right names.
+```json
+{"timestamp":"2026-12-18T19:46:39.629228684Z","level":"INFO","fields":{"message":"started","environment":"BareMetal","db_host":"db.local"},"target":"quickstart"}
+```
 
-## What it is for
-
-The at-scale data plane -- the Rust hot path where every microsecond and byte counts.
-Built as the foundation for PB/hr data services.
-
-[scalo-py](https://github.com/hyperi-io/scalo-py) is the control plane half:
-orchestration, APIs and integration glue in Python. Same conventions, DIFFERENT
-API, separate repo. Never assume parity.
-
-Opinionated about correctness -- backpressure, the memory guard and the health
-probes are built in and come on with their features. Unopinionated about your domain -- no web framework, no
-ORM, no enforced transport.
-
-This module exists because of this --
-<https://www.youtube.com/watch?v=xE9W9Ghe4Jk> -- but for the backend. And of
-course, no microservices.
+Every feature is listed in [docs/feature-flags.md](docs/feature-flags.md). A build with `transport-kafka` links librdkafka, and the native libraries a container needs are covered in [docs/deployment/native-deps.md](docs/deployment/native-deps.md).
 
 ## Wired together
 
-Which is the bit you would have to build:
+That's the bit you'd otherwise build yourself. Config, logging and the metrics recorder are global, so nothing gets passed around. With the `cli-service` feature, a `ServiceApp` gets `run`, `version` and `config-check` subcommands, and you parse no arguments. The deployment contract you declare beside the config writes your Dockerfile and drives the scalo-service chart that renders your Kubernetes objects.
 
-- config, logging and metrics are global singletons, so there is no init dance
-- the cascade feeds the CLI, so `run`, `version` and `config-check` work without
-  you parsing an argument
-- metrics and health feed the Kubernetes probes
-- the deployment contract, built from the config the app declares, writes
-  your Dockerfile and drives the scalo-service chart that renders your Kubernetes objects
+scalo is the data plane, the Rust hot path where every microsecond and byte counts. [scalo-py](https://github.com/hyperi-io/scalo-py) is the control plane half in Python, with the same conventions and a different API.
 
-## Documentation
+Opinionated about correctness -- backpressure, the memory brake and the health probes are built in, and `cli-service` wires them together. Unopinionated about your domain -- no web framework, no ORM, no enforced transport.
 
-[docs/README.md](docs/README.md) is the index. The ones you want first:
+This module exists because of this -- <https://www.youtube.com/watch?v=xE9W9Ghe4Jk> -- but for the backend. And of course, no microservices.
 
-| Topic | Doc |
-| --- | --- |
-| Config cascade and hot reload | [core-pillars/config.md](docs/core-pillars/config.md) |
-| Logging and masking | [core-pillars/logging.md](docs/core-pillars/logging.md) |
-| Metrics | [core-pillars/metrics.md](docs/core-pillars/metrics.md) |
-| Health probes, and which router serves what | [core-pillars/health.md](docs/core-pillars/health.md) |
-| Graceful shutdown | [core-pillars/shutdown.md](docs/core-pillars/shutdown.md) |
-| Self-regulation and vertical scaling | [self-regulation.md](docs/self-regulation.md) |
-| Backpressure | [backpressure.md](docs/backpressure.md) |
-| The cgroup-aware memory guard | [runtime/memory.md](docs/runtime/memory.md) |
-| Transports | [transport/backends.md](docs/transport/backends.md) |
-| Spool, DLQ, tiered sink, worker pool | [pipeline/](docs/pipeline/) |
-| Secrets backends | [api/secrets.md](docs/api/secrets.md) |
-| Deployment contract | [deployment/contract.md](docs/deployment/contract.md) |
-| Feature flags | [feature-flags.md](docs/feature-flags.md) |
-| Layering and the crate graph | [architecture.md](docs/architecture.md) |
-| Rust memory tier list | [dts-rust-memory-tier-list.md](docs/dts-rust-memory-tier-list.md) |
+## Docs
 
-Read [health.md](docs/core-pillars/health.md) before you point a probe at a port:
-two routers can serve the health paths and they do NOT serve the same set.
+The index is [docs/README.md](docs/README.md). The groups most people want first:
 
-## Related
-
-- **[scalo-py](https://github.com/hyperi-io/scalo-py)** -- sister library for
-  Python control-plane services. Same opinions, same patterns, Python idiom.
+- Config, logging, metrics, health and shutdown are in [docs/core-pillars/](docs/core-pillars/).
+- [Self-regulation](docs/self-regulation.md), [backpressure](docs/backpressure.md) and the [memory guard](docs/runtime/memory.md) cover load.
+- Transports, the spool, dead letters and the worker pool are in [docs/transport/](docs/transport/) and [docs/pipeline/](docs/pipeline/).
+- More on the build in the [deployment contract](docs/deployment/contract.md) and [feature flags](docs/feature-flags.md) pages.
+- The [architecture](docs/architecture.md) page shows how the modules layer.
+- The [Rust memory tier list](docs/dts-rust-memory-tier-list.md) sets how the hot path is written.
 
 ## Help and contributing
 
 How to work in this repo, the commands that prove a change and what tends to bite are in [CONTRIBUTING.md](CONTRIBUTING.md). A question that is not a bug goes in a new issue.
 
-Open bugs: [this repo](https://github.com/hyperi-io/scalo-rs/issues?q=is%3Aopen+is%3Aissue+type%3ABug+-label%3Abacklog+-label%3Anext-minor) | [whole DFE suite](https://github.com/search?type=issues&q=is%3Aopen+is%3Aissue+type%3ABug+-label%3Abacklog+-label%3Anext-minor+repo%3Ahyperi-io%2Fdfe-infra+repo%3Ahyperi-io%2Fdfe-docker+repo%3Ahyperi-io%2Fdfe-deploy+repo%3Ahyperi-io%2Fdfe-engine+repo%3Ahyperi-io%2Fdfe-loader+repo%3Ahyperi-io%2Fdfe-receiver+repo%3Ahyperi-io%2Fdfe-fetcher+repo%3Ahyperi-io%2Fdfe-archiver+repo%3Ahyperi-io%2Fdfe-transform-vrl+repo%3Ahyperi-io%2Fdfe-transform-vector+repo%3Ahyperi-io%2Fdfe-transform-elastic+repo%3Ahyperi-io%2Fdfe-ui+repo%3Ahyperi-io%2Fdfe-hyperdx+repo%3Ahyperi-io%2Fscalo-rs+repo%3Ahyperi-io%2Fscalo-py+repo%3Ahyperi-io%2Flogreducer+repo%3Ahyperi-io%2Fdfe-schemas+repo%3Ahyperi-io%2Fvector-vrl+repo%3Ahyperi-io%2Fculvert+repo%3Ahyperi-io%2Fdfe-clickhouse-rs+repo%3Ahyperi-io%2Ffactbook-rs)
+Open bugs are listed for [this repo](https://github.com/hyperi-io/scalo-rs/issues?q=is%3Aopen+is%3Aissue+type%3ABug+-label%3Abacklog+-label%3Anext-minor) and for [every repo in the suite built on scalo](https://github.com/search?type=issues&q=is%3Aopen+is%3Aissue+type%3ABug+-label%3Abacklog+-label%3Anext-minor+repo%3Ahyperi-io%2Fdfe-infra+repo%3Ahyperi-io%2Fdfe-docker+repo%3Ahyperi-io%2Fdfe-deploy+repo%3Ahyperi-io%2Fdfe-engine+repo%3Ahyperi-io%2Fdfe-loader+repo%3Ahyperi-io%2Fdfe-receiver+repo%3Ahyperi-io%2Fdfe-fetcher+repo%3Ahyperi-io%2Fdfe-archiver+repo%3Ahyperi-io%2Fdfe-transform-vrl+repo%3Ahyperi-io%2Fdfe-transform-vector+repo%3Ahyperi-io%2Fdfe-transform-elastic+repo%3Ahyperi-io%2Fdfe-ui+repo%3Ahyperi-io%2Fdfe-hyperdx+repo%3Ahyperi-io%2Fscalo-rs+repo%3Ahyperi-io%2Fscalo-py+repo%3Ahyperi-io%2Flogreducer+repo%3Ahyperi-io%2Fdfe-schemas+repo%3Ahyperi-io%2Fvector-vrl+repo%3Ahyperi-io%2Fculvert+repo%3Ahyperi-io%2Fdfe-clickhouse-rs+repo%3Ahyperi-io%2Ffactbook-rs).
 
-## License
-
-[Apache-2.0](LICENSE). Third-party attributions are recorded in [NOTICE](NOTICE).
+Licensed under [Apache-2.0](LICENSE). Third-party attributions are in [NOTICE](NOTICE).

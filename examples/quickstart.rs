@@ -10,38 +10,23 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run --example quickstart
+//! MYAPP_DATABASE__HOST=db.local cargo run --example quickstart
 //! ```
 
-use scalo::config::{Config, ConfigOptions};
-use scalo::env::Environment;
-use scalo::logger;
+use scalo::{config, env, logger};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Detect environment
-    let env = Environment::detect();
-    println!("Running in: {env}");
-
-    // Load configuration (uses APP_ prefix by default)
-    let config = Config::new(ConfigOptions {
-        env_prefix: "APP".to_string(),
+    let environment = env::Environment::detect();
+    config::setup(config::ConfigOptions {
+        env_prefix: "MYAPP".into(),
         ..Default::default()
     })?;
-
-    // Initialise logging (auto-detects format based on environment)
     logger::setup_default()?;
 
-    // Log with structured fields
-    tracing::info!(
-        environment = %env,
-        "Application started"
-    );
-
-    // Access configuration
-    let debug_mode = config.get_bool("debug").unwrap_or(false);
-    tracing::debug!(debug_mode, "Configuration loaded");
-
-    tracing::info!("Quickstart complete");
+    let db_host = config::get()
+        .get_string("database.host")
+        .unwrap_or_default();
+    tracing::info!(?environment, %db_host, "started");
     logger::flush();
     Ok(())
 }
