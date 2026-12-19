@@ -78,6 +78,7 @@ Runtime:
 - [runtime/README.md](runtime/README.md): section landing.
 - [runtime/service-runtime.md](runtime/service-runtime.md): `ServiceRuntime`, `ServiceApp` trait, `run_app`.
 - [runtime/runtime-context.md](runtime/runtime-context.md): Kubernetes, Docker, container and bare-metal detection, pod metadata.
+- [runtime/app-env.md](runtime/app-env.md): `get_app_env()`, `is_production()`, the production refusals.
 - [runtime/memory.md](runtime/memory.md): `MemoryGuard`, cgroup-aware backpressure.
 - [runtime/allocator.md](runtime/allocator.md): the allocator is the binary's pick, `set_heap_source`, the jemalloc crates.
 
