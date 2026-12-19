@@ -121,6 +121,8 @@ dlq:
     tls: {}                      # client TLS for an https endpoint, see ../api/tls.md
 ```
 
+An app layers flat env names over this section with `self.dlq.apply_flat_env("MY_APP_DLQ")` in its `ApplyFlatEnv` impl. Each name is the field path in capitals with underscores, so `MY_APP_DLQ_FILE_PATH` sets `file.path` and `MY_APP_DLQ_KAFKA_ROUTING` sets `kafka.routing`. An enum takes its snake-case name, and an unset or empty variable leaves the loaded value. `compress_rotated`, `file_mode`, `dir_mode` and `http.tls` stay in the cascade.
+
 ---
 
 ## API surface

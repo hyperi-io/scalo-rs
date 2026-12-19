@@ -35,6 +35,12 @@ use serde::{Deserialize, Serialize};
 // Re-export RotationPeriod from the shared io module so existing consumers
 // of `dlq::RotationPeriod` continue to work without changes.
 use crate::compression::{Codec, Compression};
+#[cfg(feature = "config")]
+use crate::config::flat_env::{ApplyFlatEnv, EnvVarDoc, parse_flag};
+#[cfg(feature = "config")]
+use crate::config::flat_vars::{
+    FlatVar, apply_flat_vars, flat_var_docs, parse_named, put, put_some,
+};
 pub use crate::io::RotationPeriod;
 use crate::io::{DEFAULT_SPOOL_ROOT, FileWriteOptions, FileWriterConfig};
 
@@ -122,6 +128,131 @@ impl Default for DlqConfig {
             #[cfg(feature = "dlq-http")]
             http: super::http::HttpDlqConfig::default(),
         }
+    }
+}
+
+/// The flat env vars of [`DlqConfig`], each named after its field path with
+/// the dots as underscores. The file's `compress_rotated`, `file_mode` and
+/// `dir_mode` and the HTTP backend's `tls` are not here: set them in the
+/// cascade.
+#[cfg(feature = "config")]
+const FLAT_ENV: &[FlatVar<DlqConfig>] = &[
+    FlatVar::new("ENABLED", &[], "enabled", "bool", |c, v| {
+        put(&mut c.enabled, parse_flag(v))
+    }),
+    FlatVar::new("MODE", &[], "mode", "string", |c, v| {
+        put(&mut c.mode, parse_named(v))
+    }),
+    FlatVar::new("QUEUE_CAPACITY", &[], "queue_capacity", "usize", |c, v| {
+        put(&mut c.queue_capacity, v.parse().ok())
+    }),
+    FlatVar::new("BATCH_SIZE", &[], "batch_size", "usize", |c, v| {
+        put(&mut c.batch_size, v.parse().ok())
+    }),
+    FlatVar::new(
+        "FLUSH_INTERVAL_MS",
+        &[],
+        "flush_interval_ms",
+        "u64",
+        |c, v| put(&mut c.flush_interval_ms, v.parse().ok()),
+    ),
+    FlatVar::new(
+        "MAX_PAYLOAD_BYTES",
+        &[],
+        "max_payload_bytes",
+        "usize",
+        |c, v| put_some(&mut c.max_payload_bytes, v.parse().ok()),
+    ),
+    FlatVar::new("FILE_ENABLED", &[], "file.enabled", "bool", |c, v| {
+        put(&mut c.file.enabled, parse_flag(v))
+    }),
+    FlatVar::new("FILE_PATH", &[], "file.path", "path", |c, v| {
+        put(&mut c.file.path, Some(PathBuf::from(v)))
+    }),
+    FlatVar::new("FILE_ROTATION", &[], "file.rotation", "string", |c, v| {
+        put(&mut c.file.rotation, parse_named(v))
+    }),
+    FlatVar::new(
+        "FILE_MAX_AGE_DAYS",
+        &[],
+        "file.max_age_days",
+        "u32",
+        |c, v| put_some(&mut c.file.max_age_days, v.parse().ok()),
+    ),
+    FlatVar::new("FILE_MAX_BYTES", &[], "file.max_bytes", "u64", |c, v| {
+        put_some(&mut c.file.write.max_bytes, v.parse().ok())
+    }),
+    FlatVar::new("FILE_MAX_FILES", &[], "file.max_files", "u32", |c, v| {
+        put_some(&mut c.file.write.max_files, v.parse().ok())
+    }),
+    FlatVar::new("FILE_NAMING", &[], "file.naming", "string", |c, v| {
+        put(&mut c.file.write.naming, parse_named(v))
+    }),
+    FlatVar::new("FILE_DURABLE", &[], "file.durable", "bool", |c, v| {
+        put(&mut c.file.write.durable, parse_flag(v))
+    }),
+    #[cfg(feature = "dlq-kafka")]
+    FlatVar::new("KAFKA_ENABLED", &[], "kafka.enabled", "bool", |c, v| {
+        put(&mut c.kafka.enabled, parse_flag(v))
+    }),
+    #[cfg(feature = "dlq-kafka")]
+    FlatVar::new("KAFKA_ROUTING", &[], "kafka.routing", "string", |c, v| {
+        put(&mut c.kafka.routing, parse_named(v))
+    }),
+    #[cfg(feature = "dlq-kafka")]
+    FlatVar::new(
+        "KAFKA_TOPIC_SUFFIX",
+        &[],
+        "kafka.topic_suffix",
+        "string",
+        |c, v| put(&mut c.kafka.topic_suffix, Some(v.to_string())),
+    ),
+    #[cfg(feature = "dlq-kafka")]
+    FlatVar::new(
+        "KAFKA_COMMON_TOPIC",
+        &[],
+        "kafka.common_topic",
+        "string",
+        |c, v| put_some(&mut c.kafka.common_topic, Some(v.to_string())),
+    ),
+    #[cfg(feature = "dlq-kafka")]
+    FlatVar::new(
+        "KAFKA_SEND_TIMEOUT_MS",
+        &[],
+        "kafka.send_timeout_ms",
+        "u64",
+        |c, v| put(&mut c.kafka.send_timeout_ms, v.parse().ok()),
+    ),
+    #[cfg(feature = "dlq-http")]
+    FlatVar::new("HTTP_ENABLED", &[], "http.enabled", "bool", |c, v| {
+        put(&mut c.http.enabled, parse_flag(v))
+    }),
+    #[cfg(feature = "dlq-http")]
+    FlatVar::new("HTTP_ENDPOINT", &[], "http.endpoint", "string", |c, v| {
+        put(&mut c.http.endpoint, Some(v.to_string()))
+    }),
+    #[cfg(feature = "dlq-http")]
+    FlatVar::new(
+        "HTTP_TIMEOUT_SECS",
+        &[],
+        "http.timeout_secs",
+        "u64",
+        |c, v| put(&mut c.http.timeout_secs, v.parse().ok()),
+    ),
+];
+
+/// Layer flat env vars over a loaded config: an app calls
+/// `self.dlq.apply_flat_env("APP_DLQ")` from its `ApplyFlatEnv` impl. A var
+/// that is unset or empty leaves its field alone. An enum takes its snake-case
+/// name, such as `fan_out`.
+#[cfg(feature = "config")]
+impl ApplyFlatEnv for DlqConfig {
+    fn apply_flat_env(&mut self, prefix: &str) {
+        apply_flat_vars(self, prefix, None, FLAT_ENV);
+    }
+
+    fn env_var_docs(prefix: &str) -> Vec<EnvVarDoc> {
+        flat_var_docs(prefix, FLAT_ENV)
     }
 }
 
@@ -419,5 +550,138 @@ mod tests {
         let json = r#""fan_out""#;
         let mode: DlqMode = serde_json::from_str(json).expect("deserialise");
         assert_eq!(mode, DlqMode::FanOut);
+    }
+
+    /// Each flat env var sets its field, in the order `env_var_docs` lists them.
+    #[cfg(feature = "config")]
+    #[test]
+    fn dlq_flat_env_sets_each_documented_field() {
+        type Check = fn(&DlqConfig) -> bool;
+        // (suffix, value, whether the field now holds it)
+        let cases: &[(&str, &str, Check)] = &[
+            ("ENABLED", "false", |c| !c.enabled),
+            ("MODE", "fan_out", |c| c.mode == DlqMode::FanOut),
+            ("QUEUE_CAPACITY", "7", |c| c.queue_capacity == 7),
+            ("BATCH_SIZE", "8", |c| c.batch_size == 8),
+            ("FLUSH_INTERVAL_MS", "9", |c| c.flush_interval_ms == 9),
+            ("MAX_PAYLOAD_BYTES", "1024", |c| {
+                c.max_payload_bytes == Some(1024)
+            }),
+            ("FILE_ENABLED", "no", |c| !c.file.enabled),
+            ("FILE_PATH", "/var/dlq", |c| {
+                c.file.path.to_str() == Some("/var/dlq")
+            }),
+            ("FILE_ROTATION", "Daily", |c| {
+                c.file.rotation == RotationPeriod::Daily
+            }),
+            ("FILE_MAX_AGE_DAYS", "3", |c| c.file.max_age_days == Some(3)),
+            ("FILE_MAX_BYTES", "1048576", |c| {
+                c.file.write.max_bytes == Some(1_048_576)
+            }),
+            ("FILE_MAX_FILES", "4", |c| c.file.write.max_files == Some(4)),
+            ("FILE_NAMING", "numbered", |c| {
+                c.file.write.naming == crate::io::RotatedNaming::Numbered
+            }),
+            ("FILE_DURABLE", "true", |c| c.file.write.durable),
+            #[cfg(feature = "dlq-kafka")]
+            ("KAFKA_ENABLED", "0", |c| !c.kafka.enabled),
+            #[cfg(feature = "dlq-kafka")]
+            ("KAFKA_ROUTING", "common", |c| {
+                c.kafka.routing == DlqRouting::Common
+            }),
+            #[cfg(feature = "dlq-kafka")]
+            ("KAFKA_TOPIC_SUFFIX", "-dead", |c| {
+                c.kafka.topic_suffix == "-dead"
+            }),
+            #[cfg(feature = "dlq-kafka")]
+            ("KAFKA_COMMON_TOPIC", "errors.dlq", |c| {
+                c.kafka.common_topic.as_deref() == Some("errors.dlq")
+            }),
+            #[cfg(feature = "dlq-kafka")]
+            ("KAFKA_SEND_TIMEOUT_MS", "250", |c| {
+                c.kafka.send_timeout_ms == 250
+            }),
+            #[cfg(feature = "dlq-http")]
+            ("HTTP_ENABLED", "yes", |c| c.http.enabled),
+            #[cfg(feature = "dlq-http")]
+            ("HTTP_ENDPOINT", "https://dlq.example/in", |c| {
+                c.http.endpoint == "https://dlq.example/in"
+            }),
+            #[cfg(feature = "dlq-http")]
+            ("HTTP_TIMEOUT_SECS", "12", |c| c.http.timeout_secs == 12),
+        ];
+        for &(suffix, value, holds) in cases {
+            let name = format!("FLATDLQ_{suffix}");
+            temp_env::with_var(&name, Some(value), || {
+                let mut config = DlqConfig::default();
+                config.apply_flat_env("FLATDLQ");
+                assert!(holds(&config), "{name}={value}");
+            });
+        }
+
+        let documented: Vec<String> = DlqConfig::env_var_docs("FLATDLQ")
+            .into_iter()
+            .map(|doc| doc.name)
+            .collect();
+        let tested: Vec<String> = cases
+            .iter()
+            .map(|(suffix, _, _)| format!("FLATDLQ_{suffix}"))
+            .collect();
+        assert_eq!(
+            documented, tested,
+            "a var is documented or tested but not both"
+        );
+    }
+
+    /// A var that is unset, empty or doesn't parse leaves what the cascade loaded.
+    #[cfg(feature = "config")]
+    #[test]
+    fn dlq_flat_env_leaves_the_cascade_value() {
+        let loaded = DlqConfig {
+            enabled: false,
+            mode: DlqMode::FileOnly,
+            queue_capacity: 11,
+            max_payload_bytes: None,
+            file: FileDlqConfig {
+                path: "/from/cascade".into(),
+                max_age_days: Some(5),
+                ..FileDlqConfig::default()
+            },
+            ..DlqConfig::default()
+        };
+        let all: Vec<String> = DlqConfig::env_var_docs("FLATDLQ")
+            .into_iter()
+            .map(|doc| doc.name)
+            .collect();
+        let parsed: Vec<String> = [
+            "FLATDLQ_ENABLED",
+            "FLATDLQ_MODE",
+            "FLATDLQ_QUEUE_CAPACITY",
+            "FLATDLQ_MAX_PAYLOAD_BYTES",
+            "FLATDLQ_FILE_ROTATION",
+            "FLATDLQ_FILE_MAX_AGE_DAYS",
+            "FLATDLQ_FILE_NAMING",
+        ]
+        .map(String::from)
+        .to_vec();
+        // (case, the vars it sets, their value)
+        let cases = [
+            ("unset", &all, None),
+            ("empty", &all, Some("")),
+            ("unparseable", &parsed, Some("not-a-value")),
+        ];
+        for (case, names, value) in cases {
+            let vars: Vec<(&String, Option<&str>)> =
+                names.iter().map(|name| (name, value)).collect();
+            temp_env::with_vars(vars, || {
+                let mut config = loaded.clone();
+                config.apply_flat_env("FLATDLQ");
+                assert_eq!(
+                    serde_json::to_value(&config).unwrap(),
+                    serde_json::to_value(&loaded).unwrap(),
+                    "{case}"
+                );
+            });
+        }
     }
 }

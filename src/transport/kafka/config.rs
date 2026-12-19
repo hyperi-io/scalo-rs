@@ -49,6 +49,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::tls_settings::TLS_LIST_KEYS;
 use crate::compression::{Accepts, Codec, Compression};
+#[cfg(feature = "config")]
+use crate::config::flat_env::{ApplyFlatEnv, EnvVarDoc};
+#[cfg(feature = "config")]
+use crate::config::flat_vars::{
+    FlatVar, apply_flat_vars, flat_env_lookup, flat_var_docs, put, put_some,
+};
 use std::fmt;
 use std::str::FromStr;
 
@@ -2153,13 +2159,16 @@ impl KafkaConfig {
     // Environment Loading
     // ========================================================================
 
-    /// Load configuration from environment variables with prefix.
+    /// A default config with the flat env names applied.
     ///
-    /// Reads environment variables with the given prefix:
+    /// It is [`Default`] followed by [`apply_flat_env`](ApplyFlatEnv::apply_flat_env),
+    /// which reads these environment variables with the given prefix:
     /// - `{PREFIX}_PROFILE` -> profile (production, devtest)
     /// - `{PREFIX}_BOOTSTRAP_SERVERS` -> brokers (legacy: `{PREFIX}_BROKERS`)
     /// - `{PREFIX}_GROUP_ID` -> group
+    /// - `{PREFIX}_CLIENT_ID` -> client_id
     /// - `{PREFIX}_CLIENT_RACK` -> client_rack (legacy: `{PREFIX}_AVAILABILITY_ZONE`)
+    /// - `{PREFIX}_GROUP_INSTANCE_ID` -> group_instance_id
     /// - `{PREFIX}_CONSUMER_PROTOCOL` -> consumer_protocol (classic, consumer)
     /// - `{PREFIX}_CONSUMER_PROTOCOL_PROBE_MS` -> consumer_protocol_probe_ms (no effect)
     /// - `{PREFIX}_PROVIDER` -> provider (derives security_protocol + sasl_mechanism)
@@ -2167,118 +2176,18 @@ impl KafkaConfig {
     /// - `{PREFIX}_SASL_MECHANISM` -> sasl_mechanism
     /// - `{PREFIX}_SASL_USERNAME` -> sasl_username (legacy: `{PREFIX}_SASL_USER`)
     /// - `{PREFIX}_SASL_PASSWORD` -> sasl_password
+    /// - `{PREFIX}_SSL_CA_LOCATION` -> tls.ca_paths, trusted alone
     /// - `{PREFIX}_SSL_SKIP_VERIFY` -> removed: warned of and ignored
     /// - `{PREFIX}_TOPICS` -> topics (comma-separated)
     ///
-    /// Also supports standard `KAFKA_*` environment variables as fallback
-    /// when using a custom prefix.
+    /// A variable that is unset or empty leaves its field alone. Also supports
+    /// standard `KAFKA_*` environment variables as fallback when using a custom
+    /// prefix.
     #[cfg(feature = "config")]
     #[must_use]
     pub fn from_env(prefix: &str) -> Self {
-        use crate::config::env_compat::EnvVar;
-
         let mut config = Self::default();
-
-        // Prefixed lookup with legacy aliases, plus KAFKA_* as a final fallback.
-        let prefixed = |name: &str, legacy: &[&str]| {
-            let mut var = EnvVar::new(&format!("{prefix}_{name}"));
-            for l in legacy {
-                var = var.with_legacy(&format!("{prefix}_{l}"));
-            }
-            var = var.with_legacy(&format!("KAFKA_{name}"));
-            var
-        };
-
-        if let Some(val) = prefixed("PROFILE", &[]).get()
-            && let Ok(profile) = val.parse()
-        {
-            config.profile = profile;
-        }
-
-        if let Some(brokers) = prefixed("BOOTSTRAP_SERVERS", &["BROKERS"]).get_list() {
-            config.brokers = brokers;
-        }
-
-        if let Some(val) = prefixed("GROUP_ID", &["GROUP", "CONSUMER_GROUP"]).get() {
-            config.group = val;
-        }
-
-        if let Some(val) = prefixed("CLIENT_ID", &[]).get() {
-            config.client_id = val;
-        }
-
-        // Fetch-from-follower (KIP-392). Wired from the platform's zone label;
-        // an empty value is treated as unset so an unpopulated downward-API
-        // variable does not pin every fetch to a rack named "".
-        if let Some(val) = prefixed("CLIENT_RACK", &["AVAILABILITY_ZONE"]).get()
-            && !val.is_empty()
-        {
-            config.client_rack = Some(val);
-        }
-
-        // Static group membership id (KIP-345). Opt-in. Canonically wired from
-        // the pod name (e.g. `<PREFIX>_GROUP_INSTANCE_ID` set to the downward
-        // API pod name). An empty value is treated as unset.
-        if let Some(val) = prefixed("GROUP_INSTANCE_ID", &[]).get()
-            && !val.is_empty()
-        {
-            config.group_instance_id = Some(val);
-        }
-
-        // KIP-848 opt-in, and the probe window configs may still set.
-        if let Some(val) = prefixed("CONSUMER_PROTOCOL", &[]).get()
-            && let Ok(protocol) = val.parse()
-        {
-            config.consumer_protocol = protocol;
-        }
-        if let Some(val) = prefixed("CONSUMER_PROTOCOL_PROBE_MS", &[]).get()
-            && let Ok(ms) = val.parse()
-        {
-            config.consumer_protocol_probe_ms = ms;
-        }
-
-        // PROVIDER derives security_protocol + sasl_mechanism at construction (see
-        // apply_provider). Read it here so KAFKA_PROVIDER wires the abstraction into
-        // the env-configured data-plane services.
-        if let Some(val) = prefixed("PROVIDER", &[]).get() {
-            config.provider = Some(val);
-        }
-        if let Some(val) = prefixed("SECURITY_PROTOCOL", &[]).get() {
-            config.security_protocol = val;
-        }
-
-        if let Some(val) = prefixed("SASL_MECHANISM", &[]).get() {
-            config.sasl_mechanism = Some(val);
-        }
-
-        if let Some(val) = prefixed("SASL_USERNAME", &["SASL_USER"]).get() {
-            config.sasl_username = Some(val);
-        }
-
-        if let Some(val) = prefixed("SASL_PASSWORD", &[]).get() {
-            config.sasl_password = Some(crate::SensitiveString::from(val));
-        }
-
-        // One CA file, trusted alone, as librdkafka's ssl.ca.location does.
-        if let Some(val) = prefixed("SSL_CA_LOCATION", &["CA_CERT", "SSL_CA"]).get() {
-            config.tls.trust = crate::tls_config::TrustChoice::Bundle;
-            config.tls.ca_paths = vec![val.into()];
-        }
-
-        if prefixed("SSL_SKIP_VERIFY", &["SSL_INSECURE", "INSECURE"])
-            .get()
-            .is_some()
-        {
-            tracing::warn!(
-                "{prefix}_SSL_SKIP_VERIFY is removed and ignored, so certificates are verified: \
-                 trust the broker's CA with {prefix}_SSL_CA_LOCATION or tls.ca_paths"
-            );
-        }
-
-        if let Some(topics) = prefixed("TOPICS", &["TOPIC"]).get_list() {
-            config.topics = topics;
-        }
-
+        config.apply_flat_env(prefix);
         config
     }
 
@@ -2303,6 +2212,125 @@ impl KafkaConfig {
     #[must_use]
     pub fn from_env_standard() -> Self {
         Self::from_env("KAFKA")
+    }
+}
+
+/// The flat env vars of [`KafkaConfig`], in the order they are applied.
+#[cfg(feature = "config")]
+const FLAT_ENV: &[FlatVar<KafkaConfig>] = &[
+    FlatVar::new("PROFILE", &[], "profile", "string", |c, v| {
+        put(&mut c.profile, v.parse().ok())
+    }),
+    FlatVar::new(
+        "BOOTSTRAP_SERVERS",
+        &["BROKERS"],
+        "brokers",
+        "list",
+        |c, v| put(&mut c.brokers, Some(comma_list(v))),
+    ),
+    FlatVar::new(
+        "GROUP_ID",
+        &["GROUP", "CONSUMER_GROUP"],
+        "group",
+        "string",
+        |c, v| put(&mut c.group, Some(v.to_string())),
+    ),
+    FlatVar::new("CLIENT_ID", &[], "client_id", "string", |c, v| {
+        put(&mut c.client_id, Some(v.to_string()))
+    }),
+    FlatVar::new(
+        "CLIENT_RACK",
+        &["AVAILABILITY_ZONE"],
+        "client_rack",
+        "string",
+        |c, v| put_some(&mut c.client_rack, Some(v.to_string())),
+    ),
+    FlatVar::new(
+        "GROUP_INSTANCE_ID",
+        &[],
+        "group_instance_id",
+        "string",
+        |c, v| put_some(&mut c.group_instance_id, Some(v.to_string())),
+    ),
+    FlatVar::new(
+        "CONSUMER_PROTOCOL",
+        &[],
+        "consumer_protocol",
+        "string",
+        |c, v| put(&mut c.consumer_protocol, v.parse().ok()),
+    ),
+    FlatVar::new(
+        "CONSUMER_PROTOCOL_PROBE_MS",
+        &[],
+        "consumer_protocol_probe_ms",
+        "u64",
+        |c, v| put(&mut c.consumer_protocol_probe_ms, v.parse().ok()),
+    ),
+    FlatVar::new("PROVIDER", &[], "provider", "string", |c, v| {
+        put_some(&mut c.provider, Some(v.to_string()))
+    }),
+    FlatVar::new(
+        "SECURITY_PROTOCOL",
+        &[],
+        "security_protocol",
+        "string",
+        |c, v| put(&mut c.security_protocol, Some(v.to_string())),
+    ),
+    FlatVar::new("SASL_MECHANISM", &[], "sasl_mechanism", "string", |c, v| {
+        put_some(&mut c.sasl_mechanism, Some(v.to_string()))
+    }),
+    FlatVar::new(
+        "SASL_USERNAME",
+        &["SASL_USER"],
+        "sasl_username",
+        "string",
+        |c, v| put_some(&mut c.sasl_username, Some(v.to_string())),
+    ),
+    FlatVar::secret("SASL_PASSWORD", &[], "sasl_password", |c, v| {
+        put_some(&mut c.sasl_password, Some(crate::SensitiveString::from(v)))
+    }),
+    // One CA file, trusted alone, as librdkafka's ssl.ca.location does.
+    FlatVar::new(
+        "SSL_CA_LOCATION",
+        &["CA_CERT", "SSL_CA"],
+        "tls.ca_paths",
+        "path",
+        |c, v| {
+            c.tls.trust = crate::tls_config::TrustChoice::Bundle;
+            c.tls.ca_paths = vec![v.into()];
+            true
+        },
+    ),
+    FlatVar::new("TOPICS", &["TOPIC"], "topics", "list", |c, v| {
+        put(&mut c.topics, Some(comma_list(v)))
+    }),
+];
+
+/// Split a comma-separated value, trimming each element.
+#[cfg(feature = "config")]
+fn comma_list(text: &str) -> Vec<String> {
+    text.split(',').map(|s| s.trim().to_string()).collect()
+}
+
+#[cfg(feature = "config")]
+impl ApplyFlatEnv for KafkaConfig {
+    /// Apply the flat env names under `prefix`. An app holding a `KafkaConfig`
+    /// calls `self.kafka.apply_flat_env("APP_KAFKA")` from its `ApplyFlatEnv`
+    /// impl. [`from_env`](KafkaConfig::from_env) lists the names.
+    fn apply_flat_env(&mut self, prefix: &str) {
+        apply_flat_vars(self, prefix, Some("KAFKA"), FLAT_ENV);
+
+        let skip_verify = ["SSL_INSECURE", "INSECURE"];
+        if flat_env_lookup(prefix, "SSL_SKIP_VERIFY", &skip_verify, Some("KAFKA")).is_some() {
+            tracing::warn!(
+                "{prefix}_SSL_SKIP_VERIFY is removed and ignored, so certificates are verified: \
+                 trust the broker's CA with {prefix}_SSL_CA_LOCATION or tls.ca_paths"
+            );
+        }
+    }
+
+    fn env_var_docs(prefix: &str) -> Vec<EnvVarDoc> {
+        flat_var_docs(prefix, FLAT_ENV)
     }
 }
 
@@ -3019,6 +3047,179 @@ mod tests {
         // rack named "".
         temp_env::with_var("KAFKA_CLIENT_RACK", Some(""), || {
             assert_eq!(KafkaConfig::from_env("KAFKA").client_rack, None);
+        });
+    }
+
+    /// Each flat env var sets its field, in the order `env_var_docs` lists them.
+    #[cfg(feature = "config")]
+    #[test]
+    fn kafka_flat_env_sets_each_documented_field() {
+        type Check = fn(&KafkaConfig) -> bool;
+        // (suffix, value, whether the field now holds it)
+        let cases: [(&str, &str, Check); 15] = [
+            ("PROFILE", "devtest", |c| c.profile == KafkaProfile::DevTest),
+            ("BOOTSTRAP_SERVERS", "a:9092, b:9092", |c| {
+                c.brokers == ["a:9092", "b:9092"]
+            }),
+            ("GROUP_ID", "g", |c| c.group == "g"),
+            ("CLIENT_ID", "id", |c| c.client_id == "id"),
+            ("CLIENT_RACK", "az1", |c| {
+                c.client_rack.as_deref() == Some("az1")
+            }),
+            ("GROUP_INSTANCE_ID", "pod-1", |c| {
+                c.group_instance_id.as_deref() == Some("pod-1")
+            }),
+            ("CONSUMER_PROTOCOL", "consumer", |c| {
+                c.consumer_protocol == ConsumerProtocol::Consumer
+            }),
+            ("CONSUMER_PROTOCOL_PROBE_MS", "1234", |c| {
+                c.consumer_protocol_probe_ms == 1234
+            }),
+            ("PROVIDER", "strimzi", |c| {
+                c.provider.as_deref() == Some("strimzi")
+            }),
+            ("SECURITY_PROTOCOL", "sasl_ssl", |c| {
+                c.security_protocol == "sasl_ssl"
+            }),
+            ("SASL_MECHANISM", "SCRAM-SHA-512", |c| {
+                c.sasl_mechanism.as_deref() == Some("SCRAM-SHA-512")
+            }),
+            ("SASL_USERNAME", "user", |c| {
+                c.sasl_username.as_deref() == Some("user")
+            }),
+            ("SASL_PASSWORD", "pw", |c| {
+                c.sasl_password.as_ref().map(crate::SensitiveString::expose) == Some("pw")
+            }),
+            ("SSL_CA_LOCATION", "/ca.pem", |c| {
+                c.tls.trust == crate::tls_config::TrustChoice::Bundle
+                    && c.tls.ca_paths == [std::path::PathBuf::from("/ca.pem")]
+            }),
+            ("TOPICS", "t1,t2", |c| c.topics == ["t1", "t2"]),
+        ];
+        for (suffix, value, holds) in cases {
+            let name = format!("FLATKAFKA_{suffix}");
+            temp_env::with_var(&name, Some(value), || {
+                let mut config = KafkaConfig::default();
+                config.apply_flat_env("FLATKAFKA");
+                assert!(holds(&config), "{name}={value}");
+            });
+        }
+
+        let documented: Vec<String> = KafkaConfig::env_var_docs("FLATKAFKA")
+            .into_iter()
+            .map(|doc| doc.name)
+            .collect();
+        let tested: Vec<String> = cases
+            .iter()
+            .map(|(suffix, _, _)| format!("FLATKAFKA_{suffix}"))
+            .collect();
+        assert_eq!(
+            documented, tested,
+            "a var is documented or tested but not both"
+        );
+    }
+
+    /// A var that is unset, empty or doesn't parse leaves what the cascade loaded.
+    #[cfg(feature = "config")]
+    #[test]
+    fn kafka_flat_env_leaves_the_cascade_value() {
+        let loaded = KafkaConfig {
+            profile: KafkaProfile::DevTest,
+            brokers: vec!["cascade:9092".to_string()],
+            group: "from-cascade".to_string(),
+            client_rack: Some("az9".to_string()),
+            sasl_password: Some("from-cascade-pw".into()),
+            ..KafkaConfig::default()
+        };
+        let all: Vec<String> = KafkaConfig::env_var_docs("FLATKAFKA")
+            .into_iter()
+            .map(|doc| doc.name)
+            .collect();
+        let parsed: Vec<String> = [
+            "FLATKAFKA_PROFILE",
+            "FLATKAFKA_CONSUMER_PROTOCOL",
+            "FLATKAFKA_CONSUMER_PROTOCOL_PROBE_MS",
+        ]
+        .map(String::from)
+        .to_vec();
+        // (case, the vars it sets, their value)
+        let cases = [
+            ("unset", &all, None),
+            ("empty", &all, Some("")),
+            ("unparseable", &parsed, Some("not-a-value")),
+        ];
+        for (case, names, value) in cases {
+            let vars: Vec<(&String, Option<&str>)> =
+                names.iter().map(|name| (name, value)).collect();
+            temp_env::with_vars(vars, || {
+                let mut config = loaded.clone();
+                config.apply_flat_env("FLATKAFKA");
+                assert_eq!(
+                    serde_json::to_value(&config).unwrap(),
+                    serde_json::to_value(&loaded).unwrap(),
+                    "{case}"
+                );
+                let password = config
+                    .sasl_password
+                    .as_ref()
+                    .map(crate::SensitiveString::expose);
+                assert_eq!(password, Some("from-cascade-pw"), "{case}");
+            });
+        }
+    }
+
+    /// A custom prefix falls back to the standard `KAFKA_` name and to older
+    /// spellings of its name, and the current spelling under the prefix wins.
+    #[cfg(feature = "config")]
+    #[test]
+    fn kafka_flat_env_falls_back_to_the_older_names() {
+        // (case, env, group)
+        let cases: [(&str, &[(&str, &str)], &str); 4] = [
+            ("standard KAFKA_ name", &[("KAFKA_GROUP_ID", "std")], "std"),
+            (
+                "older spelling",
+                &[("FLATFALL_CONSUMER_GROUP", "old")],
+                "old",
+            ),
+            (
+                "prefixed name beats the standard one",
+                &[("KAFKA_GROUP_ID", "std"), ("FLATFALL_GROUP_ID", "current")],
+                "current",
+            ),
+            (
+                "current spelling beats the older one",
+                &[("FLATFALL_GROUP", "old"), ("FLATFALL_GROUP_ID", "current")],
+                "current",
+            ),
+        ];
+        for (case, env, group) in cases {
+            let vars: Vec<(&str, Option<&str>)> = env
+                .iter()
+                .map(|&(name, value)| (name, Some(value)))
+                .collect();
+            temp_env::with_vars(vars, || {
+                let mut config = KafkaConfig::default();
+                config.apply_flat_env("FLATFALL");
+                assert_eq!(config.group, group, "{case}");
+            });
+        }
+    }
+
+    /// The password is the one sensitive doc entry, and it stays out of `Debug`.
+    #[cfg(feature = "config")]
+    #[test]
+    fn kafka_flat_env_keeps_the_password_out_of_docs_and_debug() {
+        let sensitive: Vec<String> = KafkaConfig::env_var_docs("FLATKAFKA")
+            .into_iter()
+            .filter(|doc| doc.sensitive)
+            .map(|doc| doc.name)
+            .collect();
+        assert_eq!(sensitive, ["FLATKAFKA_SASL_PASSWORD"]);
+
+        temp_env::with_var("FLATKAFKA_SASL_PASSWORD", Some("hunter2-flat"), || {
+            let mut config = KafkaConfig::default();
+            config.apply_flat_env("FLATKAFKA");
+            assert!(!format!("{config:?}").contains("hunter2-flat"));
         });
     }
 

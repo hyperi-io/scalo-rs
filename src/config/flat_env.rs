@@ -42,11 +42,20 @@ use std::sync::{Mutex, PoisonError};
 static LOOKED_UP: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Remember that `key` is a flat name something reads.
-fn note_lookup(key: &str) {
+pub(super) fn note_lookup(key: &str) {
     LOOKED_UP
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key.to_string());
+}
+
+/// Whether a flat lookup has asked for `key`.
+#[cfg(all(test, feature = "transport-kafka-config", feature = "dlq"))]
+pub(super) fn was_looked_up(key: &str) -> bool {
+    LOOKED_UP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -90,15 +99,22 @@ pub fn flat_env_list(prefix: &str, suffix: &str) -> Option<Vec<String>> {
 /// Logs a warning and returns `None` for unrecognised values.
 #[must_use]
 pub fn flat_env_bool(prefix: &str, suffix: &str) -> Option<bool> {
-    flat_env_string(prefix, suffix).and_then(|v| match v.to_lowercase().as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
-        _ => {
+    flat_env_string(prefix, suffix).and_then(|v| {
+        parse_flag(&v).or_else(|| {
             let key = format!("{prefix}_{suffix}");
             tracing::warn!(env_var = %key, value = %v, "invalid bool value, ignoring");
             None
-        }
+        })
     })
+}
+
+/// `true`, `1` and `yes` are true, `false`, `0` and `no` false, in any case.
+pub(crate) fn parse_flag(text: &str) -> Option<bool> {
+    match text.to_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// Read a flat env var and parse via [`FromStr`].
