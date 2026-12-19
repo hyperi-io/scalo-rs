@@ -8,6 +8,8 @@ The lag and statistics series the Kafka transport publishes, and what each one c
 
 `total_position_lag()` counts records past the consumer's read position. `total_consumer_lag` counts from the committed offset, so a commit held for delivery reads as backlog there and not here. A partition with nothing committed counts from the read position in both: the application's, else librdkafka's fetch position. Both count only the partitions the consumer holds, and measure to the log end, which librdkafka learns only from fetches.
 
+An `AnyReceiver` returns the position lag from `position_lag()`: `Some` for a Kafka receiver, `None` for any other backend.
+
 While it fetches nothing, because the gate paused the assignment or the local queue is at `queued.min.messages` or `queued.max.messages.kbytes`, the transport asks the broker for the end instead, once per statistics interval and no more often than once a second, so both keep rising ([../backpressure.md](../backpressure.md)). That end is the one librdkafka's own `consumer_lag` measures to, committed partition or not: the last stable offset under `read_committed`, librdkafka's default, which a transaction open upstream holds back, and the high watermark under `read_uncommitted`. The transport reads `isolation.level` from the consumer's own config, `librdkafka_overrides` included. A `StatsContext` built with `new()` counts as `read_committed`.
 
 ---
