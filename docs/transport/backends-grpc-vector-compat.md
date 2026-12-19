@@ -30,6 +30,8 @@ A dial whose DNS lookup or TCP connect is unfinished at nine tenths of the gRPC 
 
 The client sends an HTTP/2 PING once a connection has read nothing for 30 s and closes the connection when the PING goes unanswered for 30 s more, so a send to a peer that stays connected but stops answering returns an error, and the next call dials afresh. A peer that holds the RPC and still answers the PING is waited on. `VectorCompatClient::connect_lazy_within(endpoint, send_timeout_ms)` sets that limit instead of 30 s, for the dial, the health check and the PING alike (0 = none, with the PING at 30 s).
 
+`send_records(&[Record])` sends records as events: a JSON object as it is, any other payload as `{"message": <the payload as text>}`. A payload nested past `MAX_PARSE_DEPTH` is not parsed or sent, and comes back in the returned vector.
+
 A transform that holds its own source's answer sets it below that hold, so a stalled dial fails while the source can still answer its sender.
 
 ---
