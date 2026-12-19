@@ -96,7 +96,7 @@
 //! A routed record is counted once, by the transport that sends it and only
 //! once it has landed. The routed layer adds no `transport_sent_*` series.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ack::{DeadLetterReason, SinkConfirmation};
 use super::delivery::DeliveryGuarantee;
@@ -246,6 +246,61 @@ impl RoutedSender {
             {
                 return failed;
             }
+        }
+        handled.finish()
+    }
+
+    /// [`send_fanout`](Self::send_fanout) that a retry resumes instead of
+    /// repeating.
+    ///
+    /// Each destination not in `taken` gets `payload` under the wire key
+    /// `key_for(destination)`, and one that answers `Ok` is added to `taken`.
+    /// Called again with the same `taken`, it sends only to the rest, so a
+    /// destination that accepted gets no duplicate.
+    ///
+    /// A pass reaches every destination not taken unless one answers `Fatal`.
+    /// The result is the first that applies: `Fatal` (the rest stay unsent),
+    /// then `RetryAfter` with the longest wait, or `Backpressured`, then ONE
+    /// `Reject` naming every destination that refused, then `FilteredDlq`,
+    /// then `Ok`. A destination that refuses or answers `FilteredDlq` stays out
+    /// of `taken` and answers the same on a retry.
+    pub async fn send_fanout_resumable(
+        &self,
+        destinations: &[&str],
+        key_for: impl Fn(&str) -> String,
+        payload: bytes::Bytes,
+        taken: &mut HashSet<String>,
+    ) -> SendResult {
+        let mut handled = BlockOutcome::default();
+        let mut busy = false;
+        let mut wait: Option<std::time::Duration> = None;
+        let mut refused: Vec<&str> = Vec::new();
+        for destination in destinations {
+            if taken.contains(*destination) {
+                continue;
+            }
+            let result = self
+                .send_to(destination, &key_for(destination), payload.clone())
+                .await;
+            if result.is_ok() {
+                taken.insert((*destination).to_string());
+            }
+            match handled.add(result) {
+                None => {}
+                Some(SendResult::Backpressured) => busy = true,
+                Some(SendResult::RetryAfter(asked)) => wait = wait.max(Some(asked)),
+                Some(SendResult::Reject(_)) => refused.push(*destination),
+                Some(fatal) => return fatal,
+            }
+        }
+        if busy || wait.is_some() {
+            return wait.map_or(SendResult::Backpressured, SendResult::RetryAfter);
+        }
+        if !refused.is_empty() {
+            return SendResult::Reject(TransportError::Send(format!(
+                "refused by {}",
+                refused.join(", ")
+            )));
         }
         handled.finish()
     }
@@ -1024,6 +1079,207 @@ mod tests {
             routes["loader"].calls().is_empty(),
             "nothing is sent when any record in the block is unroutable"
         );
+    }
+
+    /// A sender that answers every `send` with its current `answer` and keeps
+    /// the wire key of each call.
+    #[derive(Clone)]
+    struct ScriptedSender {
+        answer: std::sync::Arc<Mutex<SendResult>>,
+        keys: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedSender {
+        fn new(answer: SendResult) -> Self {
+            Self {
+                answer: std::sync::Arc::new(Mutex::new(answer)),
+                keys: std::sync::Arc::default(),
+            }
+        }
+
+        fn answer_with(&self, answer: SendResult) {
+            *self.answer.lock().expect("test mutex is never poisoned") = answer;
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.keys
+                .lock()
+                .expect("test mutex is never poisoned")
+                .clone()
+        }
+    }
+
+    impl TransportBase for ScriptedSender {
+        async fn close(&self) -> TransportResult<()> {
+            Ok(())
+        }
+        fn is_healthy(&self) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+        fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
+            crate::transport::DeliveryGuarantee::Acknowledged
+        }
+    }
+
+    impl TransportSender for ScriptedSender {
+        async fn send(&self, destination: &str, _payload: bytes::Bytes) -> SendResult {
+            self.keys
+                .lock()
+                .expect("test mutex is never poisoned")
+                .push(destination.to_string());
+            self.answer
+                .lock()
+                .expect("test mutex is never poisoned")
+                .clone()
+        }
+    }
+
+    /// A pass over `a`, `b` and `c` answers by severity and adds only the
+    /// destinations that accepted to `taken`. The retry that follows sends to
+    /// the rest and to none that were taken, each under its `key_for` key.
+    #[tokio::test]
+    async fn a_resumed_fan_out_sends_only_to_the_destinations_not_taken() {
+        use std::time::Duration;
+
+        let ok = || SendResult::Ok;
+        let busy = || SendResult::Backpressured;
+        let wait = |secs| SendResult::RetryAfter(Duration::from_secs(secs));
+        let refuse = || SendResult::Reject(TransportError::Send("payload-bytes".into()));
+        let fatal = || SendResult::Fatal(TransportError::Connection("down".into()));
+        let dlq = || SendResult::FilteredDlq;
+
+        // (case, answers of a, b and c, the first pass's result, who is taken after it)
+        let cases: [(&str, [SendResult; 3], &str, &[&str]); 11] = [
+            ("all accept", [ok(), ok(), ok()], "Ok", &["a", "b", "c"]),
+            (
+                "the middle one is busy and the third is still sent",
+                [ok(), busy(), ok()],
+                "Backpressured",
+                &["a", "c"],
+            ),
+            (
+                "the longest wait is returned",
+                [wait(2), ok(), wait(5)],
+                "RetryAfter(5s)",
+                &["b"],
+            ),
+            (
+                "a wait outranks a busy one",
+                [busy(), wait(3), ok()],
+                "RetryAfter(3s)",
+                &["c"],
+            ),
+            (
+                "a fatal answer stops the pass",
+                [ok(), fatal(), ok()],
+                "Fatal(Connection(\"down\"))",
+                &["a"],
+            ),
+            (
+                "a fatal answer outranks a busy one before it",
+                [busy(), ok(), fatal()],
+                "Fatal(Connection(\"down\"))",
+                &["b"],
+            ),
+            (
+                "one refusal names every destination that refused",
+                [refuse(), ok(), refuse()],
+                "Reject(Send(\"refused by a, c\"))",
+                &["b"],
+            ),
+            (
+                "a busy destination is answered before a refusal",
+                [refuse(), busy(), ok()],
+                "Backpressured",
+                &["c"],
+            ),
+            (
+                "a refusal outranks a dead letter",
+                [dlq(), refuse(), ok()],
+                "Reject(Send(\"refused by b\"))",
+                &["c"],
+            ),
+            (
+                "a dead letter is handled and not taken",
+                [ok(), dlq(), ok()],
+                "FilteredDlq",
+                &["a", "c"],
+            ),
+            (
+                "every destination refuses",
+                [refuse(), refuse(), refuse()],
+                "Reject(Send(\"refused by a, b, c\"))",
+                &[],
+            ),
+        ];
+        let names = ["a", "b", "c"];
+        for (name, answers, want, want_taken) in cases {
+            let senders: Vec<ScriptedSender> =
+                answers.into_iter().map(ScriptedSender::new).collect();
+            let routes: HashMap<String, AnySender> = names
+                .iter()
+                .zip(&senders)
+                .map(|(route, sender)| ((*route).to_string(), AnySender::custom(sender.clone())))
+                .collect();
+            let fanout = RoutedSender::new(routes, None);
+            let key_for = |destination: &str| format!("topic-{destination}");
+            let payload = bytes::Bytes::from_static(b"payload-bytes");
+
+            let mut taken = HashSet::new();
+            let first = fanout
+                .send_fanout_resumable(&names, key_for, payload.clone(), &mut taken)
+                .await;
+            assert_eq!(format!("{first:?}"), want, "{name}");
+            let mut taken_now: Vec<&str> = taken.iter().map(String::as_str).collect();
+            taken_now.sort_unstable();
+            assert_eq!(taken_now, want_taken, "{name}: taken");
+            if let SendResult::Reject(e) = &first {
+                assert!(!e.to_string().contains("payload-bytes"), "{name}: {e}");
+            }
+            let sent_first: Vec<usize> = senders.iter().map(|s| s.keys().len()).collect();
+
+            for sender in &senders {
+                sender.answer_with(SendResult::Ok);
+            }
+            let retry = fanout
+                .send_fanout_resumable(&names, key_for, payload, &mut taken)
+                .await;
+            assert!(retry.is_ok(), "{name}: the retry is accepted: {retry:?}");
+            assert_eq!(taken.len(), 3, "{name}: every destination ends taken");
+            for (i, (destination, sender)) in names.iter().zip(&senders).enumerate() {
+                let resent = sender.keys().len() - sent_first[i];
+                let was_taken = want_taken.contains(destination);
+                assert_eq!(
+                    resent,
+                    usize::from(!was_taken),
+                    "{name}: {destination} resent"
+                );
+                assert!(
+                    sender.keys().iter().all(|key| *key == key_for(destination)),
+                    "{name}: {destination} got the key from key_for"
+                );
+            }
+        }
+
+        let empty_fanout = RoutedSender::new(HashMap::new(), None);
+        let mut taken = HashSet::new();
+        let nowhere = empty_fanout
+            .send_fanout_resumable(
+                &["nowhere"],
+                str::to_string,
+                bytes::Bytes::from_static(b"x"),
+                &mut taken,
+            )
+            .await;
+        assert!(nowhere.is_fatal(), "an unroutable destination: {nowhere:?}");
+        assert!(taken.is_empty());
+        let empty = empty_fanout
+            .send_fanout_resumable(&[], str::to_string, bytes::Bytes::new(), &mut taken)
+            .await;
+        assert!(empty.is_ok(), "no destinations is Ok: {empty:?}");
     }
 
     #[tokio::test]

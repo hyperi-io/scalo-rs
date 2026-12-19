@@ -193,6 +193,7 @@ That holds for `send` and `send_to`. The block and fan-out forms (`send_batch`, 
 | `RoutedSender::send(destination, payload).await` | Dispatch by destination, fall to default if missing |
 | `RoutedSender::send_to(destination, key, payload).await` | Dispatch by NAME, with the wire key supplied separately |
 | `RoutedSender::send_fanout(&[dest], key, payload).await` | One payload to every named destination |
+| `RoutedSender::send_fanout_resumable(..).await` | As `send_fanout`, skipping the destinations in `taken` |
 | `RoutedSender::send_batch(records).await` | A block grouped by destination, one call per group |
 | `RoutedSender::send_batch_fanout(&[dest], records).await` | The whole block to every named destination |
 | `RoutedSender::dead_letter_reason(record)` | The screen of the route the record's key selects |

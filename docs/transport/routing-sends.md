@@ -38,6 +38,8 @@ Order is preserved within a group, and every record is counted on its own route'
 
 `send_batch_fanout` is the batch form of `send_fanout`: the whole block to every named destination, one call each.
 
+`send_fanout_resumable(&dests, key_for, payload, &mut taken)` lets a retry skip the destinations that already accepted. `key_for` gives each destination its own wire key, and `taken` holds the destinations that answered `Ok`. A pass sends to every destination not taken unless one is `Fatal`, and answers with the first that applies: `Fatal`, then the longest `RetryAfter` or `Backpressured`, then one `Reject` naming every destination that refused, then `FilteredDlq`. A refusing or dead-lettering destination stays out of `taken` and answers the same on a retry, so a pass that stops early doesn't lose the refusal.
+
 ```rust
 sender.send_batch(&workbatch.records).await;
 sender.send_batch_fanout(&["loader", "archiver"], &workbatch.records).await;
