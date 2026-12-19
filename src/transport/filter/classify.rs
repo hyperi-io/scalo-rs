@@ -13,6 +13,7 @@
 //! CEL with restricted functions).
 
 use super::config::FilterTier;
+use crate::cel_restricted::DISALLOWED_FUNCTIONS;
 
 /// Result of classifying an expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,19 +36,6 @@ impl ClassifyResult {
         }
     }
 }
-
-// Restricted function names (Tier 3)
-const RESTRICTED_FUNCTIONS: &[&str] = &[
-    "matches",
-    "map",
-    "filter",
-    "exists",
-    "all",
-    "exists_one",
-    "existsOne",
-    "timestamp",
-    "duration",
-];
 
 /// Classify a CEL expression into a performance tier.
 ///
@@ -91,7 +79,7 @@ pub(super) fn classify_compiled(
     let restricted = names
         .calls
         .iter()
-        .any(|call| RESTRICTED_FUNCTIONS.contains(&call.function.as_str()));
+        .any(|call| DISALLOWED_FUNCTIONS.contains(&call.function.as_str()));
     if restricted {
         Ok((ClassifyResult::Tier3 { fields }, None))
     } else {
@@ -258,7 +246,7 @@ mod tests {
     #[cfg(feature = "expression")]
     #[test]
     fn the_tier_agrees_with_the_expression_profile() {
-        use crate::expression::{DISALLOWED_FUNCTIONS, ProfileConfig, scan_profile};
+        use crate::expression::{ProfileConfig, scan_profile};
 
         for expr in HIDDEN_CALLS.iter().chain(QUOTED_NAMES) {
             let restricted = scan_profile(expr, &ProfileConfig::default())
