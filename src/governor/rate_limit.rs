@@ -45,12 +45,17 @@ use serde::{Deserialize, Serialize};
 // this very module's name.
 use gcra::{DefaultDirectRateLimiter, Jitter, Quota};
 
+/// The limiter crate keeps a period in `u64` nanoseconds and panics past 584
+/// years, so a period is held to a year.
+const MAX_SPACING: Duration = Duration::from_hours(24 * 365);
+
 /// Configuration for a [`RateLimiter`].
 ///
-/// `rps == 0` (the default) means **disabled** -- the limiter is a no-op (the
-/// derived `Default` is `rps = 0, burst = 0`). A non-zero `rps` enforces that
-/// steady rate. `burst` is the bucket depth (the largest momentary spike
-/// permitted), defaulting to one second of `rps`.
+/// `rps == 0` and no `interval_ms` (the default) means **disabled** -- the
+/// limiter is a no-op. A non-zero `rps` enforces that steady rate. `burst` is
+/// the bucket depth (the largest momentary spike permitted), defaulting to one
+/// second of `rps`. A non-zero `interval_ms` replaces both with one call per
+/// interval, for a rate below 1 per second.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct RateLimitConfig {
     /// Steady-state requests per second. `0` disables the limiter.
@@ -61,13 +66,36 @@ pub struct RateLimitConfig {
     /// second's worth), so a config that sets only `rps` still bursts sanely.
     #[serde(default)]
     pub burst: u32,
+
+    /// Milliseconds between calls, spaced exactly: a burst of 1 and no jitter.
+    /// A non-zero value wins over `rps` and `burst`, and `0` or unset leaves
+    /// `rps` in charge.
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
 }
 
 impl RateLimitConfig {
     /// Build an enabled config at `rps` with a default burst of `rps`.
     #[must_use]
     pub fn per_second(rps: u32) -> Self {
-        Self { rps, burst: rps }
+        Self {
+            rps,
+            burst: rps,
+            interval_ms: None,
+        }
+    }
+
+    /// Build an enabled config that admits one call per `interval`, with a burst
+    /// of 1 and no jitter. The interval is kept in whole milliseconds, rounded
+    /// up so a rate is never faster than asked, and a zero `interval` disables
+    /// the limiter. A spacing under 1 ms is `rps`'s job.
+    #[must_use]
+    pub fn per_interval(interval: Duration) -> Self {
+        let millis = interval.as_nanos().div_ceil(1_000_000);
+        Self {
+            interval_ms: Some(u64::try_from(millis).unwrap_or(u64::MAX)),
+            ..Self::default()
+        }
     }
 
     /// Set an explicit burst depth.
@@ -77,10 +105,19 @@ impl RateLimitConfig {
         self
     }
 
-    /// Whether this config enables throttling (`rps > 0`).
+    /// The spacing between calls when `interval_ms` is set and non-zero.
+    #[must_use]
+    pub fn interval(&self) -> Option<Duration> {
+        self.interval_ms
+            .filter(|millis| *millis > 0)
+            .map(Duration::from_millis)
+    }
+
+    /// Whether this config enables throttling (`rps > 0` or a non-zero
+    /// `interval_ms`).
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        self.rps > 0
+        self.rps > 0 || self.interval().is_some()
     }
 
     /// Effective burst capacity (tokens): `burst`, or `rps` when `burst` is 0,
@@ -114,10 +151,14 @@ struct Inner {
 impl RateLimiter {
     /// Build a limiter from config with a static `label` for metrics.
     ///
-    /// A disabled config (`rps == 0`) yields a transparent no-op limiter.
+    /// A disabled config (`rps == 0` and no `interval_ms`) yields a transparent
+    /// no-op limiter. A non-zero `interval_ms` builds [`spaced`](Self::spaced).
     #[must_use]
     pub fn new(config: RateLimitConfig, label: &'static str) -> Self {
         let label = Cow::Borrowed(label);
+        if let Some(interval) = config.interval() {
+            return Self::spaced(interval, label);
+        }
         if !config.is_enabled() {
             return Self { inner: None, label };
         }
@@ -141,11 +182,12 @@ impl RateLimiter {
     /// 2 s, is `interval` of 2 s.
     ///
     /// The `label` may be owned. A zero `interval` yields a transparent no-op
-    /// limiter, as `rps == 0` does in [`new`](Self::new).
+    /// limiter, as `rps == 0` does in [`new`](Self::new). An `interval` over a
+    /// year is held at a year.
     #[must_use]
     pub fn spaced(interval: Duration, label: impl Into<Cow<'static, str>>) -> Self {
         let label = label.into();
-        let Some(quota) = Quota::with_period(interval) else {
+        let Some(quota) = Quota::with_period(interval.min(MAX_SPACING)) else {
             return Self { inner: None, label };
         };
         let limiter = DefaultDirectRateLimiter::direct(quota.allow_burst(NonZeroU32::MIN));
@@ -158,7 +200,7 @@ impl RateLimiter {
         }
     }
 
-    /// Whether this limiter actually throttles (`rps > 0`).
+    /// Whether this limiter actually throttles.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
@@ -250,8 +292,130 @@ mod tests {
         assert_eq!(c.burst, 50);
         assert!(c.is_enabled());
         // burst=0 with rps=10 still yields a capacity of 10, not 0.
-        let c2 = RateLimitConfig { rps: 10, burst: 0 };
+        let c2 = RateLimitConfig {
+            rps: 10,
+            burst: 0,
+            ..RateLimitConfig::default()
+        };
         assert_eq!(c2.capacity(), 10);
+    }
+
+    /// `interval_ms` builds a spaced limiter and wins over `rps`. A zero one is
+    /// off, or leaves `rps` in charge, and `per_interval` rounds up to whole
+    /// milliseconds.
+    #[test]
+    fn interval_config_selects_the_pacing() {
+        let both = RateLimitConfig {
+            rps: 1000,
+            burst: 1000,
+            interval_ms: Some(2000),
+        };
+        let zero_with_rps = RateLimitConfig {
+            rps: 5,
+            burst: 5,
+            interval_ms: Some(0),
+        };
+        // (name, config, interval_ms kept, enabled, second call admitted at
+        // once, spaced with no jitter)
+        let cases = [
+            (
+                "default is off",
+                RateLimitConfig::default(),
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "rps alone bursts",
+                RateLimitConfig::per_second(5),
+                None,
+                true,
+                true,
+                false,
+            ),
+            (
+                "one call per 2 s",
+                RateLimitConfig::per_interval(Duration::from_secs(2)),
+                Some(2000),
+                true,
+                false,
+                true,
+            ),
+            (
+                "interval wins over rps",
+                both,
+                Some(2000),
+                true,
+                false,
+                true,
+            ),
+            (
+                "a zero interval is off",
+                RateLimitConfig::per_interval(Duration::ZERO),
+                Some(0),
+                false,
+                true,
+                false,
+            ),
+            (
+                "a zero interval leaves rps in charge",
+                zero_with_rps,
+                Some(0),
+                true,
+                true,
+                false,
+            ),
+            (
+                "under 1 ms rounds up to 1 ms",
+                RateLimitConfig::per_interval(Duration::from_micros(500)),
+                Some(1),
+                true,
+                false,
+                true,
+            ),
+            (
+                "1.5 ms rounds up to 2 ms",
+                RateLimitConfig::per_interval(Duration::from_micros(1500)),
+                Some(2),
+                true,
+                false,
+                true,
+            ),
+            (
+                "a huge interval saturates",
+                RateLimitConfig::per_interval(Duration::MAX),
+                Some(u64::MAX),
+                true,
+                false,
+                true,
+            ),
+        ];
+        for (name, config, interval_ms, enabled, second_admitted, spaced) in cases {
+            assert_eq!(config.interval_ms, interval_ms, "{name}: interval_ms");
+            assert_eq!(config.is_enabled(), enabled, "{name}: config enabled");
+            let rl = RateLimiter::new(config, "test");
+            assert_eq!(rl.is_enabled(), enabled, "{name}: limiter enabled");
+            assert!(rl.try_acquire(), "{name}: the first call is admitted");
+            assert_eq!(rl.try_acquire(), second_admitted, "{name}: second call");
+            if let Some(inner) = &rl.inner {
+                assert_eq!(
+                    inner.jitter == Jitter::default(),
+                    spaced,
+                    "{name}: spaced with no jitter"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn interval_ms_reads_from_yaml() {
+        for (yaml, want) in [("rps: 3", None), ("interval_ms: 2000", Some(2000))] {
+            let c: RateLimitConfig =
+                crate::yaml::from_str(yaml, "test", crate::yaml::Profile::Config).unwrap();
+            assert_eq!(c.interval_ms, want, "{yaml}");
+        }
     }
 
     /// A spaced limiter holds one token, refills one per `interval` and adds no

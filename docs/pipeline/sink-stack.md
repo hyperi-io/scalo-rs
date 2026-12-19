@@ -89,7 +89,7 @@ The keys, their defaults and what each does:
 
 `salvage: bisect` finds one refused record in a block of 8 in 6 sends after the block's own where `per_record` takes 8, and costs more when most records are refused. It reports through the same dead letters and results as `per_record`.
 
-A call rate below 1 per second, such as one call every 2 s, has no `rps` value. `RateLimiter::spaced(interval, label)` admits one call per `interval` with a burst of 1 and no jitter, and takes an owned label.
+A call rate below 1 per second, such as one call every 2 s, has no `rps` value. `rate_limit.interval_ms` (or `RateLimitConfig::per_interval(interval)`) admits one call per interval, and wins over `rps` and `burst`. `RateLimiter::spaced(interval, label)` is the same with an owned label. Both use a burst of 1 and no jitter.
 
 `max_concurrency` is ignored when `adaptive` is set. `load_shed` applies when the inner service is not ready, which the static gate is when full and the adaptive limiter never is.
 
