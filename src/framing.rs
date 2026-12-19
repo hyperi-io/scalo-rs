@@ -44,6 +44,7 @@ use std::fmt::{NumBuffer, Write as _};
 use std::ops::Range;
 use std::sync::Arc;
 
+pub use grippo::framing::CarriageReturns;
 use grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
 use serde::{Deserialize, Serialize};
 
@@ -380,10 +381,9 @@ impl Lines {
         };
         config.max_bytes = limits.max_record_bytes;
         config.max_frame_bytes = limits.max_frame_bytes;
-        config.carriage_returns = if self == Self::Octets(CarriageReturns::Keep) {
-            grippo::framing::CarriageReturns::Keep
-        } else {
-            grippo::framing::CarriageReturns::Strip
+        config.carriage_returns = match self {
+            Self::Octets(carriage_returns) => carriage_returns,
+            Self::Lf | Self::Ndjson => CarriageReturns::Strip,
         };
         config.strip_bom = false;
         config.keep_head = keep_head;
@@ -549,18 +549,6 @@ impl Framing for Lf {
     fn lines(&self) -> Option<LineSplit> {
         Some(LineSplit(Lines::Lf))
     }
-}
-
-/// What a line ended by `\n` keeps of the `\r`s before the `\n`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "lowercase")]
-pub enum CarriageReturns {
-    /// Drop them: `a\r\n` is the record `a`, and a line of `\r`s is no record.
-    #[default]
-    Strip,
-    /// Keep them: `a\r\n` is the record `a\r`, and `\r\n` is the record `\r`.
-    Keep,
 }
 
 /// RFC 6587 octet counting: each syslog record as its length in ASCII digits,
