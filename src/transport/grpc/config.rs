@@ -388,12 +388,9 @@ impl crate::transport::traits::FromCascade for GrpcConfig {}
 /// Whether `listen` binds a loopback address: an IP in 127.0.0.0/8, `::1`, or
 /// the host `localhost`. Traffic to it never leaves the host.
 fn is_loopback(listen: &str) -> bool {
-    match listen.parse::<std::net::SocketAddr>() {
-        Ok(addr) => addr.ip().is_loopback(),
-        Err(_) => listen
-            .rsplit_once(':')
-            .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
-    }
+    listen
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| crate::loopback::is_loopback(host))
 }
 
 #[cfg(all(test, feature = "yaml", feature = "figment"))]

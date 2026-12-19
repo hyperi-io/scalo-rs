@@ -177,6 +177,15 @@ mod accept;
 mod spare;
 
 #[cfg(any(
+    feature = "http",
+    feature = "auth",
+    feature = "deployment-test-support",
+    feature = "transport-grpc",
+    feature = "transport-proxy"
+))]
+mod loopback;
+
+#[cfg(any(
     feature = "wasm",
     feature = "yaml",
     feature = "secrets",

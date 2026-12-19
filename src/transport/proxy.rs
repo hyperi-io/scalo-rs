@@ -87,7 +87,7 @@ impl ProxyConfig {
                 ..system::Settings::default()
             },
         };
-        let routes = Routes::new(&settings)?;
+        let routes = Routes::new(&settings, matches!(self, Self::System))?;
         tracing::info!(
             proxy = self.kind(),
             http = routes.http.as_ref().map_or("direct", |e| e.shown.as_str()),
@@ -427,6 +427,9 @@ struct Routes {
     /// Hosts without a dot bypass the proxy: WinHTTP's `<local>`, macOS's
     /// `ExcludeSimpleHostnames`.
     bypass_simple: bool,
+    /// Loopback hosts bypass the proxy. A proxy the machine names can't reach
+    /// this machine's own listeners, and one the config names is dialled as asked.
+    bypass_loopback: bool,
 }
 
 /// One proxy entry, checked.
@@ -468,7 +471,7 @@ impl Entry {
 }
 
 impl Routes {
-    fn new(settings: &system::Settings) -> TransportResult<Self> {
+    fn new(settings: &system::Settings, bypass_loopback: bool) -> TransportResult<Self> {
         let http = Entry::parse(&settings.http)?;
         let https = Entry::parse(&settings.https)?;
         let raw = |e: &Option<Entry>| e.as_ref().map(|e| e.url.expose().to_string());
@@ -482,12 +485,16 @@ impl Routes {
             http,
             https,
             bypass_simple: settings.bypass_simple,
+            bypass_loopback,
         })
     }
 
     fn route(&self, scheme: Scheme, host: &str, port: u16) -> Option<Route> {
         let bare = unbracketed(host);
         if self.bypass_simple && !bare.contains('.') && bare.parse::<std::net::IpAddr>().is_err() {
+            return None;
+        }
+        if self.bypass_loopback && crate::loopback::is_loopback(bare) {
             return None;
         }
         let target: http::Uri = format!("{}://{}:{port}", scheme.as_str(), bracketed(host))

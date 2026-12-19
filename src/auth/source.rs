@@ -910,26 +910,13 @@ fn require_secure_endpoint(url: &str) -> Result<(), AuthError> {
             reason: "not a URL".to_owned(),
         });
     };
-    if parsed.scheme() == "https" || is_loopback(&parsed) {
+    if parsed.scheme() == "https" || parsed.host_str().is_some_and(crate::loopback::is_loopback) {
         return Ok(());
     }
     Err(AuthError::Endpoint {
         url: endpoint_name(url),
         reason: "must be https, or a loopback address".to_owned(),
     })
-}
-
-/// Whether the host is this machine, by name or by either address family.
-fn is_loopback(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    // An IPv6 host comes back in the brackets the URL wrote it in.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 /// POST a rendered form through the exchange's client.

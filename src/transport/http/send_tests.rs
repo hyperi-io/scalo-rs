@@ -793,20 +793,28 @@ async fn proxy_none_system_and_url() {
     let target = Server::status(200).await;
     let proxy_url = proxy.url();
     let with_auth = format!("http://pu:pp-proxy@{}", proxy.addr);
-    // (setting, environment proxy set, request reaches the proxy)
+    // The proxy answers for a name it never resolves.
+    let remote = format!("http://target.example:{}", target.addr.port());
+    // (setting, environment proxy set, target, request reaches the proxy)
     let rows = [
-        (ProxyConfig::None, true, false),
-        (ProxyConfig::System, true, true),
-        (ProxyConfig::System, false, false),
-        (ProxyConfig::Url(secret(&with_auth)), false, true),
+        (ProxyConfig::None, true, target.url(), false),
+        (ProxyConfig::System, true, remote, true),
+        (ProxyConfig::System, true, target.url(), false),
+        (ProxyConfig::System, false, target.url(), false),
+        (
+            ProxyConfig::Url(secret(&with_auth)),
+            false,
+            target.url(),
+            true,
+        ),
     ];
-    for (setting, env, proxied) in rows {
-        let name = format!("{setting:?} env={env}");
+    for (setting, env, to, proxied) in rows {
+        let name = format!("{setting:?} env={env} {to}");
         let before = (proxy.seen().len(), target.seen().len());
         let env_proxy = env.then_some(proxy_url.as_str());
         let config = HttpTransportConfig {
             proxy: setting.clone(),
-            ..HttpTransportConfig::sender(&target.url())
+            ..HttpTransportConfig::sender(&to)
         };
         let result = temp_env::async_with_vars(
             [
@@ -827,11 +835,7 @@ async fn proxy_none_system_and_url() {
         if proxied {
             assert_eq!(after, (before.0 + 1, before.1), "{name}");
             let request = proxy.seen().pop().unwrap();
-            assert_eq!(
-                request.line,
-                format!("POST {}/ingest HTTP/1.1", target.url()),
-                "{name}"
-            );
+            assert_eq!(request.line, format!("POST {to}/ingest HTTP/1.1"), "{name}");
             if matches!(setting, ProxyConfig::Url(_)) {
                 // base64 of pu:pp-proxy
                 assert_eq!(
