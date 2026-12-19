@@ -5115,6 +5115,65 @@ async fn a_dead_letter_no_dlq_backend_can_hold_is_dropped_and_counted() {
     dlq_shutdown.cancel();
 }
 
+/// What a `process` reports through its scope is counted and routed after it
+/// returns: dropped records in `records_filtered_total`, a dead letter to the
+/// DLQ with the block released `Rejected`.
+#[cfg(all(feature = "dlq", feature = "metrics"))]
+#[tokio::test(flavor = "current_thread")]
+async fn what_process_reports_through_its_scope_is_counted_and_routed() {
+    // (records dropped, whether a dead letter is handed back, DLQ lines, status)
+    for (dropped, dead_letter, lines, status) in [
+        (3, true, 1, DeliveryStatus::Rejected),
+        (2, false, 0, DeliveryStatus::Delivered),
+        (0, false, 0, DeliveryStatus::Delivered),
+    ] {
+        let capture = Arc::new(GaugeCapture::default());
+        let _recorder = metrics::set_default_local_recorder(&*capture);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dlq_shutdown = CancellationToken::new();
+        let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1, 2]]);
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+
+        default_engine()
+            .with_dlq(file_dlq(dir.path(), &dlq_shutdown))
+            .pipeline(&source)
+            .shutdown(shutdown)
+            .run(
+                move |batch, scope: &BatchScope<'_>| {
+                    scope.dropped(dropped);
+                    if dead_letter {
+                        scope.dead_letter(crate::transport::filter::FilteredDlqEntry {
+                            payload: b"{\"seq\":9}".to_vec(),
+                            key: None,
+                            reason: "poison".into(),
+                        });
+                    }
+                    Ok(batch)
+                },
+                move |_out: &WorkBatch<_>| {
+                    stop.cancel();
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .expect("clean shutdown");
+
+        assert_eq!(
+            capture.counter("records_filtered_total", &[]),
+            dropped,
+            "{dropped} dropped"
+        );
+        assert_eq!(dlq_lines(dir.path()).await, lines, "{dropped} dropped");
+        assert_eq!(
+            source.released(),
+            vec![(vec![0, 1, 2], status)],
+            "{dropped} dropped"
+        );
+        dlq_shutdown.cancel();
+    }
+}
+
 #[cfg(feature = "dlq")]
 #[tokio::test]
 async fn dlq_routed_record_releases_after_the_dlq_confirms() {

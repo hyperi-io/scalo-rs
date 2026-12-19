@@ -56,6 +56,8 @@
 //! token lost what the source had acknowledged.
 
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -63,6 +65,7 @@ use tokio_util::sync::CancellationToken;
 use super::{BatchEngine, EngineError};
 use crate::backoff::Backoff;
 use crate::transport::codec::{self, ParsedPayload};
+use crate::transport::filter::FilteredDlqEntry;
 use crate::transport::{
     Record, RecvLimits, TransportError, TransportReceiver, TransportResult, WorkBatch,
 };
@@ -88,11 +91,19 @@ pub enum CommitMode {
 
 /// Per-batch context the driver lends the process closure for one call.
 ///
-/// Holds nothing yet. The batch arena lands here, reset after each batch, so
-/// a closure that takes `|batch, _scope|` today needs no edit when it does.
+/// What the closure reports through it is read after the call returns.
+/// [`dropped`](Self::dropped) counts records the closure left out on purpose,
+/// and [`dead_letter`](Self::dead_letter) hands a record back as a dead letter,
+/// which is routed with the entries on the returned batch. Neither needs the
+/// closure to build them into the batch it returns.
+///
+/// The batch arena lands here, reset after each batch, so a closure that takes
+/// `|batch, _scope|` needs no edit when it does.
 #[non_exhaustive]
 #[derive(Debug, Default)]
 pub struct BatchScope<'a> {
+    dropped: AtomicU64,
+    dead_letters: Mutex<Vec<FilteredDlqEntry>>,
     _batch: PhantomData<&'a ()>,
 }
 
@@ -100,6 +111,44 @@ impl BatchScope<'_> {
     pub(crate) fn new() -> Self {
         Self::default()
     }
+
+    /// Count `count` records the closure dropped on purpose, in
+    /// `records_filtered_total`. A record that went to a dead letter is not
+    /// counted here.
+    pub fn dropped(&self, count: u64) {
+        self.dropped.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Hand back a record as a dead letter. It is routed as an entry on the
+    /// returned batch is, before anything is sent or committed.
+    pub fn dead_letter(&self, entry: FilteredDlqEntry) {
+        self.dead_letters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+
+    /// Count what the closure dropped and add what it dead-lettered to the
+    /// entries on `out`.
+    pub(crate) fn settle<T: crate::transport::CommitToken>(self, out: &mut WorkBatch<T>) {
+        count_dropped(self.dropped.into_inner());
+        out.dlq_entries.extend(
+            self.dead_letters
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+    }
+}
+
+/// Add `count` records a process closure dropped on purpose to the dropped
+/// records counter.
+fn count_dropped(count: u64) {
+    #[cfg(feature = "metrics")]
+    if count > 0 {
+        metrics::counter!("records_filtered_total").increment(count);
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = count;
 }
 
 /// A pre-parsed block for the opt-in
@@ -1213,7 +1262,9 @@ impl BatchEngine {
         // record) -- nil hot-path cost.
         let input_token_count = batch.commit_tokens.len();
 
-        let mut out_batch = off_worker(|| process(batch, &BatchScope::new()))?;
+        let scope = BatchScope::new();
+        let mut out_batch = off_worker(|| process(batch, &scope))?;
+        scope.settle(&mut out_batch);
 
         if out_batch.commit_tokens.len() != input_token_count {
             tracing::warn!(
@@ -1348,7 +1399,9 @@ impl BatchEngine {
 
             // process() may fan out / fan in within the sub-block. It preserves
             // the (empty) commit_tokens of the sub-block view.
-            let mut out_sub = off_worker(|| process(sub_block, &BatchScope::new()))?;
+            let scope = BatchScope::new();
+            let mut out_sub = off_worker(|| process(sub_block, &scope))?;
+            scope.settle(&mut out_sub);
 
             // Route any parse/process-generated DLQ entries this sub-block
             // carries BEFORE its sink -- same single policy + route point as the
