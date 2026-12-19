@@ -276,6 +276,32 @@ impl std::fmt::Display for BaseDistro {
 }
 
 impl NativeDepsContract {
+    /// The scalo features this build compiled that need a runtime package.
+    ///
+    /// Cargo unifies features across the build, so the list is what the linked
+    /// binary has, whichever crate in the graph turned a feature on. Pass it to
+    /// [`for_features`](Self::for_features) or
+    /// [`for_scalo_features`](Self::for_scalo_features) from the app's own
+    /// code, such as `generate-artefacts`, in place of a hand-kept list. A
+    /// build tool that runs outside the app reads its `Cargo.toml` through
+    /// [`from_cargo_toml`](Self::from_cargo_toml) instead.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use scalo::deployment::{BaseDistro, NativeDepsContract};
+    ///
+    /// let deps = NativeDepsContract::for_features(
+    ///     NativeDepsContract::COMPILED_FEATURES,
+    ///     BaseDistro::Trixie,
+    /// );
+    /// assert_eq!(deps.apt_packages.len(), NativeDepsContract::COMPILED_FEATURES.len());
+    /// ```
+    pub const COMPILED_FEATURES: &'static [&'static str] = &[
+        #[cfg(feature = "directory-config-git")]
+        "directory-config-git",
+    ];
+
     /// Build runtime native deps from a list of scalo feature names, for an
     /// explicitly stated distro release.
     ///
@@ -365,7 +391,8 @@ impl NativeDepsContract {
     fn packages_for(features: &[&str], distro: BaseDistro) -> Self {
         let mut packages: Vec<String> = Vec::new();
 
-        // directory-config-git needs libgit2 (soname pkg differs per release)
+        // directory-config-git needs libgit2 (soname pkg differs per release).
+        // A feature mapped here also goes in `COMPILED_FEATURES`.
         if features.contains(&"directory-config-git") {
             packages.push(distro.libgit2_package().into());
         }
@@ -510,6 +537,25 @@ mod tests {
             NativeDepsContract::for_scalo_features(&["directory-config-git"], "debian:trixie-slim");
         assert_eq!(deps.apt_packages, ["libgit2-1.9"]);
         assert!(deps.apt_repos.is_empty());
+    }
+
+    /// The compiled list drives the same mapping a hand-kept one does.
+    #[test]
+    fn compiled_features_name_what_this_build_links() {
+        let _env = crate::deployment::env_test_lock::guard();
+        let git = cfg!(feature = "directory-config-git");
+        assert_eq!(
+            NativeDepsContract::COMPILED_FEATURES.contains(&"directory-config-git"),
+            git
+        );
+        let deps = NativeDepsContract::for_scalo_features(
+            NativeDepsContract::COMPILED_FEATURES,
+            "debian:trixie-slim",
+        );
+        let named: &[&str] = if git { &["directory-config-git"] } else { &[] };
+        let by_hand = NativeDepsContract::for_scalo_features(named, "debian:trixie-slim");
+        assert_eq!(deps.apt_packages, by_hand.apt_packages);
+        assert_eq!(deps.apt_packages.len(), usize::from(git));
     }
 
     #[test]
