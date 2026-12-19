@@ -66,4 +66,96 @@ impl EnrichmentMetrics {
         metrics::histogram!("enrichment_duration_seconds", "type" => enrichment_type.to_string())
             .record(seconds);
     }
+
+    /// The series of one enrichment type, resolved once, so each record costs
+    /// an atomic add rather than a label build and a lookup.
+    #[must_use]
+    pub fn table(&self, enrichment_type: &str) -> EnrichmentTable {
+        let label = enrichment_type.to_string();
+        EnrichmentTable {
+            hits: metrics::counter!("enrichment_cache_hits_total", "type" => label.clone()),
+            misses: metrics::counter!("enrichment_cache_misses_total", "type" => label.clone()),
+            size: metrics::gauge!("enrichment_cache_size", "type" => label.clone()),
+            duration: metrics::histogram!("enrichment_duration_seconds", "type" => label),
+        }
+    }
+}
+
+/// One enrichment type's series, from [`EnrichmentMetrics::table`].
+#[derive(Clone)]
+pub struct EnrichmentTable {
+    hits: metrics::Counter,
+    misses: metrics::Counter,
+    size: metrics::Gauge,
+    duration: metrics::Histogram,
+}
+
+impl EnrichmentTable {
+    /// Count a cache hit.
+    #[inline]
+    pub fn record_hit(&self) {
+        self.hits.increment(1);
+    }
+
+    /// Count a cache miss.
+    #[inline]
+    pub fn record_miss(&self) {
+        self.misses.increment(1);
+    }
+
+    /// Set the cache's entry count.
+    #[inline]
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a cache size fits an f64 gauge exactly to 2^53"
+    )]
+    pub fn set_cache_size(&self, size: usize) {
+        self.size.set(size as f64);
+    }
+
+    /// Record one lookup's latency.
+    #[inline]
+    pub fn record_duration(&self, seconds: f64) {
+        self.duration.record(seconds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    /// A table handle and the per-call methods count into the same series.
+    #[test]
+    fn a_table_handle_counts_into_the_labelled_series() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let metrics = super::EnrichmentMetrics { _private: () };
+            let table = metrics.table("geoip");
+            table.record_hit();
+            table.record_hit();
+            table.record_miss();
+            metrics.record_hit("geoip");
+        });
+        let counts: Vec<(String, String, u64)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| match value {
+                DebugValue::Counter(n) => {
+                    let label = key.key().labels().next()?.value().to_string();
+                    Some((key.key().name().to_string(), label, n))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            counts.contains(&("enrichment_cache_hits_total".into(), "geoip".into(), 3)),
+            "{counts:?}"
+        );
+        assert!(
+            counts.contains(&("enrichment_cache_misses_total".into(), "geoip".into(), 1)),
+            "{counts:?}"
+        );
+    }
 }
