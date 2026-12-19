@@ -53,6 +53,26 @@ pub enum StandardCommand {
     #[command(name = "generate-artefacts")]
     GenerateArtefacts(GenerateArtefactsArgs),
 
+    /// Print the full Dockerfile for the deployment contract and exit.
+    ///
+    /// The same text `generate_dockerfile` renders, to stdout, so CI and a
+    /// checked-in Dockerfile drift test read one source:
+    /// `my-service emit-dockerfile > Dockerfile`
+    #[command(name = "emit-dockerfile")]
+    EmitDockerfile,
+
+    /// Print the Docker Compose service fragment for the deployment contract
+    /// and exit.
+    #[command(name = "emit-compose")]
+    EmitCompose,
+
+    /// Print the deployment contract JSON and exit.
+    ///
+    /// The bytes `generate-artefacts` writes to `deployment-contract.json`,
+    /// without the memory profile.
+    #[command(name = "emit-contract")]
+    EmitContract,
+
     /// Emit the reflectable config artefacts and exit.
     ///
     /// Writes `config-schema.{json,yaml}` + `capability-catalog.{json,yaml}`
@@ -209,5 +229,26 @@ mod tests {
         let _ = StandardCommand::Run;
         let _ = StandardCommand::Version;
         let _ = StandardCommand::ConfigCheck;
+    }
+
+    /// The `emit-*` names are what the fleet's own commands were called.
+    #[test]
+    fn emit_commands_parse_under_their_fleet_names() {
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: StandardCommand,
+        }
+
+        for (arg, want) in [
+            ("emit-dockerfile", "EmitDockerfile"),
+            ("emit-compose", "EmitCompose"),
+            ("emit-contract", "EmitContract"),
+        ] {
+            let cli = Cli::try_parse_from(["probe", arg]).expect(arg);
+            assert_eq!(format!("{:?}", cli.command), want, "{arg}");
+        }
     }
 }
