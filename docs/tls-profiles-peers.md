@@ -77,21 +77,21 @@ They reach `cnsa2` on P-384 when they have it and on ML-KEM-1024 or the hybrid w
 
 Sources 1 to 7:
 
-1. <https://learn.microsoft.com/en-us/windows/win32/secauthn/protocols-in-tls-ssl--schannel-ssp-> (updated 20 Mar 2025)
-2. <https://caniuse.com/tls1-3>
-3. <https://repology.org/project/openssl/versions>
-4. Launchpad openssl source packages for jammy and noble
-5. <https://sources.debian.org/src/openssl/> (bookworm)
-6. <https://github.com/PQCA/wg-readiness-tracking/blob/main/web-browsers.md>
-7. <https://support.apple.com/en-me/122756> (18 Jun 2026)
+- [1] <https://learn.microsoft.com/en-us/windows/win32/secauthn/protocols-in-tls-ssl--schannel-ssp-> (updated 20 Mar 2025)
+- [2] <https://caniuse.com/tls1-3>
+- [3] <https://repology.org/project/openssl/versions>
+- [4] Launchpad openssl source packages for jammy and noble
+- [5] <https://sources.debian.org/src/openssl/> (bookworm)
+- [6] <https://github.com/PQCA/wg-readiness-tracking/blob/main/web-browsers.md>
+- [7] <https://support.apple.com/en-me/122756> (18 Jun 2026)
 
 Sources 8 to 15:
 
-8. <https://go.dev/doc/go1.24>
-9. <https://access.redhat.com/articles/7119430>, Launchpad openssl for resolute, sources.debian.org for trixie
-10. <https://javapro.io/2026/11/10/java-27s-post-quantum-tls-handshake-how-jep-527-brings-hybrid-key-exchange-to-jsse/> (10 Nov 2026)
-11. <https://github.com/ClickHouse/ClickHouse/issues/136771> (2 Dec 2026)
-12. <https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto.html> (1.41.0-dev)
-13. <https://go.dev/doc/go1.26> (Feb 2026)
-14. cert-manager tag v1.22.0-alpha.0, `internal/controller/feature/features.go` (24 Nov 2026)
-15. <https://pkg.go.dev/crypto/tls@go1.27.4> lists `MLKEM1024` and `MLDSA87`. <https://pkg.go.dev/crypto/tls@go1.26.0> lists neither
+- [8] <https://go.dev/doc/go1.24>
+- [9] <https://access.redhat.com/articles/7119430>, Launchpad openssl for resolute, sources.debian.org for trixie
+- [10] <https://javapro.io/2026/11/10/java-27s-post-quantum-tls-handshake-how-jep-527-brings-hybrid-key-exchange-to-jsse/> (10 Nov 2026)
+- [11] <https://github.com/ClickHouse/ClickHouse/issues/136771> (2 Dec 2026)
+- [12] <https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto.html> (1.41.0-dev)
+- [13] <https://go.dev/doc/go1.26> (Feb 2026)
+- [14] cert-manager tag v1.22.0-alpha.0, `internal/controller/feature/features.go` (24 Nov 2026)
+- [15] <https://pkg.go.dev/crypto/tls@go1.27.4> lists `MLKEM1024` and `MLDSA87`. <https://pkg.go.dev/crypto/tls@go1.26.0> lists neither
