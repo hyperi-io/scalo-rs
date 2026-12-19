@@ -620,6 +620,14 @@ mod tests {
     }
 
     #[derive(Debug, Default, Deserialize, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Mode {
+        #[default]
+        Fast,
+        Slow,
+    }
+
+    #[derive(Debug, Default, Deserialize, Serialize)]
     #[serde(default)]
     struct Typed {
         text: String,
@@ -627,6 +635,7 @@ mod tests {
         port: u16,
         ratio: f64,
         on: bool,
+        mode: Mode,
     }
 
     impl ApplyFlatEnv for Typed {
@@ -639,7 +648,7 @@ mod tests {
     enum Expect {
         /// Load, and the struct passes the check.
         Read(fn(&Typed) -> bool),
-        /// Fail, naming the value as figment parsed it.
+        /// Fail, naming the kind of value figment parsed and never its text.
         Refused(&'static str),
     }
 
@@ -649,7 +658,7 @@ mod tests {
     #[test]
     fn env_values_keep_their_text_where_the_field_needs_it() {
         use Expect::{Read, Refused};
-        let cases: [(&str, &str, Expect); 14] = [
+        let cases: [(&str, &str, Expect); 15] = [
             ("TEXT", "0123", Read(|t| t.text == "0123")),
             ("TEXT", "007", Read(|t| t.text == "007")),
             ("TEXT", "true", Read(|t| t.text == "true")),
@@ -665,9 +674,10 @@ mod tests {
                 Read(|t| t.ratio.to_bits() == 0.1_f64.to_bits()),
             ),
             ("ON", "true", Read(|t| t.on)),
-            ("PORT", "abc", Refused("\"abc\"")),
-            ("PORT", "[1]", Refused("sequence")),
-            ("ON", "yes", Refused("\"yes\"")),
+            ("PORT", "abc", Refused("found a string, expected u16")),
+            ("PORT", "[1]", Refused("found a list, expected u16")),
+            ("ON", "yes", Refused("found a string, expected a boolean")),
+            ("MODE", "s3kr3t", Refused("unknown variant: expected")),
         ];
         let (_dir, file) = file("text: from-file\n");
         for (var, value, expect) in &cases {
@@ -678,11 +688,131 @@ mod tests {
                 });
                 match (expect, loaded) {
                     (Read(check), Ok(typed)) => assert!(check(&typed), "{name}: {typed:?}"),
-                    (Refused(names), Err(ConfigError::ExtractError(err))) => {
-                        assert!(err.to_string().contains(*names), "{name}: {err}");
+                    (Refused(names), Err(err @ ConfigError::ExtractError(_))) => {
+                        let shown = err.to_string();
+                        assert!(shown.contains(*names), "{name}: {shown}");
+                        assert!(!shown.contains(*value), "{name}: {shown}");
                     }
                     (_, other) => panic!("{name}: {other:?}"),
                 }
+            }
+        }
+    }
+
+    /// A field with its own `Deserialize` that refuses a value without quoting it.
+    #[derive(Debug, Deserialize)]
+    #[serde(try_from = "String")]
+    struct Name;
+
+    impl TryFrom<String> for Name {
+        type Error = String;
+
+        fn try_from(text: String) -> Result<Self, String> {
+            if text.is_empty() {
+                Ok(Self)
+            } else {
+                Err("not a name".to_string())
+            }
+        }
+    }
+
+    /// A cascade layer's refusal names the key, the layer and the expected
+    /// type, and its text reaches neither `Display`, `Debug` nor a `source()`
+    /// chain. A layer that fails to read keeps its own message.
+    #[test]
+    fn an_extract_error_never_prints_the_value() {
+        use std::error::Error as _;
+
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code, reason = "every case is refused before a Probe is built")]
+        struct Probe {
+            port: u16,
+            mode: Mode,
+            name: Name,
+        }
+
+        const SECRET: &str = "s3kr3t-v4lue";
+        // (case, YAML layer, env var, what the message holds)
+        let cases: [(&str, &str, Option<(&str, &str)>, &[&str]); 5] = [
+            (
+                "a wrong type from the YAML layer",
+                "port: s3kr3t-v4lue\n",
+                None,
+                &[
+                    "found a string, expected u16",
+                    "for key \"default.port\"",
+                    "in /layer.yaml YAML file",
+                ],
+            ),
+            (
+                "an unknown variant from the YAML layer",
+                "mode: s3kr3t-v4lue\n",
+                None,
+                &[
+                    "unknown variant: expected `fast` or `slow`",
+                    "for key \"default.mode\"",
+                ],
+            ),
+            (
+                "a wrong type from an env var",
+                "",
+                Some(("REDACT_PORT", SECRET)),
+                &[
+                    "found a string, expected u16",
+                    "for key \"PORT\"",
+                    "in environment variable(s)",
+                ],
+            ),
+            (
+                "a field's own refusal keeps its message",
+                "",
+                Some(("REDACT_NAME", SECRET)),
+                &["not a name", "for key \"NAME\""],
+            ),
+            (
+                "a layer that does not parse",
+                "port: [s3kr3t-v4lue\n",
+                None,
+                &["/layer.yaml", "line"],
+            ),
+        ];
+        for (case, yaml, env, holds) in &cases {
+            let vars: Vec<(&str, Option<&str>)> =
+                env.iter().map(|&(var, value)| (var, Some(value))).collect();
+            let err = temp_env::with_vars(vars, || {
+                let cascade = Config::build_with(
+                    ConfigOptions {
+                        env_prefix: "REDACT".to_string(),
+                        search_standard_paths: false,
+                        load_dotenv: false,
+                        ..ConfigOptions::default()
+                    },
+                    None,
+                    Some(&YamlFile::text("/layer.yaml", yaml)),
+                )
+                .unwrap();
+                cascade.unmarshal::<Probe>().unwrap_err()
+            });
+            assert!(
+                matches!(err, ConfigError::ExtractError(_)),
+                "{case}: {err:?}"
+            );
+
+            let mut texts = vec![err.to_string(), format!("{err:?}")];
+            let mut cause = err.source();
+            while let Some(inner) = cause {
+                texts.extend([inner.to_string(), format!("{inner:?}")]);
+                cause = inner.source();
+            }
+            for text in &texts {
+                assert!(!text.contains(SECRET), "{case}: {text}");
+            }
+            for want in *holds {
+                assert!(
+                    texts[0].contains(want),
+                    "{case}: wanted {want:?} in {}",
+                    texts[0]
+                );
             }
         }
     }

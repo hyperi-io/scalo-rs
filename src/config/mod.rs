@@ -70,6 +70,7 @@
 
 pub mod env_compat;
 mod env_text;
+mod extract_error;
 pub mod flat_env;
 mod load;
 mod managed;
@@ -92,6 +93,7 @@ pub mod shared;
 #[cfg(any(feature = "config-reload", feature = "lifecycle"))]
 pub mod watch;
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -102,6 +104,7 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use self::env_text::EnvText;
+use self::extract_error::Redacted;
 use self::managed::ManagedLayer;
 use self::yaml_file::YamlFile;
 use crate::env::get_app_env;
@@ -110,15 +113,19 @@ use crate::env::get_app_env;
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
 /// Configuration errors.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum ConfigError {
     /// Failed to load configuration file.
     #[error("failed to load config file '{path}': {message}")]
     LoadError { path: PathBuf, message: String },
 
-    /// Failed to extract configuration value.
-    #[error("failed to extract config: {0}")]
-    ExtractError(#[from] figment::Error),
+    /// Failed to extract configuration value. `Display` and `Debug` name each
+    /// refused key, its layer and the expected type, and say only the kind of
+    /// value found, never the value.
+    // Not `#[from]`: that makes the figment error the `source()`, which a
+    // chain printer shows with the value in it.
+    #[error("failed to extract config: {}", Redacted(.0))]
+    ExtractError(figment::Error),
 
     /// A config file could not be read or parsed.
     #[error(transparent)]
@@ -139,6 +146,34 @@ pub enum ConfigError {
     /// Configuration not initialised.
     #[error("configuration not initialised - call config::setup() first")]
     NotInitialised,
+}
+
+impl From<figment::Error> for ConfigError {
+    fn from(err: figment::Error) -> Self {
+        Self::ExtractError(err)
+    }
+}
+
+impl fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoadError { path, message } => f
+                .debug_struct("LoadError")
+                .field("path", path)
+                .field("message", message)
+                .finish(),
+            Self::ExtractError(err) => f.debug_tuple("ExtractError").field(&Redacted(err)).finish(),
+            Self::Yaml(err) => f.debug_tuple("Yaml").field(err).finish(),
+            Self::MissingKey(key) => f.debug_tuple("MissingKey").field(key).finish(),
+            Self::InvalidValue { key, reason } => f
+                .debug_struct("InvalidValue")
+                .field("key", key)
+                .field("reason", reason)
+                .finish(),
+            Self::AlreadyInitialised => f.write_str("AlreadyInitialised"),
+            Self::NotInitialised => f.write_str("NotInitialised"),
+        }
+    }
 }
 
 /// Configuration options.
