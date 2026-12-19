@@ -6,7 +6,7 @@ How `send`, `send_batch` and the producer behave on the Kafka transport. Setup i
 
 ## Sending a batch
 
-- `send_batch()`: queues the whole block, then awaits every delivery report, so the block costs about one `linger.ms` window. Outbound filters apply per record first. `Ok` means every record was confirmed or filtered. Otherwise it is the first `Backpressured`/`Fatal` in record order and part of the block may be on the broker -- retry it whole (at-least-once). A record's `key` is its topic. Its `timestamp_ms` is the message timestamp, left to the producer's own time when it is unset or before the epoch, and `send` sets none.
+- `send_batch()`: queues the whole block, then awaits every delivery report, so the block costs about one `linger.ms` window. Outbound filters apply per record first. `Ok` means every record was confirmed or filtered. Otherwise it is the first `Backpressured`, `Reject` or `Fatal` in record order and part of the block may be on the broker -- retry it whole (at-least-once). A record's `key` is its topic. Its `timestamp_ms` is the message timestamp, left to the producer's own time when it is unset or before the epoch, and `send` sets none.
 
   Its headers go on as Kafka headers, name to key and bytes to value, in order, and with `transport-trace` the active span's `traceparent` goes first and replaces a record header of that name. `send_record` carries them as `send_batch` does, and `send` has none.
 - Sink confirmation: `confirms_delivery()` is `Remote`. `dead_letter_reason` names a record whose payload and headers are over `message.max.bytes` less 128 bytes of framing, and an outbound `dlq` filter match, so the pipeline dead-letters them itself instead of taking the `FilteredDlq` answer as handled.

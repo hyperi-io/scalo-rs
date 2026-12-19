@@ -421,7 +421,9 @@ impl KafkaProducer {
                         }
                         Err(TransportError::Backpressure)
                     }
-                    SendFailure::Fatal => Err(TransportError::Send(err.to_string())),
+                    SendFailure::Refused | SendFailure::Fatal => {
+                        Err(TransportError::Send(err.to_string()))
+                    }
                 }
             }
         }
