@@ -119,6 +119,12 @@ impl Default for ReloaderConfig {
     }
 }
 
+/// Callback invoked after a successful reload with the new config value.
+type PostReloadHook<T> = Arc<dyn Fn(&T) + Send + Sync>;
+
+/// Callback invoked after a successful reload with the old and the new config.
+type ChangeHook<T> = Arc<dyn Fn(&T, &T) + Send + Sync>;
+
 /// Universal configuration reloader.
 ///
 /// Supports three reload triggers (any combination):
@@ -128,16 +134,39 @@ impl Default for ReloaderConfig {
 ///
 /// On each trigger, calls `reload_fn` to load new config, `validate_fn` to
 /// validate, then updates the `SharedConfig<T>` if valid.
-/// Callback invoked after a successful reload with the new config value.
-type PostReloadHook<T> = Arc<dyn Fn(&T) + Send + Sync>;
-
 pub struct ConfigReloader<T: Clone + Send + Sync + 'static> {
     config: ReloaderConfig,
     shared: SharedConfig<T>,
     reload_fn: Arc<dyn Fn() -> Result<T, BoxError> + Send + Sync>,
     validate_fn: Arc<dyn Fn(&T) -> Result<(), BoxError> + Send + Sync>,
     post_reload_hooks: Vec<PostReloadHook<T>>,
+    change_hooks: Vec<ChangeHook<T>>,
     sources: Vec<WatchSource>,
+}
+
+/// The top-level sections whose serialised value differs between `old` and
+/// `new`, sorted. A config that serialises to something other than a map has
+/// no sections, so a change to it reports one empty name.
+fn changed_sections<T: serde::Serialize>(old: &T, new: &T) -> Vec<String> {
+    let (Ok(old), Ok(new)) = (serde_json::to_value(old), serde_json::to_value(new)) else {
+        warn!("Config change hook skipped, the config does not serialise");
+        return Vec::new();
+    };
+    match (&old, &new) {
+        (serde_json::Value::Object(old), serde_json::Value::Object(new)) => {
+            let mut changed: Vec<String> = old
+                .keys()
+                .chain(new.keys())
+                .filter(|key| old.get(key.as_str()) != new.get(key.as_str()))
+                .cloned()
+                .collect();
+            changed.sort_unstable();
+            changed.dedup();
+            changed
+        }
+        _ if old != new => vec![String::new()],
+        _ => Vec::new(),
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
@@ -159,6 +188,7 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
             reload_fn: Arc::new(reload_fn),
             validate_fn: Arc::new(validate_fn),
             post_reload_hooks: Vec::new(),
+            change_hooks: Vec::new(),
             sources: Vec::new(),
         }
     }
@@ -184,6 +214,27 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
     #[must_use]
     pub fn with_post_reload_hook(mut self, hook: impl Fn(&T) + Send + Sync + 'static) -> Self {
         self.post_reload_hooks.push(Arc::new(hook));
+        self
+    }
+
+    /// Add a hook that runs after each successful reload that changed a
+    /// top-level section, with the names of the sections that changed, sorted,
+    /// and the new config. A reload that changed none does not call it.
+    ///
+    /// The old and new config are compared as serialised JSON, so a field that
+    /// serialises redacted or is skipped does not count as a change. A `T` that
+    /// does not serialise to a map reports one empty name when it changed.
+    #[must_use]
+    pub fn with_change_hook(mut self, hook: impl Fn(&[String], &T) + Send + Sync + 'static) -> Self
+    where
+        T: serde::Serialize,
+    {
+        self.change_hooks.push(Arc::new(move |old: &T, new: &T| {
+            let changed = changed_sections(old, new);
+            if !changed.is_empty() {
+                hook(&changed, new);
+            }
+        }));
         self
     }
 
@@ -318,6 +369,8 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
                     return false;
                 }
 
+                let old_config =
+                    (!self.change_hooks.is_empty()).then(|| self.shared.read().clone());
                 let old_version = self.shared.version();
                 self.shared.update(new_config.clone());
                 let new_version = self.shared.version();
@@ -325,6 +378,11 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
                 // Run post-reload hooks (registry update, etc.)
                 for hook in &self.post_reload_hooks {
                     hook(&new_config);
+                }
+                if let Some(old_config) = &old_config {
+                    for hook in &self.change_hooks {
+                        hook(old_config, &new_config);
+                    }
                 }
 
                 #[cfg(feature = "metrics")]
@@ -469,6 +527,115 @@ mod tests {
             assert!(shared.read().value.starts_with("updated content "));
 
             handle.abort();
+        }
+    }
+
+    /// The change hook gets the sorted top-level sections that differ, and the
+    /// new config, only after a reload that went live and changed one.
+    #[test]
+    fn the_change_hook_lists_the_sections_that_changed() {
+        use serde_json::{Value, json};
+
+        type Reload = Result<Value, &'static str>;
+        let cases: [(&str, Value, Reload, bool, Option<Vec<&str>>); 10] = [
+            (
+                "one section",
+                json!({"kafka": {"group": "a"}, "logger": {"level": "info"}}),
+                Ok(json!({"kafka": {"group": "b"}, "logger": {"level": "info"}})),
+                true,
+                Some(vec!["kafka"]),
+            ),
+            (
+                "two sections, sorted",
+                json!({"a": 1, "b": 1, "c": 1}),
+                Ok(json!({"a": 2, "b": 1, "c": 2})),
+                true,
+                Some(vec!["a", "c"]),
+            ),
+            (
+                "a change deep inside names its top-level section",
+                json!({"kafka": {"tls": {"ca": "x"}}}),
+                Ok(json!({"kafka": {"tls": {"ca": "y"}}})),
+                true,
+                Some(vec!["kafka"]),
+            ),
+            (
+                "a section added",
+                json!({"a": 1}),
+                Ok(json!({"a": 1, "b": 1})),
+                true,
+                Some(vec!["b"]),
+            ),
+            (
+                "a section removed",
+                json!({"a": 1, "b": 1}),
+                Ok(json!({"a": 1})),
+                true,
+                Some(vec!["b"]),
+            ),
+            (
+                "nothing changed",
+                json!({"a": 1}),
+                Ok(json!({"a": 1})),
+                true,
+                None,
+            ),
+            (
+                "a config that is not a map and changed",
+                json!(1),
+                Ok(json!(2)),
+                true,
+                Some(vec![""]),
+            ),
+            (
+                "a config that is not a map and did not change",
+                json!(1),
+                Ok(json!(1)),
+                true,
+                None,
+            ),
+            (
+                "validation rejects the change",
+                json!({"a": 1}),
+                Ok(json!({"a": 2})),
+                false,
+                None,
+            ),
+            (
+                "the reload fails",
+                json!({"a": 1}),
+                Err("load failed"),
+                true,
+                None,
+            ),
+        ];
+        for (name, old, reload, valid, want) in cases {
+            let seen: Arc<std::sync::Mutex<Vec<(Vec<String>, Value)>>> = Arc::default();
+            let recorded = seen.clone();
+            let next = reload.clone();
+            let reloader = ConfigReloader::new(
+                ReloaderConfig::default(),
+                SharedConfig::new(old),
+                move || next.clone().map_err(Into::into),
+                move |_| if valid { Ok(()) } else { Err("invalid".into()) },
+            )
+            .with_change_hook(move |changed, new| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((changed.to_vec(), new.clone()));
+            });
+
+            reloader.do_reload();
+
+            let calls = seen.lock().unwrap();
+            match (want, reload) {
+                (Some(want), Ok(new)) => {
+                    let want: Vec<String> = want.into_iter().map(String::from).collect();
+                    assert_eq!(*calls, [(want, new)], "{name}");
+                }
+                _ => assert!(calls.is_empty(), "{name}: hook called with {calls:?}"),
+            }
         }
     }
 
