@@ -209,7 +209,7 @@ fn openssl_conf(contract: &DeploymentContract) -> String {
         return String::new();
     }
     format!(
-        "# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-profiles.md).\n\
+        "# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-kafka.md).\n\
          ENV OPENSSL_CONF={}\n",
         contract.openssl_conf
     )
