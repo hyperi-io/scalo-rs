@@ -61,6 +61,24 @@ pub struct SinkStackConfig {
     /// Outbound rate limit (GCRA token bucket). `rps == 0` disables it.
     #[serde(default)]
     pub rate_limit: RateLimitConfig,
+
+    /// How a block the destination refused is split to find the records it
+    /// refuses. Default [`Salvage::PerRecord`].
+    #[serde(default)]
+    pub salvage: Salvage,
+}
+
+/// How a refused block is resent to find the records that were refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Salvage {
+    /// One record at a time: a block of `n` costs `n` sends.
+    #[default]
+    PerRecord,
+    /// Halves, then the halves of a refused half. Fewer sends when few records
+    /// of a large block are refused, more when most are.
+    Bisect,
 }
 
 fn default_attempt_timeout_ms() -> u64 {
@@ -89,6 +107,7 @@ impl Default for SinkStackConfig {
             min_backoff_ms: default_min_backoff_ms(),
             max_backoff_ms: default_max_backoff_ms(),
             rate_limit: RateLimitConfig::default(),
+            salvage: Salvage::default(),
         }
     }
 }

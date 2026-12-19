@@ -17,7 +17,7 @@
 
 use super::*;
 use crate::governor::RateLimitConfig;
-use crate::sink_stack::config::AdaptiveConfig;
+use crate::sink_stack::config::{AdaptiveConfig, Salvage};
 use crate::transport::{PayloadFormat, RecordMeta, TransportResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -39,6 +39,8 @@ enum Script {
     Rejects(&'static [u8]),
     /// Answer `RetryAfter` with this many ms for the first `n` calls, then `Ok`.
     WaitThenOk(usize, u64),
+    /// Answer `Reject` to the first call and `Fatal` to every call after it.
+    RejectsThenFatal,
 }
 
 /// The payload every `FakeSender` names in `dead_letter_reason`.
@@ -116,6 +118,13 @@ impl TransportSender for FakeSender {
                     SendResult::RetryAfter(Duration::from_millis(ms))
                 } else {
                     SendResult::Ok
+                }
+            }
+            Script::RejectsThenFatal => {
+                if n == 0 {
+                    SendResult::Reject(TransportError::Send("scripted reject".into()))
+                } else {
+                    SendResult::Fatal(TransportError::Connection("scripted fatal".into()))
                 }
             }
             Script::Ok => SendResult::Ok,
@@ -257,6 +266,123 @@ async fn a_reject_is_never_retried_and_only_the_refused_record_is_dead_lettered(
         );
         assert_eq!(sender.call_count(), sends, "{case}: no retry of a reject");
     }
+}
+
+/// `salvage: bisect` finds the refused records of a block in halves: few
+/// refused records cost fewer sends than one at a time, many cost more, and a
+/// block of one is sent as before.
+#[tokio::test]
+async fn bisect_salvage_sends_halves_and_dead_letters_each_refused_record() {
+    use Salvage::{Bisect, PerRecord};
+    use Script::{DeadLetters, Rejects};
+
+    const REFUSED: &[u8] = b"{\"refused\":1}";
+    const FINE: &[u8] = b"{\"fine\":1}";
+    // (case, script, salvage, records in the block, which are refused, sends, dead letters)
+    let cases = [
+        (
+            "one at a time",
+            Rejects(REFUSED),
+            PerRecord,
+            8,
+            &[5][..],
+            9,
+            1,
+        ),
+        (
+            "bisect, one refused",
+            Rejects(REFUSED),
+            Bisect,
+            8,
+            &[5],
+            7,
+            1,
+        ),
+        (
+            "bisect, FilteredDlq",
+            DeadLetters(REFUSED),
+            Bisect,
+            8,
+            &[5],
+            7,
+            1,
+        ),
+        (
+            "bisect, two refused",
+            Rejects(REFUSED),
+            Bisect,
+            8,
+            &[1, 6],
+            11,
+            2,
+        ),
+        (
+            "bisect, all refused",
+            Rejects(REFUSED),
+            Bisect,
+            4,
+            &[0, 1, 2, 3],
+            7,
+            4,
+        ),
+        ("bisect, none found", Rejects(REFUSED), Bisect, 8, &[], 1, 0),
+        (
+            "bisect, a single record",
+            Rejects(REFUSED),
+            Bisect,
+            1,
+            &[0],
+            1,
+            1,
+        ),
+    ];
+    for (case, script, salvage, len, refused_at, sends, dead) in cases {
+        let records: Vec<Record> = (0..len)
+            .map(|i| {
+                rec(if refused_at.contains(&i) {
+                    REFUSED
+                } else {
+                    FINE
+                })
+            })
+            .collect();
+        let sender = FakeSender::new(script);
+        let cfg = SinkStackConfig {
+            salvage,
+            ..fast_cfg()
+        };
+        let stack = SinkStack::new(Arc::clone(&sender), &cfg);
+
+        let sent = stack.send_batch(records).await;
+
+        assert!(sent.result.is_ok(), "{case}: {:?}", sent.result);
+        assert_eq!(sender.call_count(), sends, "{case}");
+        assert_eq!(sent.dead_letters.len(), dead, "{case}");
+        assert!(
+            sent.dead_letters
+                .iter()
+                .all(|d| d.record.payload.as_ref() == REFUSED),
+            "{case}: only a refused record is dead-lettered"
+        );
+    }
+}
+
+/// A failure that is not a refusal stops the bisect and comes back with the
+/// block, to be sent again.
+#[tokio::test]
+async fn bisect_salvage_stops_when_the_destination_fails() {
+    let sender = FakeSender::new(Script::RejectsThenFatal);
+    let cfg = SinkStackConfig {
+        salvage: Salvage::Bisect,
+        ..fast_cfg()
+    };
+    let stack = SinkStack::new(Arc::clone(&sender), &cfg);
+
+    let sent = stack.send_batch(vec![rec(b"{\"a\":1}"); 8]).await;
+
+    std::assert_matches!(sent.result, SendResult::Fatal(_));
+    assert_eq!(sender.call_count(), 2, "the block, then its first half");
+    assert!(sent.dead_letters.is_empty());
 }
 
 /// A named wait replaces the schedule's own, capped at `max_backoff_ms`, and
