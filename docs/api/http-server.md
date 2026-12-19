@@ -42,7 +42,7 @@ NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
 see [../core-pillars/metrics.md](../core-pillars/metrics.md).
 
-Two `HttpServerConfig` fields parse and do nothing. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive. `enable_http2: false` serves HTTP/1 only.
+Two `HttpServerConfig` fields parse and do nothing, and are `#[deprecated]` until removal at GA. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive because axum 0.8 `serve()` has no such setting. `enable_http2: false` serves HTTP/1 only.
 
 ---
 

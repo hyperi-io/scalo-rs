@@ -60,11 +60,8 @@ pub struct HttpServerConfig {
     #[serde(default = "default_true")]
     pub enable_health_endpoints: bool,
 
-    /// Mount /metrics.
-    ///
-    /// **Not wired here.** MetricsManager owns its own /metrics
-    /// listener (often a separate admin port). Forward-compat for
-    /// framework-managed wiring.
+    /// Parsed and ignored: `MetricsManager` owns the `/metrics` listener.
+    #[deprecated(note = "has no effect; removed at GA")]
     #[serde(default)]
     pub enable_metrics_endpoint: bool,
 
@@ -133,6 +130,7 @@ fn default_true() -> bool {
     true
 }
 
+#[allow(deprecated)]
 impl Default for HttpServerConfig {
     fn default() -> Self {
         Self {
@@ -172,6 +170,8 @@ impl HttpServerConfig {
     }
 
     /// Get keep-alive timeout as Duration.
+    #[deprecated(note = "has no effect; removed at GA")]
+    #[allow(deprecated)]
     #[must_use]
     pub fn keep_alive_timeout(&self) -> Duration {
         Duration::from_millis(self.keep_alive_timeout_ms)
@@ -218,6 +218,7 @@ impl HttpServerConfig {
 mod tests {
     use super::*;
 
+    #[allow(deprecated)]
     #[test]
     fn test_default_config() {
         let config = HttpServerConfig::default();
@@ -314,11 +315,43 @@ mod tests {
         );
     }
 
+    #[allow(deprecated)]
     #[test]
     fn test_duration_conversions() {
         let config = HttpServerConfig::default();
         assert_eq!(config.request_timeout(), Duration::from_secs(30));
         assert_eq!(config.keep_alive_timeout(), Duration::from_secs(75));
         assert_eq!(config.shutdown_timeout(), Duration::from_secs(30));
+    }
+
+    /// The two deprecated keys still parse from YAML, so existing files keep loading.
+    #[allow(deprecated)]
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn the_deprecated_keys_still_parse() {
+        let cases = [
+            ("bind_address: 0.0.0.0:80\n", 75_000, false),
+            (
+                "bind_address: 0.0.0.0:80\nkeep_alive_timeout_ms: 5000\n",
+                5_000,
+                false,
+            ),
+            (
+                "bind_address: 0.0.0.0:80\nenable_metrics_endpoint: true\n",
+                75_000,
+                true,
+            ),
+            (
+                "bind_address: 0.0.0.0:80\nkeep_alive_timeout_ms: 1\nenable_metrics_endpoint: true\n",
+                1,
+                true,
+            ),
+        ];
+        for (yaml, keep_alive_ms, metrics) in cases {
+            let config: HttpServerConfig =
+                crate::yaml::from_str(yaml, "test", crate::yaml::Profile::Config).unwrap();
+            assert_eq!(config.keep_alive_timeout_ms, keep_alive_ms, "{yaml}");
+            assert_eq!(config.enable_metrics_endpoint, metrics, "{yaml}");
+        }
     }
 }
