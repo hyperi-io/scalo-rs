@@ -894,6 +894,9 @@ fn settle_compression_level(
 /// librdkafka's name for the transport protocol.
 const SECURITY_PROTOCOL_KEYS: &[&str] = &["security.protocol"];
 
+/// librdkafka's two names for the broker list.
+const BOOTSTRAP_KEYS: &[&str] = &["bootstrap.servers", "metadata.broker.list"];
+
 /// librdkafka's two names for the SASL mechanism.
 const SASL_MECHANISM_KEYS: &[&str] = &["sasl.mechanism", "sasl.mechanisms"];
 
@@ -1632,6 +1635,18 @@ impl KafkaConfig {
         }
     }
 
+    /// Create a config for a sender: the given `brokers`, no consumer group
+    /// and no topics. [`validate`](Self::validate) refuses it when `brokers`
+    /// is empty, where [`Default`] would dial `localhost:9092`.
+    #[must_use]
+    pub fn producer_only(brokers: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            brokers: brokers.into_iter().map(Into::into).collect(),
+            group: String::new(),
+            ..Default::default()
+        }
+    }
+
     /// Create a minimal config for testing.
     #[must_use]
     pub fn for_testing(brokers: &str, group: &str, topics: Vec<String>) -> Self {
@@ -1972,7 +1987,8 @@ impl KafkaConfig {
     ///
     /// # Errors
     ///
-    /// Returns `Err` (in ANY environment) when the SASL mechanism is `PLAIN`
+    /// Returns `Err` (in ANY environment) when no broker is set (`brokers` is
+    /// empty or blank and no raw map gives `bootstrap.servers`), when the SASL mechanism is `PLAIN`
     /// but the transport is not `sasl_ssl` -- a PLAIN password must never cross
     /// a plaintext transport, the `tls` section holds a key librdkafka
     /// cannot honour (a pin, `server_name`, a classical `key_share`,
@@ -1989,6 +2005,14 @@ impl KafkaConfig {
     /// the map and the key.
     pub fn validate(&self, is_production: bool) -> Result<(), String> {
         let raw_maps = self.raw_librdkafka_maps();
+        if self.brokers.iter().all(|broker| broker.trim().is_empty())
+            && raw_settings(&raw_maps, BOOTSTRAP_KEYS).all(|setting| setting.value.is_empty())
+        {
+            return Err(
+                "kafka: brokers are required: set `brokers` or a raw `bootstrap.servers`"
+                    .to_string(),
+            );
+        }
         let protocols: Vec<SecuritySetting<'_>> = std::iter::once(SecuritySetting::field(
             "security_protocol",
             &self.security_protocol,
@@ -2486,6 +2510,74 @@ mod tests {
             ..Default::default()
         };
         assert!(prod.validate(true).is_ok());
+    }
+
+    /// `producer_only` names no group and no topics and guesses no broker,
+    /// `validate` refuses a config with no broker from any source, and
+    /// `default()` still dials `localhost:9092` under the stock group.
+    #[test]
+    fn producer_only_sets_no_group_and_refuses_no_brokers() {
+        let defaults = KafkaConfig::default();
+        assert_eq!(defaults.brokers, ["localhost:9092"]);
+        assert_eq!(defaults.group, "scalo-consumer");
+        assert!(defaults.validate(false).is_ok());
+
+        let raw_brokers = |key: &str, value: &str| {
+            let mut config = KafkaConfig::producer_only(Vec::<String>::new());
+            config
+                .librdkafka_overrides
+                .insert(key.to_string(), value.to_string());
+            config
+        };
+        let cases: [(&str, KafkaConfig, Option<&str>); 8] = [
+            ("one broker", KafkaConfig::producer_only(["a:9092"]), None),
+            (
+                "two brokers",
+                KafkaConfig::producer_only(["a:9092", "b:9092"]),
+                None,
+            ),
+            (
+                "no brokers",
+                KafkaConfig::producer_only(Vec::<String>::new()),
+                Some("brokers are required"),
+            ),
+            (
+                "a blank broker",
+                KafkaConfig::producer_only(["  "]),
+                Some("brokers are required"),
+            ),
+            (
+                "no brokers, a raw bootstrap.servers",
+                raw_brokers("bootstrap.servers", "a:9092"),
+                None,
+            ),
+            (
+                "no brokers, a raw metadata.broker.list in any case",
+                raw_brokers("Metadata.Broker.List", "a:9092"),
+                None,
+            ),
+            (
+                "no brokers, a blank raw bootstrap.servers",
+                raw_brokers("bootstrap.servers", " "),
+                Some("brokers are required"),
+            ),
+            (
+                "no brokers, an unrelated raw key",
+                raw_brokers("linger.ms", "5"),
+                Some("brokers are required"),
+            ),
+        ];
+        for (case, config, refusal) in cases {
+            assert!(config.group.is_empty(), "{case}: no group");
+            assert!(config.topics.is_empty(), "{case}: no topics");
+            match (config.validate(false), refusal) {
+                (Ok(()), None) => {}
+                (Err(error), Some(expected)) => {
+                    assert!(error.contains(expected), "{case}: {error}");
+                }
+                (result, _) => panic!("{case}: got {result:?}"),
+            }
+        }
     }
 
     #[test]
