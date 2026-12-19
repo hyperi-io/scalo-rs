@@ -52,6 +52,9 @@ pub(crate) enum SendFailure {
     /// The destination topic does not exist yet. The caller keeps the record
     /// and retries, as it does a retryable failure.
     MissingTopic,
+    /// The broker refused this one record: a bad record, timestamp or topic
+    /// name. Resending it fails the same way, and the rest of its block is fine.
+    Refused,
     /// Retrying cannot help -- authorisation or a permanent topic error.
     Fatal,
 }
@@ -63,6 +66,11 @@ pub(crate) fn classify_send_failure(err: &KafkaError) -> SendFailure {
         Some(RDKafkaErrorCode::MessageSizeTooLarge) => SendFailure::TooLarge,
         Some(code) if is_retryable(code) => SendFailure::Retryable,
         Some(code) if is_missing_topic(code) => SendFailure::MissingTopic,
+        Some(
+            RDKafkaErrorCode::InvalidRecord
+            | RDKafkaErrorCode::InvalidTimestamp
+            | RDKafkaErrorCode::InvalidTopic,
+        ) => SendFailure::Refused,
         _ => SendFailure::Fatal,
     }
 }
@@ -953,6 +961,22 @@ mod tests {
                 classify_send_failure(&err),
                 SendFailure::Fatal,
                 "{code:?} should be fatal"
+            );
+        }
+    }
+
+    /// A record the broker refuses is refused alone, never the whole transport.
+    #[test]
+    fn a_refused_record_is_refused_not_fatal() {
+        for code in [
+            RDKafkaErrorCode::InvalidRecord,
+            RDKafkaErrorCode::InvalidTimestamp,
+            RDKafkaErrorCode::InvalidTopic,
+        ] {
+            assert_eq!(
+                classify_send_failure(&KafkaError::MessageProduction(code)),
+                SendFailure::Refused,
+                "{code:?}"
             );
         }
     }

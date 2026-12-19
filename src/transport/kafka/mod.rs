@@ -2497,6 +2497,15 @@ impl KafkaTransport {
                 }
                 SendResult::Backpressured
             }
+            classify::SendFailure::Refused => {
+                Self::count_send_error();
+                tracing::warn!(
+                    destination,
+                    error = %err,
+                    "kafka: the broker refused the record -- the caller dead-letters it"
+                );
+                SendResult::Reject(TransportError::Send(err.to_string()))
+            }
             classify::SendFailure::Fatal => {
                 Self::count_send_error();
                 SendResult::Fatal(TransportError::Send(err.to_string()))
