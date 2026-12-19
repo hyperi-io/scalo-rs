@@ -385,7 +385,7 @@ fn self_telemetry_filter() -> SelfTelemetryFilter {
 static TRACER_PROVIDER: std::sync::OnceLock<SdkTracerProvider> = std::sync::OnceLock::new();
 
 /// What happened during [`layer_if_active`], reported once the logger exists.
-static INIT_STATUS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static INIT_STATUS: std::sync::OnceLock<(tracing::Level, String)> = std::sync::OnceLock::new();
 
 /// Build the span-export layer when config asks for it.
 ///
@@ -409,9 +409,10 @@ where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     if !config.is_active() {
-        let _ = INIT_STATUS.set(
+        let _ = INIT_STATUS.set((
+            tracing::Level::DEBUG,
             "OTLP span export disabled (otel_tracing.enabled=false or blank endpoint)".to_string(),
-        );
+        ));
         return None;
     }
 
@@ -419,15 +420,19 @@ where
         Ok((layer, provider)) => {
             let _ = TRACER_PROVIDER.set(provider);
             let resolved = resolve(config);
-            let _ = INIT_STATUS.set(format!(
-                "OTLP span export enabled -> {} (sample_ratio {}, max_queue {})",
-                resolved.endpoint, resolved.sample_ratio, resolved.batch_max_queue_size
+            let _ = INIT_STATUS.set((
+                tracing::Level::INFO,
+                format!(
+                    "OTLP span export enabled -> {} (sample_ratio {}, max_queue {})",
+                    resolved.endpoint, resolved.sample_ratio, resolved.batch_max_queue_size
+                ),
             ));
             Some(layer.with_filter(self_telemetry_filter()))
         }
         Err(e) => {
-            let _ = INIT_STATUS.set(format!(
-                "OTLP span export unavailable, continuing without it: {e}"
+            let _ = INIT_STATUS.set((
+                tracing::Level::WARN,
+                format!("OTLP span export unavailable, continuing without it: {e}"),
             ));
             None
         }
@@ -436,8 +441,11 @@ where
 
 /// Emit whatever [`layer_if_active`] decided, now that a subscriber exists.
 pub fn log_init_status() {
-    if let Some(status) = INIT_STATUS.get() {
-        tracing::info!("{status}");
+    match INIT_STATUS.get() {
+        Some((level, status)) if *level == tracing::Level::WARN => tracing::warn!("{status}"),
+        Some((level, status)) if *level == tracing::Level::INFO => tracing::info!("{status}"),
+        Some((_, status)) => tracing::debug!("{status}"),
+        None => {}
     }
 }
 
