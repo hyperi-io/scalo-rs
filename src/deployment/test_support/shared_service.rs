@@ -349,7 +349,7 @@ impl Daemon {
                 target: user.map_or_else(|| host.to_string(), |u| format!("{u}@{host}")),
                 port,
             },
-            "tcp" | "http" | "https" if !is_loopback(host) => Self::Tcp {
+            "tcp" | "http" | "https" if !crate::loopback::is_loopback(host) => Self::Tcp {
                 host: host.to_string(),
             },
             _ => Self::Local,
@@ -383,10 +383,6 @@ impl Daemon {
             }
         }
     }
-}
-
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
 /// The run's container for `spec`, created if no process has yet.

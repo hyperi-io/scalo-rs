@@ -169,7 +169,7 @@ fn winhttp_settings_parse_to_proxy_entries() {
 #[tokio::test]
 async fn system_reads_the_environment_and_its_bypass_list() {
     // (environment, scheme, host, proxied)
-    let rows: [(&[(&str, &str)], Scheme, &str, bool); 7] = [
+    let rows: [(&[(&str, &str)], Scheme, &str, bool); 10] = [
         (&[], Scheme::Tls, "a.example", false),
         (
             &[("HTTPS_PROXY", "http://p:3128")],
@@ -205,6 +205,24 @@ async fn system_reads_the_environment_and_its_bypass_list() {
             "a.example",
             false,
         ),
+        (
+            &[("HTTPS_PROXY", "http://p:3128")],
+            Scheme::Tls,
+            "127.0.0.1",
+            false,
+        ),
+        (
+            &[("HTTPS_PROXY", "http://p:3128")],
+            Scheme::Tls,
+            "localhost",
+            false,
+        ),
+        (
+            &[("HTTPS_PROXY", "http://p:3128")],
+            Scheme::Tls,
+            "[::1]",
+            false,
+        ),
     ];
     for (env, scheme, host, proxied) in rows {
         let dialer = temp_env::with_vars(proxy_env(env), || ProxyConfig::System.dialer()).unwrap();
@@ -215,9 +233,12 @@ async fn system_reads_the_environment_and_its_bypass_list() {
         assert_eq!(
             dialer.proxies(scheme, host, 443),
             proxied,
-            "{env:?} {scheme:?}"
+            "{env:?} {scheme:?} {host}"
         );
     }
+    // A proxy the config names takes loopback targets too.
+    let named = url("http://p:3128").dialer().unwrap();
+    assert!(named.proxies(Scheme::Tls, "127.0.0.1", 443));
 }
 
 /// The OS store reads without failing on the machine the tests run on.
