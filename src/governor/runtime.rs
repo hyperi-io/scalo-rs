@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use crate::memory::MemoryGuard;
 
-use super::config::SelfRegulationConfig;
+use super::config::{Hop, SelfRegulationConfig};
 use super::{ByteBudgetController, MemoryPressureSource, PressureSource, UnifiedPressure};
 
 /// The constructed self-regulation governor: shared pressure + byte budget.
@@ -40,6 +40,7 @@ use super::{ByteBudgetController, MemoryPressureSource, PressureSource, UnifiedP
 pub struct SelfRegulationGovernor {
     pressure: Arc<UnifiedPressure>,
     budget: Arc<ByteBudgetController>,
+    hop: Option<Hop>,
 }
 
 impl SelfRegulationGovernor {
@@ -58,6 +59,22 @@ impl SelfRegulationGovernor {
     #[must_use]
     pub fn budget(&self) -> Arc<ByteBudgetController> {
         Arc::clone(&self.budget)
+    }
+
+    /// The longest the pressure latch holds: with `self_regulation.hop_depth`
+    /// set, that depth's hold, which the factory also gives a gRPC receive
+    /// server, else `self_regulation.max_hold_secs`. Zero is no bound.
+    #[must_use]
+    pub fn max_hold(&self) -> Duration {
+        self.pressure.max_hold()
+    }
+
+    /// The deadline to give the next hop, a gRPC `send_timeout_ms` or a
+    /// producer's `message.timeout.ms`, when `self_regulation.hop_depth` is
+    /// set, else `None`.
+    #[must_use]
+    pub fn next_hop_deadline(&self) -> Option<Duration> {
+        self.hop.map(|hop| hop.next_hop_deadline)
     }
 
     /// Build an [`InboundGate`](super::InboundGate) for a given source label
@@ -114,15 +131,21 @@ impl SelfRegulationConfig {
             return None;
         }
 
+        // Load refuses a depth past the ladder, so only a hand-built config
+        // reaches the fallback to `max_hold_secs`.
+        let hop = self.hop().unwrap_or_else(|reason| {
+            tracing::warn!(%reason, "invalid self_regulation.hop_depth; using max_hold_secs");
+            None
+        });
+        let max_hold = hop.map_or(Duration::from_secs(self.max_hold_secs), |hop| hop.hold);
+
         // ONE pressure governor over a single HARD memory source. New SOFT
         // sources (CPU, queue depth) plug in via `add_source` with zero
         // change to the gate / budget APIs.
         let sources: Vec<Arc<dyn PressureSource>> =
             vec![Arc::new(MemoryPressureSource::new(memory_guard)) as Arc<dyn PressureSource>];
-        let pressure = Arc::new(
-            UnifiedPressure::new(sources, self.hysteresis())
-                .with_max_hold(Duration::from_secs(self.max_hold_secs)),
-        );
+        let pressure =
+            Arc::new(UnifiedPressure::new(sources, self.hysteresis()).with_max_hold(max_hold));
 
         // ONE byte-budget controller (AIMD lever) over the SAME pressure, so
         // its memory HARD override consults the same latch the gate does.
@@ -136,11 +159,17 @@ impl SelfRegulationConfig {
             pause_above = self.pause_above,
             resume_below = self.resume_below,
             max_hold_secs = self.max_hold_secs,
+            hop_depth = ?self.hop_depth,
+            max_hold = ?max_hold,
             start_byte_budget = budget.byte_budget(),
             "self-regulation governor enabled (default-on)"
         );
 
-        Some(SelfRegulationGovernor { pressure, budget })
+        Some(SelfRegulationGovernor {
+            pressure,
+            budget,
+            hop,
+        })
     }
 }
 
@@ -197,6 +226,63 @@ mod tests {
         .build(guard())
         .expect("enabled");
         assert_eq!(unbounded.pressure().max_hold(), Duration::ZERO);
+    }
+
+    /// `hop_depth` takes the hold and the next-hop deadline from the ladder in
+    /// place of `max_hold_secs`, and a depth past the ladder keeps
+    /// `max_hold_secs` for a hand-built config.
+    #[cfg(feature = "transport")]
+    #[test]
+    fn hop_depth_sets_the_hold_and_the_next_hop_deadline() {
+        let secs = |s: f64| Duration::from_secs_f64(s);
+        let cases: [(Option<u8>, u64, Duration, Option<Duration>); 6] = [
+            (None, 30, secs(30.0), None),
+            (Some(0), 30, secs(25.0), Some(secs(20.0))),
+            (Some(1), 30, secs(18.0), Some(secs(15.0))),
+            (Some(1), 0, secs(18.0), Some(secs(15.0))),
+            (Some(3), 30, secs(9.0), Some(secs(5.0))),
+            (Some(4), 30, secs(30.0), None),
+        ];
+        for (hop_depth, max_hold_secs, hold, deadline) in cases {
+            let gov = SelfRegulationConfig {
+                max_hold_secs,
+                hop_depth,
+                ..Default::default()
+            }
+            .build(guard())
+            .expect("enabled");
+            assert_eq!(gov.max_hold(), hold, "hold at {hop_depth:?}");
+            assert_eq!(
+                gov.next_hop_deadline(),
+                deadline,
+                "deadline at {hop_depth:?}"
+            );
+        }
+
+        let past = SelfRegulationConfig {
+            hop_depth: Some(4),
+            ..Default::default()
+        };
+        let refused = past.hop().expect_err("depth 4 is past the ladder");
+        assert!(
+            refused.contains("the deepest rung is depth 3"),
+            "names the deepest rung: {refused}"
+        );
+    }
+
+    /// Without the ladder, a depth is refused and the governor keeps
+    /// `max_hold_secs`.
+    #[cfg(not(feature = "transport"))]
+    #[test]
+    fn hop_depth_needs_the_transport_feature() {
+        let cfg = SelfRegulationConfig {
+            hop_depth: Some(0),
+            ..Default::default()
+        };
+        assert!(cfg.hop().expect_err("no ladder").contains("`transport`"));
+        let gov = cfg.build(guard()).expect("enabled");
+        assert_eq!(gov.max_hold(), Duration::from_secs(30));
+        assert_eq!(gov.next_hop_deadline(), None);
     }
 
     #[test]

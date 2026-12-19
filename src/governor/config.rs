@@ -31,6 +31,8 @@
 //! gate, no byte-budget controller -- so every `Option` stays `None` and the
 //! data path is the original whole-batch loop.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 use super::source::DEFAULT_MAX_HOLD_SECS;
@@ -131,6 +133,15 @@ pub struct SelfRegulationConfig {
     /// hold re-arms if pressure is still at `pause_above`. Default `30`;
     /// `0` holds until pressure falls to `resume_below`, however long.
     pub max_hold_secs: u64,
+
+    /// This hop's depth in a chain of hops that each hold their sender's
+    /// answer until the next hop has the records, `0` facing the original
+    /// sender. Set, the hold is that depth's rung of `HoldLadder::DEFAULT`
+    /// (`transport::hold`) and replaces `max_hold_secs`, and
+    /// [`SelfRegulationGovernor::next_hop_deadline`](super::SelfRegulationGovernor::next_hop_deadline)
+    /// gives the deadline for the next hop. A depth past the ladder fails
+    /// `from_cascade`. Default unset.
+    pub hop_depth: Option<u8>,
 }
 
 impl Default for SelfRegulationConfig {
@@ -143,8 +154,45 @@ impl Default for SelfRegulationConfig {
             target_rho: default_target_rho(),
             md_factor: default_md_factor(),
             max_hold_secs: default_max_hold_secs(),
+            hop_depth: None,
         }
     }
+}
+
+/// A hop's hold and the deadline it gives the next hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Hop {
+    pub(super) hold: Duration,
+    pub(super) next_hop_deadline: Duration,
+}
+
+/// The rung of the default ladder at `depth`.
+#[cfg(feature = "transport")]
+fn hop_at(depth: u8) -> Result<Hop, String> {
+    use crate::transport::hold::HoldLadder;
+
+    let ladder = HoldLadder::DEFAULT;
+    ladder
+        .rung(usize::from(depth))
+        .map(|rung| Hop {
+            hold: rung.hold,
+            next_hop_deadline: rung.next_hop_deadline,
+        })
+        .ok_or_else(|| {
+            let deepest = ladder.rungs().count().saturating_sub(1);
+            format!(
+                "self_regulation.hop_depth {depth} is past the hold ladder: \
+                 the deepest rung is depth {deepest}"
+            )
+        })
+}
+
+/// The hold ladder is in the `transport` feature.
+#[cfg(not(feature = "transport"))]
+fn hop_at(depth: u8) -> Result<Hop, String> {
+    Err(format!(
+        "self_regulation.hop_depth {depth} needs the `transport` feature, which holds the ladder"
+    ))
 }
 
 impl SelfRegulationConfig {
@@ -157,9 +205,22 @@ impl SelfRegulationConfig {
     /// # Errors
     ///
     /// [`CascadeError`](crate::cascade::CascadeError) when the `self_regulation` section
-    /// is present but does not parse.
+    /// is present but does not parse, or its `hop_depth` is past the hold
+    /// ladder.
     pub fn from_cascade() -> Result<Self, crate::cascade::CascadeError> {
-        crate::cascade::section("self_regulation")
+        let config: Self = crate::cascade::section("self_regulation")?;
+        config
+            .hop()
+            .map_err(|reason| crate::cascade::CascadeError {
+                key: "self_regulation".to_string(),
+                reason,
+            })?;
+        Ok(config)
+    }
+
+    /// The rung `hop_depth` puts this hop on, or `None` while it is unset.
+    pub(super) fn hop(&self) -> Result<Option<Hop>, String> {
+        self.hop_depth.map(hop_at).transpose()
     }
 
     /// Build the [`Hysteresis`] band from the config.
@@ -207,6 +268,7 @@ mod tests {
         assert!(cfg.enabled, "governor is ON by default (opt-out)");
         assert_eq!(cfg.profile, SelfRegulationProfile::Throughput);
         assert_eq!(cfg.max_hold_secs, 30, "a hold is bounded by default");
+        assert_eq!(cfg.hop_depth, None, "no hop depth by default");
     }
 
     /// `max_hold_secs` reads from the section like its siblings, and `0` is
@@ -225,6 +287,31 @@ mod tests {
         let cfg: SelfRegulationConfig =
             crate::yaml::from_str("enabled: true\n", "test", crate::yaml::Profile::Config).unwrap();
         assert_eq!(cfg.max_hold_secs, 30, "absent -> default");
+    }
+
+    /// A `hop_depth` past the ladder fails the load, naming the deepest rung.
+    #[cfg(all(feature = "config", feature = "transport"))]
+    #[test]
+    fn from_cascade_refuses_a_hop_depth_past_the_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.yaml"),
+            "self_regulation:\n  hop_depth: 4\n",
+        )
+        .unwrap();
+        crate::config::setup(crate::config::ConfigOptions {
+            config_paths: vec![dir.path().to_path_buf()],
+            ..crate::config::ConfigOptions::default()
+        })
+        .unwrap();
+
+        let refused = SelfRegulationConfig::from_cascade().expect_err("depth 4 is past the ladder");
+        assert_eq!(refused.key, "self_regulation");
+        assert!(
+            refused.reason.contains("the deepest rung is depth 3"),
+            "{}",
+            refused.reason
+        );
     }
 
     #[test]
