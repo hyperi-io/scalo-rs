@@ -2222,6 +2222,13 @@ impl KafkaTransport {
         self.destinations.lock().missing_topics()
     }
 
+    /// Whether a send to `topic` failed with an unknown-topic error and no
+    /// later send to it has been delivered. A send to it still goes out.
+    #[must_use]
+    pub fn is_destination_missing(&self, topic: &str) -> bool {
+        self.destinations.lock().is_missing(topic)
+    }
+
     /// Get the consumer's metrics snapshot.
     ///
     /// Returns statistics collected via librdkafka callbacks. Includes
@@ -6548,11 +6555,21 @@ mod tests {
             !transport.is_healthy(),
             "a missing destination fails readiness"
         );
+        assert!(transport.is_destination_missing("absent"));
+        assert!(
+            !transport.is_destination_missing("never-sent"),
+            "a topic never sent to is not missing"
+        );
         assert!(delivered("other").is_ok());
         assert!(transport.is_healthy(), "another topic delivers");
         assert_eq!(
             transport.missing_destinations(),
             ["absent"],
+            "another topic's delivery leaves it missing"
+        );
+        assert!(
+            transport.is_destination_missing("absent")
+                && !transport.is_destination_missing("other"),
             "another topic's delivery leaves it missing"
         );
         assert!(delivered("absent").is_ok());
@@ -6561,6 +6578,7 @@ mod tests {
             Vec::<String>::new(),
             "a delivery to it clears it"
         );
+        assert!(!transport.is_destination_missing("absent"));
     }
 
     #[test]
