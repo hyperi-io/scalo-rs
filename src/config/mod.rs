@@ -72,6 +72,8 @@ pub mod env_compat;
 mod env_text;
 mod extract_error;
 pub mod flat_env;
+#[cfg(any(feature = "transport-kafka-config", feature = "dlq"))]
+pub(crate) mod flat_vars;
 mod load;
 mod managed;
 pub mod registry;

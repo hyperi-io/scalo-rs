@@ -24,6 +24,8 @@ transport:
 
 The cascade does not expand `${...}` in a file, so set `sasl_password` in the environment ([../core-pillars/config.md](../core-pillars/config.md)).
 
+An app that holds a `KafkaConfig` layers the flat env names over the cascade with `self.kafka.apply_flat_env("MY_APP_KAFKA")` in its `ApplyFlatEnv` impl. That reads `MY_APP_KAFKA_BOOTSTRAP_SERVERS`, `MY_APP_KAFKA_SASL_MECHANISM` and the rest of `KafkaConfig::env_var_docs("MY_APP_KAFKA")`. An unset or empty variable leaves the loaded value, and the standard `KAFKA_*` name is the fallback. `KafkaConfig::from_env(prefix)` is the same names on a default config.
+
 ---
 
 ## Providers
