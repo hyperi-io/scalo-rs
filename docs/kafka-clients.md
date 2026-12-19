@@ -20,6 +20,8 @@ With `topics` empty and `auto_discover: true`, the transport subscribes to the b
 
 Each listing is a metadata fetch of up to 10 s, run on tokio's blocking pool so it never holds a runtime worker. The listing builds a `KafkaAdmin`, fetches and drops it, so no client sits unpolled between refreshes. `TopicResolver::new` builds one and drops it too, so a config librdkafka rejects fails construction rather than every refresh. A `KafkaAdmin`'s two handles never emit librdkafka statistics, whatever the profile or `librdkafka_overrides` set, because nothing polls them for it.
 
+`topic_pins` names topics the transport always subscribes to, in the explicit list and in discovery alike. A pin skips `topic_include`, `topic_exclude` and the suppression rules, and stays subscribed while the broker has no such topic.
+
 A broker that does not answer at construction is not fatal. The transport logs a warning with the error, builds subscribed to nothing, and the first refresh that lists the matching topics subscribes it. With `topic_refresh_secs: 0` nothing would recover, so construction fails with `TransportError::Admin`. Explicit `topics` never contact the broker at construction: librdkafka connects later.
 
 `close()`, or dropping the transport, ends the refresh loop at once, even while a fetch is still waiting on the broker.

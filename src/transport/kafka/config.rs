@@ -1185,6 +1185,13 @@ pub struct KafkaConfig {
     #[serde(default = "default_topic_exclude")]
     pub topic_exclude: Vec<String>,
 
+    /// Topics always subscribed, on top of `topics` or what auto-discovery
+    /// finds. A pin skips `topic_include`, `topic_exclude` and the suppression
+    /// rules, and stays subscribed while the broker has no such topic.
+    /// Ignored when `group` is empty.
+    #[serde(default)]
+    pub topic_pins: Vec<String>,
+
     /// Periodic topic refresh interval in seconds (0 = disabled).
     /// Only applies when `topics` is empty (auto-discovery mode).
     /// Above 0, a broker that cannot list its topics at construction is not
@@ -1454,6 +1461,7 @@ impl fmt::Debug for KafkaConfig {
             .field("auto_discover", &self.auto_discover)
             .field("topic_include", &self.topic_include)
             .field("topic_exclude", &self.topic_exclude)
+            .field("topic_pins", &self.topic_pins)
             .field("topic_refresh_secs", &self.topic_refresh_secs)
             .field("topic_suppression_rules", &self.topic_suppression_rules)
             .field("security_protocol", &self.security_protocol)
@@ -1582,6 +1590,7 @@ impl Default for KafkaConfig {
             auto_discover: false,
             topic_include: Vec::new(),
             topic_exclude: default_topic_exclude(),
+            topic_pins: Vec::new(),
             topic_refresh_secs: default_topic_refresh_secs(),
             topic_suppression_rules: default_topic_suppression_rules(),
             security_protocol: default_security_protocol(),
@@ -3398,6 +3407,12 @@ mod tests {
             );
         }
         assert!(!config.auto_discover);
+        assert_eq!(config.topic_pins, [] as [std::string::String; 0]);
+        let pinned: KafkaConfig =
+            serde_json::from_str(r#"{"topic_pins": ["keep"]}"#).expect("a config with pins");
+        assert_eq!(pinned.topic_pins, ["keep"]);
+        let bare: KafkaConfig = serde_json::from_str("{}").expect("an empty config");
+        assert!(bare.topic_pins.is_empty(), "pins default to none");
         assert_eq!(config.topic_refresh_secs, 60);
         assert_eq!(config.topic_suppression_rules.len(), 1);
         assert_eq!(config.topic_suppression_rules[0].preferred_suffix, "_load");
