@@ -409,7 +409,7 @@ impl<W: io::Write> MaskingWriter<W> {
                 self.line = escaped;
             }
         } else if let Some(scrubber) = self.scrubber.as_deref() {
-            redact_text_line(&mut self.line, scrubber);
+            scrub_line(scrubber, &mut self.line, TextBytes, |text| text.0);
         }
         if self.max_line_bytes > 0 && self.line.len() > self.max_line_bytes {
             let cut = truncate_line(
@@ -524,8 +524,6 @@ fn string_cuts(bytes: &[u8]) -> Option<(Vec<usize>, usize)> {
 thread_local! {
     /// This thread's spare log line buffer.
     static SPARE_LINE: Spare<u8> = const { Cell::new(Vec::new()) };
-    /// This thread's spare buffer for a text line with its colour stripped.
-    static SPARE_PLAIN: Spare<u8> = const { Cell::new(Vec::new()) };
     /// This thread's key index and splice buffer for JSON lines.
     static KEYS: std::cell::RefCell<(KeyIndex, Vec<u8>)> =
         const { std::cell::RefCell::new((KeyIndex::new(), Vec::new())) };
@@ -575,23 +573,6 @@ fn count_redactions(report: &Report) {
     }
     #[cfg(not(feature = "metrics"))]
     let _ = report;
-}
-
-/// Scrub a text log line in place. A coloured `name=value` only reads as a
-/// pair with its escapes gone, so a line holding a find is written without
-/// colour. Returns whether the line changed.
-fn redact_text_line(line: &mut Vec<u8>, scrubber: &Scrubber) -> bool {
-    if !line.contains(&0x1b) {
-        return scrub_line(scrubber, line, TextBytes, |text| text.0);
-    }
-    let mut plain = spare::take(&SPARE_PLAIN);
-    strip_ansi(line, &mut plain);
-    let changed = scrub_line(scrubber, &mut plain, TextBytes, |text| text.0);
-    if changed {
-        std::mem::swap(line, &mut plain);
-    }
-    spare::give_back(&SPARE_PLAIN, plain);
-    changed
 }
 
 /// Inject service fields and redact sensitive fields in a JSON log line, in
@@ -1337,14 +1318,18 @@ mod tests {
     }
 
     #[test]
-    fn a_coloured_text_line_is_masked_and_a_clean_one_keeps_its_colour() {
-        let coloured =
-            "\x1b[33m WARN\x1b[0m login \x1b[3mpassword\x1b[0m\x1b[2m=\x1b[0m\"hunter2\"\n";
+    fn a_coloured_text_line_is_masked_and_keeps_its_colour() {
+        let split = "\x1b[33m WARN\x1b[0m login \x1b[3mpassword\x1b[0m\x1b[2m=\x1b[0m\"hunter2\"\n";
+        let wrapped = "\x1b[31mpassword=hunter2\x1b[0m\n";
         let clean = "\x1b[33m WARN\x1b[0m login \x1b[3muser\x1b[0m\x1b[2m=\x1b[0m\"svc\"\n";
         for (line, expected) in [
             (
-                coloured,
-                " WARN login password=\"[CREDENTIAL_FIELD_REDACTED]\"\n",
+                split,
+                "\x1b[33m WARN\x1b[0m login \x1b[3mpassword\x1b[0m\x1b[2m=\x1b[0m\"[CREDENTIAL_FIELD_REDACTED]\"\n",
+            ),
+            (
+                wrapped,
+                "\x1b[31mpassword=[CREDENTIAL_FIELD_REDACTED]\x1b[0m\n",
             ),
             (clean, clean),
         ] {
@@ -1406,7 +1391,7 @@ mod tests {
         let scrubber = defaults().unwrap();
         for (what, line, secret) in cases {
             let mut bytes = line.into_bytes();
-            redact_text_line(&mut bytes, &scrubber);
+            scrub_line(&scrubber, &mut bytes, TextBytes, |text| text.0);
             let out = String::from_utf8_lossy(&bytes);
             assert!(
                 !out.contains(secret),
