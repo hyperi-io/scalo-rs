@@ -26,7 +26,7 @@ pub struct KedaContract {
 }
 ```
 
-`KedaContract::default()` shape:
+`KedaContract::default()` values:
 
 | Field | Default |
 | --- | --- |
