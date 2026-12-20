@@ -30,8 +30,12 @@ use hyper_util::client::proxy::matcher::Matcher;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
-use tonic::codegen::Service;
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    feature = "tls"
+))]
+use tower::Service;
 
 use crate::sensitive::SensitiveString;
 use crate::transport::error::{TransportError, TransportResult};
@@ -612,9 +616,13 @@ fn bracketed(host: &str) -> String {
     }
 }
 
-/// tonic's connector: each dial goes through [`ProxyDialer`], or to where a
-/// caller's resolver says, and the channel runs its TLS over the stream.
-#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
+/// The dial for a TLS client: each connection goes through [`ProxyDialer`], or
+/// to where a caller's resolver says, and the client runs its TLS over the stream.
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    feature = "tls"
+))]
 #[derive(Clone)]
 pub(crate) struct Connector {
     dialer: ProxyDialer,
@@ -624,7 +632,11 @@ pub(crate) struct Connector {
     resolved: Option<crate::transport::resolver::ResolvedDial>,
 }
 
-#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    feature = "tls"
+))]
 impl Connector {
     /// `direct` dials whatever the proxy does not cover.
     pub(crate) fn new(
@@ -652,13 +664,18 @@ impl Connector {
 
     /// Route every dial as a TLS one, whatever its URI's scheme, for a channel
     /// that runs TLS over an `http://` dial URI.
+    #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
     pub(crate) fn for_tls(mut self) -> Self {
         self.tls = true;
         self
     }
 }
 
-#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    feature = "tls"
+))]
 impl Service<http::Uri> for Connector {
     type Response = hyper_util::rt::TokioIo<TcpStream>;
     type Error = Box<dyn std::error::Error + Send + Sync>;

@@ -6191,6 +6191,7 @@ dependencies = [
  "http",
  "httpdate",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "jiff 1.1.1",
  "jsonschema",

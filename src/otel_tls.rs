@@ -108,24 +108,12 @@ pub(crate) fn tls_needs_feature<'de, D: serde::Deserializer<'de>>(
 
 #[cfg(feature = "tls")]
 mod https {
-    use std::fmt;
-    use std::future::Future;
-    use std::io;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
-    use hyper_util::rt::TokioIo;
     use opentelemetry_http::hyper::HyperClient;
     use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
-    use rustls_pki_types::ServerName;
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-    use tokio::net::TcpStream;
-    use tonic::codegen::Service;
 
-    use crate::tls::ClientTlsConfig;
+    use crate::tls::{ClientTlsConfig, ConnectorOptions, HttpsConnector};
     use crate::tonic_tls::{ChannelTls, TlsConnector, plain_tcp};
 
     /// The tonic channel a gRPC exporter sends to `endpoint` on, and `None`
@@ -168,15 +156,10 @@ mod https {
                 .to_string());
         }
         let runtime = runtime()?;
-        let built = crate::tls::build_client_tls(&tls).map_err(|e| e.to_string())?;
-        let mut config = (*built).clone();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let mut tcp = plain_tcp();
-        tcp.set_connect_timeout(Some(timeout));
-        let connector = HttpsConnector {
-            tcp,
-            tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
-        };
+        let options = ConnectorOptions::new()
+            .connect_timeout(timeout)
+            .alpn_http1();
+        let connector = HttpsConnector::new(&tls, options).map_err(|e| e.to_string())?;
         Ok(Some(HttpsExportClient {
             client: HyperClient::new(connector, timeout, None),
             runtime,
@@ -206,94 +189,6 @@ mod https {
             self.runtime
                 .spawn(async move { client.send_bytes(request).await })
                 .await?
-        }
-    }
-
-    /// hyper's connector for an HTTPS exporter: a TCP dial, then the client
-    /// handshake, checking the server against the URI's host.
-    #[derive(Clone)]
-    pub(super) struct HttpsConnector {
-        tcp: HttpConnector,
-        tls: tokio_rustls::TlsConnector,
-    }
-
-    impl fmt::Debug for HttpsConnector {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("HttpsConnector").finish_non_exhaustive()
-        }
-    }
-
-    type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-    impl Service<http::Uri> for HttpsConnector {
-        type Response = TokioIo<TlsIo>;
-        type Error = BoxError;
-        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            self.tcp.poll_ready(cx).map_err(Into::into)
-        }
-
-        fn call(&mut self, uri: http::Uri) -> Self::Future {
-            let host = uri
-                .host()
-                .map(|host| host.trim_matches(['[', ']']).to_string());
-            let dial = self.tcp.call(uri);
-            let tls = self.tls.clone();
-            Box::pin(async move {
-                let name = ServerName::try_from(host.ok_or("the endpoint names no host")?)?;
-                let tcp = dial.await?.into_inner();
-                Ok(TokioIo::new(TlsIo(tls.connect(name, tcp).await?)))
-            })
-        }
-    }
-
-    /// A client TLS stream, as hyper's client takes a connection.
-    pub(super) struct TlsIo(tokio_rustls::client::TlsStream<TcpStream>);
-
-    impl Connection for TlsIo {
-        fn connected(&self) -> Connected {
-            self.0.get_ref().0.connected()
-        }
-    }
-
-    impl AsyncRead for TlsIo {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
-        }
-    }
-
-    impl AsyncWrite for TlsIo {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            buf: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
-        }
-
-        fn poll_write_vectored(
-            self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-            bufs: &[io::IoSlice<'_>],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.get_mut().0).poll_write_vectored(cx, bufs)
-        }
-
-        fn is_write_vectored(&self) -> bool {
-            self.0.is_write_vectored()
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().0).poll_flush(cx)
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
         }
     }
 }
@@ -432,6 +327,37 @@ pub(crate) mod test_collector {
 mod tests {
     use super::*;
     use crate::tls::{ClientTlsConfig, TrustChoice};
+
+    /// The HTTP exporter offers ALPN `http/1.1` and never h2, as a gateway that
+    /// requires ALPN needs, even against a server that prefers h2.
+    #[tokio::test]
+    async fn the_http_exporter_offers_alpn_http1_and_never_h2() {
+        use opentelemetry_http::{Bytes, HttpClient};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = crate::tls::test_pki::TestCa::new("otlp alpn ca");
+        let ca_path = dir.path().join("ca.pem");
+        tokio::fs::write(&ca_path, ca.pem()).await.unwrap();
+        let section = ClientTlsConfig {
+            trust: TrustChoice::Bundle,
+            ca_paths: vec![ca_path],
+            ..ClientTlsConfig::default()
+        };
+        let port = crate::tls::test_pki::alpn_server(&ca).await.port();
+        let endpoint = format!("https://localhost:{port}");
+
+        let client = https::http_client(&endpoint, Some(&section), Duration::from_secs(5))
+            .unwrap()
+            .expect("an https endpoint builds a client");
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(format!("{endpoint}/v1/metrics"))
+            .body(Bytes::from_static(b"{}"))
+            .unwrap();
+        let response = client.send_bytes(request).await.unwrap();
+
+        assert_eq!(response.body().as_ref(), b"http/1.1");
+    }
 
     /// Each `tls` section an endpoint cannot take fails the build naming why,
     /// and an `http://` endpoint with none leaves the exporter its own

@@ -235,7 +235,7 @@ transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo"
 # OTLP log records and metrics over gRPC or HTTP/protobuf, with no protoc to build: docs/transport/otlp.md
 transport-otlp = ["transport", "transport-proxy", "tls", "reqwest", "dep:httpdate", "bytes", "tokio", "dep:tonic", "tonic/default", "dep:hyper-util", "dep:prost", "dep:tonic-types", "dep:opentelemetry-proto", "dep:opentelemetry", "opentelemetry_sdk", "dep:opentelemetry-resource-detectors", "dep:flate2", "tonic/gzip", "base64", "dep:jiff"]
 # One egress proxy setting for the stream transports: src/transport/proxy.rs
-transport-proxy = ["transport", "tokio", "dep:http", "dep:hyper-util", "hyper-util/client-proxy", "dep:system-configuration", "dep:windows", "windows/Win32_Networking_WinHttp"]
+transport-proxy = ["transport", "tokio", "dep:http", "dep:hyper-util", "dep:socket2", "tower", "hyper-util/client-proxy", "dep:system-configuration", "dep:windows", "windows/Win32_Networking_WinHttp"]
 # A real Squid for proxy tests. Needs a Docker daemon at test time.
 transport-proxy-test-support = ["transport-proxy", "deployment-test-support", "dep:uuid"]
 transport-all = ["transport-memory", "transport-kafka", "transport-grpc", "transport-file", "transport-pipe", "transport-http", "transport-syslog", "transport-otlp"]
@@ -246,7 +246,7 @@ secrets-aws = ["secrets", "aws-config", "aws-sdk-secretsmanager"]
 secrets-all = ["secrets-vault", "secrets-aws"]
 
 # docs/api/tls.md
-tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:arc-swap", "dep:sha2", "dep:zeroize", "base64", "serde_json", "tokio", "tracing"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:arc-swap", "dep:sha2", "dep:zeroize", "base64", "serde_json", "tokio", "tracing", "dep:hyper-util", "dep:http", "dep:hyper-rustls", "tower"]
 
 # The wasmtime host runtime. Off by default and out of `full`: it adds the compiler to the build.
 wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:sha2", "dep:sigstore-verify", "dep:arc-swap", "metrics-core", "tokio", "tracing"]
@@ -345,6 +345,8 @@ rustls-platform-verifier = { version = ">=0.7.1, <0.8", optional = true }
 rustls-pki-types = { version = ">=1.16.0, <2", features = ["std"], optional = true }
 # The provider comes from the rustls entry above.
 tokio-rustls = { version = ">=0.26.6, <0.27", default-features = false, features = ["logging", "tls12"], optional = true }
+# The HTTPS connector on `tls`: the URI-host name check and the stream wrapper. No provider feature, so no crypto crate is added.
+hyper-rustls = { version = ">=0.27.10, <0.28", default-features = false, features = ["http1", "tls12"], optional = true }
 
 axum = { version = ">=0.8.9, <0.9", optional = true }
 tower = { version = ">=0.5.3, <0.6", features = ["limit", "timeout", "load-shed", "retry", "util"], optional = true }

@@ -503,6 +503,56 @@ pub(crate) async fn https_server(
     addr
 }
 
+/// A TLS server on `localhost` for `ca`'s leaf, offering h2 first and then
+/// http/1.1, that answers each request with the ALPN protocol it agreed, or
+/// `none`, as the body of a 200.
+pub(crate) async fn alpn_server(ca: &TestCa) -> SocketAddr {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let leaf = ca.server("connector test");
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![leaf.der.clone()],
+        PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes()).unwrap(),
+    )
+    .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut request = [0_u8; 1024];
+                let _ = stream.read(&mut request).await;
+                let agreed = stream
+                    .get_ref()
+                    .1
+                    .alpn_protocol()
+                    .map_or("none".to_string(), |p| {
+                        String::from_utf8_lossy(p).into_owned()
+                    });
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{agreed}",
+                    agreed.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
 /// Connect to `addr` and run the client handshake for `localhost`.
 pub(crate) async fn connect(
     connector: &TlsConnector,

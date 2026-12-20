@@ -66,6 +66,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::{NamedGroup, ProtocolVersion};
 
 mod client;
+mod connector;
 mod exception;
 mod failure;
 pub(crate) mod hybrid;
@@ -90,6 +91,7 @@ pub(crate) mod test_pki;
 pub use client::{ClientIdentity, ClientTls, build_client_tls};
 #[cfg(feature = "http")]
 pub(crate) use client::{NoRoots, build_client_tls_with};
+pub use connector::{ConnectorOptions, HttpsConnector};
 #[cfg(feature = "transport-kafka-config")]
 pub(crate) use exception::OpenSslAdditions;
 pub use exception::names_report;
