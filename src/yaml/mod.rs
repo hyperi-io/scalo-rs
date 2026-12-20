@@ -24,6 +24,7 @@
 //! | `<<: *anchor` merge keys | Merged into the mapping |
 //! | `.inf`, `.nan` where any type is accepted | An error. A typed `f64` field still reads them |
 //! | `!!binary` into a `String` field | The text as written |
+//! | A quoted or block scalar, such as `'16'`, into a number or `bool` field | An error at that line. Write `16`, or tag it `!!int '16'` |
 //! | `0123`, `1_000` where any type is accepted | The numbers `123` and `1000`. A typed `String` field keeps the text. [`from_str_reporting`] lints them |
 //! | More than one document | An error |
 //!

@@ -94,10 +94,12 @@ fn number_shapes(text: &str, lints: &mut Vec<Lint>) {
         // Stopping is the safe answer if it is not.
         let Ok((event, span)) = item else { return };
         match event {
-            Event::Scalar(value, style, _, tag) => {
+            Event::Scalar {
+                value, style, tag, ..
+            } => {
                 let is_key = take_node(&mut frames);
                 if !is_key
-                    && style == ScalarStyle::Plain
+                    && matches!(style, ScalarStyle::Plain { .. })
                     && tag.is_none()
                     && let Some(shape) = number_shape(&value)
                 {
@@ -108,18 +110,18 @@ fn number_shapes(text: &str, lints: &mut Vec<Lint>) {
                     });
                 }
             }
-            Event::Alias(_) => {
+            Event::Alias { .. } | Event::UnresolvedAlias { .. } => {
                 take_node(&mut frames);
             }
-            Event::SequenceStart(..) => {
+            Event::SequenceStart { .. } => {
                 take_node(&mut frames);
                 frames.push(Frame::Sequence);
             }
-            Event::MappingStart(..) => {
+            Event::MappingStart { .. } => {
                 take_node(&mut frames);
                 frames.push(Frame::Mapping(true));
             }
-            Event::SequenceEnd | Event::MappingEnd => {
+            Event::SequenceEnd { .. } | Event::MappingEnd { .. } => {
                 frames.pop();
             }
             _ => {}

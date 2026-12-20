@@ -150,6 +150,27 @@ fn leading_zero_and_underscore_numbers_by_target() {
 }
 
 #[test]
+fn quoted_scalars_are_text_and_never_fill_a_number_or_bool() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct Typed {
+        n: u16,
+        f: f64,
+        b: bool,
+    }
+    for (text, line) in [
+        ("n: '16'\nf: 1.5\nb: true\n", 1),
+        ("n: 16\nf: \"1.5\"\nb: true\n", 2),
+        ("n: 16\nf: 1.5\nb: |\n  true\n", 4),
+    ] {
+        let err = config::<Typed>(text).unwrap_err();
+        assert_eq!(err.line, Some(line), "{text:?}: {err}");
+    }
+    assert!(config::<Typed>("n: !!int '16'\nf: 1.5\nb: true\n").is_ok());
+    assert_eq!(value("n: '16'\n")["n"], json!("16"));
+}
+
+#[test]
 fn more_than_one_document_is_refused() {
     assert!(config::<Text>("s: a\n---\ns: b\n").is_err());
     assert!(to_value("s: a\n---\ns: b\n", "t", Profile::Data).is_err());
