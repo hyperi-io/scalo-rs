@@ -463,7 +463,9 @@ fn counted_record(frame: &[u8], limits: &DecodeLimits) -> Option<usize> {
 }
 
 /// The records of `unit` under a built-in split. The bytes of each item the
-/// scanner reports malformed go to `Decoded::malformed`.
+/// scanner reports malformed go to `Decoded::malformed`. Elements a missing
+/// comma separates are one malformed item, from the first one's start to the
+/// last one's end, so no half of a broken pair loads.
 ///
 /// # Errors
 ///
@@ -479,15 +481,37 @@ fn decode_lines<'a>(
     let mut decoded = Decoded::default();
     // Where the frame being read began, so an oversize one is handed back whole.
     let (mut at, mut start) = (0, 0);
+    // The record just pushed, and the elements missing commas join.
+    let mut last: Option<Range<usize>> = None;
+    let mut joined: Option<Joined> = None;
     loop {
         let rest = &unit[at..];
         let held = decoded.records.len() + decoded.oversize.len() + decoded.malformed.len();
-        match scanner.next(rest, true) {
+        let step = scanner.next(rest, true);
+        if !matches!(
+            step,
+            ScanStep::Record { .. } | ScanStep::Malformed { .. } | ScanStep::Skip { .. }
+        ) {
+            flush_joined(&mut joined, unit, &mut decoded, limits, held)?;
+        }
+        match step {
             ScanStep::Record { consume, record } => {
                 let record = lines.trim(rest, record, consume, true);
                 if !record.is_empty() {
-                    limits.check_records(held)?;
-                    decoded.records.push(&rest[record]);
+                    let span = at + record.start..at + record.end;
+                    match joined.as_mut() {
+                        Some(run) if run.due => {
+                            run.span.end = span.end;
+                            run.due = false;
+                            run.elements += 1;
+                        }
+                        _ => {
+                            flush_joined(&mut joined, unit, &mut decoded, limits, held)?;
+                            limits.check_records(held)?;
+                            decoded.records.push(&unit[span.clone()]);
+                        }
+                    }
+                    last = Some(span);
                 }
                 at += consume;
                 start = at;
@@ -495,6 +519,7 @@ fn decode_lines<'a>(
             ScanStep::Oversize {
                 consume, len, cut, ..
             } => {
+                last = None;
                 limits.check_records(held)?;
                 at += consume;
                 decoded
@@ -505,7 +530,7 @@ fn decode_lines<'a>(
                     return Err(FramingError::UnexpectedEof);
                 }
             }
-            // A report can drop no bytes, as a missing comma does: the next step reads on.
+            // A missing comma is a report with no bytes of its own.
             ScanStep::Malformed {
                 consume, offset, ..
             } => {
@@ -513,8 +538,21 @@ fn decode_lines<'a>(
                 let from = usize::try_from(offset).map_or(at, |offset| offset.min(at));
                 let item = &unit[from..at];
                 let item = &item[without_whitespace(item)];
-                // A missing comma marks a place between two elements that are both records.
-                if !item.is_empty() {
+                if item.is_empty() {
+                    // A missing comma: the element before it joins the next.
+                    if let Some(run) = joined.as_mut() {
+                        run.due = true;
+                    } else if let Some(span) = last.take() {
+                        decoded.records.pop();
+                        joined = Some(Joined {
+                            span,
+                            due: true,
+                            elements: 1,
+                        });
+                    }
+                } else {
+                    flush_joined(&mut joined, unit, &mut decoded, limits, held)?;
+                    last = None;
                     limits.check_records(held)?;
                     decoded.malformed.push(item);
                 }
@@ -539,7 +577,38 @@ fn decode_lines<'a>(
             _ => break,
         }
     }
+    let held = decoded.records.len() + decoded.oversize.len() + decoded.malformed.len();
+    flush_joined(&mut joined, unit, &mut decoded, limits, held)?;
     Ok(decoded)
+}
+
+/// Elements a missing comma separates, from the first one's start to the last one's end.
+struct Joined {
+    span: Range<usize>,
+    /// A missing comma was reported and the next element has not come.
+    due: bool,
+    elements: usize,
+}
+
+/// Report the elements missing commas joined as one malformed item. A lone
+/// element, where no second one followed the report, is a record again.
+fn flush_joined<'a>(
+    joined: &mut Option<Joined>,
+    unit: &'a [u8],
+    decoded: &mut Decoded<'a>,
+    limits: &DecodeLimits,
+    held: usize,
+) -> Result<(), FramingError> {
+    if let Some(run) = joined.take() {
+        limits.check_records(held)?;
+        let item = &unit[run.span];
+        if run.elements == 1 {
+            decoded.records.push(item);
+        } else {
+            decoded.malformed.push(item);
+        }
+    }
+    Ok(())
 }
 
 /// Newline-delimited JSON: each record then `\n`, unless it already ends in
@@ -701,8 +770,8 @@ impl Framing for JsonConcat {
 /// A JSON array of the records: `[r1,r2]`, each element any JSON value, framed
 /// and never parsed. A bad item is reported in [`Decoded::malformed`] with the
 /// elements around it still decoded: a unit that is not an array, bytes after
-/// its `]` and a stray comma. A missing comma is not reported, and both
-/// elements are records. A unit that ends before the `]` is
+/// its `]` and a stray comma. Elements a missing comma separates are one
+/// malformed item. A unit that ends before the `]` is
 /// [`FramingError::UnexpectedEof`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JsonArray;
@@ -1585,7 +1654,7 @@ mod tests {
     fn json_framings_report_a_bad_item_and_keep_the_rest() {
         // (framing, unit, records, malformed)
         type Items<'a> = &'a [&'a [u8]];
-        let cases: [(&dyn Framing, &[u8], Items<'_>, Items<'_>); 36] = [
+        let cases: [(&dyn Framing, &[u8], Items<'_>, Items<'_>); 45] = [
             (
                 &JsonConcat,
                 b" {\"a\":\"}\"} [1,2]\n{}",
@@ -1680,9 +1749,18 @@ mod tests {
             (&JsonArray, b"[1, 2, ]", &[b"1", b"2"], &[b"]"]),
             (&JsonArray, b"[, 1]", &[b"1"], &[b","]),
             (&JsonArray, b"[1,, 2]", &[b"1", b"2"], &[b","]),
-            // A missing comma is no item: both elements are records.
-            (&JsonArray, b"[1 2]", &[b"1", b"2"], &[]),
-            (&JsonArray, br#"["a" "b"]"#, &[br#""a""#, br#""b""#], &[]),
+            // Elements a missing comma separates are one malformed item.
+            (&JsonArray, b"[1 2]", &[], &[b"1 2"]),
+            (&JsonArray, br#"["a" "b"]"#, &[], &[br#""a" "b""#]),
+            (&JsonArray, b"[{}{}]", &[], &[b"{}{}"]),
+            (&JsonArray, b"[1 2 3]", &[], &[b"1 2 3"]),
+            (&JsonArray, b"[0, 1 2, 3]", &[b"0", b"3"], &[b"1 2"]),
+            (&JsonArray, b"[1 2, 3 4]", &[], &[b"1 2", b"3 4"]),
+            (&JsonArray, b"[1 2,, 3]", &[b"3"], &[b"1 2", b","]),
+            (&JsonArray, b"[{},,{}]", &[b"{}", b"{}"], &[b","]),
+            (&JsonArray, b"[,{}]", &[b"{}"], &[b","]),
+            (&JsonArray, b"[{},]", &[b"{}"], &[b"]"]),
+            (&JsonArray, b"[1 2}]", &[], &[b"1 2", b"}", b"]"]),
             (&JsonArray, b"[1}]", &[b"1"], &[b"}", b"]"]),
         ];
         for (framing, unit, records, malformed) in cases {
