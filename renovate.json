@@ -74,13 +74,6 @@
       "minimumReleaseAge": "7 days"
     },
     {
-      "description": "cel stays on 0.14, the line the Python common-expression-language 0.10 package evaluates on, so an expression evaluates the same in scalo-rs and scalo-py. cel 0.15 changes expression semantics (size() counts code points, numbers compare by value, a repeated map key is rejected, timestamp and duration ranges are enforced). Move it with the Python package, and record the change in docs/migrations.md.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["cel"],
-      "allowedVersions": "<0.15",
-      "minimumReleaseAge": "7 days"
-    },
-    {
       "description": "wasmtime moves LTS to LTS: every major divisible by 12 is supported for 24 months, the rest for two. Lift the cap to <61 when 60.0.0 ships.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["wasmtime", "wasmtime-wasi"],
