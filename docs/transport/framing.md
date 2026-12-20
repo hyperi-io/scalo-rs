@@ -29,7 +29,7 @@ Appends means two units back to back decode as the records of both, so a file ca
 - `max_frame_bytes` bounds an octet count. A frame over `max_record_bytes` and within this is skipped whole. A larger count is not trusted: the bytes from it to the next `\n` are read as an LF line, and counting resumes after it.
 - `max_records` bounds the records one unit holds, oversize and malformed ones included. A unit with more is refused whole with `FramingError::TooManyRecords` at the first record past it, so the sender can retry it smaller and nothing past the limit is held. `DecodeLimits::DEFAULT_MAX_RECORDS` is 100000. A stream has no unit and does not read it.
 
-`json_concat` and `json_array` run on grippo's scanner, and a top-level number, string or literal is a record. A bad item goes to `Decoded::malformed` with the values around it still decoded: bytes no value starts with, and in `json_array` a stray comma, bytes before the `[` or after the `]`, and a unit that is not an array. A missing comma between two elements is not an item, and both are records. A unit that ends inside a value, or before the `]`, is `FramingError::UnexpectedEof`.
+`json_concat` and `json_array` run on grippo's scanner, and a top-level number, string or literal is a record. A bad item goes to `Decoded::malformed` with the values around it still decoded: bytes no value starts with, and in `json_array` a stray comma, bytes before the `[` or after the `]`, and a unit that is not an array. Elements a missing comma separates are one malformed item, from the first one's start to the last one's end, so neither loads alone. A unit that ends inside a value, or before the `]`, is `FramingError::UnexpectedEof`.
 
 ## Octet counting
 
