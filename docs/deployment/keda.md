@@ -241,7 +241,7 @@ The public KEDA items, each with its job.
 
 In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
 | `ScalingPressure` | Composite pressure source -- see `scaling/` module |
-| `ScalingPressureConfig` | Gate thresholds (`memory_gate_threshold`, `enabled`) |
+| `ScalingPressureConfig` | Gate thresholds (`memory_gate_threshold`, `enabled`), `runtime_feed` |
 | `ScalingComponent` | Single weighted component |
 | `PressureSnapshot` / `ComponentSnapshot` / `GateType` | Introspection types |
 

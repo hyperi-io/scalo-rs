@@ -35,6 +35,16 @@ pub struct ScalingPressureConfig {
     /// When `memory_used / memory_limit >= threshold`, scaling pressure
     /// is forced to 100.0 to trigger immediate scale-up before OOM.
     pub memory_gate_threshold: f64,
+
+    /// Let `ServiceRuntime` feed the pressure from the process: the memory
+    /// guard's reading into the memory gate and the `scaling_memory_pressure`
+    /// gauge once a second, and whatever the app hands to
+    /// `feed_component`, `feed_kafka_lag` and `feed_sink_circuit`.
+    ///
+    /// Off by default, because it changes what KEDA scales on. With it on,
+    /// memory at `memory_gate_threshold` of the limit serves 100.0, and an open
+    /// sink circuit serves 0.0, which a service that never fed either did not.
+    pub runtime_feed: bool,
 }
 
 impl Default for ScalingPressureConfig {
@@ -42,6 +52,7 @@ impl Default for ScalingPressureConfig {
         Self {
             enabled: true,
             memory_gate_threshold: 0.8,
+            runtime_feed: false,
         }
     }
 }
@@ -108,6 +119,7 @@ mod tests {
         let config = ScalingPressureConfig::default();
         assert!(config.enabled);
         assert!((config.memory_gate_threshold - 0.8).abs() < f64::EPSILON);
+        assert!(!config.runtime_feed, "the feed is opt-in");
     }
 
     #[cfg(feature = "serde_json")]
@@ -116,11 +128,13 @@ mod tests {
         let config = ScalingPressureConfig {
             enabled: false,
             memory_gate_threshold: 0.9,
+            runtime_feed: true,
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: ScalingPressureConfig = serde_json::from_str(&json).unwrap();
         assert!(!parsed.enabled);
         assert!((parsed.memory_gate_threshold - 0.9).abs() < f64::EPSILON);
+        assert!(parsed.runtime_feed);
     }
 
     #[test]
