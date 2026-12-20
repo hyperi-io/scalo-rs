@@ -1368,10 +1368,7 @@ fn skip_leading(unit: &[u8]) -> usize {
 /// valid UTF-8 is read as text.
 #[must_use]
 pub fn looks_like_msgpack(payload: &[u8]) -> bool {
-    payload
-        .first()
-        .is_some_and(|b| matches!(b, 0x80..=0x9f | 0xdc..=0xdf))
-        && std::str::from_utf8(payload).is_err()
+    grippo::format::msgpack_looks_like(payload)
 }
 
 /// What sits at `at`, for an error message.

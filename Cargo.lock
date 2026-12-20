@@ -2767,9 +2767,9 @@ dependencies = [
 
 [[package]]
 name = "grippo"
-version = "0.5.6"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed4c925242fcc9ef49b36bf0f2be7a8afc94105d050a3846c94c3c0beaa415fc"
+checksum = "d1db7e7b3767f56cc075bb7181fffabcdfa6419e0221c09a98b5481bd877fcdd"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -5140,7 +5140,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -5161,7 +5161,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

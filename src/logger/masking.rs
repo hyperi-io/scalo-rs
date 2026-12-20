@@ -1357,6 +1357,57 @@ mod tests {
         }
     }
 
+    /// A secret in a coloured pair, past an escaped line break, behind a
+    /// percent-encoded key, or split by a colour code is masked in a text line.
+    #[test]
+    fn a_text_line_masks_a_secret_however_it_is_dressed() {
+        let key = "Z7Q2XW4RT6YP3MNB";
+        let pair = |name: &str, value: &str| format!("\x1b[3m{name}\x1b[0m\x1b[2m=\x1b[0m{value}");
+        let bearer = "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJlYnl0ZXMxMjM0NTY";
+        let cases = [
+            (
+                "a coloured card",
+                format!("{} ok\n", pair("card", "4111111111111111")),
+                "4111111111111111",
+            ),
+            (
+                "a coloured AKIA key",
+                format!("{} ok\n", pair("key", &format!("AKIA{key}"))),
+                key,
+            ),
+            (
+                "a coloured bearer token",
+                format!("{} ok\n", pair("authorization", bearer)),
+                "c2lnbmF0dXJlYnl0ZXMxMjM0NTY",
+            ),
+            (
+                "a password after an escaped CRLF",
+                "login ok\\r\\npassword=hunter2\n".to_owned(),
+                "hunter2",
+            ),
+            (
+                "a percent-encoded key",
+                "login %70assword=hunter2\n".to_owned(),
+                "hunter2",
+            ),
+            (
+                "an AKIA key split by a colour code",
+                format!("rotated AKIA\x1b[1m{key} today\n"),
+                key,
+            ),
+        ];
+        let scrubber = defaults().unwrap();
+        for (what, line, secret) in cases {
+            let mut bytes = line.into_bytes();
+            redact_text_line(&mut bytes, &scrubber);
+            let out = String::from_utf8_lossy(&bytes);
+            assert!(
+                !out.contains(secret),
+                "{what}: the secret survived the scrub"
+            );
+        }
+    }
+
     /// A value next to an invalid UTF-8 byte is still masked: the line is
     /// read with U+FFFD in its place.
     #[test]
