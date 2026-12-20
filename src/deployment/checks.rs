@@ -58,7 +58,9 @@ impl DeploymentContract {
     /// digits, `_` and `-` segments, and needs a config file. Each added
     /// capability is an upper-case Linux capability name such as `NET_ADMIN`.
     /// `openssl_conf` is empty or an absolute path a Dockerfile ENV line takes
-    /// unquoted. A `memory` profile has no zero figure, and its min, average
+    /// unquoted. Each add-on has a name of its own, an `https://` URL whose host
+    /// is fixed, and a SHA-256 for each architecture it pins (see
+    /// [`AddonBinary`](super::AddonBinary)). A `memory` profile has no zero figure, and its min, average
     /// and max bytes rise in that order. Every `x-scalo-dial` marker in `config_schema` is `big` or
     /// `small`, and every `$ref` the dial search follows resolves.
     ///
@@ -111,6 +113,7 @@ impl DeploymentContract {
             ));
         }
         self.check_security()?;
+        self.check_addons()?;
         if let Some((field, reason)) = self.memory.as_ref().and_then(super::MemoryProfile::fault) {
             return Err(invalid(format!("memory.{field}"), reason));
         }
@@ -179,6 +182,30 @@ impl DeploymentContract {
                  from. Set config_mount_path"
                     .to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// The `addons` half of [`validate`](Self::validate).
+    fn check_addons(&self) -> Result<(), DeploymentError> {
+        let mut names = BTreeSet::from([self.binary()]);
+        for (index, addon) in self.addons.iter().enumerate() {
+            let label = if addon.name.is_empty() {
+                index.to_string()
+            } else {
+                addon.name.clone()
+            };
+            if let Some((part, reason)) = addon.fault() {
+                return Err(invalid(format!("addons[{label}].{part}"), reason));
+            }
+            if !names.insert(addon.name.as_str()) {
+                return Err(invalid(
+                    format!("addons[{label}].name"),
+                    "is the app's binary or another add-on's name, and both install to \
+                     /usr/local/bin"
+                        .to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -447,6 +474,7 @@ mod tests {
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
             openssl_conf: crate::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+            addons: Vec::new(),
             memory: None,
         }
     }
@@ -803,5 +831,43 @@ mod tests {
             }),
             ["config.a", "x", "y"]
         );
+    }
+
+    /// A sound add-on passes, and each add-on rule names `addons[<name>].<field>`.
+    #[test]
+    fn add_ons_are_checked_and_named() {
+        let tool = crate::deployment::addon::tests::addon();
+        let mut ok = contract();
+        ok.addons = vec![tool.clone()];
+        ok.validate().unwrap();
+
+        let rows: [(&str, fn(&mut DeploymentContract), &str); 4] = [
+            (
+                "no checksum",
+                |c| c.addons[0].sha256.clear(),
+                "addons[tool].sha256",
+            ),
+            (
+                "http",
+                |c| c.addons[0].url_template = "http://dl.example.com/t".into(),
+                "addons[tool].url_template",
+            ),
+            (
+                "the app's own name",
+                |c| c.addons[0].name = "app".into(),
+                "addons[app].name",
+            ),
+            (
+                "a second add-on of one name",
+                |c| c.addons.push(c.addons[0].clone()),
+                "addons[tool].name",
+            ),
+        ];
+        for (what, change, field) in rows {
+            let mut bad = contract();
+            bad.addons = vec![tool.clone()];
+            change(&mut bad);
+            assert_eq!(refused_field(&bad), field, "{what}");
+        }
     }
 }

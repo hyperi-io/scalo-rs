@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::AddonBinary;
 use super::error::DeploymentError;
 use super::keda::KedaContract;
 use super::native_deps::NativeDepsContract;
@@ -245,6 +246,13 @@ pub struct DeploymentContract {
         schemars(extend("default" = DEFAULT_OPENSSL_CONF))
     )]
     pub openssl_conf: String,
+
+    /// Binaries the image downloads at build time and installs beside the
+    /// app's, each pinned to a SHA-256 per architecture. See [`AddonBinary`].
+    /// Left out of the serialised contract while empty, and the chart reads
+    /// none of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addons: Vec<AddonBinary>,
 }
 
 /// The metrics and health port a contract names when it sets none.
@@ -304,6 +312,7 @@ impl Default for DeploymentContract {
             service_account: ServiceAccount::default(),
             hot_paths: Vec::new(),
             openssl_conf: default_openssl_conf(),
+            addons: Vec::new(),
         }
     }
 }
@@ -1107,6 +1116,7 @@ mod tests {
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
             openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            addons: Vec::new(),
             memory: None,
         };
         let json = contract.to_json().unwrap();
@@ -1219,6 +1229,7 @@ mod tests {
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
             openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            addons: Vec::new(),
             memory: None,
         };
         assert_eq!(contract.binary(), "my-app");
@@ -1258,6 +1269,7 @@ mod tests {
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
             openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            addons: Vec::new(),
             memory: None,
         };
         assert_eq!(contract.config_filename(), "loader.yaml");
@@ -1298,6 +1310,7 @@ mod tests {
             service_account: ServiceAccount::Own,
             hot_paths: vec![],
             openssl_conf: DEFAULT_OPENSSL_CONF.to_string(),
+            addons: Vec::new(),
             memory: None,
         }
     }
@@ -1615,5 +1628,20 @@ mod tests {
             keda_off.unresolved_values_paths(),
             [] as [std::string::String; 0]
         );
+    }
+
+    /// `addons` is left out of the JSON while empty, a contract without the key
+    /// reads as having none, and a set one reads back whole.
+    #[test]
+    fn addons_are_omitted_when_empty_and_round_trip_when_set() {
+        let mut contract = DeploymentContract::default();
+        let text = contract.to_json().unwrap();
+        assert!(!text.contains("addons"), "{text}");
+        let none: DeploymentContract = serde_json::from_str(&text).unwrap();
+        assert_eq!(none.addons, Vec::new());
+
+        contract.addons = vec![crate::deployment::addon::tests::addon()];
+        let back: DeploymentContract = serde_json::from_str(&contract.to_json().unwrap()).unwrap();
+        assert_eq!(back.addons, contract.addons);
     }
 }
