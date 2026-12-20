@@ -39,6 +39,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(feature = "compression", feature = "tokio"))]
+mod async_decode;
 #[cfg(feature = "compression")]
 mod engine;
 #[cfg(feature = "compression")]
@@ -50,9 +52,21 @@ mod snappy_codec;
 #[cfg(feature = "compression")]
 mod zstd_codec;
 
+#[cfg(all(feature = "compression", feature = "tokio"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "compression", feature = "tokio"))))]
+pub use async_decode::{AsyncDecoder, sniff_decode};
 #[cfg(feature = "compression")]
 #[cfg_attr(docsrs, doc(cfg(feature = "compression")))]
 pub use engine::{Compressor, CompressorPool, Decoder, Encoder};
+
+/// The first bytes of each codec's framed format: gzip, zstd, LZ4 frame and
+/// the snappy stream identifier.
+const MAGICS: [(Codec, &[u8]); 4] = [
+    (Codec::Gzip, &[0x1f, 0x8b]),
+    (Codec::Zstd, &[0x28, 0xb5, 0x2f, 0xfd]),
+    (Codec::Lz4, &[0x04, 0x22, 0x4d, 0x18]),
+    (Codec::Snappy, b"\xff\x06\x00\x00sNaPpY"),
+];
 
 /// A compression codec.
 #[non_exhaustive]
@@ -147,6 +161,18 @@ impl Codec {
             Self::Gzip => Some("gz"),
             Self::Snappy => Some("sz"),
         }
+    }
+
+    /// The codec whose framed format `head` starts, from the first bytes of a
+    /// stream, or `None` for bytes that start none of the four. A `head` that
+    /// stops inside a magic number is `None` too, so a caller reads at least 10
+    /// bytes, or to the end. A zstd skippable frame is not recognised.
+    #[must_use]
+    pub fn detect(head: &[u8]) -> Option<Self> {
+        MAGICS
+            .iter()
+            .find(|(_, magic)| head.starts_with(magic))
+            .map(|&(codec, _)| codec)
     }
 
     /// The feature its engine needs, or `None` when it needs none.
