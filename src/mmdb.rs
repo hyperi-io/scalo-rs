@@ -1,25 +1,37 @@
 // Project:   scalo
-// File:      src/geoip_download/mmdb.rs
-// Purpose:   Structural check of a downloaded MMDB database
+// File:      src/mmdb.rs
+// Purpose:   Structural check of an MMDB database
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Structural check of a downloaded MMDB database.
+//! Structural check of an MMDB database, for the downloader and the reader.
 //!
 //! An MMDB file ends in a metadata map that opens with a fixed marker within
 //! its last 128 KiB. Reading that map, and checking the search tree it
 //! describes fits in front of it, refuses an error page, a truncated transfer
-//! or a file of another format before it replaces a working database. It does
-//! not prove the provider published those bytes.
+//! or a file of another format before it replaces a working database or is
+//! opened. It does not prove the provider published those bytes.
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::GeoIpDownloadError;
+/// Why [`verify`] refused a file.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MmdbError {
+    /// The file does not read as an MMDB database.
+    #[error("not an MMDB database: {reason}")]
+    NotMmdb {
+        /// The first structural fault found.
+        reason: &'static str,
+    },
+    /// The file could not be read.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
 
 /// Bytes that open the metadata section.
 const MARKER: &[u8] = b"\xAB\xCD\xEFMaxMind.com";
@@ -55,9 +67,9 @@ enum Field<'a> {
 ///
 /// # Errors
 ///
-/// [`GeoIpDownloadError::NotMmdb`] naming the first fault found, or
-/// [`GeoIpDownloadError::Io`] when the file cannot be read.
-pub(super) fn verify(path: &Path) -> Result<(), GeoIpDownloadError> {
+/// [`MmdbError::NotMmdb`] naming the first fault found, or
+/// [`MmdbError::Io`] when the file cannot be read.
+pub(crate) fn verify(path: &Path) -> Result<(), MmdbError> {
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
     let tail_len = len.min(METADATA_SPAN + MARKER.len() as u64);
@@ -68,8 +80,8 @@ pub(super) fn verify(path: &Path) -> Result<(), GeoIpDownloadError> {
 }
 
 /// [`verify`] over the file's last bytes, `tail`, which start at `tail_at`.
-fn check(tail: &[u8], tail_at: u64) -> Result<(), GeoIpDownloadError> {
-    let not = |reason| Err(GeoIpDownloadError::NotMmdb { reason });
+fn check(tail: &[u8], tail_at: u64) -> Result<(), MmdbError> {
+    let not = |reason| Err(MmdbError::NotMmdb { reason });
     let Some(marker_at) = tail.windows(MARKER.len()).rposition(|w| w == MARKER) else {
         return not("no metadata marker in the last 128 KiB");
     };
@@ -230,8 +242,14 @@ fn be_uint(bytes: &[u8]) -> usize {
 
 /// A small well-formed database, for tests that need one on disk.
 #[cfg(test)]
-pub(super) fn sample() -> Vec<u8> {
+pub(crate) fn sample() -> Vec<u8> {
     tests::database(100, &tests::metadata(2, 100))
+}
+
+/// A small database that answers lookups, for tests: see `tests::lookup_database`.
+#[cfg(all(test, feature = "geoip"))]
+pub(crate) fn lookup_sample() -> Vec<u8> {
+    tests::lookup_database()
 }
 
 #[cfg(test)]
@@ -292,6 +310,11 @@ mod tests {
 
     /// Metadata a real MMDB writer emits, with `major` and `node_count` as given.
     pub(super) fn metadata(major: u64, node_count: u64) -> Vec<u8> {
+        metadata_for(major, node_count, 6)
+    }
+
+    /// [`metadata`] for an `ip_version` of 4 or 6.
+    fn metadata_for(major: u64, node_count: u64, ip_version: u64) -> Vec<u8> {
         let map = Encode::Map(vec![
             ("binary_format_major_version", Encode::Uint(5, major)),
             ("binary_format_minor_version", Encode::Uint(5, 0)),
@@ -301,7 +324,7 @@ mod tests {
                 "description",
                 Encode::Map(vec![("en", Encode::Text("test database"))]),
             ),
-            ("ip_version", Encode::Uint(5, 6)),
+            ("ip_version", Encode::Uint(5, ip_version)),
             ("languages", Encode::Array(vec![Encode::Text("en")])),
             ("node_count", Encode::Uint(6, node_count)),
             ("record_size", Encode::Uint(5, 24)),
@@ -309,6 +332,21 @@ mod tests {
         let mut out = MARKER.to_vec();
         encode(&map, &mut out);
         out
+    }
+
+    /// An IPv4 database of one node: addresses whose first bit is 0 map to
+    /// `{"country": "AU"}`, and the rest to no record.
+    #[cfg(feature = "geoip")]
+    pub(super) fn lookup_database() -> Vec<u8> {
+        // Left record 1 + 16 + 0 is the first data byte, right record 1 is "no data".
+        let mut file = vec![0, 0, 17, 0, 0, 1];
+        file.extend_from_slice(&[0; 16]);
+        encode(
+            &Encode::Map(vec![("country", Encode::Text("AU"))]),
+            &mut file,
+        );
+        file.extend_from_slice(&metadata_for(2, 1, 4));
+        file
     }
 
     /// A file with a search tree of `node_count` 24-bit nodes and the given
@@ -335,7 +373,7 @@ mod tests {
             (MARKER, "decode"),
         ] {
             match check(bytes, 0) {
-                Err(GeoIpDownloadError::NotMmdb { reason: why }) => {
+                Err(MmdbError::NotMmdb { reason: why }) => {
                     assert!(why.contains(reason), "{why}");
                 }
                 other => panic!("{bytes:?} was not refused: {other:?}"),
@@ -348,7 +386,7 @@ mod tests {
     fn a_truncated_database_is_refused() {
         let file = database(100, &metadata(2, 100));
         let cut = &file[..file.len() - 20];
-        std::assert_matches!(check(cut, 0), Err(GeoIpDownloadError::NotMmdb { .. }));
+        std::assert_matches!(check(cut, 0), Err(MmdbError::NotMmdb { .. }));
     }
 
     #[test]
@@ -360,7 +398,7 @@ mod tests {
             (tree_too_big, "search tree"),
         ] {
             match check(&file, 0) {
-                Err(GeoIpDownloadError::NotMmdb { reason: why }) => {
+                Err(MmdbError::NotMmdb { reason: why }) => {
                     assert!(why.contains(reason), "{why}");
                 }
                 other => panic!("not refused for {reason}: {other:?}"),
@@ -390,7 +428,7 @@ mod tests {
         encode(&Encode::Map(vec![("languages", nested)]), &mut bytes);
         std::assert_matches!(
             check(&bytes, 0),
-            Err(GeoIpDownloadError::NotMmdb { reason }) if reason.contains("decode"));
+            Err(MmdbError::NotMmdb { reason }) if reason.contains("decode"));
     }
 
     /// Pointers that fan out to shared arrays decode each target once: three
@@ -423,7 +461,7 @@ mod tests {
         bytes.extend_from_slice(&body);
         std::assert_matches!(
             check(&bytes, 0),
-            Err(GeoIpDownloadError::NotMmdb { reason }) if reason.contains("major_version"));
+            Err(MmdbError::NotMmdb { reason }) if reason.contains("major_version"));
     }
 
     /// A pointer in the metadata resolves against the metadata section.
@@ -464,13 +502,13 @@ mod tests {
         assert!(verify(&path).is_ok(), "{:?}", verify(&path));
 
         fs::write(&path, b"not a database").unwrap();
-        std::assert_matches!(verify(&path), Err(GeoIpDownloadError::NotMmdb { .. }));
+        std::assert_matches!(verify(&path), Err(MmdbError::NotMmdb { .. }));
     }
 
     #[test]
     fn a_missing_file_is_an_io_error() {
         let err = verify(Path::new("/nonexistent/db.mmdb")).unwrap_err();
-        std::assert_matches!(&err, GeoIpDownloadError::Io(e) if e.kind() == io::ErrorKind::NotFound,
+        std::assert_matches!(&err, MmdbError::Io(e) if e.kind() == io::ErrorKind::NotFound,
             "{err:?}");
     }
 }

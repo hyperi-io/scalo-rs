@@ -1,11 +1,10 @@
 # GeoIP database provisioning
 
-`geoip_download` gets MMDB files onto disk. That is all it does -- there
-is no lookup engine and no MMDB reader here. It resolves which databases
+`geoip_download` gets MMDB files onto disk. It resolves which databases
 a service wants, checks whether the local copies are still fresh, and
-downloads replacements when they are not. What reads the files is the
-caller's business: an MMDB reader crate, a VRL enrichment table, a
-sidecar.
+downloads replacements when they are not. Reading them is
+[`geoip`](geoip.md), a separate feature, so a service that only provisions
+files for a sidecar or a VRL enrichment table pulls no reader.
 
 Feature: `geoip-download`. Off by default.
 

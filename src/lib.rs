@@ -385,9 +385,16 @@ pub use grippo;
 #[cfg_attr(docsrs, doc(cfg(feature = "parse")))]
 pub mod parse;
 
+#[cfg(feature = "geoip")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geoip")))]
+pub mod geoip;
+
 #[cfg(feature = "geoip-download")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoip-download")))]
 pub mod geoip_download;
+
+#[cfg(any(feature = "geoip", feature = "geoip-download"))]
+mod mmdb;
 
 // Re-export common types at crate root
 pub use env::{Environment, RuntimeContext, runtime_context};

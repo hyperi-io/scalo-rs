@@ -265,7 +265,7 @@ fn materialise(
             limit: max_bytes,
         });
     }
-    super::mmdb::verify(staged)?;
+    crate::mmdb::verify(staged)?;
     fs::rename(staged, dest)?;
     Ok(size)
 }
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn materialise_writes_the_database_in_every_packaging() {
-        let database = super::super::mmdb::sample();
+        let database = crate::mmdb::sample();
         for archive in ARCHIVES {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join(MEMBER);
@@ -502,7 +502,7 @@ mod tests {
     /// already in place stays.
     #[test]
     fn materialise_refuses_a_database_past_the_cap() {
-        let database = super::super::mmdb::sample();
+        let database = crate::mmdb::sample();
         let cap = u64::try_from(database.len()).unwrap() - 1;
         for archive in ARCHIVES {
             let dir = tempfile::tempdir().unwrap();
@@ -603,7 +603,7 @@ mod tests {
     /// with a 200 is refused without touching the database in place.
     #[tokio::test]
     async fn a_download_lands_only_when_it_is_a_database() {
-        let database = super::super::mmdb::sample();
+        let database = crate::mmdb::sample();
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("served.gz");
         gzip(&database, &part);
@@ -706,7 +706,7 @@ mod tests {
     /// the window in total still lands while bytes keep arriving inside it.
     #[tokio::test]
     async fn a_slow_download_that_keeps_sending_lands() {
-        let database = super::super::mmdb::sample();
+        let database = crate::mmdb::sample();
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
             database.len()
