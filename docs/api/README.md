@@ -17,7 +17,8 @@ If you are looking for config, logging, metrics, tracing, health or shutdown, th
 | [wasm.md](wasm.md) | WebAssembly plugins: limits, signed loading, reload, metrics |
 | [directory-config.md](directory-config.md) | YAML directory store, optional git backing |
 | [concurrency.md](concurrency.md) | `BackgroundSink`, `PeriodicWorker`, `ActorHandle` |
-| [geoip-download.md](geoip-download.md) | GeoIP MMDB provisioning -- files onto disk, no lookup engine |
+| [geoip-download.md](geoip-download.md) | GeoIP MMDB provisioning -- files onto disk |
+| [geoip.md](geoip.md) | GeoIP lookups over an MMDB, with a bounded cache |
 | [geoip-download-migrating.md](geoip-download-migrating.md) | moving an app's own GeoIP download module to scalo's |
 
 > **Note:** [http-server.md](http-server.md) is worth reading before you point a probe or a scrape at a port. The `http-server` listener and the metrics listener are different servers and do not serve the same paths.

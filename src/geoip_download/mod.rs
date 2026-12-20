@@ -43,7 +43,6 @@
 
 pub mod config;
 mod fetch;
-mod mmdb;
 
 pub use config::{AutoDownloadConfig, GeoIpConfig, GeoIpProvider};
 
@@ -137,6 +136,15 @@ pub enum GeoIpDownloadError {
         /// The first structural fault found.
         reason: &'static str,
     },
+}
+
+impl From<crate::mmdb::MmdbError> for GeoIpDownloadError {
+    fn from(error: crate::mmdb::MmdbError) -> Self {
+        match error {
+            crate::mmdb::MmdbError::NotMmdb { reason } => Self::NotMmdb { reason },
+            crate::mmdb::MmdbError::Io(error) => Self::Io(error),
+        }
+    }
 }
 
 /// Resolved database paths. Either or both may be `None` -- the provider may

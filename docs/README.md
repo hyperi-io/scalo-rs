@@ -2,7 +2,7 @@
 
 Shared Rust library for data-plane services. A service built on `run_app` gets the config cascade, structured logs, Prometheus metrics, health probes, OTel traces, graceful shutdown and the K8s pre-stop delay from one call, and the `deployment` feature generates its deployment artefacts. Add a `Transport`, a `TieredSink`, a `BatchEngine` and the same deal extends: counters, span propagation, DLQ routing, backpressure, scaling signals.
 
-This is the index. Read [architecture.md](architecture.md) for the
+Read [architecture.md](architecture.md) for the
 10,000-foot view of how the modules fit together, [integration.md](integration.md)
 for a recipe walkthrough on building a data-plane service, [auto-wiring.md](auto-wiring.md)
 for what is wired in for you, [feature-flags.md](feature-flags.md)
@@ -13,7 +13,7 @@ for what differs on macOS and Windows.
 
 ## What you get for free
 
-Wire one thing at startup and the rest comes along, so there's nothing to build by hand.
+Wire one thing at startup and the rest comes along.
 
 - `config::setup(opts)` brings 7-layer cascade, env-var nesting, `.env`, sensitive masking, section registry. Hot reload comes with `config-reload`, the `/config` endpoint with `HttpServer`. No need to wire figment, write a settings loader, build a reload watcher.
 - `logger::setup_default()` brings structured tracing, JSON or text picked from the OTEL endpoint, CI and the terminal, colour only on a terminal, RFC 3339 timestamps, sensitive-field masking, flooding helpers. No need to install a tracing subscriber, format JSON, pick a logger crate.
@@ -180,6 +180,7 @@ Other subsystems:
 - [api/directory-config.md](api/directory-config.md): YAML directory store with optional `git2`.
 - [api/concurrency.md](api/concurrency.md): `BackgroundSink`, `PeriodicWorker`, `ActorHandle`.
 - [api/geoip-download.md](api/geoip-download.md): GeoIP database provisioning.
+- [api/geoip.md](api/geoip.md): GeoIP lookups.
 - [api/geoip-download-migrating.md](api/geoip-download-migrating.md): moving an app's own GeoIP download module to scalo's.
 - [version-check.md](version-check.md): opt-out startup version check.
 
