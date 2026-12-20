@@ -77,5 +77,8 @@ mod pressure;
 mod rate_window;
 
 pub use config::{ScalingComponent, ScalingPressureConfig};
+
+/// The component `ServiceRuntime::feed_kafka_lag` sets.
+pub const KAFKA_LAG_COMPONENT: &str = "kafka_lag";
 pub use pressure::{ComponentSnapshot, GateType, PressureSnapshot, ScalingPressure};
 pub use rate_window::RateWindow;

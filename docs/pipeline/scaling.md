@@ -141,7 +141,21 @@ runtime.scaling.as_ref().unwrap().set_component("kafka_lag", lag as f64);
 runtime.scaling.as_ref().unwrap().set_memory(used, limit);
 ```
 
-The `scaling_pressure(value)` / `scaling_circuit_open(...)` / `scaling_memory_pressure(...)` helpers on `ServiceMetrics` write the companion gauges `scaling_pressure`, `scaling_circuit_open` and `scaling_memory_pressure`, prefixed when `metrics.namespace` is set, for the pressure trigger and dashboard overlay. Under `ServiceRuntime` with `service-metrics` the runtime writes `scaling_pressure`, and the circuit and memory gauges stay with the app, which knows how it measures each.
+The `scaling_pressure(value)` / `scaling_circuit_open(...)` / `scaling_memory_pressure(...)` helpers on `ServiceMetrics` write the companion gauges `scaling_pressure`, `scaling_circuit_open` and `scaling_memory_pressure`, prefixed when `metrics.namespace` is set, for the pressure trigger and dashboard overlay. Under `ServiceRuntime` with `service-metrics` the runtime writes `scaling_pressure`, and the circuit and memory gauges stay with the app unless it turns on the runtime feed below.
+
+### Runtime feed
+
+`scaling.runtime_feed` is off by default, so a service scales on what its app feeds and nothing else. With it on, `ServiceRuntime` also feeds the pressure once a second:
+
+- The memory guard's reading goes to `set_memory`, so memory at `memory_gate_threshold` of the limit serves `100.0`. With `service-metrics` the `scaling_memory_pressure` gauge carries the same ratio.
+- `feed_component(name, source)` sets a component from a closure. `feed_kafka_lag(receiver)` does it for `kafka_lag` from `AnyReceiver::position_lag`.
+- `feed_sink_circuit(sink)` sets the circuit gate from a `TieredSink`, open giving `0.0`. The `scaling_circuit_open` gauge follows.
+
+The `feed_*` methods return `false` and start nothing while the key is off.
+
+Memory is a gate, never a weighted share. The gate is the one meaning `set_memory` already has, it acts before an OOM-kill where a share would only lean on the composite, and a runtime that also set a weighted `memory` component would count the same bytes twice. An app that registers its own `memory` component keeps it. It then has both, and should drop the component.
+
+Turning it on changes the KEDA signal for that service: a service near its memory limit asks for replicas, and one whose sink circuit is open asks for none.
 
 ---
 
@@ -151,6 +165,7 @@ The `scaling_pressure(value)` / `scaling_circuit_open(...)` / `scaling_memory_pr
 scaling:
   enabled: true
   memory_gate_threshold: 0.80
+  runtime_feed: false
 ```
 
 Base config only -- per-component weights and saturations live in the app's config struct (since they're app-specific). The default threshold of 0.80 fires the memory gate when used/limit crosses 80%.

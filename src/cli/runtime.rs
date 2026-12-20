@@ -98,6 +98,10 @@ pub struct ServiceRuntime {
     #[cfg(feature = "scaling")]
     pub scaling: Option<Arc<crate::ScalingPressure>>,
 
+    /// Whether `scaling.runtime_feed` is on, which the `feed_*` methods read.
+    #[cfg(feature = "scaling")]
+    scaling_feed: bool,
+
     /// Self-regulation governor (`governor` feature). Default-ON, opt-out via
     /// `self_regulation.enabled = false`. `None` when disabled -- nothing is
     /// constructed and the data path is byte-identical to pre-governor.
@@ -177,8 +181,12 @@ impl ServiceRuntime {
 
         // --- Scaling pressure ---
         #[cfg(feature = "scaling")]
+        let scaling_config = crate::ScalingPressureConfig::from_cascade()?;
+        #[cfg(feature = "scaling")]
+        let scaling_feed = scaling_config.enabled && scaling_config.runtime_feed;
+        #[cfg(feature = "scaling")]
         let scaling = {
-            let config = crate::ScalingPressureConfig::from_cascade()?;
+            let config = scaling_config;
             let pressure = Arc::new(crate::ScalingPressure::new(config, scaling_components));
             metrics.set_scaling_pressure(Arc::clone(&pressure));
             Some(pressure)
@@ -257,6 +265,19 @@ impl ServiceRuntime {
             shutdown.clone(),
         );
 
+        // Opt-in (`scaling.runtime_feed`): the memory gate reads the guard, so a
+        // service near its limit asks KEDA for replicas before the OOM-kill.
+        #[cfg(feature = "scaling")]
+        if let (true, Some(pressure)) = (scaling_feed, &scaling) {
+            super::scaling_feed::spawn_memory_feed(
+                Arc::clone(pressure),
+                Arc::clone(&memory_guard),
+                #[cfg(feature = "service-metrics")]
+                Arc::clone(&service_metrics),
+                shutdown.clone(),
+            );
+        }
+
         // --- Start metrics server ---
         // Fatal: a service with no listener has no probes and no scrape, and
         // would run on looking healthy to everything but its own log.
@@ -301,9 +322,86 @@ impl ServiceRuntime {
             batch_engine,
             #[cfg(feature = "scaling")]
             scaling,
+            #[cfg(feature = "scaling")]
+            scaling_feed,
             #[cfg(feature = "governor")]
             governor,
         })
+    }
+
+    /// The pressure the `feed_*` methods write to, or `None` when
+    /// `scaling.runtime_feed` is off.
+    #[cfg(feature = "scaling")]
+    fn feed_target(&self) -> Option<Arc<crate::ScalingPressure>> {
+        if !self.scaling_feed {
+            tracing::debug!("scaling.runtime_feed is off, so a scaling feed is not started");
+            return None;
+        }
+        self.scaling.clone()
+    }
+
+    /// Set component `name` of [`scaling`](Self::scaling) from `source` once a
+    /// second, until shutdown. A `source` with no reading leaves the last
+    /// value in place.
+    ///
+    /// Returns whether the feed started: `false` when `scaling.runtime_feed`
+    /// is off, which leaves the component to the app.
+    #[cfg(feature = "scaling")]
+    pub fn feed_component(
+        &self,
+        name: impl Into<String>,
+        source: impl Fn() -> Option<f64> + Send + 'static,
+    ) -> bool {
+        let Some(pressure) = self.feed_target() else {
+            return false;
+        };
+        super::scaling_feed::spawn_component_feed(
+            pressure,
+            name.into(),
+            source,
+            self.shutdown.clone(),
+        );
+        true
+    }
+
+    /// Feed the [`KAFKA_LAG_COMPONENT`](crate::scaling::KAFKA_LAG_COMPONENT) from `receiver`'s position lag once a
+    /// second. A receiver with no partitions gives no reading.
+    ///
+    /// The app registers it as a [`ScalingComponent`](crate::ScalingComponent),
+    /// with the weight and saturation its service wants. Returns whether the
+    /// feed started, as [`feed_component`](Self::feed_component).
+    #[cfg(all(feature = "scaling", feature = "transport"))]
+    pub fn feed_kafka_lag(&self, receiver: Arc<crate::transport::factory::AnyReceiver>) -> bool {
+        self.feed_component(crate::scaling::KAFKA_LAG_COMPONENT, move || {
+            receiver.position_lag().map(|lag| lag as f64)
+        })
+    }
+
+    /// Feed the circuit gate from `sink`'s circuit breaker once a second: open
+    /// gives a pressure of 0.0 (more replicas can't help a sink that is down),
+    /// and half-open or closed lets the composite through. Under
+    /// `service-metrics` the `scaling_circuit_open` gauge follows.
+    ///
+    /// Returns whether the feed started, as [`feed_component`](Self::feed_component).
+    #[cfg(all(feature = "scaling", feature = "tiered-sink"))]
+    pub fn feed_sink_circuit<S>(&self, sink: Arc<crate::tiered_sink::TieredSink<S>>) -> bool
+    where
+        S: crate::transport::TransportSender + 'static,
+    {
+        let Some(pressure) = self.feed_target() else {
+            return false;
+        };
+        super::scaling_feed::spawn_circuit_feed(
+            pressure,
+            move || {
+                let sink = Arc::clone(&sink);
+                async move { sink.circuit_state().await == crate::tiered_sink::CircuitState::Open }
+            },
+            #[cfg(feature = "service-metrics")]
+            Arc::clone(&self.service_metrics),
+            self.shutdown.clone(),
+        );
+        true
     }
 
     /// Set the readiness check callback.
@@ -889,6 +987,100 @@ mod tests {
             "nothing writes the gauge"
         );
 
+        runtime.shutdown.cancel();
+    }
+
+    /// Point the cascade at a settings file holding `yaml`.
+    #[cfg(feature = "scaling")]
+    fn configure(yaml: &str) {
+        let dir = tempfile::tempdir().expect("config dir");
+        std::fs::write(dir.path().join("settings.yaml"), yaml).expect("write settings.yaml");
+        crate::config::setup(crate::config::ConfigOptions {
+            config_paths: vec![dir.path().to_path_buf()],
+            ..crate::config::ConfigOptions::default()
+        })
+        .expect("config setup");
+    }
+
+    /// What `/scaling/pressure` serves once it reads `want`, or the last body
+    /// seen after three seconds.
+    #[cfg(feature = "scaling")]
+    async fn served_pressure(addr: &str, want: &str) -> String {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let (_, body) = get(addr, "/scaling/pressure").await;
+            if body == want || tokio::time::Instant::now() >= deadline {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A 1 MiB limit is far below this process's own use, so the guard reads
+    /// past the memory gate.
+    #[cfg(feature = "scaling")]
+    const OVER_LIMIT: &str = "memory:\n  limit_bytes: 1048576\n";
+
+    /// A limit no test process nears.
+    #[cfg(feature = "scaling")]
+    const FAR_FROM_LIMIT: &str = "memory:\n  limit_bytes: 68719476736\n";
+
+    /// With `scaling.runtime_feed` on, a guard at its limit makes the served
+    /// pressure 100 with no app code, and the memory gauge follows.
+    #[cfg(feature = "scaling")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_feed_turns_a_guard_over_its_limit_into_pressure_100() {
+        configure(&format!("{OVER_LIMIT}scaling:\n  runtime_feed: true\n"));
+        let addr = free_local_addr();
+        let runtime = probe_runtime_at("feed-on-probe", &addr).await;
+
+        assert_eq!(served_pressure(&addr, "100.00").await, "100.00");
+        #[cfg(feature = "service-metrics")]
+        {
+            let gauge = runtime.metrics.render().lines().find_map(|line| {
+                line.strip_prefix("scaling_memory_pressure ")?
+                    .parse::<f64>()
+                    .ok()
+            });
+            assert!(gauge.is_some_and(|ratio| ratio >= 0.8), "{gauge:?}");
+        }
+        runtime.shutdown.cancel();
+    }
+
+    /// Off is the default, and then the same guard changes nothing: the served
+    /// pressure is what the app's components say, and no feed starts.
+    #[cfg(feature = "scaling")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_the_key_a_guard_over_its_limit_leaves_the_pressure_alone() {
+        configure(OVER_LIMIT);
+        let addr = free_local_addr();
+        let runtime = probe_runtime_at("feed-off-probe", &addr).await;
+
+        assert!(!runtime.feed_component("probe", || Some(90.0)));
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let (_, body) = get(&addr, "/scaling/pressure").await;
+        assert_eq!(body, "0.00");
+        #[cfg(feature = "service-metrics")]
+        assert!(
+            !runtime
+                .metrics
+                .render()
+                .contains("scaling_memory_pressure ")
+        );
+        runtime.shutdown.cancel();
+    }
+
+    /// With the key on and memory far from its limit, the gate stays shut and
+    /// an app component reaches the served pressure through `feed_component`.
+    #[cfg(feature = "scaling")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn feed_component_sets_a_component_and_the_gate_stays_shut() {
+        configure(&format!("{FAR_FROM_LIMIT}scaling:\n  runtime_feed: true\n"));
+        let addr = free_local_addr();
+        let runtime = probe_runtime_at("feed-component-probe", &addr).await;
+
+        assert!(runtime.feed_component("probe", || Some(42.0)));
+        assert_eq!(served_pressure(&addr, "42.00").await, "42.00");
         runtime.shutdown.cancel();
     }
 

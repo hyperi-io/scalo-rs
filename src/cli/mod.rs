@@ -69,6 +69,8 @@ mod app;
 mod bench;
 #[cfg(feature = "cli-service")]
 mod runtime;
+#[cfg(feature = "cli-service")]
+mod scaling_feed;
 #[cfg(all(test, feature = "cli-service"))]
 mod test_http;
 
