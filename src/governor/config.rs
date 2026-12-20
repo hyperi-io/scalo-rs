@@ -45,6 +45,7 @@ use super::{ByteBudgetConfig, Hysteresis};
 /// transport. It tunes the AIMD byte-budget envelope (start / ceiling /
 /// step), not the Kafka client knobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SelfRegulationProfile {
     /// Maximum throughput: large start budget + high ceiling, coarse steps.
@@ -102,6 +103,7 @@ const fn default_max_hold_secs() -> u64 {
 /// Loaded under the `self_regulation` key. All fields have sensible defaults
 /// so an app that sets nothing gets a fully working, default-ON governor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct SelfRegulationConfig {
     /// Master switch. `true` (default) -> the runtime builds the governor and
@@ -312,6 +314,30 @@ mod tests {
             "{}",
             refused.reason
         );
+    }
+
+    /// The schema an app's config schema embeds names every key a config file can set.
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn the_schema_names_the_keys_and_profiles() {
+        let schema = serde_json::to_value(schemars::schema_for!(SelfRegulationConfig)).unwrap();
+        let keys = schema["properties"].as_object().unwrap();
+        for key in [
+            "enabled",
+            "profile",
+            "pause_above",
+            "resume_below",
+            "target_rho",
+            "md_factor",
+            "max_hold_secs",
+            "hop_depth",
+        ] {
+            assert!(keys.contains_key(key), "{key} is missing from the schema");
+        }
+        let profiles = serde_json::to_string(&schema["$defs"]["SelfRegulationProfile"]).unwrap();
+        for profile in ["throughput", "balanced", "low_latency"] {
+            assert!(profiles.contains(profile), "{profile}: {profiles}");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@
 //! Gated behind the `governor` feature. Wired into the receive transport by
 //! [`SelfRegulationGovernor`](super::SelfRegulationGovernor) (default-on).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -33,6 +34,9 @@ use super::source::UnifiedPressure;
 
 /// Longest a gate stays open for an expired hold when no receive returns a record.
 const RELEASE_WINDOW: Duration = Duration::from_secs(2);
+
+/// Shortest wait between the evaluations of [`InboundGate::wait_admit`].
+const MIN_WAIT_POLL: Duration = Duration::from_millis(1);
 
 /// Drives the inbound source on pause/resume edges.
 ///
@@ -61,10 +65,13 @@ pub trait GateActuator: Send + Sync {
 /// health component that is `Unhealthy` while the source is paused, so
 /// `/readyz` reports not ready instead of ready while nothing is consumed.
 /// Dropping the actuator removes its health component.
+///
+/// The label names a metric series and a health component, so two gates that
+/// share one share both. Give each gate its own, from a small fixed set.
 pub struct ObservingActuator {
     inner: Box<dyn GateActuator>,
     /// Stable source label for the log line (e.g. `"kafka"`, `"http"`).
-    source: &'static str,
+    source: Cow<'static, str>,
     /// Whether the last edge was a pause, read by the health component.
     paused: Arc<AtomicBool>,
     /// Keeps the `self_regulation:<source>` component registered for this actuator's life.
@@ -73,9 +80,11 @@ pub struct ObservingActuator {
 }
 
 impl ObservingActuator {
-    /// Wrap `inner` so pause/resume edges emit metrics + logs under `source`.
+    /// Wrap `inner` so pause/resume edges emit metrics + logs under `source`,
+    /// a literal or a label built at run time.
     #[must_use]
-    pub fn new(source: &'static str, inner: Box<dyn GateActuator>) -> Self {
+    pub fn new(source: impl Into<Cow<'static, str>>, inner: Box<dyn GateActuator>) -> Self {
+        let source = source.into();
         let paused = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "health")]
         let health = {
@@ -114,12 +123,13 @@ impl GateActuator for ObservingActuator {
         // single global series shows "unpaused" while one source is still held.
         #[cfg(feature = "metrics")]
         {
-            ::metrics::gauge!("self_regulation_inbound_paused", "source" => self.source).set(1.0);
-            ::metrics::counter!("self_regulation_inbound_pauses_total", "source" => self.source)
+            ::metrics::gauge!("self_regulation_inbound_paused", "source" => self.source.clone())
+                .set(1.0);
+            ::metrics::counter!("self_regulation_inbound_pauses_total", "source" => self.source.clone())
                 .increment(1);
         }
         tracing::warn!(
-            source = self.source,
+            source = &*self.source,
             "self-regulation: inbound PAUSED under pressure (memory/back-pressure brake)"
         );
         self.paused.store(true, Ordering::Release);
@@ -128,9 +138,10 @@ impl GateActuator for ObservingActuator {
 
     fn resume(&self) {
         #[cfg(feature = "metrics")]
-        ::metrics::gauge!("self_regulation_inbound_paused", "source" => self.source).set(0.0);
+        ::metrics::gauge!("self_regulation_inbound_paused", "source" => self.source.clone())
+            .set(0.0);
         // A hold that reached max_hold resumes too, with the pressure not cleared.
-        tracing::info!(source = self.source, "self-regulation: inbound RESUMED");
+        tracing::info!(source = &*self.source, "self-regulation: inbound RESUMED");
         self.paused.store(false, Ordering::Release);
         self.inner.resume();
     }
@@ -261,6 +272,24 @@ impl InboundGate {
                 self.actuator.resume();
             }
             Admit::Yes
+        }
+    }
+
+    /// Wait until the gate admits, evaluating every `poll`.
+    ///
+    /// Each pass is [`evaluate`](Self::evaluate) run by the calling task, so a
+    /// hold that opens or closes drives the actuator once, as it does there. A
+    /// `poll` under 1 ms waits 1 ms. A hold bounded by
+    /// [`max_hold`](UnifiedPressure::with_max_hold) ends in this wait, because
+    /// its window admits the evaluation that follows it.
+    ///
+    /// Dropping the future leaves the gate as the last evaluation set it. It
+    /// follows the single-evaluator contract of `evaluate()`: await it from the
+    /// task that owns the source, never beside a recv loop that also evaluates.
+    pub async fn wait_admit(&self, poll: Duration) {
+        let poll = poll.max(MIN_WAIT_POLL);
+        while self.evaluate() == Admit::Hold {
+            tokio::time::sleep(poll).await;
         }
     }
 
@@ -753,5 +782,122 @@ mod tests {
 
         drop(actuator);
         assert_eq!(count(), 0);
+    }
+
+    /// `wait_admit` returns on the poll after the hold ends, however it ends,
+    /// and the actuator sees one pause and one resume across all the polls.
+    #[tokio::test(start_paused = true)]
+    async fn wait_admit_returns_once_the_hold_ends() {
+        // (name, level the hold ends at, clock the hold ends at, held for)
+        let cases = [
+            ("the level falls", 0.50, 0, Duration::from_millis(500)),
+            (
+                "max_hold ends it",
+                0.85,
+                30 * SECOND,
+                Duration::from_millis(500),
+            ),
+            ("an open gate", 0.50, 0, Duration::ZERO),
+        ];
+        for (name, level, clock, held_for) in cases {
+            let (mem, now, pressure) = timed_governor(if held_for.is_zero() { 0.10 } else { 0.85 });
+            let (gate, counter) = counting_gate(&pressure);
+            let start = tokio::time::Instant::now();
+            let release = async {
+                tokio::time::sleep(held_for.saturating_sub(Duration::from_millis(50))).await;
+                mem.set(level);
+                now.store(clock, Ordering::Relaxed);
+            };
+            let ((), ()) = tokio::join!(gate.wait_admit(Duration::from_millis(100)), release);
+
+            assert_eq!(start.elapsed(), held_for, "{name}: waited");
+            assert_eq!(counter.pauses(), usize::from(!held_for.is_zero()), "{name}");
+            assert_eq!(
+                counter.resumes(),
+                usize::from(!held_for.is_zero()),
+                "{name}"
+            );
+        }
+    }
+
+    /// A dropped wait leaves the gate held, with the actuator paused once.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_wait_leaves_the_gate_held() {
+        let (_mem, _now, pressure) = timed_governor(0.85);
+        let (gate, counter) = counting_gate(&pressure);
+
+        let waited = tokio::time::timeout(
+            Duration::from_secs(1),
+            gate.wait_admit(Duration::from_millis(100)),
+        )
+        .await;
+
+        assert!(waited.is_err(), "still held after 1 s");
+        assert!(gate.is_held());
+        assert_eq!(counter.pauses(), 1, "10 polls, one pause");
+        assert_eq!(counter.resumes(), 0);
+    }
+
+    /// A band change reaches the actuator only through the gate's own `evaluate`.
+    #[test]
+    fn a_band_change_drives_the_actuator_only_through_evaluate() {
+        let mem = Arc::new(MockSource::new(0.85, true));
+        let pressure = governor_with(Arc::clone(&mem));
+        let (gate, counter) = counting_gate(&pressure);
+        assert_eq!(gate.evaluate(), Admit::Hold);
+
+        mem.set(0.70);
+        pressure
+            .set_band(Hysteresis::new(0.90, 0.75).expect("valid band"))
+            .unwrap();
+        assert_eq!(counter.resumes(), 0, "set_band calls no actuator");
+        assert!(gate.is_held());
+
+        assert_eq!(gate.evaluate(), Admit::Yes);
+        assert_eq!(counter.resumes(), 1);
+        assert_eq!(counter.pauses(), 1);
+    }
+
+    /// A label built at run time outlives its `String` and reaches the gauge.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn an_owned_label_names_the_metric_series() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+
+        let actuator = {
+            let label = format!("kafka-{}", 2);
+            ObservingActuator::new(label, Box::new(NoopActuator))
+        };
+        actuator.pause();
+
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("self_regulation_inbound_paused{source=\"kafka-2\"} 1"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("self_regulation_inbound_pauses_total{source=\"kafka-2\"} 1"));
+        actuator.resume();
+        assert!(
+            handle
+                .render()
+                .contains("self_regulation_inbound_paused{source=\"kafka-2\"} 0")
+        );
+    }
+
+    /// A label built at run time names the health component.
+    #[cfg(feature = "health")]
+    #[test]
+    fn an_owned_label_names_the_health_component() {
+        use crate::health::HealthRegistry;
+
+        let actuator = ObservingActuator::new(format!("owned-{}", "probe"), Box::new(NoopActuator));
+        assert!(
+            HealthRegistry::components()
+                .iter()
+                .any(|(name, _)| name == "self_regulation:owned-probe")
+        );
+        drop(actuator);
     }
 }

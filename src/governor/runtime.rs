@@ -88,7 +88,7 @@ impl SelfRegulationGovernor {
     #[must_use]
     pub fn inbound_gate(
         &self,
-        source: &'static str,
+        source: impl Into<std::borrow::Cow<'static, str>>,
         actuator: Box<dyn super::GateActuator>,
     ) -> super::InboundGate {
         super::InboundGate::new(
