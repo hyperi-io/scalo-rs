@@ -67,6 +67,24 @@
       "minimumReleaseAge": "7 days"
     },
     {
+      "description": "metrics stays on 0.24 until metrics-exporter-opentelemetry has a release on 0.25. Taking 0.25 first links two metrics copies, and OTLP receives none of the metrics recorded through 0.25. Lift this cap and the two below it together.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["metrics"],
+      "allowedVersions": "<0.25"
+    },
+    {
+      "description": "metrics-util 0.21 is built on metrics 0.25, so it waits with the cap above.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["metrics-util"],
+      "allowedVersions": "<0.21"
+    },
+    {
+      "description": "metrics-exporter-prometheus 0.19 is built on metrics 0.25, so it waits with the cap above.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["metrics-exporter-prometheus"],
+      "allowedVersions": "<0.19"
+    },
+    {
       "description": "system-configuration stays on the 0.7 line hyper-util's client-proxy-system takes, so a macOS build compiles one copy. Lift it when a hyper-util release requires 0.8.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["system-configuration"],
