@@ -92,6 +92,12 @@
       "minimumReleaseAge": "7 days"
     },
     {
+      "description": "serde-saphyr stays on 2.x: 3.0 reads a quoted scalar as text, so a Helm-rendered `port: \"8080\"` in a named config file stops the app where 2.x reads 8080. Lift it once scalo::yaml reads quoted numbers and booleans into typed fields (#952).",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["serde-saphyr"],
+      "allowedVersions": "<3"
+    },
+    {
       "description": "wasmtime moves LTS to LTS: every major divisible by 12 is supported for 24 months, the rest for two. Lift the cap to <61 when 60.0.0 ships.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["wasmtime", "wasmtime-wasi"],
