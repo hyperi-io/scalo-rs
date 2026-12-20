@@ -310,11 +310,11 @@ opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false, f
 opentelemetry-resource-detectors = { version = ">=0.13.1, <0.14", optional = true }
 tracing-opentelemetry = { version = ">=0.34.0, <0.35", optional = true }
 
-metrics = { version = ">=0.24.6, <0.25", optional = true }
-metrics-exporter-prometheus = { version = ">=0.18.3, <0.19", default-features = false, optional = true }
+metrics = { version = ">=0.25.1, <0.26", optional = true }
+metrics-exporter-prometheus = { version = ">=0.19.0, <0.20", default-features = false, optional = true }
 # Frees the histogram blocks the Prometheus upkeep drains (see metrics::run_upkeep).
 crossbeam-epoch = { version = ">=0.9.21, <0.10", optional = true }
-metrics-util = { version = ">=0.20.4, <0.21", optional = true }
+metrics-util = { version = ">=0.21.0, <0.22", optional = true }
 metrics-exporter-opentelemetry = { version = ">=0.2.2, <0.2.3", optional = true }
 sysinfo = { version = ">=0.40.5, <0.41", optional = true }
 
