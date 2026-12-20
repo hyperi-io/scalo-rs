@@ -664,39 +664,6 @@ impl BatchEngine {
     }
 }
 
-/// RAII lease over in-flight ingress bytes tracked by a [`MemoryGuard`].
-///
-/// Created by the WorkBatch driver's `lease_ingress_batch`. Releases the
-/// accounted bytes back to the guard on drop so no block exit path can leak
-/// the reservation.
-///
-/// [`MemoryGuard`]: crate::memory::MemoryGuard
-#[cfg(all(feature = "memory", feature = "transport"))]
-#[must_use = "the lease must be held for the lifetime of the in-flight block; \
-              dropping it immediately releases the reservation and corrupts the \
-              in-flight byte accounting"]
-pub(crate) struct IngressLease<'a> {
-    guard: &'a crate::memory::MemoryGuard,
-    bytes: u64,
-}
-
-#[cfg(all(feature = "memory", feature = "transport"))]
-impl<'a> IngressLease<'a> {
-    /// Construct a lease over already-accounted ingress bytes. The caller must
-    /// have already called `guard.add_bytes(bytes)`. `Drop` releases them. Used
-    /// by the WorkBatch driver's `lease_ingress_batch`.
-    fn new(guard: &'a crate::memory::MemoryGuard, bytes: u64) -> Self {
-        Self { guard, bytes }
-    }
-}
-
-#[cfg(all(feature = "memory", feature = "transport"))]
-impl Drop for IngressLease<'_> {
-    fn drop(&mut self) {
-        self.guard.release(self.bytes);
-    }
-}
-
 impl std::fmt::Debug for BatchEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("BatchEngine");

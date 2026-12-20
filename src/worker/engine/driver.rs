@@ -1564,11 +1564,9 @@ impl BatchEngine {
     pub(crate) fn lease_ingress_batch<T: crate::transport::CommitToken>(
         &self,
         batch: &WorkBatch<T>,
-    ) -> Option<super::IngressLease<'_>> {
+    ) -> Option<crate::memory::MemoryLease> {
         let guard = self.memory_guard.as_ref()?;
-        let bytes = batch.total_payload_bytes() as u64;
-        guard.add_bytes(bytes);
-        Some(super::IngressLease::new(guard, bytes))
+        Some(guard.lease_unchecked(batch.total_payload_bytes() as u64))
     }
 }
 

@@ -481,7 +481,9 @@ pub use directory_config::{
 
 #[cfg(feature = "memory")]
 #[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
-pub use memory::{MemoryGuard, MemoryGuardConfig, MemoryPressure, detect_memory_limit};
+pub use memory::{
+    MemoryGuard, MemoryGuardConfig, MemoryLease, MemoryPressure, detect_memory_limit,
+};
 
 #[cfg(feature = "scaling")]
 #[cfg_attr(docsrs, doc(cfg(feature = "scaling")))]

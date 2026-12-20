@@ -27,6 +27,7 @@
 pub mod budget;
 pub mod cgroup;
 pub mod guard;
+mod lease;
 pub mod usage;
 
 pub use budget::MemoryBudget;
@@ -34,4 +35,5 @@ pub use cgroup::{
     detect_memory_high, detect_memory_limit, detect_memory_pressure, detect_memory_stall,
 };
 pub use guard::{MemoryGuard, MemoryGuardConfig, MemoryPressure, set_heap_source};
+pub use lease::MemoryLease;
 pub use usage::UsageSource;
