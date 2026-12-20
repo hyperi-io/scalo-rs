@@ -56,9 +56,11 @@ openssl x509 -in server.pem -pubkey -noout | openssl pkey -pubin -outform der \
 
 `server_name` is the name the certificate is checked against and sent as SNI, in place of the endpoint's host. gRPC, OTLP over gRPC, Vector compat and syslog take it, and so do the exporters under `grpc`. HTTP and OTLP over HTTP check the endpoint's host, and refuse it. Kafka refuses pins, `server_name` and a classical `key_share`, takes `platform` on Windows only, and maps the rest onto librdkafka's properties ([tls-kafka.md](../tls-kafka.md)).
 
-## gRPC
+## gRPC and the HTTPS connector
 
 The gRPC transports and the gRPC exporters run this config over each stream they dial. So gRPC takes every trust choice, pins and the profile like the rest. The channel asks for ALPN `h2` and refuses a server that does not agree to it. scalo enables none of tonic's own TLS features.
+
+`HttpsConnector::new(&ClientTls, ConnectorOptions)` is a hyper-util connector that dials, then runs this config, for a `hyper_util::client::legacy::Client`. It speaks HTTP/1.1, refuses `http://`, and checks the URI's host, or `server_name` when set. `ConnectorOptions` sets the connect timeout (10 s, dial and handshake together), TCP keepalive, ALPN `http/1.1` for a gateway that requires it (`alpn_http1`, off by default, h2 is never offered), and with `transport-proxy` a `ProxyDialer`. The OTLP HTTP exporters use it.
 
 ## Client identity from bytes
 
