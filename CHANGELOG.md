@@ -3,6 +3,24 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.83](https://github.com/hyperi-io/scalo-rs/compare/v2.14.82...v2.14.83) (2026-12-20)
+
+### Bug Fixes
+
+* add a GeoIP lookup reader with a bounded cache ([b7366c9](https://github.com/hyperi-io/scalo-rs/commit/b7366c96716ed1eb0d5a9e32ccf05ceb36846580))
+* await an inbound gate and reload its band ([7801b3e](https://github.com/hyperi-io/scalo-rs/commit/7801b3e2930314ba5c967dc762c36069e61a076c))
+* build an HTTPS connector from ClientTls ([8c05f96](https://github.com/hyperi-io/scalo-rs/commit/8c05f9681eedaac08688a3f17e1d5613ebcf0880))
+* **deps:** take grippo 0.5.7 ([45c97ff](https://github.com/hyperi-io/scalo-rs/commit/45c97ffa99c155443bf989972f95a14a95aeca20))
+* **deps:** take testcontainers 0.29 ([8963046](https://github.com/hyperi-io/scalo-rs/commit/896304621d64bac42bd231429f6368eeefac6950))
+* detect codecs for compressed async streams ([56e87cc](https://github.com/hyperi-io/scalo-rs/commit/56e87cc86c3e9d481db87a52cdd1dc2add2a2315))
+* gate the default hold constant to its users ([8c12696](https://github.com/hyperi-io/scalo-rs/commit/8c12696c0f3ee7bc213b272b1aad274ddee6e796))
+* hooks for each HttpClient send_signed call ([a404f0f](https://github.com/hyperi-io/scalo-rs/commit/a404f0fd449dc79e919875d4fdd8cc57b3bcd532))
+* **otlp:** map log records to exporter table rows ([755683f](https://github.com/hyperi-io/scalo-rs/commit/755683f496c8dc2e7378b55ccea72a02acfcfc0d))
+* print the Dockerfile, compose file and contract ([eacaf89](https://github.com/hyperi-io/scalo-rs/commit/eacaf89f9231c8a799dbbfa6029c9374b10855c9))
+* release lease bytes from their own window ([f9ca3e3](https://github.com/hyperi-io/scalo-rs/commit/f9ca3e328e8e91027dc6fe173cf525eaa2c9c5db))
+* require a bearer token or signature on HTTP receive ([314c73c](https://github.com/hyperi-io/scalo-rs/commit/314c73cf2b90f99803d527504624ced24b85754b))
+* send a record's partition key as the Kafka message key ([5a3d280](https://github.com/hyperi-io/scalo-rs/commit/5a3d2802f99fd451eeaee0a0488691393f38ef1a))
+
 ## [2.14.82](https://github.com/hyperi-io/scalo-rs/compare/v2.14.81...v2.14.82) (2026-12-19)
 
 ### Bug Fixes
