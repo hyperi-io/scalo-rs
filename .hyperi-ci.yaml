@@ -33,10 +33,10 @@ quality:
     - name: parity corpus check
       command: ["scripts/parity_corpus_check.py"]
   ignore:
-    # Not a vulnerability: the advisory marks chrono unmaintained, and deny.toml ignores it for the same reason.
+    # Not a vulnerability: the advisory marks chrono unmaintained. osv-scanner reads all of Cargo.lock, where oci-client (the wasm-oci feature) pulls chrono.
     - tool: osv-scanner
       id: RUSTSEC-2026-0543
-      reason: "chrono is unmaintained, not vulnerable, and no patched release exists. cel depends on it. Drop when the dependency graph no longer has chrono."
+      reason: "chrono is unmaintained, not vulnerable, and no patched release exists. oci-client pulls it under the wasm-oci feature. Drop when oci-client moves off it."
     # renovate.json is JSON, which has no comment syntax for a line-level nosemgrep.
     - tool: semgrep
       id: package_managers.renovate.renovate-missing-minimum-release-age.renovate-missing-minimum-release-age
@@ -66,6 +66,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.76"
       reason: "grippo is required with framing, so the `grippo` feature is gone. LoggerError gains HashKey, LoggerSettings gains hash_redaction and OpenBaoConfig gains tls. Consumers move in lockstep per docs/migrations/2.14.76.md."
+    - tool: cargo-semver-checks
+      id: "2.14.84"
+      reason: "ScalingPressureConfig gains runtime_feed and DeploymentContract gains addons. Consumers move in lockstep per docs/migrations/2.14.84.md."
 test:
   enabled: true
   coverage: false
