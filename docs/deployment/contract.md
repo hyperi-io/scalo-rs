@@ -33,7 +33,7 @@ library chart renders version 4 only.
 | 3 | `config_schema` and `capabilities` |
 | 4 | the pod needs, ports and memory, below |
 
-Version 4, the current one, adds `writable_paths`, `termination_grace_seconds`, `resources`, `security`, `singleton`, `service_account`, `health.startup_budget_seconds`, `extra_ports[].public`, `extra_ports[].app_protocol`, `secrets[].optional`, `hot_paths`, `openssl_conf`, `memory` and the `x-scalo-dial` keyword in `config_schema`, and lets `config_mount_path` be empty.
+Version 4, the current one, adds `writable_paths`, `termination_grace_seconds`, `resources`, `security`, `singleton`, `service_account`, `health.startup_budget_seconds`, `extra_ports[].public`, `extra_ports[].app_protocol`, `secrets[].optional`, `hot_paths`, `openssl_conf`, `memory`, `addons` and the `x-scalo-dial` keyword in `config_schema`, and lets `config_mount_path` be empty.
 
 An app that writes `schema_version: 3` in its struct literal still emits 3, and
 a version-4 reader rejects it. Write `CONTRACT_SCHEMA_VERSION` instead. Serde
@@ -227,6 +227,7 @@ Each field, its type and default. `(v3)` or `(v4)` marks the version that added 
 | `service_account` | `ServiceAccount` | `Own` | `none` for no Kubernetes API calls (v4) |
 | `hot_paths` | `Vec<String>` | `[]` | [config reloaded live](ports.md#hot-paths) (v4) |
 | `openssl_conf` | `String` | `/tmp/scalo-openssl.cnf` | `OPENSSL_CONF` for a Kafka client (v4) |
+| `addons` | `Vec<AddonBinary>` | `[]` | [add-ons](addons.md) (v4) |
 
 </details>
 
@@ -241,7 +242,7 @@ The fields that need more than a line:
 - `openssl_conf` is `OPENSSL_CONF` in the image and the pod, the file a Kafka client writes its TLS floor into ([TLS on Kafka](../tls-kafka.md#the-floor-file)). Empty sets none, for an app with no Kafka client that runs another OpenSSL user.
 - `metrics_port` defaults to `DEFAULT_METRICS_PORT`, and `image_registry` must be non-empty for `validate()`.
 
-`unbound_listen_paths`, `capabilities`, `writable_paths` and `hot_paths` are left out of the JSON while empty, `resources` while unset, `memory` while `None`, `service_account` while `own` and `openssl_conf` at its default. With `service_account: none` the chart creates no ServiceAccount and the pod names none ([resources.md](resources.md)).
+`unbound_listen_paths`, `capabilities`, `writable_paths`, `hot_paths` and `addons` are left out of the JSON while empty, `resources` while unset, `memory` while `None`, `service_account` while `own` and `openssl_conf` at its default. With `service_account: none` the chart creates no ServiceAccount and the pod names none ([resources.md](resources.md)).
 
 `HealthContract` fields:
 

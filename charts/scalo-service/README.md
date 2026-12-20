@@ -145,6 +145,7 @@ Notes on the fields:
 - `service_account`: `own` is a ServiceAccount the pod runs as. `none` is no ServiceAccount, and the pod names none, so it runs as the namespace's `default` account.
 - `hot_paths`: the paths are dotted, and any parent the removal empties goes too, so an edit there reaches the mounted file without rolling the pods. It is ignored under `configMount.subPath`, whose file never refreshes.
 - `openssl_conf`: `OPENSSL_CONF` is the file a Kafka client writes its OpenSSL TLS floor into. `extraEnv.OPENSSL_CONF` or `integrationEnv.OPENSSL_CONF` replaces it. An empty value sets none.
+- `addons[]`: not read. The Dockerfile puts them in the image, so the objects are the same with or without.
 
 </details>
 

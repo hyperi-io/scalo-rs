@@ -75,6 +75,7 @@
 //!     service_account: ServiceAccount::Own,
 //!     hot_paths: vec![],
 //!     openssl_conf: scalo::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+//!     addons: vec![],
 //!     memory: None,
 //! };
 //!
@@ -90,6 +91,7 @@
 //! let compose = generate_compose_fragment(&contract);
 //! ```
 
+mod addon;
 pub mod app_project;
 mod capability;
 mod checks;
@@ -114,6 +116,7 @@ pub mod test_support;
 mod validate;
 pub mod waves;
 
+pub use addon::{ADDON_ARCHES, AddonBinary};
 pub use app_project::{AppProjectContract, AppProjectDestination, generate_argocd_app_project};
 pub use capability::{Capability, FieldSpec, FieldType};
 pub use contract::{

@@ -179,6 +179,9 @@ mod tests {
             "/properties/memory",
             "/$defs/MemoryProfile/properties/reading",
             "/$defs/BenchLoad/properties/sources",
+            "/properties/addons",
+            "/$defs/AddonBinary/properties/sha256",
+            "/$defs/AddonBinary/properties/url_template",
         ] {
             assert!(schema.pointer(pointer).is_some(), "{pointer} missing");
         }
@@ -196,7 +199,7 @@ mod tests {
         );
         assert_eq!(schema["properties"]["service_account"]["default"], "own");
         let required = schema["required"].as_array().unwrap();
-        for optional in ["service_account", "memory"] {
+        for optional in ["service_account", "memory", "addons"] {
             assert!(
                 !required.contains(&optional.into()),
                 "{optional} is required"

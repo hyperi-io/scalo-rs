@@ -219,6 +219,13 @@
       "description": "The file `OPENSSL_CONF` names in the image and the pod, where a Kafka\nclient writes its OpenSSL TLS floor (`docs/tls-kafka.md`). Empty\nsets no `OPENSSL_CONF`, for an app with no Kafka client whose child\nprocesses should read the distro's OpenSSL config. Left out of the\nserialised contract at its default.",
       "type": "string",
       "default": "/tmp/scalo-openssl.cnf"
+    },
+    "addons": {
+      "description": "Binaries the image downloads at build time and installs beside the\napp's, each pinned to a SHA-256 per architecture. See [`AddonBinary`].\nLeft out of the serialised contract while empty, and the chart reads\nnone of it.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AddonBinary"
+      }
     }
   },
   "required": [
@@ -1148,6 +1155,47 @@
           "type": "string",
           "const": "none"
         }
+      ]
+    },
+    "AddonBinary": {
+      "description": "A binary the image downloads at build time and installs beside the app's.\n\nThe generated Dockerfile fetches it with `ADD --checksum=sha256:<digest>` in\na stage of its own, so BuildKit refuses a file whose digest differs and the\nimage carries no download tool. A build for an architecture with no pinned\ndigest fails, and a contract that pins none at all is refused by\n[`DeploymentContract::validate`](super::DeploymentContract::validate).\n`ADD --checksum` needs BuildKit (Dockerfile syntax 1.6 or later), and a\nbuilder without it rejects the flag instead of skipping the check.\n\nThe chart reads none of it. The add-on is part of the image, so the pods\nand every object rendered for them are the same with or without one.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The file name under `/usr/local/bin`: 1 to 63 lowercase letters, digits,\n`-` and `_`, starting with a letter. It differs from the app's binary\nand from every other add-on.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version `{version}` stands for in the URL: letters, digits, `.`,\n`_`, `+` and `-`. Empty when the URL has no `{version}`.",
+          "type": "string"
+        },
+        "url_template": {
+          "description": "An `https://` URL with no space, quote, backslash, `$` or backtick.\n`{arch}` is `amd64` or `arm64`, `{machine}` is `x86_64` or `aarch64`,\nand `{version}` is [`version`](Self::version). The host holds no\nplaceholder, so the build reaches only the host written here.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "The SHA-256 of the download, 64 lowercase hex digits, keyed by\narchitecture (`amd64` or `arm64`). At least one is required.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "binary_path": {
+          "description": "The path of the binary inside a gzip tarball. Empty when the download is\nthe binary itself. A relative path of letters, digits, `.`, `_`, `+`, `-`\nand `/`, with no empty, `.` or `..` segment.",
+          "type": "string"
+        },
+        "licence_paths": {
+          "description": "Licence files inside the tarball, installed under\n`/usr/share/licenses/<name>/` with their paths kept. They need a\n`binary_path`, and follow its path rules.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "url_template",
+        "sha256"
       ]
     }
   }

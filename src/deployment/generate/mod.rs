@@ -113,6 +113,7 @@ mod tests {
             service_account: crate::deployment::ServiceAccount::Own,
             hot_paths: vec![],
             openssl_conf: crate::deployment::DEFAULT_OPENSSL_CONF.to_string(),
+            addons: Vec::new(),
             memory: None,
         }
     }
@@ -1202,5 +1203,102 @@ mod tests {
             manifest["labels"]["org.opencontainers.image.licenses"],
             "MIT"
         );
+    }
+
+    fn with_add_on() -> DeploymentContract {
+        let mut contract = test_contract();
+        contract.addons = vec![crate::deployment::addon::tests::addon()];
+        contract
+    }
+
+    /// No add-on, no add-on text: a contract without one renders the Dockerfile
+    /// and runtime stage it did before the field existed.
+    #[test]
+    fn a_contract_without_add_ons_writes_no_add_on_text() {
+        let contract = test_contract();
+        for (what, text) in [
+            ("dockerfile", generate_dockerfile(&contract, None).unwrap()),
+            ("runtime stage", generate_runtime_stage(&contract).unwrap()),
+        ] {
+            assert!(
+                !text.contains("addon") && !text.contains("--checksum"),
+                "{what}"
+            );
+            assert!(!text.contains("/download"), "{what}");
+        }
+    }
+
+    /// The fetch is `ADD --checksum` per architecture, an architecture with no
+    /// pinned digest fails the build, and the stages come before the image's own.
+    #[test]
+    fn an_add_on_is_fetched_against_its_pinned_digest() {
+        let contract = with_add_on();
+        let digest = crate::deployment::addon::tests::DIGEST;
+        for (what, text, own_stage) in [
+            (
+                "dockerfile",
+                generate_dockerfile(&contract, None).unwrap(),
+                "\nFROM ubuntu:24.04\n",
+            ),
+            (
+                "runtime stage",
+                generate_runtime_stage(&contract).unwrap(),
+                " AS runtime\n",
+            ),
+        ] {
+            for line in [
+                "FROM ubuntu:24.04 AS addon-tool-amd64\n".to_string(),
+                format!(
+                    "ADD --checksum=sha256:{digest} https://dl.example.com/1.2.3/tool-x86_64.tar.gz /download\n"
+                ),
+                "FROM ubuntu:24.04 AS addon-tool-arm64\nRUN echo \"add-on tool pins no SHA-256 for arm64\" >&2 && exit 1\n".to_string(),
+                "FROM addon-tool-${TARGETARCH} AS addon-tool\n".to_string(),
+                "&& tar --extract --gzip --file /download --directory /x --no-same-owner".to_string(),
+                "&& install -D -m 0755 /x/tool-1.2.3/bin/tool /out/bin/tool".to_string(),
+                "&& install -D -m 0644 /x/tool-1.2.3/LICENSE /out/licences/tool/tool-1.2.3/LICENSE".to_string(),
+                "COPY --from=addon-tool /out/bin/tool /usr/local/bin/tool\n".to_string(),
+                "COPY --from=addon-tool /out/licences/tool /usr/share/licenses/tool\n".to_string(),
+            ] {
+                assert!(text.contains(&line), "{what}: {line}\n{text}");
+            }
+            assert!(
+                text.find("AS addon-tool-amd64") < text.find(own_stage),
+                "{what}: the add-on stages come first\n{text}"
+            );
+        }
+    }
+
+    /// A download that is the binary itself is installed as it is, and one with
+    /// no licences copies none.
+    #[test]
+    fn a_bare_binary_add_on_is_installed_without_extracting() {
+        let mut contract = test_contract();
+        let mut tool = crate::deployment::addon::tests::addon();
+        tool.url_template = "https://dl.example.com/tool-{arch}".into();
+        tool.version.clear();
+        tool.binary_path.clear();
+        tool.licence_paths.clear();
+        tool.sha256
+            .insert("arm64".into(), tool.sha256["amd64"].clone());
+        contract.addons = vec![tool];
+        let dockerfile = generate_dockerfile(&contract, None).unwrap();
+        assert!(dockerfile.contains("https://dl.example.com/tool-arm64 /download\n"));
+        assert!(dockerfile.contains("RUN install -D -m 0755 /download /out/bin/tool\n"));
+        assert!(!dockerfile.contains("tar --extract") && !dockerfile.contains("licences"));
+    }
+
+    /// No pinned digest, no Dockerfile: neither generator renders it.
+    #[test]
+    fn an_add_on_without_a_checksum_renders_nothing() {
+        let mut contract = with_add_on();
+        contract.addons[0].sha256.clear();
+        for error in [
+            generate_dockerfile(&contract, None)
+                .unwrap_err()
+                .to_string(),
+            generate_runtime_stage(&contract).unwrap_err().to_string(),
+        ] {
+            assert!(error.contains("addons[tool].sha256"), "{error}");
+        }
     }
 }

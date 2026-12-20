@@ -159,5 +159,18 @@
     "read_only_root_filesystem": true
   },
   "singleton": false,
-  "hot_paths": ["rules", "routing.rules"]
+  "hot_paths": ["rules", "routing.rules"],
+  "addons": [
+    {
+      "name": "sidecar",
+      "version": "1.2.3",
+      "url_template": "https://downloads.example.com/{version}/sidecar-{machine}.tar.gz",
+      "sha256": {
+        "amd64": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "arm64": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+      },
+      "binary_path": "sidecar-1.2.3/bin/sidecar",
+      "licence_paths": ["sidecar-1.2.3/LICENSE"]
+    }
+  ]
 }
