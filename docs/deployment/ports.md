@@ -81,7 +81,7 @@ fn every_listener_has_a_port() {
 
 ## Dials
 
-A dial is a config setting an operator is expected to tune per deployment. Mark it in the app's `Config` with the `x-scalo-dial` JSON Schema keyword (`DIAL_KEYWORD`), set to `big` (most deployments tune it) or `small` (a few do). Constraints stay plain JSON Schema:
+A dial is a config setting an operator tunes per deployment. Mark it in the app's `Config` with the `x-scalo-dial` JSON Schema keyword (`DIAL_KEYWORD`), set to `big` (most deployments tune it) or `small` (a few do). Constraints stay plain JSON Schema:
 
 ```rust
 #[derive(schemars::JsonSchema)]

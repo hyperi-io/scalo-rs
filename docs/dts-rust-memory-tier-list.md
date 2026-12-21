@@ -255,7 +255,7 @@ flowchart LR
     mimalloc if you're on Windows/MSVC or want the widest portability and lowest
     RSS. snmalloc if your pipeline allocates on one thread and frees on another
     -- its [message-passing design](https://github.com/microsoft/snmalloc) makes
-    the remote free lock-free, which is exactly our shape. Don't bake-off per
+    the remote free lock-free, which is how our pipelines run. Don't bake-off per
     project. Policy is jemalloc.
 
 - `bytes::Bytes` / `BytesMut` -- `[own]` -- zero-copy refcounted buffers. O(1)
