@@ -337,7 +337,7 @@ arc-swap = { version = ">=1.9.5, <2", optional = true }
 
 # The constant-time compare and the HMAC-SHA256 behind inbound bearer and signed-request checks. The
 # provider rustls already builds, so it adds no crate to the graph.
-aws-lc-rs = { version = ">=1.19, <2", optional = true }
+aws-lc-rs = { version = ">=1.20.0, <2", optional = true }
 
 # An explicit aws-lc-rs provider: the graph has both aws-lc-rs and ring, so there is no single process
 # default. `default-features = false` keeps ring out. Never below 0.23.45: RUSTSEC-2026-0285.
@@ -363,10 +363,10 @@ rmpv = { version = ">=1.3.1, <2", optional = true }
 # tonic-prost is used by the code build.rs generates, which cargo-machete does not see.
 # No tonic TLS feature: gRPC clients run crate::tls over each stream (src/tonic_tls.rs).
 # Default features off, so `otel` takes the channel alone: the transports name `tonic/default`.
-tonic = { version = ">=0.14.9, <0.15", default-features = false, optional = true }
-tonic-prost = { version = ">=0.14.9, <0.15", optional = true }
+tonic = { version = ">=0.14.10, <0.15", default-features = false, optional = true }
+tonic-prost = { version = ">=0.14.10, <0.15", optional = true }
 # RetryInfo from a gRPC status, for transport-otlp. Released with tonic.
-tonic-types = { version = ">=0.14.9, <0.15", optional = true }
+tonic-types = { version = ">=0.14.10, <0.15", optional = true }
 prost = { version = ">=0.14.6, <0.15", optional = true }
 prost-types = { version = ">=0.14.6, <0.15", optional = true }
 # A three-component floor: `net` does not exist before 0.1.1.
@@ -437,7 +437,7 @@ vaultrs = { version = ">=0.8.0, <0.9", optional = true }
 # and `default-https-client` takes rustls 0.23.
 aws-config = { version = ">=1.14.0, <2", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"], optional = true }
 # Never below 1.117: the first release to need aws-smithy-json 0.63.1.
-aws-sdk-secretsmanager = { version = ">=1.131.0, <2", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-secretsmanager = { version = ">=1.132.0, <2", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 
 # Held to the 48 LTS line, moved LTS to LTS. No `cache`: a disk cache of compiled code is a .cwasm.
 wasmtime = { version = ">=48.0.12, <49", default-features = false, features = ["runtime", "std", "cranelift", "component-model", "pooling-allocator", "parallel-compilation", "addr2line"], optional = true }
@@ -479,7 +479,7 @@ windows-registry = { version = ">=0.101.0, <0.102", optional = true }
 windows = { version = ">=0.101.0, <0.102", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"], optional = true }
 
 [build-dependencies]
-tonic-prost-build = { version = ">=0.14.9, <0.15", optional = true }
+tonic-prost-build = { version = ">=0.14.10, <0.15", optional = true }
 prost-build = { version = ">=0.14.6, <0.15", optional = true }
 # Reads the message descriptors build.rs turns into the gRPC decode entry table.
 prost-types = { version = ">=0.14.6, <0.15", optional = true }
