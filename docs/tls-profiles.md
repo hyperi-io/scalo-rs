@@ -56,7 +56,7 @@ A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behin
 
 ## FIPS
 
-FIPS 140-3 is a build mode, not a profile. AWS-LC is FIPS 140-3 validated (CMVP #5596 static and #5595 dynamic) at 4.0.0 only. The `aws-lc-fips-sys` crate builds a newer one. So no current scalo build is the validated module. `profile: fips` fails at config load and names the reason. It never falls back to another profile.
+FIPS 140-3 is a build mode, not a profile, and scalo has no FIPS build. AWS-LC's 4.x FIPS module holds CMVP #5596 (static) and #5595 (dynamic), and AWS's [FIPS.md](https://github.com/aws/aws-lc/blob/main/crypto/fipsmodule/FIPS.md) says those cover later releases on the 4.x branch. `profile: fips` fails at config load and names the reason. It never falls back to another profile.
 
 Kafka runs the profile on librdkafka's OpenSSL, through three lists and an `OPENSSL_CONF` floor file. It takes an exception's groups, signatures and TLS 1.2 suites. The rules, the managed Kafka services and the settings for librdkafka in a child process are in [tls-kafka.md](tls-kafka.md).
 
