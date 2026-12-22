@@ -82,7 +82,7 @@ One writer thread writes every line to stderr. A logging thread formats and mask
 
 The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_bytes` (8 MiB). With a fifth of it or less free, TRACE, DEBUG and INFO lines are dropped. WARN and ERROR wait up to 10 ms for room, then drop. A `security` event or one with an `audit` field is always queued. Drops are counted in `log_lines_dropped_total{level}` with `metrics` on, and failed writes in `log_write_errors_total`. The writer thread writes a WARN line with the drops per level at most every 10 seconds, straight to stderr so a full queue can't drop it.
 
-A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut, because container runtimes split a line past 16 KiB. A JSON line keeps its framing: the end of `fields.message` goes and `"truncated":true` follows it. A text line loses its colour and ends `truncated=true`.
+A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut, because container runtimes split a line past 16 KiB. A JSON line keeps its framing: the longest strings in `fields` are cut first, each to no less than 64 bytes, and `"truncated":true` ends `fields`. A line of many short fields stays over the limit and is marked. A text line loses its colour and ends `truncated=true`.
 
 At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. Before a panic message, on every platform, it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
 

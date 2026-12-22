@@ -1,0 +1,556 @@
+{
+  "about": "How both libraries write the `fields` object of a JSON log line. Each row's `fields` and `want` list name and value in order.",
+  "message_field_about": "The first `message` is the log text. An event's own `message` field keeps its place under a new name: `message_field`, or the first free of `message_field_2`, `message_field_3` and on.",
+  "message_field": [
+    {
+      "name": "no clash",
+      "fields": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "n",
+          1
+        ]
+      ]
+    },
+    {
+      "name": "own message keeps its place",
+      "fields": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "message",
+          "mine"
+        ],
+        [
+          "z",
+          2
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "a",
+          1
+        ],
+        [
+          "message_field",
+          "mine"
+        ],
+        [
+          "z",
+          2
+        ]
+      ]
+    },
+    {
+      "name": "message_field is taken",
+      "fields": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "message",
+          5
+        ],
+        [
+          "message_field",
+          "own"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "message_field_2",
+          5
+        ],
+        [
+          "message_field",
+          "own"
+        ]
+      ]
+    },
+    {
+      "name": "message_field_2 is taken too",
+      "fields": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "message_field_2",
+          "y"
+        ],
+        [
+          "message_field",
+          "x"
+        ],
+        [
+          "message",
+          null
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "text"
+        ],
+        [
+          "message_field_2",
+          "y"
+        ],
+        [
+          "message_field",
+          "x"
+        ],
+        [
+          "message_field_3",
+          null
+        ]
+      ]
+    },
+    {
+      "name": "the name inside a value",
+      "fields": [
+        [
+          "message",
+          "say ,\"message\": twice"
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "say ,\"message\": twice"
+        ],
+        [
+          "n",
+          1
+        ]
+      ]
+    }
+  ],
+  "line_limit_about": "`over` is how many bytes the finished line is past the limit before any cut, its newline and `,\"truncated\":true` counted. The strings directly in `fields` are cut from the longest down, the earlier first on a tie, measured as written with escapes. Each loses what the line still needs and is cut to no less than a target of 64 bytes, never inside a character or an escape. `truncated` ends `fields` whether or not the line then fits.",
+  "line_limit": [
+    {
+      "name": "the longest goes first",
+      "over": 50,
+      "fields": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        [
+          "n",
+          1
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "the earlier goes first on a tie",
+      "over": 30,
+      "fields": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "the next longest covers the rest",
+      "over": 260,
+      "fields": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "a string of 64 bytes or less is left alone",
+      "over": 50,
+      "fields": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        [
+          "body",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "no cut inside a character",
+      "over": 19,
+      "fields": [
+        [
+          "message",
+          "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "64 is a target, so 63 at a character's end",
+      "over": 150,
+      "fields": [
+        [
+          "message",
+          "aéééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "aééééééééééééééééééééééééééééééé"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "no cut inside an escape",
+      "over": 19,
+      "fields": [
+        [
+          "message",
+          "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "many short fields stay over the limit",
+      "over": 100,
+      "fields": [
+        [
+          "message",
+          "m"
+        ],
+        [
+          "f0",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f1",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f2",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f3",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f4",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f5",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f6",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f7",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f8",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f9",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f10",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f11",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f12",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f13",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f14",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f15",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f16",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f17",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f18",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f19",
+          "xxxxxxxxxx"
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "m"
+        ],
+        [
+          "f0",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f1",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f2",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f3",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f4",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f5",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f6",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f7",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f8",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f9",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f10",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f11",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f12",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f13",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f14",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f15",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f16",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f17",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f18",
+          "xxxxxxxxxx"
+        ],
+        [
+          "f19",
+          "xxxxxxxxxx"
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    },
+    {
+      "name": "a string inside a value is left alone",
+      "over": 30,
+      "fields": [
+        [
+          "message",
+          "m"
+        ],
+        [
+          "data",
+          {
+            "x": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      ],
+      "want": [
+        [
+          "message",
+          "m"
+        ],
+        [
+          "data",
+          {
+            "x": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ],
+        [
+          "truncated",
+          true
+        ]
+      ]
+    }
+  ]
+}

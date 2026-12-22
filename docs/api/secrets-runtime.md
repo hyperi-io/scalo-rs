@@ -8,7 +8,11 @@ How `SecretsManager` caches a value, refreshes it, reports a rotation and answer
 
 `get()` serves a cached value until `ttl_secs` passes, then goes back to the backend. If the backend fails, `get()` serves the expired value for up to `stale_grace_secs` more before returning the error, unless the failure is authoritative, which drops the cached value. The disk tier is written only with an `encryption_key`, or with `allow_plaintext_disk_cache` outside production. Without either the cache is memory-only.
 
-`SecretsManager` reads and writes the disk tier on tokio's blocking pool with no cache lock held. A slow cache volume stalls only the lookup waiting on it. An entry is keyed on the source's name and a digest of what it reads. That is the file's absolute path, the OpenBao address, namespace, path and key, or the AWS region, endpoint, secret id and key. Two apps sharing a cache directory with a same-named source that points elsewhere never read each other's entry.
+`SecretsManager` reads and writes the disk tier on tokio's blocking pool with no cache lock held. A slow cache volume stalls only the lookup waiting on it.
+
+An entry is keyed on the source's name and a digest of what it reads and the login that reads it, so two OpenBao logins sharing a cache directory never read each other's entries. An AppRole secret id isn't part of it, so a rotated one still finds its entry.
+
+An AWS login is told apart by `AWS_ROLE_ARN`, `AWS_PROFILE` or a long-lived `AKIA` key id. Two apps on temporary keys or an instance role with none of those set share entries, so give each its own `secrets.cache.directory`. That is the file's absolute path, the OpenBao address, namespace, path and key, or the AWS region, endpoint, secret id and key. Two apps sharing a cache directory with a same-named source that points elsewhere never read each other's entry.
 
 `SecretsError::is_authoritative()` is true for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused. No cached copy is served. For OpenBao that means a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token, served stale. For AWS it means `ResourceNotFoundException`, `AccessDeniedException` or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../tests/fixtures/secrets_stale_parity.json).
 
