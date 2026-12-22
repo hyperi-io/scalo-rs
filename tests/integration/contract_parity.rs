@@ -32,6 +32,7 @@ use scalo::deployment::{
     KafkaLagTrigger, KedaConfig, KedaContract, NativeDepsContract, OciLabels, PortCondition,
     PortContract, ResourceList, ResourcesContract, SecretEnvContract, SecretGroupContract,
     SecurityContract, ServiceAccount, WritablePath, config_schema_json, contract_schema_file_name,
+    generate_compose_fragment,
 };
 use scalo::schemars;
 
@@ -373,6 +374,34 @@ fn contract_parity_yaml_reads_back_as_the_json_value() {
         yaml.lines().all(|line| line.trim_end() == line),
         "no line of the emitted YAML ends in whitespace"
     );
+}
+
+/// The Compose fragment matches the cases scalo-py runs too, all but the
+/// health check command.
+#[test]
+fn contract_parity_compose_matches_the_shared_cases() {
+    let read = |path: &str| -> serde_json::Value {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
+        let text = std::fs::read_to_string(file).expect(path);
+        serde_json::from_str(&text).expect(path)
+    };
+    let base = read(FIXTURE);
+    for case in read("tests/fixtures/contract-parity/compose.json")["cases"]
+        .as_array()
+        .expect("cases")
+    {
+        let mut contract = base.clone();
+        if let Some(ports) = case.get("extra_ports") {
+            contract["extra_ports"] = ports.clone();
+        }
+        let contract: DeploymentContract = serde_json::from_value(contract).expect("a contract");
+        let fragment = generate_compose_fragment(&contract).expect("a fragment");
+        let got: Vec<&str> = fragment
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("test:"))
+            .collect();
+        assert_eq!(serde_json::json!(got), case["compose"], "{}", case["name"]);
+    }
 }
 
 /// The committed contract JSON Schema for the current version, as a validator.
