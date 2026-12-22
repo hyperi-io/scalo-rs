@@ -767,14 +767,36 @@ fn parse_duration(s: &str) -> Option<Duration> {
 /// Returns an error if configuration loading fails or if already initialised.
 /// With Kafka, also when `OPENSSL_CONF` names a floor file scalo can't use.
 pub fn setup(opts: ConfigOptions) -> Result<(), ConfigError> {
-    // OpenSSL reads its config file once, and loading config can start it.
     #[cfg(feature = "transport-kafka")]
-    crate::transport::kafka::write_openssl_floor_at_start().map_err(|reason| {
-        ConfigError::InvalidValue {
-            key: "OPENSSL_CONF".to_string(),
-            reason,
-        }
-    })?;
+    start_openssl_floor(crate::transport::kafka::write_openssl_floor_at_start)?;
+    install(opts)
+}
+
+/// [`setup`] for a command that never runs the service, which works on a
+/// read-only filesystem.
+#[cfg(feature = "cli-service")]
+pub(crate) fn setup_for_output(opts: ConfigOptions) -> Result<(), ConfigError> {
+    #[cfg(feature = "transport-kafka")]
+    start_openssl_floor(crate::transport::kafka::write_openssl_floor_if_possible)?;
+    install(opts)
+}
+
+/// Settle the floor file with `write` before config loads, since OpenSSL reads
+/// its config file once and loading config can start it. A call after the
+/// cascade is set up leaves the file as the first one did.
+#[cfg(feature = "transport-kafka")]
+fn start_openssl_floor(write: fn() -> Result<(), String>) -> Result<(), ConfigError> {
+    if CONFIG.get().is_some() {
+        return Ok(());
+    }
+    write().map_err(|reason| ConfigError::InvalidValue {
+        key: "OPENSSL_CONF".to_string(),
+        reason,
+    })
+}
+
+/// Load the cascade and make it the global one.
+fn install(opts: ConfigOptions) -> Result<(), ConfigError> {
     let config = Config::new(opts)?;
     CONFIG
         .set(config)

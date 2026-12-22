@@ -128,6 +128,23 @@ pub(crate) fn write_at_start() -> Result<(), String> {
     at_start(held())
 }
 
+/// [`write_at_start`] for a command that never runs the service, which goes on
+/// when the file can't be written and none is there, since OpenSSL skips a
+/// missing file. A Kafka TLS client is still refused.
+///
+/// # Errors
+///
+/// As [`write_at_start`], when a file is there.
+#[cfg(feature = "cli-service")]
+pub(crate) fn write_if_possible() -> Result<(), String> {
+    write_at_start().or_else(|why| {
+        let missing = openssl_conf().is_some_and(|path| {
+            std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
+        if missing { Ok(()) } else { Err(why) }
+    })
+}
+
 /// [`write_at_start`]'s answer on `held`.
 fn at_start(held: &Held) -> Result<(), String> {
     match held {

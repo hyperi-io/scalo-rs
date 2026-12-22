@@ -264,7 +264,7 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
     let args = app.common_args();
     let config_file = args.config_path(app.env_prefix());
     if !is_standalone(&command) {
-        setup_cascade(&app)?;
+        setup_cascade(&app, &command)?;
     }
 
     match command {
@@ -418,6 +418,15 @@ fn is_standalone(command: &StandardCommand) -> bool {
     }
 }
 
+/// Whether `command` runs the service, or reports whether it would run.
+#[cfg(feature = "config")]
+const fn runs_service(command: &StandardCommand) -> bool {
+    matches!(
+        command,
+        StandardCommand::Run | StandardCommand::BenchMemory(_) | StandardCommand::ConfigCheck
+    )
+}
+
 /// The termination grace the app's deployment contract gives its pod, which
 /// sets the default drain deadline, else the contract default.
 fn termination_grace<A: ServiceApp>(app: &A) -> std::time::Duration {
@@ -566,10 +575,15 @@ fn init_logger_for_service(
 
 /// Set up the config cascade from the app's config file and env prefix.
 #[cfg(feature = "config")]
-fn setup_cascade<A: ServiceApp>(app: &A) -> Result<(), CliError> {
+fn setup_cascade<A: ServiceApp>(app: &A, command: &StandardCommand) -> Result<(), CliError> {
     let mut options = app.common_args().to_config_options(app.env_prefix());
     options.managed = app.managed_source();
-    match crate::config::setup(options) {
+    let installed = if runs_service(command) {
+        crate::config::setup(options)
+    } else {
+        crate::config::setup_for_output(options)
+    };
+    match installed {
         Ok(()) | Err(crate::config::ConfigError::AlreadyInitialised) => {}
         Err(e) => return Err(CliError::Config(e.to_string())),
     }
@@ -589,7 +603,10 @@ fn setup_cascade<A: ServiceApp>(app: &A) -> Result<(), CliError> {
     clippy::unnecessary_wraps,
     reason = "the same signature as the config-feature build"
 )]
-const fn setup_cascade<A: ServiceApp>(_app: &A) -> Result<(), CliError> {
+const fn setup_cascade<A: ServiceApp>(
+    _app: &A,
+    _command: &StandardCommand,
+) -> Result<(), CliError> {
     Ok(())
 }
 

@@ -74,6 +74,8 @@ pub use metrics::{
 pub use openssl_floor::set_openssl_conf;
 #[cfg(feature = "config")]
 pub(crate) use openssl_floor::write_at_start as write_openssl_floor_at_start;
+#[cfg(feature = "cli-service")]
+pub(crate) use openssl_floor::write_if_possible as write_openssl_floor_if_possible;
 pub use producer::{KafkaProducer, ProducerMetrics, ProducerProfile};
 pub use topic_resolver::{TopicFilters, TopicRefreshHandle, TopicResolver};
 use types::config;
