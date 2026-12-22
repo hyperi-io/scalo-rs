@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
 use scalo::transport::kafka::test_support::{
     SCRAM_USER, TlsBroker, require_docker, scram_password, skip_or_fail,
 };
-use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaTransport};
+use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaTransport, TopicResolver};
 use scalo::transport::{SendResult, TransportBase, TransportReceiver, TransportSender};
 
 /// Group join plus the first fetch, on a single-node broker busy with a JVM start.
@@ -621,6 +621,95 @@ async fn a_transport_refused_for_its_ca_connects_once_the_ca_is_fixed_body() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = transport.close().await;
+}
+
+/// Refreshes enough that a client dropped while a connection opens shows up.
+const REFRESHES: usize = 40;
+
+/// The errors librdkafka's clients logged in this process.
+static LIBRDKAFKA_ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct ErrorLog;
+
+impl log::Log for ErrorLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Error
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) && record.target() == "librdkafka" {
+            LIBRDKAFKA_ERRORS
+                .lock()
+                .expect("the error list")
+                .push(record.args().to_string());
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Listing topics over SASL_SSL logs no librdkafka error, however often the
+/// refresh builds a client and drops it. Its own process, so the log holds
+/// this test's clients alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_topic_refresh_logs_no_librdkafka_error() {
+    with_floor(a_topic_refresh_logs_no_librdkafka_error_body()).await;
+}
+
+async fn a_topic_refresh_logs_no_librdkafka_error_body() {
+    if !require_docker() {
+        return;
+    }
+    let broker = match TlsBroker::start(&common::SUITE, scalo::test_name!()).await {
+        Ok(broker) => broker,
+        Err(e) => {
+            skip_or_fail(&format!("the TLS broker would not start ({e})"));
+            return;
+        }
+    };
+    let security = Security::ScramSsl {
+        ca: "ca.crt",
+        password: scram_password,
+    };
+    let topic = "tls-refresh";
+    let config = client_config(&broker, Listener::SaslSsl, &security, "refresh", topic);
+    KafkaAdmin::new(&config)
+        .expect("admin")
+        .create_topics(&[(topic, 1, 1)])
+        .await
+        .expect("create topic");
+
+    log::set_logger(&ErrorLog).expect("no other logger in this process");
+    log::set_max_level(log::LevelFilter::Error);
+    let mut failures = tokio::task::spawn_blocking(move || {
+        let resolver = TopicResolver::new(&config).expect("resolver");
+        let lists_it = |topics: &[String]| topics.iter().any(|t| t == topic);
+        // The broker lists a new topic a moment after it creates it.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !resolver.resolve().is_ok_and(|topics| lists_it(&topics)) {
+            assert!(Instant::now() < deadline, "{topic} never appeared");
+        }
+        (0..REFRESHES)
+            .filter_map(|i| {
+                let started = Instant::now();
+                match resolver.resolve() {
+                    Ok(topics) if lists_it(&topics) => None,
+                    other => Some(format!(
+                        "refresh {i} after {:?}: {other:?}",
+                        started.elapsed()
+                    )),
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .expect("the refreshes ran");
+
+    failures.append(&mut LIBRDKAFKA_ERRORS.lock().expect("the error list"));
+    assert!(
+        failures.is_empty(),
+        "{} failures in {REFRESHES} refreshes:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// A client that names no CA trusts the bundle `SSL_CERT_FILE` names, the

@@ -46,7 +46,7 @@ The value MUST be unique per replica -- two replicas sharing one `group.instance
 
 ## Internal consumer groups and broker ACLs
 
-librdkafka will not build a consumer without a `group.id`, and a consumer asks the broker for its group's coordinator as soon as it connects, whether or not it ever subscribes. A broker that grants groups by prefix rejects that lookup for any group outside the prefix, and logs it as `GroupAuthorizationFailed`. So the consumer scalo builds for its own use takes a group id derived from the app's config, never a fixed literal. That's the `KafkaAdmin` offset-query consumer behind topic auto-discovery, which never joins or commits. Its group id is `<group>-admin`, or `<client_id>-admin` when `group` is empty.
+librdkafka will not build a consumer without a `group.id`, and a consumer asks the broker for its group's coordinator as soon as it connects, whether or not it ever subscribes. A broker that grants groups by prefix rejects that lookup for any group outside the prefix, and logs it as `GroupAuthorizationFailed`. So the consumer scalo builds for its own use takes a group id derived from the app's config, never a fixed literal. That's the `KafkaAdmin` offset-query consumer, which never joins or commits. Topic auto-discovery lists through a client with no group. Its group id is `<group>-admin`, or `<client_id>-admin` when `group` is empty.
 
 An app granted `myapp-*` with `group: myapp-consumer` gets `myapp-consumer-admin`, inside the grant. With `group` and `client_id` both empty the anchor is the default client id, `scalo`.
 
