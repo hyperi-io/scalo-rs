@@ -1759,7 +1759,13 @@ mod tests {
             let line = format!("{}\n", line_with(&row["fields"]));
             let marked = line.len() + ",\"truncated\":true".len();
             let over = usize::try_from(row["over"].as_u64().expect("over")).unwrap();
-            let got = truncate_line(&line, marked - over, true).expect("a line with fields");
+            let max = marked - over;
+            assert!(
+                line.len() > max,
+                "{}: a line that fits isn't cut",
+                row["name"]
+            );
+            let got = truncate_line(&line, max, true).expect("a line with fields");
             assert_eq!(got.trim_end(), line_with(&row["want"]), "{}", row["name"]);
             assert!(got.ends_with('\n'), "{}", row["name"]);
         }

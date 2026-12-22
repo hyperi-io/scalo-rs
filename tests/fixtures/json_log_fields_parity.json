@@ -99,12 +99,12 @@
       "name": "message_field_2 is taken too",
       "fields": [
         [
-          "message_field_2",
-          "y"
-        ],
-        [
           "message",
           "text"
+        ],
+        [
+          "message_field_2",
+          "y"
         ],
         [
           "message_field",
@@ -117,12 +117,12 @@
       ],
       "want": [
         [
-          "message_field_2",
-          "y"
-        ],
-        [
           "message",
           "text"
+        ],
+        [
+          "message_field_2",
+          "y"
         ],
         [
           "message_field",
@@ -282,7 +282,7 @@
     },
     {
       "name": "no cut inside a character",
-      "over": 1,
+      "over": 19,
       "fields": [
         [
           "message",
@@ -292,7 +292,7 @@
       "want": [
         [
           "message",
-          "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+          "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
         ],
         [
           "truncated",
@@ -322,7 +322,7 @@
     },
     {
       "name": "no cut inside an escape",
-      "over": 1,
+      "over": 19,
       "fields": [
         [
           "message",
@@ -332,7 +332,7 @@
       "want": [
         [
           "message",
-          "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+          "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
         ],
         [
           "truncated",
@@ -522,7 +522,7 @@
     },
     {
       "name": "a string inside a value is left alone",
-      "over": 10,
+      "over": 30,
       "fields": [
         [
           "message",
