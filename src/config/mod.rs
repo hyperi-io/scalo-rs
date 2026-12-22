@@ -767,14 +767,45 @@ fn parse_duration(s: &str) -> Option<Duration> {
 /// Returns an error if configuration loading fails or if already initialised.
 /// With Kafka, also when `OPENSSL_CONF` names a floor file scalo can't use.
 pub fn setup(opts: ConfigOptions) -> Result<(), ConfigError> {
-    // OpenSSL reads its config file once, and loading config can start it.
+    // A later call changes nothing, and one from `load_config` must not fail an
+    // output command that went without the floor.
     #[cfg(feature = "transport-kafka")]
-    crate::transport::kafka::write_openssl_floor_at_start().map_err(|reason| {
-        ConfigError::InvalidValue {
-            key: "OPENSSL_CONF".to_string(),
-            reason,
-        }
-    })?;
+    if CONFIG.get().is_none() {
+        openssl_floor(crate::transport::kafka::write_openssl_floor_at_start)?;
+    }
+    install(opts)
+}
+
+/// [`setup`] for a command that runs the service, which needs the floor even
+/// when the cascade is set up already.
+#[cfg(feature = "cli-service")]
+pub(crate) fn setup_for_service(opts: ConfigOptions) -> Result<(), ConfigError> {
+    #[cfg(feature = "transport-kafka")]
+    openssl_floor(crate::transport::kafka::write_openssl_floor_at_start)?;
+    install(opts)
+}
+
+/// [`setup`] for a command that never runs the service, which works on a
+/// read-only filesystem.
+#[cfg(feature = "cli-service")]
+pub(crate) fn setup_for_output(opts: ConfigOptions) -> Result<(), ConfigError> {
+    #[cfg(feature = "transport-kafka")]
+    openssl_floor(crate::transport::kafka::write_openssl_floor_if_possible)?;
+    install(opts)
+}
+
+/// Settle the floor file with `write`, before config loads: OpenSSL reads its
+/// config file once, and loading config can start it.
+#[cfg(feature = "transport-kafka")]
+fn openssl_floor(write: fn() -> Result<(), String>) -> Result<(), ConfigError> {
+    write().map_err(|reason| ConfigError::InvalidValue {
+        key: "OPENSSL_CONF".to_string(),
+        reason,
+    })
+}
+
+/// Load the cascade and make it the global one.
+fn install(opts: ConfigOptions) -> Result<(), ConfigError> {
     let config = Config::new(opts)?;
     CONFIG
         .set(config)

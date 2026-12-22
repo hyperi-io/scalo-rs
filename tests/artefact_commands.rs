@@ -17,7 +17,7 @@
 #![cfg(all(feature = "cli-service", feature = "deployment"))]
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use clap::Parser;
 use scalo::cli::{CliError, CommonArgs, ServiceApp, ServiceRuntime, StandardCommand, VersionInfo};
@@ -27,7 +27,8 @@ use scalo::deployment::{
     OciLabels, base_image_from_cascade,
 };
 
-/// The probe's command line, one argument per line, set only in the re-run.
+/// The probe's command lines, one argument per line and a blank line between
+/// two, set only in the re-run.
 const PROBE_ARGS: &str = "ARTEFACT_PROBE_ARGS";
 
 /// A base image no default produces, so finding it proves the cascade was read.
@@ -143,16 +144,19 @@ fn ran_as_probe() -> bool {
     let Ok(args) = std::env::var(PROBE_ARGS) else {
         return false;
     };
-    let command_line = std::iter::once("artefact-probe").chain(args.lines());
-    let app = ProbeApp {
-        cli: ProbeCli::try_parse_from(command_line).expect("the probe's own arguments parse"),
-    };
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("a runtime for the probe")
-        .block_on(scalo::cli::run_app(app))
-        .expect("the command succeeds");
+        .expect("a runtime for the probe");
+    for command in args.split("\n\n") {
+        let command_line = std::iter::once("artefact-probe").chain(command.lines());
+        let app = ProbeApp {
+            cli: ProbeCli::try_parse_from(command_line).expect("the probe's own arguments parse"),
+        };
+        runtime
+            .block_on(scalo::cli::run_app(app))
+            .expect("the command succeeds");
+    }
     true
 }
 
@@ -162,17 +166,27 @@ struct Streams {
     stderr: String,
 }
 
-/// Re-run this test binary as the probe, on `config` then `args`.
-fn probe(test: &str, config: &Path, args: &[&str]) -> Streams {
-    let command_line: Vec<&str> = ["--config", path_str(config)]
-        .into_iter()
-        .chain(args.iter().copied())
+/// Re-run this test binary as the probe, on `config` and each of `commands` in
+/// one process, with `envs` set.
+fn rerun(test: &str, config: &Path, commands: &[&[&str]], envs: &[(&str, &Path)]) -> Output {
+    let command_lines: Vec<String> = commands
+        .iter()
+        .map(|args| [&["--config", path_str(config)], *args].concat().join("\n"))
         .collect();
-    let output = Command::new(std::env::current_exe().expect("the test binary"))
+    Command::new(std::env::current_exe().expect("the test binary"))
         .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(PROBE_ARGS, command_line.join("\n"))
+        .env(PROBE_ARGS, command_lines.join("\n\n"))
+        .envs(envs.iter().copied())
         .output()
-        .expect("the test binary re-runs");
+        .expect("the test binary re-runs")
+}
+
+/// [`rerun`] on a command that succeeds, and what it wrote.
+fn probe(test: &str, config: &Path, args: &[&str]) -> Streams {
+    succeeded(&rerun(test, config, &[args], &[]))
+}
+
+fn succeeded(output: &Output) -> Streams {
     let streams = Streams {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -384,4 +398,78 @@ fn generate_artefacts_writes_no_argocd_application() {
         streams.stderr
     );
     assert!(out.path().join("deployment-contract.json").is_file());
+}
+
+/// With `OPENSSL_CONF` naming a missing file scalo can't write, as on a
+/// read-only filesystem, each command that only prints or writes artefacts
+/// still reads the config, and `config-check` fails as `run` would, also after
+/// one of them in the same process. A file others can write fails every command.
+#[cfg(feature = "transport-kafka")]
+#[test]
+fn an_unwritable_floor_file_stops_no_artefact_command() {
+    const TEST: &str = "an_unwritable_floor_file_stops_no_artefact_command";
+    if ran_as_probe() {
+        return;
+    }
+    let config = settings_dir(&format!(
+        "deployment:\n  base_image: \"{CONFIGURED_BASE_IMAGE}\"\n"
+    ));
+    let out = tempfile::tempdir().expect("artefact tempdir");
+    let dir = path_str(out.path());
+    let artefact_commands: [&[&str]; 6] = [
+        &["config-schema", "--dir", dir],
+        &["generate-artefacts", "--output-dir", dir],
+        &["metrics-manifest"],
+        &["emit-contract"],
+        &["emit-dockerfile"],
+        &["emit-compose"],
+    ];
+    let refused = |commands: &[&[&str]], floor: &Path| {
+        let output = rerun(TEST, config.path(), commands, &[("OPENSSL_CONF", floor)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("OPENSSL_CONF names a TLS floor file"),
+            "{commands:?}:\n{stderr}"
+        );
+    };
+
+    let unwritable = out.path().join("no-such-dir").join("floor.cnf");
+    for args in artefact_commands {
+        let output = rerun(
+            TEST,
+            config.path(),
+            &[args],
+            &[("OPENSSL_CONF", &unwritable)],
+        );
+        let streams = succeeded(&output);
+        assert!(
+            !streams.stderr.contains("config did not load"),
+            "{args:?} fell back to the defaults:\n{}",
+            streams.stderr
+        );
+    }
+    let contract: serde_json::Value =
+        serde_json::from_str(&read(out.path(), "deployment-contract.json")).expect("JSON");
+    assert_eq!(contract["base_image"], CONFIGURED_BASE_IMAGE);
+    refused(&[&["config-check"]], &unwritable);
+
+    let first = tempfile::tempdir().expect("artefact tempdir");
+    let generate: &[&str] = &["generate-artefacts", "--output-dir", path_str(first.path())];
+    refused(&[generate, &["config-check"]], &unwritable);
+    assert!(
+        first.path().join("deployment-contract.json").is_file(),
+        "generate-artefacts ran before config-check failed in the same process"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let open = out.path().join("open.cnf");
+        std::fs::write(&open, "openssl_conf = site\n").expect("write open.cnf");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o666)).expect("chmod");
+        for args in artefact_commands {
+            refused(&[args], &open);
+        }
+    }
 }

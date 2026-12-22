@@ -26,6 +26,8 @@ scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, and the defaul
 
 Any other file is the operator's and left alone, when this process's user or root owns the file, any link to it and the directories both sit in. No one else may write the file, or the directories unless they're sticky. Otherwise `config::setup` and every Kafka client fail, naming the path, owner and mode, since OpenSSL config can load provider modules.
 
+A file scalo can't write also fails `run`, `bench-memory` and `config-check`. Commands that never run the service, such as `config-schema` and `emit-contract`, go on when no file is there, so they work on a read-only filesystem.
+
 The file sets OpenSSL's system default, so it reaches every OpenSSL user in the process and any child that inherits `OPENSSL_CONF`. Images from scalo's Dockerfile generator and pods from the `scalo-service` chart set `OPENSSL_CONF` to the deployment contract's `openssl_conf` (`/tmp/scalo-openssl.cnf` by default), or the chart's `extraEnv.OPENSSL_CONF`. Even with the file missing OpenSSL skips the distro's `openssl.cnf`, so an app with no Kafka client that runs another OpenSSL user sets `openssl_conf` empty. Anywhere else, set it to a writable path, or call `scalo::transport::kafka::set_openssl_conf()` first thing in `main`.
 
 ## Admission and self-test
