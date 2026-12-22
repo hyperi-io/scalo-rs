@@ -78,7 +78,7 @@ pub trait Actor: Send + 'static {
     }
 
     /// Called once after shutdown is signalled (or all senders
-    /// dropped) and the in-flight command finishes.
+    /// dropped) and every queued command is handled.
     fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
@@ -149,6 +149,12 @@ async fn actor_loop<A: Actor>(
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
+                // `close` refuses new sends, and `recv` still hands over every
+                // command whose sender was told Ok.
+                rx.close();
+                while let Some(c) = rx.recv().await {
+                    actor.handle(c).await;
+                }
                 actor.on_shutdown().await;
                 return;
             }
@@ -253,6 +259,38 @@ mod tests {
         assert!(full_count >= 10, "got {full_count} Full errors");
         shutdown.cancel();
         release.notify_waiters();
+    }
+
+    /// Commands accepted before shutdown are handled, in order, before
+    /// `on_shutdown`, and a send after it is refused.
+    #[tokio::test]
+    async fn queued_commands_are_handled_on_shutdown() {
+        struct Recorder(Arc<std::sync::Mutex<Vec<&'static str>>>);
+        impl Actor for Recorder {
+            type Command = &'static str;
+            async fn handle(&mut self, cmd: &'static str) {
+                tokio::task::yield_now().await;
+                self.0.lock().unwrap().push(cmd);
+            }
+            async fn on_shutdown(&mut self) {
+                self.0.lock().unwrap().push("shutdown");
+            }
+        }
+        let seen: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+        let shutdown = CancellationToken::new();
+        let (handle, join) = ActorHandle::spawn(
+            Recorder(Arc::clone(&seen)),
+            ActorConfig::default(),
+            shutdown.clone(),
+        );
+        // Nothing yields to the actor before the token is cancelled.
+        for cmd in ["a", "b", "c", "d", "e"] {
+            handle.try_send(cmd).expect("accepted");
+        }
+        shutdown.cancel();
+        join.join().await.expect("clean exit");
+        assert_eq!(*seen.lock().unwrap(), ["a", "b", "c", "d", "e", "shutdown"]);
+        std::assert_matches!(handle.try_send("late"), Err(ActorError::Closed));
     }
 
     #[tokio::test]

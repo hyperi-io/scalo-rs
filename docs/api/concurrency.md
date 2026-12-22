@@ -206,6 +206,10 @@ join.join().await?;
 `try_send` for non-blocking pushes, `send` for back-pressure. The
 `oneshot` reply pattern is how you do request-response.
 
+On shutdown the actor refuses new commands, handles each one already queued,
+then calls `on_shutdown`. A command whose `send` returned `Ok` is handled unless
+the process exits first, at the drain deadline.
+
 ---
 
 ## API surface

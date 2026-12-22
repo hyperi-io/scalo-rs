@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use grippo::format::prometheus::{PrometheusLine, PrometheusReader};
@@ -188,24 +188,17 @@ pub fn fetch_metrics_http(url: &str) -> Result<String, TopError> {
     let (host, port, path) = parse_http_url(url)?;
 
     let addr = format!("{host}:{port}");
-    let mut stream = TcpStream::connect_timeout(
-        &addr
-            .parse()
-            .map_err(|e| TopError::Fetch(format!("invalid address {addr}: {e}")))?,
-        Duration::from_secs(5),
-    )
-    .map_err(|e| TopError::Fetch(format!("connect to {addr}: {e}")))?;
+    let mut stream = connect(&addr)?;
 
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| TopError::Fetch(format!("set timeout: {e}")))?;
 
     // Send HTTP/1.0 GET (server will close connection after response)
-    write!(
-        stream,
-        "GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-    )
-    .map_err(|e| TopError::Fetch(format!("send request: {e}")))?;
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| TopError::Fetch(format!("send request: {e}")))?;
 
     // Read response
     let reader = BufReader::new(stream);
@@ -238,7 +231,23 @@ pub fn fetch_metrics_http(url: &str) -> Result<String, TopError> {
     Ok(body)
 }
 
-/// Parse `http://host:port/path` into components.
+/// Connect to the first address `addr` resolves to that answers.
+fn connect(addr: &str) -> Result<TcpStream, TopError> {
+    let resolved = addr
+        .to_socket_addrs()
+        .map_err(|e| TopError::Fetch(format!("invalid address {addr}: {e}")))?;
+    let mut failure = TopError::Fetch(format!("{addr} resolves to no address"));
+    for address in resolved {
+        match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => failure = TopError::Fetch(format!("connect to {addr}: {e}")),
+        }
+    }
+    Err(failure)
+}
+
+/// Parse `http://host:port/path` into components. An IPv6 host keeps its
+/// brackets.
 fn parse_http_url(url: &str) -> Result<(String, u16, String), TopError> {
     let rest = url
         .strip_prefix("http://")
@@ -249,12 +258,15 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String), TopError> {
         .map(|(hp, p)| (hp, format!("/{p}")))
         .unwrap_or((rest, "/metrics".to_string()));
 
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(9090)),
-        None => (host_port.to_string(), 80),
+    let invalid = || TopError::Fetch(format!("invalid host or port in {url}"));
+    let authority: http::uri::Authority = host_port.parse().map_err(|_| invalid())?;
+    let port = match authority.as_str().strip_prefix(authority.host()) {
+        Some("") => 80,
+        Some(_) => authority.port_u16().ok_or_else(invalid)?,
+        None => return Err(invalid()),
     };
 
-    Ok((host, port, path))
+    Ok((authority.host().to_owned(), port, path))
 }
 
 #[cfg(test)]
@@ -448,32 +460,58 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_http_url() {
-        let (host, port, path) = parse_http_url("http://127.0.0.1:9090/metrics").unwrap();
-        assert_eq!(host, "127.0.0.1");
-        assert_eq!(port, 9090);
-        assert_eq!(path, "/metrics");
+    fn a_metrics_url_gives_its_host_port_and_path() {
+        for (url, want) in [
+            (
+                "http://127.0.0.1:9090/metrics",
+                Some(("127.0.0.1", 9090, "/metrics")),
+            ),
+            (
+                "http://localhost/health",
+                Some(("localhost", 80, "/health")),
+            ),
+            (
+                "http://localhost:9090",
+                Some(("localhost", 9090, "/metrics")),
+            ),
+            (
+                "http://[::1]:9091/metrics",
+                Some(("[::1]", 9091, "/metrics")),
+            ),
+            ("http://[::1]/metrics", Some(("[::1]", 80, "/metrics"))),
+            ("https://localhost/metrics", None),
+            ("http://localhost:nine/metrics", None),
+            ("http://localhost:99999/metrics", None),
+            ("http://user@localhost:9090/metrics", None),
+            ("http:///metrics", None),
+        ] {
+            let got = parse_http_url(url).ok();
+            let got = got
+                .as_ref()
+                .map(|(host, port, path)| (host.as_str(), *port, path.as_str()));
+            assert_eq!(got, want, "{url}");
+        }
     }
 
+    /// A host name is resolved, and an IPv6 address is read from its brackets.
     #[test]
-    fn test_parse_http_url_no_port() {
-        let (host, port, path) = parse_http_url("http://localhost/health").unwrap();
-        assert_eq!(host, "localhost");
-        assert_eq!(port, 80);
-        assert_eq!(path, "/health");
-    }
-
-    #[test]
-    fn test_parse_http_url_no_path() {
-        let (host, port, path) = parse_http_url("http://localhost:9090").unwrap();
-        assert_eq!(host, "localhost");
-        assert_eq!(port, 9090);
-        assert_eq!(path, "/metrics");
-    }
-
-    #[test]
-    fn test_parse_http_url_invalid_scheme() {
-        assert!(parse_http_url("https://localhost/metrics").is_err());
+    fn metrics_are_fetched_from_a_name_and_an_ipv6_address() {
+        for (bind, host) in [("127.0.0.1:0", "localhost"), ("[::1]:0", "[::1]")] {
+            let Ok(listener) = std::net::TcpListener::bind(bind) else {
+                eprintln!("skipped {host}: this machine has no such loopback");
+                continue;
+            };
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0_u8; 512];
+                let _ = std::io::Read::read(&mut stream, &mut request).unwrap();
+                stream.write_all(b"HTTP/1.0 200 OK\r\n\r\nup 1\n").unwrap();
+            });
+            let body = fetch_metrics_http(&format!("http://{host}:{port}/metrics")).unwrap();
+            assert_eq!(body, "up 1\n", "{host}");
+            server.join().unwrap();
+        }
     }
 
     #[test]

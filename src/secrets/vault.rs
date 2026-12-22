@@ -116,6 +116,21 @@ fn default_k8s_mount() -> String {
     "kubernetes".to_string()
 }
 
+/// `value` without the white space around it, such as the newline a mounted
+/// file ends in.
+///
+/// vaultrs panics on a value a header can't hold, so that is refused here. The
+/// error names the setting and never the value.
+fn header_text<'v>(setting: &str, value: &'v str) -> SecretsResult<&'v str> {
+    let value = value.trim();
+    match reqwest::header::HeaderValue::from_str(value) {
+        Ok(_) => Ok(value),
+        Err(_) => Err(SecretsError::ConfigError(format!(
+            "vault {setting} has a character an HTTP header can't hold"
+        ))),
+    }
+}
+
 /// The token the `vault` and `bao` CLIs fall back to when `VAULT_TOKEN` is
 /// unset: the file `VAULT_TOKEN_FILE` names, else `~/.vault-token`, trimmed.
 #[cfg(feature = "config")]
@@ -380,7 +395,8 @@ impl OpenBaoProvider {
         settings.address(&self.config.address);
 
         if let Some(ref ns) = self.config.namespace {
-            settings.namespace(Some(ns.clone()));
+            let ns = header_text("namespace", ns)?;
+            settings.namespace((!ns.is_empty()).then(|| ns.to_owned()));
         }
 
         if let Some(ref ca) = self.config.ca_cert {
@@ -411,15 +427,20 @@ impl OpenBaoProvider {
         // Authenticate based on method
         match &self.config.auth {
             OpenBaoAuth::Token { token } => {
-                client.set_token(token.expose());
+                client.set_token(header_text("token", token.expose())?);
             }
             OpenBaoAuth::AppRole {
                 role_id,
                 secret_id,
                 mount,
             } => {
-                self.auth_approle(&mut client, role_id, secret_id.expose(), mount)
-                    .await?;
+                self.auth_approle(
+                    &mut client,
+                    role_id.trim(),
+                    secret_id.expose().trim(),
+                    mount,
+                )
+                .await?;
             }
             OpenBaoAuth::Kubernetes {
                 role,
@@ -696,6 +717,40 @@ mod tests {
                 openbao_read_error(status(&row["read"]), status(&row["lookup_self"]), "p", &"e");
             let forget = row["outcome"] == "forget";
             assert_eq!(error.is_authoritative(), forget, "{row}: {error}");
+        }
+    }
+
+    /// White space around a configured token or namespace is dropped, and a
+    /// value no header can hold is refused without being printed.
+    #[tokio::test]
+    async fn a_token_or_namespace_no_header_can_hold_is_refused() {
+        for (written, sent) in [
+            ("xyz", Some("xyz")),
+            ("xyz\n", Some("xyz")),
+            (" xyz\r\n", Some("xyz")),
+            ("", Some("")),
+            ("xy\nz", None),
+            ("xy\0z", None),
+        ] {
+            let token = OpenBaoConfig::with_token("http://127.0.0.1:1", written);
+            let namespace =
+                OpenBaoConfig::with_token("http://127.0.0.1:1", "t").with_namespace(written);
+            for (setting, config) in [("token", token), ("namespace", namespace)] {
+                let client = OpenBaoProvider::new(&config).unwrap().create_client().await;
+                match (client, sent) {
+                    (Ok(client), Some(sent)) => {
+                        let got = match setting {
+                            "token" => client.settings.token.clone(),
+                            _ => client.settings.namespace.clone().unwrap_or_default(),
+                        };
+                        assert_eq!(got, sent, "{setting} {written:?}");
+                    }
+                    (Err(SecretsError::ConfigError(e)), None) => {
+                        assert!(e.contains(setting) && !e.contains("xy"), "{e}");
+                    }
+                    (client, _) => panic!("{setting} {written:?}: built {}", client.is_ok()),
+                }
+            }
         }
     }
 
