@@ -115,6 +115,48 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<Clien
     Ok(client_config)
 }
 
+/// An admin client for `config`, which belongs to no consumer group.
+///
+/// A consumer connects to its group's coordinator once it reaches a broker, and
+/// dropping it before that connection is up logs an error. So a client built
+/// to list topics and dropped is this one.
+///
+/// # Errors
+///
+/// As [`KafkaAdmin::new`], short of the keys only a consumer refuses.
+pub(super) fn groupless_client(
+    config: &KafkaConfig,
+) -> TransportResult<AdminClient<DefaultClientContext>> {
+    build_admin_client(&admin_client_config(&super::checked_config(config)?)?)
+}
+
+fn build_admin_client(
+    client_config: &ClientConfig,
+) -> TransportResult<AdminClient<DefaultClientContext>> {
+    client_config
+        .create()
+        .map_err(|e| super::client_build_error("admin client", &e))
+}
+
+/// Every topic name the broker lists to `client`.
+///
+/// # Errors
+///
+/// `TransportError::Admin` when the metadata fetch fails.
+pub(super) fn topic_names(
+    client: &AdminClient<DefaultClientContext>,
+) -> TransportResult<Vec<String>> {
+    let metadata = client
+        .inner()
+        .fetch_metadata(None, Duration::from_secs(10))
+        .map_err(|e| TransportError::Admin(format!("Failed to fetch metadata: {e}")))?;
+    Ok(metadata
+        .topics()
+        .iter()
+        .map(|t| t.name().to_string())
+        .collect())
+}
+
 /// Role naming the admin's offset-query consumer in its derived group id.
 const OFFSET_QUERY_GROUP_ROLE: &str = "admin";
 
@@ -162,9 +204,7 @@ impl KafkaAdmin {
         let config = &super::checked_config(config)?;
         let client_config = admin_client_config(config)?;
 
-        let admin: AdminClient<DefaultClientContext> = client_config
-            .create()
-            .map_err(|e| super::client_build_error("admin client", &e))?;
+        let admin = build_admin_client(&client_config)?;
 
         let consumer: BaseConsumer = offset_query_consumer_config(&client_config, config)
             .create()
@@ -527,16 +567,7 @@ impl KafkaAdmin {
     ///
     /// Returns error if metadata fetch fails.
     pub fn list_topics(&self) -> TransportResult<Vec<String>> {
-        let metadata = self
-            .consumer
-            .fetch_metadata(None, Duration::from_secs(10))
-            .map_err(|e| TransportError::Admin(format!("Failed to fetch metadata: {e}")))?;
-
-        Ok(metadata
-            .topics()
-            .iter()
-            .map(|t| t.name().to_string())
-            .collect())
+        topic_names(&self.admin)
     }
 
     /// Get topic metadata including partition count and replication factor.

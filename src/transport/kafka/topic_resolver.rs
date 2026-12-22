@@ -30,7 +30,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::admin::KafkaAdmin;
+use super::admin::{groupless_client, topic_names};
 use super::config::{KafkaConfig, SuppressionRule};
 use crate::strmatch::StrMatcherSet;
 use crate::transport::error::{TransportError, TransportResult};
@@ -41,10 +41,10 @@ use crate::transport::error::{TransportError, TransportResult};
 
 /// Resolves Kafka topics from the broker with filtering and suppression.
 ///
-/// Holds the config, not a client: each [`resolve`](Self::resolve) builds a
-/// [`KafkaAdmin`], lists the topics and drops it. A client kept between
-/// refreshes is never polled, so librdkafka's queued events on it are never
-/// freed.
+/// Holds the config, not a client: each [`resolve`](Self::resolve) builds one
+/// with no consumer group, lists the topics and drops it. A client kept
+/// between refreshes is never polled, so librdkafka's queued events on it are
+/// never freed.
 pub struct TopicResolver {
     config: KafkaConfig,
     suppression_rules: Vec<SuppressionRule>,
@@ -55,17 +55,18 @@ impl TopicResolver {
     /// Create a new `TopicResolver` from a `KafkaConfig`.
     ///
     /// Compiles include/exclude regex patterns at construction time so that
-    /// `resolve()` is cheap to call repeatedly. Builds the admin client once,
-    /// to refuse a config librdkafka refuses now, and drops it: each
-    /// `resolve()` builds its own, so no idle client lives between refreshes.
+    /// `resolve()` is cheap to call repeatedly. Builds a client once, to
+    /// refuse a config librdkafka refuses now, and drops it: each `resolve()`
+    /// builds its own, so no idle client lives between refreshes.
     ///
     /// # Errors
     ///
-    /// Returns error if the config is one [`KafkaAdmin::new`] refuses, or any
-    /// regex pattern is invalid.
+    /// Returns error if scalo or librdkafka refuses the config, or any regex
+    /// pattern is invalid. A key only a consumer refuses fails the consumer
+    /// built on it, not this.
     pub fn new(config: &KafkaConfig) -> TransportResult<Self> {
         // Refuse a bad config now: a refresh treats a failure as transient.
-        drop(KafkaAdmin::new(config)?);
+        drop(groupless_client(config)?);
         let filters = TopicFilters::new(&config.topic_include, &config.topic_exclude)?;
         Ok(Self {
             suppression_rules: config.topic_suppression_rules.clone(),
@@ -77,7 +78,7 @@ impl TopicResolver {
     /// Resolve the effective topic list from the broker.
     ///
     /// Steps:
-    /// 1. Fetch all topics from the broker via `KafkaAdmin::list_topics()`
+    /// 1. Fetch all topics from the broker
     /// 2. Apply suppression rules (e.g. drop `_land` when `_load` exists)
     /// 3. Filter with include/exclude regex patterns
     /// 4. Add `topic_pins`, which none of the above can remove
@@ -85,10 +86,10 @@ impl TopicResolver {
     ///
     /// # Errors
     ///
-    /// Returns error if the admin client cannot be built or the broker
+    /// Returns error if the client cannot be built or the broker
     /// metadata fetch fails.
     pub fn resolve(&self) -> TransportResult<Vec<String>> {
-        let all_topics = KafkaAdmin::new(&self.config)?.list_topics()?;
+        let all_topics = topic_names(&groupless_client(&self.config)?)?;
         tracing::debug!(total = all_topics.len(), "Fetched broker topic list");
 
         let resolved = settle_topics(
