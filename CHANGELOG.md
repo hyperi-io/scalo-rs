@@ -3,6 +3,18 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.85](https://github.com/hyperi-io/scalo-rs/compare/v2.14.84...v2.14.85) (2026-12-22)
+
+### Bug Fixes
+
+* **cli:** keep the probes up until run_service ends ([d53753f](https://github.com/hyperi-io/scalo-rs/commit/d53753ffa9b33209e8f5933d038acef0c6fa3d6f))
+* **deployment:** keep the metrics port off the Compose host ([e16d4e7](https://github.com/hyperi-io/scalo-rs/commit/e16d4e7dd764cfef2d8fb93397ffe8f8daf6f6aa))
+* handle an actor's queued commands on shutdown ([1dcbac3](https://github.com/hyperi-io/scalo-rs/commit/1dcbac3aaf3eff86ac4fd1a9610e4c7069a932bc))
+* **kafka:** move every partition in an admin offset reset ([7e29a82](https://github.com/hyperi-io/scalo-rs/commit/7e29a82337033201ac340113d10dc29d36758a56))
+* keep the log text, cut long fields and split cached logins ([5dbb008](https://github.com/hyperi-io/scalo-rs/commit/5dbb008d1e702b9e3499dfccbbbe117a65816008))
+* **security:** drop the value from a YAML enum error ([20a5056](https://github.com/hyperi-io/scalo-rs/commit/20a50564164c693bc941c0a141d221bae50e0098))
+* **security:** mask secrets in exported trace spans ([0e20766](https://github.com/hyperi-io/scalo-rs/commit/0e20766213d6b5b7a892f74598a748a31fa3016f))
+
 ## [2.14.84](https://github.com/hyperi-io/scalo-rs/compare/v2.14.83...v2.14.84) (2026-12-22)
 
 ### Bug Fixes
