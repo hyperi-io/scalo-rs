@@ -41,7 +41,7 @@ mod masking;
 mod queue;
 pub mod security;
 
-use grippo::scrub::AllowlistConfig;
+use grippo::scrub::{AllowlistConfig, Redaction, Scrubber};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use thiserror::Error;
@@ -59,6 +59,8 @@ use crate::env::ConsoleContext;
 
 pub use grippo::scrub::field::{is_credential_name, mask_url_userinfo, url_passwords};
 pub use helpers::{log_debounced, log_sampled, log_state_change};
+#[cfg(feature = "otel-tracing")]
+pub(crate) use masking::REDACTED;
 pub use masking::{MaskingLayer, MaskingWriter, default_sensitive_fields, mask_sensitive_string};
 pub use security::{SecurityEvent, SecurityOutcome};
 
@@ -759,6 +761,9 @@ pub fn setup_with_layers(
     // Build optional throttle filter
     let throttle_filter = build_throttle_filter(&opts.throttle);
 
+    let settings = LoggerSettings::from_cascade()?;
+    let scrubber = scrubber(&sensitive, &settings)?;
+
     // Span export shares the subscriber, so it has to be composed in here.
     // `None` is a no-op layer, which is what an opted-out or unbuildable
     // exporter resolves to.
@@ -772,17 +777,10 @@ pub fn setup_with_layers(
                 .or_else(|| std::env::var("SERVICE_NAME").ok())
                 .unwrap_or_default();
         }
-        crate::otel_tracing::layer_if_active::<Registry>(&config)
+        crate::otel_tracing::masked_layer_if_active::<Registry>(&config, scrubber.clone())
     };
     #[cfg(not(feature = "otel-tracing"))]
     let otel: Option<tracing_subscriber::layer::Identity> = None;
-
-    let settings = LoggerSettings::from_cascade()?;
-    let redaction = if opts.enable_masking && settings.hash_redaction == Some(true) {
-        grippo::scrub::Redaction::Hash(masking::hash_key()?)
-    } else {
-        grippo::scrub::Redaction::Mask
-    };
 
     let queue = queue::QueueWriter(line_queue(settings.queue_config(format))?);
     let max_line_bytes = settings.max_line_bytes.unwrap_or(MAX_LINE_BYTES);
@@ -790,28 +788,18 @@ pub fn setup_with_layers(
         LogFormat::Json => {
             let writer = masking::make_masking_writer(
                 queue,
-                &sensitive,
-                &redaction,
-                &settings.scrub,
+                scrubber,
                 true,
                 opts.service_name.clone(),
                 opts.service_version.clone(),
-            )?
+            )
             .with_max_line_bytes(max_line_bytes);
             let printed = json_layer(opts.add_source, span_events, writer);
             layer_stack(printed, throttle_filter, otel, layers, &mut level_handle)
         }
         LogFormat::Text => {
-            let writer = masking::make_masking_writer(
-                queue,
-                &sensitive,
-                &redaction,
-                &settings.scrub,
-                false,
-                None,
-                None,
-            )?
-            .with_max_line_bytes(max_line_bytes);
+            let writer = masking::make_masking_writer(queue, scrubber, false, None, None)
+                .with_max_line_bytes(max_line_bytes);
             let ansi = colour_enabled(
                 std::env::var("LOG_COLOR").ok().as_deref(),
                 is_no_color(),
@@ -843,6 +831,35 @@ pub fn setup_with_layers(
     crate::config::log_deferred();
 
     Ok(())
+}
+
+/// The scrubber `settings` asks for over `fields`. `None` when `fields` is empty.
+fn scrubber(
+    fields: &std::collections::HashSet<String>,
+    settings: &LoggerSettings,
+) -> Result<Option<Arc<Scrubber>>, LoggerError> {
+    let redaction = if !fields.is_empty() && settings.hash_redaction == Some(true) {
+        Redaction::Hash(masking::hash_key()?)
+    } else {
+        Redaction::Mask
+    };
+    masking::log_scrubber(fields, &redaction, &settings.scrub)
+}
+
+/// The scrubber the `logger` config section asks for over the default fields,
+/// for span export built outside [`setup`].
+#[cfg(feature = "otel-tracing")]
+pub(crate) fn scrubber_from_cascade() -> Result<Option<Arc<Scrubber>>, LoggerError> {
+    let fields = default_sensitive_fields().into_iter().collect();
+    scrubber(&fields, &LoggerSettings::from_cascade()?)
+}
+
+/// The masking scrubber over the default fields with `settings`.
+#[cfg(all(test, feature = "otel-tracing"))]
+pub(crate) fn default_scrubber(
+    settings: &ScrubSettings,
+) -> Result<Option<Arc<Scrubber>>, LoggerError> {
+    masking::log_scrubber(&default_sensitive_fields(), &Redaction::Mask, settings)
 }
 
 /// The JSON line layer: an RFC 3339 UTC timestamp, the target, and the
@@ -1133,14 +1150,11 @@ mod tests {
             .collect();
         let writer = masking::make_masking_writer(
             move || Sink(Arc::clone(&out)),
-            &sensitive,
-            &grippo::scrub::Redaction::Mask,
-            &ScrubSettings::default(),
+            scrubber(&sensitive, &LoggerSettings::default()).unwrap(),
             true,
             Some("svc".into()),
             Some("1.2.3".into()),
-        )
-        .unwrap();
+        );
         let subscriber = tracing_subscriber::registry()
             .with(LevelFilter::TRACE)
             .with(json_layer(true, FmtSpan::NONE, writer));

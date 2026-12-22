@@ -554,11 +554,10 @@ fn drop_report(counts: &[(&str, u64)], layout: ReportLayout) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
     use std::sync::mpsc::{self, Receiver, Sender};
 
     use super::super::ScrubSettings;
-    use super::super::masking::make_masking_writer;
+    use super::super::masking::{log_scrubber, make_masking_writer};
     use grippo::scrub::Redaction;
 
     /// A writer whose first write blocks until its sender drops.
@@ -631,18 +630,20 @@ mod tests {
     where
         M: for<'w> MakeWriter<'w> + Send + Sync + 'static,
     {
-        let fields: HashSet<String> = HashSet::from(["password".to_string()]);
+        let scrubber = log_scrubber(
+            &["password".to_string()],
+            &Redaction::Mask,
+            &ScrubSettings::default(),
+        )
+        .unwrap();
         if is_json {
             let writer = make_masking_writer(
                 inner,
-                &fields,
-                &Redaction::Mask,
-                &ScrubSettings::default(),
+                scrubber,
                 true,
                 Some("svc".into()),
                 Some("1.0".into()),
-            )
-            .unwrap();
+            );
             Box::new(
                 tracing_subscriber::fmt()
                     .json()
@@ -651,16 +652,7 @@ mod tests {
                     .finish(),
             )
         } else {
-            let writer = make_masking_writer(
-                inner,
-                &fields,
-                &Redaction::Mask,
-                &ScrubSettings::default(),
-                false,
-                None,
-                None,
-            )
-            .unwrap();
+            let writer = make_masking_writer(inner, scrubber, false, None, None);
             Box::new(
                 tracing_subscriber::fmt()
                     .with_ansi(false)
