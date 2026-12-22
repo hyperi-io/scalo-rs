@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.86](https://github.com/hyperi-io/scalo-rs/compare/v2.14.85...v2.14.86) (2026-12-22)
+
+### Bug Fixes
+
+* **cli:** run artefact commands on a read-only disk ([a4fcbdf](https://github.com/hyperi-io/scalo-rs/commit/a4fcbdfa1b4ab0b5f27034ead9f98730bae93cd9))
+* **kafka:** stop the topic refresh logging errors ([0c05867](https://github.com/hyperi-io/scalo-rs/commit/0c0586760e9b2445645c7cecb5001e6aa7c3c66a))
+* **logger:** reject an unknown log level in setup_default ([80c8c85](https://github.com/hyperi-io/scalo-rs/commit/80c8c85570a4a40f49a9341856a97be06a9a2147))
+
 ## [2.14.85](https://github.com/hyperi-io/scalo-rs/compare/v2.14.84...v2.14.85) (2026-12-22)
 
 ### Bug Fixes
