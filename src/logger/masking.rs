@@ -118,7 +118,7 @@ pub(crate) fn hash_key() -> Result<HashKey, LoggerError> {
 /// The log scrubber for `fields` with `settings`. `None` when `fields` is
 /// empty, which turns masking off. A masking scrubber with default settings
 /// is built once per distinct set.
-fn log_scrubber<'f>(
+pub(crate) fn log_scrubber<'f>(
     fields: impl IntoIterator<Item = &'f String>,
     redaction: &Redaction,
     settings: &ScrubSettings,
@@ -273,33 +273,26 @@ impl Default for MaskingLayer {
 /// Create a masking writer factory for use with tracing-subscriber's `with_writer`.
 ///
 /// Makes [`MaskingWriter`] instances wrapping what `inner` makes for the same
-/// event. When the sensitive fields set is empty and no service fields are
-/// set, the writer passes through without buffering or redaction.
-///
-/// # Errors
-///
-/// [`LoggerError::Scrub`] when a `settings` option is invalid or the
-/// scrubber doesn't build.
+/// event. With no `scrubber` and no service fields, the writer passes through
+/// without buffering or redaction.
 pub(crate) fn make_masking_writer<M>(
     inner: M,
-    sensitive_fields: &HashSet<String>,
-    redaction: &Redaction,
-    settings: &ScrubSettings,
+    scrubber: Option<Arc<Scrubber>>,
     is_json: bool,
     service_name: Option<String>,
     service_version: Option<String>,
-) -> Result<MakeMaskingWriter<M>, LoggerError>
+) -> MakeMaskingWriter<M>
 where
     M: for<'a> MakeWriter<'a>,
 {
-    Ok(MakeMaskingWriter {
+    MakeMaskingWriter {
         inner,
-        scrubber: log_scrubber(sensitive_fields, redaction, settings)?,
+        scrubber,
         is_json,
         service_name: service_name.map(Arc::from),
         service_version: service_version.map(Arc::from),
         max_line_bytes: 0,
-    })
+    }
 }
 
 /// Makes a [`MaskingWriter`] around the writer `inner` makes for each event.

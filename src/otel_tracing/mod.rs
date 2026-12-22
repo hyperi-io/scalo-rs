@@ -52,6 +52,9 @@
 //! to pull in the other. They share `OtelProtocol` and the OTLP endpoint
 //! discipline but otherwise operate independently.
 
+use std::sync::Arc;
+
+use grippo::scrub::Scrubber;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
@@ -59,6 +62,8 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde::{Deserialize, Serialize};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::Layer as _;
+
+mod scrub;
 
 /// OTLP transport protocol (mirrors `metrics::OtelProtocol`, `otel-metrics` feature).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -269,15 +274,46 @@ fn resource(resolved: &OtelTracingConfig) -> Resource {
 /// provider (so `transport::propagation` picks it up). The
 /// returned layer should be added to a `tracing_subscriber::Registry`.
 ///
+/// Credentials and personal data in a span are masked before export, by the
+/// logger's default field names and the `logger` config section.
+///
 /// The provider is also returned so callers can `.shutdown()` it on
 /// graceful exit (otherwise the batch exporter loses queued spans).
 ///
 /// # Errors
 ///
 /// Returns [`OtelTracingError::ExporterBuild`] if the OTLP exporter
-/// cannot be initialised (typically endpoint format / TLS setup issues).
+/// cannot be initialised (typically endpoint format / TLS setup issues), or
+/// the masking the `logger` config section asks for can't be built.
 pub fn build_tracer_layer<S>(
     config: &OtelTracingConfig,
+) -> Result<
+    (
+        OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>,
+        SdkTracerProvider,
+    ),
+    OtelTracingError,
+>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    masked_tracer_layer(config, configured_scrubber(config)?)
+}
+
+/// The scrubber the `logger` config section asks for.
+fn configured_scrubber(
+    config: &OtelTracingConfig,
+) -> Result<Option<Arc<Scrubber>>, OtelTracingError> {
+    crate::logger::scrubber_from_cascade().map_err(|e| OtelTracingError::ExporterBuild {
+        protocol: config.protocol,
+        source: opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(e.to_string()),
+    })
+}
+
+/// [`build_tracer_layer`], masking spans with `scrubber`.
+fn masked_tracer_layer<S>(
+    config: &OtelTracingConfig,
+    scrubber: Option<Arc<Scrubber>>,
 ) -> Result<
     (
         OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>,
@@ -306,7 +342,7 @@ where
     // Backoff starts at one scheduled delay so the first retry is the next
     // batch, then doubles while the collector stays unreachable.
     let exporter = crate::otel_backoff::GatedSpanExporter::new(
-        exporter,
+        scrub::ScrubbedSpanExporter::new(exporter, scrubber),
         std::time::Duration::from_millis(resolved.batch_scheduled_delay_ms),
     );
     let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
@@ -396,15 +432,35 @@ static INIT_STATUS: std::sync::OnceLock<(tracing::Level, String)> = std::sync::O
 ///
 /// Called during logger setup, before any subscriber exists, so the outcome
 /// is recorded for [`log_init_status`] rather than logged here.
-pub fn layer_if_active<S>(
+#[must_use]
+pub fn layer_if_active<S>(config: &OtelTracingConfig) -> Option<ExportLayer<S>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    active_layer(config, || configured_scrubber(config))
+}
+
+/// [`layer_if_active`], masking spans with the logger's own `scrubber`.
+pub(crate) fn masked_layer_if_active<S>(
     config: &OtelTracingConfig,
-) -> Option<
-    tracing_subscriber::filter::Filtered<
-        OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>,
-        SelfTelemetryFilter,
-        S,
-    >,
->
+    scrubber: Option<Arc<Scrubber>>,
+) -> Option<ExportLayer<S>>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    active_layer(config, || Ok(scrubber))
+}
+
+type ExportLayer<S> = tracing_subscriber::filter::Filtered<
+    OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>,
+    SelfTelemetryFilter,
+    S,
+>;
+
+fn active_layer<S>(
+    config: &OtelTracingConfig,
+    scrubber: impl FnOnce() -> Result<Option<Arc<Scrubber>>, OtelTracingError>,
+) -> Option<ExportLayer<S>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
@@ -416,7 +472,7 @@ where
         return None;
     }
 
-    match build_tracer_layer(config) {
+    match scrubber().and_then(|scrubber| masked_tracer_layer(config, scrubber)) {
         Ok((layer, provider)) => {
             let _ = TRACER_PROVIDER.set(provider);
             let resolved = resolve(config);

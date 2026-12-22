@@ -14,7 +14,7 @@ provider. This matters: the transport propagation layer
 Without a global provider there is no current context to read, and the
 distributed trace breaks at every transport hop.
 
-Four features cover OTel and trace propagation. Turning on `otel` alone does not give you W3C wire
+Four features cover OTel and trace propagation. Turning on `otel` alone doesn't give you W3C wire
 propagation, and the metrics bridge is a different module from the tracing bridge.
 
 ---
@@ -122,11 +122,11 @@ current OTel context as a W3C `traceparent` header:
 Transports inject it on outbound (Kafka headers, gRPC metadata, HTTP header).
 Inbound Kafka, HTTP and gRPC validate a received header and record it as the current
 span's `traceparent` field, and Kafka reads the first message of a batch. They do not restore the OTel context from it, so an
-inbound span does not join the upstream trace. The injection lives in each
+inbound span doesn't join the upstream trace. The injection lives in each
 transport backend -- no per-app wiring.
 
 `current_traceparent()` is gated behind `transport-trace`, **not** `otel`. Without
-`transport-trace` it does not compile and transports silently skip propagation.
+`transport-trace` it doesn't compile and transports silently skip propagation.
 
 ---
 
@@ -150,6 +150,12 @@ per outage. Batches it suppresses are dropped, and so is anything past the full
 queue, while the process keeps running. There is no retry of a failed batch and
 no fallback metric. Treat the OTLP path as best-effort and rely on collector-side
 monitoring for export loss.
+
+### Masking
+
+Every span is masked before it leaves the process, by the rules a JSON log line is masked by: field names, URL passwords, `key=value` pairs, secret rules and personal data ([masking.md](masking.md)). That covers the span's name, its error status, and the attributes of the span, its events and its links. A masked number becomes the mask text. The resource attributes aren't masked.
+
+`logger.scrub` and `logger.hash_redaction` apply to spans too. An `except_fields` path is `span.<name>` for a span attribute and `fields.<name>` for an event attribute, as in a log line. A service that turns masking off in `LoggerOptions` sends its spans unmasked. `build_tracer_layer` always masks, with the default field names.
 
 ---
 

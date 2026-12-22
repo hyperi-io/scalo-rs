@@ -42,7 +42,7 @@ The secrets features add one backend each.
 
 - `otel` -- Umbrella for the SDK, OTLP exporter and `opentelemetry-resource-detectors` for the host attributes. With `tls` too, an export to an `https://` collector runs on scalo's client TLS. Without it an `https://` endpoint or a `tls` section is refused.
 - `otel-metrics` -- `otel` + bridge `metrics` crate -> OTLP, with `dashmap` holding one handle per metric key and `concurrency` for the gauge refresh push runs without a server.
-- `otel-tracing` -- `otel` + bridge `tracing` crate -> OTLP (closes the W3C distributed-tracing chain when paired with `transport-trace`).
+- `otel-tracing` -- `otel` + `logger`, whose masking every exported span goes through + bridge `tracing` crate -> OTLP (closes the W3C distributed-tracing chain when paired with `transport-trace`).
 
 For full distributed tracing through Kafka/gRPC, enable `otel-tracing` + `transport-trace`. `transport-trace` alone writes a `traceparent` only while an OpenTelemetry span is active, which takes `otel-tracing` or a tracer the app installs. It exports no spans.
 

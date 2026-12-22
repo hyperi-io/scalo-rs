@@ -1,6 +1,6 @@
 # Log masking
 
-The logger redacts credentials and personal data in every line before it is written, by field name and by what the text looks like. The setup and the writer are in [logging.md](logging.md).
+The logger redacts credentials and personal data in every line before it is written, by field name and by what the text looks like. The setup and the writer are in [logging.md](logging.md). Exported spans are masked by the same rules: see [tracing.md](tracing.md#masking).
 
 ---
 

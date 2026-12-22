@@ -23,12 +23,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use metrics::counter;
-use opentelemetry::trace::{Tracer as _, TracerProvider as _};
 use scalo::metrics::{MetricsConfig, MetricsManager, OtelMetricsConfig, OtelProtocol};
 use scalo::otel_tracing::{OtelTracingConfig, OtelTracingProtocol, build_tracer_layer};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 /// Env vars that would override the endpoint or protocol under test.
 const OTEL_ENV: [(&str, Option<&str>); 4] = [
@@ -42,17 +43,22 @@ const OTEL_ENV: [(&str, Option<&str>); 4] = [
 const API_KEY: (&str, &str) = ("x-api-key", "metrics-key-value");
 
 /// Request paths the listener received, in arrival order, each with its
-/// `API_KEY` header value.
-type Paths = Arc<Mutex<Vec<(String, Option<String>)>>>;
+/// `API_KEY` header value and its body.
+type Paths = Arc<Mutex<Vec<(String, Option<String>, Bytes)>>>;
 
-async fn record(State(paths): State<Paths>, uri: Uri, headers: HeaderMap) -> StatusCode {
+async fn record(
+    State(paths): State<Paths>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
     let path = uri.path().to_string();
     let known = path == "/v1/traces" || path == "/v1/metrics";
     let key = headers
         .get(API_KEY.0)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    paths.lock().unwrap().push((path, key));
+    paths.lock().unwrap().push((path, key, body));
     if known {
         StatusCode::OK
     } else {
@@ -78,7 +84,7 @@ fn received(paths: &Paths) -> Vec<String> {
         .lock()
         .unwrap()
         .iter()
-        .map(|(path, _)| path.clone())
+        .map(|(path, ..)| path.clone())
         .collect()
 }
 
@@ -93,9 +99,12 @@ async fn http_span_export_posts_to_the_traces_path() {
             sample_ratio: 1.0,
             ..OtelTracingConfig::default()
         };
-        let (_layer, provider) =
-            build_tracer_layer::<tracing_subscriber::Registry>(&config).unwrap();
-        provider.tracer("http-path-test").in_span("probe", |_| {});
+        let (layer, provider) = build_tracer_layer(&config).unwrap();
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::info_span!("probe", db_url = "pg://app:hunter2-Zq9@db/x").in_scope(|| {
+                tracing::error!("login refused, token=hunter2-Zq9");
+            });
+        });
         provider.force_flush().unwrap();
         provider.shutdown().unwrap();
     })
@@ -106,6 +115,9 @@ async fn http_span_export_posts_to_the_traces_path() {
         ["/v1/traces"],
         "a base endpoint must carry the traces signal path"
     );
+    let body = String::from_utf8_lossy(&paths.lock().unwrap()[0].2).into_owned();
+    assert!(body.contains("pg://app:"), "the span arrived: {body}");
+    assert!(!body.contains("hunter2-Zq9"), "a span is masked: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -152,7 +164,7 @@ async fn http_metric_export_posts_to_the_metrics_path() {
             .lock()
             .unwrap()
             .iter()
-            .all(|(_, key)| key.as_deref() == Some(API_KEY.1)),
+            .all(|(_, key, _)| key.as_deref() == Some(API_KEY.1)),
         "every export carries the real header value"
     );
 }
