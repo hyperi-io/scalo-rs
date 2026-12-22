@@ -40,7 +40,7 @@ use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::metadata::MetadataTopic;
-use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
+use rdkafka::topic_partition_list::{Offset, TopicPartitionList, TopicPartitionListElem};
 use rdkafka::types::RDKafkaErrorCode;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -198,14 +198,12 @@ impl KafkaAdmin {
         topic: &str,
         partitions: Option<&[i32]>,
     ) -> TransportResult<()> {
-        let partition_list: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
-
-        let mut tpl = TopicPartitionList::new();
-        for elem in partition_list.elements() {
-            tpl.add_partition_offset(elem.topic(), elem.partition(), Offset::Beginning)
-                .map_err(|e| TransportError::Admin(format!("Failed to build TPL: {e}")))?;
+        // librdkafka commits an absolute offset and refuses `Offset::Beginning`.
+        let tpl: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
+        for mut elem in tpl.elements() {
+            let (low, _) = self.watermarks(topic, elem.partition())?;
+            set_offset(&mut elem, low)?;
         }
-
         self.commit_offsets_for_group(group_id, &tpl).await
     }
 
@@ -226,31 +224,18 @@ impl KafkaAdmin {
         topic: &str,
         partitions: Option<&[i32]>,
     ) -> TransportResult<()> {
-        let partition_list: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
-
-        // Each partition resets to its high watermark.
-        let mut tpl = TopicPartitionList::new();
-        for elem in partition_list.elements() {
-            let (_, high) = self
-                .consumer
-                .fetch_watermarks(topic, elem.partition(), Duration::from_secs(10))
-                .map_err(|e| {
-                    TransportError::Admin(format!(
-                        "Failed to fetch watermarks for partition {}: {e}",
-                        elem.partition()
-                    ))
-                })?;
-
-            tpl.add_partition_offset(elem.topic(), elem.partition(), Offset::Offset(high))
-                .map_err(|e| TransportError::Admin(format!("Failed to build TPL: {e}")))?;
+        let tpl: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
+        for mut elem in tpl.elements() {
+            let (_, high) = self.watermarks(topic, elem.partition())?;
+            set_offset(&mut elem, high)?;
         }
-
         self.commit_offsets_for_group(group_id, &tpl).await
     }
 
     /// Reset consumer group offsets to a specific timestamp.
     ///
     /// Offsets are set to the first message at or after the specified timestamp.
+    /// A partition whose messages are all older goes to its end.
     ///
     /// # Arguments
     ///
@@ -261,7 +246,8 @@ impl KafkaAdmin {
     ///
     /// # Errors
     ///
-    /// Returns error if offset reset fails.
+    /// Returns error if offset reset fails, or if no partition has a message at
+    /// or after the timestamp, which leaves the group where it was.
     pub async fn reset_offsets_to_timestamp(
         &self,
         group_id: &str,
@@ -269,20 +255,35 @@ impl KafkaAdmin {
         timestamp_ms: i64,
         partitions: Option<&[i32]>,
     ) -> TransportResult<()> {
-        let partition_list: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
-
-        // Seed the TPL with the target timestamp per partition.
-        let mut tpl = TopicPartitionList::new();
-        for elem in partition_list.elements() {
-            tpl.add_partition_offset(elem.topic(), elem.partition(), Offset::Offset(timestamp_ms))
-                .map_err(|e| TransportError::Admin(format!("Failed to build TPL: {e}")))?;
+        let tpl: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
+        for mut elem in tpl.elements() {
+            set_offset(&mut elem, timestamp_ms)?;
         }
 
-        // Resolve timestamps to concrete offsets.
         let offsets = self
             .consumer
             .offsets_for_times(tpl, Duration::from_secs(30))
             .map_err(|e| TransportError::Admin(format!("Failed to get offsets for times: {e}")))?;
+        let mut any_found = false;
+        for mut elem in offsets.elements() {
+            elem.error().map_err(|e| {
+                TransportError::Admin(format!(
+                    "Failed to get the offset for partition {}: {e}",
+                    elem.partition()
+                ))
+            })?;
+            if let Offset::Offset(_) = elem.offset() {
+                any_found = true;
+            } else {
+                let (_, high) = self.watermarks(topic, elem.partition())?;
+                set_offset(&mut elem, high)?;
+            }
+        }
+        if !any_found {
+            return Err(TransportError::Admin(format!(
+                "no message in {topic} at or after {timestamp_ms}"
+            )));
+        }
 
         self.commit_offsets_for_group(group_id, &offsets).await
     }
@@ -333,15 +334,7 @@ impl KafkaAdmin {
         // lag = high watermark - committed offset, per partition.
         let mut lag_map = HashMap::new();
         for elem in committed.elements() {
-            let (_, high) = self
-                .consumer
-                .fetch_watermarks(topic, elem.partition(), Duration::from_secs(10))
-                .map_err(|e| {
-                    TransportError::Admin(format!(
-                        "Failed to fetch watermarks for partition {}: {e}",
-                        elem.partition()
-                    ))
-                })?;
+            let (_, high) = self.watermarks(topic, elem.partition())?;
 
             let committed_offset = if let Offset::Offset(o) = elem.offset() {
                 o
@@ -581,6 +574,17 @@ impl KafkaAdmin {
 
     // --- Internal helpers ---
 
+    /// The first offset a partition holds and the one after its last.
+    fn watermarks(&self, topic: &str, partition: i32) -> TransportResult<(i64, i64)> {
+        self.consumer
+            .fetch_watermarks(topic, partition, Duration::from_secs(10))
+            .map_err(|e| {
+                TransportError::Admin(format!(
+                    "Failed to fetch watermarks for partition {partition}: {e}"
+                ))
+            })
+    }
+
     /// Get partition list for a topic.
     async fn get_partition_list(
         &self,
@@ -620,6 +624,9 @@ impl KafkaAdmin {
     /// Note: This requires stopping all consumers in the group first.
     /// The Kafka protocol requires using a consumer from the group to commit offsets,
     /// so we create a temporary consumer with the target group ID.
+    ///
+    /// The commit answers for the whole list and can pass over a partition, so
+    /// the group's offsets are read back and any that didn't move is an error.
     async fn commit_offsets_for_group(
         &self,
         group_id: &str,
@@ -638,8 +645,32 @@ impl KafkaAdmin {
             .commit(offsets, rdkafka::consumer::CommitMode::Sync)
             .map_err(|e| TransportError::Commit(format!("Failed to commit offsets: {e}")))?;
 
-        Ok(())
+        let committed = group_consumer
+            .committed_offsets(offsets.clone(), Duration::from_secs(10))
+            .map_err(|e| TransportError::Commit(format!("Failed to read offsets back: {e}")))?
+            .to_topic_map();
+        let unmoved: Vec<i32> = offsets
+            .elements()
+            .iter()
+            .filter(|want| {
+                let key = (want.topic().to_owned(), want.partition());
+                committed.get(&key) != Some(&want.offset())
+            })
+            .map(|want| want.partition())
+            .collect();
+        if unmoved.is_empty() {
+            Ok(())
+        } else {
+            Err(TransportError::Commit(format!(
+                "group {group_id} did not move on partitions {unmoved:?}"
+            )))
+        }
     }
+}
+
+fn set_offset(elem: &mut TopicPartitionListElem<'_>, offset: i64) -> TransportResult<()> {
+    elem.set_offset(Offset::Offset(offset))
+        .map_err(|e| TransportError::Admin(format!("Failed to set an offset: {e}")))
 }
 
 impl std::fmt::Debug for KafkaAdmin {
@@ -831,6 +862,100 @@ mod tests {
             super::super::librdkafka_resolves(&consumer, "fetch.message.max.bytes"),
             "2097152"
         );
+    }
+
+    /// Each reset moves every partition of the group: one whose first record is
+    /// deleted, one with an old record alone, and an empty one. A timestamp
+    /// after every record is an error and moves none.
+    #[cfg(feature = "transport-kafka-test-support")]
+    #[tokio::test]
+    #[ignore = "needs Docker for a Kafka broker -- run: cargo nextest run --run-ignored all --ignore-default-filter"]
+    async fn a_reset_moves_every_partition_of_the_group() {
+        use crate::deployment::test_support::shared_service::Suite;
+        use crate::transport::kafka::test_support::{KAFKA_PORT, require_docker, shared_kafka};
+        use rdkafka::producer::{FutureProducer, FutureRecord};
+
+        if !require_docker() {
+            return;
+        }
+        let suite = Suite {
+            repo: "scalo-rs",
+            manifest_dir: env!("CARGO_MANIFEST_DIR"),
+            tmp_dir: option_env!("CARGO_TARGET_TMPDIR"),
+        };
+        let bootstrap = shared_kafka(suite).await.addr(KAFKA_PORT);
+        let topic = format!("resets-p{}", std::process::id());
+        let group = format!("{topic}-group");
+        let admin = KafkaAdmin::new(&KafkaConfig::producer_only([bootstrap.clone()])).unwrap();
+        admin.create_topics(&[(&topic, 3, 1)]).await.unwrap();
+
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let start = i64::try_from(now.as_millis()).unwrap() - 60_000;
+        let producer: FutureProducer = ClientConfig::new()
+            .set("bootstrap.servers", &bootstrap)
+            .create()
+            .unwrap();
+        for (partition, after_ms) in [(0, 0), (0, 2_000), (0, 4_000), (1, 0)] {
+            let record = FutureRecord::<(), str>::to(&topic)
+                .partition(partition)
+                .timestamp(start + after_ms)
+                .payload("{}");
+            producer
+                .send(record, Duration::from_secs(30))
+                .await
+                .unwrap();
+        }
+        let mut first = TopicPartitionList::new();
+        first
+            .add_partition_offset(&topic, 0, Offset::Offset(1))
+            .unwrap();
+        admin
+            .admin
+            .delete_records(&first, &AdminOptions::new())
+            .await
+            .unwrap();
+
+        let reader: BaseConsumer = ClientConfig::new()
+            .set("bootstrap.servers", &bootstrap)
+            .set("group.id", &group)
+            .create()
+            .unwrap();
+        let committed = || {
+            let mut asked = TopicPartitionList::new();
+            asked.add_partition_range(&topic, 0, 2);
+            let got = reader
+                .committed_offsets(asked, Duration::from_secs(10))
+                .unwrap()
+                .to_topic_map();
+            [0, 1, 2].map(|partition| got[&(topic.clone(), partition)])
+        };
+        let at = |offsets: [i64; 3]| offsets.map(Offset::Offset);
+
+        admin
+            .reset_offsets_to_latest(&group, &topic, None)
+            .await
+            .unwrap();
+        assert_eq!(committed(), at([3, 1, 0]), "latest");
+        admin
+            .reset_offsets_to_earliest(&group, &topic, None)
+            .await
+            .unwrap();
+        assert_eq!(committed(), at([1, 0, 0]), "earliest");
+        admin
+            .reset_offsets_to_timestamp(&group, &topic, start + 3_000, None)
+            .await
+            .unwrap();
+        assert_eq!(committed(), at([2, 1, 0]), "timestamp");
+        let after_all = admin
+            .reset_offsets_to_timestamp(&group, &topic, start + 50_000, None)
+            .await;
+        std::assert_matches!(after_all, Err(TransportError::Admin(_)));
+        assert_eq!(committed(), at([2, 1, 0]), "a failed reset moves none");
+        admin
+            .reset_offsets_to_earliest(&group, &topic, Some(&[1]))
+            .await
+            .unwrap();
+        assert_eq!(committed(), at([2, 0, 0]), "one partition");
     }
 
     #[test]
