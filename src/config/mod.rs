@@ -767,8 +767,21 @@ fn parse_duration(s: &str) -> Option<Duration> {
 /// Returns an error if configuration loading fails or if already initialised.
 /// With Kafka, also when `OPENSSL_CONF` names a floor file scalo can't use.
 pub fn setup(opts: ConfigOptions) -> Result<(), ConfigError> {
+    // A later call changes nothing, and one from `load_config` must not fail an
+    // output command that went without the floor.
     #[cfg(feature = "transport-kafka")]
-    start_openssl_floor(crate::transport::kafka::write_openssl_floor_at_start)?;
+    if CONFIG.get().is_none() {
+        openssl_floor(crate::transport::kafka::write_openssl_floor_at_start)?;
+    }
+    install(opts)
+}
+
+/// [`setup`] for a command that runs the service, which needs the floor even
+/// when the cascade is set up already.
+#[cfg(feature = "cli-service")]
+pub(crate) fn setup_for_service(opts: ConfigOptions) -> Result<(), ConfigError> {
+    #[cfg(feature = "transport-kafka")]
+    openssl_floor(crate::transport::kafka::write_openssl_floor_at_start)?;
     install(opts)
 }
 
@@ -777,18 +790,14 @@ pub fn setup(opts: ConfigOptions) -> Result<(), ConfigError> {
 #[cfg(feature = "cli-service")]
 pub(crate) fn setup_for_output(opts: ConfigOptions) -> Result<(), ConfigError> {
     #[cfg(feature = "transport-kafka")]
-    start_openssl_floor(crate::transport::kafka::write_openssl_floor_if_possible)?;
+    openssl_floor(crate::transport::kafka::write_openssl_floor_if_possible)?;
     install(opts)
 }
 
-/// Settle the floor file with `write` before config loads, since OpenSSL reads
-/// its config file once and loading config can start it. A call after the
-/// cascade is set up leaves the file as the first one did.
+/// Settle the floor file with `write`, before config loads: OpenSSL reads its
+/// config file once, and loading config can start it.
 #[cfg(feature = "transport-kafka")]
-fn start_openssl_floor(write: fn() -> Result<(), String>) -> Result<(), ConfigError> {
-    if CONFIG.get().is_some() {
-        return Ok(());
-    }
+fn openssl_floor(write: fn() -> Result<(), String>) -> Result<(), ConfigError> {
     write().map_err(|reason| ConfigError::InvalidValue {
         key: "OPENSSL_CONF".to_string(),
         reason,

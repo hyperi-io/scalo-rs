@@ -579,7 +579,7 @@ fn setup_cascade<A: ServiceApp>(app: &A, command: &StandardCommand) -> Result<()
     let mut options = app.common_args().to_config_options(app.env_prefix());
     options.managed = app.managed_source();
     let installed = if runs_service(command) {
-        crate::config::setup(options)
+        crate::config::setup_for_service(options)
     } else {
         crate::config::setup_for_output(options)
     };
