@@ -477,7 +477,7 @@ flowchart LR
   resize, bucket-granular locks. Best of the lock-based maps for write-heavy.
   - *When to use:* write-heavy maps that need non-blocking resize (`HashMap`).
     Lock-free reads (`HashIndex`).
-  - *Situational:* not `scc2`, a fork released once and never updated. `HashMap`
+  - *Situational:* not `scc2`, a fork with every release yanked. `HashMap`
     reads sit behind a per-bucket RW lock, so reads that must be lock-free use
     `HashIndex`. No container-level lock, so contention drops as it grows.
 
@@ -555,7 +555,7 @@ good the design is -- if it's not maintained, it's F.
 
 - `im` -- not being maintained. Use `rpds`.
 - `memmap` -- not being maintained. Use `memmap2`.
-- `scc2` -- a fork released once and never updated. Use `scc`.
+- `scc2` -- a fork of `scc` with every release yanked. Use `scc`.
 - `typed-arena` -- not being maintained. Use `bumpalo`.
 - `evmap` / `flashmap` -- only passively maintained. For wait-free reads on a
   read-mostly table use `ArcSwap` + `rpds` instead.
