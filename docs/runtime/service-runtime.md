@@ -183,7 +183,7 @@ Six methods are required:
 - `version_info` returns the version, commit and build timestamp.
 - `common_args` returns the embedded `CommonArgs` clap struct.
 - `load_config` is the app's own config load, usually one `config::load_typed` call.
-- `run_service` is the service loop, given a fully wired runtime.
+- `run_service` is the service loop, given a fully wired runtime. `run_app` keeps the metrics listener, the gauge refresh and OTLP push running until it ends, even where its future captures one field of the runtime and drops the rest.
 
 The rest are optional, and a method marked with a feature exists only when that feature is compiled in. These act on the running service:
 

@@ -92,6 +92,7 @@ pub(super) async fn run<A: ServiceApp>(
         sink: Arc::new(transport()?),
     };
     let ends = bench.clone();
+    let _serving = runtime.metrics.hold_background();
     let Some(pipeline) = app.bench_pipeline(config, runtime, bench) else {
         shutdown.cancel();
         let message = format!(
