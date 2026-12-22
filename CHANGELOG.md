@@ -3,6 +3,23 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.84](https://github.com/hyperi-io/scalo-rs/compare/v2.14.83...v2.14.84) (2026-12-22)
+
+### Bug Fixes
+
+* accept the 2.14.84 API changes in cargo-semver-checks ([56482e2](https://github.com/hyperi-io/scalo-rs/commit/56482e260ef19761145ea9de83be2c958e99dcfd))
+* **deps:** drop stale advisory ignores and the cel cap ([dd7fbd9](https://github.com/hyperi-io/scalo-rs/commit/dd7fbd9b285a62546c2574631342fb1aa6793735))
+* **deps:** take grippo 0.5.10 ([fe8f184](https://github.com/hyperi-io/scalo-rs/commit/fe8f184437a4183c02bc0df5bdf048772a119633))
+* **deps:** take grippo 0.5.9 ([dc60209](https://github.com/hyperi-io/scalo-rs/commit/dc60209ef0a364ae1ec3768e3a4628728f5ecabd))
+* **deps:** update aws-sdk ([4a09013](https://github.com/hyperi-io/scalo-rs/commit/4a09013e86a99d1f803b2b2abf0485b48f1b011f))
+* **deps:** update dtolnay/rust-toolchain digest to d915a31 ([53fd9da](https://github.com/hyperi-io/scalo-rs/commit/53fd9dadab492b95c965d1da1de36a10717e5c13))
+* **deps:** update rust-dependencies ([87933ba](https://github.com/hyperi-io/scalo-rs/commit/87933ba92d7864d509686404ef516b65133c3567))
+* **deps:** update tonic-prost to >=0.14.10, <0.15 ([b229ea9](https://github.com/hyperi-io/scalo-rs/commit/b229ea95333af207e56189484eed9cc0372af0e4))
+* feed scaling pressure from the runtime, opt-in ([8282496](https://github.com/hyperi-io/scalo-rs/commit/8282496b049d76aa9f2a445c19ffb8eb94c0e99f))
+* fetch a pinned add-on binary into the image ([b4de467](https://github.com/hyperi-io/scalo-rs/commit/b4de467cc921533af85ca6be81261c5af37a21fb))
+* **framing:** report a missing comma in json_array as malformed ([2235e07](https://github.com/hyperi-io/scalo-rs/commit/2235e073f1e1c94657a8fded70642db06f8769c7))
+* **logger:** mask coloured text lines on grippo 0.5.8 ([1461417](https://github.com/hyperi-io/scalo-rs/commit/1461417c2989bb81dca01fe044ed14b633d07290))
+
 ## [2.14.83](https://github.com/hyperi-io/scalo-rs/compare/v2.14.82...v2.14.83) (2026-12-20)
 
 ### Bug Fixes
