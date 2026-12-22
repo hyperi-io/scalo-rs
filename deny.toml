@@ -5,7 +5,7 @@ all-features = true
 [advisories]
 yanked = "warn"
 ignore = [
-    { id = "GHSA-qwgh-2vcv-g2f7", reason = "Reached via digest 0.10 <- sha1 <- aws-config, with scalo's aws-config feature on. The advisory needs a caught panic inside a hasher's compress callback followed by reuse of that buffer, and the SHA-1 compress does not panic. Drop when that chain moves to digest 0.11, which pulls block-buffer 0.12.1." },
+    { id = "RUSTSEC-2026-0706", reason = "Only DiffBinaryFile::data() is unsound, and scalo calls no git2 diff API. The fix, git2 0.22, links a system libgit2 only from 2.0, and Ubuntu 26.04 has 1.9. Drop with the move to git2 0.22." },
 ]
 
 [licenses]
