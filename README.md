@@ -77,7 +77,6 @@ The index is [docs/README.md](docs/README.md). The groups most people want first
 - Transports, the spool, dead letters and the worker pool are in [docs/transport/](docs/transport/) and [docs/pipeline/](docs/pipeline/).
 - More on the build in the [deployment contract](docs/deployment/contract.md) and [feature flags](docs/feature-flags.md) pages.
 - The [architecture](docs/architecture.md) page shows how the modules layer.
-- The [Rust memory tier list](docs/dts-rust-memory-tier-list.md) sets how the hot path is written.
 
 ## Help and contributing
 

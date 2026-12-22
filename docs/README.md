@@ -190,7 +190,6 @@ Reference:
 - [migrations.md](migrations.md), [migrations/](migrations/): API and behaviour changes by scalo version.
 - [migrating.md](migrating.md): moving from hyperi-rustlib to scalo.
 - [dependency-duplication.md](dependency-duplication.md): duplicate crate versions in the dependency tree.
-- [dts-rust-memory-tier-list.md](dts-rust-memory-tier-list.md): Rust memory structures, tier list.
 - [vector-baselining.md](vector-baselining.md): the `baseline` benches.
 - [performance.md](performance.md): instruction counts for the transport hot paths: the `instr` bench, how to run it on the bench host, its workloads and tables.
 
