@@ -350,25 +350,29 @@ mod tests {
                 protocol: "udp".into(),
                 ..PortContract::udp("netflow", 2055)
             },
+            PortContract {
+                protocol: "SCTP".into(),
+                ..PortContract::tcp("diameter", 3868)
+            },
         ]
     }
 
-    /// EXPOSE without a protocol means TCP, so a UDP port has to say so.
+    /// EXPOSE without a protocol means TCP, so any other port has to say so.
     #[test]
-    fn test_dockerfile_exposes_udp_ports_as_udp() {
+    fn test_dockerfile_exposes_each_port_on_its_protocol() {
         let mut contract = test_contract();
         contract.extra_ports = mixed_protocol_ports();
 
         let dockerfile = generate_dockerfile(&contract, None).unwrap();
         assert!(
-            dockerfile.contains("\nEXPOSE 9090 8080 514/udp 2055/udp\n"),
-            "UDP ports exposed as TCP:\n{dockerfile}"
+            dockerfile.contains("\nEXPOSE 9090 8080 514/udp 2055/udp 3868/sctp\n"),
+            "a port exposed on the wrong protocol:\n{dockerfile}"
         );
 
         let runtime = generate_runtime_stage(&contract).unwrap();
         assert!(
-            runtime.contains("\nEXPOSE 9090 8080 514/udp 2055/udp\n"),
-            "UDP ports exposed as TCP in the runtime stage:\n{runtime}"
+            runtime.contains("\nEXPOSE 9090 8080 514/udp 2055/udp 3868/sctp\n"),
+            "a port exposed on the wrong protocol in the runtime stage:\n{runtime}"
         );
     }
 
@@ -406,27 +410,27 @@ mod tests {
         );
     }
 
-    /// A compose port with no protocol publishes TCP only, so a UDP listener
-    /// would be unreachable from the host.
+    /// A compose port with no protocol publishes TCP only, so a UDP or SCTP
+    /// listener would be unreachable from the host.
     #[test]
-    fn test_compose_publishes_udp_ports_as_udp() {
+    fn test_compose_publishes_each_port_on_its_protocol() {
         let mut contract = test_contract();
         contract.extra_ports = mixed_protocol_ports();
 
         let compose = generate_compose_fragment(&contract).unwrap();
         assert!(
             compose.contains(
-                "    ports:\n      - \"9090:9090\"\n      - \"8080:8080\"\n      \
-                 - \"514:514/udp\"\n      - \"2055:2055/udp\"\n"
+                "    ports:\n      - \"8080:8080\"\n      - \"514:514/udp\"\n      \
+                 - \"2055:2055/udp\"\n      - \"3868:3868/sctp\"\n"
             ),
-            "UDP ports published as TCP:\n{compose}"
+            "a port published on the wrong protocol:\n{compose}"
         );
     }
 
-    /// A manifest consumer reads a bare port number as TCP, so a UDP port is
-    /// listed in the form the Dockerfile EXPOSE line uses.
+    /// A manifest consumer reads a bare port number as TCP, so a UDP or SCTP
+    /// port is listed in the form the Dockerfile EXPOSE line uses.
     #[test]
-    fn test_container_manifest_lists_udp_ports_as_udp() {
+    fn test_container_manifest_lists_each_port_on_its_protocol() {
         let mut contract = test_contract();
         contract.extra_ports = mixed_protocol_ports();
 
@@ -434,7 +438,7 @@ mod tests {
             serde_json::from_str(&generate_container_manifest(&contract).unwrap()).unwrap();
         assert_eq!(
             manifest["expose_ports"],
-            serde_json::json!([9090, 8080, "514/udp", "2055/udp"])
+            serde_json::json!([9090, 8080, "514/udp", "2055/udp", "3868/sctp"])
         );
     }
 
@@ -468,8 +472,7 @@ mod tests {
             assert!(!text.contains("Conditional listeners"), "{name}:\n{text}");
         }
         assert!(generate_compose_fragment(&contract).unwrap().contains(
-            "    ports:\n      - \"9090:9090\"\n      - \"8080:8080\"\n      \
-             - \"514:514/udp\"\n    volumes:\n"
+            "    ports:\n      - \"8080:8080\"\n      - \"514:514/udp\"\n    volumes:\n"
         ));
         let manifest: serde_json::Value =
             serde_json::from_str(&generate_container_manifest(&contract).unwrap()).unwrap();
@@ -541,7 +544,7 @@ mod tests {
         let compose = generate_compose_fragment(&contract).unwrap();
         assert!(
             compose.contains(
-                "    ports:\n      - \"9090:9090\"\n      - \"6000:6000\"\n      \
+                "    ports:\n      - \"6000:6000\"\n      \
                  # - \"6001:6001\"  # only when config.source.transport is \"direct\"; \
                  uncomment to publish\n      \
                  # - \"4317:4317\"  # only when config.otlp.enabled is true; uncomment to publish\n      \
@@ -556,7 +559,9 @@ mod tests {
         let compose = generate_compose_fragment(&contract).unwrap();
         assert!(!compose.contains("      - \"6000:6000\""), "{compose}");
         assert!(
-            compose.contains("      # - \"6000:6000\"  # only when"),
+            compose.contains(
+                "    expose:\n      - \"9090\"\n    # ports:\n      # - \"6000:6000\"  # only when"
+            ),
             "{compose}"
         );
     }
@@ -605,7 +610,10 @@ mod tests {
         assert!(compose.contains("kafka:"));
         assert!(compose.contains("clickhouse:"));
         assert!(compose.contains("condition: service_healthy"));
-        assert!(compose.contains("\"9090:9090\""));
+        assert!(
+            compose.contains("    expose:\n      - \"9090\"\n    volumes:\n"),
+            "the metrics port is off the host and no `ports` key is empty: {compose}"
+        );
         assert!(compose.contains("loader.yaml:/etc/event-loader/loader.yaml:ro"));
         assert!(compose.contains("deploy:"));
         assert!(compose.contains("resources:"));

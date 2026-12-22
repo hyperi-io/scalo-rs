@@ -10,11 +10,13 @@
 // Helpers
 // ============================================================================
 
-/// The `/udp` suffix Docker and Compose need on a UDP port, since a bare port
-/// number means TCP to both. Empty for any other protocol.
-pub(super) fn udp_port_suffix(protocol: &str) -> &'static str {
+/// The suffix Docker and Compose need on a UDP or SCTP port, since a bare port
+/// number means TCP to both. Empty for TCP.
+pub(super) fn protocol_suffix(protocol: &str) -> &'static str {
     if protocol.eq_ignore_ascii_case("udp") {
         "/udp"
+    } else if protocol.eq_ignore_ascii_case("sctp") {
+        "/sctp"
     } else {
         ""
     }
