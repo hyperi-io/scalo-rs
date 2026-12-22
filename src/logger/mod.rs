@@ -449,7 +449,7 @@ pub struct LoggerSettings {
     pub queue_max_bytes: Option<usize>,
 
     /// The longest line written (default 16,000 bytes, 0 for no limit). A
-    /// longer JSON line has the end of its message cut and `truncated: true`
+    /// longer JSON line has its longest fields cut and `truncated: true`
     /// added, keeping it whole JSON. A longer text line is cut and ends
     /// `truncated=true`. Container runtimes split a line past 16 KiB.
     #[serde(default)]
@@ -1205,6 +1205,14 @@ mod tests {
             .replace("{line_number}", &line_number.to_string());
         let expected = format!("{}{k8s}}}", &expected[..expected.len() - 1]);
         assert_eq!(line, &expected);
+
+        // An event's own `message` moves aside, so the log text keeps the name.
+        let ((), lines) = json_lines(|| tracing::info!(message = "mine", "the text"));
+        assert!(
+            lines[0].contains(r#""fields":{"message":"the text","message_field":"mine"}"#),
+            "{}",
+            lines[0]
+        );
 
         let ((), lines) = json_lines(|| {
             tracing::trace!("t");

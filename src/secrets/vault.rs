@@ -507,7 +507,7 @@ impl OpenBaoProvider {
             .await
             .map_err(|e| SecretsError::AuthError(format!("AppRole login failed: {e}")))?;
 
-        client.set_token(&auth_info.client_token);
+        client.set_token(header_text("login token", &auth_info.client_token)?);
         debug!("AppRole authentication successful");
         Ok(())
     }
@@ -540,7 +540,7 @@ impl OpenBaoProvider {
             .await
             .map_err(|e| SecretsError::AuthError(format!("Kubernetes login failed: {e}")))?;
 
-        client.set_token(&auth_info.client_token);
+        client.set_token(header_text("login token", &auth_info.client_token)?);
         debug!("Kubernetes authentication successful");
         Ok(())
     }
@@ -792,15 +792,20 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/v1/auth/approle/login",
-                post(move || {
+                post(move |login: String| {
                     let n = login_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let token = if login.contains("bad-token-role") {
+                        "tok\nen".to_string()
+                    } else {
+                        format!("token-{n}")
+                    };
                     async move {
                         Json(json!({
                             "request_id": "", "lease_id": "", "lease_duration": 0,
                             "renewable": false, "data": null, "wrap_info": null,
                             "warnings": null,
                             "auth": {
-                                "client_token": format!("token-{n}"), "accessor": "",
+                                "client_token": token, "accessor": "",
                                 "policies": [], "token_policies": [], "metadata": null,
                                 "lease_duration": 60, "renewable": false, "entity_id": "",
                                 "token_type": "service", "orphan": true
@@ -913,6 +918,17 @@ mod tests {
             .filter(|a| **a == address)
             .count();
         assert_eq!(builds, 1);
+    }
+
+    /// A login token no header can hold is an error, not a panic.
+    #[tokio::test]
+    async fn a_login_token_no_header_can_hold_is_refused() {
+        let (address, _) = fake_openbao().await;
+        let config = OpenBaoConfig::with_approle(&address, "bad-token-role", "secret");
+        let provider = OpenBaoProvider::new(&config).unwrap();
+        let err = provider.get("kv/app", "password").await.unwrap_err();
+        std::assert_matches!(err, SecretsError::ConfigError(_), "{err}");
+        assert!(!err.to_string().contains("tok\n"), "{err}");
     }
 
     /// A 403 to a token that can still read itself is the path's policy.

@@ -59,7 +59,7 @@ runtime = ["dirs"]
 config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
 
 yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json", "grippo/scrub"]
-logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:getrandom", "grippo/tracing", "grippo/scrub-json", "grippo/json", "grippo/record"]
+logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:getrandom", "memchr", "grippo/tracing", "grippo/scrub-json", "grippo/json", "grippo/record"]
 # Phone numbers masked by value in log lines too. Building it needs `protoc`.
 logger-phone = ["logger", "grippo/scrub-phone"]
 

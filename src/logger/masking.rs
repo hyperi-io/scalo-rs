@@ -17,9 +17,10 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::io;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use grippo::json::{Edit, KeyIndex, Park, Spliced, Text};
+use grippo::json::{Edit, KeyIndex, Kind, Park, Spliced, Text, read_keys};
 #[cfg(feature = "metrics")]
 use grippo::scrub::FindKind;
 use grippo::scrub::field::{CredentialMatcher, SENSITIVE_FIELDS, mask_text};
@@ -456,16 +457,19 @@ impl<W: io::Write> Drop for MaskingWriter<W> {
     }
 }
 
+/// The shortest a field's string is cut to, in bytes as written.
+const SHORTEST_CUT: usize = 64;
+
 /// `line` cut to at most `max` bytes where it can be, marked `truncated`.
 ///
-/// A JSON line keeps its framing: the end of `fields.message` is cut and
-/// `"truncated":true` follows it, so a line long for its other fields stays
-/// long. A text line loses its colour, is cut at a character and ends
-/// ` truncated=true`. `None` when a JSON line has no message to cut.
+/// A JSON line stays whole JSON. The strings of `fields` are cut from the
+/// longest down, the earlier first on a tie, each by what the line still needs
+/// but to no less than [`SHORTEST_CUT`]. `"truncated":true` then ends `fields`,
+/// on a line still over the limit too. A text line loses its colour, is cut at
+/// a character and ends ` truncated=true`. `None` when a JSON line has no
+/// `fields` object.
 fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
     const TEXT_MARK: &str = " truncated=true";
-    const MESSAGE: &str = "\"fields\":{\"message\":\"";
-    const MARK: &str = ",\"truncated\":true";
     let body = line.trim_end_matches('\n');
     let end = &line[body.len()..];
     if !is_json {
@@ -475,30 +479,98 @@ fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
         let keep = plain.floor_char_boundary(max.saturating_sub(TEXT_MARK.len() + end.len()));
         return Some(format!("{}{TEXT_MARK}{end}", &plain[..keep]));
     }
-    let start = body.find(MESSAGE)? + MESSAGE.len();
-    let (cuts, close) = string_cuts(&body.as_bytes()[start..])?;
-    let over = (body.len() + MARK.len() + end.len()).saturating_sub(max);
-    let target = close.saturating_sub(over);
-    let keep = cuts
-        .into_iter()
-        .take_while(|&cut| cut <= target)
-        .last()
-        .unwrap_or(0);
-    Some(format!(
-        "{}\"{MARK}{}{end}",
-        &body[..start + keep],
-        &body[start + close + 1..]
-    ))
+    let fields = fields_span(body.as_bytes())?;
+    let (mut strings, mark) = read_keys(&body.as_bytes()[fields.clone()], |members| {
+        // Each string's contents, without its quotes.
+        let strings: Vec<Range<usize>> = members
+            .iter()
+            .filter(|member| member.kind() == Kind::Str)
+            .map(|member| member.value_span())
+            .map(|at| fields.start + at.start + 1..fields.start + at.end - 1)
+            .collect();
+        let mark = if members.is_empty() {
+            "\"truncated\":true"
+        } else {
+            ",\"truncated\":true"
+        };
+        (strings, mark)
+    })
+    .ok()?;
+    strings.sort_by_key(|at| std::cmp::Reverse(at.len()));
+
+    let mut over = (body.len() + mark.len() + end.len()).saturating_sub(max);
+    let mut removed: Vec<Range<usize>> = Vec::new();
+    for at in strings {
+        if over == 0 || at.len() <= SHORTEST_CUT {
+            break;
+        }
+        let target = at.len().saturating_sub(over).max(SHORTEST_CUT);
+        let keep = string_cuts(&body.as_bytes()[at.clone()])
+            .into_iter()
+            .take_while(|&cut| cut <= target)
+            .last()
+            .unwrap_or(0);
+        over = over.saturating_sub(at.len() - keep);
+        removed.push(at.start + keep..at.end);
+    }
+    removed.sort_by_key(|at| at.start);
+
+    let mut out = String::with_capacity(body.len() + mark.len() + end.len());
+    let mut from = 0;
+    for at in removed {
+        out.push_str(&body[from..at.start]);
+        from = at.end;
+    }
+    let close = fields.end - 1;
+    out.push_str(&body[from..close]);
+    out.push_str(mark);
+    out.push_str(&body[close..]);
+    out.push_str(end);
+    Some(out)
+}
+
+/// Where the `fields` object of a JSON line is, its braces included.
+fn fields_span(line: &[u8]) -> Option<Range<usize>> {
+    read_keys(line, |members| {
+        let fields = members.first("fields")?;
+        (fields.kind() == Kind::Map).then(|| fields.value_span())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Rename an event's own `message` field, which tracing writes after the log
+/// text under the same key, so a reader that takes the last one keeps the text.
+///
+/// It becomes `message_field`, or the first free of `message_field_2` and on.
+fn rename_message_field(line: &mut Vec<u8>) {
+    const KEY: &str = "message";
+    // The text is the first field, so a second `message` follows a comma.
+    if memchr::memmem::find(line, b",\"message\":").is_none() {
+        return;
+    }
+    let Some(fields) = fields_span(line) else {
+        return;
+    };
+    let renamed = read_keys(&line[fields.clone()], |members| {
+        let own = members.iter().filter(|m| m.name() == KEY).nth(1)?;
+        let name = std::iter::once("message_field".to_owned())
+            .chain((2..=members.len() + 1).map(|n| format!("message_field_{n}")))
+            .find(|name| members.count(name) == 0)?;
+        Some((fields.start + own.span().start + 1, name))
+    });
+    if let Ok(Some((at, name))) = renamed {
+        line.splice(at..at + KEY.len(), name.into_bytes());
+    }
 }
 
 /// The offsets inside a JSON string's contents where it can be cut, never
-/// inside a character or an escape, and the offset of its closing quote.
-fn string_cuts(bytes: &[u8]) -> Option<(Vec<usize>, usize)> {
+/// inside a character or an escape.
+fn string_cuts(bytes: &[u8]) -> Vec<usize> {
     let mut cuts = vec![0];
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         at += match byte {
-            b'"' => return Some((cuts, at)),
             b'\\' if bytes.get(at + 1) == Some(&b'u') => 6,
             0xF0.. => 4,
             0xE0.. => 3,
@@ -507,7 +579,7 @@ fn string_cuts(bytes: &[u8]) -> Option<(Vec<usize>, usize)> {
         };
         cuts.push(at);
     }
-    None
+    cuts
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +655,7 @@ fn redact_json_line(
 ) -> bool {
     let newlines = line.iter().rev().take_while(|&&b| b == b'\n').count();
     line.truncate(line.len() - newlines);
+    rename_message_field(line);
     let ctx = crate::env::runtime_context();
     let edits: Vec<Edit<'_>> = [
         ("service", service_name),
@@ -1613,7 +1686,7 @@ mod tests {
 
     /// A line past the limit is cut to it and marked, a JSON line stays whole
     /// JSON with its other fields, and no cut lands inside a character or an
-    /// escape. One whose message can't cover the excess is cut as far as it can.
+    /// escape. One whose strings can't cover the excess is cut as far as it can.
     #[test]
     fn long_lines_are_cut_and_marked() {
         let message = format!("{}é\\u00e9\\n", "a".repeat(200));
@@ -1622,11 +1695,11 @@ mod tests {
         );
         // (line, json, limit, the cut fits the limit)
         let cases: [(&str, bool, usize, bool); 5] = [
-            (&json, true, 150, true),
-            (&json, true, 117, true),
+            (&json, true, 200, true),
+            (&json, true, 170, true),
             (&json, true, 20, false),
             (
-                "{\"timestamp\":\"t\",\"fields\":{\"n\":1}}\n",
+                "{\"timestamp\":\"t\",\"fields\":{\"n\":1},\"target\":\"app\"}\n",
                 true,
                 10,
                 false,
@@ -1639,10 +1712,7 @@ mod tests {
             ),
         ];
         for (line, is_json, max, fits) in cases {
-            let Some(cut) = truncate_line(line, max, is_json) else {
-                assert!(!line.contains("\"message\""), "no message to cut: {line}");
-                continue;
-            };
+            let cut = truncate_line(line, max, is_json).expect("a line with fields");
             assert!(cut.ends_with('\n'), "{cut}");
             assert_eq!(cut.len() <= max, fits, "{max}: {} bytes: {cut}", cut.len());
             if is_json {
@@ -1655,6 +1725,43 @@ mod tests {
                 assert!(cut.trim_end().ends_with(" truncated=true"), "{cut}");
                 assert!(!cut.contains('\u{1b}'), "{cut}");
             }
+        }
+    }
+
+    /// `pairs` as the `fields` object of a JSON line, in order, repeats kept.
+    fn line_with(pairs: &serde_json::Value) -> String {
+        let fields: Vec<String> = pairs
+            .as_array()
+            .expect("pairs")
+            .iter()
+            .map(|pair| format!("{}:{}", pair[0], pair[1]))
+            .collect();
+        format!(
+            "{{\"level\":\"INFO\",\"fields\":{{{}}},\"target\":\"app\"}}",
+            fields.join(",")
+        )
+    }
+
+    /// The message name and line cut cases scalo-py runs too.
+    #[test]
+    fn field_cases_match_the_shared_corpus() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/json_log_fields_parity.json"
+        ))
+        .expect("corpus parses");
+        for row in corpus["message_field"].as_array().expect("rows") {
+            let mut line = line_with(&row["fields"]).into_bytes();
+            rename_message_field(&mut line);
+            let got = String::from_utf8(line).unwrap();
+            assert_eq!(got, line_with(&row["want"]), "{}", row["name"]);
+        }
+        for row in corpus["line_limit"].as_array().expect("rows") {
+            let line = format!("{}\n", line_with(&row["fields"]));
+            let marked = line.len() + ",\"truncated\":true".len();
+            let over = usize::try_from(row["over"].as_u64().expect("over")).unwrap();
+            let got = truncate_line(&line, marked - over, true).expect("a line with fields");
+            assert_eq!(got.trim_end(), line_with(&row["want"]), "{}", row["name"]);
+            assert!(got.ends_with('\n'), "{}", row["name"]);
         }
     }
 }

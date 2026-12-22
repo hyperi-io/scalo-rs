@@ -779,6 +779,7 @@ fn source_cache_key(config: &SecretsConfig, name: &str, source: &SecretSource) -
                 hasher.update(openbao.address.as_bytes());
                 hasher.update(b"\0");
                 hasher.update(openbao.namespace.as_deref().unwrap_or("").as_bytes());
+                add_identity(&mut hasher, openbao_identity(&openbao.auth));
             }
             hasher.update(b"\0");
             hasher.update(path.as_bytes());
@@ -793,6 +794,8 @@ fn source_cache_key(config: &SecretsConfig, name: &str, source: &SecretSource) -
                 hasher.update(b"\0");
                 hasher.update(aws.endpoint_url.as_deref().unwrap_or("").as_bytes());
             }
+            #[cfg(feature = "secrets-aws")]
+            add_identity(&mut hasher, aws_identity());
             hasher.update(b"\0");
             hasher.update(secret_id.as_bytes());
             hasher.update(b"\0");
@@ -804,9 +807,115 @@ fn source_cache_key(config: &SecretsConfig, name: &str, source: &SecretSource) -
     format!("source:{name}:{tag}")
 }
 
+#[cfg(any(feature = "secrets-vault", feature = "secrets-aws"))]
+fn add_identity<const N: usize>(hasher: &mut sha2::Sha256, parts: [String; N]) {
+    use sha2::Digest;
+
+    for part in parts {
+        hasher.update(b"\0");
+        hasher.update(part.as_bytes());
+    }
+}
+
+/// Who a login is, so two identities sharing a cache directory never read each
+/// other's secrets. An AppRole secret id is left out: the role id names the
+/// login, and a rotated secret id must still find the copy an outage needs.
+#[cfg(feature = "secrets-vault")]
+fn openbao_identity(auth: &OpenBaoAuth) -> [String; 4] {
+    let part = str::to_owned;
+    match auth {
+        OpenBaoAuth::Token { token } => [
+            part("token"),
+            part(token.expose().trim()),
+            part(""),
+            part(""),
+        ],
+        OpenBaoAuth::AppRole { role_id, mount, .. } => {
+            [part("approle"), part(role_id.trim()), part(mount), part("")]
+        }
+        OpenBaoAuth::Kubernetes {
+            role,
+            token_path,
+            mount,
+        } => [
+            part("kubernetes"),
+            part(role),
+            part(mount),
+            part(token_path),
+        ],
+    }
+}
+
+/// The identity the AWS SDK takes from the environment. A key id counts only
+/// when it is long-lived (`AKIA`), since a temporary one changes on each login.
+/// Logins with none of the three set are not told apart.
+#[cfg(feature = "secrets-aws")]
+fn aws_identity() -> [String; 3] {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    let key_id = var("AWS_ACCESS_KEY_ID");
+    [
+        if key_id.starts_with("AKIA") {
+            key_id
+        } else {
+            String::new()
+        },
+        var("AWS_ROLE_ARN"),
+        var("AWS_PROFILE"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which changes of login give a cached secret another entry, on the rows
+    /// scalo-py runs too.
+    #[cfg(all(feature = "secrets-vault", feature = "secrets-aws"))]
+    #[test]
+    fn cache_identity_matches_the_shared_corpus() {
+        const VARS: [&str; 4] = [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_ROLE_ARN",
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+        ];
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/secrets_cache_identity_parity.json"
+        ))
+        .expect("corpus parses");
+        let key = |side: &serde_json::Value| {
+            let openbao = side.get("openbao").map(|auth| {
+                serde_json::from_value::<OpenBaoConfig>(serde_json::json!({
+                    "address": "https://bao:8200", "auth": auth,
+                }))
+                .expect("an OpenBao config")
+            });
+            let source = if openbao.is_some() {
+                SecretSource::OpenBao {
+                    path: "kv/app".into(),
+                    key: "k".into(),
+                }
+            } else {
+                SecretSource::Aws {
+                    secret_id: "app".into(),
+                    key: None,
+                }
+            };
+            let config = SecretsConfig {
+                openbao,
+                ..Default::default()
+            };
+            let env = VARS.map(|name| (name, side["env"][name].as_str()));
+            temp_env::with_vars(env, || source_cache_key(&config, "s", &source))
+        };
+        for row in corpus["pairs"].as_array().expect("rows") {
+            if row["only"].as_str().is_some_and(|only| only != "scalo-rs") {
+                continue;
+            }
+            let shares = key(&row["a"]) == key(&row["b"]);
+            assert_eq!(serde_json::json!(shares), row["shares"], "{}", row["name"]);
+        }
+    }
 
     #[test]
     fn test_secrets_config_default() {
