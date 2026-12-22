@@ -11,7 +11,7 @@
 use crate::deployment::DeploymentError;
 use crate::deployment::contract::DeploymentContract;
 
-use super::common::{on_one_line, udp_port_suffix};
+use super::common::{on_one_line, protocol_suffix};
 
 // ============================================================================
 // Docker Compose fragment
@@ -53,37 +53,13 @@ pub fn generate_compose_fragment(contract: &DeploymentContract) -> Result<String
         }
     }
 
-    // Ports
-    out.push_str("    ports:\n");
+    // The metrics and health port has no authentication, so it stays inside the
+    // compose network.
     out.push_str(&format!(
-        "      - \"{}:{}\"\n",
-        contract.metrics_port, contract.metrics_port
+        "    expose:\n      - \"{}\"\n",
+        contract.metrics_port
     ));
-    for p in &contract.extra_ports {
-        let publish = format!(
-            "- \"{port}:{port}{proto}\"",
-            port = p.port,
-            proto = udp_port_suffix(&p.protocol),
-        );
-        // A gated port is published only when the default config turns its
-        // listener on, since publishing binds a host port whether or not
-        // anything in the container listens on it.
-        match &p.when {
-            Some(when)
-                if contract
-                    .default_config
-                    .as_ref()
-                    .and_then(|config| when.holds_in(config))
-                    != Some(true) =>
-            {
-                out.push_str(&format!(
-                    "      # {publish}  # only when {when}; uncomment to publish\n",
-                    when = on_one_line(&when.to_string()),
-                ));
-            }
-            _ => out.push_str(&format!("      {publish}\n")),
-        }
-    }
+    out.push_str(&published_ports(contract));
 
     // Volumes -- config file mount
     out.push_str("    volumes:\n");
@@ -137,4 +113,48 @@ pub fn generate_compose_fragment(contract: &DeploymentContract) -> Result<String
     }
 
     Ok(out)
+}
+
+/// The `ports` list: every extra port, one gated off as a comment.
+///
+/// A gated port is published only when the default config turns its listener
+/// on, since publishing binds a host port whether or not anything in the
+/// container listens on it. With none published the `ports` key is a comment
+/// too, because Compose refuses an empty one.
+fn published_ports(contract: &DeploymentContract) -> String {
+    let mut lines = String::new();
+    let mut any_published = false;
+    for p in &contract.extra_ports {
+        let publish = format!(
+            "- \"{port}:{port}{proto}\"",
+            port = p.port,
+            proto = protocol_suffix(&p.protocol),
+        );
+        match &p.when {
+            Some(when)
+                if contract
+                    .default_config
+                    .as_ref()
+                    .and_then(|config| when.holds_in(config))
+                    != Some(true) =>
+            {
+                lines.push_str(&format!(
+                    "      # {publish}  # only when {when}; uncomment to publish\n",
+                    when = on_one_line(&when.to_string()),
+                ));
+            }
+            _ => {
+                any_published = true;
+                lines.push_str(&format!("      {publish}\n"));
+            }
+        }
+    }
+    let key = if any_published {
+        "    ports:\n"
+    } else if lines.is_empty() {
+        ""
+    } else {
+        "    # ports:\n"
+    };
+    format!("{key}{lines}")
 }

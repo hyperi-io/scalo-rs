@@ -40,10 +40,12 @@ Each artefact treats a gated port differently:
 - The scalo-service `Deployment` and `Service` render it only while the condition holds, so only when the listener is on.
 - The Dockerfile and runtime stage leave it out of `EXPOSE` and list it in a comment under it, with its condition.
 - `container-manifest.json` leaves it out of `expose_ports` and lists it under `conditional_ports`, a key present only when a port is gated.
-- The Compose fragment publishes it when the condition holds for `default_config`, and otherwise writes a commented-out line to uncomment.
+- The Compose fragment publishes it when the condition holds for `default_config`, and otherwise writes a commented-out line to uncomment. With no other port published, uncomment the `# ports:` line above it too.
 - `unresolved_values_paths()` reports a gate whose path is absent from `default_config`. Null is off, not missing.
 
-A port without `when` is always on: in every `EXPOSE`, `expose_ports` and published compose port, and in the chart without a condition. A UDP port is written as UDP everywhere -- `514/udp` on `EXPOSE`, in `expose_ports` and on the compose port, since a bare number means TCP -- and the chart writes every protocol upper case (`tcp` renders `TCP`), because Kubernetes takes no other spelling.
+A port without `when` is always on: in every `EXPOSE`, `expose_ports` and published compose port, and in the chart without a condition. A UDP or SCTP port says so everywhere -- `514/udp` or `3868/sctp` on `EXPOSE`, in `expose_ports` and on the compose port, since a bare number means TCP -- and the chart writes every protocol upper case (`tcp` renders `TCP`), because Kubernetes takes no other spelling.
+
+The Compose fragment lists `metrics_port` under `expose`, so other services in the Compose network reach it and the host doesn't. It serves metrics and probes with no authentication. To open it from the host, add `ports: ["127.0.0.1:9090:9090"]` in an override file.
 
 ## What every port must be
 

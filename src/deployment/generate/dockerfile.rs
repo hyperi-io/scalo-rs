@@ -12,7 +12,7 @@ use crate::deployment::ADDON_ARCHES;
 use crate::deployment::DeploymentError;
 use crate::deployment::contract::{DeploymentContract, ImageProfile, OciLabels};
 
-use super::common::{on_one_line, udp_port_suffix};
+use super::common::{on_one_line, protocol_suffix};
 
 // ============================================================================
 // Dockerfile
@@ -364,7 +364,7 @@ fn expose_ports(contract: &DeploymentContract) -> String {
     let mut conditional = Vec::new();
     for p in &contract.extra_ports {
         match &p.when {
-            None => ports.push(format!("{}{}", p.port, udp_port_suffix(&p.protocol))),
+            None => ports.push(format!("{}{}", p.port, protocol_suffix(&p.protocol))),
             Some(when) => conditional.push(format!(
                 "#   {port}/{proto} {name} -- when {when}",
                 port = p.port,

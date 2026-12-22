@@ -770,9 +770,10 @@ impl PortCondition {
     ///
     /// `None` when the path is not under `config.` or names nothing in
     /// `default_config`, so the answer depends on values set at install time.
+    /// The chart steps through maps alone, so a path through a list is `None`.
     #[must_use]
     pub fn holds_in(&self, default_config: &serde_json::Value) -> Option<bool> {
-        let value = value_at(default_config, self.path().strip_prefix("config.")?)?;
+        let value = map_value_at(default_config, self.path().strip_prefix("config.")?)?;
         Some(match self {
             Self::Enabled { .. } => helm_truthy(value),
             Self::Equals { value: wanted, .. } => helm_string(value).as_ref() == Some(wanted),
@@ -833,6 +834,13 @@ pub(crate) fn value_at<'a>(
         serde_json::Value::Array(items) => key.parse::<usize>().ok().and_then(|i| items.get(i)),
         _ => node.get(key),
     })
+}
+
+/// The value at a dotted path under `root` through maps alone, as the chart
+/// reads a port condition's path.
+fn map_value_at<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    path.split('.')
+        .try_fold(root, |node, key| node.as_object()?.get(key))
 }
 
 /// A group of secrets from the same K8s Secret (e.g., "kafka", "clickhouse").
@@ -1038,14 +1046,16 @@ impl DeploymentContract {
     /// True when `path` names a value in `default_config` that the chart can
     /// use the way `read` says it is used.
     fn default_config_supplies(&self, path: &str, read: ValuesRead) -> bool {
-        let found = self
+        let Some((config, path)) = self
             .default_config
             .as_ref()
             .zip(path.strip_prefix("config."))
-            .and_then(|(config, rest)| value_at(config, rest));
+        else {
+            return false;
+        };
         match read {
-            ValuesRead::Rendered => found.is_some_and(|value| !value.is_null()),
-            ValuesRead::Gate => found.is_some(),
+            ValuesRead::Rendered => value_at(config, path).is_some_and(|value| !value.is_null()),
+            ValuesRead::Gate => map_value_at(config, path).is_some(),
         }
     }
 }
@@ -1511,6 +1521,8 @@ mod tests {
         // Absent from the config, so only install-time values can decide.
         assert_eq!(enabled("missing"), None);
         assert_eq!(enabled("source.missing"), None);
+        // The chart reads no list index.
+        assert_eq!(enabled("items.0"), None);
         // Not under `config.`, so `default_config` cannot answer for it.
         assert_eq!(
             PortCondition::Enabled { path: "on".into() }.holds_in(&config),
@@ -1561,7 +1573,8 @@ mod tests {
     }
 
     /// A gate the config cannot answer is reported like any other unresolved
-    /// values path. A gate whose key is null is off, not unresolved.
+    /// values path. A gate whose key is null is off, not unresolved. One through
+    /// a list is unresolved, since the chart reads no list index.
     #[test]
     fn test_unresolved_values_paths_reports_a_gate_the_config_lacks() {
         let mut contract = keda_contract(Some(serde_json::json!({
@@ -1574,12 +1587,14 @@ mod tests {
             PortContract::tcp("again", 6002).when_equals("config.source.transport", "grpc"),
             PortContract::tcp("top", 6003).when_enabled("push.enabled"),
             PortContract::tcp("always", 6004),
+            PortContract::tcp("listed", 6005).when_equals("config.kafka.topics.0", "t"),
         ];
         assert_eq!(
             contract.unresolved_values_paths(),
             vec![
                 "config.source.transport".to_string(),
-                "push.enabled".to_string()
+                "push.enabled".to_string(),
+                "config.kafka.topics.0".to_string(),
             ]
         );
     }

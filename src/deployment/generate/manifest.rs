@@ -9,7 +9,7 @@
 use crate::deployment::DeploymentError;
 use crate::deployment::contract::{DeploymentContract, ImageProfile, PortContract};
 
-use super::common::udp_port_suffix;
+use super::common::protocol_suffix;
 
 // ============================================================================
 // Container Manifest (CI-consumable JSON)
@@ -156,11 +156,11 @@ pub fn generate_container_manifest(
     })
 }
 
-/// A port as `expose_ports` lists it: a bare number for TCP and `<port>/udp`
-/// for UDP, the form the Dockerfile `EXPOSE` line uses, since a consumer reads
-/// a bare number as TCP.
+/// A port as `expose_ports` lists it: a bare number for TCP, and `<port>/udp`
+/// or `<port>/sctp` as the Dockerfile `EXPOSE` line writes it, since a consumer
+/// reads a bare number as TCP.
 fn expose_entry(port: &PortContract) -> serde_json::Value {
-    match udp_port_suffix(&port.protocol) {
+    match protocol_suffix(&port.protocol) {
         "" => port.port.into(),
         suffix => format!("{}{suffix}", port.port).into(),
     }
