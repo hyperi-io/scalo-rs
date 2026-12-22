@@ -16,7 +16,7 @@ const MASK: &str = "***REDACTED***";
 /// A YAML parse or emit failure, located when the parser could say where.
 ///
 /// `Display` is `<origin>: <message>`, and the message carries the line and
-/// column. It quotes no line of the input, so it is safe to log.
+/// column. It quotes no line and no value of the input, so it is safe to log.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 #[error("{origin}: {message}")]
@@ -30,6 +30,32 @@ pub struct YamlError {
     message: String,
 }
 
+/// serde-saphyr's message, less the value or tag it quotes when an enum doesn't
+/// take one.
+fn without_value(error: &serde_saphyr::Error) -> String {
+    use serde_saphyr::Error;
+    let (what, location) = match error.without_snippet() {
+        Error::SerdeUnknownVariant {
+            expected, location, ..
+        } => (
+            format!("unknown variant, expected one of {}", expected.join(", ")),
+            location,
+        ),
+        Error::TaggedEnumMismatch {
+            target, location, ..
+        } => (format!("the tag does not match enum `{target}`"), location),
+        _ => return error.to_string(),
+    };
+    if location.line() == 0 {
+        return what;
+    }
+    format!(
+        "{what} at line {}, column {}",
+        location.line(),
+        location.column()
+    )
+}
+
 impl YamlError {
     /// A parse or deserialise failure from serde-saphyr.
     pub(super) fn parse(origin: &str, error: serde_saphyr::Error) -> Self {
@@ -38,7 +64,7 @@ impl YamlError {
             origin: origin.to_string(),
             line: location.map(|at| at.line()),
             column: location.map(|at| at.column()).filter(|&column| column > 0),
-            message: error.to_string(),
+            message: without_value(&error),
         }
     }
 
