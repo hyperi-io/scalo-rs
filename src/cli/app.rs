@@ -486,6 +486,9 @@ async fn hand_over<A: ServiceApp>(
     runtime
         .metrics
         .set_service_phase(crate::metrics::ServicePhase::Running);
+    // An `async` block that uses one field of the runtime drops the rest when
+    // `run_service` returns it, so the listener is held here.
+    let _serving = runtime.metrics.hold_background();
     app.run_service(config, runtime).await
 }
 
@@ -1629,6 +1632,72 @@ mod tests {
         run_app(app)
             .await
             .expect("the service runs and exits cleanly");
+    }
+
+    /// A service whose future captures the shutdown token and nothing else of
+    /// the runtime.
+    struct TokenOnlyApp {
+        common: CommonArgs,
+    }
+
+    impl ServiceApp for TokenOnlyApp {
+        type Config = ();
+
+        fn name(&self) -> &'static str {
+            "token-only-app"
+        }
+        fn env_prefix(&self) -> &'static str {
+            "TOKEN_ONLY_APP"
+        }
+        fn version_info(&self) -> VersionInfo {
+            VersionInfo::new("token-only-app", "1.2.3")
+        }
+        fn common_args(&self) -> &CommonArgs {
+            &self.common
+        }
+        fn load_config(&self, _path: Option<&str>) -> Result<(), CliError> {
+            Ok(())
+        }
+        #[allow(
+            clippy::manual_async_fn,
+            reason = "an async fn holds the whole runtime, and this future must not"
+        )]
+        fn run_service(
+            &self,
+            _config: (),
+            runtime: ServiceRuntime,
+        ) -> impl Future<Output = Result<(), CliError>> + Send {
+            let addr = self.common.effective_metrics_addr();
+            async move {
+                for path in ["/livez", "/readyz", "/metrics"] {
+                    let (status, _) = crate::cli::test_http::get(&addr, path).await;
+                    assert_eq!(status, 200, "{path}");
+                }
+                runtime.shutdown.cancel();
+                Ok(())
+            }
+        }
+    }
+
+    /// The probes answer until `run_service` ends, whatever its future keeps of
+    /// the runtime, and the port is released after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_probes_answer_a_service_that_keeps_only_the_shutdown_token() {
+        let addr = crate::cli::test_http::free_local_addr();
+        let mut args = common();
+        args.metrics_addr = Some(addr.clone());
+        run_app(TokenOnlyApp { common: args })
+            .await
+            .expect("the service runs and exits cleanly");
+
+        let released = async {
+            while tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), released)
+            .await
+            .expect("the listener closes once the service ends");
     }
 
     /// A service that records the order `run_app` calls it in.

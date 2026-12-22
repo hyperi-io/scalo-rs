@@ -97,9 +97,9 @@ pub mod otel_types;
 
 #[cfg(feature = "metrics")]
 use std::net::SocketAddr;
-use std::sync::Arc;
 #[cfg(all(feature = "metrics", any(feature = "scaling", feature = "memory")))]
 use std::sync::RwLock;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// The `metrics` crate items an app names, so it needs no `metrics` dependency of its own.
@@ -639,14 +639,33 @@ fn install_recorders(
 /// How long [`MetricsManager::stop_server`] waits for open connections.
 pub const SERVER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What stops when its last holder drops it: the listener, the gauge refresh
+/// and OTLP push.
+#[derive(Default)]
+struct Background {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    /// The listener task, awaited on stop so the port is closed when `stop_server` returns.
+    server_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "otel-metrics")]
+    otel_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    /// Stops the process and container gauge refresh when dropped. It runs
+    /// while OTLP push or the server does, whichever started it.
+    gauge_refresh: Option<DropGuard>,
+}
+
+/// Keeps a manager's listener, gauge refresh and OTLP push running after the
+/// manager is dropped.
+#[cfg(feature = "cli-service")]
+pub(crate) struct BackgroundHold(
+    #[allow(dead_code, reason = "held for its drop")] Arc<Mutex<Background>>,
+);
+
 /// Metrics manager handling Prometheus and/or OTel exposition.
 pub struct MetricsManager {
     #[cfg(feature = "metrics")]
     handle: Option<PrometheusHandle>,
     config: MetricsConfig,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    /// The listener task, awaited on stop so the port is closed when `stop_server` returns.
-    server_task: Option<tokio::task::JoinHandle<()>>,
+    background: Arc<Mutex<Background>>,
     process_metrics: Option<ProcessMetrics>,
     container_metrics: Option<ContainerMetrics>,
     readiness_fn: ReadinessSlot,
@@ -655,11 +674,6 @@ pub struct MetricsManager {
     scaling_pressure: ScalingPressureSlot,
     #[cfg(all(feature = "metrics", feature = "memory"))]
     memory_guard: MemoryGuardSlot,
-    #[cfg(feature = "otel-metrics")]
-    otel_provider: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
-    /// Stops the process and container gauge refresh when dropped. It runs
-    /// while OTLP push or the server does, whichever started it.
-    gauge_refresh: Option<DropGuard>,
 }
 
 impl MetricsManager {
@@ -695,8 +709,7 @@ impl MetricsManager {
             handle: None,
             registry,
             config,
-            shutdown_tx: None,
-            server_task: None,
+            background: Arc::default(),
             process_metrics: None,
             container_metrics: None,
             readiness_fn: ReadinessSlot::default(),
@@ -704,9 +717,6 @@ impl MetricsManager {
             scaling_pressure: ScalingPressureSlot::default(),
             #[cfg(all(feature = "metrics", feature = "memory"))]
             memory_guard: MemoryGuardSlot::default(),
-            #[cfg(feature = "otel-metrics")]
-            otel_provider: None,
-            gauge_refresh: None,
         }
     }
 
@@ -770,8 +780,7 @@ impl MetricsManager {
             handle: setup.prom_handle,
             registry,
             config,
-            shutdown_tx: None,
-            server_task: None,
+            background: Arc::default(),
             process_metrics,
             container_metrics,
             readiness_fn: ReadinessSlot::default(),
@@ -779,11 +788,12 @@ impl MetricsManager {
             scaling_pressure: ScalingPressureSlot::default(),
             #[cfg(all(feature = "metrics", feature = "memory"))]
             memory_guard: MemoryGuardSlot::default(),
-            #[cfg(feature = "otel-metrics")]
-            otel_provider: setup.otel_provider,
-            gauge_refresh: None,
         };
         catalogue::describe_library(&manager.registry);
+        #[cfg(feature = "otel-metrics")]
+        {
+            manager.background().otel_provider = setup.otel_provider;
+        }
         if manager.exporting() {
             manager.start_gauge_refresh();
         }
@@ -793,10 +803,23 @@ impl MetricsManager {
     /// Whether this manager's OTLP push is running.
     fn exporting(&self) -> bool {
         #[cfg(feature = "otel-metrics")]
-        let exporting = self.otel_provider.is_some();
+        let exporting = self.background().otel_provider.is_some();
         #[cfg(not(feature = "otel-metrics"))]
         let exporting = false;
         exporting
+    }
+
+    fn background(&self) -> MutexGuard<'_, Background> {
+        self.background
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep the listener, gauge refresh and OTLP push running until the hold
+    /// is dropped, whatever becomes of this manager.
+    #[cfg(feature = "cli-service")]
+    pub(crate) fn hold_background(&self) -> BackgroundHold {
+        BackgroundHold(Arc::clone(&self.background))
     }
 
     /// Refresh the process and container gauges every `update_interval`, the
@@ -804,7 +827,7 @@ impl MetricsManager {
     /// no Tokio runtime to run it on.
     fn start_gauge_refresh(&mut self) {
         let nothing_to_refresh = self.process_metrics.is_none() && self.container_metrics.is_none();
-        if self.gauge_refresh.is_some()
+        if self.background().gauge_refresh.is_some()
             || nothing_to_refresh
             || tokio::runtime::Handle::try_current().is_err()
         {
@@ -823,7 +846,7 @@ impl MetricsManager {
             container_metrics: self.container_metrics.clone(),
         };
         PeriodicWorker::spawn_immediate(gauges, self.config.update_interval, stop.clone());
-        self.gauge_refresh = Some(stop.drop_guard());
+        self.background().gauge_refresh = Some(stop.drop_guard());
     }
 
     /// Create a counter metric.
@@ -1055,7 +1078,7 @@ impl MetricsManager {
     /// Returns an error if the server fails to start.
     #[cfg(feature = "metrics")]
     pub async fn start_server(&mut self, addr: &str) -> Result<(), MetricsError> {
-        if self.shutdown_tx.is_some() {
+        if self.background().shutdown_tx.is_some() {
             return Err(MetricsError::AlreadyRunning);
         }
 
@@ -1068,7 +1091,7 @@ impl MetricsManager {
             .map_err(|e| MetricsError::ServerError(e.to_string()))?;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        self.shutdown_tx = Some(shutdown_tx);
+        self.background().shutdown_tx = Some(shutdown_tx);
 
         let handle = self
             .handle
@@ -1086,7 +1109,7 @@ impl MetricsManager {
 
         let registry = self.registry();
 
-        self.server_task = Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             run_server(
                 listener,
                 handle,
@@ -1097,7 +1120,8 @@ impl MetricsManager {
                 scaling_pressure,
             )
             .await;
-        }));
+        });
+        self.background().server_task = Some(task);
 
         Ok(())
     }
@@ -1125,7 +1149,7 @@ impl MetricsManager {
         addr: &str,
         extra_routes: axum::Router,
     ) -> Result<(), MetricsError> {
-        if self.shutdown_tx.is_some() {
+        if self.background().shutdown_tx.is_some() {
             return Err(MetricsError::AlreadyRunning);
         }
 
@@ -1138,7 +1162,7 @@ impl MetricsManager {
             .map_err(|e| MetricsError::ServerError(e.to_string()))?;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        self.shutdown_tx = Some(shutdown_tx);
+        self.background().shutdown_tx = Some(shutdown_tx);
 
         let handle = self
             .handle
@@ -1153,9 +1177,10 @@ impl MetricsManager {
 
         let app = self.build_router(handle.clone(), extra_routes);
 
-        self.server_task = Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             run_axum_server(listener, app, handle, shutdown_rx).await;
-        }));
+        });
+        self.background().server_task = Some(task);
 
         Ok(())
     }
@@ -1246,9 +1271,13 @@ impl MetricsManager {
     ///
     /// Returns an error if the server is not running.
     pub async fn stop_server(&mut self) -> Result<(), MetricsError> {
-        if let Some(tx) = self.shutdown_tx.take() {
+        let (tx, task) = {
+            let mut background = self.background();
+            (background.shutdown_tx.take(), background.server_task.take())
+        };
+        if let Some(tx) = tx {
             let _ = tx.send(());
-            if let Some(mut task) = self.server_task.take()
+            if let Some(mut task) = task
                 && tokio::time::timeout(SERVER_STOP_WAIT, &mut task)
                     .await
                     .is_err()
@@ -1257,7 +1286,7 @@ impl MetricsManager {
                 let _ = task.await;
             }
             if !self.exporting() {
-                self.gauge_refresh = None;
+                self.background().gauge_refresh = None;
             }
             Ok(())
         } else {
@@ -1271,13 +1300,15 @@ impl MetricsManager {
     /// Call this before application exit to ensure all metrics are exported.
     #[cfg(feature = "otel-metrics")]
     pub fn shutdown_otel(&mut self) {
-        if let Some(provider) = self.otel_provider.take()
+        let provider = self.background().otel_provider.take();
+        if let Some(provider) = provider
             && let Err(e) = provider.shutdown()
         {
             tracing::warn!(error = %e, "OTel provider shutdown error");
         }
-        if self.shutdown_tx.is_none() {
-            self.gauge_refresh = None;
+        let mut background = self.background();
+        if background.shutdown_tx.is_none() {
+            background.gauge_refresh = None;
         }
     }
 
