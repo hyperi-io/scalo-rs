@@ -23,8 +23,8 @@ dead dep.
 
 What do you need?
 
-- A buffer to move / share / slice -> `Bytes`. Still building it -> `Vec`,
-  then `freeze()`.
+- A buffer to move / share / slice -> `Bytes`. Still building it -> `BytesMut`,
+  then `freeze()`, or `Vec`, then `Bytes::from`.
 - Fan an immutable batch across threads -> `Arc<[T]>` / `triomphe::Arc`
   (pass `&Arc`, never `.clone()`).
 - A handoff between stages -> `crossbeam::ArrayQueue`. Block on empty -> a
@@ -53,9 +53,9 @@ The three tables below and the quick-reference table answer most picks. Want the
 | Situation | Pick |
 | --- | --- |
 | Read-heavy, lock-free reads, tail-latency-sensitive | `papaya` (or `scc::HashIndex`) |
-| Write-heavy, concurrent inserts, non-blocking resize | `scc2::HashMap` |
+| Write-heavy, concurrent inserts, non-blocking resize | `scc::HashMap` |
 | Whole table swapped between batches, read-mostly | `ArcSwap<HashMap>` (`ArcSwap<rpds map>` for cheap snapshots) |
-| Wait-free reads with no reclamation guard | `ArcSwap<rpds map>` (the left-right family is unmaintained, F) |
+| Wait-free reads with no reclamation guard | `ArcSwap<rpds map>` (`left-right` keeps two full copies) |
 | Config / cold path, a drop-in `RwLock<HashMap>` | `DashMap` |
 | In-place mutation, snapshot too costly | shard a `parking_lot::RwLock` |
 
@@ -141,7 +141,7 @@ flowchart LR
     holding{"Holding or<br/>building bytes?"}
     bytes_end(["Bytes"])
     arc_slice(["Arc slice,<br/>triomphe"])
-    vec_freeze(["Vec, then<br/>freeze"])
+    vec_freeze(["BytesMut, then<br/>freeze"])
     small_vec(["smallvec,<br/>arrayvec"])
 
     holding -->|slice| bytes_end
@@ -173,7 +173,7 @@ flowchart LR
 | **A** | `crossbeam-channel`/`flume` | move | park-on-empty. Bounded only |
 | **A** | `aligned-vec` (`AVec`/`ABox`) | own | situational (unaligned loads cheap) |
 | **A** | `pulp`/`wide` (`std::simd` nightly) | view | std::simd off-limits on stable |
-| **A** | `bumpalo`/`typed-arena`/`slab` | alloc | bumpalo not Sync, not aligned |
+| **A** | `bumpalo`/`slab` | alloc | bumpalo not Sync, not aligned |
 | **A** | `papaya` | sync | lock-free reads. `pin` guard |
 | **A** | `smallvec`/`arrayvec`/`tinyvec`/`heapless` | own | pick by spill/cap/no_std |
 | **A** | `MaybeUninit` | own | worth it for large hot buffers |
@@ -184,7 +184,7 @@ flowchart LR
 | **B** | `Vec`/`VecDeque` | own | never grow hot. Freeze early |
 | **B** | `Cow` | own | borrow-until-mutate boundary |
 | **B** | `parking_lot` locks | sync | can win at low contention |
-| **B** | `scc2::HashMap`/`HashIndex` | sync | scc2 fork. HashIndex = lock-free read |
+| **B** | `scc::HashMap`/`HashIndex` | sync | HashIndex = lock-free read |
 | **B** | `rpds` | own | cheap snapshots. Prefer over `im` |
 | **C** | `DashMap` | sync | per-shard RwLock. Cold path |
 | **C** | `RwLock` (std) | sync | prefer ArcSwap / parking_lot |
@@ -288,10 +288,11 @@ flowchart LR
     everyone's fighting over the refcount. `ArcSwap::cache` for the hottest
     readers. Beats `RwLock<Arc<T>>` every time.
 
-- `crossbeam::queue::ArrayQueue` -- `[move]` -- bounded MPMC lock-free ring.
+- `crossbeam::queue::ArrayQueue` -- `[move]` -- bounded MPMC ring with no lock.
   Push `Bytes`/`Arc<Batch>`, no per-op alloc.
-  - *When to use:* the lock-free handoff between pipeline stages -- the SYNC
-    one. In an async pipeline the handoff is a bounded `tokio::mpsc` instead
+  - *When to use:* the handoff between pipeline stages -- the SYNC
+    one. Not lock-free by the book: a thread stalled mid-push can hold up the
+    pop behind it. In an async pipeline the handoff is a bounded `tokio::mpsc` instead
     (parks the task, not the thread). Same job.
   - *Situational:* `force_push` drops the oldest when full -- shed-oldest
     backpressure for free, which is the inbound-gate doctrine to a tee. Want
@@ -299,7 +300,7 @@ flowchart LR
     with extra steps -- don't.
 
 - Buffer / object pool (reuse) -- `[alloc]` -- recycle batch buffers. Back the
-  free-list with a lock-free queue (`ArrayQueue`).
+  free-list with an `ArrayQueue`.
   - *When to use:* high-churn paths where the buffers are much of a muchness --
     get, clear, return, repeat.
   - *Situational:* kills alloc/free churn and RSS spikes. But if your sizes are
@@ -339,11 +340,10 @@ flowchart LR
 
 ## A -- strong, situational
 
-- `Box<[T]>` -- `[own]` -- fixed-size batch, no capacity word, falls straight
-  into `Arc<[T]>`. (Plain `Box<T>` is just plumbing.)
+- `Box<[T]>` -- `[own]` -- fixed-size batch, no capacity word. (Plain `Box<T>` is just plumbing.)
   - *When to use:* a finished batch of known size with a single owner.
-  - *Situational:* lighter than `Vec` and converts to `Arc<[T]>` free. Still need
-    to grow? Stay on `Vec` until you freeze.
+  - *Situational:* lighter than `Vec`. Going to `Arc<[T]>` costs an allocation and
+    a copy, so build the `Arc` first if you'll fan it out. Still need to grow? Stay on `Vec` until you freeze.
 
 - `crossbeam-channel` / `flume` -- `[move]` -- MPMC channels for decoupling
   stages. Consumers block on empty.
@@ -373,12 +373,10 @@ flowchart LR
     variable-width chunks, and generic over `f32`/`f64` is a pain. `fearless_simd`
     is the up-and-comer.
 
-- `bumpalo` / `typed-arena` / `slab` -- `[alloc]` -- allocate-many/free-all
-  per batch (`bumpalo`), single-type arena (`typed-arena`), stable-index slot
-  storage (`slab`).
+- `bumpalo` / `slab` -- `[alloc]` -- allocate-many/free-all per batch
+  (`bumpalo`), stable-index slot storage (`slab`).
   - *When to use:* `bumpalo` for a heap of short-lived allocations with the same
     lifetime you bin in one `reset()`. `slab` for stable integer handles.
-    `typed-arena` for one type with interior references.
   - *Situational:* `bumpalo` isn't `Sync` (no concurrent alloc) and isn't
     SIMD-aligned. Big win on alloc-heavy passes.
 
@@ -429,7 +427,7 @@ flowchart LR
     and your tails pay for it.
     [Hazard pointers](https://en.wikipedia.org/wiki/Hazard_pointer) bound the
     memory but cost more per access. Honestly: don't roll your own. Use
-    `papaya`/`scc2`.
+    `papaya`/`scc`.
 
 - `memmap2::Mmap` + `Bytes::from_owner` -- `[view]` -- zero-copy ingest of
   large on-disk/shared inputs straight into a `Bytes` view.
@@ -453,7 +451,7 @@ flowchart LR
 - `Vec<T>` / `VecDeque<T>` -- `[own]` -- the contiguous workhorse / ring, but
   growth reallocs+copies (kills zero-copy) and is default-aligned.
   - *When to use:* the buffer you build in -- `with_capacity` once, fill, then
-    `freeze()` into `Bytes` or hand off as `Arc<[T]>`.
+    `Bytes::from(vec)` (no copy) or hand off as `Arc<[T]>` (one copy).
   - *Situational:* the second it grows in a hot loop you've eaten a realloc, a
     memcpy, and invalidated every slice into it. `VecDeque` for a plain
     single-threaded ring. Cross-thread it's `ArrayQueue`.
@@ -475,11 +473,11 @@ flowchart LR
     (`clippy::await_holding_lock`). A better `Mutex`/`RwLock` than std, full
     stop.
 
-- `scc2::HashMap` / `scc2::HashIndex` -- `[sync]` -- lock-free non-blocking
+- `scc::HashMap` / `scc::HashIndex` -- `[sync]` -- lock-free non-blocking
   resize, bucket-granular locks. Best of the lock-based maps for write-heavy.
   - *When to use:* write-heavy maps that need non-blocking resize (`HashMap`).
     Lock-free reads (`HashIndex`).
-  - *Situational:* use the `scc2` fork -- upstream `scc` is parked. `HashMap`
+  - *Situational:* not `scc2`, a fork released once and never updated. `HashMap`
     reads sit behind a per-bucket RW lock, so reads that must be lock-free use
     `HashIndex`. No container-level lock, so contention drops as it grows.
 
@@ -503,7 +501,7 @@ flowchart LR
   - *Situational:* a hot key turns one shard into a queue, and it'll deadlock if
     you call it while holding any reference into the map. Off the hot path
     UNLESS it's read-only after warmup (then shard reads never contend). Hot
-    reads WITH writers -> `papaya`. Write-heavy -> `scc2`.
+    reads WITH writers -> `papaya`. Write-heavy -> `scc`.
 
 - `RwLock` (std) -- `[sync]` -- readers bounce a shared reader-count atomic,
   plus writer starvation, plus poisoning.
@@ -557,9 +555,10 @@ good the design is -- if it's not maintained, it's F.
 
 - `im` -- not being maintained. Use `rpds`.
 - `memmap` -- not being maintained. Use `memmap2`.
-- `scc` (original) -- not being maintained (archived). Use the `scc2` fork.
-- left-right / `evmap` / `flashmap` -- only passively maintained. For
-  wait-free reads on a read-mostly table use `ArcSwap` + `rpds` instead.
+- `scc2` -- a fork released once and never updated. Use `scc`.
+- `typed-arena` -- not being maintained. Use `bumpalo`.
+- `evmap` / `flashmap` -- only passively maintained. For wait-free reads on a
+  read-mostly table use `ArcSwap` + `rpds` instead.
 
 ---
 
@@ -620,14 +619,14 @@ structure here?".
    `Arc::clone` in a tight loop instead of `&Arc`. A `Vec` that grows in the
    loop. `Rc`/`RefCell` anywhere shared. No global allocator set on a binary.
    `regex`/`glob` on the hot path (cross-ref the Rust standards). Unbounded
-   channels. A lock held across `.await`. `im`/`scc`/`memmap` where the live
-   successor (`rpds`/`scc2`/`memmap2`) is the call.
+   channels. A lock held across `.await`. `im`/`scc2`/`memmap` where the live
+   crate (`rpds`/`scc`/`memmap2`) is the call.
 3. Name the tier-appropriate swap with the `When to use:` reason -- not
    "lock-free is always better". Respect principle 2: at low contention an
    uncontended `parking_lot` lock can be the right answer. Don't cargo-cult.
 4. Re-verify crate health before recommending -- versions and maintenance
    rot, and this doc pins none on purpose. Web-search current state (the `/deps`
-   rules). If a recommended crate has gone the way of `scc`/`im`, point at the
+   rules). If a recommended crate has gone the way of `memmap`/`im`, point at the
    live fork/successor.
 5. Don't churn for churn's sake. A B-tier structure that's correct and off
    the hot path stays. Recommend a change only when it buys real CPU, memory, or
