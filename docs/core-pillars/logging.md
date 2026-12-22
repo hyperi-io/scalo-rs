@@ -48,8 +48,8 @@ setup(LoggerOptions {
 
 Each variable works as follows.
 
-- `LOG_LEVEL` takes `trace`, `debug`, `info`, `warn` or `warning`, `error`, `critical` or `fatal`, any case. A `CommonArgs` service rejects an unknown name at start, and `setup_default()` skips it with a warning and takes the level from `RUST_LOG`, then `logger.level`, then `info`.
-- `RUST_LOG` directives suit per-module filters (`hyper=warn,my_app=debug`). It is read as the level when `LOG_LEVEL` is unset or unknown and it names a bare level.
+- `LOG_LEVEL` takes `trace`, `debug`, `info`, `warn` or `warning`, `error`, `critical` or `fatal`, any case. An unknown name stops a `CommonArgs` service at start, and `setup_default()` returns `LoggerError::InvalidLevel` for one in `LOG_LEVEL` or `logger.level`. Unset, the level comes from `RUST_LOG`, then `logger.level`, then `info`.
+- `RUST_LOG` directives suit per-module filters (`hyper=warn,my_app=debug`). It is read as the level when `LOG_LEVEL` is unset and it names a bare level.
 - `LOG_FORMAT` unset, blank, `auto` or unrecognised defers to `logger.format`, then to the derived default.
 - `LOG_COLOR` set to `true`, `1` or `yes` (any case) is on, and any other value is off.
 - `NO_COLOR` applies when `LOG_COLOR` is unset.

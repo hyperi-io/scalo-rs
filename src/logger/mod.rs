@@ -990,8 +990,7 @@ pub(crate) fn parse_level(name: &str) -> Option<Level> {
 ///
 /// Respects environment variables:
 /// - `LOG_LEVEL` or `RUST_LOG`: Log level. Unset defers to `logger.level` in
-///   config, then INFO. An unknown `LOG_LEVEL` or `logger.level` is skipped,
-///   with a WARN line naming it once the logger is up
+///   config, then INFO. An unknown `LOG_LEVEL` or `logger.level` is an error
 /// - `LOG_FORMAT`: Output format (json, text, auto). Unset, blank, `auto` or
 ///   unrecognised defers to `logger.format` in config, then to
 ///   [`LogFormat::Auto`]
@@ -1005,21 +1004,17 @@ pub(crate) fn parse_level(name: &str) -> Option<Level> {
 ///
 /// # Errors
 ///
-/// Returns an error if the logger is already initialised.
+/// Returns an error if the logger is already initialised, and
+/// [`LoggerError::InvalidLevel`] for an unknown `LOG_LEVEL` or `logger.level`.
 pub fn setup_default() -> Result<(), LoggerError> {
     let settings = LoggerSettings::from_cascade()?;
     let log_level = std::env::var("LOG_LEVEL").ok();
     let rust_log = std::env::var("RUST_LOG").ok();
-    let level = log_level
-        .as_deref()
-        .and_then(parse_level)
-        .or_else(|| rust_log.as_deref().and_then(parse_level))
-        .or_else(|| settings.level.as_deref().and_then(parse_level));
-    let unknown: Option<String> = [log_level.as_deref(), settings.level.as_deref()]
-        .into_iter()
-        .flatten()
-        .find(|name| parse_level(name).is_none())
-        .map(str::to_owned);
+    let level = default_level(
+        log_level.as_deref(),
+        rust_log.as_deref(),
+        settings.level.as_deref(),
+    )?;
 
     let format = first_concrete_format([std::env::var("LOG_FORMAT").ok(), settings.format]);
 
@@ -1040,7 +1035,7 @@ pub fn setup_default() -> Result<(), LoggerError> {
     let service_version = std::env::var("SERVICE_VERSION").ok();
 
     setup(LoggerOptions {
-        level: level.unwrap_or(Level::INFO),
+        level,
         format,
         throttle: ThrottleConfig {
             enabled: throttle_enabled,
@@ -1051,11 +1046,28 @@ pub fn setup_default() -> Result<(), LoggerError> {
         service_name,
         service_version,
         ..Default::default()
-    })?;
-    if let Some(name) = unknown {
-        tracing::warn!(level = %name, "unknown log level skipped");
-    }
-    Ok(())
+    })
+}
+
+/// The level `setup_default` starts at: `LOG_LEVEL`, then a bare level in
+/// `RUST_LOG`, then `logger.level`, then INFO. A blank value reads as unset.
+///
+/// `RUST_LOG` may hold filter directives, so one that is no level is passed over.
+fn default_level(
+    log_level: Option<&str>,
+    rust_log: Option<&str>,
+    configured: Option<&str>,
+) -> Result<Level, LoggerError> {
+    let known = |name: Option<&str>| {
+        name.filter(|name| !name.trim().is_empty())
+            .map(|name| parse_level(name).ok_or_else(|| LoggerError::InvalidLevel(name.into())))
+            .transpose()
+    };
+    let (log_level, configured) = (known(log_level)?, known(configured)?);
+    Ok(log_level
+        .or_else(|| rust_log.and_then(parse_level))
+        .or(configured)
+        .unwrap_or(Level::INFO))
 }
 
 /// Build an optional throttle filter from configuration.
@@ -1832,5 +1844,34 @@ mod tests {
         let printed = printed.text();
         assert!(!printed.contains("log record at info"), "{printed}");
         assert!(printed.contains("log record at debug"), "{printed}");
+    }
+
+    #[test]
+    fn the_default_level_takes_the_first_source_and_refuses_an_unknown_name() {
+        for (log_level, rust_log, configured, want) in [
+            (None, None, None, Some(Level::INFO)),
+            (
+                Some("debug"),
+                Some("error"),
+                Some("warn"),
+                Some(Level::DEBUG),
+            ),
+            (None, Some("error"), Some("warn"), Some(Level::ERROR)),
+            (None, Some("hyper=warn"), Some("warn"), Some(Level::WARN)),
+            (Some(" "), None, Some(""), Some(Level::INFO)),
+            (Some("inof"), Some("error"), Some("warn"), None),
+            (None, None, Some("inof"), None),
+            (Some("debug"), None, Some("inof"), None),
+        ] {
+            let got = default_level(log_level, rust_log, configured);
+            let case = format!("{log_level:?} {rust_log:?} {configured:?}");
+            match want {
+                Some(want) => assert_eq!(got.expect(&case), want, "{case}"),
+                None => assert!(
+                    matches!(&got, Err(LoggerError::InvalidLevel(name)) if name == "inof"),
+                    "{case}: {got:?}"
+                ),
+            }
+        }
     }
 }
