@@ -139,7 +139,19 @@ impl OtelMetricsConfig {
     /// export on. Callers install the Prometheus recorder alone.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.enabled && self.has_destination() && runtime_available()
+        self.enabled
+            && self.has_destination()
+            && runtime_available()
+            && self.own_listener().is_none()
+    }
+
+    /// The endpoint, when it's one the app itself listens on.
+    fn own_listener(&self) -> Option<String> {
+        if self.via_transport {
+            return None;
+        }
+        let endpoint = super::otel::push_endpoint(self);
+        crate::otel_endpoint::is_own_listener(&endpoint).then_some(endpoint)
     }
 
     /// Whether there is somewhere to push: the transport, or a non-blank endpoint.
@@ -152,8 +164,25 @@ impl OtelMetricsConfig {
     }
 }
 
+/// Log why export is off, at WARN when it would have gone back to the app.
+pub(crate) fn log_inactive(config: &OtelMetricsConfig) {
+    let own = (config.enabled && config.has_destination()).then(|| config.own_listener());
+    if let Some(endpoint) = own.flatten() {
+        tracing::warn!(
+            %endpoint,
+            "OTLP metric push disabled: this app receives OTLP at that endpoint, \
+             so it would take in its own metrics. Set metrics.otel.endpoint to a collector"
+        );
+    } else {
+        tracing::info!(
+            reason = inactive_reason(config),
+            "OTLP metric push disabled"
+        );
+    }
+}
+
 /// Why export is off, for the log line that says so.
-pub(crate) fn inactive_reason(config: &OtelMetricsConfig) -> &'static str {
+fn inactive_reason(config: &OtelMetricsConfig) -> &'static str {
     if !config.enabled {
         "metrics.otel.enabled = false"
     } else if config.via_transport && !config.has_destination() {

@@ -111,6 +111,16 @@ pub trait ServiceApp: Sized {
     /// config. The default does nothing.
     fn on_config_loaded(&self, _config: &Self::Config) {}
 
+    /// The addresses this app will receive OTLP on, given its config.
+    ///
+    /// scalo exports its metrics and traces to `http://localhost` by default.
+    /// An app that listens there would take in its own telemetry for ever. So
+    /// an exporter whose endpoint is one of these stays off and logs a warning.
+    /// An endpoint on another host with the same port still exports.
+    fn otlp_listeners(&self, _config: &Self::Config) -> Vec<std::net::SocketAddr> {
+        Vec::new()
+    }
+
     /// The Group Policy or MDM store an administrator manages this service
     /// through. [`run_app`] merges it into the cascade after the config files
     /// and before env vars, and `load_config` reads it into `Self::Config` with
@@ -450,6 +460,10 @@ pub(super) async fn start_service<A: ServiceApp>(
 
     // Config loads first because the logger's OTLP span exporter reads the cascade.
     let loaded = app.load_config(config_path);
+    #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+    if let Ok(config) = &loaded {
+        crate::otel_endpoint::set_own_listeners(app.otlp_listeners(config));
+    }
     #[cfg(feature = "logger")]
     init_logger_for_service(args, app.name(), &version_info.version)?;
     let config = loaded?;
@@ -1018,6 +1032,11 @@ mod tests {
         fn command(&self) -> Option<&StandardCommand> {
             Some(&self.command)
         }
+        /// Every address, on the port scalo's gRPC exporters take by default.
+        fn otlp_listeners(&self, _config: &()) -> Vec<std::net::SocketAddr> {
+            vec![([0, 0, 0, 0], 4317).into()]
+        }
+
         fn load_config(&self, path: Option<&str>) -> Result<(), CliError> {
             self.seen.lock().expect("lock").push((
                 path.map(String::from),
@@ -1032,6 +1051,42 @@ mod tests {
         ) -> impl std::future::Future<Output = Result<(), CliError>> + Send {
             std::future::ready(Ok(()))
         }
+    }
+
+    /// Neither exporter starts when its endpoint is a listener the app names,
+    /// and both do for the same port on another host.
+    #[cfg(all(feature = "otel-metrics", feature = "otel-tracing"))]
+    #[tokio::test]
+    async fn an_app_does_not_export_to_its_own_otlp_listener() {
+        use crate::metrics::otel_types::OtelMetricsConfig;
+        use crate::otel_tracing::OtelTracingConfig;
+
+        if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() != Ok("process-per-test") {
+            eprintln!("skipped: starts the process-global logger and metrics recorder");
+            return;
+        }
+        assert!(OtelMetricsConfig::default().is_active());
+        assert!(OtelTracingConfig::default().is_active());
+
+        let app = CascadeApp {
+            common: common(),
+            command: StandardCommand::Run,
+            seen: Arc::default(),
+        };
+        start_service(&app, None).await.expect("the service starts");
+        assert!(!OtelMetricsConfig::default().is_active());
+        assert!(!OtelTracingConfig::default().is_active());
+
+        let endpoint = "http://192.0.2.1:4317".to_string();
+        let metrics = OtelMetricsConfig {
+            endpoint: endpoint.clone(),
+            ..OtelMetricsConfig::default()
+        };
+        let traces = OtelTracingConfig {
+            endpoint,
+            ..OtelTracingConfig::default()
+        };
+        assert!(metrics.is_active() && traces.is_active());
     }
 
     /// `run_app` sets the cascade up from `--config` before `load_config`,

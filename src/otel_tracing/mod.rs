@@ -175,6 +175,7 @@ impl OtelTracingConfig {
         self.enabled
             && !resolve(self).endpoint.is_empty()
             && tokio::runtime::Handle::try_current().is_ok()
+            && !crate::otel_endpoint::is_own_listener(&resolve(self).endpoint)
     }
 }
 
@@ -465,10 +466,22 @@ where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     if !config.is_active() {
-        let _ = INIT_STATUS.set((
-            tracing::Level::DEBUG,
-            "OTLP span export disabled (otel_tracing.enabled=false or blank endpoint)".to_string(),
-        ));
+        let endpoint = resolve(config).endpoint;
+        let status = if config.enabled && crate::otel_endpoint::is_own_listener(&endpoint) {
+            let why = "this app receives OTLP there, so it would take in its own spans. \
+                       Set otel_tracing.endpoint to a collector";
+            (
+                tracing::Level::WARN,
+                format!("OTLP span export disabled -> {endpoint}: {why}"),
+            )
+        } else {
+            (
+                tracing::Level::DEBUG,
+                "OTLP span export disabled (otel_tracing.enabled=false or blank endpoint)"
+                    .to_string(),
+            )
+        };
+        let _ = INIT_STATUS.set(status);
         return None;
     }
 

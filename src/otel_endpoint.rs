@@ -11,6 +11,8 @@
 //! export URL one way.
 
 use std::borrow::Cow;
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 /// Default OTLP endpoint, the one every config struct starts from. It names no
 /// port, so the protocol's port applies.
@@ -78,6 +80,86 @@ pub(crate) fn env_protocol_is_http(signal: &str) -> Option<bool> {
         "http/protobuf" | "http/json" | "http" => Some(true),
         _ => None,
     }
+}
+
+/// Where the app itself receives OTLP, set before its first exporter is built.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+static OWN_LISTENERS: std::sync::OnceLock<Vec<SocketAddr>> = std::sync::OnceLock::new();
+
+/// Record the app's own OTLP listeners. The first call holds.
+#[cfg(all(
+    feature = "cli",
+    any(feature = "otel-metrics", feature = "otel-tracing")
+))]
+pub(crate) fn set_own_listeners(listeners: Vec<SocketAddr>) {
+    let _ = OWN_LISTENERS.set(listeners);
+}
+
+/// Whether `endpoint`, as [`endpoint_for_protocol`] resolves it, is one of the
+/// app's own OTLP listeners, which would send it its own telemetry for ever.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+pub(crate) fn is_own_listener(endpoint: &str) -> bool {
+    OWN_LISTENERS
+        .get()
+        .is_some_and(|listeners| reaches(endpoint, listeners))
+}
+
+/// Resolves the host only when a listener has the endpoint's port.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+fn reaches(endpoint: &str, listeners: &[SocketAddr]) -> bool {
+    let Some((host, port)) = host_and_port(endpoint) else {
+        return false;
+    };
+    let listeners: Vec<IpAddr> = listeners
+        .iter()
+        .filter(|listener| listener.port() == port)
+        .map(SocketAddr::ip)
+        .collect();
+    if listeners.is_empty() {
+        return false;
+    }
+    let Ok(targets) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    targets.map(|target| target.ip()).any(|target| {
+        listeners.iter().any(|listener| {
+            *listener == target
+                || target.is_unspecified()
+                || (listener.is_unspecified() && is_this_host(target))
+        })
+    })
+}
+
+/// Only an address this host has can be bound.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+fn is_this_host(ip: IpAddr) -> bool {
+    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    // An IPv6 host is bracketed, and its own colons are inside.
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            (host, after.strip_prefix(':'))
+        }
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    Some((host, port.map_or(Some(default), |port| port.parse().ok())?))
 }
 
 /// Append an OTLP signal path to a base endpoint, for the HTTP protocol.
@@ -223,5 +305,36 @@ mod tests {
             append_signal_path("http://collector:4318/v1/traces", "v1/metrics"),
             "http://collector:4318/v1/traces/v1/metrics"
         );
+    }
+
+    /// Loopback, and an address of this host, reach a listener on every
+    /// address. Another host, port or bound address doesn't.
+    #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+    #[test]
+    fn an_endpoint_reaches_only_a_listener_here() {
+        let every = "0.0.0.0:4317";
+        let cases = [
+            ("http://localhost:4317", every, true),
+            ("http://127.0.0.1:4317", every, true),
+            ("http://[::1]:4317/v1/metrics", "[::]:4317", true),
+            ("http://user@0.0.0.0:4317", "127.0.0.1:4317", true),
+            ("http://127.0.0.1:4317", "127.0.0.1:4317", true),
+            ("http://127.0.0.1:4317", "10.1.2.3:4317", false),
+            ("http://localhost:4318", every, false),
+            ("https://localhost", every, false),
+            ("https://localhost", "0.0.0.0:443", true),
+            // TEST-NET-1, which no host has.
+            ("http://192.0.2.1:4317", every, false),
+            ("http://no-such-host.invalid:4317", every, false),
+            ("not a url", every, false),
+        ];
+        for (endpoint, listener, want) in cases {
+            let listener: SocketAddr = listener.parse().unwrap();
+            assert_eq!(
+                reaches(endpoint, &[listener]),
+                want,
+                "{endpoint} to {listener}"
+            );
+        }
     }
 }
