@@ -39,11 +39,12 @@ use rdkafka::admin::{
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::metadata::MetadataTopic;
+use rdkafka::error::KafkaError;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList, TopicPartitionListElem};
 use rdkafka::types::RDKafkaErrorCode;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Information about a topic.
 #[derive(Debug, Clone)]
@@ -76,6 +77,9 @@ fn create_topic_requests<'a>(
         })
         .collect()
 }
+
+/// Whether asking for a topic that doesn't exist creates it.
+const AUTO_CREATE: &str = "allow.auto.create.topics";
 
 /// Build the admin client's config: connection and security, then the profile
 /// defaults and `librdkafka_overrides`, whose keys replace the other librdkafka
@@ -111,6 +115,10 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<Clien
     // Nothing polls the admin's handles for statistics, so each event would
     // sit on the client's queue for the life of the process.
     client_config.set("statistics.interval.ms", "0");
+    // librdkafka lets every client but a consumer create a topic by asking for it.
+    if client_config.get(AUTO_CREATE).is_none() {
+        client_config.set(AUTO_CREATE, "false");
+    }
     super::finish_tls(&mut client_config, config)?;
     Ok(client_config)
 }
@@ -157,26 +165,12 @@ pub(super) fn topic_names(
         .collect())
 }
 
-/// Role naming the admin's offset-query consumer in its derived group id.
-const OFFSET_QUERY_GROUP_ROLE: &str = "admin";
-
-/// Build the config for the admin's offset-query consumer.
-///
-/// librdkafka will not build a consumer without a `group.id` and queries that
-/// group's coordinator as soon as it connects, so the id is derived from
-/// `config` (see [`KafkaConfig::internal_group_id`]) rather than a literal the
-/// broker's group ACLs would refuse. The consumer never joins or commits.
-fn offset_query_consumer_config(
-    client_config: &ClientConfig,
-    config: &KafkaConfig,
-) -> ClientConfig {
-    let mut consumer_config = client_config.clone();
-    consumer_config.set(
-        "group.id",
-        config.internal_group_id(OFFSET_QUERY_GROUP_ROLE),
-    );
-    consumer_config.set("statistics.interval.ms", "0");
-    consumer_config
+/// The config of a consumer bound to `group_id`, for that group's offsets.
+fn group_consumer_config(client_config: &ClientConfig, group_id: &str) -> ClientConfig {
+    let mut group_config = client_config.clone();
+    group_config.set("group.id", group_id);
+    group_config.set("enable.auto.commit", "false");
+    group_config
 }
 
 /// Kafka administrative client.
@@ -184,8 +178,12 @@ fn offset_query_consumer_config(
 /// Provides operations for managing consumer group offsets, topic configuration,
 /// and partition scaling. Designed to match the Python `KafkaAdmin` API.
 pub struct KafkaAdmin {
+    inner: Arc<Inner>,
+}
+
+/// The admin client, and the config a group consumer is built from.
+struct Inner {
     admin: AdminClient<DefaultClientContext>,
-    consumer: BaseConsumer,
     config: ClientConfig,
 }
 
@@ -206,15 +204,24 @@ impl KafkaAdmin {
 
         let admin = build_admin_client(&client_config)?;
 
-        let consumer: BaseConsumer = offset_query_consumer_config(&client_config, config)
-            .create()
-            .map_err(|e| super::client_build_error("consumer", &e))?;
-
         Ok(Self {
-            admin,
-            consumer,
-            config: client_config,
+            inner: Arc::new(Inner {
+                admin,
+                config: client_config,
+            }),
         })
+    }
+
+    /// Run `work` on the blocking pool, because librdkafka's offset calls wait
+    /// for the broker on the thread they're made on.
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Inner) -> TransportResult<T> + Send + 'static,
+    ) -> TransportResult<T> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || work(&inner))
+            .await
+            .map_err(|e| TransportError::Admin(format!("The admin call did not finish: {e}")))?
     }
 
     // --- Consumer Group Offset Management ---
@@ -238,13 +245,8 @@ impl KafkaAdmin {
         topic: &str,
         partitions: Option<&[i32]>,
     ) -> TransportResult<()> {
-        // librdkafka commits an absolute offset and refuses `Offset::Beginning`.
-        let tpl: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
-        for mut elem in tpl.elements() {
-            let (low, _) = self.watermarks(topic, elem.partition())?;
-            set_offset(&mut elem, low)?;
-        }
-        self.commit_offsets_for_group(group_id, &tpl).await
+        self.reset(group_id, topic, partitions, ResetTo::Earliest)
+            .await
     }
 
     /// Reset consumer group offsets to latest (skip to end).
@@ -264,12 +266,8 @@ impl KafkaAdmin {
         topic: &str,
         partitions: Option<&[i32]>,
     ) -> TransportResult<()> {
-        let tpl: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
-        for mut elem in tpl.elements() {
-            let (_, high) = self.watermarks(topic, elem.partition())?;
-            set_offset(&mut elem, high)?;
-        }
-        self.commit_offsets_for_group(group_id, &tpl).await
+        self.reset(group_id, topic, partitions, ResetTo::Latest)
+            .await
     }
 
     /// Reset consumer group offsets to a specific timestamp.
@@ -295,37 +293,13 @@ impl KafkaAdmin {
         timestamp_ms: i64,
         partitions: Option<&[i32]>,
     ) -> TransportResult<()> {
-        let tpl: TopicPartitionList = self.get_partition_list(topic, partitions).await?;
-        for mut elem in tpl.elements() {
-            set_offset(&mut elem, timestamp_ms)?;
-        }
-
-        let offsets = self
-            .consumer
-            .offsets_for_times(tpl, Duration::from_secs(30))
-            .map_err(|e| TransportError::Admin(format!("Failed to get offsets for times: {e}")))?;
-        let mut any_found = false;
-        for mut elem in offsets.elements() {
-            elem.error().map_err(|e| {
-                TransportError::Admin(format!(
-                    "Failed to get the offset for partition {}: {e}",
-                    elem.partition()
-                ))
-            })?;
-            if let Offset::Offset(_) = elem.offset() {
-                any_found = true;
-            } else {
-                let (_, high) = self.watermarks(topic, elem.partition())?;
-                set_offset(&mut elem, high)?;
-            }
-        }
-        if !any_found {
-            return Err(TransportError::Admin(format!(
-                "no message in {topic} at or after {timestamp_ms}"
-            )));
-        }
-
-        self.commit_offsets_for_group(group_id, &offsets).await
+        self.reset(
+            group_id,
+            topic,
+            partitions,
+            ResetTo::Timestamp(timestamp_ms),
+        )
+        .await
     }
 
     /// Get consumer lag per partition.
@@ -344,49 +318,9 @@ impl KafkaAdmin {
         group_id: &str,
         topic: &str,
     ) -> TransportResult<HashMap<i32, i64>> {
-        // Bind a consumer to the queried group so committed offsets resolve.
-        let mut group_config = self.config.clone();
-        group_config.set("group.id", group_id);
-        let group_consumer: BaseConsumer = group_config
-            .create()
-            .map_err(|e| super::client_build_error("consumer", &e))?;
-
-        let metadata = self
-            .consumer
-            .fetch_metadata(Some(topic), Duration::from_secs(10))
-            .map_err(|e| TransportError::Admin(format!("Failed to fetch metadata: {e}")))?;
-
-        let topic_meta: &MetadataTopic = metadata
-            .topics()
-            .iter()
-            .find(|t| t.name() == topic)
-            .ok_or_else(|| TransportError::Admin(format!("Topic {topic} not found")))?;
-
-        let mut tpl = TopicPartitionList::new();
-        for partition in topic_meta.partitions() {
-            tpl.add_partition(topic, partition.id());
-        }
-
-        let committed = group_consumer
-            .committed_offsets(tpl, Duration::from_secs(10))
-            .map_err(|e| TransportError::Admin(format!("Failed to get committed offsets: {e}")))?;
-
-        // lag = high watermark - committed offset, per partition.
-        let mut lag_map = HashMap::new();
-        for elem in committed.elements() {
-            let (_, high) = self.watermarks(topic, elem.partition())?;
-
-            let committed_offset = if let Offset::Offset(o) = elem.offset() {
-                o
-            } else {
-                0
-            };
-
-            let lag = high - committed_offset;
-            lag_map.insert(elem.partition(), lag.max(0));
-        }
-
-        Ok(lag_map)
+        let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
+        self.blocking(move |inner| inner.consumer_lag(&group_id, &topic))
+            .await
     }
 
     // --- Topic Management ---
@@ -411,6 +345,7 @@ impl KafkaAdmin {
         let opts = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
 
         let results = self
+            .inner
             .admin
             .create_topics(&new_topics, &opts)
             .await
@@ -439,6 +374,7 @@ impl KafkaAdmin {
         let opts = AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)));
 
         let results = self
+            .inner
             .admin
             .delete_topics(topics, &opts)
             .await
@@ -468,6 +404,7 @@ impl KafkaAdmin {
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
 
         let results = self
+            .inner
             .admin
             .create_partitions(&[new_partitions], &opts)
             .await
@@ -501,6 +438,7 @@ impl KafkaAdmin {
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
 
         let results = self
+            .inner
             .admin
             .alter_configs(&[alter_config], &opts)
             .await
@@ -531,6 +469,7 @@ impl KafkaAdmin {
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
 
         let results = self
+            .inner
             .admin
             .describe_configs(&[resource], &opts)
             .await
@@ -567,34 +506,24 @@ impl KafkaAdmin {
     ///
     /// Returns error if metadata fetch fails.
     pub fn list_topics(&self) -> TransportResult<Vec<String>> {
-        topic_names(&self.admin)
+        topic_names(&self.inner.admin)
     }
 
     /// Get topic metadata including partition count and replication factor.
     ///
     /// # Errors
     ///
-    /// Returns error if metadata fetch fails.
+    /// Returns error if metadata fetch fails or the topic doesn't exist.
     pub fn describe_topic(&self, topic: &str) -> TransportResult<TopicInfo> {
-        let metadata = self
-            .consumer
-            .fetch_metadata(Some(topic), Duration::from_secs(10))
-            .map_err(|e| TransportError::Admin(format!("Failed to fetch metadata: {e}")))?;
-
-        let topic_meta: &MetadataTopic = metadata
-            .topics()
-            .iter()
-            .find(|t| t.name() == topic)
-            .ok_or_else(|| TransportError::Admin(format!("Topic {topic} not found")))?;
+        let partitions = self.inner.partitions(topic)?;
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let replication_factor = topic_meta
-            .partitions()
+        let replication_factor = partitions
             .first()
-            .map_or_default(|p| p.replicas().len() as i32);
+            .map_or_default(|&(_, replicas)| replicas as i32);
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let partition_count = topic_meta.partitions().len() as i32;
+        let partition_count = partitions.len() as i32;
 
         Ok(TopicInfo {
             name: topic.to_string(),
@@ -603,11 +532,122 @@ impl KafkaAdmin {
         })
     }
 
-    // --- Internal helpers ---
+    async fn reset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partitions: Option<&[i32]>,
+        to: ResetTo,
+    ) -> TransportResult<()> {
+        let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
+        let partitions = partitions.map(<[i32]>::to_vec);
+        self.blocking(move |inner| inner.reset(&group_id, &topic, partitions.as_deref(), to))
+            .await
+    }
+}
+
+/// Where a reset moves a group to.
+#[derive(Clone, Copy)]
+enum ResetTo {
+    Earliest,
+    Latest,
+    /// The first message at or after this Unix time in milliseconds.
+    Timestamp(i64),
+}
+
+/// The calls that wait for the broker on the thread they're made on.
+impl Inner {
+    fn reset(
+        &self,
+        group_id: &str,
+        topic: &str,
+        partitions: Option<&[i32]>,
+        to: ResetTo,
+    ) -> TransportResult<()> {
+        let mut tpl = self.partition_list(topic, partitions)?;
+        let (group_consumer, _) = self.group_consumer(group_id, &tpl)?;
+        if let ResetTo::Timestamp(timestamp_ms) = to {
+            tpl = self.offsets_at(&group_consumer, topic, tpl, timestamp_ms)?;
+        } else {
+            for mut elem in tpl.elements() {
+                // librdkafka commits an absolute offset and refuses `Offset::Beginning`.
+                let (low, high) = self.watermarks(topic, elem.partition())?;
+                let offset = if matches!(to, ResetTo::Earliest) {
+                    low
+                } else {
+                    high
+                };
+                set_offset(&mut elem, offset)?;
+            }
+        }
+        commit_offsets(&group_consumer, group_id, &tpl)
+    }
+
+    /// Each partition's first offset at or after `timestamp_ms`, or its end when
+    /// every message is older.
+    fn offsets_at(
+        &self,
+        group_consumer: &BaseConsumer,
+        topic: &str,
+        tpl: TopicPartitionList,
+        timestamp_ms: i64,
+    ) -> TransportResult<TopicPartitionList> {
+        for mut elem in tpl.elements() {
+            set_offset(&mut elem, timestamp_ms)?;
+        }
+
+        let offsets = group_consumer
+            .offsets_for_times(tpl, Duration::from_secs(30))
+            .map_err(|e| TransportError::Admin(format!("Failed to get offsets for times: {e}")))?;
+        let mut any_found = false;
+        for mut elem in offsets.elements() {
+            elem.error().map_err(|e| {
+                TransportError::Admin(format!(
+                    "Failed to get the offset for partition {}: {e}",
+                    elem.partition()
+                ))
+            })?;
+            if let Offset::Offset(_) = elem.offset() {
+                any_found = true;
+            } else {
+                let (_, high) = self.watermarks(topic, elem.partition())?;
+                set_offset(&mut elem, high)?;
+            }
+        }
+        if !any_found {
+            return Err(TransportError::Admin(format!(
+                "no message in {topic} at or after {timestamp_ms}"
+            )));
+        }
+        Ok(offsets)
+    }
+
+    fn consumer_lag(&self, group_id: &str, topic: &str) -> TransportResult<HashMap<i32, i64>> {
+        let tpl = self.partition_list(topic, None)?;
+        let (_, committed) = self.group_consumer(group_id, &tpl)?;
+
+        // lag = high watermark - committed offset, per partition.
+        let mut lag_map = HashMap::new();
+        for elem in committed.elements() {
+            let (_, high) = self.watermarks(topic, elem.partition())?;
+
+            let committed_offset = if let Offset::Offset(o) = elem.offset() {
+                o
+            } else {
+                0
+            };
+
+            let lag = high - committed_offset;
+            lag_map.insert(elem.partition(), lag.max(0));
+        }
+
+        Ok(lag_map)
+    }
 
     /// The first offset a partition holds and the one after its last.
     fn watermarks(&self, topic: &str, partition: i32) -> TransportResult<(i64, i64)> {
-        self.consumer
+        self.admin
+            .inner()
             .fetch_watermarks(topic, partition, Duration::from_secs(10))
             .map_err(|e| {
                 TransportError::Admin(format!(
@@ -616,86 +656,136 @@ impl KafkaAdmin {
             })
     }
 
-    /// Get partition list for a topic.
-    async fn get_partition_list(
+    /// Each partition of `topic` and its replica count.
+    fn partitions(&self, topic: &str) -> TransportResult<Vec<(i32, usize)>> {
+        let metadata = self
+            .admin
+            .inner()
+            .fetch_metadata(Some(topic), Duration::from_secs(10))
+            .map_err(|e| TransportError::Admin(format!("Failed to fetch metadata: {e}")))?;
+        let found = metadata
+            .topics()
+            .iter()
+            .find(|t| t.name() == topic)
+            .ok_or_else(|| TransportError::Admin(format!("Topic {topic} not found")))?;
+        if let Some(code) = found.error() {
+            return Err(TransportError::Admin(format!(
+                "Failed to read topic {topic}: {}",
+                RDKafkaErrorCode::from(code)
+            )));
+        }
+        Ok(found
+            .partitions()
+            .iter()
+            .map(|p| (p.id(), p.replicas().len()))
+            .collect())
+    }
+
+    /// The partitions asked for, each of which `topic` must have, or every one
+    /// it has.
+    fn partition_list(
         &self,
         topic: &str,
-        partitions: Option<&[i32]>,
+        asked: Option<&[i32]>,
     ) -> TransportResult<TopicPartitionList> {
-        let mut tpl = TopicPartitionList::new();
-
-        if let Some(parts) = partitions {
-            for &partition in parts {
-                tpl.add_partition(topic, partition);
-            }
-        } else {
-            // All partitions when none specified.
-            let metadata = self
-                .consumer
-                .fetch_metadata(Some(topic), Duration::from_secs(10))
-                .map_err(|e| TransportError::Admin(format!("Failed to fetch metadata: {e}")))?;
-
-            let topic_meta: &MetadataTopic =
-                metadata
-                    .topics()
-                    .iter()
-                    .find(|t| t.name() == topic)
-                    .ok_or_else(|| TransportError::Admin(format!("Topic {topic} not found")))?;
-
-            for partition in topic_meta.partitions() {
-                tpl.add_partition(topic, partition.id());
-            }
+        let held: Vec<i32> = self.partitions(topic)?.iter().map(|&(id, _)| id).collect();
+        let asked = asked.unwrap_or(&held);
+        if let Some(missing) = asked.iter().find(|id| !held.contains(id)) {
+            return Err(TransportError::Admin(format!(
+                "Topic {topic} has no partition {missing}"
+            )));
         }
-
+        let mut tpl = TopicPartitionList::new();
+        for &partition in asked {
+            tpl.add_partition(topic, partition);
+        }
         Ok(tpl)
     }
 
-    /// Commit offsets for a consumer group.
+    /// A consumer in `group_id`, and what the group has committed for
+    /// `partitions`.
     ///
-    /// Note: This requires stopping all consumers in the group first.
-    /// The Kafka protocol requires using a consumer from the group to commit offsets,
-    /// so we create a temporary consumer with the target group ID.
-    ///
-    /// The commit answers for the whole list and can pass over a partition, so
-    /// the group's offsets are read back and any that didn't move is an error.
-    async fn commit_offsets_for_group(
+    /// A consumer dropped before it reaches its group's coordinator logs an
+    /// error, and reading the group's offsets waits for that connection. A
+    /// broker still setting the coordinator up refuses the read, so it's asked
+    /// again for up to [`COORDINATOR_WAIT`].
+    fn group_consumer(
         &self,
         group_id: &str,
-        offsets: &TopicPartitionList,
-    ) -> TransportResult<()> {
-        // Commit must come from a consumer bound to the target group.
-        let mut group_config = self.config.clone();
-        group_config.set("group.id", group_id);
-        group_config.set("enable.auto.commit", "false");
-
-        let group_consumer: BaseConsumer = group_config
+        partitions: &TopicPartitionList,
+    ) -> TransportResult<(BaseConsumer, TopicPartitionList)> {
+        let consumer: BaseConsumer = group_consumer_config(&self.config, group_id)
             .create()
             .map_err(|e| super::client_build_error("group consumer", &e))?;
-
-        group_consumer
-            .commit(offsets, rdkafka::consumer::CommitMode::Sync)
-            .map_err(|e| TransportError::Commit(format!("Failed to commit offsets: {e}")))?;
-
-        let committed = group_consumer
-            .committed_offsets(offsets.clone(), Duration::from_secs(10))
-            .map_err(|e| TransportError::Commit(format!("Failed to read offsets back: {e}")))?
-            .to_topic_map();
-        let unmoved: Vec<i32> = offsets
-            .elements()
-            .iter()
-            .filter(|want| {
-                let key = (want.topic().to_owned(), want.partition());
-                committed.get(&key) != Some(&want.offset())
-            })
-            .map(|want| want.partition())
-            .collect();
-        if unmoved.is_empty() {
-            Ok(())
-        } else {
-            Err(TransportError::Commit(format!(
-                "group {group_id} did not move on partitions {unmoved:?}"
-            )))
+        let deadline = Instant::now() + COORDINATOR_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match consumer.committed_offsets(partitions.clone(), left) {
+                Ok(committed) => return Ok((consumer, committed)),
+                Err(e) if coordinator_not_ready(&e) && left > COORDINATOR_RETRY => {
+                    std::thread::sleep(COORDINATOR_RETRY);
+                }
+                Err(e) => {
+                    return Err(TransportError::Admin(format!(
+                        "Failed to get committed offsets: {e}"
+                    )));
+                }
+            }
         }
+    }
+}
+
+/// How long to wait for a group's coordinator.
+const COORDINATOR_WAIT: Duration = Duration::from_secs(10);
+
+/// The pause before asking a coordinator that isn't ready again.
+const COORDINATOR_RETRY: Duration = Duration::from_millis(100);
+
+/// Whether the broker is still setting up the group's coordinator, as a new
+/// cluster does on the first group request.
+fn coordinator_not_ready(error: &KafkaError) -> bool {
+    matches!(
+        error.rdkafka_error_code(),
+        Some(
+            RDKafkaErrorCode::NotCoordinator
+                | RDKafkaErrorCode::CoordinatorNotAvailable
+                | RDKafkaErrorCode::CoordinatorLoadInProgress
+        )
+    )
+}
+
+/// Commit `offsets` for the group `consumer` is in.
+///
+/// The commit answers for the whole list and can pass over a partition, so
+/// the group's offsets are read back and any that didn't move is an error.
+fn commit_offsets(
+    consumer: &BaseConsumer,
+    group_id: &str,
+    offsets: &TopicPartitionList,
+) -> TransportResult<()> {
+    consumer
+        .commit(offsets, rdkafka::consumer::CommitMode::Sync)
+        .map_err(|e| TransportError::Commit(format!("Failed to commit offsets: {e}")))?;
+
+    let committed = consumer
+        .committed_offsets(offsets.clone(), Duration::from_secs(10))
+        .map_err(|e| TransportError::Commit(format!("Failed to read offsets back: {e}")))?
+        .to_topic_map();
+    let unmoved: Vec<i32> = offsets
+        .elements()
+        .iter()
+        .filter(|want| {
+            let key = (want.topic().to_owned(), want.partition());
+            committed.get(&key) != Some(&want.offset())
+        })
+        .map(|want| want.partition())
+        .collect();
+    if unmoved.is_empty() {
+        Ok(())
+    } else {
+        Err(TransportError::Commit(format!(
+            "group {group_id} did not move on partitions {unmoved:?}"
+        )))
     }
 }
 
@@ -730,10 +820,10 @@ mod tests {
         });
     }
 
-    /// The admin's handles are never polled for statistics, so neither may
-    /// emit them, whatever the profile or an override asks for.
+    /// Nothing polls the admin's clients for statistics, so none may emit
+    /// them, whatever the profile or an override asks for.
     #[test]
-    fn neither_admin_handle_emits_statistics() {
+    fn no_admin_client_emits_statistics() {
         let cases = [
             ("production", KafkaProfile::Production, None),
             ("devtest", KafkaProfile::DevTest, None),
@@ -756,8 +846,8 @@ mod tests {
                     .insert("statistics.interval.ms".to_string(), ms.to_string());
             }
             let admin = admin_client_config(&config).unwrap();
-            let consumer = offset_query_consumer_config(&admin, &config);
-            for (handle, client) in [("admin client", &admin), ("offset consumer", &consumer)] {
+            let consumer = group_consumer_config(&admin, "events");
+            for (handle, client) in [("admin client", &admin), ("group consumer", &consumer)] {
                 assert_eq!(
                     client.get("statistics.interval.ms"),
                     Some("0"),
@@ -790,7 +880,7 @@ mod tests {
         }
     }
 
-    /// Each of `KafkaAdmin::new`'s two clients fails as `Config` on a config
+    /// The admin client and a group consumer fail as `Config` on a config
     /// librdkafka refuses, naming the key, with the value it was set to redacted.
     #[test]
     fn a_config_librdkafka_refuses_fails_the_admin_as_config() {
@@ -807,66 +897,51 @@ mod tests {
             ("session.timeout.ms", "45000"),
         ]);
         assert_config_refusal(
-            KafkaAdmin::new(&consumer_only),
-            "consumer",
+            KafkaAdmin::new(&consumer_only)
+                .expect("the admin client builds")
+                .inner
+                .group_consumer("events", &TopicPartitionList::new()),
+            "group consumer",
             "max.poll.interval.ms",
         );
     }
 
-    /// The per-group consumers fail as `Config` on a group id librdkafka cannot
-    /// take, before any broker round trip.
-    #[tokio::test]
-    async fn a_group_id_librdkafka_refuses_fails_the_group_consumers_as_config() {
+    #[test]
+    fn a_group_id_librdkafka_refuses_fails_the_group_consumer_as_config() {
         let admin = KafkaAdmin::new(&unreachable()).expect("an admin builds broker-free");
-        assert_config_refusal(
-            admin.get_consumer_lag("bad\0group", "events").await,
-            "consumer",
-            "NUL",
-        );
-        assert_config_refusal(
-            admin
-                .commit_offsets_for_group("bad\0group", &TopicPartitionList::new())
-                .await,
-            "group consumer",
-            "NUL",
-        );
+        let refused = admin
+            .inner
+            .group_consumer("bad\0group", &TopicPartitionList::new());
+        assert_config_refusal(refused, "group consumer", "NUL");
     }
 
-    /// The offset-query consumer asks for its group's coordinator on connect,
-    /// and a broker refuses any group outside the `dfe-` prefix it grants.
+    /// The admin client is in no group, and a group consumer is in the one
+    /// asked for, whatever a raw `group.id` aimed at the app's consumer says.
     #[test]
-    fn offset_query_consumer_takes_a_group_under_the_app_prefix() {
-        let config = KafkaConfig {
-            // The broker ACL grants the dfe- prefix, so the test group names stay under it.
-            group: "dfe-loader".to_string(),
-            ..Default::default()
-        };
-        let base = ClientConfig::new();
-        let built = offset_query_consumer_config(&base, &config);
-        assert_eq!(built.get("group.id"), Some("dfe-loader-admin"));
+    fn a_group_consumer_is_in_the_group_asked_for() {
+        let config = unreachable();
+        assert_eq!(admin_client_config(&config).unwrap().get("group.id"), None);
 
-        // The admin client's own config carries no group.
-        assert_eq!(base.get("group.id"), None);
+        let overridden = config.with_override("group.id", "operator-override");
+        let admin = admin_client_config(&overridden).unwrap();
+        let consumer = group_consumer_config(&admin, "events");
+        assert_eq!(consumer.get("group.id"), Some("events"));
+        assert_eq!(consumer.get("enable.auto.commit"), Some("false"));
     }
 
-    /// A raw `group.id` override is aimed at the app's own consumer. The
-    /// admin's offset-query consumer keeps its derived id.
+    /// Asking for a topic creates none unless an override says it may.
     #[test]
-    fn offset_query_group_id_wins_over_a_raw_override() {
-        let config = KafkaConfig {
-            // The broker ACL grants the dfe- prefix, so the test group names stay under it.
-            group: "dfe-archiver".to_string(),
-            ..Default::default()
-        };
-        let mut base = ClientConfig::new();
-        base.set("group.id", "operator-override");
-        let built = offset_query_consumer_config(&base, &config);
-        assert_eq!(built.get("group.id"), Some("dfe-archiver-admin"));
+    fn the_admin_creates_no_topic_by_asking_unless_overridden() {
+        let config = unreachable();
+        let built = admin_client_config(&config).unwrap();
+        assert_eq!(built.get(AUTO_CREATE), Some("false"));
+        let built = admin_client_config(&config.with_override(AUTO_CREATE, "true")).unwrap();
+        assert_eq!(built.get(AUTO_CREATE), Some("true"));
     }
 
     /// The admin lays `librdkafka_overrides` over its connection settings, so
     /// an override by the other librdkafka name replaces the configured one,
-    /// and the offset-query consumer inherits the result.
+    /// and a group consumer inherits the result.
     #[test]
     fn admin_overrides_replace_the_other_librdkafka_name() {
         let mut config = KafkaConfig {
@@ -888,7 +963,7 @@ mod tests {
             "SCRAM-SHA-256"
         );
 
-        let consumer = offset_query_consumer_config(&admin, &config);
+        let consumer = group_consumer_config(&admin, "events");
         assert_eq!(
             super::super::librdkafka_resolves(&consumer, "fetch.message.max.bytes"),
             "2097152"
@@ -941,6 +1016,7 @@ mod tests {
             .add_partition_offset(&topic, 0, Offset::Offset(1))
             .unwrap();
         admin
+            .inner
             .admin
             .delete_records(&first, &AdminOptions::new())
             .await
@@ -987,6 +1063,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(committed(), at([2, 0, 0]), "one partition");
+
+        let no_partition = [
+            admin
+                .reset_offsets_to_earliest(&group, &topic, Some(&[0, 9]))
+                .await,
+            admin
+                .reset_offsets_to_timestamp(&group, &topic, start, Some(&[0, 9]))
+                .await,
+        ];
+        for refused in no_partition {
+            let why = refused.expect_err("partition 9 doesn't exist").to_string();
+            assert!(why.contains("has no partition 9"), "{why}");
+        }
+        assert_eq!(
+            committed(),
+            at([2, 0, 0]),
+            "an unknown partition moves none"
+        );
+
+        // The broker creates topics on request, so a second look would find one.
+        let absent = format!("{topic}-absent");
+        for look in 0..3 {
+            let described = admin.describe_topic(&absent);
+            std::assert_matches!(described, Err(TransportError::Admin(_)), "look {look}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let lag = admin.get_consumer_lag(&group, &absent).await;
+        std::assert_matches!(lag, Err(TransportError::Admin(_)));
+        assert_eq!(
+            admin.get_consumer_lag(&group, &topic).await.unwrap(),
+            HashMap::from([(0, 1), (1, 1), (2, 0)])
+        );
     }
 
     #[test]

@@ -56,7 +56,9 @@ use scalo::transport::kafka::test_support::{
     SCRAM_USER, TlsBroker, require_docker, scram_password, skip_or_fail,
 };
 use scalo::transport::kafka::{KafkaAdmin, KafkaConfig, KafkaTransport, TopicResolver};
-use scalo::transport::{SendResult, TransportBase, TransportReceiver, TransportSender};
+use scalo::transport::{
+    SendResult, TransportBase, TransportError, TransportReceiver, TransportSender,
+};
 
 /// Group join plus the first fetch, on a single-node broker busy with a JVM start.
 const ROUND_TRIP_WITHIN: Duration = Duration::from_secs(90);
@@ -646,15 +648,15 @@ impl log::Log for ErrorLog {
     fn flush(&self) {}
 }
 
-/// Listing topics over SASL_SSL logs no librdkafka error, however often the
-/// refresh builds a client and drops it. Its own process, so the log holds
-/// this test's clients alone.
+/// Over SASL_SSL a topic refresh and a short-lived admin log no librdkafka
+/// error, however often each is built and dropped. Its own process, so the log
+/// holds this test's clients alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_topic_refresh_logs_no_librdkafka_error() {
-    with_floor(a_topic_refresh_logs_no_librdkafka_error_body()).await;
+async fn a_client_built_and_dropped_logs_no_librdkafka_error() {
+    with_floor(a_client_built_and_dropped_logs_no_librdkafka_error_body()).await;
 }
 
-async fn a_topic_refresh_logs_no_librdkafka_error_body() {
+async fn a_client_built_and_dropped_logs_no_librdkafka_error_body() {
     if !require_docker() {
         return;
     }
@@ -679,8 +681,9 @@ async fn a_topic_refresh_logs_no_librdkafka_error_body() {
 
     log::set_logger(&ErrorLog).expect("no other logger in this process");
     log::set_max_level(log::LevelFilter::Error);
+    let refresh_config = config.clone();
     let mut failures = tokio::task::spawn_blocking(move || {
-        let resolver = TopicResolver::new(&config).expect("resolver");
+        let resolver = TopicResolver::new(&refresh_config).expect("resolver");
         let lists_it = |topics: &[String]| topics.iter().any(|t| t == topic);
         // The broker lists a new topic a moment after it creates it.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -703,10 +706,30 @@ async fn a_topic_refresh_logs_no_librdkafka_error_body() {
     .await
     .expect("the refreshes ran");
 
+    let group = format!("{}-reset", config.group);
+    for i in 0..REFRESHES {
+        let admin = KafkaAdmin::new(&config).expect("admin");
+        // The topic is empty, so the reset ends before it commits.
+        let outcome = match i % 3 {
+            0 => admin.describe_topic(topic).map(|_| ()),
+            1 => admin.get_consumer_lag(&group, topic).await.map(|_| ()),
+            _ => match admin
+                .reset_offsets_to_timestamp(&group, topic, 0, None)
+                .await
+            {
+                Err(TransportError::Admin(why)) if why.starts_with("no message in") => Ok(()),
+                other => other,
+            },
+        };
+        if let Err(e) = outcome {
+            failures.push(format!("admin {i}: {e}"));
+        }
+    }
+
     failures.append(&mut LIBRDKAFKA_ERRORS.lock().expect("the error list"));
     assert!(
         failures.is_empty(),
-        "{} failures in {REFRESHES} refreshes:\n{}",
+        "{} failures in {REFRESHES} refreshes and as many admins:\n{}",
         failures.len(),
         failures.join("\n")
     );
