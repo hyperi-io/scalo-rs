@@ -47,6 +47,10 @@ use serde::ser::Serializer;
 
 pub(crate) const REDACTED: &str = "***REDACTED***";
 
+/// What a secret reference such as `env:DB_PASSWORD` can open with.
+#[cfg(any(feature = "secrets", feature = "transport-kafka"))]
+pub(crate) const REFERENCE_PREFIXES: [&str; 6] = ["vault", "bao", "openbao", "file", "aws", "env"];
+
 /// Terms added to grippo's credential names for a config dump, where a
 /// bare `key` or `dsn` holds a secret more often than in a log line.
 #[cfg(any(feature = "config", feature = "yaml"))]
