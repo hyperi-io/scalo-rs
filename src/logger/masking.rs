@@ -31,6 +31,7 @@ use grippo::scrub::{
 use tracing::Metadata;
 use tracing_subscriber::fmt::MakeWriter;
 
+use super::line_cap::{self, TRUNCATED_JSON, cut_at, object_span};
 use super::{LoggerError, ScrubAllowMarker, ScrubSettings};
 use crate::spare::{self, Spare};
 
@@ -307,7 +308,7 @@ pub(crate) struct MakeMaskingWriter<M> {
 }
 
 impl<M> MakeMaskingWriter<M> {
-    /// Cut a line longer than `max` bytes with [`truncate_line`]. 0 is off.
+    /// Cut a line longer than `max` bytes. 0 is off.
     pub(crate) fn with_max_line_bytes(mut self, max: usize) -> Self {
         self.max_line_bytes = max;
         self
@@ -361,7 +362,8 @@ pub struct MaskingWriter<W: io::Write> {
     service_name: Option<Arc<str>>,
     /// Service version injected into JSON log output (JSON mode only).
     service_version: Option<Arc<str>>,
-    /// A longer line is cut with [`truncate_line`]. 0 is off.
+    /// A longer line is cut with [`line_cap::cap`] before the scrub and
+    /// [`truncate_line`] after it. 0 is off.
     max_line_bytes: usize,
 }
 
@@ -392,25 +394,33 @@ impl<W: io::Write> MaskingWriter<W> {
         if self.line.is_empty() {
             return Ok(());
         }
+        let max = self.max_line_bytes;
+        let mut cut = None;
         if self.is_json {
-            redact_json_line(
+            (_, cut) = redact_json_line(
                 &mut self.line,
                 self.scrubber.as_deref(),
                 self.service_name.as_deref(),
                 self.service_version.as_deref(),
+                max,
             );
-            if let Cow::Owned(escaped) = grippo::text::escape_line_breaks(&self.line) {
-                self.line = escaped;
-            }
         } else if let Some(scrubber) = self.scrubber.as_deref() {
+            if max > 0 && self.line.len() > max {
+                cut = line_cap::cap(&mut self.line, max, false);
+            }
             scrub_line(scrubber, &mut self.line, TextBytes, |text| text.0);
         }
-        if self.max_line_bytes > 0 && self.line.len() > self.max_line_bytes {
-            let cut = truncate_line(
-                &String::from_utf8_lossy(&self.line),
-                self.max_line_bytes,
-                self.is_json,
-            );
+        if let Some(cut) = &cut {
+            cut.drop_tails(&mut self.line);
+        }
+        if self.is_json
+            && let Cow::Owned(escaped) = grippo::text::escape_line_breaks(&self.line)
+        {
+            self.line = escaped;
+        }
+        // A mask can be longer than what it replaced, so the limit holds twice.
+        if cut.is_some() || (max > 0 && self.line.len() > max) {
+            let cut = truncate_line(&String::from_utf8_lossy(&self.line), max, self.is_json);
             if let Some(cut) = cut {
                 self.line.clear();
                 self.line.extend_from_slice(cut.as_bytes());
@@ -479,7 +489,7 @@ fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
         let keep = plain.floor_char_boundary(max.saturating_sub(TEXT_MARK.len() + end.len()));
         return Some(format!("{}{TEXT_MARK}{end}", &plain[..keep]));
     }
-    let fields = fields_span(body.as_bytes())?;
+    let fields = object_span(body.as_bytes(), "fields")?;
     let (mut strings, mark) = read_keys(&body.as_bytes()[fields.clone()], |members| {
         // Each string's contents, without its quotes.
         let strings: Vec<Range<usize>> = members
@@ -489,9 +499,9 @@ fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
             .map(|at| fields.start + at.start + 1..fields.start + at.end - 1)
             .collect();
         let mark = if members.is_empty() {
-            "\"truncated\":true"
+            &TRUNCATED_JSON[1..]
         } else {
-            ",\"truncated\":true"
+            TRUNCATED_JSON
         };
         (strings, mark)
     })
@@ -505,11 +515,7 @@ fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
             break;
         }
         let target = at.len().saturating_sub(over).max(SHORTEST_CUT);
-        let keep = string_cuts(&body.as_bytes()[at.clone()])
-            .into_iter()
-            .take_while(|&cut| cut <= target)
-            .last()
-            .unwrap_or(0);
+        let keep = cut_at(&body.as_bytes()[at.clone()], target, true);
         over = over.saturating_sub(at.len() - keep);
         removed.push(at.start + keep..at.end);
     }
@@ -529,16 +535,6 @@ fn truncate_line(line: &str, max: usize, is_json: bool) -> Option<String> {
     Some(out)
 }
 
-/// Where the `fields` object of a JSON line is, its braces included.
-fn fields_span(line: &[u8]) -> Option<Range<usize>> {
-    read_keys(line, |members| {
-        let fields = members.first("fields")?;
-        (fields.kind() == Kind::Map).then(|| fields.value_span())
-    })
-    .ok()
-    .flatten()
-}
-
 /// Rename an event's own `message` field, which tracing writes after the log
 /// text under the same key, so a reader that takes the last one keeps the text.
 ///
@@ -549,7 +545,7 @@ fn rename_message_field(line: &mut Vec<u8>) {
     if memchr::memmem::find(line, b",\"message\":").is_none() {
         return;
     }
-    let Some(fields) = fields_span(line) else {
+    let Some(fields) = object_span(line, "fields") else {
         return;
     };
     let renamed = read_keys(&line[fields.clone()], |members| {
@@ -562,24 +558,6 @@ fn rename_message_field(line: &mut Vec<u8>) {
     if let Ok(Some((at, name))) = renamed {
         line.splice(at..at + KEY.len(), name.into_bytes());
     }
-}
-
-/// The offsets inside a JSON string's contents where it can be cut, never
-/// inside a character or an escape.
-fn string_cuts(bytes: &[u8]) -> Vec<usize> {
-    let mut cuts = vec![0];
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        at += match byte {
-            b'\\' if bytes.get(at + 1) == Some(&b'u') => 6,
-            0xF0.. => 4,
-            0xE0.. => 3,
-            b'\\' | 0xC0.. => 2,
-            _ => 1,
-        };
-        cuts.push(at);
-    }
-    cuts
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +574,7 @@ thread_local! {
 
 /// Append `line` to `out` without its ANSI control sequences (`ESC [` ...
 /// final byte).
-fn strip_ansi(line: &[u8], out: &mut Vec<u8>) {
+pub(super) fn strip_ansi(line: &[u8], out: &mut Vec<u8>) {
     let mut bytes = line.iter().copied().peekable();
     while let Some(b) = bytes.next() {
         if b == 0x1b && bytes.peek() == Some(&b'[') {
@@ -646,13 +624,15 @@ fn count_redactions(report: &Report) {
 /// Sets `service`, `version` and the pod's fields as root members on the
 /// line's bytes, then scrubs every value but the root `target`, so every
 /// other byte keeps its spelling. A line that isn't a JSON object is scrubbed
-/// as text. Returns whether the line changed.
+/// as text. One still over `max` bytes is cut before the scrub reads it, 0
+/// being no limit. Returns whether the line changed, and what was cut.
 fn redact_json_line(
     line: &mut Vec<u8>,
     scrubber: Option<&Scrubber>,
     service_name: Option<&str>,
     service_version: Option<&str>,
-) -> bool {
+    max: usize,
+) -> (bool, Option<line_cap::Cut>) {
     let newlines = line.iter().rev().take_while(|&&b| b == b'\n').count();
     line.truncate(line.len() - newlines);
     rename_message_field(line);
@@ -686,7 +666,12 @@ fn redact_json_line(
         }
         (true, written.is_some())
     });
+    let mut cut = None;
     if let Some(scrubber) = scrubber {
+        if max > 0 && line.len() + newlines > max {
+            cut = line_cap::cap(line, max.saturating_sub(newlines), object);
+            changed = true;
+        }
         changed |= if object {
             scrub_line(scrubber, line, JsonBytes, |json| json.0)
         } else {
@@ -694,7 +679,7 @@ fn redact_json_line(
         };
     }
     line.extend(std::iter::repeat_n(b'\n', newlines));
-    changed
+    (changed, cut)
 }
 
 /// Mask sensitive values in a string.
@@ -741,7 +726,7 @@ mod tests {
     use super::*;
     use grippo::scrub::AllowlistConfig;
 
-    use super::super::{ScrubAllowRules, ScrubPii, ScrubSecrets};
+    use super::super::{MAX_LINE_BYTES, ScrubAllowRules, ScrubPii, ScrubSecrets};
     use grippo::scrub::field::{is_credential_name, mask_url_userinfo};
     use std::borrow::Cow;
     use std::sync::Mutex;
@@ -786,7 +771,7 @@ mod tests {
         service_version: Option<&str>,
     ) -> Cow<'l, str> {
         let mut bytes = line.as_bytes().to_vec();
-        if redact_json_line(&mut bytes, scrubber, service_name, service_version) {
+        if redact_json_line(&mut bytes, scrubber, service_name, service_version, 0).0 {
             Cow::Owned(String::from_utf8(bytes).unwrap())
         } else {
             Cow::Borrowed(line)
@@ -1768,6 +1753,195 @@ mod tests {
             let got = truncate_line(&line, max, true).expect("a line with fields");
             assert_eq!(got.trim_end(), line_with(&row["want"]), "{}", row["name"]);
             assert!(got.ends_with('\n'), "{}", row["name"]);
+        }
+    }
+
+    /// `line` as the writer leaves it, cut at `max`.
+    fn written(line: &str, max: usize, is_json: bool) -> String {
+        static SCRUBBER: LazyLock<Option<Arc<Scrubber>>> = LazyLock::new(defaults);
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = writer(&buf, &[], is_json);
+        writer.scrubber = SCRUBBER.clone();
+        writer.service_name = Some("a-service".into());
+        writer.max_line_bytes = max;
+        io::Write::write_all(&mut writer, line.as_bytes()).unwrap();
+        drop(writer);
+        let out = buf.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn json_message(message: &str) -> String {
+        let message = serde_json::to_string(message).unwrap();
+        format!("{{\"level\":\"INFO\",\"fields\":{{\"message\":{message}}},\"target\":\"app\"}}\n")
+    }
+
+    /// Whether `out` holds `run` characters in a row of `secret`.
+    fn shows(out: &str, secret: &str, run: usize) -> bool {
+        let secret: Vec<char> = secret.chars().collect();
+        secret
+            .windows(run)
+            .any(|part| out.contains(&part.iter().collect::<String>()))
+    }
+
+    /// Wherever the limit cuts a line, no part of a secret the whole line hides
+    /// is left in it.
+    #[test]
+    fn a_cut_line_shows_no_half_secret() {
+        const MAX: usize = 600;
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/credential_masking_parity.json"
+        ))
+        .expect("corpus parses");
+        let value = "Qz7-Kv9xJ2mWqT4z";
+        let mut cases: Vec<(String, String)> = corpus["text_cases"]
+            .as_array()
+            .expect("text_cases")
+            .iter()
+            .filter_map(|case| {
+                let input = case["input"].as_str()?;
+                input
+                    .contains("{secret}")
+                    .then(|| (input.replace("{secret}", value), value.to_owned()))
+            })
+            .collect();
+        // Built here, so no secret scanner reads one on disk.
+        let secrets = [
+            format!("AKIA{}", "Z7QX2MNB4WERT5YU"),
+            format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"),
+            format!("eyJ{0}.eyJ{0}.{0}", "hbGciOiJIUzI1NiIsInR5cCI6"),
+            "4111 1111 1111 1111".to_owned(),
+            "GB82 WEST 1234 5698 7654 32".to_owned(),
+            "alice.smithson@example.com".to_owned(),
+            format!(
+                "-----BEGIN {0} KEY-----\n{1}\n{1}\nqL8\n-----END {0} KEY-----",
+                "PRIVATE", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+            ),
+        ];
+        cases.extend(secrets.map(|secret| (format!("saw {secret} here"), secret)));
+
+        let mut faults = Vec::new();
+        for (text, secret) in &cases {
+            for is_json in [false, true] {
+                let line = |message: &str| {
+                    if is_json {
+                        json_message(message)
+                    } else {
+                        format!("INFO app: {message}\n")
+                    }
+                };
+                if shows(&written(&line(text), 0, is_json), secret, 6) {
+                    continue;
+                }
+                let frame = line("").len();
+                for at in 0..=text.len() {
+                    let before = MAX - frame - at;
+                    let filler = "word ".repeat(before / 5) + &" ".repeat(before % 5);
+                    let out = written(
+                        &line(&format!("{filler}{text}{}", " w".repeat(400))),
+                        MAX,
+                        is_json,
+                    );
+                    if out.len() > MAX || !out.contains("truncated") || shows(&out, secret, 6) {
+                        faults.push(format!("json {is_json}, {at} of {text:?}: {out}"));
+                    }
+                }
+            }
+        }
+        assert!(cases.len() > 150, "{} cases", cases.len());
+        assert!(
+            faults.is_empty(),
+            "{}: {:#?}",
+            faults.len(),
+            &faults[..faults.len().min(5)]
+        );
+    }
+
+    /// The current span's fields are in the line twice, under `span` and
+    /// `spans`, and an escape takes more bytes than its character.
+    #[test]
+    fn spans_and_escapes_stay_inside_the_limit() {
+        let text = |unit: &str, bytes: usize| {
+            serde_json::to_string(&unit.repeat(bytes / unit.len())).unwrap()
+        };
+        let mut lines = Vec::new();
+        for bytes in [9_000, 20_000, 200_000] {
+            let span = format!("{{\"body\":{},\"name\":\"work\"}}", text("word ", bytes));
+            lines.push(format!(
+                "{{\"fields\":{{\"message\":\"m\"}},\"span\":{span},\"spans\":[{span}]}}\n"
+            ));
+            let nested = format!("{{\"deep\":{}}}", text("\u{1}", bytes));
+            lines.push(format!(
+                "{{\"fields\":{{\"message\":{},\"nested\":{nested}}}}}\n",
+                text("\n", bytes)
+            ));
+        }
+        for line in lines {
+            let out = written(&line, MAX_LINE_BYTES, true);
+            assert!(out.len() <= MAX_LINE_BYTES, "{} bytes", out.len());
+            let out: serde_json::Value = serde_json::from_str(&out).expect("whole JSON");
+            assert_eq!(out["fields"]["truncated"], true);
+        }
+    }
+
+    /// The record cap cases scalo-py runs too.
+    #[test]
+    fn cap_cases_match_the_shared_corpus() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/json_log_fields_parity.json"
+        ))
+        .expect("corpus parses");
+        let filled = |value: &serde_json::Value| match value["times"].as_u64() {
+            Some(times) => serde_json::json!(
+                value["text"]
+                    .as_str()
+                    .unwrap()
+                    .repeat(usize::try_from(times).unwrap())
+            ),
+            None => value.clone(),
+        };
+        let rows = corpus["line_cap"].as_array().expect("rows");
+        assert!(rows.len() >= 6, "corpus lost its cap cases");
+        for row in rows {
+            let mut fields = Vec::new();
+            for field in row["fields"].as_array().expect("fields") {
+                let (name, value) = (field[0].as_str().expect("a name"), filled(&field[1]));
+                if let Some(count) = field[2].as_u64() {
+                    fields.extend((0..count).map(|n| (format!("{name}{n}"), value.clone())));
+                } else {
+                    fields.push((name.to_owned(), value));
+                }
+            }
+            let pairs = fields
+                .iter()
+                .map(|(name, value)| serde_json::json!([name, value]));
+            let line = format!("{}\n", line_with(&pairs.collect()));
+            let out = written(&line, MAX_LINE_BYTES, true);
+            assert!(
+                out.len() <= MAX_LINE_BYTES,
+                "{}: {}",
+                row["name"],
+                out.len()
+            );
+            let out: serde_json::Value = serde_json::from_str(&out).expect("whole JSON");
+            assert_eq!(out["fields"]["truncated"], true, "{}", row["name"]);
+            for (name, want) in row["want"].as_object().expect("want") {
+                let was = &fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .expect("a field")
+                    .1;
+                let got = &out["fields"][name];
+                let holds = match want.as_str().expect("a verdict") {
+                    "whole" => got == was,
+                    "gone" => got.is_null(),
+                    "cut" => got.as_str().zip(was.as_str()).is_some_and(|(got, was)| {
+                        let rest = was.strip_prefix(got).unwrap_or_default();
+                        !got.is_empty() && rest.starts_with([' ', '\n'])
+                    }),
+                    text => got == text,
+                };
+                assert!(holds, "{}: {name} should be {want}: {got}", row["name"]);
+            }
         }
     }
 }

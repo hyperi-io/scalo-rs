@@ -552,5 +552,162 @@
         ]
       ]
     }
+  ],
+  "line_cap_about": "A line of 16,000 bytes at most, through the whole log path. `fields` lists name and value in order. A third item is a count, and the names are then the name with 0, 1, 2 and on after it. A value of `text` and `times` is that text repeated. `want` names some of the fields: `whole` is unchanged, `cut` is a shorter start of the value that ends before white space, `<elided>` is that text, and `gone` is not there. `fields.truncated` is true. The two libraries count bytes differently, so every size is far from the limit.",
+  "line_cap": [
+    {
+      "name": "the longest string is cut",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "word ",
+            "times": 8000
+          }
+        ],
+        [
+          "note",
+          {
+            "text": "word ",
+            "times": 20
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "cut",
+        "note": "whole",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "a newline is white space too",
+      "fields": [
+        [
+          "message",
+          {
+            "text": "word\n",
+            "times": 8000
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "cut",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "a string with no space is elided",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "x",
+            "times": 1048576
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "<elided>",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "values go from the last, and the rest are cut",
+      "fields": [
+        [
+          "message",
+          {
+            "text": "word ",
+            "times": 300
+          }
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          400
+        ]
+      ],
+      "want": {
+        "message": "cut",
+        "f0": "cut",
+        "f399": "<elided>"
+      }
+    },
+    {
+      "name": "a value shorter than the placeholder stays",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "n",
+          1
+        ],
+        [
+          "s",
+          "ok"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "f0": "cut",
+        "f299": "<elided>",
+        "n": "whole",
+        "s": "whole"
+      }
+    },
+    {
+      "name": "names go when there are too many",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "f",
+          "twelve bytes",
+          20000
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "f0": "<elided>",
+        "f19999": "gone"
+      }
+    }
   ]
 }

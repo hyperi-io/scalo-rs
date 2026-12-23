@@ -37,6 +37,7 @@
 
 pub mod format;
 pub mod helpers;
+pub(crate) mod line_cap;
 mod masking;
 mod queue;
 pub mod security;
@@ -448,7 +449,8 @@ pub struct LoggerSettings {
     #[serde(default)]
     pub queue_max_bytes: Option<usize>,
 
-    /// The longest line written (default 16,000 bytes, 0 for no limit). A
+    /// The longest line written, and the most the scrub reads of a line or a
+    /// span (default 16,000 bytes, 0 for no limit). A
     /// longer JSON line has its longest fields cut and `truncated: true`
     /// added, keeping it whole JSON. A longer text line is cut and ends
     /// `truncated=true`. Container runtimes split a line past 16 KiB.
@@ -482,6 +484,10 @@ pub struct BufferSettings {
 }
 
 impl LoggerSettings {
+    fn line_limit(&self) -> usize {
+        self.max_line_bytes.unwrap_or(MAX_LINE_BYTES)
+    }
+
     /// The queue these settings ask for, its drop report in `format`.
     fn queue_config(&self, format: LogFormat) -> queue::QueueConfig {
         let defaults = queue::QueueConfig::default();
@@ -777,13 +783,14 @@ pub fn setup_with_layers(
                 .or_else(|| std::env::var("SERVICE_NAME").ok())
                 .unwrap_or_default();
         }
-        crate::otel_tracing::masked_layer_if_active::<Registry>(&config, scrubber.clone())
+        let scrub = span_scrub(scrubber.clone(), &settings);
+        crate::otel_tracing::masked_layer_if_active::<Registry>(&config, scrub)
     };
     #[cfg(not(feature = "otel-tracing"))]
     let otel: Option<tracing_subscriber::layer::Identity> = None;
 
     let queue = queue::QueueWriter(line_queue(settings.queue_config(format))?);
-    let max_line_bytes = settings.max_line_bytes.unwrap_or(MAX_LINE_BYTES);
+    let max_line_bytes = settings.line_limit();
     let stack = match format {
         LogFormat::Json => {
             let writer = masking::make_masking_writer(
@@ -846,20 +853,39 @@ fn scrubber(
     masking::log_scrubber(fields, &redaction, &settings.scrub)
 }
 
-/// The scrubber the `logger` config section asks for over the default fields,
-/// for span export built outside [`setup`].
+/// The logger's scrubber, and the most it reads of one span.
 #[cfg(feature = "otel-tracing")]
-pub(crate) fn scrubber_from_cascade() -> Result<Option<Arc<Scrubber>>, LoggerError> {
-    let fields = default_sensitive_fields().into_iter().collect();
-    scrubber(&fields, &LoggerSettings::from_cascade()?)
+#[derive(Debug)]
+pub(crate) struct SpanScrub {
+    pub(crate) scrubber: Arc<Scrubber>,
+    /// 0 is no limit.
+    pub(crate) max_bytes: usize,
 }
 
-/// The masking scrubber over the default fields with `settings`.
+#[cfg(feature = "otel-tracing")]
+fn span_scrub(scrubber: Option<Arc<Scrubber>>, settings: &LoggerSettings) -> Option<SpanScrub> {
+    scrubber.map(|scrubber| SpanScrub {
+        scrubber,
+        max_bytes: settings.line_limit(),
+    })
+}
+
+/// The span scrub the `logger` config section asks for over the default fields,
+/// for span export built outside [`setup`].
+#[cfg(feature = "otel-tracing")]
+pub(crate) fn span_scrub_from_cascade() -> Result<Option<SpanScrub>, LoggerError> {
+    let fields = default_sensitive_fields().into_iter().collect();
+    let settings = LoggerSettings::from_cascade()?;
+    Ok(span_scrub(scrubber(&fields, &settings)?, &settings))
+}
+
+/// The masking span scrub over the default fields with `settings`.
 #[cfg(all(test, feature = "otel-tracing"))]
-pub(crate) fn default_scrubber(
+pub(crate) fn default_span_scrub(
     settings: &ScrubSettings,
-) -> Result<Option<Arc<Scrubber>>, LoggerError> {
-    masking::log_scrubber(&default_sensitive_fields(), &Redaction::Mask, settings)
+) -> Result<Option<SpanScrub>, LoggerError> {
+    let scrubber = masking::log_scrubber(&default_sensitive_fields(), &Redaction::Mask, settings)?;
+    Ok(span_scrub(scrubber, &LoggerSettings::default()))
 }
 
 /// The JSON line layer: an RFC 3339 UTC timestamp, the target, and the

@@ -155,6 +155,8 @@ monitoring for export loss.
 
 Every span is masked before it leaves the process, by the rules a JSON log line is masked by: field names, URL passwords, `key=value` pairs, secret rules and personal data ([masking.md](masking.md)). That covers the span's name, its error status, and the attributes of the span, its events and its links. A masked number becomes the mask text. The resource attributes aren't masked.
 
+The scrub reads `logger.max_line_bytes` (16,000) of text in one span: its name and error status first, then its attributes, its events and its links. The string that passes the limit is cut as a [log line's](logging.md) is, and each later one becomes `<elided>`. Attribute names aren't counted.
+
 `logger.scrub` and `logger.hash_redaction` apply to spans too. An `except_fields` path is `span.<name>` for a span attribute and `fields.<name>` for an event attribute, as in a log line. A service that turns masking off in `LoggerOptions` sends its spans unmasked. `build_tracer_layer` always masks, with the default field names.
 
 ---

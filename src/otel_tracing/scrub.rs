@@ -9,7 +9,6 @@
 //! A span exporter that masks each span as the logger masks a JSON line.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::time::Duration;
 
 use grippo::scrub::{Report, ScrubScratch, Scrubber};
@@ -20,7 +19,8 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use serde_json::{Value as Json, json};
 
-use crate::logger::REDACTED;
+use crate::logger::line_cap::{ELIDED, SHORTEST, drop_tail};
+use crate::logger::{REDACTED, SpanScrub};
 
 /// The key a JSON log line holds a span's fields under, so an
 /// `except_fields` path covers both.
@@ -29,29 +29,35 @@ const SPAN: &str = "span";
 /// The key a JSON log line holds an event's fields under.
 const EVENT: &str = "fields";
 
-/// Masks every span handed to `inner`. With no scrubber, spans pass as they are.
+/// Masks every span handed to `inner`. With no `scrub`, spans pass as they are.
 #[derive(Debug)]
 pub(crate) struct ScrubbedSpanExporter<E> {
     inner: E,
-    scrubber: Option<Arc<Scrubber>>,
+    scrub: Option<SpanScrub>,
 }
 
 impl<E> ScrubbedSpanExporter<E> {
-    pub(crate) fn new(inner: E, scrubber: Option<Arc<Scrubber>>) -> Self {
-        Self { inner, scrubber }
+    pub(crate) fn new(inner: E, scrub: Option<SpanScrub>) -> Self {
+        Self { inner, scrub }
     }
 }
 
 impl<E: SpanExporter> SpanExporter for ScrubbedSpanExporter<E> {
     async fn export(&self, mut batch: Vec<SpanData>) -> OTelSdkResult {
-        if let Some(scrubber) = self.scrubber.as_deref() {
+        if let Some(scrub) = &self.scrub {
+            let scrubber = &*scrub.scrubber;
             scrubber.with_buffers(|scratch, report| {
                 let mut masking = Masking {
                     scrubber,
                     scratch,
                     report,
+                    left: 0,
                 };
                 for span in &mut batch {
+                    masking.left = match scrub.max_bytes {
+                        0 => usize::MAX,
+                        max => max,
+                    };
                     masking.span(span);
                 }
             });
@@ -76,11 +82,17 @@ struct Masking<'a> {
     scrubber: &'a Scrubber,
     scratch: &'a mut ScrubScratch,
     report: &'a mut Report,
+    /// The bytes of text the scrub may still read of this span.
+    left: usize,
 }
 
 impl Masking<'_> {
     fn span(&mut self, span: &mut SpanData) {
+        // The error comes before anything that could use up the limit.
         self.text(&mut span.name);
+        if let Status::Error { description } = &mut span.status {
+            self.text(description);
+        }
         self.attributes(SPAN, &mut span.attributes);
         for event in &mut span.events.events {
             self.text(&mut event.name);
@@ -89,42 +101,96 @@ impl Masking<'_> {
         for link in &mut span.links.links {
             self.attributes(SPAN, &mut link.attributes);
         }
-        if let Status::Error { description } = &mut span.status {
-            self.text(description);
+    }
+
+    /// Cut `text` to what this span has left.
+    fn fit(&mut self, text: &mut String) -> Fit {
+        if text.len() <= self.left {
+            self.left -= text.len();
+            return Fit::Whole;
+        }
+        let keep = text.floor_char_boundary(std::mem::take(&mut self.left));
+        if keep >= SHORTEST {
+            text.truncate(keep);
+            Fit::Cut
+        } else if text.len() > ELIDED.len() {
+            ELIDED.clone_into(text);
+            Fit::Elided
+        } else {
+            Fit::Whole
         }
     }
 
     fn text(&mut self, text: &mut Cow<'static, str>) {
+        let fit = if text.len() > self.left {
+            self.fit(text.to_mut())
+        } else {
+            self.left -= text.len();
+            Fit::Whole
+        };
         let masked = self
             .scrubber
             .scrub_text_with(text.as_bytes(), self.scratch, self.report);
         if let Some(masked) = masked {
             *text = Cow::Owned(String::from_utf8_lossy_owned(masked));
         }
+        if fit == Fit::Cut {
+            drop_tail(text.to_mut());
+        }
     }
 
     /// Mask each attribute as the JSON member `name: value` under `parent`.
     fn attributes(&mut self, parent: &str, attributes: &mut [KeyValue]) {
         for attribute in attributes {
-            let value = to_json(&attribute.value);
+            let mut value = to_json(&attribute.value);
+            let fits: Vec<Fit> = strings(&mut value).map(|text| self.fit(text)).collect();
+            let shortened = fits.iter().any(|&fit| fit != Fit::Whole);
             let mut record = json!({ parent: { attribute.key.as_str(): &value } });
             if !self
                 .scrubber
                 .scrub_value_with(&mut record, self.scratch, self.report)
+                && !shortened
             {
                 continue;
             }
             // A record the scrubber can't mask in part becomes the mask whole.
-            let (name, masked) =
+            let (name, mut masked) =
                 only_member(record, parent).unwrap_or_else(|| (REDACTED.into(), REDACTED.into()));
             if name != attribute.key.as_str() {
                 attribute.key = name.into();
             }
-            if masked != value {
+            for (text, _) in strings(&mut masked)
+                .zip(&fits)
+                .filter(|(_, fit)| **fit == Fit::Cut)
+            {
+                drop_tail(text);
+            }
+            if shortened || masked != value {
                 attribute.value = from_json(masked);
             }
         }
     }
+}
+
+/// What [`Masking::fit`] did to a string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    Whole,
+    /// It lost its end, so it loses more once it's scrubbed.
+    Cut,
+    Elided,
+}
+
+/// The string `value` is, or each one in the list it is.
+fn strings(value: &mut Json) -> impl Iterator<Item = &mut String> {
+    let items = match value {
+        Json::Array(items) => items.as_mut_slice(),
+        one => std::slice::from_mut(one),
+    };
+    items.iter_mut().filter_map(|item| match item {
+        Json::String(text) => Some(text),
+        _ => None,
+    })
 }
 
 /// The one member of the object `record` holds under `parent`.
@@ -176,9 +242,9 @@ mod tests {
     /// The one span `record` fills in, as it leaves the masking exporter.
     fn exported(settings: &ScrubSettings, name: &str, record: impl FnOnce(&mut Span)) -> SpanData {
         let sink = InMemorySpanExporter::default();
-        let scrubber = crate::logger::default_scrubber(settings).unwrap();
+        let scrub = crate::logger::default_span_scrub(settings).unwrap();
         let provider = SdkTracerProvider::builder()
-            .with_simple_exporter(ScrubbedSpanExporter::new(sink.clone(), scrubber))
+            .with_simple_exporter(ScrubbedSpanExporter::new(sink.clone(), scrub))
             .build();
         let mut span = provider.tracer("masking").start(name.to_owned());
         record(&mut span);
@@ -304,6 +370,28 @@ mod tests {
         for (key, want) in [("request_token", PASSWORD), ("other_token", REDACTED)] {
             let got = attribute(&settings, key, PASSWORD.into());
             assert_eq!(got.value.as_str(), want, "{key}");
+        }
+    }
+
+    /// A span's text past the limit is cut before the scrub reads it, and no
+    /// cut string shows part of the card number it ends in.
+    #[test]
+    fn a_long_span_is_cut_and_shows_no_half_secret() {
+        let card = "4111 1111 1111 1111";
+        let settings = ScrubSettings::default();
+        for spare in 0..card.len() {
+            let filler = "word ".repeat(16_000 / 5);
+            let filler = &filler[..16_000 - "work".len() - spare];
+            let span = exported(&settings, "work", |span| {
+                span.set_attribute(KeyValue::new("body", format!("{filler}{card}")));
+                span.set_attribute(KeyValue::new("late", "x".repeat(200)));
+                span.set_attribute(KeyValue::new("n", 7));
+            });
+            let body = span.attributes[0].value.as_str();
+            assert!(body.len() > 15_000 && body.len() < 16_000, "{spare}");
+            assert!(!body.contains('4'), "{spare}: {}", &body[body.len() - 80..]);
+            assert_eq!(span.attributes[1].value.as_str(), ELIDED, "{spare}");
+            assert_eq!(span.attributes[2].value, Value::I64(7), "{spare}");
         }
     }
 }

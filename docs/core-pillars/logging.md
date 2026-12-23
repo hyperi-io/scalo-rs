@@ -82,9 +82,16 @@ One writer thread writes every line to stderr. A logging thread formats and mask
 
 The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_bytes` (8 MiB). With a fifth of it or less free, TRACE, DEBUG and INFO lines are dropped. WARN and ERROR wait up to 10 ms for room, then drop. A `security` event or one with an `audit` field is always queued. Drops are counted in `log_lines_dropped_total{level}` with `metrics` on, and failed writes in `log_write_errors_total`. The writer thread writes a WARN line with the drops per level at most every 10 seconds, straight to stderr so a full queue can't drop it.
 
-A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut, because container runtimes split a line past 16 KiB. A JSON line keeps its framing: the longest strings in `fields` are cut first, each to no less than 64 bytes, and `"truncated":true` ends `fields`. A line of many short fields stays over the limit and is marked. A text line loses its colour and ends `truncated=true`.
-
 At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. Before a panic message, on every platform, it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+
+## Long lines
+
+A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut before the scrub reads it, and again after it if the masks made it longer. That bounds what one line costs to scrub, so raising the limit raises that cost. It also fits container runtimes, which split a line past 16 KiB.
+
+- A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each to no less than 128 bytes.
+- When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the span's before the event's and the last logged first, and then names go in the same order. The message is the last to go.
+- A text line loses its colour and ends `truncated=true`.
+- A cut string loses at least 64 more characters, back to a space, so the front of a secret too short for its rule isn't logged. One with no space left is `<elided>`.
 
 ---
 
