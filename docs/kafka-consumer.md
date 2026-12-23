@@ -44,11 +44,9 @@ Any other error `recv` returns leaves `/readyz` alone. A caller that treats an e
 
 The value MUST be unique per replica -- two replicas sharing one `group.instance.id` get fenced. An empty `<PREFIX>_GROUP_INSTANCE_ID` is treated as unset.
 
-## Internal consumer groups and broker ACLs
+## Consumer groups and broker ACLs
 
-librdkafka will not build a consumer without a `group.id`, and a consumer asks the broker for its group's coordinator as soon as it connects, whether or not it ever subscribes. A broker that grants groups by prefix rejects that lookup for any group outside the prefix, and logs it as `GroupAuthorizationFailed`. So the consumer scalo builds for its own use takes a group id derived from the app's config, never a fixed literal. That's the `KafkaAdmin` offset-query consumer, which never joins or commits. Topic auto-discovery lists through a client with no group. Its group id is `<group>-admin`, or `<client_id>-admin` when `group` is empty.
-
-An app granted `myapp-*` with `group: myapp-consumer` gets `myapp-consumer-admin`, inside the grant. With `group` and `client_id` both empty the anchor is the default client id, `scalo`.
+scalo joins and looks up only the groups you name. Topic auto-discovery and `KafkaAdmin` read topics, partitions and watermarks through a client with no group. `KafkaAdmin::get_consumer_lag` and the offset resets build a consumer in the `group_id` you pass, so a broker that grants groups by prefix has to grant that one.
 
 ## Partition-limited diagnostic
 

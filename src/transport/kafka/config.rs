@@ -1956,21 +1956,6 @@ impl KafkaConfig {
         }
     }
 
-    /// The group id for one of scalo's own consumer clients, `role` naming it.
-    ///
-    /// librdkafka queries the group coordinator for any consumer carrying a
-    /// `group.id`, and a broker that grants groups by prefix refuses a fixed
-    /// literal, so the id is `<group>-<role>`, falling back to
-    /// `<client_id>-<role>` for a producer-only config.
-    pub(crate) fn internal_group_id(&self, role: &str) -> String {
-        let anchor = [&self.group, &self.client_id]
-            .into_iter()
-            .find(|field| !field.is_empty())
-            .cloned()
-            .unwrap_or_else(default_client_id);
-        format!("{anchor}-{role}")
-    }
-
     /// Every raw librdkafka map a client builder lays over the typed fields,
     /// by its config path.
     #[allow(deprecated)]
@@ -2468,53 +2453,6 @@ mod tests {
                 client_key_path: Some("/etc/tls/client.key".into()),
                 ..ClientTlsConfig::default()
             }
-        );
-    }
-
-    /// A broker grants consumer groups by a fixed per-app prefix, so an
-    /// internal client's group id has to start with whatever the app is
-    /// already granted, never with a literal of scalo's own.
-    #[test]
-    fn internal_group_ids_share_the_app_prefix() {
-        let consumer = KafkaConfig {
-            group: "consumer-a".to_string(),
-            client_id: "consumer-a".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(consumer.internal_group_id("admin"), "consumer-a-admin");
-
-        // A producer-only config has no group, so the client id anchors it.
-        let producer = KafkaConfig {
-            group: String::new(),
-            client_id: "consumer-b".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(
-            producer.internal_group_id("producer-only"),
-            "consumer-b-producer-only"
-        );
-
-        // The group wins over the client id when both are set.
-        let both = KafkaConfig {
-            group: "consumer-c".to_string(),
-            client_id: "consumer-c-pod-7".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(both.internal_group_id("admin"), "consumer-c-admin");
-    }
-
-    /// With both identifying fields cleared the id is still non-empty --
-    /// librdkafka refuses to build a consumer with an empty `group.id`.
-    #[test]
-    fn internal_group_id_falls_back_to_the_default_client_id() {
-        let bare = KafkaConfig {
-            group: String::new(),
-            client_id: String::new(),
-            ..Default::default()
-        };
-        assert_eq!(
-            bare.internal_group_id("admin"),
-            format!("{}-admin", default_client_id())
         );
     }
 

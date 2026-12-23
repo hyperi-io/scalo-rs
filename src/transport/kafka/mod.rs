@@ -5252,10 +5252,10 @@ mod tests {
     }
 
     /// Every scalo producer asks for no topic creation unless the config says
-    /// so, a raw override wins, and the consumer and admin clients are left at
-    /// librdkafka's own default.
+    /// so, and a raw override wins. The config's yes is for sends, so an admin
+    /// look-up still creates none. The consumer is left at librdkafka's default.
     #[test]
-    fn producers_create_no_topic_unless_the_config_allows_it() {
+    fn no_client_creates_a_topic_unless_the_config_allows_it() {
         let allowed = KafkaConfig {
             allow_auto_create_topics: true,
             ..KafkaConfig::default()
@@ -5264,7 +5264,7 @@ mod tests {
         let cases = [
             ("default", KafkaConfig::default(), "false"),
             ("allowed", allowed.clone(), "true"),
-            ("raw override", overridden, "true"),
+            ("raw override", overridden.clone(), "true"),
         ];
         for (name, config, want) in cases {
             for (client, built) in [
@@ -5289,8 +5289,10 @@ mod tests {
         }
         let consumer = consumer_client_config(&allowed, ConsumerProtocol::Classic).unwrap();
         assert_eq!(consumer.get("allow.auto.create.topics"), None, "consumer");
-        let admin = admin::admin_client_config(&allowed).unwrap();
-        assert_eq!(admin.get("allow.auto.create.topics"), None, "admin");
+        for (config, want) in [(allowed, "false"), (overridden, "true")] {
+            let admin = admin::admin_client_config(&config).unwrap();
+            assert_eq!(admin.get("allow.auto.create.topics"), Some(want), "admin");
+        }
     }
 
     /// `librdkafka_overrides` is the last layer: its codec wins over the zstd
