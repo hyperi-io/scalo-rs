@@ -121,7 +121,7 @@ pub fn resolve_reference(
 }
 
 /// The provider prefixes [`resolve`] matches, each exactly as written.
-const PREFIXES: [&str; 6] = ["vault", "bao", "openbao", "file", "aws", "env"];
+const PREFIXES: [&str; 6] = crate::sensitive::REFERENCE_PREFIXES;
 
 /// A credential spec split by provider.
 enum Spec<'a> {

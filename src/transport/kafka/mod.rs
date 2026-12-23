@@ -1076,7 +1076,26 @@ fn checked_config(config: &KafkaConfig) -> TransportResult<KafkaConfig> {
     checked
         .validate(is_production())
         .map_err(TransportError::Config)?;
+    if password_is_a_reference(&checked) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                key = "sasl_password",
+                "the Kafka password is written as a secret reference, and nothing looks it up, \
+                 so the reference itself is the password. Set the secret's value instead"
+            );
+        });
+    }
     Ok(checked)
+}
+
+/// Whether `sasl_password` is still a reference such as `env:KAFKA_PASSWORD`
+/// when a client is built. An app that looks its own up has replaced it.
+fn password_is_a_reference(config: &KafkaConfig) -> bool {
+    config.sasl_password.as_ref().is_some_and(|password| {
+        let (head, _) = password.expose().split_once(':').unwrap_or_default();
+        crate::sensitive::REFERENCE_PREFIXES.contains(&head)
+    })
 }
 
 /// [`crate::env::is_production`]. In this crate's tests the read holds
@@ -5242,6 +5261,25 @@ mod tests {
     // =========================================================================
 
     /// The transport producer runs the sizing default, and librdkafka takes it.
+    #[test]
+    fn a_password_left_as_a_reference_is_noticed() {
+        let cases = [
+            ("env:KAFKA_PASSWORD", true),
+            ("vault:secret/kafka:password", true),
+            ("plain", false),
+            ("pass:word", false),
+            ("", false),
+        ];
+        for (password, want) in cases {
+            let config = KafkaConfig {
+                sasl_password: Some(password.to_string().into()),
+                ..KafkaConfig::default()
+            };
+            assert_eq!(password_is_a_reference(&config), want, "{password}");
+        }
+        assert!(!password_is_a_reference(&KafkaConfig::default()));
+    }
+
     #[test]
     fn transport_producer_defaults_to_zstd_at_level_3() {
         let built = transport_producer_config(&KafkaConfig::default()).unwrap();
