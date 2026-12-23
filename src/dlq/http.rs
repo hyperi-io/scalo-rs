@@ -49,6 +49,23 @@ impl Default for HttpDlqConfig {
     }
 }
 
+impl HttpDlqConfig {
+    /// Refuse settings the backend can't start with.
+    pub(super) fn check(&self) -> Result<(), String> {
+        if self.endpoint.is_empty() {
+            return Err("HTTP DLQ endpoint is empty".into());
+        }
+        if crate::tls::is_https(&self.endpoint) && self.tls.server_name.is_some() {
+            return Err(
+                "HTTP DLQ TLS: tls.server_name is not taken: the endpoint's host is the name \
+                 checked"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// HTTP backend -- internal variant carried by [`super::DlqBackend::Http`].
 #[derive(Debug)]
 pub struct HttpDlqInner {
@@ -64,20 +81,13 @@ impl HttpDlqInner {
     /// Returns an error if `endpoint` is empty or the reqwest client
     /// cannot be built.
     pub fn new(config: &HttpDlqConfig) -> Result<Self, DlqError> {
-        if config.endpoint.is_empty() {
-            return Err(DlqError::BackendError("HTTP DLQ endpoint is empty".into()));
-        }
+        config.check().map_err(DlqError::BackendError)?;
 
         let refused =
             |e: &dyn std::fmt::Display| DlqError::BackendError(format!("HTTP DLQ TLS: {e}"));
         let mut builder =
             reqwest::Client::builder().timeout(std::time::Duration::from_secs(config.timeout_secs));
         if crate::tls::is_https(&config.endpoint) {
-            if config.tls.server_name.is_some() {
-                return Err(refused(
-                    &"tls.server_name is not taken: the endpoint's host is the name checked",
-                ));
-            }
             let tls = config
                 .tls
                 .client_tls()

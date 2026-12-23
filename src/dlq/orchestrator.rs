@@ -260,8 +260,9 @@ impl Dlq {
     /// An enabled backend that does not start (no `kafka_config`, a file
     /// path that cannot be created) is left out with a WARN and a count in
     /// `dlq_backend_start_failures_total{backend}`, and the others run. With
-    /// none running the DLQ is [`disabled`](Self::disabled) and counts what
-    /// it drops.
+    /// none running it stays enabled, logs an ERROR and fails every confirmed
+    /// write, so the source keeps its records. [`DlqConfig::validate`] catches a
+    /// config that can't start one.
     ///
     /// # Errors
     ///
@@ -286,7 +287,9 @@ impl Dlq {
         );
 
         if backends.is_empty() {
+            let reason = config.validate().err().map(|e| e.to_string());
             error!(
+                reason,
                 "DLQ enabled but no backend started -- confirmed dead letters stay unacknowledged \
                  at their source until a restart finds a backend"
             );
@@ -781,6 +784,7 @@ fn map_drain_err(d: DrainError) -> DlqError {
             | DlqError::Serialization(_)
             | DlqError::File(_)
             | DlqError::AllBackendsFailed(_)
+            | DlqError::NoBackend { .. }
             | DlqError::NotConfigured
             | DlqError::QueueFull
             | DlqError::Closed) => DlqError::File(DrainError::Backend(Box::new(other)).to_string()),
@@ -808,16 +812,11 @@ fn build_backends(
     #[cfg(feature = "dlq-kafka")] kafka_config: Option<&crate::transport::KafkaConfig>,
 ) -> Vec<DlqBackend> {
     let mut backends: Vec<DlqBackend> = Vec::new();
-    let mode = config.mode;
 
     // Kafka first (primary in cascade) -- feature-gated.
     #[cfg(feature = "dlq-kafka")]
     {
-        let want_kafka = matches!(
-            mode,
-            DlqMode::Cascade | DlqMode::FanOut | DlqMode::KafkaOnly
-        );
-        if want_kafka && config.kafka.enabled {
+        if config.uses_kafka() {
             let built = kafka_config
                 .ok_or_else(|| {
                     DlqError::Kafka(
@@ -832,8 +831,7 @@ fn build_backends(
     }
 
     // File second (fallback in cascade) -- always available.
-    let want_file = matches!(mode, DlqMode::Cascade | DlqMode::FanOut | DlqMode::FileOnly);
-    if want_file && config.file.enabled {
+    if config.uses_file() {
         let built = FileDlqInner::new(&config.file, service_name).map(DlqBackend::File);
         keep_started(&mut backends, "file", built);
     }
@@ -849,7 +847,7 @@ fn build_backends(
 
     // A backend after Kafka takes what the broker never acks, so that is no loss.
     #[cfg(feature = "dlq-kafka")]
-    if mode == DlqMode::Cascade
+    if config.mode == DlqMode::Cascade
         && backends.len() > 1
         && let Some(DlqBackend::Kafka(kafka)) = backends.first_mut()
     {
