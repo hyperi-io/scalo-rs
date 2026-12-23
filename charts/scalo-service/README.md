@@ -62,7 +62,7 @@ Before rendering a thin chart, fetch the library into its `charts/` with `helm d
 
 A release pipeline runs these steps after it builds the image. Nothing here depends on a particular tool: they reproduce a thin chart by hand or in any language.
 
-1. Validate the contract. Pick `schema/deployment-contract.v<N>.schema.json` for the contract's `schema_version`. No such file means this library release cannot render that contract. The contract must validate against it without error.
+1. Validate the contract. Pick `schema/deployment-contract.v<N>.schema.json` for the contract's `schema_version`. With no such file, this release can't render the contract. The contract must validate against it.
 2. Copy the skeleton. Copy `skeleton/` to a directory named after the contract's `app_name`.
 3. Write `files/contract.json`. The contract, byte for byte as the service emitted or committed it.
 4. Fill in `Chart.yaml`. Set `name` to `app_name`, `version` to the service's release version, and `appVersion` to the image tag exactly as pushed, `v` included. Set `description` to the contract's when it has one. Replace `dependencies` with one entry: `name: scalo-service`, the library `version`, and the `repository` it is pulled from.
@@ -86,8 +86,8 @@ Each object the library renders, its name, and the condition that renders it.
 | Deployment | `<fullname>` | always |
 | Service | `<fullname>` | always, with the `metrics` port and every open port |
 | Public Service | `<fullname>-public`, `<fullname>-public-udp` | `publicService.enabled`, for `public` ports |
-| ConfigMap | `<fullname>-config` | the contract names a `config_mount_path` |
-| File-set ConfigMap | `<fullname>-<set>` | per `fileSets` entry |
+| ConfigMap | `<fullname>-config-<hash>` | the contract names a `config_mount_path` |
+| File-set ConfigMap | `<fullname>-<set>-<hash>` | per `fileSets` entry |
 | ServiceAccount | `serviceAccount.name`, else `<fullname>` | `serviceAccount.create`, else the contract |
 | PersistentVolumeClaim | `<fullname>-<path name>` | per persistent writable path without `existingClaim` |
 | PodDisruptionBudget | `<fullname>` | `replicaCount` or the autoscaler floor is two or more |
@@ -104,7 +104,9 @@ Each object the library renders, its name, and the condition that renders it.
 
 A persistent writable path is a claim beside a Deployment that recreates its pod, not a StatefulSet: the claim keeps the name `<fullname>-<path name>` across upgrades, where a StatefulSet's claim template names claims after the set and the ordinal.
 
-The config file and every file set sit base64-encoded under the ConfigMap's `binaryData`, because Helm deletes the text `<no value>` from anything it renders as plain data. A value holding it would otherwise reach the pod as an empty string or a null. The mounted files are the plain bytes, and base64 adds a third to their size inside the ConfigMap's 1 MiB limit.
+A ConfigMap's hash covers what rolls the pods: the config outside `hot_paths`, or the set's files. An old pod that restarts mid-rollout mounts its own config, and Argo CD deletes the old ConfigMap last. A sidecar includes `scalo-service.configMapName` or `scalo-service.fileSetName`.
+
+The config file and every file set sit base64-encoded under the ConfigMap's `binaryData`, because Helm deletes the text `<no value>` from plain data. The mounted files are the plain bytes, and base64 adds a third to their size inside the ConfigMap's 1 MiB limit.
 
 ## Contract fields the library reads
 
@@ -237,7 +239,7 @@ Each standard value the thin chart accepts, its default, and what it sets.
 
 ### Values schema
 
-`skeleton/values.schema.json` types these keys. It marks `replicaCount`, `resources`, `keda`, `autoscaling`, `terminationGracePeriodSeconds` and `pdb` as big dials, and the probes, scheduling, `otel`, `versionCheck` and `reload` as small ones, with the same `x-scalo-dial` keyword app dials carry. Objects stay open to keys it does not list.
+`skeleton/values.schema.json` types these keys. It marks `replicaCount`, `resources`, `keda`, `autoscaling`, `terminationGracePeriodSeconds` and `pdb` as big dials, and the probes, scheduling, `otel`, `versionCheck` and `reload` as small ones, with the same `x-scalo-dial` keyword app dials carry.
 
 ### Workload notes
 

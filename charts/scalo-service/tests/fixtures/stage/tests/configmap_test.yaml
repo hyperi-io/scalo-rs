@@ -7,12 +7,41 @@ tests:
     asserts:
       - equal:
           path: metadata.name
-          value: event-stage-config
+          value: event-stage-config-48ab533ea0
+      - equal:
+          path: metadata.annotations
+          value:
+            argocd.argoproj.io/sync-options: PruneLast=true
       - equal:
           path: binaryData["config.yaml"]
           value: e30K
       - notExists:
           path: data
+
+  # 48ab533ea0 opens the sha256 of "config.yaml\n{}\n". An old pod that restarts
+  # mid-rollout mounts its own config only while the two names differ.
+  - it: names a second ConfigMap for a change that rolls the pods
+    set:
+      config.buffer.flush_rows: 5000
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^event-stage-config-[0-9a-f]{10}$
+      - notEqual:
+          path: metadata.name
+          value: event-stage-config-48ab533ea0
+
+  - it: keeps commonAnnotations' own sync options beside PruneLast
+    set:
+      commonAnnotations:
+        argocd.argoproj.io/sync-options: ServerSideApply=true,PruneLast=true
+        team: ingest
+    asserts:
+      - equal:
+          path: metadata.annotations
+          value:
+            argocd.argoproj.io/sync-options: ServerSideApply=true,PruneLast=true
+            team: ingest
 
   # base64 of:
   #   buffer:
@@ -60,7 +89,7 @@ tests:
           path: binaryData["config.yaml"]
           value: YnVmZmVyOiB7fQpyb3V0ZXM6Ci0gbmFtZTogYQpzb3VyY2U6CiAgZ3JvdXBfaWQ6IGtlcHQK
 
-  # A hot path leaves the checksum only: the file the app reloads still holds it.
+  # A hot path leaves the checksum and the name only: the file the app reloads holds it.
   # base64 of:
   #   rules:
   #     name: ingest
@@ -73,6 +102,9 @@ tests:
       - equal:
           path: binaryData["config.yaml"]
           value: cnVsZXM6CiAgbmFtZTogaW5nZXN0Cg==
+      - equal:
+          path: metadata.name
+          value: event-stage-config-48ab533ea0
 
   # Helm deletes the text `<no value>` from rendered output, so a config sent as
   # plain data reaches the pod as `tag:`, a null. The expected value is the
