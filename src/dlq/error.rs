@@ -44,6 +44,15 @@ pub enum DlqError {
     #[error("all DLQ backends failed: {0}")]
     AllBackendsFailed(String),
 
+    /// The DLQ is enabled with no backend for its mode to write to.
+    #[error("DLQ mode {mode} has no backend to write to: {reason}")]
+    NoBackend {
+        /// The mode as config writes it, such as `kafka_only`.
+        mode: &'static str,
+        /// What leaves it with none.
+        reason: &'static str,
+    },
+
     /// DLQ is disabled or not configured.
     #[error("DLQ not configured")]
     NotConfigured,

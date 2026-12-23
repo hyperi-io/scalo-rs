@@ -66,6 +66,7 @@ impl<T> FlatVar<T> {
 /// A name set before the last of them wins, empty or not, and an alias or the
 /// fallback logs a deprecation warning. Every name is noted as a flat lookup,
 /// so `warn_single_underscore_env` leaves it alone.
+#[cfg(feature = "transport-kafka-config")]
 pub(crate) fn flat_env_lookup(
     prefix: &str,
     suffix: &str,

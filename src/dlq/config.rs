@@ -32,6 +32,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::error::DlqError;
+
 // Re-export RotationPeriod from the shared io module so existing consumers
 // of `dlq::RotationPeriod` continue to work without changes.
 use crate::compression::{Codec, Compression};
@@ -130,6 +132,60 @@ impl Default for DlqConfig {
         }
     }
 }
+
+impl DlqConfig {
+    /// Check that an enabled DLQ has a backend to write to: one this build
+    /// compiles in, that the mode uses and that is switched on. Call it once env
+    /// overrides are applied, so `config-check` reports it.
+    ///
+    /// A backend that passes here can still fail to start, on a missing broker
+    /// config or a read-only path.
+    ///
+    /// # Errors
+    ///
+    /// [`DlqError::NoBackend`], naming the mode and what leaves it with none.
+    pub fn validate(&self) -> Result<(), DlqError> {
+        // HTTP serves every mode.
+        let backends = [
+            self.uses_file(),
+            #[cfg(feature = "dlq-kafka")]
+            self.uses_kafka(),
+            #[cfg(feature = "dlq-http")]
+            self.http.enabled,
+        ];
+        if !self.enabled || backends.contains(&true) {
+            return Ok(());
+        }
+        let has_kafka = cfg!(feature = "dlq-kafka");
+        let (mode, reason) = match self.mode {
+            DlqMode::KafkaOnly if has_kafka => ("kafka_only", "`kafka.enabled` is false"),
+            DlqMode::KafkaOnly => ("kafka_only", NO_KAFKA),
+            DlqMode::FileOnly => ("file_only", "`file.enabled` is false"),
+            DlqMode::Cascade => ("cascade", ALL_OFF),
+            DlqMode::FanOut => ("fan_out", ALL_OFF),
+        };
+        Err(DlqError::NoBackend { mode, reason })
+    }
+
+    /// Whether the mode uses the Kafka backend and it is switched on.
+    #[cfg(feature = "dlq-kafka")]
+    pub(super) fn uses_kafka(&self) -> bool {
+        self.kafka.enabled && self.mode != DlqMode::FileOnly
+    }
+
+    /// Whether the mode uses the file backend and it is switched on.
+    pub(super) fn uses_file(&self) -> bool {
+        self.file.enabled && self.mode != DlqMode::KafkaOnly
+    }
+}
+
+const NO_KAFKA: &str = "this build has no Kafka backend (cargo feature `dlq-kafka`)";
+
+const ALL_OFF: &str = if cfg!(feature = "dlq-kafka") {
+    "`file.enabled` and `kafka.enabled` are false"
+} else {
+    "`file.enabled` is false, and this build has no Kafka backend (cargo feature `dlq-kafka`)"
+};
 
 /// The flat env vars of [`DlqConfig`], each named after its field path with
 /// the dots as underscores. The file's `compress_rotated`, `file_mode` and
@@ -416,6 +472,57 @@ mod tests {
         assert_eq!(config.file.to_writer_config().max_age_days, 30);
         assert_eq!(config.file.compress_rotated, Compression::new(Codec::Gzip));
         assert_eq!(config.file.rotation, RotationPeriod::Hourly);
+    }
+
+    /// An enabled DLQ needs a backend this build has, and the error says why the
+    /// mode has none.
+    #[test]
+    fn an_enabled_dlq_with_no_backend_is_rejected() {
+        let kafka = cfg!(feature = "dlq-kafka");
+        let needs_kafka = if kafka { None } else { Some("`dlq-kafka`") };
+        let kafka_off = needs_kafka.or(Some("`kafka.enabled`"));
+        // (enabled, mode, file on, kafka on, what the error names)
+        let rows = [
+            (true, "cascade", true, true, None),
+            (true, "cascade", false, true, needs_kafka),
+            (true, "cascade", false, false, Some("`file.enabled`")),
+            (true, "fan_out", false, false, Some("`file.enabled`")),
+            (true, "file_only", true, false, None),
+            (true, "file_only", false, true, Some("`file.enabled`")),
+            (true, "kafka_only", true, true, needs_kafka),
+            (true, "kafka_only", true, false, kafka_off),
+            (false, "kafka_only", false, false, None),
+        ];
+        for (enabled, mode, file_on, kafka_on, want) in rows {
+            let written = serde_json::json!({
+                "enabled": enabled,
+                "mode": mode,
+                "file": { "enabled": file_on },
+                "kafka": { "enabled": kafka_on },
+            });
+            let config: DlqConfig = serde_json::from_value(written.clone()).expect("load");
+            let found = config.validate().err().map(|e| e.to_string());
+            match want {
+                None => assert_eq!(found, None, "{written}"),
+                Some(part) => {
+                    let found = found.unwrap_or_else(|| panic!("accepted {written}"));
+                    assert!(found.contains(mode) && found.contains(part), "{found}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "dlq-http")]
+    #[test]
+    fn an_http_backend_serves_every_mode() {
+        let mut config = DlqConfig {
+            mode: DlqMode::FileOnly,
+            ..DlqConfig::default()
+        };
+        config.file.enabled = false;
+        assert!(config.validate().is_err());
+        config.http.enabled = true;
+        assert!(config.validate().is_ok());
     }
 
     #[cfg(feature = "dlq-kafka")]

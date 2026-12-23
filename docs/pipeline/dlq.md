@@ -84,6 +84,14 @@ A backend that cannot start is left out, and the others run. On a read-only root
 
 With no backend running the DLQ stays enabled and logs an ERROR at start. `write_confirmed` then returns `Err(DlqError::AllBackendsFailed(..))`, so a caller holding a source acknowledgement keeps it and nothing is lost, and the pipeline holds the block until a restart finds a backend. `send` and `try_send` hold no acknowledgement, so they count the entry in `dropped()` as a disabled DLQ does.
 
+`DlqConfig::validate()` rejects a config that can never start a backend, such as `mode: kafka_only` in a build without `dlq-kafka`. Call it at the end of `load_config`, after `apply_flat_env`, so `config-check` and startup both report it:
+
+```rust
+config.dlq.validate().map_err(|e| CliError::Config(e.to_string()))?;
+```
+
+`Dlq::spawn` doesn't reject one, because an app that answers an error by running with no DLQ would drop the records this one holds.
+
 ---
 
 ## Configuration
