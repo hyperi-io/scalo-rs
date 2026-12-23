@@ -48,8 +48,20 @@ tests:
     asserts:
       - equal:
           path: metadata.name
-          value: event-stage-transforms
+          value: event-stage-transforms-3e914a536d
         template: filesets.yaml
+      - equal:
+          path: metadata.annotations
+          value:
+            argocd.argoproj.io/sync-options: PruneLast=true
+        template: filesets.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: fileset-transforms
+            configMap:
+              name: event-stage-transforms-3e914a536d
+        template: deployment.yaml
       # base64 of "  .indented = true\n.flat = true\n"
       - equal:
           path: binaryData["main.vrl"]
@@ -68,6 +80,23 @@ tests:
       - exists:
           path: spec.template.metadata.annotations["checksum/files"]
         template: deployment.yaml
+
+  - it: names a second ConfigMap for a file set whose files change
+    template: filesets.yaml
+    set:
+      fileSets:
+        transforms:
+          mountPath: /etc/event-stage-transforms
+          files:
+            - name: main.vrl
+              content: ".changed = true\n"
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^event-stage-transforms-[0-9a-f]{10}$
+      - notEqual:
+          path: metadata.name
+          value: event-stage-transforms-3e914a536d
 
   # Helm deletes the text `<no value>` from rendered output, so a file sent as
   # plain data reaches the pod with `.tag = ""`. The expected value is the
