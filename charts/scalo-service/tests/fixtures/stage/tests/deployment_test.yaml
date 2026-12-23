@@ -59,7 +59,7 @@ tests:
             app.kubernetes.io/name: event-stage-eu
       - equal:
           path: spec.template.spec.volumes[0].configMap.name
-          value: event-stage-eu-config
+          value: event-stage-eu-config-48ab533ea0
 
   - it: leaves replicas to KEDA while the contract turns it on
     asserts:
