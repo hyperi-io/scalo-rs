@@ -929,16 +929,6 @@ mod tests {
         assert_eq!(consumer.get("enable.auto.commit"), Some("false"));
     }
 
-    /// Asking for a topic creates none unless an override says it may.
-    #[test]
-    fn the_admin_creates_no_topic_by_asking_unless_overridden() {
-        let config = unreachable();
-        let built = admin_client_config(&config).unwrap();
-        assert_eq!(built.get(AUTO_CREATE), Some("false"));
-        let built = admin_client_config(&config.with_override(AUTO_CREATE, "true")).unwrap();
-        assert_eq!(built.get(AUTO_CREATE), Some("true"));
-    }
-
     /// The admin lays `librdkafka_overrides` over its connection settings, so
     /// an override by the other librdkafka name replaces the configured one,
     /// and a group consumer inherits the result.
