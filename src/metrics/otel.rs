@@ -273,6 +273,11 @@ struct ResolvedOtelConfig {
     resource_attributes: std::collections::HashMap<String, String>,
 }
 
+/// The endpoint `config` pushes to, its port included.
+pub(super) fn push_endpoint(config: &OtelMetricsConfig) -> String {
+    resolve_config(config).endpoint
+}
+
 /// Resolve OTel config with env var overrides.
 fn resolve_config(config: &OtelMetricsConfig) -> ResolvedOtelConfig {
     let protocol = match crate::otel_endpoint::env_protocol_is_http("METRICS") {
