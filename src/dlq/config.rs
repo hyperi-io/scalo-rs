@@ -135,8 +135,9 @@ impl Default for DlqConfig {
 
 impl DlqConfig {
     /// Check that an enabled DLQ has a backend to write to: one this build
-    /// compiles in, that the mode uses and that is switched on. Call it once env
-    /// overrides are applied, so `config-check` reports it.
+    /// compiles in, that the mode uses, that is switched on and whose own
+    /// settings let it start. Call it once env overrides are applied, so
+    /// `config-check` reports it.
     ///
     /// A backend that passes here can still fail to start, on a missing broker
     /// config or a read-only path.
@@ -147,22 +148,32 @@ impl DlqConfig {
     pub fn validate(&self) -> Result<(), DlqError> {
         // HTTP serves every mode.
         let backends = [
-            self.uses_file(),
+            self.uses_file().then(|| {
+                let file = self.file.to_writer_config().check();
+                file.map_err(|e| format!("file: {e}"))
+            }),
             #[cfg(feature = "dlq-kafka")]
-            self.uses_kafka(),
+            self.uses_kafka().then_some(Ok(())),
             #[cfg(feature = "dlq-http")]
-            self.http.enabled,
+            self.http.enabled.then(|| self.http.check()),
         ];
-        if !self.enabled || backends.contains(&true) {
+        let used: Vec<Result<(), String>> = backends.into_iter().flatten().collect();
+        if !self.enabled || used.iter().any(Result::is_ok) {
             return Ok(());
         }
         let has_kafka = cfg!(feature = "dlq-kafka");
-        let (mode, reason) = match self.mode {
+        let (mode, none_on) = match self.mode {
             DlqMode::KafkaOnly if has_kafka => ("kafka_only", "`kafka.enabled` is false"),
             DlqMode::KafkaOnly => ("kafka_only", NO_KAFKA),
             DlqMode::FileOnly => ("file_only", "`file.enabled` is false"),
             DlqMode::Cascade => ("cascade", ALL_OFF),
             DlqMode::FanOut => ("fan_out", ALL_OFF),
+        };
+        let refused: Vec<String> = used.into_iter().filter_map(Result::err).collect();
+        let reason = if refused.is_empty() {
+            none_on.to_string()
+        } else {
+            refused.join(", and ")
         };
         Err(DlqError::NoBackend { mode, reason })
     }
@@ -512,9 +523,30 @@ mod tests {
         }
     }
 
+    /// A file backend whose settings refuse to start is no backend, unless
+    /// Kafka stands beside it.
+    #[test]
+    fn a_backend_its_own_settings_stop_does_not_count() {
+        let mut config = DlqConfig {
+            mode: DlqMode::FileOnly,
+            ..DlqConfig::default()
+        };
+        config.file.write.naming = crate::io::RotatedNaming::Numbered;
+        let refused = config.validate().expect_err("numbered with gzip");
+        assert!(
+            refused.to_string().contains("compress_rotated"),
+            "{refused}"
+        );
+        config.mode = DlqMode::Cascade;
+        assert_eq!(config.validate().is_ok(), cfg!(feature = "dlq-kafka"));
+        config.file.compress_rotated = Compression::NONE;
+        config.mode = DlqMode::FileOnly;
+        assert!(config.validate().is_ok());
+    }
+
     #[cfg(feature = "dlq-http")]
     #[test]
-    fn an_http_backend_serves_every_mode() {
+    fn an_http_backend_with_an_endpoint_serves_every_mode() {
         let mut config = DlqConfig {
             mode: DlqMode::FileOnly,
             ..DlqConfig::default()
@@ -522,6 +554,12 @@ mod tests {
         config.file.enabled = false;
         assert!(config.validate().is_err());
         config.http.enabled = true;
+        let refused = config.validate().expect_err("no endpoint");
+        assert!(
+            refused.to_string().contains("endpoint is empty"),
+            "{refused}"
+        );
+        config.http.endpoint = "http://localhost:1/dlq".into();
         assert!(config.validate().is_ok());
     }
 

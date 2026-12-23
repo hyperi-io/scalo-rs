@@ -247,6 +247,19 @@ pub(crate) fn age_limit(set: Option<u32>, default: u32, naming: RotatedNaming) -
 }
 
 impl FileWriterConfig {
+    /// Refuse settings no writer can start with.
+    ///
+    /// # Errors
+    ///
+    /// A `compress_rotated` codec rotation doesn't take, or what `naming:
+    /// numbered` can't apply.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        super::ROTATED_ACCEPTS
+            .check(self.compress_rotated)
+            .map_err(|e| e.to_string())?;
+        self.check_naming()
+    }
+
     /// Refuse what `naming: numbered` can't apply.
     ///
     /// # Errors

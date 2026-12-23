@@ -50,7 +50,7 @@ pub enum DlqError {
         /// The mode as config writes it, such as `kafka_only`.
         mode: &'static str,
         /// What leaves it with none.
-        reason: &'static str,
+        reason: String,
     },
 
     /// DLQ is disabled or not configured.
