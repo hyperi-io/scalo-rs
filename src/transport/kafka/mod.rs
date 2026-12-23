@@ -5260,7 +5260,6 @@ mod tests {
     // Producer config (the KafkaTransport path)
     // =========================================================================
 
-    /// The transport producer runs the sizing default, and librdkafka takes it.
     #[test]
     fn a_password_left_as_a_reference_is_noticed() {
         let cases = [
@@ -5270,16 +5269,17 @@ mod tests {
             ("pass:word", false),
             ("", false),
         ];
-        for (password, want) in cases {
+        for (written, want) in cases {
             let config = KafkaConfig {
-                sasl_password: Some(password.to_string().into()),
+                sasl_password: Some(written.to_string().into()),
                 ..KafkaConfig::default()
             };
-            assert_eq!(password_is_a_reference(&config), want, "{password}");
+            assert_eq!(password_is_a_reference(&config), want, "{written}");
         }
         assert!(!password_is_a_reference(&KafkaConfig::default()));
     }
 
+    /// The transport producer runs the sizing default, and librdkafka takes it.
     #[test]
     fn transport_producer_defaults_to_zstd_at_level_3() {
         let built = transport_producer_config(&KafkaConfig::default()).unwrap();
