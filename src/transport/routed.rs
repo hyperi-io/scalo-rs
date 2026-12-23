@@ -97,13 +97,14 @@
 //! once it has landed. The routed layer adds no `transport_sent_*` series.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::ack::{DeadLetterReason, SinkConfirmation};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::factory::AnySender;
 use super::traits::{TransportBase, TransportSender};
-use super::types::{BlockOutcome, SendResult};
+use super::types::{BlockOutcome, SendResult, TransportConfig};
 use super::work_batch::Record;
 
 /// A routing transport that dispatches `send()` to different backends
@@ -113,42 +114,205 @@ use super::work_batch::Record;
 /// data-based routing determines the destination.
 pub struct RoutedSender {
     /// Per-key route overrides.
-    routes: HashMap<String, AnySender>,
+    routes: HashMap<String, Route>,
     /// Default sender for keys not in the routes map.
-    default: Option<AnySender>,
+    default: Option<Route>,
     closed: std::sync::atomic::AtomicBool,
+    /// Set once a reload has handed the routes on, and locked while one runs.
+    /// Two successors could each close a route the other still uses.
+    succeeded: tokio::sync::Mutex<bool>,
+}
+
+/// One destination: its sender, which a [`reload`](RoutedSender::reload) shares
+/// with the sender it returns, and the config that built it.
+#[derive(Clone)]
+struct Route {
+    sender: Arc<AnySender>,
+    /// `None` for a sender the app built, which matches no config.
+    config: Option<Arc<TransportConfig>>,
+}
+
+impl Route {
+    fn built(sender: AnySender) -> Self {
+        Self {
+            sender: Arc::new(sender),
+            config: None,
+        }
+    }
+
+    async fn from_config(config: TransportConfig) -> TransportResult<Self> {
+        let sender = AnySender::from_transport_config(&config).await?;
+        Ok(Self {
+            sender: Arc::new(sender),
+            config: Some(Arc::new(config)),
+        })
+    }
+}
+
+/// The routes a [`reload`](RoutedSender::reload) took out of use.
+#[must_use = "a retired route is closed only by `close`"]
+pub struct RetiredRoutes(Vec<(String, Arc<AnySender>)>);
+
+impl RetiredRoutes {
+    /// The names of the routes, `default` for the default sender.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// Wait for the sends still using each route, then close it.
+    ///
+    /// The [`RoutedSender`] the reload was called on uses them until it is
+    /// dropped. A route still in use at `deadline` is closed anyway, so its
+    /// sends in flight can fail.
+    ///
+    /// # Errors
+    ///
+    /// The first error a route's close returned, once every route is closed.
+    pub async fn close(self, deadline: tokio::time::Instant) -> TransportResult<()> {
+        let mut outcome = Ok(());
+        for (name, sender) in self.0 {
+            while Arc::strong_count(&sender) > 1 {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::warn!(route = %name, "retired route closed while still in use");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let closed = sender.close().await;
+            outcome = outcome.and(closed);
+        }
+        outcome
+    }
 }
 
 impl RoutedSender {
     /// Create a new routed sender with explicit routes and optional default.
     #[must_use]
     pub fn new(routes: HashMap<String, AnySender>, default: Option<AnySender>) -> Self {
+        let routes = routes
+            .into_iter()
+            .map(|(name, sender)| (name, Route::built(sender)))
+            .collect();
+        Self::over(routes, default.map(Route::built))
+    }
+
+    fn over(routes: HashMap<String, Route>, default: Option<Route>) -> Self {
         Self {
             routes,
             default,
             closed: std::sync::atomic::AtomicBool::new(false),
+            succeeded: tokio::sync::Mutex::new(false),
         }
+    }
+
+    /// Every sender, the default last.
+    fn senders(&self) -> impl Iterator<Item = &AnySender> {
+        self.routes
+            .values()
+            .chain(self.default.as_ref())
+            .map(|route| &*route.sender)
     }
 
     /// Create from a map of key -> `TransportConfig` plus a default config.
     ///
     /// Each route gets its own `AnySender` created from the corresponding config.
     pub async fn from_route_configs(
-        routes: HashMap<String, super::TransportConfig>,
-        default_config: Option<super::TransportConfig>,
+        routes: HashMap<String, TransportConfig>,
+        default_config: Option<TransportConfig>,
     ) -> TransportResult<Self> {
-        let mut senders = HashMap::with_capacity(routes.len());
-        for (key, config) in routes {
-            let sender = AnySender::from_transport_config(&config).await?;
-            senders.insert(key, sender);
+        let empty = Self::over(HashMap::new(), None);
+        let (sender, _) = empty.reload(routes, default_config).await?;
+        Ok(sender)
+    }
+
+    /// The sender for a changed set of routes, and the routes it no longer
+    /// uses.
+    ///
+    /// A route whose config is unchanged keeps its sender and what it has in
+    /// flight. New and changed ones are built first, so on an error this sender
+    /// goes on as it was. Put the new sender where this one is, drop this one
+    /// and [`close`](RetiredRoutes::close) the retired routes. Don't close this
+    /// one, because the new one shares its senders.
+    ///
+    /// A sender handed to [`new`](Self::new) matches no config, so it's always
+    /// retired. A changed route that listens or spools can't be built at the
+    /// address or path the old one holds, so change that too.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::Closed`] when this sender is closed,
+    /// [`TransportError::Config`] when a reload of it has already succeeded, or
+    /// the first error from building a route.
+    pub async fn reload(
+        &self,
+        routes: HashMap<String, TransportConfig>,
+        default_config: Option<TransportConfig>,
+    ) -> TransportResult<(Self, RetiredRoutes)> {
+        // A config is several KiB, so the build is boxed off the caller's future.
+        Box::pin(self.succeed(routes, default_config)).await
+    }
+
+    async fn succeed(
+        &self,
+        routes: HashMap<String, TransportConfig>,
+        default_config: Option<TransportConfig>,
+    ) -> TransportResult<(Self, RetiredRoutes)> {
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(TransportError::Closed);
         }
-
-        let default = match default_config {
-            Some(cfg) => Some(AnySender::from_transport_config(&cfg).await?),
-            None => None,
-        };
-
-        Ok(Self::new(senders, default))
+        let mut succeeded = self.succeeded.lock().await;
+        if *succeeded {
+            return Err(TransportError::Config(
+                "this routed sender was already reloaded: reload the one that replaced it".into(),
+            ));
+        }
+        let mut next = HashMap::with_capacity(routes.len());
+        let mut default = None;
+        let mut built: Vec<Arc<AnySender>> = Vec::new();
+        let wanted: Vec<(Option<String>, TransportConfig)> = routes
+            .into_iter()
+            .map(|(name, config)| (Some(name), config))
+            .chain(default_config.map(|config| (None, config)))
+            .collect();
+        for (name, config) in wanted {
+            let current = match &name {
+                Some(name) => self.routes.get(name),
+                None => self.default.as_ref(),
+            };
+            let route = match current {
+                Some(route) if route.config.as_deref() == Some(&config) => route.clone(),
+                _ => match Box::pin(Route::from_config(config)).await {
+                    Ok(route) => {
+                        built.push(Arc::clone(&route.sender));
+                        route
+                    }
+                    Err(e) => {
+                        for sender in built {
+                            let _ = sender.close().await;
+                        }
+                        return Err(e);
+                    }
+                },
+            };
+            match name {
+                Some(name) => drop(next.insert(name, route)),
+                None => default = Some(route),
+            }
+        }
+        let next = Self::over(next, default);
+        let retired = self
+            .routes
+            .iter()
+            .map(|(name, route)| (name.as_str(), route))
+            .chain(self.default.iter().map(|route| ("default", route)))
+            .filter(|(_, old)| {
+                let mut kept = next.routes.values().chain(next.default.as_ref());
+                !kept.any(|new| Arc::ptr_eq(&new.sender, &old.sender))
+            })
+            .map(|(name, old)| (name.to_owned(), Arc::clone(&old.sender)))
+            .collect();
+        *succeeded = true;
+        Ok((next, RetiredRoutes(retired)))
     }
 
     /// Get the list of configured route keys.
@@ -177,10 +341,10 @@ impl RoutedSender {
         let mut out: Vec<(&str, bool)> = self
             .routes
             .iter()
-            .map(|(name, sender)| (name.as_str(), sender.is_healthy()))
+            .map(|(name, route)| (name.as_str(), route.sender.is_healthy()))
             .collect();
         if let Some(ref default) = self.default {
-            out.push(("default", default.is_healthy()));
+            out.push(("default", default.sender.is_healthy()));
         }
         out
     }
@@ -201,8 +365,7 @@ impl RoutedSender {
         if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
-        self.routes.values().any(AnySender::is_healthy)
-            || self.default.as_ref().is_some_and(AnySender::is_healthy)
+        self.senders().any(AnySender::is_healthy)
     }
 
     /// Send to ONE named destination, with the wire key supplied separately.
@@ -338,7 +501,10 @@ impl RoutedSender {
 
     /// The sender a key routes to: its route, else the default.
     fn resolve(&self, key: &str) -> Option<&AnySender> {
-        self.routes.get(key).or(self.default.as_ref())
+        self.routes
+            .get(key)
+            .or(self.default.as_ref())
+            .map(|route| &*route.sender)
     }
 }
 
@@ -347,11 +513,8 @@ impl TransportBase for RoutedSender {
         self.closed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         // Close all route senders
-        for sender in self.routes.values() {
+        for sender in self.senders() {
             sender.close().await?;
-        }
-        if let Some(ref default) = self.default {
-            default.close().await?;
         }
         Ok(())
     }
@@ -361,9 +524,7 @@ impl TransportBase for RoutedSender {
             return false;
         }
         // Healthy if all configured senders are healthy
-        let routes_healthy = self.routes.values().all(|s| s.is_healthy());
-        let default_healthy = self.default.as_ref().is_none_or(|s| s.is_healthy());
-        routes_healthy && default_healthy
+        self.senders().all(AnySender::is_healthy)
     }
 
     fn name(&self) -> &'static str {
@@ -373,9 +534,7 @@ impl TransportBase for RoutedSender {
     /// The weakest guarantee across every route and the default, since a
     /// block can reach any of them. `Acknowledged` with no sender at all.
     fn delivery_guarantee(&self) -> DeliveryGuarantee {
-        self.routes
-            .values()
-            .chain(self.default.as_ref())
+        self.senders()
             .map(AnySender::delivery_guarantee)
             .min()
             .unwrap_or(DeliveryGuarantee::Acknowledged)
@@ -590,9 +749,7 @@ impl TransportSender for RoutedSender {
     /// The weakest confirmation across every route and the default, since a
     /// block can reach any of them.
     fn confirms_delivery(&self) -> SinkConfirmation {
-        self.routes
-            .values()
-            .chain(self.default.as_ref())
+        self.senders()
             .map(AnySender::confirms_delivery)
             .reduce(SinkConfirmation::weakest)
             .unwrap_or_default()
@@ -1540,5 +1697,71 @@ mod tests {
             21,
             "three 7-byte records landed:\n{rendered}"
         );
+    }
+
+    /// A reload keeps the sender of an unchanged route, replaces a changed one,
+    /// retires what's gone, and changes nothing when a route fails to build.
+    #[cfg(feature = "transport-memory")]
+    #[tokio::test]
+    async fn a_reload_rebuilds_only_what_changed() {
+        let memory = |buffer_size: usize| -> TransportConfig {
+            serde_json::from_value(serde_json::json!({
+                "type": "memory",
+                "delivery": "none",
+                "memory": {"buffer_size": buffer_size},
+            }))
+            .expect("the config parses")
+        };
+        let routes = |sizes: &[(&str, usize)]| -> HashMap<String, TransportConfig> {
+            let route = |(name, size): &(&str, usize)| ((*name).to_string(), memory(*size));
+            sizes.iter().map(route).collect()
+        };
+        let first = routes(&[("same", 4), ("changed", 4), ("gone", 4)]);
+        let old = RoutedSender::from_route_configs(first, Some(memory(4)))
+            .await
+            .unwrap();
+
+        let broken: TransportConfig =
+            serde_json::from_value(serde_json::json!({"type": "no-such-type"})).unwrap();
+        let mut bad = routes(&[("same", 4), ("changed", 8)]);
+        bad.insert("broken".into(), broken);
+        assert!(old.reload(bad, Some(memory(4))).await.is_err());
+        assert!(
+            old.is_healthy(),
+            "a failed reload leaves the sender working"
+        );
+
+        let second = routes(&[("same", 4), ("changed", 8), ("new", 4)]);
+        let (next, retired) = old.reload(second, Some(memory(4))).await.unwrap();
+        let shared = |name: &str| {
+            let (old, next) = (old.resolve(name).unwrap(), next.resolve(name).unwrap());
+            std::ptr::eq(old, next)
+        };
+        assert!(shared("same") && shared("no such route, so the default"));
+        assert!(!shared("changed"));
+        let again = old.reload(HashMap::new(), None).await;
+        std::assert_matches!(again.err(), Some(TransportError::Config(_)));
+        let mut names: Vec<&str> = retired.names().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["changed", "gone"]);
+
+        // Closing waits for the old sender to go, and leaves the shared route open.
+        let closing = tokio::spawn(
+            retired.close(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!closing.is_finished(), "the old sender still uses them");
+        drop(old);
+        closing.await.unwrap().unwrap();
+        assert!(next.is_healthy());
+        assert!(
+            next.send("same", bytes::Bytes::from_static(b"x"))
+                .await
+                .is_ok()
+        );
+
+        next.close().await.unwrap();
+        let refused = next.reload(HashMap::new(), None).await;
+        std::assert_matches!(refused.err(), Some(TransportError::Closed));
     }
 }

@@ -39,7 +39,7 @@ fn compression_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 /// # Both
 ///
 /// Set both for bidirectional communication (e.g., a relay node).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct GrpcConfig {

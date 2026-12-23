@@ -172,7 +172,7 @@ pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
 pub use resolver::ConnectResolver;
-pub use routed::RoutedSender;
+pub use routed::{RetiredRoutes, RoutedSender};
 pub use traits::{
     CommitToken, FromCascade, HealthcheckConfig, RecvBatch, RecvLimits, Transport, TransportBase,
     TransportReceiver, TransportSender, boot_healthcheck,

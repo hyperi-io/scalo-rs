@@ -57,7 +57,7 @@ pub const OTLP_ACCEPTS: Accepts =
 
 /// OTLP transport configuration, read from `transport.otlp` or from the
 /// `otlp` section of a [`TransportConfig`](crate::transport::TransportConfig).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OtlpConfig {
     /// Collector base URL, `http://localhost` by default. An `http://` URL

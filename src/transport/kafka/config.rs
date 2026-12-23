@@ -316,7 +316,7 @@ impl SelfRegulationProfile {
 ///
 /// All fields are `Option<T>`: `None` means "use the profile default".
 /// An explicit `Some(v)` wins over the profile default.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 pub struct ConsumerKnobs {
     /// Minimum bytes the broker must have ready before responding to a Fetch.
@@ -372,7 +372,7 @@ pub struct ConsumerKnobs {
 /// Named producer sizing knobs.
 ///
 /// All fields are `Option<T>`: `None` means "use the profile default".
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 pub struct ProducerKnobs {
     /// Maximum bytes per MessageSet (librdkafka `batch.size`, default 1 MiB).
@@ -462,7 +462,7 @@ pub struct ProducerKnobs {
 /// The raw maps are logged (one line per key) when they override a property
 /// that the sizing surface depends on (the fetch byte sizes and
 /// `enable.auto.commit`).
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 pub struct KafkaSizingConfig {
     /// Sizing profile (throughput / balanced / low_latency).
@@ -1019,7 +1019,7 @@ fn raw_settings<'a>(
 /// When auto-discovering topics, if a topic with `preferred_suffix` exists
 /// for a base name, the topic with `suppressed_suffix` for that same base
 /// is removed. Default: `_load` suppresses `_land`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 pub struct SuppressionRule {
     /// The suffix of the preferred (kept) topic.
@@ -1103,7 +1103,7 @@ pub const HIGH_THROUGHPUT_CONSUMER_DEFAULTS: &[(&str, &str)] = PRODUCTION_PROFIL
 ///
 /// Uses a profile-based system where profiles provide opinionated defaults,
 /// and `librdkafka_overrides` allows overriding any setting.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[allow(clippy::struct_excessive_bools)] // Kafka config legitimately has many boolean flags
 pub struct KafkaConfig {
