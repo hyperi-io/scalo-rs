@@ -141,6 +141,8 @@ The batch processor coalesces spans every 5 seconds
 (`batch_scheduled_delay_ms`) with a 2 048-span queue (`batch_max_queue_size`).
 Tune both for high-volume services.
 
+An exporter stays off and logs a warning when its endpoint is one of the app's own `ServiceApp::otlp_listeners`, so an app that receives OTLP doesn't take in its own telemetry.
+
 The span resource has the replica's identity, the same as the metrics
 resource: see [metrics.md](metrics.md#otel-units-and-resource).
 

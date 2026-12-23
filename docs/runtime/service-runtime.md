@@ -165,6 +165,8 @@ pub trait ServiceApp: Sized {
     // Optional -- defaults provided.
     fn command(&self) -> Option<&StandardCommand> { None }
     fn on_config_loaded(&self, _: &Self::Config) {}
+    // An app that receives OTLP names its listeners, so scalo doesn't export to them.
+    fn otlp_listeners(&self, _: &Self::Config) -> Vec<SocketAddr> { vec![] }
     fn work_state(&self, _: &Self::Config) -> WorkState { WorkState::Active }           // cfg: lifecycle
     fn readiness_check(&self, _: &Self::Config) -> Option<ReadinessFn> { None }
     fn scaling_components(&self, _: &Self::Config) -> Vec<ScalingComponent> { vec![] }  // cfg: scaling

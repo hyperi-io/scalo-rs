@@ -527,10 +527,7 @@ fn install_recorders(
     #[cfg(all(feature = "otel-metrics", not(feature = "metrics")))]
     {
         if !config.otel.is_active() {
-            tracing::info!(
-                reason = otel_types::inactive_reason(&config.otel),
-                "OTLP metric push disabled"
-            );
+            otel_types::log_inactive(&config.otel);
             return RecorderSetup {
                 otel_provider: None,
             };
@@ -580,10 +577,7 @@ fn install_recorders(
         let (prom_recorder, prom_handle) = prometheus_recorder(config.idle_timeout);
 
         if !config.otel.is_active() {
-            tracing::info!(
-                reason = otel_types::inactive_reason(&config.otel),
-                "OTLP metric push disabled; serving Prometheus scrape only"
-            );
+            otel_types::log_inactive(&config.otel);
             return RecorderSetup {
                 prom_handle: Some(install_prom_only(
                     &config.namespace,
