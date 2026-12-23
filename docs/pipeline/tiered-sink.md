@@ -153,6 +153,35 @@ A `circuit_reset_timeout_ms` below `send_timeout_ms` logs a WARN naming both whe
 
 ---
 
+## From transport config
+
+Any sender the factory builds takes a `tiered` section beside its own, with the keys above. That covers a route of a [`RoutedSender`](../transport/routing.md), so each destination has its own spool. Give each one its own `spool_path`.
+
+```yaml
+transport:
+  output:
+    type: kafka
+    delivery: flush          # a spilled record isn't acknowledged yet
+    kafka:
+      brokers: ["kafka:9092"]
+    tiered:
+      spool_path: /var/lib/myapp/spool/kafka
+      max_spool_bytes: 1073741824
+```
+
+| The sink's answer | `SendResult` |
+| --- | --- |
+| Sent, or spilled | `Ok` |
+| `SpoolFull`, `DiskUnavailable`, or a spool write that fails | `Backpressured` |
+| `DeadLetter` | `FilteredDlq` once the rest of the block is sent, or `Reject` with the destination's cause |
+| `Sink` | `Fatal` |
+
+The sender's name is `tiered`. The factory rejects the default `delivery: ack`, because its guarantee is `Written` at most. With `when_full: drop_newest` an `Ok` can be a dropped record, so that needs `delivery: none`. It confirms a local write to an acknowledging source only with `sync_on_spill: true`.
+
+It's healthy while its destination is, or while the spool has room. `close()` waits for the sends and the drain in flight, then syncs. What's in the spool replays at the next start.
+
+---
+
 ## API surface
 
 The methods and types a caller uses, with the longer notes after the table.
