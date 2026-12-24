@@ -152,6 +152,8 @@ if log_debounced(&LAST_WARN, 5_000) { tracing::warn!("udp recv backlog"); }
 Pair sampled / debounced calls with a metric counter -- the helper gates
 emission, the metric has the count.
 
+A call that logs text a sender controls cuts the text to a short prefix and is gated by `log_debounced`.
+
 For service-wide dedup of identical events (different sites, same signature), set
 `LOG_THROTTLE_ENABLED=1`. The `tracing-throttle` layer dedups by event signature
 with a token bucket, and high-cardinality fields (`request_id`, `trace_id`,
