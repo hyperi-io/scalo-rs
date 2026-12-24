@@ -215,7 +215,7 @@ writing any extra code:
 
 - `run` is the default: the full lifecycle, ending in `run_service`.
 - `version` prints `version_info()` and exits.
-- `config-check` loads the logger and config, prints a summary, and exits non-zero on failure.
+- `config-check` loads the logger and config, prints a summary, and exits non-zero on failure. An env var whose value can't be read, such as a mistyped mode, is a failure here and a WARN under `run`.
 - `metrics-manifest` loads config (best-effort, for `metrics.namespace`), describes the scalo runtime set, calls `register_metrics` and prints the manifest JSON to stdout. Warnings go to stderr.
 - `generate-artefacts --output-dir <dir> [--memory-profile <file>]` loads config once, best-effort, and writes `metrics-manifest.json`, `deployment-contract.json`, `container-manifest.json`, `Dockerfile.runtime`, and `config-schema.*` and `capability-catalog.*` when the contract has them. `--memory-profile` puts a `bench-memory` profile in the contract's `memory`. It writes nothing for a contract whose `default_config` binds a listener no port declares, or that sets `memory` in code.
 - `emit-dockerfile`, `emit-compose` and `emit-contract` print the full Dockerfile, the Docker Compose service fragment and the deployment contract JSON to stdout, from `deployment_contract`, with the `deployment` feature. Config loads best-effort as for `generate-artefacts`, and an app with no contract or an invalid one exits non-zero with an empty stdout.
