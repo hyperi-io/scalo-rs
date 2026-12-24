@@ -187,6 +187,28 @@ pub async fn boot_healthcheck<T: TransportBase>(
     }
 }
 
+/// The default [`TransportSender::send_batch_each`]: one `send_record` at a
+/// time. The first answer that stops a block is every later record's too.
+pub(crate) async fn send_in_turn<S: TransportSender + ?Sized>(
+    sender: &S,
+    records: &[Record],
+) -> Vec<SendResult> {
+    let mut results = Vec::with_capacity(records.len());
+    for record in records {
+        let result = sender.send_record(record).await;
+        let stops = result.stops_block();
+        results.push(result);
+        if stops {
+            break;
+        }
+    }
+    if let Some(stop) = results.last().filter(|r| r.stops_block()) {
+        let stop = stop.clone();
+        results.resize_with(records.len(), || stop.clone());
+    }
+    results
+}
+
 /// Send-side transport.
 ///
 /// The factory returns `AnySender` (enum dispatch) for runtime selection. With
@@ -283,9 +305,10 @@ pub trait TransportSender: TransportBase {
     /// Send a block and answer each record on its own.
     ///
     /// The result holds exactly one entry per record, in record order. A
-    /// caller dead-letters the `Reject`ed records, sends the `Backpressured`
-    /// and `RetryAfter` ones again, and releases the `Ok` ones without
-    /// resending them.
+    /// caller dead-letters the `Reject`ed and `FilteredDlq` records alike, as
+    /// which of the two an oversize record gets depends on the transport. It
+    /// sends the `Backpressured` and `RetryAfter` ones again, and releases the
+    /// `Ok` ones without resending them.
     ///
     /// The default sends each record with [`send_record`](Self::send_record).
     /// `Ok`, `FilteredDlq` and `Reject` do not stop the block. The first
@@ -294,22 +317,7 @@ pub trait TransportSender: TransportBase {
     /// before it awaits any delivery report overrides this, as it does
     /// [`send_batch`](Self::send_batch).
     fn send_batch_each(&self, records: &[Record]) -> impl Future<Output = Vec<SendResult>> + Send {
-        async move {
-            let mut results = Vec::with_capacity(records.len());
-            for record in records {
-                let result = self.send_record(record).await;
-                let stops = result.stops_block();
-                results.push(result);
-                if stops {
-                    break;
-                }
-            }
-            if let Some(stop) = results.last().filter(|r| r.stops_block()) {
-                let stop = stop.clone();
-                results.resize_with(records.len(), || stop.clone());
-            }
-            results
-        }
+        send_in_turn(self, records)
     }
 
     /// Send a block, answering by `deadline` whatever the destination does.
