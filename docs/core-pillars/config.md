@@ -123,7 +123,7 @@ Each form reads the named file once, and the text it read is both `T` and the ca
 
 The config type derives `Serialize` as well as `Deserialize`, because the env merge round-trips it. A `#[serde(skip)]` field comes back at its default, so set it after the call.
 
-`run_app` loads the config before it sets up logging, because the logger reads its settings from that config. So `load_typed` holds the lines it would log until a subscriber exists, and `logger::setup` emits them. An app that installs its own subscriber calls `config::log_deferred()` after doing so.
+`run_app` loads the config before it sets up logging, because the logger reads its settings from that config. So the lines `load_typed` and the env readers would log are held until a subscriber exists, and `logger::setup` emits them. An app holds its own with `config::warn_or_hold(message)`. An app that installs its own subscriber calls `config::log_deferred()` after doing so.
 
 ### Registered sections
 
@@ -235,6 +235,7 @@ The table lists the public calls of the config module, grouped by use.
 | `config::load_typed(path, prefix)` | An app's config struct, loaded in one call |
 | `config::load_typed_cascade(path, prefix, managed)` | The same, returning `Loaded<T>` |
 | `config::log_deferred()` | Log what `load_typed` noted early |
+| `config::warn_or_hold(message)` | A WARN from `load_config`, held until logging starts |
 | `config::flat_env::ApplyFlatEnv` | K8s flat-env bridge trait |
 | `config::flat_env::load_config(path, prefix)` | Cascade with `path` as the settings layer |
 | `yaml::from_str` / `from_path` / `to_value` | Parse YAML by the rules above |

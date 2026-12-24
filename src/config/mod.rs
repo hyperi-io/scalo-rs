@@ -81,10 +81,13 @@ pub mod registry;
 pub mod sensitive;
 mod yaml_file;
 
+#[cfg(feature = "cli")]
+pub(crate) use load::ignored_env;
 pub use load::{
     Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_managed_text,
-    load_typed_strict, load_typed_with, log_deferred,
+    load_typed_strict, load_typed_with, log_deferred, warn_or_hold,
 };
+pub(crate) use load::{warn_env_ignored, warn_env_not_unicode};
 pub use managed::ManagedSource;
 
 #[cfg(feature = "config-reload")]

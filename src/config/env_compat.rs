@@ -39,8 +39,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tracing::warn;
-
 /// Warn-once flag -- prevents log spam from repeated deprecation warnings.
 static DEPRECATION_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -118,7 +116,18 @@ impl EnvVar {
 
     /// Get the value, parsing to a specific type.
     pub fn get_parsed<T: std::str::FromStr>(&self) -> Option<T> {
-        self.get().and_then(|v| v.parse().ok())
+        let value = self.get()?;
+        let parsed = value.parse().ok();
+        if parsed.is_none() && !value.trim().is_empty() {
+            self.warn_ignored(None, "failed to parse");
+        }
+        parsed
+    }
+
+    /// Warn that the value of the name in use is ignored.
+    fn warn_ignored(&self, value: Option<&str>, reason: &'static str) {
+        let name = self.which_name_used().unwrap_or(&self.standard);
+        super::warn_env_ignored(name, value, reason);
     }
 
     /// Get the value as a boolean.
@@ -133,7 +142,7 @@ impl EnvVar {
             "true" | "1" | "yes" | "on" => Some(true),
             "false" | "0" | "no" | "off" | "" => Some(false),
             _ => {
-                warn!(var = %self.standard, value = %value, "not a boolean, read as unset");
+                self.warn_ignored(Some(&value), "not a boolean");
                 None
             }
         }
@@ -171,11 +180,9 @@ fn log_deprecation_warning(legacy_name: &str, standard_name: &str) {
             "Deprecated environment variable used"
         );
     } else {
-        warn!(
-            legacy = %legacy_name,
-            standard = %standard_name,
-            "Using deprecated environment variable. Please migrate to the standard name."
-        );
+        super::warn_or_hold(format!(
+            "env var {legacy_name} is deprecated, set {standard_name} instead"
+        ));
     }
 }
 
