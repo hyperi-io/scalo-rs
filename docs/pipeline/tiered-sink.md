@@ -93,7 +93,7 @@ stateDiagram-v2
 - Open -- hot path skipped, every message goes straight to spool.
 - Half-open -- one probe allowed, taken by whichever of a `send` or the drain asks first. Success -> Closed, failure -> Open. A probe whose `send` future is dropped, or whose outcome counts as neither, is given back at once and the next caller probes again. A probe still unanswered once `reset_timeout` has passed since it went out is replaced the same way.
 
-Hooks into the global `HealthRegistry` (when `health` feature is on) so `/readyz` reports the sink as Degraded (HalfOpen) or Unhealthy (Open).
+Hooks into the global `HealthRegistry` (when `health` feature is on) so `/readyz` reports the sink as Degraded (HalfOpen) or Unhealthy (Open). An open circuit fails `/readyz`, though the sink still takes records to disk. A pod that should stay in its Service through the outage names `circuit_breaker` under [`health.report_only`](../core-pillars/health.md#report-only-components).
 
 See [`../../src/tiered_sink/circuit.rs`](../../src/tiered_sink/circuit.rs).
 

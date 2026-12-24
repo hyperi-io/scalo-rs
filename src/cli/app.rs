@@ -1068,8 +1068,10 @@ mod tests {
         assert!(OtelMetricsConfig::default().is_active());
         assert!(OtelTracingConfig::default().is_active());
 
+        let mut args = common();
+        args.metrics_addr = Some("127.0.0.1:0".to_string());
         let app = CascadeApp {
-            common: common(),
+            common: args,
             command: StandardCommand::Run,
             seen: Arc::default(),
         };

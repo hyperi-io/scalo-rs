@@ -81,7 +81,7 @@ config directory holds other files.
 {{- $volumes := list -}}
 {{- $mounts := list -}}
 {{- with $contract.config_mount_path -}}
-{{- $volumes = append $volumes (dict "name" "config" "configMap" (dict "name" (printf "%s-config" $fullname))) -}}
+{{- $volumes = append $volumes (dict "name" "config" "configMap" (dict "name" (include "scalo-service.configMapName" $))) -}}
 {{- if $configMount.subPath -}}
 {{- $mounts = append $mounts (dict "name" "config" "mountPath" . "subPath" (base .) "readOnly" true) -}}
 {{- else -}}
@@ -104,7 +104,7 @@ config directory holds other files.
 {{- if not $set.mountPath -}}
 {{- fail (printf "scalo-service: fileSets.%s has no mountPath" $name) -}}
 {{- end -}}
-{{- $volumes = append $volumes (dict "name" (printf "fileset-%s" $name) "configMap" (dict "name" (printf "%s-%s" $fullname $name))) -}}
+{{- $volumes = append $volumes (dict "name" (printf "fileset-%s" $name) "configMap" (dict "name" (include "scalo-service.fileSetName" (dict "ctx" $ "set" $name)))) -}}
 {{- $mounts = append $mounts (dict "name" (printf "fileset-%s" $name) "mountPath" $set.mountPath "readOnly" true) -}}
 {{- end -}}
 {{- $serviceAccount := include "scalo-service.serviceAccountFiles" . | fromJson -}}

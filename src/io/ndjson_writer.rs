@@ -210,11 +210,8 @@ impl NdjsonWriter {
         label: &str,
         mode: OpenMode,
     ) -> Result<Self, std::io::Error> {
-        super::ROTATED_ACCEPTS
-            .check(config.compress_rotated)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         config
-            .check_naming()
+            .check()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let dir = if subdir.is_empty() {
             config.path.clone()
