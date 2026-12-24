@@ -316,7 +316,15 @@ async fn docker(args: &[&str]) -> Result<std::process::Output, String> {
 // Ports
 // ---------------------------------------------------------------------------
 
-/// First port of the range the broker's ports come from, below the kernel's ephemeral range.
+/// Whether a broker's log says a port was taken: glibc says "Address already in
+/// use" and musl, in an Alpine image, "Address in use".
+fn lost_a_port(log: &str) -> bool {
+    log.contains("Address already in use") || log.contains("Address in use")
+}
+
+/// First port of the range the broker's ports come from, below Linux's default
+/// ephemeral range. A host with a wider one can lose a port to an outgoing
+/// connection, which [`TlsBroker::start`] retries.
 const PORT_BASE: u32 = 20_000;
 
 /// Ports each test process draws from, and how many such windows fit between [`PORT_BASE`] and the ephemeral range.
@@ -552,7 +560,7 @@ impl TlsBroker {
         let mut attempt = 1;
         loop {
             match Self::start_once(suite, test).await {
-                Err(e) if attempt < START_ATTEMPTS && e.contains("Address already in use") => {
+                Err(e) if attempt < START_ATTEMPTS && lost_a_port(&e) => {
                     attempt += 1;
                 }
                 started => return started,
@@ -676,6 +684,15 @@ impl TlsBroker {
             .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
     }
 
+    /// The container's exit code, `None` when docker can't say.
+    async fn exit_code(&self) -> Option<String> {
+        let out = docker(&["inspect", "--format", "{{.State.ExitCode}}", &self.name])
+            .await
+            .ok()?;
+        let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!code.is_empty()).then_some(code)
+    }
+
     async fn wait_for_log(&self, needle: &str, within: Duration) -> Result<(), String> {
         let deadline = Instant::now() + within;
         loop {
@@ -685,8 +702,12 @@ impl TlsBroker {
             }
             let running = self.running().await;
             if !running || Instant::now() > deadline {
+                let state = match self.exit_code().await {
+                    Some(code) if !running => format!("exited with code {code}"),
+                    _ => format!("running: {running}"),
+                };
                 return Err(format!(
-                    "{} never logged {needle:?} (running: {running}). Log:\n{logs}",
+                    "{} never logged {needle:?} ({state}). Log:\n{logs}",
                     self.name
                 ));
             }
@@ -714,6 +735,14 @@ impl Drop for TlsBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_port_is_known_in_either_wording() {
+        let musl = "Socket server failed to bind to 127.0.0.1:31706: Address in use.";
+        let glibc = "bind: Address already in use";
+        assert!(lost_a_port(musl) && lost_a_port(glibc));
+        assert!(!lost_a_port("Address family not supported"));
+    }
 
     const SUITE: Suite = Suite {
         repo: "r",
