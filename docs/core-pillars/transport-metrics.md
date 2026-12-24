@@ -100,7 +100,7 @@ A rising `transport_recv_errors_total{class="transient"}` or `pipeline_retries_t
 
 What a source holds until delivery, and the guarantee the pipeline gives ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md)):
 
-- `pipeline_delivery_guarantee` (`guarantee`, `reason`, optional `listener`) is 1 for the guarantee the pipeline gives: `at_least_once`, `at_least_once_local` or `best_effort`, and why. `listener` names the listener when an app publishes one series per listener: a pipeline built with `.listener(name)`, or `EffectiveGuarantee::publish_for`.
+- `pipeline_delivery_guarantee` (`guarantee`, `reason`, optional `listener` and `source`) is 1 for the guarantee the pipeline gives: `at_least_once`, `at_least_once_local` or `best_effort`, and why. `listener` names the listener when an app publishes one series per listener: a pipeline built with `.listener(name)`, or `EffectiveGuarantee::publish_for`. `source` names one of its sources, from `EffectiveGuarantee::publish_by_source`.
 - `pipeline_dead_letters_dropped_total` (`reason`) counts dead letters dropped with nowhere to go. That is the pipeline having no DLQ or a disabled one, a gRPC `send_batch` leaving a record over its size ceiling out of a block, or an app dropping a record a downstream peer refused for good.
 - `batch_engine_messages_received_total`, `_parsed_total` and `_filtered_total` (no labels) count records a `BatchEngine` took in, parsed, and dropped at a pre-route filter, counted once per chunk. The raw path parses nothing and leaves `_parsed_total` alone.
 - `batch_engine_max_chunk_size` (no labels) is a gauge, the configured `batch_processing.max_chunk_size`.
