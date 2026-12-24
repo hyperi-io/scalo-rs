@@ -215,6 +215,9 @@ fn with_file<R>(
     let Some(path) = path else {
         return load(None);
     };
+    // Before the read, so an edit during it counts as made since.
+    #[cfg(feature = "config-reload")]
+    super::watch::note_load(Path::new(path));
     let text = yaml::read_capped(Path::new(path), Profile::Config)?;
     load(Some(File {
         label: path,
