@@ -158,10 +158,15 @@ impl ConfigWatch {
         self.pending = None;
     }
 
-    /// [`prime`](Self::prime), with the main file as [`note_load`] found it, so
-    /// an edit made since then is the first trigger.
+    /// [`prime`](Self::prime), with the main file as it stood when `run_app` or
+    /// `load_typed` read it, so an edit made since then is the first trigger.
+    ///
+    /// Call it once, before the first [`next_trigger`](Self::next_trigger), on
+    /// the path the load got. A path neither of them read is primed as it is
+    /// now. After a reload call [`prime`](Self::prime): this goes back to the
+    /// first load.
     #[cfg(feature = "config-reload")]
-    pub(super) async fn prime_from_load(&mut self) {
+    pub async fn prime_from_load(&mut self) {
         self.prime().await;
         let loaded = self.path.as_ref().and_then(|path| {
             let loads = LOADED.lock().unwrap_or_else(PoisonError::into_inner);

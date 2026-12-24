@@ -102,9 +102,13 @@ use std::sync::RwLock;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// The `metrics` crate items an app names, so it needs no `metrics` dependency of its own.
+/// The `metrics` crate items an app and its tests name, so it needs no `metrics`
+/// dependency of its own.
 pub use metrics::{
-    Counter, Gauge, Histogram, Key, Label, SharedString, Unit, counter, gauge, histogram,
+    Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName, Label,
+    LocalRecorderGuard, Metadata, Recorder, SharedString, Unit, counter, describe_counter,
+    describe_gauge, describe_histogram, gauge, histogram, set_default_local_recorder,
+    with_local_recorder,
 };
 use thiserror::Error;
 #[cfg(feature = "metrics")]

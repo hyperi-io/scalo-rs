@@ -184,7 +184,10 @@ The table lists the public items of the metrics module, with the detail behind t
 - `shutdown_otel()` also stops the gauge refresh when no server runs.
 - `ServiceMetrics::register(&mgr)` needs feature `metrics` or `otel-metrics`.
 - `groups::UsageMetrics::record` writes once per org per settled batch (feature `service-metrics`, group `usage`).
-- The re-exports are `Counter`, `Gauge`, `Histogram`, `Key`, `Label`, `SharedString`, `Unit`, `counter!`, `gauge!` and `histogram!`, so an app needs no `metrics` dependency.
+- The re-exports are what an app and its tests name from the `metrics` crate, so an app needs no `metrics` dependency:
+  - handles and keys: `Counter`, `Gauge`, `Histogram`, `Key`, `KeyName`, `Label`, `SharedString`, `Unit`
+  - macros: `counter!`, `gauge!`, `histogram!`, `describe_counter!`, `describe_gauge!`, `describe_histogram!`
+  - a test's own recorder: `Recorder`, `Metadata`, `CounterFn`, `GaugeFn`, `HistogramFn`, `with_local_recorder`, `set_default_local_recorder`, `LocalRecorderGuard`
 
 ---
 
