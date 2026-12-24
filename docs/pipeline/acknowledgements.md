@@ -90,6 +90,14 @@ A write to a sink that cannot confirm still counts as delivered: the metric repo
 
 An app with several listeners, each its own source and sink pair, publishes one series per listener with a `listener` label. A pipeline gets one from `.listener(name)` on the builder. An app's own loop calls `EffectiveGuarantee::of(source, sink).publish_for(listener)`. A pipeline with no `.listener` publishes the series without the label, as `publish()` does, so an app that runs several pipelines names each one.
 
+Where one listener's sources go to sinks that confirm differently, `publish_by_source` adds a `source` label:
+
+```rust
+EffectiveGuarantee::publish_by_source("grpc", Some(confirmed), [("archived", unconfirmed)]);
+```
+
+The series with no `source` covers every record whose source has none of its own. Each call replaces the listener's last set and puts the old series at 0, so call it again after a reload.
+
 ---
 
 ## A hand-rolled loop

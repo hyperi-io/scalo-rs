@@ -33,7 +33,7 @@
 //! The `BatchEngine` pipeline builder drives all of this for an engine-run app;
 //! see `docs/pipeline/acknowledgements.md`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -484,7 +484,91 @@ impl EffectiveGuarantee {
             "pipeline delivery guarantee"
         );
     }
+
+    /// Publish the guarantees of a listener whose sources differ: one series
+    /// per entry of `sources` with a `source` label, and `default` with none,
+    /// for every record whose source has no series of its own.
+    ///
+    /// Each call replaces the listener's last set, and a series the new set
+    /// lacks goes to 0, so an app calls it again after a reload. `None` and no
+    /// sources retire the listener. A source named twice keeps its last entry.
+    ///
+    /// Name sources from config, never from record data: each is a series.
+    /// It doesn't clear a series [`publish_for`](Self::publish_for) set, so
+    /// use one or the other for a listener.
+    pub fn publish_by_source<'a>(
+        listener: &str,
+        default: Option<Self>,
+        sources: impl IntoIterator<Item = (&'a str, Self)>,
+    ) {
+        let mut set: SourceGuarantees = sources
+            .into_iter()
+            .map(|(source, guarantee)| (Some(source.to_owned()), guarantee))
+            .collect();
+        set.extend(default.map(|guarantee| (None, guarantee)));
+
+        // Held to the end, so two calls for one listener can't mix their sets.
+        let mut published = PUBLISHED_BY_SOURCE.lock();
+        let last = published.remove(listener).unwrap_or_default();
+        for (source, guarantee) in &set {
+            #[cfg(feature = "metrics")]
+            guarantee.set_by_source(listener, source.as_deref(), 1.0);
+            if last.get(source) != Some(guarantee) {
+                guarantee.log_by_source(listener, source.as_deref());
+            }
+        }
+        #[cfg(feature = "metrics")]
+        for (source, guarantee) in &last {
+            if set.get(source) != Some(guarantee) {
+                guarantee.set_by_source(listener, source.as_deref(), 0.0);
+            }
+        }
+        if !set.is_empty() {
+            published.insert(listener.to_owned(), set);
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    fn set_by_source(self, listener: &str, source: Option<&str>, value: f64) {
+        let gauge = match source {
+            None => metrics::gauge!(
+                "pipeline_delivery_guarantee",
+                "guarantee" => self.guarantee.as_str(),
+                "reason" => self.reason.as_str(),
+                "listener" => listener.to_owned()
+            ),
+            Some(source) => metrics::gauge!(
+                "pipeline_delivery_guarantee",
+                "guarantee" => self.guarantee.as_str(),
+                "reason" => self.reason.as_str(),
+                "listener" => listener.to_owned(),
+                "source" => source.to_owned()
+            ),
+        };
+        gauge.set(value);
+    }
+
+    fn log_by_source(self, listener: &str, source: Option<&str>) {
+        let (guarantee, reason) = (self.guarantee.as_str(), self.reason.as_str());
+        match source {
+            None => tracing::info!(guarantee, reason, listener, "pipeline delivery guarantee"),
+            Some(source) => tracing::debug!(
+                guarantee,
+                reason,
+                listener,
+                source,
+                "pipeline delivery guarantee"
+            ),
+        }
+    }
 }
+
+/// A listener's guarantees by source, `None` for the series with no `source`.
+type SourceGuarantees = BTreeMap<Option<String>, EffectiveGuarantee>;
+
+/// The last set [`EffectiveGuarantee::publish_by_source`] published, by listener.
+static PUBLISHED_BY_SOURCE: parking_lot::Mutex<BTreeMap<String, SourceGuarantees>> =
+    parking_lot::Mutex::new(BTreeMap::new());
 
 // ---------------------------------------------------------------------------
 // SourceAck -- the hand-rolled loop API
