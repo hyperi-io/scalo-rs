@@ -4252,6 +4252,69 @@ fn a_guarantee_published_for_a_listener_carries_its_name() {
     );
 }
 
+/// Each call for a listener replaces its last set: a changed or dropped
+/// source's old series goes to 0, and another listener's stays.
+#[cfg(feature = "metrics")]
+#[test]
+fn guarantees_by_source_replace_the_listeners_last_set() {
+    use crate::transport::ack::EffectiveGuarantee;
+
+    let capture = GaugeCapture::default();
+    let _recorder = metrics::set_default_local_recorder(&capture);
+    let held = HeldSource::new(AckKind::Pull, Vec::new());
+    let confirmed = EffectiveGuarantee::of(held.ack_control(), SinkConfirmation::Remote);
+    let unconfirmed = EffectiveGuarantee::of(held.ack_control(), SinkConfirmation::None);
+    // The value of each source's (confirmed, unconfirmed) series, "" for the
+    // one with no `source`.
+    let series = |listener: &str, source: &str| {
+        let value = |guarantee: EffectiveGuarantee| {
+            let mut labels = vec![
+                ("guarantee", guarantee.guarantee.as_str()),
+                ("reason", guarantee.reason.as_str()),
+                ("listener", listener),
+            ];
+            if !source.is_empty() {
+                labels.push(("source", source));
+            }
+            let gauges = capture.gauges.lock().expect("capture lock");
+            gauges
+                .iter()
+                .find(|(key, _)| key.labels().count() == labels.len() && has_labels(key, &labels))
+                .map(|(_, cell)| f64::from_bits(cell.load(Ordering::Acquire)))
+        };
+        (value(confirmed), value(unconfirmed))
+    };
+
+    EffectiveGuarantee::publish_by_source("by-source-other", None, [("web", confirmed)]);
+    EffectiveGuarantee::publish_by_source(
+        "by-source",
+        Some(confirmed),
+        [
+            ("web", confirmed),
+            ("archived", unconfirmed),
+            ("old", confirmed),
+        ],
+    );
+    assert_eq!(series("by-source", ""), (Some(1.0), None));
+    assert_eq!(series("by-source", "web"), (Some(1.0), None));
+    assert_eq!(series("by-source", "archived"), (None, Some(1.0)));
+
+    EffectiveGuarantee::publish_by_source(
+        "by-source",
+        Some(unconfirmed),
+        [("web", unconfirmed), ("archived", unconfirmed)],
+    );
+    assert_eq!(series("by-source", ""), (Some(0.0), Some(1.0)));
+    assert_eq!(series("by-source", "web"), (Some(0.0), Some(1.0)));
+    assert_eq!(series("by-source", "archived"), (None, Some(1.0)));
+    assert_eq!(series("by-source", "old"), (Some(0.0), None));
+
+    EffectiveGuarantee::publish_by_source("by-source", None, []);
+    assert_eq!(series("by-source", ""), (Some(0.0), Some(0.0)));
+    assert_eq!(series("by-source", "archived"), (None, Some(0.0)));
+    assert_eq!(series("by-source-other", "web"), (Some(1.0), None));
+}
+
 #[tokio::test]
 async fn acknowledgements_disabled_releases_at_receipt() {
     let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1]]).acks_disabled();

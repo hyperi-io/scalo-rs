@@ -86,6 +86,7 @@ gauge kafka_partition_limited
 gauge kafka_tls_floor state=<held.state()>
 gauge pipeline_delivery_guarantee guarantee=<self.guarantee.as_str()> reason=<self.reason.as_str()>
 gauge pipeline_delivery_guarantee guarantee=<self.guarantee.as_str()> reason=<self.reason.as_str()> listener=<listener.to_owned()>
+gauge pipeline_delivery_guarantee guarantee=<self.guarantee.as_str()> reason=<self.reason.as_str()> listener=<listener.to_owned()> source=<source.to_owned()>
 gauge transport_ack_held transport=<transport>
 gauge transport_ack_held_bytes transport=<transport>
 gauge transport_ack_withheld transport="kafka"

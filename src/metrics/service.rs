@@ -206,9 +206,9 @@ impl ServiceMetrics {
                 Series::gauge(
                     "pipeline_delivery_guarantee",
                     "Delivery guarantee the pipeline gives (1 = active), with the reason, and \
-                     the listener when the app names one",
+                     the listener and source when the app names them",
                 )
-                .labels(&["guarantee", "reason", "listener"]),
+                .labels(&["guarantee", "reason", "listener", "source"]),
                 Series::counter(
                     "pipeline_dead_letters_dropped_total",
                     "Dead letters dropped with nowhere to go: no DLQ, a disabled DLQ, a record \
@@ -758,7 +758,7 @@ mod tests {
             ("test_app_pipeline_retries_total", vec!["stage"]),
             (
                 "test_app_pipeline_delivery_guarantee",
-                vec!["guarantee", "reason", "listener"],
+                vec!["guarantee", "reason", "listener", "source"],
             ),
             (
                 "test_app_pipeline_dead_letters_dropped_total",

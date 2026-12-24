@@ -23,6 +23,7 @@ Each `grippo-<name>` feature turns on grippo's feature of that name, and the tab
 | `grippo-xml` | `xml` | XML documents to records |
 | `grippo-glob` | `glob` | `grippo::strmatch::{GlobMatcher, GlobBuilder}`: shell globs |
 | `grippo-grok` | `grok` | grok patterns |
+| `grippo-html` | `html` | `grippo::html::strip_html`, the text of an HTML fragment |
 | `grippo-backtracking` | `backtracking` | lookaround and backreferences, on a backtracking engine |
 | `grippo-format-syslog` | `format-syslog` | the syslog parser and its facility and severity tables |
 | `grippo-format-kv` | `format-kv` | the key=value parser |
