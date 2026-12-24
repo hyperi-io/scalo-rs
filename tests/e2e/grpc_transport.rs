@@ -957,10 +957,12 @@ fn hold_clock_until(
 async fn tls_client(addr: std::net::SocketAddr, send_timeout_ms: u64) -> GrpcTransport {
     use std::io::Write;
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("a P-384 key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .and_then(|params| params.self_signed(&key))
         .expect("self-signed cert");
     let mut ca = tempfile::NamedTempFile::new().expect("ca file");
-    ca.write_all(cert.cert.pem().as_bytes()).expect("write ca");
+    ca.write_all(cert.pem().as_bytes()).expect("write ca");
     ca.flush().expect("flush ca");
 
     let mut config = GrpcConfig::client(&format!("https://{addr}"));
