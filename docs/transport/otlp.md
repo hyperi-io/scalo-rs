@@ -104,9 +104,9 @@ let provider = SdkMeterProvider::builder()
 
 - `Timestamp`: `time_unix_nano`, else `observed_time_unix_nano` when it's zero, as `YYYY-MM-DD hh:mm:ss.fffffffff` in UTC. Zero in both is the epoch. A count past `i64::MAX` nanoseconds (2262-04-11) stays at the column's last instant.
 - `TraceId` and `SpanId`: lowercase hex, empty when absent, all zero or not 16 and 8 bytes. `TraceFlags` and `SeverityNumber` are the low 8 bits of `flags` and of the number.
-- `ServiceName`: the resource's first `service.name` of any type, else empty.
+- `ServiceName`: the resource's `service.name` of any type, else empty.
 - Text values: a string as sent, a bool, int or float as its text (`NaN`, `Infinity`, `1e+21`), bytes as base64, a missing value empty. A map or array is JSON with sorted keys, the last of a repeated key kept, bytes as base64 strings and no HTML escaping. A NaN or an infinity inside one is `null`, where the exporter writes an empty value and loses the rest.
-- `ResourceAttributes`, `ScopeAttributes` and `LogAttributes`: the pairs in request order, each value text as above.
+- `ResourceAttributes`, `ScopeAttributes` and `LogAttributes`: the pairs in request order, each value text as above. A repeated key is written once with its last value, which `ServiceName` follows, because ClickHouse can reject a row that repeats one.
 - `ResourceSchemaUrl`, `ScopeSchemaUrl`, `ScopeName`, `ScopeVersion` and `EventName`: as sent, empty when the resource or scope is missing.
 
 The rows of a resource share its text and attribute list, and the rows of a scope share theirs, so a long one is held once. Each row still writes them in full, so an app that takes requests from outside caps the bytes it writes.
