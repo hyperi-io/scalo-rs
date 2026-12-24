@@ -383,8 +383,8 @@ static HELD: Mutex<Vec<FileNote>> = Mutex::new(Vec::new());
 static IGNORED_ENV: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Warn that the value of `env_var` is ignored, now or once logging starts, and
-/// note the name for [`ignored_env`]. `value` is shown, so pass `None` for one
-/// that may be a secret.
+/// note the name for [`ignored_env`]: a setting asked for it, so `config-check`
+/// fails. `value` is shown, so pass `None` for one that may be a secret.
 pub(crate) fn warn_env_ignored(env_var: &str, value: Option<&str>, reason: &'static str) {
     IGNORED_ENV
         .lock()
@@ -394,6 +394,17 @@ pub(crate) fn warn_env_ignored(env_var: &str, value: Option<&str>, reason: &'sta
         env_var: env_var.to_string(),
         value: value.map(str::to_string),
         reason,
+    }
+    .log_or_hold();
+}
+
+/// Warn that `env_var` isn't UTF-8, now or once logging starts. The cascade
+/// looks at every variable with its prefix, so this one may set nothing.
+pub(crate) fn warn_env_not_unicode(env_var: &str) {
+    FileNote::EnvIgnored {
+        env_var: env_var.to_string(),
+        value: None,
+        reason: "not UTF-8",
     }
     .log_or_hold();
 }
@@ -486,6 +497,14 @@ impl FileNote {
         }
     }
 
+    /// Whether both are about one env var, which a load can read more than once.
+    fn same_env_var(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::EnvIgnored { env_var: a, .. }, Self::EnvIgnored { env_var: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     /// Log now when a subscriber exists, else hold the note for [`log_deferred`].
     pub(super) fn log_or_hold(self) {
         let subscribed = tracing::dispatcher::get_default(|current| {
@@ -494,9 +513,10 @@ impl FileNote {
         if subscribed {
             self.log();
         } else {
-            HELD.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(self);
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            if !held.iter().any(|note| note.same_env_var(&self)) {
+                held.push(self);
+            }
         }
     }
 }
@@ -1131,7 +1151,9 @@ mod tests {
                     ("HOLDTEST_ON", Some("maybe")),
                 ],
                 || {
-                    assert_eq!(flat_env_parsed::<u16>("HOLDTEST", "PORT"), None);
+                    for _ in 0..2 {
+                        assert_eq!(flat_env_parsed::<u16>("HOLDTEST", "PORT"), None);
+                    }
                     assert_eq!(flat_env_bool("HOLDTEST", "ON"), None);
                 },
             );
@@ -1147,7 +1169,7 @@ mod tests {
             "HOLDTEST_ON",
             "the app says so",
         ] {
-            assert!(out.contains(part), "{part}: {out}");
+            assert_eq!(out.matches(part).count(), 1, "{part}: {out}");
         }
         let ignored = IGNORED_ENV.lock().unwrap().clone();
         assert!(ignored.contains("HOLDTEST_PORT") && ignored.contains("HOLDTEST_ON"));

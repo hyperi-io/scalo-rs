@@ -74,16 +74,18 @@ pub(crate) fn flat_env_lookup(
     fallback: Option<&str>,
 ) -> Option<String> {
     flat_env_lookup_in(EmptyEnv::ambient(), prefix, suffix, aliases, fallback)
+        .map(|(_, value)| value)
 }
 
-/// [`flat_env_lookup`] with `empty` deciding which empty values are set.
+/// [`flat_env_lookup`] with the name that was set, and `empty` deciding which
+/// empty values are set.
 fn flat_env_lookup_in(
     empty: &EmptyEnv,
     prefix: &str,
     suffix: &str,
     aliases: &[&str],
     fallback: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let mut var = EnvVar::new(&format!("{prefix}_{suffix}"));
     for alias in aliases {
         var = var.with_legacy(&format!("{prefix}_{alias}"));
@@ -96,11 +98,8 @@ fn flat_env_lookup_in(
         note_lookup(name);
     }
     let value = var.get()?;
-    (!value.is_empty()
-        || var
-            .which_name_used()
-            .is_some_and(|name| empty.reads_empty(name)))
-    .then_some(value)
+    let name = var.which_name_used()?;
+    (!value.is_empty() || empty.reads_empty(name)).then(|| (name.to_string(), value))
 }
 
 /// Apply each row of `vars`, in order, whose env var is set and non-empty, or
@@ -124,11 +123,11 @@ fn apply_flat_vars_in<T>(
     vars: &[FlatVar<T>],
 ) {
     for var in vars {
-        let Some(value) = flat_env_lookup_in(empty, prefix, var.suffix, var.aliases, fallback)
+        let Some((key, value)) =
+            flat_env_lookup_in(empty, prefix, var.suffix, var.aliases, fallback)
         else {
             continue;
         };
-        let key = format!("{prefix}_{}", var.suffix);
         if (var.set)(config, &value) {
             tracing::debug!(env_var = %key, "flat env override applied");
         } else {
@@ -373,6 +372,25 @@ mod tests {
         assert_eq!(probe.mode, Some(Mode::FanOut));
         assert_eq!(probe.token.as_deref(), Some("t"));
         assert_eq!(applied(&[("PROBEVARS_MODE", "nonsense")]).mode, None);
+    }
+
+    /// A fallback that doesn't parse is named as it was set, not as the prefix's.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn an_ignored_fallback_is_named_as_it_was_set() {
+        let mut probe = Probe::default();
+        temp_env::with_vars([("PROBEFALL_PORT", Some("nonsense"))], || {
+            apply_flat_vars(&mut probe, "PROBENAMED", Some("PROBEFALL"), VARS);
+        });
+        let ignored = crate::config::ignored_env();
+        assert!(
+            ignored.contains(&"PROBEFALL_PORT".to_string()),
+            "{ignored:?}"
+        );
+        assert!(
+            !ignored.contains(&"PROBENAMED_PORT".to_string()),
+            "{ignored:?}"
+        );
     }
 
     /// The docs list every row in order, mark the secret and take the caller's prefix.
