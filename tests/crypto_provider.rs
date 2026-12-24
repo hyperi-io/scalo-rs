@@ -80,18 +80,19 @@ impl ServiceApp for ProbeApp {
         _config: (),
         _runtime: ServiceRuntime,
     ) -> impl Future<Output = Result<(), CliError>> + Send {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        let signing_key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("a P-384 key");
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .and_then(|params| params.self_signed(&signing_key))
             .expect("a self-signed certificate");
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            certified.signing_key.serialize_der(),
-        ));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
         #[allow(
             deprecated,
             reason = "the probe tests builder()'s provider auto-detection, which rustls exposes nowhere else"
         )]
         let built = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(vec![certified.cert.der().clone()], key)
+            .with_single_cert(vec![cert.der().clone()], key)
             .map(|config| {
                 println!("{MARKER}{:?}", config.crypto_provider().key_provider);
             })
