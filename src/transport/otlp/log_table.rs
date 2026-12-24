@@ -23,8 +23,12 @@
 //! - A body or attribute value is text: bytes as base64, a map or array as
 //!   JSON with sorted keys, a missing value as an empty string.
 //!
-//! One rule differs: a NaN or an infinity inside a map or array is `null`, where
-//! the exporter loses the whole value.
+//! Two rules differ, so that one bad value doesn't cost a row or its body:
+//!
+//! - A NaN or an infinity inside a map or array is `null`, where the exporter
+//!   loses the whole value.
+//! - A repeated attribute key is written once with its last value, and
+//!   `ServiceName` is that value too. ClickHouse can reject a row that repeats one.
 //!
 //! A row has no `ObservedTimestamp`, and `SeverityText` stays as sent. An app
 //! that keeps another mapping, such as a severity name derived from the
@@ -39,7 +43,8 @@
 //! }
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -59,6 +64,9 @@ const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.9f";
 
 const TRACE_ID_BYTES: usize = 16;
 const SPAN_ID_BYTES: usize = 8;
+
+/// The longest attribute list checked for a repeated key without a hash set.
+const PAIRWISE_KEYS: usize = 16;
 
 /// One log record as a row of the exporter's logs table.
 ///
@@ -113,13 +121,13 @@ pub fn log_rows(request: &ExportLogsServiceRequest) -> Vec<LogRow> {
             .resource
             .as_ref()
             .map_or(&[][..], |resource| resource.attributes.as_slice());
-        let service_name: Arc<str> = resource
-            .iter()
-            .find(|attribute| attribute.key == SERVICE_NAME)
-            .map_or_else(String::new, |attribute| as_string(attribute.value.as_ref()))
-            .into();
         let resource_schema_url: Arc<str> = resource_logs.schema_url.as_str().into();
         let resource_attributes = attribute_pairs(resource);
+        let service_name: Arc<str> = resource_attributes
+            .iter()
+            .find(|(key, _)| key == SERVICE_NAME)
+            .map_or("", |(_, value)| value.as_str())
+            .into();
         for scope_logs in &resource_logs.scope_logs {
             let scope = scope_logs.scope.as_ref();
             let scope_schema_url: Arc<str> = scope_logs.schema_url.as_str().into();
@@ -185,11 +193,39 @@ fn id_hex(id: &[u8], len: usize) -> String {
     text
 }
 
+/// Each key once, where it was first sent and with its last value.
 fn attribute_pairs(attributes: &[KeyValue]) -> Arc<[(String, String)]> {
+    let pair = |attribute: &KeyValue| (attribute.key.clone(), as_string(attribute.value.as_ref()));
+    if !repeats_a_key(attributes) {
+        return attributes.iter().map(pair).collect();
+    }
+    let mut kept: Vec<&KeyValue> = Vec::with_capacity(attributes.len());
+    let mut place: HashMap<&str, usize> = HashMap::with_capacity(attributes.len());
+    for attribute in attributes {
+        match place.entry(&attribute.key) {
+            Entry::Occupied(at) => kept[*at.get()] = attribute,
+            Entry::Vacant(free) => {
+                free.insert(kept.len());
+                kept.push(attribute);
+            }
+        }
+    }
+    kept.into_iter().map(pair).collect()
+}
+
+/// A short list is compared pair by pair, which allocates nothing.
+fn repeats_a_key(attributes: &[KeyValue]) -> bool {
+    if attributes.len() <= PAIRWISE_KEYS {
+        return attributes.iter().enumerate().any(|(index, attribute)| {
+            attributes[..index]
+                .iter()
+                .any(|earlier| earlier.key == attribute.key)
+        });
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(attributes.len());
     attributes
         .iter()
-        .map(|attribute| (attribute.key.clone(), as_string(attribute.value.as_ref())))
-        .collect()
+        .any(|attribute| !seen.insert(&attribute.key))
 }
 
 fn shared_text<S: Serializer>(text: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -607,7 +643,7 @@ mod tests {
                 json!({ "ResourceAttributes": { "service.name": "" } }),
             ),
             (
-                "the first of a repeated service.name is the ServiceName",
+                "the last of a repeated service.name is the ServiceName",
                 json!({ "attributes": [
                     string_attribute("service.name", "first"),
                     string_attribute("service.name", "second"),
@@ -615,7 +651,7 @@ mod tests {
                 nothing.clone(),
                 json!({}),
                 json!({
-                    "ServiceName": "first",
+                    "ServiceName": "second",
                     "ResourceAttributes": { "service.name": "second" },
                 }),
             ),
@@ -768,16 +804,41 @@ mod tests {
         );
     }
 
+    /// A short list and one past [`PAIRWISE_KEYS`], repeated at each level.
     #[test]
-    fn a_repeated_attribute_key_stays_in_the_row() {
-        let record =
-            json!({ "attributes": [string_attribute("k", "1"), string_attribute("k", "2")] });
-        let rows = log_rows(&decode(request_of(&json!({}), &json!({}), &record)));
-        let line = line_of(&rows[0]);
-        assert!(
-            line.contains(r#""LogAttributes":{"k":"1","k":"2"}"#),
-            "{line}"
-        );
+    fn a_repeated_attribute_key_is_written_once_with_its_last_value() {
+        for others in [1, PAIRWISE_KEYS + 1] {
+            let mut sent = vec![
+                string_attribute("k", "1"),
+                string_attribute(SERVICE_NAME, "a"),
+            ];
+            let mut want = vec![("k", "3"), (SERVICE_NAME, "b")];
+            let names: Vec<String> = (0..others).map(|index| format!("n{index}")).collect();
+            for name in &names {
+                sent.push(string_attribute(name, "v"));
+                want.push((name, "v"));
+            }
+            sent.extend([
+                string_attribute("k", "2"),
+                string_attribute(SERVICE_NAME, "b"),
+                string_attribute("k", "3"),
+            ]);
+            let list = json!({ "attributes": sent });
+            let rows = log_rows(&decode(request_of(&list, &json!({ "scope": list }), &list)));
+            let row = &rows[0];
+            for (level, pairs) in [
+                ("resource", &row.resource_attributes),
+                ("scope", &row.scope_attributes),
+                ("log", &row.log_attributes),
+            ] {
+                let got: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                assert_eq!(got, want, "{level}, {others} others");
+            }
+            assert_eq!(&*row.service_name, "b", "{others} others");
+        }
     }
 
     #[test]
