@@ -399,12 +399,11 @@ pub(crate) fn var(name: &str) -> Option<String> {
 /// Warn that env var `name` holds a value that isn't UTF-8 and is ignored.
 #[cfg(any(feature = "config", feature = "cli", feature = "secrets"))]
 pub(crate) fn warn_not_unicode(name: &str) {
-    #[cfg(feature = "tracing")]
-    tracing::warn!(
-        var = name,
-        "environment variable is not UTF-8, so it is ignored"
-    );
-    #[cfg(not(feature = "tracing"))]
+    #[cfg(feature = "config")]
+    crate::config::warn_env_ignored(name, None, "not UTF-8");
+    #[cfg(all(feature = "tracing", not(feature = "config")))]
+    tracing::warn!(env_var = name, "not UTF-8, ignoring");
+    #[cfg(not(any(feature = "tracing", feature = "config")))]
     let _ = name;
 }
 

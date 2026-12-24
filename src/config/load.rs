@@ -9,6 +9,7 @@
 //! [`load_typed`]: the app's own config struct, from the file it was started
 //! with or from the cascade, with environment overrides applied.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -378,6 +379,39 @@ fn read_text<T: DeserializeOwned>(source: File<'_>, unknown: Unknown) -> Result<
 /// Notes [`load_typed`] made before any subscriber existed, for [`log_deferred`].
 static HELD: Mutex<Vec<FileNote>> = Mutex::new(Vec::new());
 
+/// Every env var whose value was ignored, for `config-check` to report.
+static IGNORED_ENV: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Warn that the value of `env_var` is ignored, now or once logging starts, and
+/// note the name for [`ignored_env`]. `value` is shown, so pass `None` for one
+/// that may be a secret.
+pub(crate) fn warn_env_ignored(env_var: &str, value: Option<&str>, reason: &'static str) {
+    IGNORED_ENV
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(env_var.to_string());
+    FileNote::EnvIgnored {
+        env_var: env_var.to_string(),
+        value: value.map(str::to_string),
+        reason,
+    }
+    .log_or_hold();
+}
+
+/// The env vars [`warn_env_ignored`] has named in this process.
+#[cfg(feature = "cli")]
+pub(crate) fn ignored_env() -> Vec<String> {
+    let names = IGNORED_ENV.lock().unwrap_or_else(PoisonError::into_inner);
+    names.iter().cloned().collect()
+}
+
+/// Log a WARN from code that can run before logging is set up, such as an
+/// app's `load_config`. With no subscriber yet the message is held until
+/// [`log_deferred`] runs, which `logger::setup` calls.
+pub fn warn_or_hold(message: impl Into<String>) {
+    FileNote::App(message.into()).log_or_hold();
+}
+
 /// A log line about a config source read, perhaps before logging is set up.
 pub(super) enum FileNote {
     /// A nested key no field took.
@@ -394,6 +428,14 @@ pub(super) enum FileNote {
     ManagedSkipped { source: String, detail: String },
     /// The env prefix is empty, so no env var was read.
     NoEnvPrefix,
+    /// An env var whose value can't be used, so the config keeps what it had.
+    EnvIgnored {
+        env_var: String,
+        value: Option<String>,
+        reason: &'static str,
+    },
+    /// An app's own warning.
+    App(String),
 }
 
 impl FileNote {
@@ -433,6 +475,14 @@ impl FileNote {
                      set it to the app's name"
                 );
             }
+            Self::EnvIgnored {
+                env_var,
+                value,
+                reason,
+            } => {
+                tracing::warn!(env_var, value, "{reason}, ignoring");
+            }
+            Self::App(message) => tracing::warn!("{message}"),
         }
     }
 
@@ -451,7 +501,7 @@ impl FileNote {
     }
 }
 
-/// Log what [`load_typed`] noted before a subscriber existed.
+/// Log what config loading and [`warn_or_hold`] noted before a subscriber existed.
 ///
 /// A service loads its config before it sets up logging, because the logger
 /// reads its own settings from that config. `logger::setup` calls this once
@@ -515,6 +565,8 @@ mod tests {
 
     use super::*;
     use crate::SensitiveString;
+    #[cfg(feature = "logger")]
+    use crate::config::flat_env::{flat_env_bool, flat_env_parsed};
 
     #[derive(Debug, Default, Deserialize, Serialize)]
     #[serde(default)]
@@ -1065,6 +1117,40 @@ mod tests {
         assert!(out.contains("unknown config key ignored"), "{out}");
         assert!(out.contains("kafka.brokerz"), "{out}");
         assert!(HELD.lock().unwrap().is_empty(), "the held note is spent");
+    }
+
+    /// An env var that doesn't parse and an app's own warning are held like a
+    /// file note, and the env var's name is kept for `config-check`.
+    #[cfg(feature = "logger")]
+    #[test]
+    fn env_and_app_warnings_wait_for_a_subscriber() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            temp_env::with_vars(
+                [
+                    ("HOLDTEST_PORT", Some("nonsense")),
+                    ("HOLDTEST_ON", Some("maybe")),
+                ],
+                || {
+                    assert_eq!(flat_env_parsed::<u16>("HOLDTEST", "PORT"), None);
+                    assert_eq!(flat_env_bool("HOLDTEST", "ON"), None);
+                },
+            );
+            warn_or_hold("the app says so");
+        });
+
+        let (subscriber, buf) = capture();
+        tracing::subscriber::with_default(subscriber, log_deferred);
+        let out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        for part in [
+            "HOLDTEST_PORT",
+            "nonsense",
+            "HOLDTEST_ON",
+            "the app says so",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        let ignored = IGNORED_ENV.lock().unwrap().clone();
+        assert!(ignored.contains("HOLDTEST_PORT") && ignored.contains("HOLDTEST_ON"));
     }
 
     /// With a subscriber in place, as on a reload, the note is logged at once.

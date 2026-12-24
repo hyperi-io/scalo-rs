@@ -290,6 +290,8 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
             // default rather than what the cascade actually yields.
             let config_path = config_file.as_deref();
             let loaded = app.load_config(config_path);
+            #[cfg(feature = "config")]
+            let loaded = loaded.and_then(|config| no_ignored_env().map(|()| config));
             #[cfg(feature = "logger")]
             init_logger(args)?;
 
@@ -585,6 +587,20 @@ fn init_logger_for_service(
         ..opts
     })?;
     Ok(())
+}
+
+/// Refuse a config whose env vars hold a value that can't be read. `run` warns
+/// and keeps the value it had, so only `config-check` calls this.
+#[cfg(feature = "config")]
+fn no_ignored_env() -> Result<(), CliError> {
+    let names = crate::config::ignored_env();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Config(format!(
+        "the value of {} can't be read, so it is ignored",
+        names.join(", ")
+    )))
 }
 
 /// Set up the config cascade from the app's config file and env prefix.
@@ -1042,6 +1058,7 @@ mod tests {
                 path.map(String::from),
                 crate::config::try_get().and_then(|c| c.get_int("probe")),
             ));
+            let _ = crate::config::flat_env::flat_env_parsed::<u16>("CASCADE_APP", "PORT");
             Ok(())
         }
         fn run_service(
@@ -1147,6 +1164,51 @@ mod tests {
             [(Some(file.to_string_lossy().into_owned()), Some(7))],
             "load_config ran once and saw the cascade from --config, not the .env"
         );
+    }
+
+    /// [`CascadeApp`] running `command` on a free port, or `None` outside
+    /// nextest, since it sets up the process-global cascade and logger.
+    #[cfg(feature = "config")]
+    fn cascade_app(command: StandardCommand) -> Option<CascadeApp> {
+        if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() != Ok("process-per-test") {
+            eprintln!("skipped: sets up the process-global config cascade and logger");
+            return None;
+        }
+        let mut args = common();
+        args.metrics_addr = Some("127.0.0.1:0".to_string());
+        Some(CascadeApp {
+            common: args,
+            command,
+            seen: Arc::default(),
+        })
+    }
+
+    #[cfg(feature = "config")]
+    #[tokio::test]
+    async fn config_check_fails_on_an_env_var_it_cannot_read() {
+        let Some(app) = cascade_app(StandardCommand::ConfigCheck) else {
+            return;
+        };
+        let checked =
+            temp_env::async_with_vars([("CASCADE_APP_PORT", Some("nonsense"))], run_app(app)).await;
+        let refused = checked.expect_err("config-check").to_string();
+        assert!(refused.contains("CASCADE_APP_PORT"), "{refused}");
+        assert!(!refused.contains("nonsense"), "{refused}");
+    }
+
+    #[cfg(feature = "config")]
+    #[tokio::test]
+    async fn run_starts_with_an_env_var_it_cannot_read() {
+        let Some(app) = cascade_app(StandardCommand::Run) else {
+            return;
+        };
+        temp_env::async_with_vars(
+            [("CASCADE_APP_PORT", Some("nonsense"))],
+            start_service(&app, None),
+        )
+        .await
+        .expect("run starts");
+        assert_eq!(crate::config::ignored_env(), ["CASCADE_APP_PORT"]);
     }
 
     /// Without `--config`, `run_app` reads the file `{PREFIX}_CONFIG` names
