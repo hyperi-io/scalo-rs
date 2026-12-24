@@ -273,6 +273,10 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
     let command = app.command().cloned().unwrap_or(StandardCommand::Run);
     let args = app.common_args();
     let config_file = args.config_path(app.env_prefix());
+    #[cfg(feature = "config-reload")]
+    if let Some(path) = &config_file {
+        crate::config::watch::note_load(std::path::Path::new(path));
+    }
     if !is_standalone(&command) {
         setup_cascade(&app, &command)?;
     }
