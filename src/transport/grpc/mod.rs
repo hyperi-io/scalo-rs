@@ -84,7 +84,7 @@ use super::finalizer::DeliveryStatus;
 use super::proxy::Refusals;
 use super::queue_bytes::QueueBytes;
 use super::tonic_channel::ChannelTls;
-use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender};
+use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender, send_in_turn};
 use super::types::{Message, PayloadFormat, SendResult};
 use super::work_batch::{Record, WorkBatch};
 use batch::{Body, Framed};
@@ -1322,37 +1322,66 @@ impl TransportSender for GrpcTransport {
     /// Returns a [`SendResult`]. `Backpressured` maps the same transient gRPC
     /// codes as [`send`](TransportSender::send).
     async fn send_batch(&self, records: &[Record]) -> SendResult {
-        if self.lifecycle.is_closed() {
-            return SendResult::Fatal(TransportError::Closed);
-        }
+        let (result, left_out) = self.send_block(records).await;
+        // Counted once the block is sent, so a retried block counts its drops once.
+        count_left_out(left_out);
+        result
+    }
 
-        let Some(wire) = &self.wire else {
-            return SendResult::Fatal(TransportError::Config(
-                "no endpoint configured for sending".into(),
-            ));
+    /// Send one record as a `RouteBatch` of one, with its headers, which a
+    /// `Push` doesn't carry. It is never joined with other blocks.
+    async fn send_record(&self, record: &Record) -> SendResult {
+        let wire = match self.sending() {
+            Ok(wire) => wire,
+            Err(stopped) => return stopped,
         };
-
-        let (to_send, handled) = self.outbound(records);
+        let (to_send, handled) = self.outbound(std::slice::from_ref(record));
         if to_send.is_empty() {
             return handled;
         }
-
-        let (result, left_out) = if let Some(stage) = &self.coalesce {
-            self.send_joined(stage, wire, records, to_send).await
-        } else {
-            // A block over the ceiling goes as several requests in order.
-            let (batches, left_out) = batches_within(to_send, self.body_limit);
-            (wire.send_bodies(batches).await, left_out)
-        };
-        if !result.is_ok() {
-            return result;
-        }
-        // Counted once the block is sent, so a retried block counts its drops once.
-        count_left_out(left_out);
+        let (batches, left_out) = batches_within(to_send, self.body_limit);
         if left_out > 0 {
-            SendResult::FilteredDlq
-        } else {
-            handled
+            return SendResult::FilteredDlq;
+        }
+        let answer = wire.answer_to(batches).await;
+        // The receiver's limit can be below ours.
+        if answer.code == Some(tonic::Code::OutOfRange) {
+            return too_large_result(
+                record.key.as_deref().unwrap_or(""),
+                batch::record_field_len(record),
+                self.max_message_size,
+                "the receiver refused it for its size",
+            );
+        }
+        answer.result
+    }
+
+    /// Send the block as [`send_batch`](TransportSender::send_batch) does and
+    /// answer each record.
+    ///
+    /// The receiver takes a block whole or not at all, so its one answer is
+    /// every record's, but for those
+    /// [`dead_letter_reason`](TransportSender::dead_letter_reason) names: they
+    /// were left out and are `FilteredDlq`. A block the receiver refuses for
+    /// good goes again one record at a time, which finds the record at fault.
+    async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+        let (result, _) = self.send_block(records).await;
+        match result {
+            SendResult::FilteredDlq => {
+                let named: Vec<SendResult> = records
+                    .iter()
+                    .map(|record| match self.dead_letter_reason(record) {
+                        Some(_) => SendResult::FilteredDlq,
+                        None => SendResult::Ok,
+                    })
+                    .collect();
+                if named.iter().all(SendResult::is_ok) {
+                    return send_in_turn(self, records).await;
+                }
+                named
+            }
+            SendResult::Fatal(TransportError::Send(_)) => send_in_turn(self, records).await,
+            whole => vec![whole; records.len()],
         }
     }
 
@@ -1379,6 +1408,48 @@ impl TransportSender for GrpcTransport {
         self.filter_engine
             .outbound_dead_letter(&record.payload)
             .then_some(DeadLetterReason::OutboundFilter)
+    }
+}
+
+impl GrpcTransport {
+    /// The sending half, or the answer when there is none or it is closed.
+    fn sending(&self) -> Result<&Wire, SendResult> {
+        if self.lifecycle.is_closed() {
+            return Err(SendResult::Fatal(TransportError::Closed));
+        }
+        self.wire.as_ref().ok_or_else(|| {
+            SendResult::Fatal(TransportError::Config(
+                "no endpoint configured for sending".into(),
+            ))
+        })
+    }
+
+    /// `send_batch` with how many records it left out for their size, which the
+    /// caller counts as dropped when it can't name them.
+    async fn send_block(&self, records: &[Record]) -> (SendResult, u64) {
+        let wire = match self.sending() {
+            Ok(wire) => wire,
+            Err(stopped) => return (stopped, 0),
+        };
+        let (to_send, handled) = self.outbound(records);
+        if to_send.is_empty() {
+            return (handled, 0);
+        }
+        let (result, left_out) = if let Some(stage) = &self.coalesce {
+            self.send_joined(stage, wire, records, to_send).await
+        } else {
+            // A block over the ceiling goes as several requests in order.
+            let (batches, left_out) = batches_within(to_send, self.body_limit);
+            (wire.send_bodies(batches).await, left_out)
+        };
+        if !result.is_ok() {
+            return (result, 0);
+        }
+        if left_out > 0 {
+            (SendResult::FilteredDlq, left_out)
+        } else {
+            (handled, 0)
+        }
     }
 }
 
@@ -3127,6 +3198,66 @@ mod tests {
         let error = refused.err().map_or_default(|e| e.to_string());
         assert!(error.contains("set listen_tls"), "{error}");
         assert!(loopback.is_ok(), "a loopback listener binds in production");
+    }
+
+    /// `send_batch_each` answers each record and keeps its headers: a clean
+    /// block, a record over our limit, one over only the receiver's, and a
+    /// block over the receiver's whose records fit. `send_record` does too.
+    #[tokio::test]
+    async fn each_record_is_answered_and_keeps_its_headers() {
+        // (case, our limit, the receiver's, payload sizes, answered FilteredDlq)
+        let cases: [(&str, usize, usize, &[usize], &[usize]); 4] = [
+            ("clean", 4096, 4096, &[10, 20, 30], &[]),
+            ("over our limit", 1024, 4096, &[10, 2000, 30], &[1]),
+            ("over the receiver's", 65_536, 1024, &[10, 2000, 30], &[1]),
+            ("a block over it", 65_536, 1024, &[600, 600], &[]),
+        ];
+        for joined in [true, false] {
+            for (case, ours, theirs, sizes, refused) in cases {
+                let case = format!("{case}, joined {joined}");
+                let mut config = GrpcConfig::server("127.0.0.1:0");
+                config.max_message_size = theirs;
+                let (server, endpoint) = receiver(config).await;
+                let mut config = GrpcConfig::client(&endpoint).with_max_message_size(ours);
+                config.coalesce.enabled = joined;
+                let client = GrpcTransport::new(&config).await.unwrap();
+                let sent: Vec<Record> = (0..sizes.len())
+                    .map(|i| {
+                        let mut record = json_record(b"{}").with_dedup_key(format!("dedup-{i}"));
+                        record.payload = bytes::Bytes::from(vec![b'x'; sizes[i]]);
+                        record
+                    })
+                    .collect();
+                let answers = client.send_batch_each(&sent).await;
+                assert_eq!(answers.len(), sent.len(), "{case}");
+                for (i, answer) in answers.iter().enumerate() {
+                    let left_out = answer.is_filtered_dlq();
+                    assert!(
+                        left_out || answer.is_ok(),
+                        "{case}: record {i} got {answer:?}"
+                    );
+                    assert_eq!(left_out, refused.contains(&i), "{case}: record {i}");
+                }
+                let alone = client.send_record(&sent[0]).await;
+                assert!(alone.is_ok(), "{case}: alone got {alone:?}");
+
+                let mut want: Vec<String> = (0..sizes.len())
+                    .filter(|i| !refused.contains(i))
+                    .map(|i| format!("dedup-{i}"))
+                    .collect();
+                want.push("dedup-0".to_string());
+                let mut got = Vec::new();
+                while got.len() < want.len() {
+                    for record in server.recv(10).await.unwrap().records {
+                        let key = record.dedup_key().expect("a dedup key").to_vec();
+                        got.push(String::from_utf8(key).unwrap());
+                    }
+                }
+                assert_eq!(got, want, "{case}");
+                client.close().await.unwrap();
+                server.close().await.unwrap();
+            }
+        }
     }
 
     /// Record headers, the dedup key among them, reach `recv` from a

@@ -256,6 +256,11 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
 
     /// Start the reload loop in a background task.
     ///
+    /// An edit to `config_path` made since the app first read it is reloaded on
+    /// the first poll. `run_app` notes the file `--config` names before
+    /// `load_config`, and [`load_typed`](super::load_typed) notes the one it is
+    /// given. Any other file is taken as it stands now.
+    ///
     /// Returns a `JoinHandle` that can be used to abort the reloader.
     /// The task runs until cancelled or the process exits.
     pub fn start(self) -> JoinHandle<()> {
@@ -285,7 +290,7 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
                 .with_sources(self.sources.clone())
                 .with_periodic(self.config.periodic_interval)
                 .with_sighup(self.config.enable_sighup);
-        watch.prime().await;
+        watch.prime_from_load().await;
 
         let mut last_reload = Instant::now();
 
@@ -413,6 +418,15 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
 
+    #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct Loaded {
+        value: String,
+    }
+    impl crate::config::flat_env::ApplyFlatEnv for Loaded {
+        fn apply_flat_env(&mut self, _prefix: &str) {}
+    }
+    impl crate::config::flat_env::Normalize for Loaded {}
+
     #[derive(Clone, Debug, Default, PartialEq)]
     struct TestConfig {
         pub value: String,
@@ -470,6 +484,42 @@ mod tests {
 
     /// A file change reloads, including one inside the debounce window, which
     /// is applied once the window ends rather than dropped.
+    #[tokio::test]
+    async fn an_edit_between_the_load_and_the_start_is_applied() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, "value: first\n").unwrap();
+        let load = {
+            let path = path.to_string_lossy().into_owned();
+            move || crate::config::load_typed::<Loaded>(Some(&path), "RELOADBASE")
+        };
+        let shared = SharedConfig::new(load().unwrap());
+        let mut rx = shared.subscribe();
+        // The app is still starting when the file changes.
+        fs::write(&path, "value: second one\n").unwrap();
+
+        let handle = ConfigReloader::new(
+            ReloaderConfig {
+                config_path: Some(path.clone()),
+                poll_interval: Duration::from_millis(20),
+                debounce: Duration::from_millis(10),
+                enable_sighup: false,
+                ..Default::default()
+            },
+            shared.clone(),
+            move || Ok(load()?),
+            |_| Ok(()),
+        )
+        .start();
+        let changed = tokio::time::timeout(Duration::from_secs(10), rx.changed()).await;
+        assert!(changed.is_ok(), "the edit was never applied");
+        assert_eq!(shared.read().value, "second one");
+        // With nothing edited since, nothing more fires.
+        let quiet = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+        assert!(quiet.is_err(), "a second reload with no edit");
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn test_file_change_triggers_reload() {
         for debounce_ms in [10_u64, 1_000] {

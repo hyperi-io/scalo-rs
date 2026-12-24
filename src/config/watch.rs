@@ -33,7 +33,11 @@
 //! ```
 
 use std::collections::BTreeMap;
+#[cfg(feature = "config-reload")]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "config-reload")]
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
@@ -152,6 +156,20 @@ impl ConfigWatch {
     pub async fn prime(&mut self) {
         self.last = Some(self.snapshot().await);
         self.pending = None;
+    }
+
+    /// [`prime`](Self::prime), with the main file as [`note_load`] found it, so
+    /// an edit made since then is the first trigger.
+    #[cfg(feature = "config-reload")]
+    pub(super) async fn prime_from_load(&mut self) {
+        self.prime().await;
+        let loaded = self.path.as_ref().and_then(|path| {
+            let loads = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
+            loads.get(path).cloned()
+        });
+        if let (Some(loaded), Some(last)) = (loaded, self.last.as_mut()) {
+            last.main = Some(loaded);
+        }
     }
 
     /// Record that the change [`next_trigger`](Self::next_trigger) last
@@ -361,18 +379,45 @@ struct Fingerprint {
 /// never blocks the runtime thread.
 async fn fingerprint(path: &Path) -> Option<Fingerprint> {
     let meta = tokio::fs::metadata(path).await.ok()?;
-    #[cfg(unix)]
-    let inode = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+    let target = tokio::fs::canonicalize(path).await.ok();
+    Some(Fingerprint::of(&meta, target))
+}
+
+/// Each config file as it stood before anything read it.
+#[cfg(feature = "config-reload")]
+static LOADED: LazyLock<Mutex<HashMap<PathBuf, Fingerprint>>> = LazyLock::new(Mutex::default);
+
+/// Note `path` as it stands, before anything reads it, for
+/// [`ConfigWatch::prime_from_load`]. The first note is kept: one that is too
+/// old costs a reload of the same content, one too new hides an edit.
+#[cfg(feature = "config-reload")]
+pub(crate) fn note_load(path: &Path) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
     };
-    Some(Fingerprint {
-        target: tokio::fs::canonicalize(path).await.ok(),
-        len: meta.len(),
-        modified: meta.modified().ok(),
+    let found = Fingerprint::of(&meta, std::fs::canonicalize(path).ok());
+    LOADED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(path.to_path_buf())
+        .or_insert(found);
+}
+
+impl Fingerprint {
+    fn of(meta: &std::fs::Metadata, target: Option<PathBuf>) -> Self {
         #[cfg(unix)]
-        inode,
-    })
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Self {
+            target,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            inode,
+        }
+    }
 }
 
 #[cfg(test)]
