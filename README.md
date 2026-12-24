@@ -7,8 +7,8 @@ scalo pre-integrates what an enterprise app or service at scale needs into a sin
 <!-- BADGES:START -->
 [![Build Status](https://github.com/hyperi-io/scalo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hyperi-io/scalo-rs/actions)
 [![Crates.io](https://img.shields.io/crates/v/scalo?logo=rust)](https://crates.io/crates/scalo)
+[![Licence](https://img.shields.io/github/license/hyperi-io/scalo-rs)](https://github.com/hyperi-io/scalo-rs/blob/main/LICENSE)
 [![Rust Version](https://img.shields.io/crates/msrv/scalo?logo=rust)](Cargo.toml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-green)](https://www.apache.org/licenses/LICENSE-2.0)
 <!-- BADGES:END -->
 
 ![scalo for Rust showing structured logs, layered config, built-in metrics, deployment artefacts from code and redacted secrets](https://hyperi.io/wp-content/uploads/capture/scalo-rs.b55a712a.gif)
