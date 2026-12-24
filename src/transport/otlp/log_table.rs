@@ -23,6 +23,9 @@
 //! - A body or attribute value is text: bytes as base64, a map or array as
 //!   JSON with sorted keys, a missing value as an empty string.
 //!
+//! One rule differs: a NaN or an infinity inside a map or array is `null`, where
+//! the exporter loses the whole value.
+//!
 //! A row has no `ObservedTimestamp`, and `SeverityText` stays as sent. An app
 //! that keeps another mapping, such as a severity name derived from the
 //! number, changes the row before it serialises it.
@@ -72,14 +75,19 @@ pub struct LogRow {
     pub trace_flags: u8,
     pub severity_text: String,
     pub severity_number: u8,
-    pub service_name: String,
+    #[serde(serialize_with = "shared_text")]
+    pub service_name: Arc<str>,
     pub body: String,
-    pub resource_schema_url: String,
+    #[serde(serialize_with = "shared_text")]
+    pub resource_schema_url: Arc<str>,
     #[serde(serialize_with = "pairs_as_object")]
     pub resource_attributes: Arc<[(String, String)]>,
-    pub scope_schema_url: String,
-    pub scope_name: String,
-    pub scope_version: String,
+    #[serde(serialize_with = "shared_text")]
+    pub scope_schema_url: Arc<str>,
+    #[serde(serialize_with = "shared_text")]
+    pub scope_name: Arc<str>,
+    #[serde(serialize_with = "shared_text")]
+    pub scope_version: Arc<str>,
     #[serde(serialize_with = "pairs_as_object")]
     pub scope_attributes: Arc<[(String, String)]>,
     #[serde(serialize_with = "pairs_as_object")]
@@ -89,8 +97,8 @@ pub struct LogRow {
 
 /// One row for each log record in `request`, in request order.
 ///
-/// The rows of a resource share its attribute list, and the rows of a scope
-/// share its list.
+/// The rows of a resource share its text and attribute list, and the rows of a
+/// scope share theirs. Each row still writes them in full when serialised.
 #[must_use]
 pub fn log_rows(request: &ExportLogsServiceRequest) -> Vec<LogRow> {
     let count: usize = request
@@ -105,13 +113,18 @@ pub fn log_rows(request: &ExportLogsServiceRequest) -> Vec<LogRow> {
             .resource
             .as_ref()
             .map_or(&[][..], |resource| resource.attributes.as_slice());
-        let service_name: String = resource
+        let service_name: Arc<str> = resource
             .iter()
             .find(|attribute| attribute.key == SERVICE_NAME)
-            .map_or_else(String::new, |attribute| as_string(attribute.value.as_ref()));
+            .map_or_else(String::new, |attribute| as_string(attribute.value.as_ref()))
+            .into();
+        let resource_schema_url: Arc<str> = resource_logs.schema_url.as_str().into();
         let resource_attributes = attribute_pairs(resource);
         for scope_logs in &resource_logs.scope_logs {
             let scope = scope_logs.scope.as_ref();
+            let scope_schema_url: Arc<str> = scope_logs.schema_url.as_str().into();
+            let scope_name: Arc<str> = scope.map_or("", |scope| scope.name.as_str()).into();
+            let scope_version: Arc<str> = scope.map_or("", |scope| scope.version.as_str()).into();
             let scope_attributes =
                 attribute_pairs(scope.map_or(&[][..], |scope| scope.attributes.as_slice()));
             for record in &scope_logs.log_records {
@@ -127,13 +140,13 @@ pub fn log_rows(request: &ExportLogsServiceRequest) -> Vec<LogRow> {
                     trace_flags,
                     severity_text: record.severity_text.clone(),
                     severity_number,
-                    service_name: service_name.clone(),
+                    service_name: Arc::clone(&service_name),
                     body: as_string(record.body.as_ref()),
-                    resource_schema_url: resource_logs.schema_url.clone(),
+                    resource_schema_url: Arc::clone(&resource_schema_url),
                     resource_attributes: Arc::clone(&resource_attributes),
-                    scope_schema_url: scope_logs.schema_url.clone(),
-                    scope_name: scope.map_or_else(String::new, |scope| scope.name.clone()),
-                    scope_version: scope.map_or_else(String::new, |scope| scope.version.clone()),
+                    scope_schema_url: Arc::clone(&scope_schema_url),
+                    scope_name: Arc::clone(&scope_name),
+                    scope_version: Arc::clone(&scope_version),
                     scope_attributes: Arc::clone(&scope_attributes),
                     log_attributes: attribute_pairs(&record.attributes),
                     event_name: record.event_name.clone(),
@@ -179,6 +192,10 @@ fn attribute_pairs(attributes: &[KeyValue]) -> Arc<[(String, String)]> {
         .collect()
 }
 
+fn shared_text<S: Serializer>(text: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(text)
+}
+
 fn pairs_as_object<S: Serializer>(
     pairs: &Arc<[(String, String)]>,
     serializer: S,
@@ -201,11 +218,8 @@ fn as_string(value: Option<&AnyValue>) -> String {
         Some(Value::BytesValue(bytes)) => STANDARD.encode(bytes),
         Some(nested @ (Value::ArrayValue(_) | Value::KvlistValue(_))) => {
             let mut json = String::new();
-            // The exporter's JSON encoder fails on a NaN or an infinity and writes nothing.
-            match write_json(&mut json, Some(nested)) {
-                Ok(()) => json,
-                Err(NotFinite) => String::new(),
-            }
+            write_json(&mut json, Some(nested));
+            json
         }
     }
 }
@@ -237,13 +251,10 @@ fn float_text(number: f64) -> String {
     number.to_string()
 }
 
-/// A NaN or an infinity, which JSON has no text for.
-struct NotFinite;
-
 /// JSON as the exporter's encoder writes a map or array: map keys sorted with
 /// the last of a repeated key kept, bytes as base64 strings, an empty value as
-/// `null`, and no HTML escaping.
-fn write_json(out: &mut String, value: Option<&Value>) -> Result<(), NotFinite> {
+/// `null`, and no HTML escaping. JSON has no NaN or infinity, so each is `null`.
+fn write_json(out: &mut String, value: Option<&Value>) {
     match value {
         None | Some(Value::StringValueStrindex(_)) => out.push_str("null"),
         Some(Value::StringValue(text)) => write_json_string(out, text),
@@ -251,12 +262,8 @@ fn write_json(out: &mut String, value: Option<&Value>) -> Result<(), NotFinite> 
         Some(Value::IntValue(number)) => {
             let _ = write!(out, "{number}");
         }
-        Some(Value::DoubleValue(number)) => {
-            if !number.is_finite() {
-                return Err(NotFinite);
-            }
-            out.push_str(&float_text(*number));
-        }
+        Some(Value::DoubleValue(number)) if !number.is_finite() => out.push_str("null"),
+        Some(Value::DoubleValue(number)) => out.push_str(&float_text(*number)),
         Some(Value::BytesValue(bytes)) => write_json_string(out, &STANDARD.encode(bytes)),
         Some(Value::ArrayValue(array)) => {
             out.push('[');
@@ -264,7 +271,7 @@ fn write_json(out: &mut String, value: Option<&Value>) -> Result<(), NotFinite> 
                 if index > 0 {
                     out.push(',');
                 }
-                write_json(out, element.value.as_ref())?;
+                write_json(out, element.value.as_ref());
             }
             out.push(']');
         }
@@ -284,12 +291,11 @@ fn write_json(out: &mut String, value: Option<&Value>) -> Result<(), NotFinite> 
                 }
                 write_json_string(out, key);
                 out.push(':');
-                write_json(out, element)?;
+                write_json(out, element);
             }
             out.push('}');
         }
     }
-    Ok(())
 }
 
 /// A JSON string with Go's escapes: `\b`, `\f`, `\n`, `\r` and `\t` by name,
@@ -318,7 +324,7 @@ fn write_json_string(out: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use opentelemetry_proto::tonic::common::v1::ArrayValue;
+    use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
     use serde_json::{Value as Json, json};
 
     use super::*;
@@ -716,13 +722,7 @@ mod tests {
         let rows = log_rows(&request);
         let seen: Vec<(&str, &str, &str)> = rows
             .iter()
-            .map(|row| {
-                (
-                    row.body.as_str(),
-                    row.service_name.as_str(),
-                    row.scope_name.as_str(),
-                )
-            })
+            .map(|row| (row.body.as_str(), &*row.service_name, &*row.scope_name))
             .collect();
         assert_eq!(
             seen,
@@ -741,6 +741,27 @@ mod tests {
             &rows[0].scope_attributes,
             &rows[1].scope_attributes
         ));
+        for (text, first, second) in [
+            ("service_name", &rows[0].service_name, &rows[2].service_name),
+            (
+                "resource_schema_url",
+                &rows[0].resource_schema_url,
+                &rows[2].resource_schema_url,
+            ),
+            (
+                "scope_schema_url",
+                &rows[0].scope_schema_url,
+                &rows[1].scope_schema_url,
+            ),
+            ("scope_name", &rows[0].scope_name, &rows[1].scope_name),
+            (
+                "scope_version",
+                &rows[0].scope_version,
+                &rows[1].scope_version,
+            ),
+        ] {
+            assert!(Arc::ptr_eq(first, second), "{text} is copied per row");
+        }
         assert_eq!(
             log_rows(&ExportLogsServiceRequest::default()),
             Vec::<LogRow>::new()
@@ -785,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn a_non_finite_float_is_text_alone_and_empties_a_nested_value() {
+    fn a_non_finite_float_is_text_alone_and_null_in_a_nested_value() {
         let double = |number: f64| AnyValue {
             value: Some(Value::DoubleValue(number)),
         };
@@ -796,9 +817,26 @@ mod tests {
         assert_eq!(as_string(Some(&double(f64::NEG_INFINITY))), "-Infinity");
         assert_eq!(
             as_string(Some(&array(vec![double(1.0), double(f64::INFINITY)]))),
-            ""
+            "[1,null]"
         );
-        assert_eq!(as_string(Some(&array(vec![double(1.0)]))), "[1]");
+        let pair = |key: &str, value: AnyValue| KeyValue {
+            key: key.to_string(),
+            value: Some(value),
+            ..KeyValue::default()
+        };
+        let map = AnyValue {
+            value: Some(Value::KvlistValue(KeyValueList {
+                values: vec![
+                    pair("rate", double(f64::NAN)),
+                    pair("deep", array(vec![double(f64::NEG_INFINITY)])),
+                    pair("user", double(7.0)),
+                ],
+            })),
+        };
+        assert_eq!(
+            as_string(Some(&map)),
+            r#"{"deep":[null],"rate":null,"user":7}"#
+        );
         assert_eq!(as_string(None), "");
     }
 }
