@@ -71,6 +71,8 @@ fn a_yaml_error_prints_no_value() {
         "host: x\ninitial: Hunter2\n",
         "host: [Hunter2]\n",
         "Hunter2\n",
+        "x: &a Hunter2\nhost: y\nmode: *a\n",
+        "x: &a Hunter2\nhost: y\ninitial: *a\n",
     ] {
         let untyped =
             scalo::yaml::from_str::<serde_json::Value>(text, "f.yaml", Profile::Config).err();
@@ -83,6 +85,18 @@ fn a_yaml_error_prints_no_value() {
         }
     }
     assert!(printed.is_empty(), "{printed:#?}");
+
+    let error = scalo::yaml::from_str::<serde_json::Value>(
+        "password: 12e4567\n",
+        "f.yaml",
+        Profile::Config,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("not finite") && !error.contains("12e4567"),
+        "{error}"
+    );
 
     let error = scalo::yaml::from_str::<Section>("host: x\nmode: y\n", "f.yaml", Profile::Config)
         .unwrap_err();

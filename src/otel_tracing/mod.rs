@@ -174,7 +174,7 @@ impl OtelTracingConfig {
         self.enabled
             && !resolve(self).endpoint.is_empty()
             && tokio::runtime::Handle::try_current().is_ok()
-            && !crate::otel_endpoint::is_own_listener(&resolve(self).endpoint)
+            && crate::otel_endpoint::own_listener(&resolve(self).endpoint).is_none()
     }
 }
 
@@ -463,8 +463,8 @@ where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     if !config.is_active() {
-        let endpoint = resolve(config).endpoint;
-        let status = if config.enabled && crate::otel_endpoint::is_own_listener(&endpoint) {
+        let own = crate::otel_endpoint::own_listener(&resolve(config).endpoint);
+        let status = if let Some(endpoint) = own.filter(|_| config.enabled) {
             let why = "this app receives OTLP there, so it would take in its own spans. \
                        Set otel_tracing.endpoint to a collector";
             (

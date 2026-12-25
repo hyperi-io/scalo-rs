@@ -61,7 +61,11 @@ fn kind_of(unexpected: &str) -> &'static str {
 /// serde-saphyr's message, less the value or tag it quotes.
 fn without_value(error: &serde_saphyr::Error) -> String {
     use serde_saphyr::Error;
-    let (what, location) = match error.without_snippet() {
+    let mut error = error.without_snippet();
+    while let Error::AliasError { error: inner, .. } = error {
+        error = inner.without_snippet();
+    }
+    let (what, location) = match error {
         Error::SerdeUnknownVariant {
             expected, location, ..
         } => (
@@ -90,6 +94,12 @@ fn without_value(error: &serde_saphyr::Error) -> String {
             ),
             location,
         ),
+        Error::NonFiniteFloat { location, .. } => {
+            ("a number that is not finite".to_owned(), location)
+        }
+        Error::QuotingRequired { location, .. } => {
+            ("a value that needs quotes".to_owned(), location)
+        }
         _ => return error.to_string(),
     };
     if location.line() == 0 {

@@ -116,7 +116,8 @@ pub trait ServiceApp: Sized {
     /// scalo exports its metrics and traces to `http://localhost` by default.
     /// An app that listens there would take in its own telemetry for ever. So
     /// an exporter whose endpoint is one of these stays off and logs a warning.
-    /// An endpoint on another host with the same port still exports.
+    /// An endpoint on another host with the same port still exports. It is read
+    /// once, before the first exporter starts.
     fn otlp_listeners(&self, _config: &Self::Config) -> Vec<std::net::SocketAddr> {
         Vec::new()
     }
@@ -273,7 +274,6 @@ async fn run_command<A: ServiceApp>(app: A) -> Result<(), CliError> {
     let command = app.command().cloned().unwrap_or(StandardCommand::Run);
     let args = app.common_args();
     let config_file = args.config_path(app.env_prefix());
-    #[cfg(feature = "config-reload")]
     if let Some(path) = &config_file {
         crate::config::watch::note_load(std::path::Path::new(path));
     }
@@ -535,9 +535,12 @@ async fn wait_for_work<A: ServiceApp>(
     config_path: Option<&str>,
     metrics: &crate::metrics::MetricsManager,
 ) -> Option<A::Config> {
-    use crate::lifecycle::{GateWake, IdleGate, WorkState, wait_for_config_change};
+    use crate::lifecycle::{GateWake, IdleGate, WorkState, idle_watch, wait_on};
 
     let mut gate = IdleGate::new();
+    // One watch from the load on, so an edit between two waits still fires.
+    let mut watch = idle_watch(config_path.map(std::path::Path::new));
+    watch.prime_from_load().await;
     loop {
         match app.work_state(&config) {
             WorkState::Active => {
@@ -550,15 +553,14 @@ async fn wait_for_work<A: ServiceApp>(
             }
         }
 
-        if wait_for_config_change(config_path.map(std::path::Path::new)).await
-            == GateWake::ShuttingDown
-        {
+        if wait_on(&mut watch).await == GateWake::ShuttingDown {
             tracing::info!("shutting down while idle -- no work was ever configured");
             return None;
         }
 
         match app.load_config(config_path) {
             Ok(reloaded) => {
+                watch.applied();
                 app.on_config_loaded(&reloaded);
                 config = reloaded;
             }

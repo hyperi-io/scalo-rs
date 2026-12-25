@@ -1,0 +1,420 @@
+{
+  "about": "A line of 16,000 bytes at most, through the whole log path. `fields` lists name and value in order. A third item is a count, and the names are then the name with 0, 1, 2 and on after it. A value of `text` and `times` is that text repeated. A value of `parts` is each of them joined. `want` names some of the fields: `whole` is unchanged, `cut` is a shorter start of the value that ends before white space, `<elided>` is that text, and `gone` is not there. No text in `never` is anywhere in the line. `fields.truncated` is true. The two libraries count bytes differently, so every size is far from the limit.",
+  "rows": [
+    {
+      "name": "the longest string is cut",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "word ",
+            "times": 8000
+          }
+        ],
+        [
+          "note",
+          {
+            "text": "word ",
+            "times": 20
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "cut",
+        "note": "whole",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "a newline is white space too",
+      "fields": [
+        [
+          "message",
+          {
+            "text": "word\n",
+            "times": 8000
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "cut",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "a string with no space is elided",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "x",
+            "times": 1048576
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "<elided>",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "values go from the last, and the rest are cut",
+      "fields": [
+        [
+          "message",
+          {
+            "text": "word ",
+            "times": 300
+          }
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          400
+        ]
+      ],
+      "want": {
+        "message": "cut",
+        "f0": "cut",
+        "f399": "<elided>"
+      }
+    },
+    {
+      "name": "a value shorter than the placeholder stays",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "n",
+          1
+        ],
+        [
+          "s",
+          "ok"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "f0": "cut",
+        "f299": "<elided>",
+        "n": "whole",
+        "s": "whole"
+      }
+    },
+    {
+      "name": "names go when there are too many",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "f",
+          "twelve bytes",
+          20000
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "f0": "<elided>",
+        "f19999": "gone"
+      }
+    },
+    {
+      "name": "JSON text is elided, not cut",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "[\"two words\"] ",
+            "times": 2000
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "<elided>",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "text that only opens like JSON is cut",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "[two words ",
+            "times": 2000
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "cut",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "a value goes with its name",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "value",
+          "the value"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "name",
+          "the long name"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "value": "<elided>",
+        "f0": "cut",
+        "name": "<elided>"
+      }
+    },
+    {
+      "name": "a value goes with its label",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "cs1",
+          "the value"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "cs1Label",
+          "the long label"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "cs1": "<elided>",
+        "f0": "cut",
+        "cs1Label": "<elided>"
+      }
+    },
+    {
+      "name": "a list cut before its end shows none of its items",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "parts": [
+              {
+                "text": "word ",
+                "times": 2800
+              },
+              "secrets: [\"quietmeadow\"",
+              {
+                "text": ",\n \"corvidlantern\"",
+                "times": 180
+              },
+              "] ",
+              {
+                "text": "word ",
+                "times": 4000
+              }
+            ]
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "cut",
+        "n": "whole"
+      },
+      "never": [
+        "quietmeadow",
+        "corvidlantern"
+      ]
+    },
+    {
+      "name": "a value cut before the end of its name is not shown",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "parts": [
+              {
+                "text": "word ",
+                "times": 2415
+              },
+              {
+                "text": "value=\"quietmeadow\"; name=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_PASSWORD\" word word word ",
+                "times": 20
+              },
+              {
+                "text": "word ",
+                "times": 4000
+              }
+            ]
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "n": "whole"
+      },
+      "never": [
+        "quietmeadow"
+      ]
+    },
+    {
+      "name": "a value goes with a label after a separator",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "cs1",
+          "the value"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "cs1_label",
+          "the long label"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "cs1": "<elided>",
+        "f0": "cut",
+        "cs1_label": "<elided>"
+      }
+    },
+    {
+      "name": "a value with six digits goes with its type",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "number",
+          123456
+        ],
+        [
+          "port",
+          12345
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "scheme",
+          "the long scheme"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "number": "<elided>",
+        "port": "whole",
+        "f0": "cut",
+        "scheme": "<elided>"
+      }
+    }
+  ]
+}

@@ -409,9 +409,10 @@ impl<W: io::Write> MaskingWriter<W> {
                 cut = line_cap::cap(&mut self.line, max, false);
             }
             scrub_line(scrubber, &mut self.line, TextBytes, |text| text.0);
-        }
-        if let Some(cut) = &cut {
-            cut.drop_tails(&mut self.line);
+            if let Some(cut) = &mut cut {
+                scrub_with(scrubber, &mut cut.short, TextBytes, |text| text.0, |_| {});
+                cut.close(&mut self.line);
+            }
         }
         if self.is_json
             && let Cow::Owned(escaped) = grippo::text::escape_line_breaks(&self.line)
@@ -594,10 +595,21 @@ fn scrub_line<T: Scrub<Error = Infallible>>(
     wrap: fn(Vec<u8>) -> T,
     unwrap: fn(T) -> Vec<u8>,
 ) -> bool {
+    scrub_with(scrubber, line, wrap, unwrap, count_redactions)
+}
+
+/// [`scrub_line`] with `count` in place of its counters.
+fn scrub_with<T: Scrub<Error = Infallible>>(
+    scrubber: &Scrubber,
+    line: &mut Vec<u8>,
+    wrap: fn(Vec<u8>) -> T,
+    unwrap: fn(T) -> Vec<u8>,
+    count: fn(&Report),
+) -> bool {
     let mut record = wrap(std::mem::take(line));
     let changed = scrubber.with_buffers(|scratch, report| {
         let changed = scrubber.scrub_in_place_with(&mut record, scratch, report);
-        count_redactions(report);
+        count(report);
         changed
     });
     *line = unwrap(record);
@@ -677,6 +689,14 @@ fn redact_json_line(
         } else {
             scrub_line(scrubber, line, TextBytes, |text| text.0)
         };
+        if let Some(cut) = &mut cut {
+            if object {
+                scrub_with(scrubber, &mut cut.short, JsonBytes, |json| json.0, |_| {});
+            } else {
+                scrub_with(scrubber, &mut cut.short, TextBytes, |text| text.0, |_| {});
+            }
+            cut.close(line);
+        }
     }
     line.extend(std::iter::repeat_n(b'\n', newlines));
     (changed, cut)
@@ -1403,8 +1423,8 @@ mod tests {
         }
     }
 
-    /// A secret in a coloured pair, past an escaped line break, behind a
-    /// percent-encoded key, or split by a colour code is masked in a text line.
+    /// A secret in a coloured pair, past an escaped line break or split by a
+    /// colour code is masked in a text line.
     #[test]
     fn a_text_line_masks_a_secret_however_it_is_dressed() {
         let key = "Z7Q2XW4RT6YP3MNB";
@@ -1830,14 +1850,135 @@ mod tests {
             assert!(!out.contains("hunter2xyz"), "{case}: {out}");
             assert!(out.contains("<elided>"), "{case}: {out}");
         }
+        // A `type` left out, which marks the bare number in the message as a card's.
+        let card = format!("4111{}", "1".repeat(12));
+        let text =
+            format!(r#"{{"fields":{{"message":"charged {card}",{many}"type":"debit card"}}}}"#);
+        let out = written(&text, 16_000, true);
+        assert!(!out.contains(&card) && !out.contains("debit"), "{out}");
+        // Each spelling of a name the scrub pairs with a value, left out.
+        for (name, value) in [
+            ("cs1_label", "cs1"),
+            ("cs1-Label", "cs1"),
+            ("cs1.label", "cs1"),
+            ("kind", "value"),
+            ("auth_scheme", "auth_value"),
+            ("category", "val"),
+        ] {
+            let text = format!(
+                r#"{{"fields":{{"message":"m","{value}":"hunter2xyz",{many}"{name}":"DB_PASSWORD"}}}}"#
+            );
+            let out = written(&text, 16_000, true);
+            assert!(!out.contains("hunter2xyz"), "{name}: {out}");
+            assert!(!out.contains("DB_PASSWORD"), "{name} stayed: {out}");
+        }
         // Whole, the same body is masked and kept.
         let short = line(serde_json::json!({ "message": "m", "body": body("word") }));
         let out = written(&short, 16_000, true);
         assert!(!out.contains("hunter2xyz") && out.contains("word"), "{out}");
     }
 
-    /// Wherever the limit cuts a line, no part of a secret the whole line hides
-    /// is left in it.
+    /// A value the scrub masks by the name after it goes when the cut lands in
+    /// that name, however long it is.
+    #[test]
+    fn a_cut_inside_a_name_shows_no_value_before_it() {
+        const MAX: usize = 600;
+        let name = format!("{}_PASSWORD", "a".repeat(120));
+        for pair in [
+            format!("value=\"hunter2xyz\"; name=\"{name}\""),
+            format!("value=hunter2xyz name={name}"),
+        ] {
+            for at in 0..=pair.len() {
+                for is_json in [false, true] {
+                    let filler = "word ".repeat((MAX - 60 - at) / 5);
+                    let text = format!("{filler}{pair}{}", " w".repeat(400));
+                    let line = if is_json {
+                        json_message(&text)
+                    } else {
+                        format!("INFO app: {text}\n")
+                    };
+                    let whole = written(&line, 0, is_json);
+                    let out = written(&line, MAX, is_json);
+                    assert!(!whole.contains("hunter2xyz"), "whole: {whole}");
+                    assert!(!shows(&out, "hunter2xyz", 6), "{at} {is_json}: {out}");
+                }
+            }
+        }
+    }
+
+    /// Masks shorter than what they hide before a cut, and longer ones after it,
+    /// move the text the cut falls in, and no item of the list shows.
+    #[test]
+    fn a_cut_after_masks_of_other_lengths_shows_no_item() {
+        let key = format!(
+            "-----BEGIN {0} KEY-----\n{1}-----END {0} KEY-----\n",
+            "PRIVATE",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7Vx2Qm9ZrT4eN\n".repeat(27)
+        );
+        let mut items: Vec<String> = ["a", "b", "c"]
+            .map(|i| format!("\"corvid{i}lantern\""))
+            .into();
+        items.extend((0..320).map(|i| format!("\"a{i}@b.co\"")));
+        let mut list = format!("secrets: [{}", items.join(",\n "));
+        list.truncate(list[..4_000].rfind(',').unwrap());
+        let before = format!("{key}{key}{}", "word ".repeat(240));
+        let text = format!("{before}{list}] {}", "end ".repeat(3_000));
+        let shows = |out: &str| out.contains("corvid") || out.contains("@b.co");
+        for is_json in [false, true] {
+            let line = if is_json {
+                json_message(&text)
+            } else {
+                format!("INFO app: {text}\n")
+            };
+            assert!(!shows(&written(&line, 0, is_json)), "json {is_json}: whole");
+            for max in (before.len()..before.len() + list.len() + 200).step_by(37) {
+                let out = written(&line, max, is_json);
+                assert!(!shows(&out), "json {is_json}, {max}: {out}");
+            }
+        }
+    }
+
+    /// A list the scrub masks whole shows no item when the cut lands inside it.
+    /// A bracket that opens no value leaves the cut where it was.
+    #[test]
+    fn a_cut_inside_a_list_shows_no_item() {
+        let items: Vec<String> = (0..60).map(|i| format!("\"hunter{i:02}xyz\"")).collect();
+        let list = format!("secrets: [{}]", items.join(",\n  "));
+        let lists = [
+            list.clone(),
+            list.replacen("hunter00xyz", "a)b]c", 1),
+            list.replacen(": [", " => [", 1),
+            list.replacen(": [", ":\n[", 1),
+        ];
+        let at = [15_000, 15_500]
+            .into_iter()
+            .flat_map(|fill| [(fill, false), (fill, true)]);
+        for ((fill, is_json), list) in at.flat_map(|at| lists.iter().map(move |list| (at, list))) {
+            let text = format!(
+                "{} {list} {}",
+                "word ".repeat(fill / 5),
+                "end ".repeat(4_000)
+            );
+            let line = if is_json {
+                json_message(&text)
+            } else {
+                format!("INFO app: {text}\n")
+            };
+            let out = written(&line, MAX_LINE_BYTES, is_json);
+            assert!(
+                !shows(&out, "hunter", 6),
+                "{fill} {is_json}: {}",
+                &out[out.len() - 400..]
+            );
+            assert!(out.len() > 14_000, "{fill} {is_json}: {} bytes", out.len());
+        }
+        let text = format!("saw (one\n{}", "word ".repeat(4_000));
+        let out = written(&format!("INFO app: {text}\n"), MAX_LINE_BYTES, false);
+        assert!(out.len() > 15_000, "{} bytes", out.len());
+    }
+
+    /// Wherever the limit cuts a line, no six characters in a row of a secret the
+    /// whole line hides are left in it.
     #[test]
     fn a_cut_line_shows_no_half_secret() {
         const MAX: usize = 600;
@@ -1875,6 +2016,7 @@ mod tests {
         cases.extend(secrets.map(|secret| (format!("saw {secret} here"), secret)));
 
         let mut faults = Vec::new();
+        let mut cut = 0;
         for (text, secret) in &cases {
             for is_json in [false, true] {
                 let line = |message: &str| {
@@ -1884,15 +2026,22 @@ mod tests {
                         format!("INFO app: {message}\n")
                     }
                 };
-                if shows(&written(&line(text), 0, is_json), secret, 6) {
+                // As it reads in the lines cut below, with words around it.
+                let whole = line(&format!("word word {text} w w"));
+                if shows(&written(&whole, 0, is_json), secret, 6) {
                     continue;
                 }
+                cut += 1;
                 let frame = line("").len();
                 for at in 0..=text.len() {
                     let before = MAX - frame - at;
                     let filler = "word ".repeat(before / 5) + &" ".repeat(before % 5);
                     let out = written(
-                        &line(&format!("{filler}{text}{}", " w".repeat(400))),
+                        // Past the scrub's window, and inside it.
+                        &line(&format!(
+                            "{filler}{text}{}",
+                            " w".repeat(if at % 4 == 0 { 4_000 } else { 400 })
+                        )),
                         MAX,
                         is_json,
                     );
@@ -1902,7 +2051,7 @@ mod tests {
                 }
             }
         }
-        assert!(cases.len() > 150, "{} cases", cases.len());
+        assert!(cut > 300, "{cut} of {} lines", cases.len() * 2);
         assert!(
             faults.is_empty(),
             "{}: {:#?}",
@@ -1961,21 +2110,26 @@ mod tests {
     /// The record cap cases scalo-py runs too.
     #[test]
     fn cap_cases_match_the_shared_corpus() {
-        let corpus: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/json_log_fields_parity.json"
-        ))
-        .expect("corpus parses");
-        let filled = |value: &serde_json::Value| match value["times"].as_u64() {
-            Some(times) => serde_json::json!(
-                value["text"]
-                    .as_str()
-                    .unwrap()
-                    .repeat(usize::try_from(times).unwrap())
-            ),
-            None => value.clone(),
-        };
-        let rows = corpus["line_cap"].as_array().expect("rows");
-        assert!(rows.len() >= 6, "corpus lost its cap cases");
+        fn filled(value: &serde_json::Value) -> serde_json::Value {
+            if let Some(parts) = value["parts"].as_array() {
+                let parts = parts.iter().map(filled);
+                let text: String = parts
+                    .map(|part| part.as_str().unwrap().to_owned())
+                    .collect();
+                return text.into();
+            }
+            let Some(times) = value["times"].as_u64() else {
+                return value.clone();
+            };
+            let text = value["text"].as_str().unwrap();
+            text.repeat(usize::try_from(times).unwrap()).into()
+        }
+
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/json_log_line_cap.json"))
+                .expect("corpus parses");
+        let rows = corpus["rows"].as_array().expect("rows");
+        assert!(rows.len() >= 14, "corpus lost its cap cases");
         for row in rows {
             let mut fields = Vec::new();
             for field in row["fields"].as_array().expect("fields") {
@@ -1997,6 +2151,10 @@ mod tests {
                 row["name"],
                 out.len()
             );
+            for never in row["never"].as_array().into_iter().flatten() {
+                let never = never.as_str().expect("a text");
+                assert!(!out.contains(never), "{}: {never} shows", row["name"]);
+            }
             let out: serde_json::Value = serde_json::from_str(&out).expect("whole JSON");
             assert_eq!(out["fields"]["truncated"], true, "{}", row["name"]);
             for (name, want) in row["want"].as_object().expect("want") {

@@ -1367,9 +1367,9 @@ impl TransportSender for GrpcTransport {
     /// answer each record.
     ///
     /// A record an outbound filter matches, or one over a size limit, is left
-    /// out and has its own answer. The receiver takes the rest whole or not at
-    /// all, so its one answer is theirs. A block it refuses for good, or can't
-    /// hold once decompressed, goes again one record at a time.
+    /// out and has its own answer. The rest share one, the first failure of the
+    /// calls they took. A block the receiver refuses for good, or can't hold once
+    /// decompressed, goes again one record at a time, those it took included.
     async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
         let wire = match self.sending() {
             Ok(wire) => wire,
@@ -1533,9 +1533,9 @@ fn sized(record: &Record, limit: BodyLimit) -> Option<usize> {
             destination = record.key.as_deref().unwrap_or(""),
             encoded_len = len,
             headers = record.headers.len(),
-            "gRPC send_batch: a record over max_message_size or max_batch_records on its own \
-             is left out of the block; the block's other records are sent and this one is \
-             dropped. Screen the block with dead_letter_reason to dead-letter it instead"
+            "gRPC: a record over max_message_size or max_batch_records on its own is left out, \
+             and the rest of its block is sent. send_batch loses it unless the block was \
+             screened with dead_letter_reason first"
         );
         return None;
     }

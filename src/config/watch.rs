@@ -33,10 +33,8 @@
 //! ```
 
 use std::collections::BTreeMap;
-#[cfg(feature = "config-reload")]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "config-reload")]
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -165,7 +163,6 @@ impl ConfigWatch {
     /// the path the load got. A path neither of them read is primed as it is
     /// now. After a reload call [`prime`](Self::prime): this goes back to the
     /// first load.
-    #[cfg(feature = "config-reload")]
     pub async fn prime_from_load(&mut self) {
         self.prime().await;
         let loaded = self.path.as_ref().and_then(|path| {
@@ -389,13 +386,11 @@ async fn fingerprint(path: &Path) -> Option<Fingerprint> {
 }
 
 /// Each config file as it stood before anything read it.
-#[cfg(feature = "config-reload")]
 static LOADED: LazyLock<Mutex<HashMap<PathBuf, Fingerprint>>> = LazyLock::new(Mutex::default);
 
 /// Note `path` as it stands, before anything reads it, for
 /// [`ConfigWatch::prime_from_load`]. The first note is kept: one that is too
 /// old costs a reload of the same content, one too new hides an edit.
-#[cfg(feature = "config-reload")]
 pub(crate) fn note_load(path: &Path) {
     let Ok(meta) = std::fs::metadata(path) else {
         return;
@@ -608,23 +603,28 @@ mod tests {
         );
     }
 
-    /// A service with a loader of its own, and an edit while it was starting.
-    #[cfg(all(feature = "config-reload", feature = "cli-service"))]
-    #[tokio::test]
-    async fn run_app_notes_the_file_for_an_app_that_loads_it_itself() {
+    /// A service with a loader of its own, whose file is edited to `edit` as soon
+    /// as it has been read the first time. One reading `state: idle` has no work.
+    #[cfg(feature = "cli-service")]
+    mod own_loader {
         use crate::cli::{
             CliError, CommonArgs, ServiceApp, ServiceRuntime, StandardCommand, VersionInfo, run_app,
         };
+        use crate::lifecycle::WorkState;
         use clap::Parser;
+
+        use super::*;
 
         #[derive(Parser)]
         struct OwnLoader {
             #[command(flatten)]
             common: CommonArgs,
+            #[arg(long)]
+            edit: String,
         }
 
         impl ServiceApp for OwnLoader {
-            type Config = PathBuf;
+            type Config = (PathBuf, String);
 
             fn name(&self) -> &'static str {
                 "own-loader"
@@ -641,38 +641,60 @@ mod tests {
             fn command(&self) -> Option<&StandardCommand> {
                 None
             }
-            fn load_config(&self, path: Option<&str>) -> Result<PathBuf, CliError> {
+            fn load_config(&self, path: Option<&str>) -> Result<Self::Config, CliError> {
                 let path = PathBuf::from(path.expect("--config was given"));
-                std::fs::read_to_string(&path).expect("read");
-                std::fs::write(&path, "edited: while starting").expect("write");
-                Ok(path)
+                let text = std::fs::read_to_string(&path).expect("read");
+                if text != self.edit {
+                    std::fs::write(&path, &self.edit).expect("write");
+                }
+                Ok((path, text))
+            }
+            fn work_state(&self, (_, text): &Self::Config) -> WorkState {
+                WorkState::idle_if(text == "state: idle", "no work")
             }
             async fn run_service(
                 &self,
-                path: PathBuf,
+                (path, text): Self::Config,
                 _runtime: ServiceRuntime,
             ) -> Result<(), CliError> {
-                let mut watch = ConfigWatch::new(Some(path), Duration::from_millis(10));
-                watch.prime_from_load().await;
-                tokio::time::timeout(Duration::from_secs(10), watch.next_trigger())
-                    .await
-                    .expect("the edit fires");
+                if text != self.edit {
+                    let mut watch = ConfigWatch::new(Some(path), Duration::from_millis(10));
+                    watch.prime_from_load().await;
+                    watch.next_trigger().await;
+                }
                 Ok(())
             }
         }
 
-        let dir = TempDir::new().expect("tempdir");
-        let path = dir.path().join("own.yaml");
-        std::fs::write(&path, "a: 1").expect("write");
-        let path = path.to_str().expect("a UTF-8 path");
-        let args = [
-            "own-loader",
-            "--config",
-            path,
-            "--metrics-addr",
-            "127.0.0.1:0",
-        ];
-        run_app(OwnLoader::parse_from(args)).await.expect("it runs");
+        async fn runs(first: &str) {
+            let dir = TempDir::new().expect("tempdir");
+            let path = dir.path().join("own.yaml");
+            std::fs::write(&path, first).expect("write");
+            let path = path.to_str().expect("a UTF-8 path");
+            let app = OwnLoader::parse_from([
+                "own-loader",
+                "--config",
+                path,
+                "--metrics-addr",
+                "127.0.0.1:0",
+                "--edit",
+                "state: edited",
+            ]);
+            tokio::time::timeout(Duration::from_secs(20), run_app(app))
+                .await
+                .expect("the edit fires")
+                .expect("it runs");
+        }
+
+        #[tokio::test]
+        async fn a_running_service_sees_an_edit_made_while_it_started() {
+            runs("a: 1").await;
+        }
+
+        #[tokio::test]
+        async fn an_idle_service_sees_an_edit_made_while_it_started() {
+            runs("state: idle").await;
+        }
     }
 
     #[tokio::test]

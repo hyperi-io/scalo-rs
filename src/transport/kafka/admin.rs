@@ -43,7 +43,7 @@ use rdkafka::error::KafkaError;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList, TopicPartitionListElem};
 use rdkafka::types::RDKafkaErrorCode;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Information about a topic.
@@ -213,15 +213,28 @@ impl KafkaAdmin {
     }
 
     /// Run `work` on the blocking pool, because librdkafka's offset calls wait
-    /// for the broker on the thread they're made on.
+    /// for the broker on the thread they're made on. With no tokio runtime there
+    /// is no pool, so `work` runs here.
+    ///
+    /// The [`Weak`] is dead once the call is dropped, which `work` outlives.
     async fn blocking<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&Inner) -> TransportResult<T> + Send + 'static,
+        work: impl FnOnce(&Inner, &Weak<()>) -> TransportResult<T> + Send + 'static,
     ) -> TransportResult<T> {
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || work(&inner))
-            .await
-            .map_err(|e| TransportError::Admin(format!("The admin call did not finish: {e}")))?
+        let caller = Arc::new(());
+        let waiting = Arc::downgrade(&caller);
+        let work = move || work(&inner, &waiting);
+        let done = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime.spawn_blocking(work).await.unwrap_or_else(|e| {
+                Err(TransportError::Admin(format!(
+                    "The admin call did not finish: {e}"
+                )))
+            }),
+            Err(_) => work(),
+        };
+        drop(caller);
+        done
     }
 
     // --- Consumer Group Offset Management ---
@@ -236,8 +249,8 @@ impl KafkaAdmin {
     /// * `topic` - Topic name
     /// * `partitions` - Specific partitions to reset, or None for all
     ///
-    /// A call dropped before it returns, by a timeout say, can still reset the
-    /// group.
+    /// A call dropped before it returns, by a timeout say, moves the group only
+    /// if it was already committing.
     ///
     /// # Errors
     ///
@@ -260,8 +273,8 @@ impl KafkaAdmin {
     /// * `topic` - Topic name
     /// * `partitions` - Specific partitions to reset, or None for all
     ///
-    /// A call dropped before it returns, by a timeout say, can still reset the
-    /// group.
+    /// A call dropped before it returns, by a timeout say, moves the group only
+    /// if it was already committing.
     ///
     /// # Errors
     ///
@@ -288,8 +301,8 @@ impl KafkaAdmin {
     /// * `timestamp_ms` - Unix timestamp in milliseconds
     /// * `partitions` - Specific partitions to reset, or None for all
     ///
-    /// A call dropped before it returns, by a timeout say, can still reset the
-    /// group.
+    /// A call dropped before it returns, by a timeout say, moves the group only
+    /// if it was already committing.
     ///
     /// # Errors
     ///
@@ -328,7 +341,7 @@ impl KafkaAdmin {
         topic: &str,
     ) -> TransportResult<HashMap<i32, i64>> {
         let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
-        self.blocking(move |inner| inner.consumer_lag(&group_id, &topic))
+        self.blocking(move |inner, _| inner.consumer_lag(&group_id, &topic))
             .await
     }
 
@@ -550,8 +563,10 @@ impl KafkaAdmin {
     ) -> TransportResult<()> {
         let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
         let partitions = partitions.map(<[i32]>::to_vec);
-        self.blocking(move |inner| inner.reset(&group_id, &topic, partitions.as_deref(), to))
-            .await
+        self.blocking(move |inner, caller| {
+            inner.reset(&group_id, &topic, partitions.as_deref(), to, caller)
+        })
+        .await
     }
 }
 
@@ -572,6 +587,7 @@ impl Inner {
         topic: &str,
         partitions: Option<&[i32]>,
         to: ResetTo,
+        caller: &Weak<()>,
     ) -> TransportResult<()> {
         let mut tpl = self.partition_list(topic, partitions)?;
         let (group_consumer, _) = self.group_consumer(group_id, &tpl)?;
@@ -588,6 +604,12 @@ impl Inner {
                 };
                 set_offset(&mut elem, offset)?;
             }
+        }
+        // The group may have been restarted since the caller gave up.
+        if caller.strong_count() == 0 {
+            return Err(TransportError::Admin(
+                "the reset was dropped before its commit".into(),
+            ));
         }
         commit_offsets(&group_consumer, group_id, &tpl)
     }
@@ -972,6 +994,37 @@ mod tests {
         );
     }
 
+    /// Work the caller stopped waiting for can tell, and with no runtime the
+    /// work runs all the same.
+    #[test]
+    fn admin_work_sees_a_dropped_call_and_needs_no_runtime() {
+        let admin = KafkaAdmin::new(&unreachable()).unwrap();
+        let waited_for = |_: &Inner, caller: &Weak<()>| Ok(caller.strong_count() == 1);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let here = std::pin::pin!(admin.blocking(waited_for)).poll(&mut context);
+        std::assert_matches!(here, std::task::Poll::Ready(Ok(true)), "no runtime");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(admin.blocking(waited_for)).unwrap());
+
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (tell, told) = std::sync::mpsc::channel();
+        runtime.block_on(async {
+            let call = admin.blocking(move |_, caller| {
+                wait.recv().unwrap();
+                tell.send(caller.strong_count()).unwrap();
+                Ok(())
+            });
+            let timed_out = tokio::time::timeout(Duration::from_millis(20), call).await;
+            assert!(timed_out.is_err());
+        });
+        go.send(()).unwrap();
+        assert_eq!(told.recv().unwrap(), 0, "a dropped call");
+    }
+
     /// Each reset moves every partition of the group: one whose first record is
     /// deleted, one with an old record alone, and an empty one. A timestamp
     /// after every record is an error and moves none.
@@ -1055,6 +1108,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(committed(), at([2, 1, 0]), "timestamp");
+        let dropped = admin
+            .blocking({
+                let (group, topic) = (group.clone(), topic.clone());
+                move |inner, _| inner.reset(&group, &topic, None, ResetTo::Earliest, &Weak::new())
+            })
+            .await;
+        std::assert_matches!(dropped, Err(TransportError::Admin(_)));
+        assert_eq!(committed(), at([2, 1, 0]), "a dropped reset moves none");
         let after_all = admin
             .reset_offsets_to_timestamp(&group, &topic, start + 50_000, None)
             .await;

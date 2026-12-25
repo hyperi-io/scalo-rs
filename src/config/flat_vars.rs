@@ -375,7 +375,7 @@ mod tests {
     }
 
     /// A fallback that doesn't parse is named as it was set, not as the prefix's.
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "cli-service")]
     #[test]
     fn an_ignored_fallback_is_named_as_it_was_set() {
         let mut probe = Probe::default();

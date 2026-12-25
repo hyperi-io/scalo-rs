@@ -91,7 +91,7 @@ A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut befor
 - A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each to no less than 128 bytes.
 - When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the span's before the event's and the last logged first, and then names go in the same order. The message is the last to go.
 - A text line loses its colour and ends `truncated=true`.
-- A cut string loses at least 64 more characters, back to a space, so the front of a secret too short for its rule isn't logged. One with no space left is `<elided>`.
+- The scrub reads 4,096 characters past a cut, and what is kept ends where a mask needed them, so the front of a secret too short for its rule isn't logged. A cut string ends at a space, and one with no space left is `<elided>`.
 
 ---
 

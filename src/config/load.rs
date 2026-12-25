@@ -216,7 +216,7 @@ fn with_file<R>(
         return load(None);
     };
     // Before the read, so an edit during it counts as made since.
-    #[cfg(feature = "config-reload")]
+    #[cfg(any(feature = "config-reload", feature = "lifecycle"))]
     super::watch::note_load(Path::new(path));
     let text = yaml::read_capped(Path::new(path), Profile::Config)?;
     load(Some(File {
@@ -411,7 +411,7 @@ pub(crate) fn warn_env_not_unicode(env_var: &str) {
 }
 
 /// The env vars [`warn_env_ignored`] has named in this process.
-#[cfg(feature = "cli")]
+#[cfg(feature = "cli-service")]
 pub(crate) fn ignored_env() -> Vec<String> {
     let names = IGNORED_ENV.lock().unwrap_or_else(PoisonError::into_inner);
     names.iter().cloned().collect()
@@ -493,10 +493,12 @@ impl FileNote {
         }
     }
 
-    /// Whether both are about one env var, which a load can read more than once.
-    fn same_env_var(&self, other: &Self) -> bool {
+    /// Whether both say one thing about one env var, or are one app's warning: a
+    /// config can be loaded more than once.
+    fn repeats(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::EnvIgnored { env_var: a, .. }, Self::EnvIgnored { env_var: b, .. }) => a == b,
+            (Self::EnvIgnored { env_var: a, .. }, Self::EnvIgnored { env_var: b, .. })
+            | (Self::App(a), Self::App(b)) => a == b,
             _ => false,
         }
     }
@@ -510,7 +512,7 @@ impl FileNote {
             self.log();
         } else {
             let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            if !held.iter().any(|note| note.same_env_var(&self)) {
+            if !held.iter().any(|note| note.repeats(&self)) {
                 held.push(self);
             }
         }

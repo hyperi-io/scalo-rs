@@ -84,7 +84,7 @@ logger:
 ### Matching
 
 - `pii.regions` masks national ids for these regions. `au` masks the ABN, ACN, Medicare and TFN, each confirmed by its check digit and a keyword before it, as in `TFN 123 456 782`.
-- `secrets.config_file` is a gitleaks-format TOML whose rules run beside the bundled ones. A line over `logger.max_line_bytes` is cut before the rules read it. A secret of yours that holds spaces and runs past 64 characters can be cut so that its rule no longer matches. Raise the limit, or set it to 0, if you log one.
+- `secrets.config_file` is a gitleaks-format TOML whose rules run beside the bundled ones. The rules read a line only up to 4,096 characters past `logger.max_line_bytes`. Raise the limit, or set it to 0, if you log a secret that runs further than that.
 
 ### Allowlists
 

@@ -9,10 +9,13 @@
 //! Cuts a line to `logger.max_line_bytes` before the scrub reads it, so the
 //! scrub's cost is bounded whatever a caller logs.
 //!
-//! A cut can leave the front of a secret too short for its rule to match. So
-//! each cut string also loses the end of its scrubbed text ([`TAIL`]).
+//! The scrub needs what follows a secret: its own end, the end of the list it
+//! is in or the name that marks it. So a cut text is scrubbed twice, to its limit
+//! and with a [`WINDOW`] past it, and keeps the start the two have in common. Where
+//! they differ a mask rested on text past the cut.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::ops::Range;
 
 use grippo::json::{Kind, read_keys};
@@ -26,21 +29,44 @@ const ELIDED_JSON: &str = "\"<elided>\"";
 /// What ends the `fields` of a JSON line that was cut.
 pub(super) const TRUNCATED_JSON: &str = ",\"truncated\":true";
 
-/// The shortest a string is cut to before the scrub, which leaves half of it
-/// once [`TAIL`] is gone.
+/// The shortest a string is cut to.
 pub(crate) const SHORTEST: usize = 128;
 
-/// The characters a cut string loses from the end of its scrubbed text, before
-/// it goes back to a space. That covers a secret with spaces in it, such as a
-/// card number, an IBAN or a private key's short last line.
-const TAIL: usize = 64;
+/// The characters the scrub reads past a cut, an escape being one: the longest
+/// list it masks whole.
+const WINDOW: usize = 4_096;
 
-/// What [`cap`] cut, for [`Cut::drop_tails`] once the line is scrubbed.
-pub(super) enum Cut {
-    /// The end of a text line.
-    Text,
-    /// These string members of a JSON line, by object and place in it.
-    Json(Vec<(Object, usize)>),
+/// The strings of one JSON line that get a window. One more is elided.
+const WINDOWS: usize = 16;
+
+/// Where the window past a cut at `keep` ends.
+pub(crate) fn window_end(text: &[u8], keep: usize, is_json: bool) -> usize {
+    characters(&text[keep..], is_json)
+        .nth(WINDOW)
+        .map_or(text.len(), |at| keep + at)
+}
+
+/// The length the scrubbed `text` keeps, given `short`, the same text scrubbed
+/// without its window: their common start, back to a space.
+pub(crate) fn common_start(text: &[u8], short: &[u8], is_json: bool) -> usize {
+    if text == short {
+        return text.len();
+    }
+    let same = text.iter().zip(short).take_while(|(a, b)| a == b).count();
+    characters(text, is_json)
+        .take_while(|&at| at < same)
+        .filter(|&at| is_space(&text[at..], is_json))
+        .last()
+        .unwrap_or(0)
+}
+
+/// What [`cap`] cut, for [`Cut::close`] once the line is scrubbed.
+pub(super) struct Cut {
+    /// The line cut to its limit with no window, to scrub as the line is.
+    pub(super) short: Vec<u8>,
+    /// The string members of a JSON line that were cut, by object and place in it.
+    /// `None` for a text line, which is cut at its end.
+    members: Option<Vec<(Object, usize)>>,
 }
 
 /// The objects of a JSON line that hold what a caller logged.
@@ -63,48 +89,55 @@ impl Object {
     }
 }
 
-/// Cut `line` to about `max` bytes. A line that isn't a JSON object is cut as
-/// text, and loses its colour. `None` when it fits without its colour.
+/// Cut `line` to about `max` bytes and a window past each cut. A line that isn't
+/// a JSON object is cut as text, and loses its colour. `None` when it fits without
+/// its colour.
 pub(super) fn cap(line: &mut Vec<u8>, max: usize, is_json: bool) -> Option<Cut> {
     if is_json && let Some(cut) = cap_json(line, max) {
-        return Some(Cut::Json(cut));
+        return Some(cut);
     }
     let end = line.split_off(body_len(line));
     let mut plain = Vec::with_capacity(line.len());
     super::masking::strip_ansi(line, &mut plain);
     let keep = cut_at(&plain, max, false);
-    let cut = (keep < plain.len()).then_some(Cut::Text);
-    plain.truncate(keep);
+    let cut = (keep < plain.len()).then(|| Cut {
+        short: [&plain[..keep], &end].concat(),
+        members: None,
+    });
+    plain.truncate(window_end(&plain, keep, false));
     plain.extend_from_slice(&end);
     *line = plain;
     cut
 }
 
 impl Cut {
-    /// Drop the end of each cut string from the scrubbed `line`.
-    pub(super) fn drop_tails(&self, line: &mut Vec<u8>) {
-        let cut = match self {
-            Self::Text => {
-                let end = line.split_off(body_len(line));
-                line.truncate(without_tail(line, false));
-                if line.is_empty() {
-                    line.extend_from_slice(ELIDED.as_bytes());
-                }
-                line.extend_from_slice(&end);
-                return;
+    /// End each cut string of the scrubbed `line` where `short`, scrubbed too,
+    /// stops agreeing with it.
+    pub(super) fn close(&self, line: &mut Vec<u8>) {
+        let short = &self.short;
+        let Some(members) = &self.members else {
+            let end = line.split_off(body_len(line));
+            line.truncate(common_start(line, &short[..body_len(short)], false));
+            if line.is_empty() {
+                line.extend_from_slice(ELIDED.as_bytes());
             }
-            Self::Json(cut) => cut,
+            line.extend_from_slice(&end);
+            return;
         };
-        let mut edits = Vec::with_capacity(cut.len());
+        let mut edits = Vec::with_capacity(members.len());
         for object in Object::ALL {
             // A record the scrub masked whole has no members left.
+            let shorts = values(short, object).unwrap_or_default();
             let values = values(line, object).unwrap_or_default();
-            for &(_, index) in cut.iter().filter(|(of, _)| *of == object) {
+            for &(_, index) in members.iter().filter(|(of, _)| *of == object) {
                 let Some(value) = values.get(index).filter(|value| value.is_string) else {
                     continue;
                 };
                 let text = value.text();
-                let keep = without_tail(&line[text.clone()], true);
+                let same = shorts.get(index).filter(|value| value.is_string);
+                let keep = same.map_or(0, |same| {
+                    common_start(&line[text.clone()], &short[same.text()], true)
+                });
                 edits.push(if keep == 0 {
                     (value.at.clone(), ELIDED_JSON)
                 } else {
@@ -113,15 +146,6 @@ impl Cut {
             }
         }
         apply(line, edits);
-    }
-}
-
-/// `text`, scrubbed after a cut, without its last [`TAIL`] characters.
-#[cfg(feature = "otel-tracing")]
-pub(crate) fn drop_tail(text: &mut String) {
-    text.truncate(without_tail(text.as_bytes(), false));
-    if text.is_empty() {
-        text.push_str(ELIDED);
     }
 }
 
@@ -152,14 +176,11 @@ impl Value {
         self.at.start + 1..self.at.end - 1
     }
 
-    /// The member's name in lower case, without the punctuation it ends in.
+    /// The member's name, as [`plain_key`] gives it.
     fn key(&self, line: &[u8]) -> String {
         let name = &line[self.member.start..self.at.start];
         let mut parts = name.split(|&byte| byte == b'"');
-        let name = parts.nth(1).unwrap_or_default();
-        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
-        name.trim_end_matches(|c: char| c.is_ascii_punctuation())
-            .to_owned()
+        plain_key(&String::from_utf8_lossy(parts.nth(1).unwrap_or_default()))
     }
 
     /// Its length with a string cut as short as it may be.
@@ -178,7 +199,7 @@ impl Value {
 /// every string at [`SHORTEST`]: the outer spans, then the span's own fields and
 /// the event's from the last, the message after all of them. Then the longest
 /// strings are cut, or all of them when a value has gone.
-fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Vec<(Object, usize)>> {
+fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     // The mark goes on after the scrub, and nothing is cut to fit it then.
     let max = max.saturating_sub(TRUNCATED_JSON.len());
     let body = body_len(line);
@@ -250,15 +271,24 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Vec<(Object, usize)>> {
         value.fate = Fate::Cut(keep);
     }
 
+    let is_cut = |value: &&mut Value| matches!(value.fate, Fate::Cut(_));
+    for value in values.iter_mut().filter(is_cut).skip(WINDOWS) {
+        value.fate = Fate::Elided;
+    }
     elide_unnamed(line, &mut values);
+    elide_unkinded(line, &mut values);
 
     let mut cut = Vec::new();
+    let mut windows = Vec::new();
     let mut before = 0;
     for value in &values {
         match value.fate {
             Fate::Whole => {}
             Fate::Cut(keep) => {
-                edits.push((value.text().start + keep..value.text().end, ""));
+                let text = value.text();
+                let read = window_end(&line[text.clone()], keep, true);
+                windows.push(text.start + read..text.end);
+                edits.push((text.start + keep..text.end, ""));
                 cut.push((value.object, value.index));
             }
             Fate::Elided => edits.push((value.at.clone(), ELIDED_JSON)),
@@ -268,8 +298,18 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Vec<(Object, usize)>> {
         }
         before = value.member.end;
     }
+    let mut short = line.clone();
+    apply(&mut short, edits.clone());
+    for (at, _) in &mut edits {
+        if let Some(window) = windows.iter().find(|window| window.end == at.end) {
+            *at = window.clone();
+        }
+    }
     apply(line, edits);
-    Some(cut)
+    Some(Cut {
+        short,
+        members: Some(cut),
+    })
 }
 
 /// Whether `text` opens and closes as a JSON object or list does. Cut, it no
@@ -292,27 +332,92 @@ pub(crate) fn holds_json(text: &[u8], is_json: bool) -> bool {
     matches!(text[from..to], [b'{', .., b'}'] | [b'[', .., b']'])
 }
 
-/// Elide each value whose name in the same object isn't whole any more: the
-/// scrub masks a `value` by the credential its `name` holds, and a `cs1` by its
-/// `cs1Label`. Both go by how the key ends, as the scrub pairs `keyValue` too.
+/// Elide each value whose name in the same object isn't whole any more.
 fn elide_unnamed(line: &[u8], values: &mut [Value]) {
-    const NAMES: [&str; 6] = ["name", "key", "field", "header", "type", "label"];
-    const VALUES: [&str; 3] = ["value", "val", "values"];
-    let ends = |key: &str, words: &[&str]| words.iter().any(|word| key.ends_with(word));
-
     let keys: Vec<String> = values.iter().map(|value| value.key(line)).collect();
-    for name in 0..values.len() {
-        if values[name].fate == Fate::Whole || !ends(&keys[name], &NAMES) {
-            continue;
-        }
-        let object = values[name].object;
-        let label_of = keys[name].strip_suffix("label");
-        for (at, value) in values.iter_mut().enumerate() {
-            let named = ends(&keys[at], &VALUES) || label_of == Some(keys[at].as_str());
-            if at != name && named && value.object == object && value.fate != Fate::Gone {
+    for object in Object::ALL {
+        let lost = Names::of(
+            values
+                .iter()
+                .zip(&keys)
+                .filter(|(value, _)| value.object == object && value.fate != Fate::Whole)
+                .map(|(_, key)| key.as_str()),
+        );
+        for (value, key) in values.iter_mut().zip(&keys) {
+            if value.object == object && value.fate != Fate::Gone && lost.cover(key) {
                 value.fate = Fate::Elided;
             }
         }
+    }
+}
+
+/// Elide each member holding a long number in an object that has lost its
+/// `type`: the scrub masks a bare card number beside `"type": "debit card"`.
+fn elide_unkinded(line: &[u8], values: &mut [Value]) {
+    for object in Object::ALL {
+        let lost = values.iter().any(|value| {
+            value.object == object
+                && matches!(value.fate, Fate::Elided | Fate::Gone)
+                && gives_kind(&value.key(line))
+        });
+        for value in values.iter_mut().filter(|value| value.object == object) {
+            if lost && value.fate != Fate::Gone && holds_number(&line[value.at.clone()]) {
+                value.fate = Fate::Elided;
+            }
+        }
+    }
+}
+
+/// The last words of a key that says what its object is.
+const KINDS: [&str; 8] = [
+    "type", "kind", "scheme", "category", "method", "brand", "object", "class",
+];
+
+/// Whether the member at `key`, as [`plain_key`] gives it, says what the others are.
+pub(crate) fn gives_kind(key: &str) -> bool {
+    KINDS.iter().any(|word| key.ends_with(word))
+}
+
+/// Whether `text` holds the digits of a card or an account.
+pub(crate) fn holds_number(text: &[u8]) -> bool {
+    text.iter().filter(|byte| byte.is_ascii_digit()).count() >= 6
+}
+
+/// `key` in lower case, without the punctuation it ends in.
+pub(crate) fn plain_key(key: &str) -> String {
+    key.trim_end_matches(|c: char| c.is_ascii_punctuation())
+        .to_ascii_lowercase()
+}
+
+/// Members the scrub may read another member's value under: a `value` under
+/// what its `name` or `type` holds, and a `cs1` under its `cs1Label`. Both go by
+/// how the key ends, as the scrub pairs `keyValue` too.
+#[derive(Default)]
+pub(crate) struct Names<'a> {
+    any: bool,
+    labelled: HashSet<&'a str>,
+}
+
+impl<'a> Names<'a> {
+    /// The ones among `keys`, each as [`plain_key`] gives it.
+    pub(crate) fn of(keys: impl Iterator<Item = &'a str>) -> Self {
+        const NAMES: [&str; 5] = ["name", "key", "field", "header", "label"];
+        let mut names = Self::default();
+        for key in keys {
+            names.any |= gives_kind(key) || NAMES.iter().any(|word| key.ends_with(word));
+            if let Some(of) = key.strip_suffix("label") {
+                names
+                    .labelled
+                    .insert(of.trim_end_matches(|c: char| c.is_ascii_punctuation()));
+            }
+        }
+        names
+    }
+
+    /// Whether one of these can name the member at `key`.
+    pub(crate) fn cover(&self, key: &str) -> bool {
+        const VALUES: [&str; 3] = ["value", "val", "values"];
+        (self.any && VALUES.iter().any(|word| key.ends_with(word))) || self.labelled.contains(key)
     }
 }
 
@@ -376,16 +481,6 @@ pub(super) fn cut_at(text: &[u8], max: usize, is_json: bool) -> usize {
         .take_while(|&at| at <= max)
         .last()
         .unwrap_or(0)
-}
-
-/// The length `text` keeps once its last [`TAIL`] characters are gone and it
-/// has gone back to a space.
-fn without_tail(text: &[u8], is_json: bool) -> usize {
-    let starts: Vec<usize> = characters(text, is_json).collect();
-    let kept = &starts[..starts.len().saturating_sub(TAIL)];
-    kept.iter()
-        .rposition(|&at| is_space(&text[at..], is_json))
-        .map_or(0, |last| kept[last])
 }
 
 fn is_space(text: &[u8], is_json: bool) -> bool {

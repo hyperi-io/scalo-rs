@@ -88,20 +88,21 @@ static OWN_LISTENERS: std::sync::OnceLock<Vec<SocketAddr>> = std::sync::OnceLock
 
 /// Record the app's own OTLP listeners. The first call holds.
 #[cfg(all(
-    feature = "cli",
+    feature = "cli-service",
     any(feature = "otel-metrics", feature = "otel-tracing")
 ))]
 pub(crate) fn set_own_listeners(listeners: Vec<SocketAddr>) {
     let _ = OWN_LISTENERS.set(listeners);
 }
 
-/// Whether `endpoint`, as [`endpoint_for_protocol`] resolves it, is one of the
-/// app's own OTLP listeners, which would send it its own telemetry for ever.
+/// The host and port of `endpoint`, as [`endpoint_for_protocol`] resolves it,
+/// when it is one of the app's own OTLP listeners, which would send it its own
+/// telemetry for ever. A path can hold a key, so it is left out.
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
-pub(crate) fn is_own_listener(endpoint: &str) -> bool {
-    OWN_LISTENERS
-        .get()
-        .is_some_and(|listeners| reaches(endpoint, listeners))
+pub(crate) fn own_listener(endpoint: &str) -> Option<String> {
+    let listeners = OWN_LISTENERS.get()?;
+    let (host, port) = host_and_port(endpoint)?;
+    reaches(endpoint, listeners).then(|| format!("{host}:{port}"))
 }
 
 /// Resolves the host only when a listener has the endpoint's port.
@@ -125,7 +126,10 @@ fn reaches(endpoint: &str, listeners: &[SocketAddr]) -> bool {
         listeners.iter().any(|listener| {
             *listener == target
                 || target.is_unspecified()
-                || (listener.is_unspecified() && is_this_host(target))
+                // `[::]` takes IPv4 too, and `0.0.0.0` takes nothing else.
+                || (listener.is_unspecified()
+                    && (listener.is_ipv6() || target.is_ipv4())
+                    && is_this_host(target))
         })
     })
 }
@@ -327,6 +331,8 @@ mod tests {
             ("http://localhost:4317", every, true),
             ("http://127.0.0.1:4317", every, true),
             ("http://[::1]:4317/v1/metrics", "[::]:4317", true),
+            ("http://127.0.0.1:4317", "[::]:4317", true),
+            ("http://[::1]:4317", every, false),
             ("http://user@0.0.0.0:4317", "127.0.0.1:4317", true),
             ("http://127.0.0.1:4317", "127.0.0.1:4317", true),
             ("http://127.0.0.1:4317", "10.1.2.3:4317", false),

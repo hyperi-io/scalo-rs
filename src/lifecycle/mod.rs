@@ -41,13 +41,15 @@
 //!   no listener socket.
 //!
 //! The gate then parks on the config file (mtime poll and SIGHUP, via
-//! [`ConfigWatch`](crate::config::watch::ConfigWatch)) and re-evaluates the
+//! [`ConfigWatch`]) and re-evaluates the
 //! app's predicate on every change, so the first config that gives the app work
 //! starts it without a restart.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::config::watch::ConfigWatch;
 
 /// How often the gate re-reads the config file while parked. Matches the
 /// reloader's default poll so an idle app and a running one see a change at the
@@ -216,15 +218,19 @@ fn set_idle_gauge(idle: bool) {
 /// gate still waits on SIGHUP and shutdown, so an env-only deployment can be
 /// nudged rather than restarted.
 pub async fn wait_for_config_change(config_path: Option<&std::path::Path>) -> GateWake {
-    use crate::config::watch::ConfigWatch;
-
-    let mut watch = ConfigWatch::new(
-        config_path.map(std::path::Path::to_path_buf),
-        IDLE_POLL_INTERVAL,
-    )
-    .with_sighup(true);
+    let mut watch = idle_watch(config_path);
     watch.prime().await;
+    wait_on(&mut watch).await
+}
 
+/// The watch an idle service waits on, not primed.
+pub(crate) fn idle_watch(config_path: Option<&std::path::Path>) -> ConfigWatch {
+    let path = config_path.map(std::path::Path::to_path_buf);
+    ConfigWatch::new(path, IDLE_POLL_INTERVAL).with_sighup(true)
+}
+
+/// Park until `watch` fires or shutdown is requested.
+pub(crate) async fn wait_on(watch: &mut ConfigWatch) -> GateWake {
     #[cfg(feature = "shutdown")]
     {
         let token = crate::shutdown::token();
