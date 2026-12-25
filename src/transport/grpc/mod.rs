@@ -1297,7 +1297,7 @@ impl TransportSender for GrpcTransport {
     /// transport closes, the result is `Backpressured`. A block whose caller is
     /// dropped before the stage takes it is not sent. A block at the cap or
     /// over it, or any block with joining off, goes on its own with
-    /// `send_timeout_ms` per request, as before.
+    /// `send_timeout_ms` per request.
     ///
     /// ## Atomic (all-or-nothing) acceptance
     ///

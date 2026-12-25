@@ -65,11 +65,6 @@
 //!     // ... run your application ...
 //! }
 //! ```
-//!
-//! Replaces the per-component reload implementations in the loader
-//! (`ConfigWatcher`, file polling), the receiver (`config_reload_task`,
-//! SIGHUP + periodic), and the archiver: set the matching `ReloaderConfig`
-//! fields and pass the component's existing load/validate functions.
 
 use std::path::PathBuf;
 use std::sync::Arc;

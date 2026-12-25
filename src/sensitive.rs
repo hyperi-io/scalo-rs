@@ -415,11 +415,8 @@ mod tests {
         let s = SensitiveString::new(secret);
 
         assert!(!serde_json::to_string(&s).unwrap().contains(secret));
-        // Display
         assert!(!format!("{s}").contains(secret));
-        // Debug
         assert!(!format!("{s:?}").contains(secret));
-        // Only expose() reveals it
         assert_eq!(s.expose(), secret);
     }
 

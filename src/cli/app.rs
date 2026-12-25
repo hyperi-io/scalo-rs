@@ -144,7 +144,7 @@ pub trait ServiceApp: Sized {
     /// config change gives it work. See [`crate::lifecycle`] for what idle looks
     /// like from outside. The default is
     /// [`Active`](crate::lifecycle::WorkState::Active), so an app that does not
-    /// override this behaves exactly as before.
+    /// override this never idles.
     ///
     /// ```rust,ignore
     /// fn work_state(&self, config: &Self::Config) -> WorkState {
