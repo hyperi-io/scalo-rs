@@ -30,8 +30,35 @@ pub struct YamlError {
     message: String,
 }
 
-/// serde-saphyr's message, less the value or tag it quotes when an enum doesn't
-/// take one.
+/// How serde names what it found, before the value it quotes.
+const KINDS: [&str; 16] = [
+    "boolean",
+    "integer",
+    "floating point",
+    "character",
+    "string",
+    "byte array",
+    "unit value",
+    "Option value",
+    "newtype struct",
+    "sequence",
+    "map",
+    "enum",
+    "unit variant",
+    "newtype variant",
+    "tuple variant",
+    "struct variant",
+];
+
+/// The kind `unexpected` opens with, and never the value after it.
+fn kind_of(unexpected: &str) -> &'static str {
+    KINDS
+        .into_iter()
+        .find(|kind| unexpected.starts_with(kind))
+        .unwrap_or("value")
+}
+
+/// serde-saphyr's message, less the value or tag it quotes.
 fn without_value(error: &serde_saphyr::Error) -> String {
     use serde_saphyr::Error;
     let (what, location) = match error.without_snippet() {
@@ -44,6 +71,25 @@ fn without_value(error: &serde_saphyr::Error) -> String {
         Error::TaggedEnumMismatch {
             target, location, ..
         } => (format!("the tag does not match enum `{target}`"), location),
+        Error::SerdeInvalidType {
+            unexpected,
+            expected,
+            location,
+        } => (
+            format!("invalid type: {}, expected {expected}", kind_of(unexpected)),
+            location,
+        ),
+        Error::SerdeInvalidValue {
+            unexpected,
+            expected,
+            location,
+        } => (
+            format!(
+                "invalid value: {}, expected {expected}",
+                kind_of(unexpected)
+            ),
+            location,
+        ),
         _ => return error.to_string(),
     };
     if location.line() == 0 {

@@ -482,8 +482,6 @@ mod tests {
         handle.abort();
     }
 
-    /// A file change reloads, including one inside the debounce window, which
-    /// is applied once the window ends rather than dropped.
     #[tokio::test]
     async fn an_edit_between_the_load_and_the_start_is_applied() {
         let dir = TempDir::new().unwrap();
@@ -520,6 +518,8 @@ mod tests {
         handle.abort();
     }
 
+    /// A file change reloads, including one inside the debounce window, which
+    /// is applied once the window ends rather than dropped.
     #[tokio::test]
     async fn test_file_change_triggers_reload() {
         for debounce_ms in [10_u64, 1_000] {

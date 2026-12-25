@@ -131,7 +131,7 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<Clien
 ///
 /// # Errors
 ///
-/// As [`KafkaAdmin::new`], short of the keys only a consumer refuses.
+/// As [`KafkaAdmin::new`].
 pub(super) fn groupless_client(
     config: &KafkaConfig,
 ) -> TransportResult<AdminClient<DefaultClientContext>> {
@@ -236,6 +236,9 @@ impl KafkaAdmin {
     /// * `topic` - Topic name
     /// * `partitions` - Specific partitions to reset, or None for all
     ///
+    /// A call dropped before it returns, by a timeout say, can still reset the
+    /// group.
+    ///
     /// # Errors
     ///
     /// Returns error if offset reset fails.
@@ -256,6 +259,9 @@ impl KafkaAdmin {
     /// * `group_id` - Consumer group ID
     /// * `topic` - Topic name
     /// * `partitions` - Specific partitions to reset, or None for all
+    ///
+    /// A call dropped before it returns, by a timeout say, can still reset the
+    /// group.
     ///
     /// # Errors
     ///
@@ -281,6 +287,9 @@ impl KafkaAdmin {
     /// * `topic` - Topic name
     /// * `timestamp_ms` - Unix timestamp in milliseconds
     /// * `partitions` - Specific partitions to reset, or None for all
+    ///
+    /// A call dropped before it returns, by a timeout say, can still reset the
+    /// group.
     ///
     /// # Errors
     ///
@@ -592,7 +601,11 @@ impl Inner {
         tpl: TopicPartitionList,
         timestamp_ms: i64,
     ) -> TransportResult<TopicPartitionList> {
+        // Read before the lookup, so a message that arrives during it isn't skipped.
+        let mut ends = HashMap::new();
         for mut elem in tpl.elements() {
+            let (_, high) = self.watermarks(topic, elem.partition())?;
+            ends.insert(elem.partition(), high);
             set_offset(&mut elem, timestamp_ms)?;
         }
 
@@ -609,9 +622,8 @@ impl Inner {
             })?;
             if let Offset::Offset(_) = elem.offset() {
                 any_found = true;
-            } else {
-                let (_, high) = self.watermarks(topic, elem.partition())?;
-                set_offset(&mut elem, high)?;
+            } else if let Some(&end) = ends.get(&elem.partition()) {
+                set_offset(&mut elem, end)?;
             }
         }
         if !any_found {
