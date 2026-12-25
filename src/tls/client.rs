@@ -24,7 +24,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
 
 use super::TlsError;
 use super::pin;
@@ -48,7 +48,7 @@ pub struct ClientIdentity {
 /// What a client TLS config is built from.
 ///
 /// The default is the default profile, no exception, [`TrustChoice::Native`],
-/// no CA file, no client certificate and no pin.
+/// no CA file or root, no client certificate and no pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientTls {
@@ -62,6 +62,9 @@ pub struct ClientTls {
     pub trust: TrustChoice,
     /// CA PEM files, each holding one certificate or a bundle.
     pub ca_paths: Vec<PathBuf>,
+    /// Roots held in memory, trusted as the CA files are. The OS verifier of
+    /// [`TrustChoice::Platform`] takes none, so the build fails with both.
+    pub roots: Vec<TrustAnchor<'static>>,
     /// The certificate the client presents, when the server asks for one.
     pub identity: Option<ClientIdentity>,
     /// The certificate the client presents, as PEM bytes, in place of
@@ -98,6 +101,15 @@ impl ClientTls {
     #[must_use]
     pub fn with_ca(mut self, pem_path: impl Into<PathBuf>) -> Self {
         self.ca_paths.push(pem_path.into());
+        self
+    }
+
+    /// Trust `roots` as well: `webpki_roots::TLS_SERVER_ROOTS.iter().cloned()`, or
+    /// the `roots` of a [`RootCertStore`]. Under [`TrustChoice::Bundle`] with no CA
+    /// file they are all the client trusts.
+    #[must_use]
+    pub fn with_roots(mut self, roots: impl IntoIterator<Item = TrustAnchor<'static>>) -> Self {
+        self.roots.extend(roots);
         self
     }
 
@@ -202,6 +214,7 @@ impl ClientTlsConfig {
             key_share: self.key_share,
             trust: self.trust,
             ca_paths: self.ca_paths.clone(),
+            roots: Vec::new(),
             identity: None,
             identity_pem: None,
             pin_sha256: self.pin_sha256.clone(),
@@ -267,10 +280,11 @@ fn connection_name(name: &str) -> String {
 /// [`TlsError::PemRead`] or [`TlsError::NoCertsFound`] for a CA or certificate
 /// file, [`TlsError::InvalidPem`] for a key file with no key,
 /// [`TlsError::EmptyTrustStore`] when nothing is trusted (`bundle` with no CA
-/// file), [`TlsError::Profiles`] for a refused `tls.profiles` section,
+/// file or root), [`TlsError::Profiles`] for a refused `tls.profiles` section,
 /// [`TlsError::Exception`] for a refused exception, and
 /// [`TlsError::Build`] when the OS verifier cannot start, the key does not
-/// match the certificate, or the identity is set as files and as PEM bytes.
+/// match the certificate, the identity is set as files and as PEM bytes, or
+/// `platform` is given `roots`.
 pub fn build_client_tls(tls: &ClientTls) -> Result<Arc<ClientConfig>, TlsError> {
     build_client_tls_with(tls, NoRoots::Fail)
 }
@@ -301,7 +315,7 @@ pub(crate) fn build_client_tls_with(
         .with_protocol_versions(&settings.versions())
         .map_err(|e| TlsError::Build(e.to_string()))?;
     let verifier: Arc<dyn ServerCertVerifier> = match tls.trust {
-        TrustChoice::Native => match root_store(&tls.ca_paths, Roots::WithOs) {
+        TrustChoice::Native => match root_store(tls, Roots::WithOs) {
             Ok(roots) => webpki_verifier(roots, provider)?,
             Err(TlsError::EmptyTrustStore) if no_roots == NoRoots::RefuseEveryServer => {
                 tracing::warn!(
@@ -316,7 +330,12 @@ pub(crate) fn build_client_tls_with(
             }
             Err(e) => return Err(e),
         },
-        TrustChoice::Bundle => webpki_verifier(root_store(&tls.ca_paths, Roots::Only)?, provider)?,
+        TrustChoice::Bundle => webpki_verifier(root_store(tls, Roots::Only)?, provider)?,
+        TrustChoice::Platform if !tls.roots.is_empty() => {
+            return Err(TlsError::Build(
+                "trust platform takes no roots from memory: use native or bundle".to_string(),
+            ));
+        }
         TrustChoice::Platform => platform_verifier(&tls.ca_paths, provider)?,
     };
     let builder = builder
@@ -350,6 +369,7 @@ pub(crate) fn build_client_tls_with(
         exception = settings.exception_name().unwrap_or(crate::crypto::NO_EXCEPTION),
         trust = %tls.trust,
         ca_files = tls.ca_paths.len(),
+        roots = tls.roots.len(),
         mutual_tls = tls.presents_identity(),
         key_pins = tls.pin_sha256.len(),
         "TLS client config built"
@@ -426,14 +446,15 @@ enum Roots {
     Only,
 }
 
-/// A root store of the CA files at `paths`, with the OS roots for
+/// A root store of `tls`'s roots and CA files, with the OS roots for
 /// [`Roots::WithOs`].
-fn root_store(paths: &[PathBuf], roots: Roots) -> Result<RootCertStore, TlsError> {
+fn root_store(tls: &ClientTls, roots: Roots) -> Result<RootCertStore, TlsError> {
     let mut store = RootCertStore::empty();
+    store.roots.extend(tls.roots.iter().cloned());
     if matches!(roots, Roots::WithOs) {
         add_native_roots(&mut store);
     }
-    for path in paths {
+    for path in &tls.ca_paths {
         let (added, _ignored) = store.add_parsable_certificates(read_certs(path)?);
         if added == 0 {
             return Err(TlsError::NoCertsFound { path: path.clone() });
