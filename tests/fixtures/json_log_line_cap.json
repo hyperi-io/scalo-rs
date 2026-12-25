@@ -181,6 +181,40 @@
       }
     },
     {
+      "name": "JSON text with a space inside its braces is elided too",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "parts": [
+              "{ \"env\": [{\"name\": \"DB_PASSWORD\", \"value\": \"quietmeadow\"}], \"pad\": \"",
+              {
+                "text": "word ",
+                "times": 4000
+              },
+              "\" }"
+            ]
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "<elided>",
+        "n": "whole"
+      },
+      "never": [
+        "quietmeadow"
+      ]
+    },
+    {
       "name": "text that only opens like JSON is cut",
       "fields": [
         [

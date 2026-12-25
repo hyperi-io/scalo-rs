@@ -548,6 +548,9 @@ async fn wait_for_work<A: ServiceApp>(
                 return Some(config);
             }
             WorkState::Idle(reason) => {
+                if !gate.is_idle() {
+                    watch = watch.with_sighup(true);
+                }
                 gate.enter_idle(&reason);
                 metrics.set_service_phase(crate::metrics::ServicePhase::Idle);
             }

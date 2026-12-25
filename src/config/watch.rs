@@ -211,6 +211,12 @@ impl ConfigWatch {
         }
     }
 
+    /// Whether SIGHUP is a trigger.
+    #[cfg(all(test, unix))]
+    pub(crate) fn takes_sighup(&self) -> bool {
+        self.sighup.is_some()
+    }
+
     /// Whether any trigger at all is enabled. With none, `next_trigger` never
     /// resolves.
     #[must_use]

@@ -6,11 +6,11 @@ The logger redacts credentials and personal data in every line before it is writ
 
 ## Sensitive-field masking
 
-Applied at the write boundary, however a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`, grippo's `scrub::field` rule: a name does when its last words spell one of the `default_sensitive_fields()`, case-insensitively. The name is read word by word, so separators and camelCase do not hide a field: `db_password`, `x-api-key`, `api.key` and `secretAccessKey` all match. A term of six letters or more also ends a last word part-way, as in `PGPASSWORD`. A term earlier in the name does not count, so `token_count`, `tokenizer`, `mapping`, `author`, `bypass` and `session_count` stay in clear.
+Applied at the write boundary, however a value reaches a log line. One rule decides whether a name holds a credential, `logger::is_credential_name`, grippo's `scrub::field` rule: a name does when its last words spell one of the `default_sensitive_fields()`, case-insensitively. The name is read word by word, so separators and camelCase don't hide a field: `db_password`, `x-api-key`, `api.key` and `secretAccessKey` all match. A term of six letters or more also ends a last word part-way, as in `PGPASSWORD`. A term earlier in the name doesn't count, so `token_count`, `tokenizer`, `mapping`, `author`, `bypass` and `session_count` stay in clear.
 
 Two cases differ. A trailing qualifier such as `value`, `header`, `pem`, `hash` or `raw` is dropped first. That makes `password_hash` and `ssl.key.pem` match. And `password`, `passwd`, `passphrase`, `pw`, `authorization` and `authorisation` match as any whole word, as in `password_confirmation`.
 
-Letters in any script count, case-folded, so `ПАРОЛЬ` matches `пароль`. A name matches in the letters it is written in. `"p\u0061ssword":` in JSON text reads as `password`, but `pa\x73sword=`, `%70assword=`, `api\_key=` and `password` spelled with a Cyrillic or accented letter keep their values. List a name in another script as a sensitive field. A field with no letter or digit can match no name: `setup` refuses it with `LoggerError::SensitiveField`, and `MaskingLayer` and `mask_sensitive_string` skip it with one warning.
+Letters in any script count, case-folded, so `ПАРОЛЬ` matches `пароль`. A name matches in the letters it is written in. `"p\u0061ssword":` in JSON text reads as `password`, but `pa\x73sword=`, `%70assword=`, `api\_key=` and `password` spelled with a Cyrillic or accented letter keep their values. List a name in another script as a sensitive field. A field with no letter or digit can match no name: `setup` rejects it with `LoggerError::SensitiveField`, and `MaskingLayer` and `mask_sensitive_string` skip it with one warning.
 
 The default list covers passwords, tokens, API keys, secrets, keys a qualifying word makes a credential (`signing_key`, `tls_key`, `ssh_key` and the rest, where `routing_key` is not one), auth and session values, certificates, connection strings, and personal data (`ssn`, `credit_card`, `card_number`, `cvv`, `pin`, `email`, `phone`). `tfn` and `medicare` are not on it, and `logger.scrub.pii.regions: [au]` masks them by value. scalo-py's logger uses the same list and the same rule, and both are checked against one corpus, `tests/fixtures/credential_masking_parity.json`.
 
@@ -84,7 +84,7 @@ logger:
 ### Matching
 
 - `pii.regions` masks national ids for these regions. `au` masks the ABN, ACN, Medicare and TFN, each confirmed by its check digit and a keyword before it, as in `TFN 123 456 782`.
-- `secrets.config_file` is a gitleaks-format TOML whose rules run beside the bundled ones. The rules read a line only up to 4,096 characters past `logger.max_line_bytes`. Raise the limit, or set it to 0, if you log a secret that runs further than that.
+- `secrets.config_file` is a gitleaks-format TOML whose rules run beside the bundled ones. In a line over `logger.max_line_bytes` the rules read 4,096 characters past each cut. Raise the limit, or set it to 0, if you log a secret that runs further than that.
 
 ### Allowlists
 

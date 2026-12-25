@@ -86,12 +86,13 @@ At process exit on Unix the logger waits up to 2 seconds for the queue to empty,
 
 ## Long lines
 
-A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut before the scrub reads it, and again after it if the masks made it longer. That bounds what one line costs to scrub, so raising the limit raises that cost. It also fits container runtimes, which split a line past 16 KiB. JSON text in a field reads `<elided>` when it would be cut, and so does a `value` whose `name` was.
+A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut before the scrub reads it, and again after it if the masks made it longer. That bounds what one line costs to scrub. Raising the limit raises that cost. It also fits container runtimes, which split a line past 16 KiB. JSON text in any field but `message` reads `<elided>` when it would be cut. So does a `value` whose `name` was.
 
-- A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each to no less than 128 bytes.
+- A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each at 128 bytes or later. At most 16 strings of a JSON line are cut. Any other that would be is `<elided>`.
 - When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the span's before the event's and the last logged first, and then names go in the same order. The message is the last to go.
 - A text line loses its colour and ends `truncated=true`.
-- The scrub reads 4,096 characters past a cut, and what is kept ends where a mask needed them, so the front of a secret too short for its rule isn't logged. A cut string ends at a space, and one with no space left is `<elided>`.
+- The scrub reads 4,096 characters past a cut, and what is kept ends where a mask needed them, so the front of a secret too short for its rule isn't logged. A cut string ends at a space, and one with no space left is `<elided>`. If the masks make the line too long again, it's cut a second time at any character.
+- Any value with 6 or more digits in it is `<elided>` when a key beside it that says what the object is, such as `type`, `kind` or `method`, was `<elided>` or dropped.
 
 ---
 
@@ -152,7 +153,7 @@ if log_debounced(&LAST_WARN, 5_000) { tracing::warn!("udp recv backlog"); }
 Pair sampled / debounced calls with a metric counter -- the helper gates
 emission, the metric has the count.
 
-A call that logs text a sender controls cuts the text to a short prefix and is gated by `log_debounced`.
+When you log text a sender controls, cut it to a short prefix and gate the call with `log_debounced`.
 
 For service-wide dedup of identical events (different sites, same signature), set
 `LOG_THROTTLE_ENABLED=1`. The `tracing-throttle` layer dedups by event signature

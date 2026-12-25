@@ -43,7 +43,8 @@ use rdkafka::error::KafkaError;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList, TopicPartitionListElem};
 use rdkafka::types::RDKafkaErrorCode;
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Information about a topic.
@@ -95,7 +96,6 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<Clien
     client_config.set("bootstrap.servers", config.brokers.join(","));
     client_config.set("client.id", &config.client_id);
 
-    // Security.
     client_config.set("security.protocol", &config.security_protocol);
     if let Some(ref mechanism) = config.sasl_mechanism {
         client_config.set("sasl.mechanism", mechanism);
@@ -109,7 +109,7 @@ pub(super) fn admin_client_config(config: &KafkaConfig) -> TransportResult<Clien
 
     super::set_tls(&mut client_config, config)?;
 
-    // Profile defaults and user overrides.
+    // After the fields above, so a raw override wins.
     let rdkafka_config = config.build_librdkafka_config();
     super::apply_layer(&mut client_config, &raw_layer(&rdkafka_config));
     // Nothing polls the admin's handles for statistics, so each event would
@@ -216,25 +216,23 @@ impl KafkaAdmin {
     /// for the broker on the thread they're made on. With no tokio runtime there
     /// is no pool, so `work` runs here.
     ///
-    /// The [`Weak`] is dead once the call is dropped, which `work` outlives.
+    /// `work` outlives a dropped call, and [`Claim::take`] tells it of one.
     async fn blocking<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&Inner, &Weak<()>) -> TransportResult<T> + Send + 'static,
+        work: impl FnOnce(&Inner, &Claim) -> TransportResult<T> + Send + 'static,
     ) -> TransportResult<T> {
         let inner = Arc::clone(&self.inner);
-        let caller = Arc::new(());
-        let waiting = Arc::downgrade(&caller);
-        let work = move || work(&inner, &waiting);
-        let done = match tokio::runtime::Handle::try_current() {
+        let claim = Claim::default();
+        let _dropped = GiveUp(claim.clone());
+        let work = move || work(&inner, &claim);
+        match tokio::runtime::Handle::try_current() {
             Ok(runtime) => runtime.spawn_blocking(work).await.unwrap_or_else(|e| {
                 Err(TransportError::Admin(format!(
                     "The admin call did not finish: {e}"
                 )))
             }),
             Err(_) => work(),
-        };
-        drop(caller);
-        done
+        }
     }
 
     // --- Consumer Group Offset Management ---
@@ -563,10 +561,31 @@ impl KafkaAdmin {
     ) -> TransportResult<()> {
         let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
         let partitions = partitions.map(<[i32]>::to_vec);
-        self.blocking(move |inner, caller| {
-            inner.reset(&group_id, &topic, partitions.as_deref(), to, caller)
+        self.blocking(move |inner, claim| {
+            inner.reset(&group_id, &topic, partitions.as_deref(), to, claim)
         })
         .await
+    }
+}
+
+/// Who decides what happens to a call's work: the first to take it, the work
+/// before it changes anything, or the call when it is dropped.
+#[derive(Clone, Default)]
+struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    /// Whether this is the first to take it.
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// Takes the claim when the call is dropped.
+struct GiveUp(Claim);
+
+impl Drop for GiveUp {
+    fn drop(&mut self) {
+        self.0.take();
     }
 }
 
@@ -587,7 +606,7 @@ impl Inner {
         topic: &str,
         partitions: Option<&[i32]>,
         to: ResetTo,
-        caller: &Weak<()>,
+        claim: &Claim,
     ) -> TransportResult<()> {
         let mut tpl = self.partition_list(topic, partitions)?;
         let (group_consumer, _) = self.group_consumer(group_id, &tpl)?;
@@ -606,7 +625,7 @@ impl Inner {
             }
         }
         // The group may have been restarted since the caller gave up.
-        if caller.strong_count() == 0 {
+        if !claim.take() {
             return Err(TransportError::Admin(
                 "the reset was dropped before its commit".into(),
             ));
@@ -999,7 +1018,7 @@ mod tests {
     #[test]
     fn admin_work_sees_a_dropped_call_and_needs_no_runtime() {
         let admin = KafkaAdmin::new(&unreachable()).unwrap();
-        let waited_for = |_: &Inner, caller: &Weak<()>| Ok(caller.strong_count() == 1);
+        let waited_for = |_: &Inner, claim: &Claim| Ok(claim.take());
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let here = std::pin::pin!(admin.blocking(waited_for)).poll(&mut context);
         std::assert_matches!(here, std::task::Poll::Ready(Ok(true)), "no runtime");
@@ -1013,16 +1032,16 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let (tell, told) = std::sync::mpsc::channel();
         runtime.block_on(async {
-            let call = admin.blocking(move |_, caller| {
+            let call = admin.blocking(move |_, claim| {
                 wait.recv().unwrap();
-                tell.send(caller.strong_count()).unwrap();
+                tell.send(claim.take()).unwrap();
                 Ok(())
             });
             let timed_out = tokio::time::timeout(Duration::from_millis(20), call).await;
             assert!(timed_out.is_err());
         });
         go.send(()).unwrap();
-        assert_eq!(told.recv().unwrap(), 0, "a dropped call");
+        assert!(!told.recv().unwrap(), "a dropped call");
     }
 
     /// Each reset moves every partition of the group: one whose first record is
@@ -1111,7 +1130,10 @@ mod tests {
         let dropped = admin
             .blocking({
                 let (group, topic) = (group.clone(), topic.clone());
-                move |inner, _| inner.reset(&group, &topic, None, ResetTo::Earliest, &Weak::new())
+                move |inner, claim| {
+                    claim.take();
+                    inner.reset(&group, &topic, None, ResetTo::Earliest, claim)
+                }
             })
             .await;
         std::assert_matches!(dropped, Err(TransportError::Admin(_)));

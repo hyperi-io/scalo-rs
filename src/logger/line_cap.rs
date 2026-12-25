@@ -332,7 +332,7 @@ pub(crate) fn holds_json(text: &[u8], is_json: bool) -> bool {
     while to > from {
         if text[to - 1].is_ascii_whitespace() {
             to -= 1;
-        } else if is_json && to >= from + 2 && is_space(&text[to - 2..to], true) {
+        } else if is_json && matches!(text[from..to], [.., b'\\', b'n' | b'r' | b't']) {
             to -= 2;
         } else {
             break;

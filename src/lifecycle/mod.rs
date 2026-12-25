@@ -218,15 +218,16 @@ fn set_idle_gauge(idle: bool) {
 /// gate still waits on SIGHUP and shutdown, so an env-only deployment can be
 /// nudged rather than restarted.
 pub async fn wait_for_config_change(config_path: Option<&std::path::Path>) -> GateWake {
-    let mut watch = idle_watch(config_path);
+    let mut watch = idle_watch(config_path).with_sighup(true);
     watch.prime().await;
     wait_on(&mut watch).await
 }
 
-/// The watch an idle service waits on, not primed.
+/// The watch an idle service waits on, not primed and with SIGHUP off: once it is
+/// on, SIGHUP no longer ends the process.
 pub(crate) fn idle_watch(config_path: Option<&std::path::Path>) -> ConfigWatch {
     let path = config_path.map(std::path::Path::to_path_buf);
-    ConfigWatch::new(path, IDLE_POLL_INTERVAL).with_sighup(true)
+    ConfigWatch::new(path, IDLE_POLL_INTERVAL)
 }
 
 /// Park until `watch` fires or shutdown is requested.
@@ -257,6 +258,13 @@ mod tests {
         assert!(idle.is_idle());
         assert_eq!(idle.reason(), Some("no enabled sources"));
         assert_eq!(WorkState::Active.reason(), None);
+    }
+
+    /// A service with work never takes SIGHUP over, so it still ends one.
+    #[cfg(unix)]
+    #[test]
+    fn the_idle_watch_leaves_sighup_alone_until_asked() {
+        assert!(!idle_watch(None).takes_sighup());
     }
 
     #[test]

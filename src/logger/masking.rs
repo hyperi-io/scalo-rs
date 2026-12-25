@@ -1816,6 +1816,7 @@ mod tests {
         let pair = r#"{"name": "DB_PASSWORD", "value": "hunter2xyz"}"#;
         let body = |pad: &str| format!(r#"{{"env": [{pair}], "pad": "{pad}"}}"#);
         let list = |pad: &str| format!(" [{pair}, \"{pad}\"]\n");
+        let spaced = |pad: &str| format!(r#"{{ "env": [{pair}], "pad": "{pad}" }}"#);
         let line = |fields: serde_json::Value| {
             serde_json::json!({ "level": "INFO", "fields": fields }).to_string()
         };
@@ -1827,6 +1828,10 @@ mod tests {
             (
                 "a map as text",
                 line(serde_json::json!({ "message": "m", "body": body(&pad) })),
+            ),
+            (
+                "a map as text with a space inside its braces",
+                line(serde_json::json!({ "message": "m", "body": spaced(&pad) })),
             ),
             (
                 "a list as text",
@@ -1856,6 +1861,14 @@ mod tests {
             format!(r#"{{"fields":{{"message":"charged {card}",{many}"type":"debit card"}}}}"#);
         let out = written(&text, 16_000, true);
         assert!(!out.contains(&card) && !out.contains("debit"), "{out}");
+        // A list is kept or goes whole, so a pair in it keeps its name.
+        let pair = serde_json::json!([[format!("{pad} Authorization"), "hunter2xyz"]]);
+        for name in ["headers", "body"] {
+            let mut fields = serde_json::json!({ "message": "m" });
+            fields[name] = pair.clone();
+            let out = written(&line(fields), 16_000, true);
+            assert!(!out.contains("hunter2xyz"), "{name}: {out}");
+        }
         // A label that goes for its digits, once the `type` has gone.
         let text = format!(
             r#"{{"fields":{{"message":"m","cs1":"hunter2xyz","cs1_label":"123456_DB_PASSWORD",{many}"type":"debit card"}}}}"#
@@ -2135,7 +2148,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/json_log_line_cap.json"))
                 .expect("corpus parses");
         let rows = corpus["rows"].as_array().expect("rows");
-        assert!(rows.len() >= 15, "corpus lost its cap cases");
+        assert!(rows.len() >= 16, "corpus lost its cap cases");
         for row in rows {
             let mut fields = Vec::new();
             for field in row["fields"].as_array().expect("fields") {
