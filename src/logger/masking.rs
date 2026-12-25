@@ -1957,6 +1957,57 @@ mod tests {
         }
     }
 
+    /// A private key with other text before each line, as a traceback or a quoted
+    /// mail writes one, shows no line wherever the cut lands.
+    #[test]
+    fn a_cut_inside_a_prefixed_key_shows_no_line_of_it() {
+        let faults: Vec<String> = ["    | ", "> ", "app: ", "2026-01-02T03:04:05Z "]
+            .into_iter()
+            .flat_map(|prefix| {
+                let body = (0..110).fold(String::new(), |mut body, i| {
+                    let _ = writeln!(
+                        body,
+                        "{prefix}MIIEvQ{i:03}ANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7Vx2Qm9ZrT"
+                    );
+                    body
+                });
+                let key = format!(
+                    "{prefix}-----BEGIN {0} KEY-----\n{body}{prefix}-----END {0} KEY-----\n",
+                    "PRIVATE"
+                );
+                let before = "word ".repeat(200);
+                let text = format!("{before}\n{key}{}", "end ".repeat(3_000));
+                [false, true].into_iter().flat_map(move |is_json| {
+                    let line = if is_json {
+                        json_message(&text)
+                    } else {
+                        format!("INFO app: {text}\n")
+                    };
+                    assert!(!written(&line, 0, is_json).contains("MIIEvQ"), "whole");
+                    (1_000..1_200 + key.len())
+                        .step_by(293)
+                        .filter(|&max| written(&line, max, is_json).contains("MIIEvQ"))
+                        .map(|max| format!("{prefix:?} json {is_json} at {max}"))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        assert!(faults.is_empty(), "{}: {faults:?}", faults.len());
+    }
+
+    /// Values elided for a name that was cut keep the line within its limit.
+    #[test]
+    fn eliding_many_values_keeps_the_limit() {
+        let mut fields = serde_json::json!({ "message": "m", "name": "word ".repeat(4_000) });
+        for i in 0..950 {
+            fields[format!("a{i:03}val")] = 1.into();
+        }
+        let line = serde_json::json!({ "level": "INFO", "fields": fields }).to_string();
+        let out = written(&line, MAX_LINE_BYTES, true);
+        assert!(out.len() <= MAX_LINE_BYTES, "{} bytes", out.len());
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+    }
+
     /// A list the scrub masks whole shows no item when the cut lands inside it.
     /// A bracket that opens no value leaves the cut where it was.
     #[test]
@@ -2153,7 +2204,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/json_log_line_cap.json"))
                 .expect("corpus parses");
         let rows = corpus["rows"].as_array().expect("rows");
-        assert!(rows.len() >= 16, "corpus lost its cap cases");
+        assert!(rows.len() >= 17, "corpus lost its cap cases");
         for row in rows {
             let mut fields = Vec::new();
             for field in row["fields"].as_array().expect("fields") {

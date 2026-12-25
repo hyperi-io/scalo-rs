@@ -91,7 +91,7 @@ A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut befor
 - A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each at 128 bytes or later. At most 16 strings of a JSON line are cut. Any other that would be is `<elided>`.
 - When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the span's before the event's and the last logged first, and then names go in the same order. The message is the last to go, unless the digits rule below takes it.
 - A text line loses its colour and ends `truncated=true`.
-- The scrub reads the text twice, with and without 4,096 characters past the cut. What both agree on is kept, back to the last space. One with no space left is `<elided>`. If the masks make the line too long again, it's cut a second time at any character.
+- The scrub reads the text twice, with and without 4,096 characters past the cut. What both agree on is kept, back to the last space. One with no space left is `<elided>`. A private key whose end is past the cut goes from its first line. If the masks make the line too long again, it's cut a second time at any character.
 - Any value with 6 or more digits in it is `<elided>` when a key beside it that says what the object is, such as `type`, `kind` or `method`, was `<elided>` or dropped.
 
 ---

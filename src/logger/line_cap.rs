@@ -46,6 +46,28 @@ pub(crate) fn window_end(text: &[u8], keep: usize, is_json: bool) -> usize {
         .map_or(text.len(), |at| keep + at)
 }
 
+/// `keep`, or where a private key opens that has no end before it. With other text
+/// before each line the scrub masks a key by its end alone, however far that is.
+pub(crate) fn before_open_key(text: &[u8], keep: usize) -> usize {
+    let text = &text[..keep];
+    let header = |from: usize, open: &[u8]| {
+        memchr::memmem::find_iter(&text[from..], open)
+            .map(|at| from + at)
+            .find(|at| {
+                let name = &text[at + open.len()..];
+                memchr::memmem::find(&name[..name.len().min(40)], b"PRIVATE KEY").is_some()
+            })
+    };
+    let mut from = 0;
+    while let Some(opens) = header(from, b"-----BEGIN ") {
+        let Some(ends) = header(opens, b"-----END ") else {
+            return opens;
+        };
+        from = ends;
+    }
+    keep
+}
+
 /// The length the scrubbed `text` keeps, given `short`, the same text scrubbed
 /// without its window: their common start, back to a space.
 pub(crate) fn common_start(text: &[u8], short: &[u8], is_json: bool) -> usize {
@@ -99,7 +121,10 @@ pub(super) fn cap(line: &mut Vec<u8>, max: usize, is_json: bool) -> Option<Cut> 
     let end = line.split_off(body_len(line));
     let mut plain = Vec::with_capacity(line.len());
     super::masking::strip_ansi(line, &mut plain);
-    let keep = cut_at(&plain, max, false);
+    let mut keep = cut_at(&plain, max, false);
+    if keep < plain.len() {
+        keep = before_open_key(&plain, keep);
+    }
     let cut = (keep < plain.len()).then(|| Cut {
         short: [&plain[..keep], &end].concat(),
         members: None,
@@ -181,6 +206,17 @@ impl Value {
         let name = &line[self.member.start..self.at.start];
         let mut parts = name.split(|&byte| byte == b'"');
         plain_key(&String::from_utf8_lossy(parts.nth(1).unwrap_or_default()))
+    }
+
+    /// What the member and its comma come to once its fate is done.
+    fn len_after(&self) -> usize {
+        let member = self.member.len() + 1;
+        match self.fate {
+            Fate::Whole => member,
+            Fate::Cut(keep) => member - self.text().len() + keep,
+            Fate::Elided => member - self.at.len() + ELIDED_JSON.len(),
+            Fate::Gone => 0,
+        }
     }
 
     /// Elide it if any of it is left. Returns whether that changed it.
@@ -275,7 +311,8 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
             continue;
         }
         let keep = value.text().len().saturating_sub(over).max(SHORTEST);
-        let keep = cut_at(&line[value.text()], keep, true);
+        let text = &line[value.text()];
+        let keep = before_open_key(text, cut_at(text, keep, true));
         over = over.saturating_sub(value.text().len() - keep);
         value.fate = Fate::Cut(keep);
     }
@@ -286,6 +323,12 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     }
     // One can take a name the other goes by.
     while elide_unnamed(line, &mut values) | elide_unkinded(line, &mut values) {}
+    let without_spans = body
+        - edits
+            .iter()
+            .map(|(at, to)| at.len() - to.len())
+            .sum::<usize>();
+    drop_elided(&mut values, without_spans, max);
 
     let mut cut = Vec::new();
     let mut windows = Vec::new();
@@ -319,6 +362,28 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
         short,
         members: Some(cut),
     })
+}
+
+/// Drop elided members from the last while the line, `len` bytes before these
+/// values change, comes out over `max`: `<elided>` can be longer than the value.
+fn drop_elided(values: &mut [Value], len: usize, max: usize) {
+    let others = len
+        - values
+            .iter()
+            .map(|value| value.member.len() + 1)
+            .sum::<usize>()
+            .min(len);
+    let mut len = others + values.iter().map(Value::len_after).sum::<usize>();
+    // The message is the first.
+    for value in values.iter_mut().skip(1).rev() {
+        if len <= max {
+            break;
+        }
+        if value.fate == Fate::Elided {
+            len -= value.len_after();
+            value.fate = Fate::Gone;
+        }
+    }
 }
 
 /// Whether `text` opens and closes as a JSON object or list does. Cut, it no

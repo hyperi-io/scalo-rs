@@ -384,6 +384,50 @@
       ]
     },
     {
+      "name": "a private key cut far from its end shows none of its lines",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "parts": [
+              {
+                "text": "word ",
+                "times": 2000
+              },
+              "app: -----BEGIN RSA ",
+              "PRIVATE KEY-----\n",
+              {
+                "text": "app: QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\n",
+                "times": 150
+              },
+              "app: -----END RSA ",
+              "PRIVATE KEY----- ",
+              {
+                "text": "word ",
+                "times": 2000
+              }
+            ]
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "cut",
+        "n": "whole"
+      },
+      "never": [
+        "QUJDQUJD"
+      ]
+    },
+    {
       "name": "a value goes with a label after a separator",
       "fields": [
         [

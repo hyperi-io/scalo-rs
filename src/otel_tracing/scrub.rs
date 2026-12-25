@@ -20,8 +20,8 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use serde_json::{Value as Json, json};
 
 use crate::logger::line_cap::{
-    ELIDED, Names, SHORTEST, common_start, gives_kind, holds_json, holds_number, plain_key,
-    window_end,
+    ELIDED, Names, SHORTEST, before_open_key, common_start, gives_kind, holds_json, holds_number,
+    plain_key, window_end,
 };
 use crate::logger::{REDACTED, SpanScrub};
 
@@ -125,6 +125,7 @@ impl Masking<'_> {
         }
         let keep = text.floor_char_boundary(std::mem::take(&mut self.left));
         if keep >= SHORTEST {
+            let keep = before_open_key(text.as_bytes(), keep);
             text.truncate(window_end(text.as_bytes(), keep, false));
             Fit::Cut(keep)
         } else if text.len() > ELIDED.len() {
@@ -676,6 +677,22 @@ mod tests {
         let body = span.attributes[0].value.as_str();
         assert!(body.starts_with(&filler), "{} bytes", body.len());
         assert!(!body.contains(PASSWORD), "{}", &body[filler.len()..]);
+    }
+
+    /// A private key the limit cuts far from its end shows no line of it, with
+    /// other text before each line.
+    #[test]
+    fn a_prefixed_key_past_the_limit_shows_no_line() {
+        let line = "    | MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7Vx2Qm9ZrT\n";
+        let key = format!(
+            "    | -----BEGIN {0} KEY-----\n{1}    | -----END {0} KEY-----\n",
+            "PRIVATE",
+            line.repeat(110)
+        );
+        let body = format!("{}{key}", "word ".repeat(2_900));
+        let got = attribute(&ScrubSettings::default(), "body", Value::from(body)).value;
+        assert!(got.as_str().len() > 14_000);
+        assert!(!got.as_str().contains("MIIEvQ"));
     }
 
     /// The names of a span and its events are cut to the limit too.
