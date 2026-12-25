@@ -387,15 +387,14 @@ static IGNORED_ENV: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Warn that the value of `env_var` is ignored, now or once logging starts, and
 /// note the name for [`ignored_env`]: a setting asked for it, so `config-check`
-/// fails. `value` is shown, so pass `None` for one that may be a secret.
-pub(crate) fn warn_env_ignored(env_var: &str, value: Option<&str>, reason: &'static str) {
+/// fails. The value is never shown: a secret can sit in the wrong variable.
+pub(crate) fn warn_env_ignored(env_var: &str, reason: &'static str) {
     IGNORED_ENV
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(env_var.to_string());
     FileNote::EnvIgnored {
         env_var: env_var.to_string(),
-        value: value.map(str::to_string),
         reason,
     }
     .log_or_hold();
@@ -406,7 +405,6 @@ pub(crate) fn warn_env_ignored(env_var: &str, value: Option<&str>, reason: &'sta
 pub(crate) fn warn_env_not_unicode(env_var: &str) {
     FileNote::EnvIgnored {
         env_var: env_var.to_string(),
-        value: None,
         reason: "not UTF-8",
     }
     .log_or_hold();
@@ -445,7 +443,6 @@ pub(super) enum FileNote {
     /// An env var whose value can't be used, so the config keeps what it had.
     EnvIgnored {
         env_var: String,
-        value: Option<String>,
         reason: &'static str,
     },
     /// An app's own warning.
@@ -489,12 +486,8 @@ impl FileNote {
                      set it to the app's name"
                 );
             }
-            Self::EnvIgnored {
-                env_var,
-                value,
-                reason,
-            } => {
-                tracing::warn!(env_var, value, "{reason}, ignoring");
+            Self::EnvIgnored { env_var, reason } => {
+                tracing::warn!(env_var, "{reason}, ignoring");
             }
             Self::App(message) => tracing::warn!("{message}"),
         }
@@ -1166,14 +1159,10 @@ mod tests {
         let (subscriber, buf) = capture();
         tracing::subscriber::with_default(subscriber, log_deferred);
         let out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-        for part in [
-            "HOLDTEST_PORT",
-            "nonsense",
-            "HOLDTEST_ON",
-            "the app says so",
-        ] {
+        for part in ["HOLDTEST_PORT", "HOLDTEST_ON", "the app says so"] {
             assert_eq!(out.matches(part).count(), 1, "{part}: {out}");
         }
+        assert!(!out.contains("nonsense"), "the value is shown: {out}");
         let ignored = IGNORED_ENV.lock().unwrap().clone();
         assert!(ignored.contains("HOLDTEST_PORT") && ignored.contains("HOLDTEST_ON"));
     }

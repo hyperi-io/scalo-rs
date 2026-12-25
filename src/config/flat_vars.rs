@@ -131,7 +131,7 @@ fn apply_flat_vars_in<T>(
         if (var.set)(config, &value) {
             tracing::debug!(env_var = %key, "flat env override applied");
         } else {
-            super::warn_env_ignored(&key, None, "failed to parse");
+            super::warn_env_ignored(&key, "failed to parse");
         }
     }
 }

@@ -109,7 +109,7 @@ pub fn flat_env_bool(prefix: &str, suffix: &str) -> Option<bool> {
     flat_env_string(prefix, suffix).and_then(|v| {
         parse_flag(&v).or_else(|| {
             let key = format!("{prefix}_{suffix}");
-            super::warn_env_ignored(&key, Some(&v), "invalid bool value");
+            super::warn_env_ignored(&key, "invalid bool value");
             None
         })
     })
@@ -133,7 +133,7 @@ pub fn flat_env_parsed<T: FromStr>(prefix: &str, suffix: &str) -> Option<T> {
     flat_env_string(prefix, suffix).and_then(|v| {
         v.parse::<T>().ok().or_else(|| {
             let key = format!("{prefix}_{suffix}");
-            super::warn_env_ignored(&key, Some(&v), "failed to parse");
+            super::warn_env_ignored(&key, "failed to parse");
             None
         })
     })

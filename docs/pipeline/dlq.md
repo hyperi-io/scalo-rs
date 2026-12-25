@@ -176,7 +176,7 @@ The methods and types of `Dlq`, with the longer notes after the table.
 
 `dropped()` totals queue overflow (`dlq_dropped_total{reason="overflow"}`) + disabled-DLQ sends + batches every backend refused + Kafka entries a barrier or the shutdown found lost (`dlq_dropped_total{reason="backends_failed"}` + rate-limited ERROR). A loss `write_confirmed` returns to its caller is in none of them.
 
-`DlqEntry::new` takes `.with_destination(...)`, `.with_source(...)`, `.with_attempts(...)` and `.truncate_to(max_bytes)`. `DlqError` is one of `Io`, `Serialization`, `File`, `Kafka`, `BackendError`, `AllBackendsFailed`, `NotConfigured`, `QueueFull`, `Closed` or `Refused`. `RefusedEntries` has `len()`, and `contains(&entry)` for an entry as the DLQ wrote it.
+`DlqEntry::new` takes `.with_destination(...)`, `.with_source(...)`, `.with_attempts(...)` and `.truncate_to(max_bytes)`. `DlqError` is one of `Io`, `Serialization`, `File`, `Kafka`, `BackendError`, `AllBackendsFailed`, `NotConfigured`, `NoBackend`, `QueueFull`, `Closed` or `Refused`. `RefusedEntries` has `len()`, and `contains(&entry)` for an entry as the DLQ wrote it.
 
 `Dlq` is `Clone` -- clones share the same drain. The single-owner shutdown handle lives inside `Arc<AsyncMutex<Option<...>>>` so any clone can call `shutdown()`.
 

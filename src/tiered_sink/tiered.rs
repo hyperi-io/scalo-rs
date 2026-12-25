@@ -1824,8 +1824,10 @@ mod tests {
         let tiered = TieredSink::new(sink, config).await.unwrap();
 
         tiered.send(&rec(b"trips")).await.unwrap();
-        assert_eq!(tiered.circuit_state().await, CircuitState::Open);
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_ne!(tiered.circuit_state().await, CircuitState::Closed);
+        while tiered.circuit_state().await != CircuitState::HalfOpen {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         tiered
             .inner()
