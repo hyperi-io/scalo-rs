@@ -52,7 +52,7 @@ Data plane:
 - [self-regulation.md](self-regulation.md): on by default. The three brains (MemoryGuard / ScalingPressure / UnifiedPressure), observe and tune.
 - [backpressure.md](backpressure.md): gate the source, never the sink. The per-stage brake/commit-token table, streaming sub-blocks.
 - [kafka-path.md](kafka-path.md): the three batch sizes, sizing profiles and librdkafka names, how the byte budget moves, wire compression.
-- [kafka-consumer.md](kafka-consumer.md): rebalance protocol, static membership, fatal-client rebuild, internal group ACLs, the partition-limited diagnostic.
+- [kafka-consumer.md](kafka-consumer.md): rebalance protocol, static membership, fatal-client rebuild, consumer group ACLs, the partition-limited diagnostic.
 - [kafka-clients.md](kafka-clients.md): which clients a transport builds, topic auto-discovery, the raw librdkafka overrides.
 
 ## Core pillars and runtime

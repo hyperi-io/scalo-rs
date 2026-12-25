@@ -118,7 +118,7 @@ batching config.
 
 The endpoint (`metrics.otel.endpoint`, or `OTEL_EXPORTER_OTLP_ENDPOINT`) is `http://localhost` by default. `http://` naming no port takes 4317 under `grpc` and 4318 under `http`, `https://` naming none keeps 443, and a named port is used as given. On `http`, `/v1/metrics` is appended unless the endpoint ends in it.
 
-An exporter stays off and logs a warning when its endpoint is one of the app's own `ServiceApp::otlp_listeners`, so an app that receives OTLP doesn't take in its own telemetry.
+An exporter stays off and logs a warning when its endpoint is one of the app's own `ServiceApp::otlp_listeners`, so an app that receives OTLP doesn't take in its own telemetry. A push with `metrics.otel.via_transport` isn't checked.
 
 An `https://` endpoint exports on scalo's client TLS, from the `metrics.otel.tls` section every scalo client reads, or its defaults when there is none, so a collector on a private CA needs only `trust` and `ca_paths` ([../api/tls.md](../api/tls.md)). A `tls` section beside an `http://` endpoint fails the exporter's build, and `server_name` is taken under `grpc` only. An `http://` endpoint exports in plaintext. TLS needs scalo's `tls` feature: without it a `tls` section fails the load and an `https://` endpoint fails the exporter's build.
 
