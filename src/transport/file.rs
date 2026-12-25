@@ -93,7 +93,7 @@ impl std::fmt::Display for FileToken {
 }
 
 /// Configuration for file transport.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FileTransportConfig {
     /// File path for read/write.
     pub path: String,

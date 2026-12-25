@@ -209,7 +209,7 @@ fn default_max_held_bytes() -> u64 {
 }
 
 /// Configuration for HTTP transport.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct HttpTransportConfig {
     /// Endpoint URL for sending (e.g., "http://loader:8080/ingest"). None = send disabled.
     /// `user:password@` in it is basic auth, and is never logged.

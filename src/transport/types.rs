@@ -315,7 +315,7 @@ impl BlockOutcome {
 /// Used by the transport factory to create the right backend from config.
 /// Each transport type has its own optional config section -- only the one
 /// matching `transport_type` is read.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TransportConfig {
     /// Transport type (kafka, grpc, memory, file, pipe, http, syslog, otlp), or the
     /// name a custom sender was registered under.
