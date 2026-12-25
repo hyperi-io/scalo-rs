@@ -2092,6 +2092,11 @@ mod tests {
             lines.push(format!(
                 "{{\"fields\":{{\"message\":\"m\"}},\"span\":{span},\"spans\":[{span}]}}\n"
             ));
+            // `otel.name` can set a span's name at run time.
+            let span = format!("{{\"name\":{0},\"otel.name\":{0}}}", text("word ", bytes));
+            lines.push(format!(
+                "{{\"fields\":{{\"message\":\"m\"}},\"span\":{span},\"spans\":[{span}]}}\n"
+            ));
             let nested = format!("{{\"deep\":{}}}", text("\u{1}", bytes));
             lines.push(format!(
                 "{{\"fields\":{{\"message\":{},\"nested\":{nested}}}}}\n",

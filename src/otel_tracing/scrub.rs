@@ -269,12 +269,11 @@ impl Masking<'_> {
         let mut record = json!({ parent: beside });
         self.scrubber
             .scrub_value_with(&mut record, self.scratch, self.report);
-        match record[parent].get(attribute.key.as_str()) {
-            Some(masked) => return masked.clone(),
-            // Two names masked to one leave the record the mask whole.
-            None if !record[parent].is_object() => return REDACTED.into(),
-            None => {}
+        if let Some(masked) = record[parent].get(attribute.key.as_str()) {
+            return masked.clone();
         }
+        // Two names masked to one leave the record the mask whole.
+        let collided = !record[parent].is_object();
         let mut record = json!({ parent: { attribute.key.as_str(): value } });
         self.scrubber
             .scrub_value_with(&mut record, self.scratch, self.report);
@@ -283,7 +282,7 @@ impl Masking<'_> {
         if name != attribute.key.as_str() {
             attribute.key = name.into();
         }
-        masked
+        if collided { REDACTED.into() } else { masked }
     }
 }
 
@@ -598,6 +597,32 @@ mod tests {
         assert_eq!(span.attributes[2].value.as_str(), ELIDED);
     }
 
+    /// Two names masked to one text are still both masked, and so is a value
+    /// beside them that its name gives away.
+    #[test]
+    fn names_that_mask_to_the_same_text_are_masked() {
+        let pairs = || {
+            vec![
+                KeyValue::new(format!("https://u:{PASSWORD}-a@h/"), "1"),
+                KeyValue::new(format!("https://u:{PASSWORD}-b@h/"), "2"),
+                KeyValue::new("name", "DB_PASSWORD"),
+                KeyValue::new("value", PASSWORD),
+            ]
+        };
+        let span = exported(&ScrubSettings::default(), "work", |span| {
+            span.set_attributes(pairs());
+            span.add_event("saved", pairs());
+        });
+        let event = &span.events.events[0].attributes;
+        for attributes in [&span.attributes, event] {
+            assert_eq!(attributes.len(), 4);
+            assert!(
+                !format!("{attributes:?}").contains(PASSWORD),
+                "{attributes:?}"
+            );
+        }
+    }
+
     /// Each value of a key sent twice is masked, and one that needs no mask stays.
     #[test]
     fn a_key_sent_twice_is_masked_both_times() {
@@ -651,6 +676,22 @@ mod tests {
         let body = span.attributes[0].value.as_str();
         assert!(body.starts_with(&filler), "{} bytes", body.len());
         assert!(!body.contains(PASSWORD), "{}", &body[filler.len()..]);
+    }
+
+    /// The names of a span and its events are cut to the limit too.
+    #[test]
+    fn a_long_name_is_cut() {
+        let long = "word ".repeat(4_800);
+        let span = exported(&ScrubSettings::default(), &long, |span| {
+            span.add_event(long.clone(), vec![KeyValue::new("late", "x".repeat(200))]);
+        });
+        assert!(
+            span.name.len() > 15_000 && span.name.len() <= 16_000,
+            "{}",
+            span.name.len()
+        );
+        assert_eq!(span.events.events[0].name, ELIDED);
+        assert_eq!(span.events.events[0].attributes[0].value.as_str(), ELIDED);
     }
 
     /// JSON text that has to be cut goes whole: cut, a pair in it no longer
