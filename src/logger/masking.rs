@@ -725,6 +725,7 @@ pub fn mask_sensitive_string(input: &str, patterns: &[&str]) -> String {
 mod tests {
     use super::*;
     use grippo::scrub::AllowlistConfig;
+    use std::fmt::Write as _;
 
     use super::super::{MAX_LINE_BYTES, ScrubAllowRules, ScrubPii, ScrubSecrets};
     use grippo::scrub::field::{is_credential_name, mask_url_userinfo};
@@ -1787,6 +1788,54 @@ mod tests {
             .any(|part| out.contains(&part.iter().collect::<String>()))
     }
 
+    /// A value the scrub masks by something beside it: JSON text that parses, or
+    /// a name in the same object.
+    #[test]
+    fn a_cut_line_keeps_no_value_its_name_or_braces_masked() {
+        let pad = "word ".repeat(4_000);
+        let pair = r#"{"name": "DB_PASSWORD", "value": "hunter2xyz"}"#;
+        let body = |pad: &str| format!(r#"{{"env": [{pair}], "pad": "{pad}"}}"#);
+        let list = |pad: &str| format!(" [{pair}, \"{pad}\"]\n");
+        let line = |fields: serde_json::Value| {
+            serde_json::json!({ "level": "INFO", "fields": fields }).to_string()
+        };
+        let many = (0..200).fold(String::new(), |mut many, i| {
+            let _ = write!(many, r#""f{i}":"{}","#, "word ".repeat(40));
+            many
+        });
+        let cases = [
+            (
+                "a map as text",
+                line(serde_json::json!({ "message": "m", "body": body(&pad) })),
+            ),
+            (
+                "a list as text",
+                line(serde_json::json!({ "message": "m", "body": list(&pad) })),
+            ),
+            (
+                "a name left out",
+                format!(
+                    r#"{{"fields":{{"message":"m","value":"hunter2xyz",{many}"name":"postgres-admin-password"}}}}"#
+                ),
+            ),
+            (
+                "a name cut",
+                line(
+                    serde_json::json!({ "message": "m", "name": format!("{pad} DB_PASSWORD"), "value": "hunter2xyz" }),
+                ),
+            ),
+        ];
+        for (case, text) in cases {
+            let out = written(&text, 16_000, true);
+            assert!(!out.contains("hunter2xyz"), "{case}: {out}");
+            assert!(out.contains("<elided>"), "{case}: {out}");
+        }
+        // Whole, the same body is masked and kept.
+        let short = line(serde_json::json!({ "message": "m", "body": body("word") }));
+        let out = written(&short, 16_000, true);
+        assert!(!out.contains("hunter2xyz") && out.contains("word"), "{out}");
+    }
+
     /// Wherever the limit cuts a line, no part of a secret the whole line hides
     /// is left in it.
     #[test]
@@ -1816,9 +1865,11 @@ mod tests {
             "4111 1111 1111 1111".to_owned(),
             "GB82 WEST 1234 5698 7654 32".to_owned(),
             "alice.smithson@example.com".to_owned(),
+            // Longer than the tail a cut drops, so the scrub alone hides the rest.
             format!(
-                "-----BEGIN {0} KEY-----\n{1}\n{1}\nqL8\n-----END {0} KEY-----",
-                "PRIVATE", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+                "-----BEGIN {0} KEY-----\n{1}qL8\n-----END {0} KEY-----",
+                "PRIVATE",
+                "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7Vx2Qm9ZrT4eN\n".repeat(7)
             ),
         ];
         cases.extend(secrets.map(|secret| (format!("saw {secret} here"), secret)));

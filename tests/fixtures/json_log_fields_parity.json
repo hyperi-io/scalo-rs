@@ -708,6 +708,118 @@
         "f0": "<elided>",
         "f19999": "gone"
       }
+    },
+    {
+      "name": "JSON text is elided, not cut",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "[\"two words\"] ",
+            "times": 2000
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "<elided>",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "text that only opens like JSON is cut",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "body",
+          {
+            "text": "[two words ",
+            "times": 2000
+          }
+        ],
+        [
+          "n",
+          1
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "body": "cut",
+        "n": "whole"
+      }
+    },
+    {
+      "name": "a value goes with its name",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "value",
+          "the value"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "name",
+          "the long name"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "value": "<elided>",
+        "f0": "cut",
+        "name": "<elided>"
+      }
+    },
+    {
+      "name": "a value goes with its label",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "cs1",
+          "the value"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "cs1Label",
+          "the long label"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "cs1": "<elided>",
+        "f0": "cut",
+        "cs1Label": "<elided>"
+      }
     }
   ]
 }

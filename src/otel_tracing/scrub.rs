@@ -19,7 +19,7 @@ use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use serde_json::{Value as Json, json};
 
-use crate::logger::line_cap::{ELIDED, SHORTEST, drop_tail};
+use crate::logger::line_cap::{ELIDED, SHORTEST, drop_tail, holds_json};
 use crate::logger::{REDACTED, SpanScrub};
 
 /// The key a JSON log line holds a span's fields under, so an
@@ -103,6 +103,17 @@ impl Masking<'_> {
         }
     }
 
+    /// Cut an attribute's `text` to what this span has left, or elide it whole
+    /// when it holds JSON.
+    fn fit_attribute(&mut self, text: &mut String) -> Fit {
+        if text.len() <= self.left || !holds_json(text.as_bytes(), false) {
+            return self.fit(text);
+        }
+        self.left = self.left.saturating_sub(ELIDED.len());
+        ELIDED.clone_into(text);
+        Fit::Elided
+    }
+
     /// Cut `text` to what this span has left.
     fn fit(&mut self, text: &mut String) -> Fit {
         if text.len() <= self.left {
@@ -143,7 +154,9 @@ impl Masking<'_> {
     fn attributes(&mut self, parent: &str, attributes: &mut [KeyValue]) {
         for attribute in attributes {
             let mut value = to_json(&attribute.value);
-            let fits: Vec<Fit> = strings(&mut value).map(|text| self.fit(text)).collect();
+            let fits: Vec<Fit> = strings(&mut value)
+                .map(|text| self.fit_attribute(text))
+                .collect();
             let shortened = fits.iter().any(|&fit| fit != Fit::Whole);
             let mut record = json!({ parent: { attribute.key.as_str(): &value } });
             if !self
@@ -392,6 +405,21 @@ mod tests {
             assert!(!body.contains('4'), "{spare}: {}", &body[body.len() - 80..]);
             assert_eq!(span.attributes[1].value.as_str(), ELIDED, "{spare}");
             assert_eq!(span.attributes[2].value, Value::I64(7), "{spare}");
+        }
+    }
+
+    /// JSON text that has to be cut goes whole: cut, a pair in it no longer
+    /// parses and its value would show.
+    #[test]
+    fn json_text_past_the_limit_is_elided() {
+        let settings = ScrubSettings::default();
+        let pair = r#"{"name": "DB_PASSWORD", "value": "hunter2xyz"}"#;
+        for (case, pad) in [("whole", 1), ("past the limit", 4_000)] {
+            let body = format!(r#"{{"env": [{pair}], "pad": "{}"}}"#, "word ".repeat(pad));
+            let body = attribute(&settings, "body", Value::from(body)).value;
+            let body = body.as_str();
+            assert!(!body.contains("hunter2xyz"), "{case}: {body}");
+            assert_eq!(body == ELIDED, pad > 1, "{case}: {body}");
         }
     }
 }

@@ -86,7 +86,7 @@ At process exit on Unix the logger waits up to 2 seconds for the queue to empty,
 
 ## Long lines
 
-A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut before the scrub reads it, and again after it if the masks made it longer. That bounds what one line costs to scrub, so raising the limit raises that cost. It also fits container runtimes, which split a line past 16 KiB.
+A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut before the scrub reads it, and again after it if the masks made it longer. That bounds what one line costs to scrub, so raising the limit raises that cost. It also fits container runtimes, which split a line past 16 KiB. JSON text in a field reads `<elided>` when it would be cut, and so does a `value` whose `name` was.
 
 - A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each to no less than 128 bytes.
 - When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the span's before the event's and the last logged first, and then names go in the same order. The message is the last to go.

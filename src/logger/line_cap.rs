@@ -152,6 +152,16 @@ impl Value {
         self.at.start + 1..self.at.end - 1
     }
 
+    /// The member's name in lower case, without the punctuation it ends in.
+    fn key(&self, line: &[u8]) -> String {
+        let name = &line[self.member.start..self.at.start];
+        let mut parts = name.split(|&byte| byte == b'"');
+        let name = parts.nth(1).unwrap_or_default();
+        let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+        name.trim_end_matches(|c: char| c.is_ascii_punctuation())
+            .to_owned()
+    }
+
     /// Its length with a string cut as short as it may be.
     fn floor(&self) -> usize {
         if self.is_string {
@@ -227,11 +237,20 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Vec<(Object, usize)>> {
         if over == 0 {
             break;
         }
+        // The scrub masks no such pair in a message, whole or cut.
+        let is_message = value.object == Object::Fields && value.key(line) == "message";
+        if !is_message && holds_json(&line[value.text()], true) {
+            over = over.saturating_sub(value.at.len() - ELIDED_JSON.len());
+            value.fate = Fate::Elided;
+            continue;
+        }
         let keep = value.text().len().saturating_sub(over).max(SHORTEST);
         let keep = cut_at(&line[value.text()], keep, true);
         over = over.saturating_sub(value.text().len() - keep);
         value.fate = Fate::Cut(keep);
     }
+
+    elide_unnamed(line, &mut values);
 
     let mut cut = Vec::new();
     let mut before = 0;
@@ -251,6 +270,50 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Vec<(Object, usize)>> {
     }
     apply(line, edits);
     Some(cut)
+}
+
+/// Whether `text` opens and closes as a JSON object or list does. Cut, it no
+/// longer parses, and the scrub reads what is left as plain text.
+pub(crate) fn holds_json(text: &[u8], is_json: bool) -> bool {
+    let mut from = 0;
+    while is_space(&text[from..], is_json) {
+        from += if text[from] == b'\\' { 2 } else { 1 };
+    }
+    let mut to = text.len();
+    while to > from {
+        if text[to - 1].is_ascii_whitespace() {
+            to -= 1;
+        } else if is_json && to >= from + 2 && is_space(&text[to - 2..to], true) {
+            to -= 2;
+        } else {
+            break;
+        }
+    }
+    matches!(text[from..to], [b'{', .., b'}'] | [b'[', .., b']'])
+}
+
+/// Elide each value whose name in the same object isn't whole any more: the
+/// scrub masks a `value` by the credential its `name` holds, and a `cs1` by its
+/// `cs1Label`. Both go by how the key ends, as the scrub pairs `keyValue` too.
+fn elide_unnamed(line: &[u8], values: &mut [Value]) {
+    const NAMES: [&str; 6] = ["name", "key", "field", "header", "type", "label"];
+    const VALUES: [&str; 3] = ["value", "val", "values"];
+    let ends = |key: &str, words: &[&str]| words.iter().any(|word| key.ends_with(word));
+
+    let keys: Vec<String> = values.iter().map(|value| value.key(line)).collect();
+    for name in 0..values.len() {
+        if values[name].fate == Fate::Whole || !ends(&keys[name], &NAMES) {
+            continue;
+        }
+        let object = values[name].object;
+        let label_of = keys[name].strip_suffix("label");
+        for (at, value) in values.iter_mut().enumerate() {
+            let named = ends(&keys[at], &VALUES) || label_of == Some(keys[at].as_str());
+            if at != name && named && value.object == object && value.fate != Fate::Gone {
+                value.fate = Fate::Elided;
+            }
+        }
+    }
 }
 
 /// Every member of `object` in a JSON line, or `None` when it isn't there.
