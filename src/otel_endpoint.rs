@@ -130,10 +130,20 @@ fn reaches(endpoint: &str, listeners: &[SocketAddr]) -> bool {
     })
 }
 
-/// Only an address this host has can be bound.
+/// A host reaches its own address from that address. Connecting a UDP socket
+/// picks the source and sends nothing.
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 fn is_this_host(ip: IpAddr) -> bool {
-    ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let source = || {
+        let socket = std::net::UdpSocket::bind((any, 0))?;
+        socket.connect((ip, GRPC_PORT))?;
+        socket.local_addr()
+    };
+    ip.is_loopback() || source().is_ok_and(|source| source.ip() == ip)
 }
 
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]

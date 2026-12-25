@@ -608,6 +608,73 @@ mod tests {
         );
     }
 
+    /// A service with a loader of its own, and an edit while it was starting.
+    #[cfg(all(feature = "config-reload", feature = "cli-service"))]
+    #[tokio::test]
+    async fn run_app_notes_the_file_for_an_app_that_loads_it_itself() {
+        use crate::cli::{
+            CliError, CommonArgs, ServiceApp, ServiceRuntime, StandardCommand, VersionInfo, run_app,
+        };
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct OwnLoader {
+            #[command(flatten)]
+            common: CommonArgs,
+        }
+
+        impl ServiceApp for OwnLoader {
+            type Config = PathBuf;
+
+            fn name(&self) -> &'static str {
+                "own-loader"
+            }
+            fn env_prefix(&self) -> &'static str {
+                "OWN_LOADER"
+            }
+            fn version_info(&self) -> VersionInfo {
+                VersionInfo::new("own-loader", "1.2.3")
+            }
+            fn common_args(&self) -> &CommonArgs {
+                &self.common
+            }
+            fn command(&self) -> Option<&StandardCommand> {
+                None
+            }
+            fn load_config(&self, path: Option<&str>) -> Result<PathBuf, CliError> {
+                let path = PathBuf::from(path.expect("--config was given"));
+                std::fs::read_to_string(&path).expect("read");
+                std::fs::write(&path, "edited: while starting").expect("write");
+                Ok(path)
+            }
+            async fn run_service(
+                &self,
+                path: PathBuf,
+                _runtime: ServiceRuntime,
+            ) -> Result<(), CliError> {
+                let mut watch = ConfigWatch::new(Some(path), Duration::from_millis(10));
+                watch.prime_from_load().await;
+                tokio::time::timeout(Duration::from_secs(10), watch.next_trigger())
+                    .await
+                    .expect("the edit fires");
+                Ok(())
+            }
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("own.yaml");
+        std::fs::write(&path, "a: 1").expect("write");
+        let path = path.to_str().expect("a UTF-8 path");
+        let args = [
+            "own-loader",
+            "--config",
+            path,
+            "--metrics-addr",
+            "127.0.0.1:0",
+        ];
+        run_app(OwnLoader::parse_from(args)).await.expect("it runs");
+    }
+
     #[tokio::test]
     async fn missing_file_never_triggers() {
         let dir = TempDir::new().expect("tempdir");

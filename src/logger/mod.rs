@@ -1276,6 +1276,18 @@ mod tests {
         }
     }
 
+    /// A span's name is masked as its fields are, where the line has it twice.
+    #[test]
+    fn a_password_in_a_span_name_is_masked() {
+        let ((), lines) = json_lines(|| {
+            let span = tracing::info_span!("GET http://admin:hunter2xyz@db.internal/orders");
+            let _entered = span.enter();
+            tracing::info!("sent");
+        });
+        assert!(lines[0].contains("db.internal/orders"), "{}", lines[0]);
+        assert!(!lines[0].contains("hunter2xyz"), "{}", lines[0]);
+    }
+
     /// A sensitive field with no letter or digit is refused at setup, since
     /// the masker would skip it and log its values in clear.
     #[test]

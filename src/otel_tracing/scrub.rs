@@ -254,8 +254,16 @@ mod tests {
 
     /// The one span `record` fills in, as it leaves the masking exporter.
     fn exported(settings: &ScrubSettings, name: &str, record: impl FnOnce(&mut Span)) -> SpanData {
-        let sink = InMemorySpanExporter::default();
         let scrub = crate::logger::default_span_scrub(settings).unwrap();
+        exported_through(scrub, name, record)
+    }
+
+    fn exported_through(
+        scrub: Option<SpanScrub>,
+        name: &str,
+        record: impl FnOnce(&mut Span),
+    ) -> SpanData {
+        let sink = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(ScrubbedSpanExporter::new(sink.clone(), scrub))
             .build();
@@ -406,6 +414,23 @@ mod tests {
             assert_eq!(span.attributes[1].value.as_str(), ELIDED, "{spare}");
             assert_eq!(span.attributes[2].value, Value::I64(7), "{spare}");
         }
+    }
+
+    /// `logger.max_line_bytes: 0` cuts nothing, and still masks.
+    #[test]
+    fn a_zero_limit_cuts_no_span() {
+        let mut scrub = crate::logger::default_span_scrub(&ScrubSettings::default()).unwrap();
+        scrub.as_mut().unwrap().max_bytes = 0;
+        let filler = "word ".repeat(8_000);
+        let span = exported_through(scrub, "work", |span| {
+            span.set_attribute(KeyValue::new(
+                "body",
+                format!("{filler}password={PASSWORD} end"),
+            ));
+        });
+        let body = span.attributes[0].value.as_str();
+        assert!(body.starts_with(&filler), "{} bytes", body.len());
+        assert!(!body.contains(PASSWORD), "{}", &body[filler.len()..]);
     }
 
     /// JSON text that has to be cut goes whole: cut, a pair in it no longer

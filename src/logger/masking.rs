@@ -1938,6 +1938,26 @@ mod tests {
         }
     }
 
+    /// Outer spans over the limit go first. A short message then stays whole, and
+    /// a longer one is cut.
+    #[test]
+    fn huge_outer_spans_go_before_the_message() {
+        let span = serde_json::json!({ "body": "word ".repeat(20_000), "name": "outer" });
+        for (text, whole) in [("short ".repeat(10), true), ("word ".repeat(1_000), false)] {
+            let line = serde_json::json!({
+                "fields": { "message": text },
+                "span": { "name": "inner" },
+                "spans": [span, { "name": "inner" }],
+            });
+            let out = written(&format!("{line}\n"), MAX_LINE_BYTES, true);
+            let out: serde_json::Value = serde_json::from_str(&out).expect("whole JSON");
+            let message = out["fields"]["message"].as_str().expect("a message");
+            assert_eq!(out["spans"], serde_json::json!([]));
+            assert_eq!(out["span"]["name"], "inner");
+            assert_eq!(message == text, whole, "{message}");
+        }
+    }
+
     /// The record cap cases scalo-py runs too.
     #[test]
     fn cap_cases_match_the_shared_corpus() {
