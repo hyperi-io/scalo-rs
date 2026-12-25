@@ -122,16 +122,23 @@ fn reaches(endpoint: &str, listeners: &[SocketAddr]) -> bool {
     let Ok(targets) = (host, port).to_socket_addrs() else {
         return false;
     };
-    targets.map(|target| target.ip()).any(|target| {
-        listeners.iter().any(|listener| {
-            *listener == target
-                || target.is_unspecified()
+    // A connection to `0.0.0.0` or `[::]` goes to this host's loopback.
+    let to_loopback = |ip: IpAddr| match ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(v6) if v6.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    targets
+        .map(|target| to_loopback(target.ip()))
+        .any(|target| {
+            listeners.iter().any(|listener| {
+                *listener == target
                 // `[::]` takes IPv4 too, and `0.0.0.0` takes nothing else.
                 || (listener.is_unspecified()
                     && (listener.is_ipv6() || target.is_ipv4())
                     && is_this_host(target))
+            })
         })
-    })
 }
 
 /// A host reaches its own address from that address. Connecting a UDP socket
@@ -335,6 +342,7 @@ mod tests {
             ("http://[::1]:4317", every, false),
             ("http://user@0.0.0.0:4317", "127.0.0.1:4317", true),
             ("http://127.0.0.1:4317", "127.0.0.1:4317", true),
+            ("http://0.0.0.0:4317", "10.1.2.3:4317", false),
             ("http://127.0.0.1:4317", "10.1.2.3:4317", false),
             ("http://localhost:4318", every, false),
             ("https://localhost", every, false),

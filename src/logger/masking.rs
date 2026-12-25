@@ -1856,6 +1856,12 @@ mod tests {
             format!(r#"{{"fields":{{"message":"charged {card}",{many}"type":"debit card"}}}}"#);
         let out = written(&text, 16_000, true);
         assert!(!out.contains(&card) && !out.contains("debit"), "{out}");
+        // A label that goes for its digits, once the `type` has gone.
+        let text = format!(
+            r#"{{"fields":{{"message":"m","cs1":"hunter2xyz","cs1_label":"123456_DB_PASSWORD",{many}"type":"debit card"}}}}"#
+        );
+        let out = written(&text, 16_000, true);
+        assert!(!out.contains("hunter2xyz"), "{out}");
         // Each spelling of a name the scrub pairs with a value, left out.
         for (name, value) in [
             ("cs1_label", "cs1"),
@@ -2129,7 +2135,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/json_log_line_cap.json"))
                 .expect("corpus parses");
         let rows = corpus["rows"].as_array().expect("rows");
-        assert!(rows.len() >= 14, "corpus lost its cap cases");
+        assert!(rows.len() >= 15, "corpus lost its cap cases");
         for row in rows {
             let mut fields = Vec::new();
             for field in row["fields"].as_array().expect("fields") {

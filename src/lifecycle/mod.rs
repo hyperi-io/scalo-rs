@@ -59,7 +59,7 @@ pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// Name of the health component the gate registers.
 pub const WORK_COMPONENT: &str = "work_config";
 
-/// Whether an app's configuration currently gives it work to do.
+/// Whether an app's configuration gives it work to do.
 ///
 /// Returned by `ServiceApp::work_state` (`cli-service` feature).
 /// The default for every app is [`Active`](WorkState::Active): an app that has
@@ -156,7 +156,7 @@ impl IdleGate {
         }
     }
 
-    /// Whether the gate currently reports idle.
+    /// Whether the gate reports idle.
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.idle.load(Ordering::Relaxed)

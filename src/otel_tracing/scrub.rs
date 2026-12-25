@@ -174,20 +174,33 @@ impl Masking<'_> {
             .map(|attribute| self.fit_value(to_json(&attribute.value)))
             .collect();
         let shortened = |fits: &[Fit]| fits.iter().any(|&fit| fit != Fit::Whole);
-        let lost = Names::of(
-            keys.iter()
+        // A name sent twice is one member, so its first value names nothing.
+        let is_lost = |at: usize, read: &[(Json, Vec<Fit>)]| {
+            shortened(&read[at].1) || keys[at + 1..].contains(&keys[at])
+        };
+        // Eliding one can take a name another goes by.
+        loop {
+            let lost = Names::of(
+                (0..keys.len())
+                    .filter(|&at| is_lost(at, &read))
+                    .map(|at| keys[at].as_str()),
+            );
+            let lost_kind = keys
+                .iter()
                 .zip(&read)
-                .filter(|(_, (_, fits))| shortened(fits))
-                .map(|(key, _)| key.as_str()),
-        );
-        let lost_kind = keys
-            .iter()
-            .zip(&read)
-            .any(|(key, (_, fits))| fits.contains(&Fit::Elided) && gives_kind(key));
-        for (key, (value, fits)) in keys.iter().zip(&mut read) {
-            if lost.cover(key) || (lost_kind && holds_number(value.to_string().as_bytes())) {
-                *value = ELIDED.into();
-                *fits = vec![Fit::Elided];
+                .any(|(key, (_, fits))| fits.contains(&Fit::Elided) && gives_kind(key));
+            let mut changed = false;
+            for (key, (value, fits)) in keys.iter().zip(&mut read) {
+                let goes =
+                    lost.cover(key) || (lost_kind && holds_number(value.to_string().as_bytes()));
+                if goes && *fits != [Fit::Elided] {
+                    *value = ELIDED.into();
+                    *fits = vec![Fit::Elided];
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -570,6 +583,19 @@ mod tests {
             let got = span.attributes[0].value.to_string();
             assert!(!got.contains(&card), "{filler}: {got}");
         }
+    }
+
+    /// The value goes when the first of two names was the credential's.
+    #[test]
+    fn a_value_under_a_name_sent_twice_is_elided() {
+        let span = exported(&ScrubSettings::default(), "work", |span| {
+            span.set_attributes([
+                KeyValue::new("name", "DB_PASSWORD"),
+                KeyValue::new("name", "colour"),
+                KeyValue::new("value", PASSWORD),
+            ]);
+        });
+        assert_eq!(span.attributes[2].value.as_str(), ELIDED);
     }
 
     /// Each value of a key sent twice is masked, and one that needs no mask stays.

@@ -183,6 +183,15 @@ impl Value {
         plain_key(&String::from_utf8_lossy(parts.nth(1).unwrap_or_default()))
     }
 
+    /// Elide it if any of it is left. Returns whether that changed it.
+    fn elide(&mut self) -> bool {
+        let left = matches!(self.fate, Fate::Whole | Fate::Cut(_));
+        if left {
+            self.fate = Fate::Elided;
+        }
+        left
+    }
+
     /// Its length with a string cut as short as it may be.
     fn floor(&self) -> usize {
         if self.is_string {
@@ -275,8 +284,8 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     for value in values.iter_mut().filter(is_cut).skip(WINDOWS) {
         value.fate = Fate::Elided;
     }
-    elide_unnamed(line, &mut values);
-    elide_unkinded(line, &mut values);
+    // One can take a name the other goes by.
+    while elide_unnamed(line, &mut values) | elide_unkinded(line, &mut values) {}
 
     let mut cut = Vec::new();
     let mut windows = Vec::new();
@@ -332,8 +341,10 @@ pub(crate) fn holds_json(text: &[u8], is_json: bool) -> bool {
     matches!(text[from..to], [b'{', .., b'}'] | [b'[', .., b']'])
 }
 
-/// Elide each value whose name in the same object isn't whole any more.
-fn elide_unnamed(line: &[u8], values: &mut [Value]) {
+/// Elide each value whose name in the same object isn't whole any more. Returns
+/// whether that changed any.
+fn elide_unnamed(line: &[u8], values: &mut [Value]) -> bool {
+    let mut changed = false;
     let keys: Vec<String> = values.iter().map(|value| value.key(line)).collect();
     for object in Object::ALL {
         let lost = Names::of(
@@ -344,16 +355,19 @@ fn elide_unnamed(line: &[u8], values: &mut [Value]) {
                 .map(|(_, key)| key.as_str()),
         );
         for (value, key) in values.iter_mut().zip(&keys) {
-            if value.object == object && value.fate != Fate::Gone && lost.cover(key) {
-                value.fate = Fate::Elided;
+            if value.object == object && lost.cover(key) {
+                changed |= value.elide();
             }
         }
     }
+    changed
 }
 
 /// Elide each member holding a long number in an object that has lost its
-/// `type`: the scrub masks a bare card number beside `"type": "debit card"`.
-fn elide_unkinded(line: &[u8], values: &mut [Value]) {
+/// `type`: the scrub masks a bare card number beside `"type": "debit card"`. Returns
+/// whether that changed any.
+fn elide_unkinded(line: &[u8], values: &mut [Value]) -> bool {
+    let mut changed = false;
     for object in Object::ALL {
         let lost = values.iter().any(|value| {
             value.object == object
@@ -361,11 +375,12 @@ fn elide_unkinded(line: &[u8], values: &mut [Value]) {
                 && gives_kind(&value.key(line))
         });
         for value in values.iter_mut().filter(|value| value.object == object) {
-            if lost && value.fate != Fate::Gone && holds_number(&line[value.at.clone()]) {
-                value.fate = Fate::Elided;
+            if lost && holds_number(&line[value.at.clone()]) {
+                changed |= value.elide();
             }
         }
     }
+    changed
 }
 
 /// The last words of a key that says what its object is.

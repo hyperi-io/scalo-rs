@@ -415,6 +415,42 @@
         "f0": "cut",
         "scheme": "<elided>"
       }
+    },
+    {
+      "name": "a value goes with a label that goes with a type",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "cs1",
+          "the value"
+        ],
+        [
+          "cs1_label",
+          "123456_DB_PASSWORD"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "scheme",
+          "the long scheme"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "cs1": "<elided>",
+        "cs1_label": "<elided>",
+        "f0": "cut",
+        "scheme": "<elided>"
+      }
     }
   ]
 }

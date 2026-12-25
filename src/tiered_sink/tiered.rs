@@ -1169,7 +1169,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         }
     }
 
-    /// Get the number of messages currently in the spool.
+    /// Get the number of messages in the spool.
     #[allow(clippy::cast_possible_truncation)]
     pub async fn spool_len(&self) -> usize {
         self.spool_count.load(AtomicOrdering::Relaxed) as usize
@@ -1180,7 +1180,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         self.spool_count.load(AtomicOrdering::Relaxed) == 0
     }
 
-    /// Get the approximate number of bytes currently in the spool.
+    /// Get the approximate number of bytes in the spool.
     #[must_use]
     pub fn spool_bytes(&self) -> u64 {
         self.spool_bytes.load(AtomicOrdering::Relaxed)

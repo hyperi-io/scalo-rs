@@ -414,7 +414,6 @@ mod tests {
         let secret = "super_secret_value_12345";
         let s = SensitiveString::new(secret);
 
-        // serde_json
         assert!(!serde_json::to_string(&s).unwrap().contains(secret));
         // Display
         assert!(!format!("{s}").contains(secret));

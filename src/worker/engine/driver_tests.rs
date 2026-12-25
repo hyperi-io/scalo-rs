@@ -1244,7 +1244,6 @@ async fn streaming_peak_lease_bounded_to_one_sub_block() {
         "peak {peak} must be a partial sub-block, strictly less than the \
              whole batch {total}"
     );
-    // Lease fully released after the run.
     assert_eq!(guard.reserved_bytes(), 0, "all leases released after run");
 }
 
