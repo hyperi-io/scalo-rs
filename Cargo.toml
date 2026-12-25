@@ -666,6 +666,11 @@ name = "quickstart"
 required-features = ["config", "logger"]
 
 [[example]]
+name = "service"
+required-features = ["cli-service", "deployment"]
+test = true
+
+[[example]]
 name = "full_demo"
 required-features = ["config", "logger", "metrics", "runtime"]
 

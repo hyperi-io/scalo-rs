@@ -53,14 +53,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `MYAPP_DATABASE__HOST=db.local cargo run` logs `started` with `db_host=db.local`. A `database.host` in `settings.yaml` is the fallback, and the env var overrides it. By default it logs JSON when piped or in a container, and readable text at a terminal.
 
 ```json
-{"timestamp":"2026-12-18T19:46:39.629228684Z","level":"INFO","fields":{"message":"started","environment":"BareMetal","db_host":"db.local"},"target":"quickstart"}
+{"timestamp":"2026-12-18T19:46:39.629228684Z","level":"INFO","fields":{"message":"started","environment":"BareMetal","db_host":"db.local"},"target":"quickstart","filename":"src/main.rs","line_number":12}
 ```
 
 Every feature is listed in [docs/feature-flags.md](docs/feature-flags.md). A build with `transport-kafka` links librdkafka, and the native libraries a container needs are covered in [docs/deployment/native-deps.md](docs/deployment/native-deps.md).
 
 ## Wired together
 
-That's the bit you'd otherwise build yourself. Config, logging and the metrics recorder are global, so nothing gets passed around. With the `cli-service` feature, a `ServiceApp` gets `run`, `version` and `config-check` subcommands, and you parse no arguments. The deployment contract you declare beside the config writes your Dockerfile and drives the scalo-service chart that renders your Kubernetes objects.
+That's the bit you'd otherwise build yourself. Config, logging and the metrics recorder are global, so nothing gets passed around. With the `cli-service` feature, a `ServiceApp` gets `run`, `version` and `config-check` subcommands, and you parse no arguments. The deployment contract you declare beside the config writes your Dockerfile and drives the scalo-service chart that renders your Kubernetes objects. [examples/service.rs](examples/service.rs) is a whole service with both.
 
 scalo is the data plane, the Rust hot path where every microsecond and byte counts. [scalo-py](https://github.com/hyperi-io/scalo-py) is the control plane half in Python, with the same conventions and a different API.
 
