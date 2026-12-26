@@ -11,21 +11,26 @@
 //! Every data-plane service gets `run`, `version`, and `config-check` for free.
 //! The `top` subcommand is available when the `top` feature is enabled.
 
-/// Standard subcommands provided by scalo.
-///
-/// Apps embed these via `#[command(flatten)]` in their own subcommand enum:
-///
-/// ```rust,ignore
-/// use clap::Subcommand;
-/// use scalo::cli::StandardCommand;
-///
-/// #[derive(Subcommand)]
-/// enum Commands {
-///     #[command(flatten)]
-///     Standard(StandardCommand),
-///     // App-specific subcommands here
-/// }
-/// ```
+// clap would print a doc comment here as the description of every app that embeds
+// the enum, so only rustdoc sees it.
+#[cfg_attr(
+    doc,
+    doc = "Standard subcommands provided by scalo.
+
+Apps embed these via `#[command(flatten)]` in their own subcommand enum:
+
+```rust,ignore
+use clap::Subcommand;
+use scalo::cli::StandardCommand;
+
+#[derive(Subcommand)]
+enum Commands {
+    #[command(flatten)]
+    Standard(StandardCommand),
+    // App-specific subcommands here
+}
+```"
+)]
 #[derive(Debug, Clone, clap::Subcommand)]
 pub enum StandardCommand {
     /// Start the service (default if no subcommand given).
@@ -229,6 +234,37 @@ mod tests {
         let _ = StandardCommand::Run;
         let _ = StandardCommand::Version;
         let _ = StandardCommand::ConfigCheck;
+    }
+
+    /// `--help` describes the app, in its own words or not at all.
+    #[test]
+    fn an_app_keeps_its_own_description() {
+        use clap::CommandFactory as _;
+
+        /// Loads records.
+        #[derive(clap::Parser)]
+        struct Described {
+            #[command(flatten)]
+            _common: crate::cli::CommonArgs,
+            #[command(subcommand)]
+            _command: Option<StandardCommand>,
+        }
+        #[derive(clap::Parser)]
+        struct Bare {
+            #[command(subcommand)]
+            _command: Option<StandardCommand>,
+        }
+
+        for (command, about) in [
+            (Described::command(), Some("Loads records")),
+            (Bare::command(), None),
+        ] {
+            assert_eq!(
+                command.get_about().map(ToString::to_string).as_deref(),
+                about
+            );
+            assert_eq!(command.get_long_about().map(ToString::to_string), None);
+        }
     }
 
     /// The `emit-*` names are what the fleet's own commands were called.

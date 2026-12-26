@@ -669,6 +669,13 @@ required-features = ["config", "logger"]
 name = "full_demo"
 required-features = ["config", "logger", "metrics", "runtime"]
 
+# A project of its own on the published crate. Built here too, so an API change
+# that breaks it fails CI.
+[[example]]
+name = "greeter"
+path = "examples/greeter/src/main.rs"
+required-features = ["cli-service", "deployment", "http-server", "logger"]
+
 # Breaking-change gate over two JSON Schema files, driven by
 # scripts/schema-breaking-check.sh against the last release tag.
 [[example]]

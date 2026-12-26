@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: greeter
+spec:
+  selector:
+    matchLabels: { app: greeter }
+  template:
+    metadata:
+      labels: { app: greeter }
+    spec:
+      containers:
+        - name: greeter
+          image: greeter:local
+          env:
+            - { name: GREETER_GREETING, value: "Hello from the cluster" }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: metrics, containerPort: 9090 }
+          livenessProbe:
+            httpGet: { path: /livez, port: metrics }
+          readinessProbe:
+            httpGet: { path: /readyz, port: metrics }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: greeter
+spec:
+  selector: { app: greeter }
+  ports:
+    - { name: http, port: 8080 }
