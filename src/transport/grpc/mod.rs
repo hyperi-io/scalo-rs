@@ -825,6 +825,13 @@ impl GrpcTransport {
         config.check_compression()?;
         config.check_listen(crate::env::is_production())?;
         let pending = options.hold_registry();
+        #[cfg(feature = "memory")]
+        let guarded = options.memory_guard.is_some();
+        #[cfg(not(feature = "memory"))]
+        let guarded = false;
+        #[cfg(feature = "governor")]
+        let guarded = guarded || options.pressure.is_some();
+        let recv_buffer = super::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded);
         #[cfg(feature = "governor")]
         let pressure = options.pressure;
         let mut receiver = None;
@@ -933,7 +940,7 @@ impl GrpcTransport {
             // so `new()` returning is a true readiness signal -- callers connect
             // immediately, no polling. Binding inside the spawned task let
             // `new()` return before the socket existed.
-            let listener = tokio::net::TcpListener::bind(addr)
+            let listener = super::bind_tcp(addr, recv_buffer)
                 .await
                 .map_err(|e| TransportError::Config(format!("failed to bind {addr}: {e}")))?;
             local_addr = Some(listener.local_addr().map_err(|e| {

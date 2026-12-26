@@ -355,6 +355,13 @@ pub struct HttpTransportConfig {
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
 
+    /// Receive buffer (`SO_RCVBUF`) of each connection the receive side
+    /// accepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB
+    /// with a pressure governor attached, else the kernel's. A set size caps
+    /// one connection at about that much per round trip.
+    #[serde(default)]
+    pub tcp_recv_buffer_bytes: Option<u32>,
+
     /// Longest a response is held for its records' delivery, in ms, once
     /// acknowledgements hold it, after which it is answered 503. Default
     /// 25000. A sender's own timeout must be longer.
@@ -446,6 +453,7 @@ impl Default for HttpTransportConfig {
             body_timeout_ms: default_body_timeout_ms(),
             header_read_timeout_ms: default_header_read_timeout_ms(),
             max_connections: default_max_connections(),
+            tcp_recv_buffer_bytes: None,
             max_in_flight_bytes: default_max_in_flight_bytes(),
             max_hold_ms: default_max_hold_ms(),
             max_held_bytes: default_max_held_bytes(),
@@ -781,6 +789,15 @@ impl HttpTransport {
             .transpose()?;
 
         #[cfg(feature = "http-server")]
+        let recv_buffer = {
+            #[cfg(feature = "governor")]
+            let guarded = pressure.is_some();
+            #[cfg(not(feature = "governor"))]
+            let guarded = false;
+            super::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded)
+        };
+
+        #[cfg(feature = "http-server")]
         let (receiver, local_addr, in_flight, shutdown_tx, server_handle) =
             if let Some(listen) = &config.listen {
                 let addr: std::net::SocketAddr = listen
@@ -820,7 +837,8 @@ impl HttpTransport {
                     config.body_timeout_ms,
                 );
 
-                let (bound, handle) = Box::pin(serve_receiver(config, addr, app, sd_rx)).await?;
+                let (bound, handle) =
+                    Box::pin(serve_receiver(config, addr, recv_buffer, app, sd_rx)).await?;
 
                 (
                     Some(tokio::sync::Mutex::new(Inbox {
@@ -1018,6 +1036,7 @@ fn build_receiver_router(
 async fn serve_receiver(
     config: &HttpTransportConfig,
     addr: std::net::SocketAddr,
+    recv_buffer: Option<u32>,
     app: axum::Router,
     shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> TransportResult<(
@@ -1044,7 +1063,7 @@ async fn serve_receiver(
             "HTTP recv_auth is set with no recv_tls: the credential crosses the network in clear unless TLS ends in front of this listener"
         );
     }
-    let listener = tokio::net::TcpListener::bind(addr)
+    let listener = super::bind_tcp(addr, recv_buffer)
         .await
         .map_err(|e| TransportError::Connection(format!("failed to bind to {addr}: {e}")))?;
     let bound = listener.local_addr().map_err(|e| {
