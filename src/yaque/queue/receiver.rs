@@ -451,10 +451,26 @@ impl Receiver {
         if left == 4 || (sealed && self.strict.is_none()) {
             return Ok(true);
         }
-        // A buffer of markers and nothing else is no entry's bytes.
-        let peek = usize::try_from(left).map_or(MIN_READ_BUFFER, |left| left.min(MIN_READ_BUFFER));
-        let rest = self.follower.peek(peek, end)?;
-        Ok(rest.iter().all(|&byte| byte == EOF[0]))
+        let ended = self.markers_alone(left, end);
+        if !matches!(ended, Ok(true)) {
+            self.follower.seek(self.state.position)?;
+        }
+        ended
+    }
+
+    /// Whether the `left` bytes up to `end` are all marker bytes. It reads them.
+    fn markers_alone(&mut self, mut left: u64, end: u64) -> io::Result<bool> {
+        while left > 0 {
+            let part =
+                usize::try_from(left).map_or(MIN_READ_BUFFER, |left| left.min(MIN_READ_BUFFER));
+            let bytes = self.follower.peek(part, end)?;
+            if bytes.iter().any(|&byte| byte != EOF[0]) {
+                return Ok(false);
+            }
+            self.follower.consume(part);
+            left -= part as u64;
+        }
+        Ok(true)
     }
 
     /// Whether the directory holds a segment past the one being read. A

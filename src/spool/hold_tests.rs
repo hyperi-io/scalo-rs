@@ -651,6 +651,31 @@ async fn a_segment_with_more_end_markers_is_sound() {
     }
 }
 
+/// A page that reads as end markers can hide sound records behind it.
+#[tokio::test]
+async fn a_record_past_many_end_markers_is_not_deleted() {
+    for more in [1, 1022, 1023, 1024, 5000] {
+        let what = &format!("a record past {more} more");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hidden");
+        drop(filled(&path, 9).await);
+        let segment = path.join("0.q");
+        let entry = bytes_of(&segment)[..ENTRY].to_vec();
+        append(&segment, &[0xFF; 4].repeat(more));
+        append(&segment, &entry);
+        let stored = bytes_of(&segment);
+
+        let mut spool = Spool::open(holding(&path)).await.unwrap();
+        assert_reads(&mut spool, 0..3, what).await;
+        assert_held(&mut spool, what).await;
+        let aside = spool.set_front_aside().await.unwrap().unwrap();
+        assert!(aside.whole_segment, "{what}");
+        assert_eq!(bytes_of(&aside.path), stored, "{what}");
+        assert_reads(&mut spool, 3..9, what).await;
+        assert_drained(&mut spool, what).await;
+    }
+}
+
 /// `clear` empties the queue whatever is damaged in it, under every policy.
 #[tokio::test]
 async fn clear_drops_damaged_records_too() {
