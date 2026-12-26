@@ -212,7 +212,7 @@ impl ConfigWatch {
     }
 
     /// Whether SIGHUP is a trigger.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, unix, feature = "lifecycle"))]
     pub(crate) fn takes_sighup(&self) -> bool {
         self.sighup.is_some()
     }
