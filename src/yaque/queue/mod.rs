@@ -597,33 +597,50 @@ mod tests {
         }
     }
 
-    /// A saved position past the segment's end, as after a power loss, is
-    /// saved again at the end. Entries sent past the old one before the next
-    /// save are then read after a kill.
+    /// A saved position past the segment's end, as after a power loss, is saved
+    /// again at the end. Where it can't be, the next entry starts a segment. So
+    /// entries sent before the next save are read after a kill.
     #[test]
-    fn a_position_past_the_end_is_saved_where_reading_goes_on() {
-        let (_dir, path) = test_queue_dir();
-        let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
-        for body in [b"kept", b"lost", b"gone"] {
-            sender.send(b"", body).unwrap();
+    fn entries_sent_after_a_position_past_the_end_are_read() {
+        fn lock_down(path: &Path, on: bool) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if on { 0o555 } else { 0o755 };
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let _ = (path, on);
         }
-        assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
-        receiver.commit(3, None);
-        drop((sender, receiver));
-        let first = File::options().write(true).open(segment_filename(&path, 0));
-        first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
+        for save_fails in [false, true] {
+            let (_dir, path) = test_queue_dir();
+            let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+            for body in [b"kept", b"lost", b"gone"] {
+                sender.send(b"", body).unwrap();
+            }
+            assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
+            receiver.commit(3, None);
+            drop((sender, receiver));
+            let first = File::options().write(true).open(segment_filename(&path, 0));
+            first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
 
-        let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
-        for body in [b"aaaa", b"bbbb", b"cccc"] {
-            sender.send(b"", body).unwrap();
+            lock_down(&path, save_fails);
+            let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
+            lock_down(&path, false);
+            for body in [b"aaaa", b"bbbb", b"cccc"] {
+                sender.send(b"", body).unwrap();
+            }
+            // A kill saves nothing more.
+            let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
+            drop((sender, receiver));
+            std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
+            let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+            let read = take(&mut receiver, 9);
+            assert_eq!(
+                read,
+                [b"aaaa", b"bbbb", b"cccc"],
+                "save fails: {save_fails}"
+            );
         }
-        // A kill saves nothing more.
-        let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
-        drop((sender, receiver));
-        std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
-        let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
-        assert_eq!(receiver.read(9, u64::MAX, None).unwrap().entries, 3);
-        assert_eq!(receiver.taken()[0], b"aaaa");
     }
 
     /// A next segment that can't be opened leaves the sender where it was, and

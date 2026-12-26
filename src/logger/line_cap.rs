@@ -86,7 +86,8 @@ pub(crate) fn common_start(text: &[u8], short: &[u8], is_json: bool) -> usize {
 pub(super) struct Cut {
     /// The line cut to its limit with no window, to scrub as the line is.
     pub(super) short: Vec<u8>,
-    /// The string members of a JSON line that were cut, by object and place in it.
+    /// The string members of a JSON line that were cut, by object and place among
+    /// the members left in it.
     /// `None` for a text line, which is cut at its end.
     members: Option<Vec<(Object, usize)>>,
 }
@@ -335,7 +336,11 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     let mut cut = Vec::new();
     let mut windows = Vec::new();
     let mut before = 0;
-    for value in &values {
+    let mut kept = 0;
+    for (at, value) in values.iter().enumerate() {
+        if value.index == 0 {
+            kept = 0;
+        }
         match value.fate {
             Fate::Whole => {}
             Fate::Cut(keep) => {
@@ -343,14 +348,20 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
                 let read = window_end(&line[text.clone()], keep, true);
                 windows.push(text.start + read..text.end);
                 edits.push((text.start + keep..text.end, ""));
-                cut.push((value.object, value.index));
+                cut.push((value.object, kept));
             }
             Fate::Elided => edits.push((value.at.clone(), ELIDED_JSON)),
-            Fate::Gone if value.index == 0 => edits.push((value.member.clone(), "")),
+            // Up to the next member, to take the comma with it.
+            Fate::Gone if kept == 0 => {
+                let next = values.get(at + 1).filter(|next| next.index > 0);
+                let end = next.map_or(value.member.end, |next| next.member.start);
+                edits.push((value.member.start..end, ""));
+            }
             // From the end of the member before, to take the comma too.
             Fate::Gone => edits.push((before..value.member.end, "")),
         }
         before = value.member.end;
+        kept += usize::from(value.fate != Fate::Gone);
     }
     let mut short = line.clone();
     apply(&mut short, edits.clone());

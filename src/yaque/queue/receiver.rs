@@ -85,6 +85,8 @@ impl Receiver {
                     Ok(()) => Some(state),
                     Err(e) => {
                         tracing::warn!(error = %e, "cannot save the spool's read position at open");
+                        // The next entry then starts a segment the old position isn't in.
+                        shared.request_roll();
                         None
                     }
                 }

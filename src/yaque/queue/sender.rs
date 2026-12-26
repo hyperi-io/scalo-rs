@@ -204,6 +204,9 @@ impl Sender {
     /// A start that fails is tried again before the next write, because no
     /// receiver reads past the marker.
     fn roll(&mut self) -> io::Result<()> {
+        if self.torn {
+            self.cut_back()?;
+        }
         if !self.ended {
             self.append(&mut [IoSlice::new(&EOF)])?;
             self.ended = true;

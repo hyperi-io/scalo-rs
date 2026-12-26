@@ -2237,6 +2237,44 @@ mod tests {
         }
     }
 
+    /// A member dropped from before others takes one comma with it, and a string
+    /// cut after it is still held to its limit.
+    #[test]
+    fn a_member_dropped_before_others_leaves_whole_json() {
+        let list = |len: usize| serde_json::json!(vec![0; len]);
+        let note = "word ".repeat(200);
+        let rows = [
+            serde_json::json!({ "body": list(500), "name": "handle_request" }),
+            serde_json::json!({ "body": list(500), "note": note }),
+            serde_json::json!({ "id": 7, "body": list(500), "note": note }),
+            serde_json::json!({ "a": list(500), "b": list(500), "note": note, "name": "x" }),
+        ];
+        for span in rows {
+            // Losing `header` elides each `interval`, which makes the line longer.
+            let mut fields = serde_json::json!({ "message": "m", "header": list(500) });
+            for n in 0..20 {
+                fields[format!("a{n}_interval")] = 5.into();
+            }
+            for n in 0..130 {
+                fields[format!("f{n}")] = list(75);
+            }
+            let line = serde_json::json!({ "fields": fields, "span": span });
+            let out = written(&format!("{line}\n"), MAX_LINE_BYTES, true);
+            assert!(out.len() <= MAX_LINE_BYTES, "{}", out.len());
+            let out: serde_json::Value = serde_json::from_str(&out).expect("whole JSON");
+            let left = out["span"].as_object().expect("a span");
+            assert!(!left.contains_key("body"), "{left:?}");
+            for key in ["id", "name"] {
+                assert_eq!(left.get(key), span.get(key), "{left:?}");
+            }
+            if span.get("note").is_some() {
+                let cut = left["note"].as_str().expect("a note");
+                assert!(!cut.is_empty() && cut.len() <= 128, "{cut}");
+                assert!(note.starts_with(cut), "{cut}");
+            }
+        }
+    }
+
     /// The record cap cases scalo-py runs too.
     #[test]
     fn cap_cases_match_the_shared_corpus() {
