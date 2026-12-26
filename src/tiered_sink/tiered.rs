@@ -126,15 +126,19 @@ pub(crate) struct Writer {
     memory: Arc<std::sync::OnceLock<Arc<crate::memory::MemoryGuard>>>,
 }
 
-/// Takes a spill off the waiting list if no round has taken it, giving back
-/// what it reserved, when the `send` holding it is dropped.
+/// Takes a spill off the waiting list, giving back what it reserved, when the
+/// `send` holding it is dropped. A round that has it sees `written` closed and
+/// does the same.
 struct Queued<'a> {
     writer: &'a Writer,
     id: u64,
+    written: tokio::sync::oneshot::Receiver<std::io::Result<()>>,
 }
 
 impl Drop for Queued<'_> {
     fn drop(&mut self) {
+        // Closed first, so a round that puts the spill back later sees it.
+        self.written.close();
         let removed = {
             let mut waiting = self.writer.waiting.lock();
             waiting
@@ -277,8 +281,14 @@ impl Writer {
                 }
             }
         }
-        if let Some(waiting) = back {
-            self.waiting.lock().push_front(waiting);
+        if let Some(back) = back {
+            let mut waiting = self.waiting.lock();
+            if back.done.as_ref().is_some_and(|done| done.is_closed()) {
+                drop(waiting);
+                self.give_back(&back);
+            } else {
+                waiting.push_front(back);
+            }
         }
     }
 
@@ -1138,20 +1148,21 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         encoded: Vec<Vec<u8>>,
         acks: Option<BatchFinalizer>,
     ) -> std::io::Result<()> {
-        let (id, mut written) = self.writer.enqueue(encoded, acks);
-        let _queued = Queued {
+        let (id, written) = self.writer.enqueue(encoded, acks);
+        let mut queued = Queued {
             writer: &self.writer,
             id,
+            written,
         };
         let gone = |_| std::io::Error::other("the spill ended before writing these records");
         let linger = Duration::from_millis(self.config.spill_batch_linger_ms);
         loop {
             let spill = tokio::select! {
                 biased;
-                done = &mut written => return done.unwrap_or_else(|e| Err(gone(e))),
+                done = &mut queued.written => return done.unwrap_or_else(|e| Err(gone(e))),
                 spill = self.spill.lock() => spill,
             };
-            if let Ok(done) = written.try_recv() {
+            if let Ok(done) = queued.written.try_recv() {
                 return done;
             }
             if !linger.is_zero() {
@@ -1935,6 +1946,33 @@ mod tests {
             .send(&rec(b"next"))
             .await
             .expect("the cap of 1 item still has room after three cancelled spills");
+        tiered.shutdown().await;
+    }
+
+    /// A `send` dropped while a round writes the first of its records leaves the
+    /// rest to no one, so the round gives back their room.
+    #[tokio::test]
+    async fn a_spill_cancelled_part_written_releases_the_rest() {
+        let dir = tempdir().unwrap();
+        let sink = TestSink::new();
+        sink.set_available(false);
+        let mut config = spilling_config(&dir.path().join("q"));
+        config.spill_batch_max_records = 1;
+        config.drain_interval_ms = 60_000;
+        let tiered = TieredSink::new(sink, config).await.unwrap();
+
+        let records = [b"one", b"two"].map(|payload| rec(payload).encode());
+        let room: u64 = records.iter().map(|encoded| reserved(encoded)).sum();
+        tiered.spool_count.fetch_add(2, AtomicOrdering::AcqRel);
+        tiered.spool_bytes.fetch_add(room, AtomicOrdering::AcqRel);
+        let mut spill = tiered.spill.lock().await;
+        let (_, written) = tiered.writer.enqueue(records.into(), None);
+        drop(written);
+        tiered.writer.round(&mut spill);
+        drop(spill);
+
+        assert!(tiered.writer.waiting.lock().is_empty());
+        assert_eq!(tiered.spool_len().await, 1);
         tiered.shutdown().await;
     }
 
