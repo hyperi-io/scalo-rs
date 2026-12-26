@@ -131,9 +131,9 @@ USER 1000
 
 EXPOSE 9090
 
-# bash builtins only, so the image needs no HTTP client. A status other than 200 exits 1.
+# bash builtins only, so the image needs no HTTP client. A status outside 2xx and 3xx exits 1.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["bash", "-c", "exec 3<>/dev/tcp/localhost/9090 && printf 'GET /livez HTTP/1.0\\r\\n\\r\\n' >&3 && read -r _ code _ <&3 && [ \"$code\" = 200 ]"]
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/localhost/9090 && printf 'GET %s HTTP/1.0\\r\\nHost: localhost:9090\\r\\n\\r\\n' \"$1\" >&3 && read -r _ code _ <&3 && [[ $code = [23]?? ]]", "health", "/livez"]
 
 ENTRYPOINT ["my-app"]
 CMD ["--config", "/etc/my-app/config.yaml"]
@@ -155,7 +155,7 @@ The process starts in `/home/appuser`, which `useradd --create-home` gives to ap
 RUN mkdir -p '/var/spool/my-app' '/var/data/my-app' && chown 1000:1000 '/var/spool/my-app' '/var/data/my-app'
 ```
 
-A production image has `ca-certificates`, any runtime packages the contract lists and the binary. The Kafka transport and the spool link their C libraries statically, so the sample installs nothing else ([native-deps.md](native-deps.md)). `curl` and `gnupg` are there only to import a custom repo's signing key, and the same `RUN` purges them once the repo's packages are in. The healthcheck speaks HTTP with bash builtins, so it needs no client. A development image (`with_dev_profile`) keeps `curl`, `netcat-openbsd` and `iputils-ping` beside the diagnostic tools.
+A production image has `ca-certificates`, any runtime packages the contract lists and the binary. The Kafka transport and the spool link their C libraries statically, so the sample installs nothing else ([native-deps.md](native-deps.md)). `curl` and `gnupg` are there only to import a custom repo's signing key, and the same `RUN` removes them once the repo's packages are in, unless the contract lists them or a package needs them. The healthcheck speaks HTTP with bash builtins, so it needs no client. A development image (`with_dev_profile`) keeps `curl`, `netcat-openbsd` and `iputils-ping` beside the diagnostic tools.
 
 The Dockerfile, runtime-stage, Compose and container-manifest generators run [`DeploymentContract::validate`](contract.md) first and return its error, so a contract the chart would refuse renders no Dockerfile, runtime stage, compose fragment or container manifest either.
 

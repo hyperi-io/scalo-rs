@@ -14,6 +14,7 @@ use std::path::Path;
 
 use super::contract::DeploymentContract;
 use super::error::{ContractMismatch, DeploymentError};
+use super::generate::json_quoted;
 
 /// Validate a Dockerfile against the deployment contract.
 ///
@@ -41,8 +42,9 @@ pub fn validate_dockerfile(
         });
     }
 
-    // HEALTHCHECK path
-    if !content.contains(&contract.health.liveness_path) {
+    // HEALTHCHECK path, as written or JSON-quoted as the generator writes it.
+    let path = &contract.health.liveness_path;
+    if !content.contains(path) && !content.contains(&json_quoted(path)) {
         mismatches.push(ContractMismatch {
             field: "Dockerfile HEALTHCHECK path".into(),
             expected: contract.health.liveness_path.clone(),

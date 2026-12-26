@@ -18,6 +18,8 @@ mod compose;
 mod dockerfile;
 mod manifest;
 
+pub(super) use dockerfile::json_quoted;
+
 pub use compose::generate_compose_fragment;
 pub use dockerfile::{generate_dockerfile, generate_runtime_stage};
 pub use manifest::generate_container_manifest;
@@ -127,7 +129,7 @@ mod tests {
         assert!(dockerfile.contains("COPY event-loader /usr/local/bin/event-loader"));
         assert!(dockerfile.contains("EXPOSE 9090"));
         assert!(dockerfile.contains("/dev/tcp/localhost/9090"));
-        assert!(dockerfile.contains("GET /livez HTTP/1.0"));
+        assert!(dockerfile.contains(r#""health", "/livez"]"#));
         assert!(dockerfile.contains("ENTRYPOINT [\"event-loader\"]"));
         assert!(dockerfile.contains("CMD [\"--config\", \"/etc/event-loader/loader.yaml\"]"));
     }
@@ -154,7 +156,74 @@ mod tests {
             )),
             "{compose}"
         );
-        assert!(compose.contains("\\\"$$code\\\""), "{compose}");
+        assert!(compose.contains("$$code = [23]??"), "{compose}");
+    }
+
+    /// The check as Docker runs it: the JSON array in the image's `HEALTHCHECK`,
+    /// against a server that answers 404 unless the request line and the `Host`
+    /// header arrive as the contract has them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_healthcheck_asks_for_the_path_as_written() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let odd = r#"/a%20b?c=%s&d='$(id)'"\"#;
+        for path in ["/livez", odd] {
+            for (status, healthy) in [
+                (Some(200), true),
+                (Some(204), true),
+                (Some(302), true),
+                (Some(400), false),
+                (Some(503), false),
+                (None, false),
+            ] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let mut contract = test_contract();
+                contract.metrics_port = listener.local_addr().expect("address").port();
+                contract.health.liveness_path = path.to_string();
+                let dockerfile = generate_dockerfile(&contract, None).unwrap();
+                let compose = generate_compose_fragment(&contract).unwrap();
+                let line = |text: &str, before: &str| -> Vec<String> {
+                    let array = text
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix(before))
+                        .unwrap_or_else(|| panic!("no {before} in:\n{text}"));
+                    serde_json::from_str(array).expect("a JSON array")
+                };
+                let argv = line(&dockerfile, "CMD ");
+                let composed = line(&compose.replace("$$", "$"), "test: ");
+                assert_eq!(composed[1..], argv, "compose runs the image's check");
+
+                let want = [
+                    format!("GET {path} HTTP/1.0"),
+                    format!("Host: localhost:{}", contract.metrics_port),
+                ];
+                let server = status.map(|status| {
+                    std::thread::spawn(move || {
+                        let (mut stream, _) = listener.accept().expect("accept");
+                        let got: Vec<String> = BufReader::new(&stream)
+                            .lines()
+                            .map(|line| line.expect("line"))
+                            .take_while(|line| !line.is_empty())
+                            .collect();
+                        let status = if got == want { status } else { 404 };
+                        let _ = write!(stream, "HTTP/1.1 {status} x\r\n\r\n");
+                        got
+                    })
+                });
+                let ran = std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .output()
+                    .expect("bash");
+                let got = server.map(|server| server.join().expect("server"));
+                assert_eq!(
+                    ran.status.success(),
+                    healthy,
+                    "{path} answered {status:?} to {got:?}: {}",
+                    String::from_utf8_lossy(&ran.stderr)
+                );
+            }
+        }
     }
 
     /// The header lines every generated Dockerfile starts with, before the
@@ -916,11 +985,43 @@ mod tests {
     fn a_production_image_carries_no_fetch_or_network_tools() {
         let mut contract = test_contract();
         contract.native_deps = deps_with_repo("debian:trixie-slim");
-        let cases = [
-            ("production with a repo", contract.clone(), true),
-            ("production, no deps", test_contract(), false),
+        let listing = |in_repo: bool, packages: &[&str]| {
+            let mut contract = contract.clone();
+            let deps = &mut contract.native_deps;
+            let list = if in_repo {
+                &mut deps.apt_repos[0].packages
+            } else {
+                &mut deps.apt_packages
+            };
+            list.extend(packages.iter().map(|p| (*p).to_string()));
+            contract
+        };
+        let mut cases = vec![
+            ("no deps", test_contract(), None),
+            ("a repo", contract.clone(), Some("curl gnupg")),
         ];
-        for (name, contract, purges) in cases {
+        for in_repo in [false, true] {
+            cases.extend([
+                ("curl listed", listing(in_repo, &["curl"]), Some("gnupg")),
+                (
+                    "gnupg pinned",
+                    listing(in_repo, &["gnupg=2.4.8-4ubuntu3"]),
+                    Some("curl"),
+                ),
+                (
+                    "curl for an architecture",
+                    listing(in_repo, &["curl:arm64/noble"]),
+                    Some("gnupg"),
+                ),
+                ("both listed", listing(in_repo, &["curl", "gnupg"]), None),
+                (
+                    "a longer name",
+                    listing(in_repo, &["libcurl4t64"]),
+                    Some("curl gnupg"),
+                ),
+            ]);
+        }
+        for (name, contract, marked) in cases {
             let text = generate_dockerfile(&contract, None).unwrap();
             for tool in ["netcat-openbsd", "iputils-ping"] {
                 assert!(!text.contains(tool), "{name} installs {tool}:\n{text}");
@@ -929,11 +1030,13 @@ mod tests {
                 !text.contains("CMD curl"),
                 "{name} healthcheck uses curl:\n{text}"
             );
-            assert_eq!(
-                text.contains("apt-get purge -y --auto-remove curl gnupg"),
-                purges,
-                "{name}:\n{text}"
-            );
+            let removal = text
+                .lines()
+                .find(|line| line.contains("apt-mark") || line.contains("autoremove"));
+            let want = marked.map(|tools| {
+                format!("    && apt-mark auto {tools} && apt-get autoremove -y --purge \\")
+            });
+            assert_eq!(removal, want.as_deref(), "{name}:\n{text}");
         }
 
         let dev = contract.with_dev_profile();
@@ -944,7 +1047,7 @@ mod tests {
                 "a development image keeps {tool}:\n{text}"
             );
         }
-        assert!(!text.contains("apt-get purge"), "{text}");
+        assert!(!text.contains("apt-mark"), "{text}");
     }
 
     /// hadolint reads a pragma only from the line directly above the
