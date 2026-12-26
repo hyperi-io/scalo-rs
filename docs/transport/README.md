@@ -267,6 +267,7 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 - [backends-http.md](backends-http.md) -- the HTTP backend, receive limits, acknowledgement
 - [syslog.md](syslog.md) -- syslog sent over TCP, TLS, UDP and RELP, the message format and config
 - [syslog-failures.md](syslog-failures.md) -- how each syslog connection failure answers, RELP, the connect resolver
+- [listener-buffers.md](listener-buffers.md) -- the receive buffer of the TCP receivers, and binding your own
 - [syslog-receiving.md](syslog-receiving.md) -- the syslog listeners, who they let in, UDP loss
 - [grpc.md](grpc.md) -- gRPC `send_batch` blocks joined into one call
 - [http.md](http.md) -- HTTP sending: credentials, framing, failover, proxy, status answers

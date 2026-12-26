@@ -123,6 +123,12 @@ pub struct GrpcConfig {
     /// limit. Default 10,000.
     pub max_connections: usize,
 
+    /// Receive buffer (`SO_RCVBUF`) of each connection the receive server
+    /// accepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB
+    /// with a pressure governor or memory guard attached, else the kernel's.
+    /// A set size caps one connection at about that much per round trip.
+    pub tcp_recv_buffer_bytes: Option<u32>,
+
     /// How often the server PINGs an idle connection, in milliseconds. `0`
     /// turns the PING off. Default 60 s.
     pub http2_keepalive_interval_ms: u64,
@@ -261,6 +267,7 @@ impl Default for GrpcConfig {
             max_concurrent_streams: 64,
             max_requests_per_connection: 64,
             max_connections: 10_000,
+            tcp_recv_buffer_bytes: None,
             http2_keepalive_interval_ms: 60_000,
             http2_keepalive_timeout_ms: 20_000,
             request_timeout_ms: 0,

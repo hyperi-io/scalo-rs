@@ -87,6 +87,7 @@ pub mod factory;
 pub mod filter;
 pub mod finalizer;
 pub mod hold;
+mod listener;
 #[cfg(any(
     feature = "transport-grpc",
     all(feature = "transport-http", feature = "http-server")
@@ -171,6 +172,7 @@ pub use error::{TransportError, TransportResult};
 pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
+pub use listener::{GUARDED_RECV_BUFFER_BYTES, bind_tcp};
 pub use resolver::ConnectResolver;
 pub use routed::RoutedSender;
 pub use traits::{
