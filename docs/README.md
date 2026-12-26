@@ -1,6 +1,6 @@
 # scalo docs
 
-Shared Rust library for data-plane services. A service built on `run_app` gets the config cascade, structured logs, Prometheus metrics, health probes, OTel traces, graceful shutdown and the K8s pre-stop delay from one call, and the `deployment` feature generates its deployment artefacts. Add a `Transport`, a `TieredSink`, a `BatchEngine` and the same deal extends: counters, span propagation, DLQ routing, backpressure, scaling signals.
+Shared Rust library for data-plane services. A service built on `run_app` gets the config cascade, structured logs, Prometheus and OpenTelemetry metrics, OTLP traces, health probes, graceful shutdown and the K8s pre-stop delay from one call, and the `deployment` feature generates its deployment artefacts. Add a `Transport`, a `TieredSink`, a `BatchEngine` and the same deal extends: counters, span propagation, DLQ routing, backpressure, scaling signals.
 
 Read [architecture.md](architecture.md) for the
 10,000-foot view of how the modules fit together, [integration.md](integration.md)
@@ -17,7 +17,7 @@ Wire one thing at startup and the rest comes along.
 
 - `config::setup(opts)` brings 7-layer cascade, env-var nesting, `.env`, sensitive masking, section registry. Hot reload comes with `config-reload`, the `/config` endpoint with `HttpServer`. No need to wire figment, write a settings loader, build a reload watcher.
 - `logger::setup_default()` brings structured tracing, JSON or text picked from the OTEL endpoint, CI and the terminal, colour only on a terminal, RFC 3339 timestamps, sensitive-field masking, flooding helpers. No need to install a tracing subscriber, format JSON, pick a logger crate.
-- `MetricsManager::new("app")` brings a Prometheus exporter, `/metrics` endpoint once `start_server` runs, process metrics, bounded label values, `/metrics/manifest` catalogue. No need to stand up an exporter, wire a process collector, hand-roll a manifest.
+- `MetricsManager::new("app")` brings a Prometheus exporter and OTLP push side by side, the `/metrics` endpoint once `start_server` runs, process metrics, bounded label values, `/metrics/manifest` catalogue. No need to stand up an exporter, wire a process collector, hand-roll a manifest.
 - `run_app(app)` brings all of the above + memory guard + scaling pressure + shutdown token + K8s pre-stop delay + runtime context, and the worker pool and batch engine when `worker-pool` or `worker-batch` is on. It builds the `ServiceRuntime` and hands it to `run_service`. No need to glue them together manually.
 - Any `Transport` impl brings 3-tier filter engine, DLQ routing, per-direction/action metrics, W3C traceparent propagation with `transport-trace`. No need to add filters, wire DLQ, instrument send/recv.
 - `TieredSink::new(...)` brings transport + disk-spillover spool + circuit breaker + background drain + backpressure signal (`SpoolFull` for the caller to route, usually to the DLQ). No need to compose those primitives by hand.

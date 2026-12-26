@@ -1,7 +1,8 @@
 # Metrics
 
-`MetricsManager::new("loader")` installs a global `metrics` recorder and builds a
-Prometheus exporter, and its `start_server` serves `/metrics`. Any module then calls
+`MetricsManager::new("loader")` installs one global `metrics` recorder that feeds Prometheus
+and OpenTelemetry together. `start_server` serves `/metrics` to scrape, and the same series are
+pushed over OTLP to a collector on localhost, or the one `OTEL_EXPORTER_OTLP_ENDPOINT` names. A `ServiceApp` reads the `metrics` config section as well. Any module then calls
 `metrics::counter!` / `gauge!` / `histogram!` -- the macros are no-ops with no
 recorder, so library code compiles without the metrics feature. A process keeps the
 first recorder installed, so a second manager's metrics go under the first one's namespace.
