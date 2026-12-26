@@ -1838,6 +1838,16 @@ mod tests {
                 line(serde_json::json!({ "message": "m", "body": list(&pad) })),
             ),
             (
+                "a map as the message",
+                line(serde_json::json!({ "message": body(&pad) })),
+            ),
+            (
+                "a map as the message, its name past the cut",
+                line(serde_json::json!({
+                    "message": format!(r#"{{"value": "hunter2xyz", "pad": "{pad}", "name": "DB_PASSWORD"}}"#)
+                })),
+            ),
+            (
                 "a name left out",
                 format!(
                     r#"{{"fields":{{"message":"m","value":"hunter2xyz",{many}"name":"postgres-admin-password"}}}}"#

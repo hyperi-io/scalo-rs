@@ -303,9 +303,7 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
         if over == 0 {
             break;
         }
-        // The scrub masks no such pair in a message, whole or cut.
-        let is_message = value.object == Object::Fields && value.key(line) == "message";
-        if !is_message && holds_json(&line[value.text()], true) {
+        if holds_json(&line[value.text()], true) {
             over = over.saturating_sub(value.at.len() - ELIDED_JSON.len());
             value.fate = Fate::Elided;
             continue;
