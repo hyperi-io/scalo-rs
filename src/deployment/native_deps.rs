@@ -432,16 +432,6 @@ impl NativeDepsContract {
     pub fn is_empty(&self) -> bool {
         self.apt_repos.is_empty() && self.apt_packages.is_empty()
     }
-
-    /// Whether the contract installs `name`, whatever version, architecture or
-    /// release the entry asks for.
-    pub(crate) fn lists_package(&self, name: &str) -> bool {
-        self.apt_repos
-            .iter()
-            .flat_map(|repo| &repo.packages)
-            .chain(&self.apt_packages)
-            .any(|entry| entry.split(['=', ':', '/']).next() == Some(name))
-    }
 }
 
 /// Extract scalo feature names from Cargo.toml content.

@@ -420,6 +420,16 @@ fn shell_quote(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\\''"))
 }
 
+/// Whether the contract installs `name`, whatever version, architecture or
+/// release the entry asks for.
+fn lists_package(deps: &crate::deployment::native_deps::NativeDepsContract, name: &str) -> bool {
+    deps.apt_repos
+        .iter()
+        .flat_map(|repo| &repo.packages)
+        .chain(&deps.apt_packages)
+        .any(|entry| entry.split(['=', ':', '/']).next() == Some(name))
+}
+
 /// Build the apt-get RUN block from native deps contract and image profile.
 ///
 /// When custom APT repos are needed (e.g., Confluent for librdkafka), emits
@@ -574,7 +584,7 @@ fn build_apt_block(
     let unlisted: Vec<&str> = fetch_tools
         .iter()
         .copied()
-        .filter(|tool| !deps.lists_package(tool))
+        .filter(|tool| !lists_package(deps, tool))
         .collect();
     if !is_dev && !unlisted.is_empty() {
         out.push_str(&format!(
