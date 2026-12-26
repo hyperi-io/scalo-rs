@@ -69,7 +69,7 @@ pub(crate) struct Receiver {
     saved_at: Instant,
     shared: Arc<Shared>,
     store: &'static str,
-    _lock: FileGuard,
+    lock: FileGuard,
 }
 
 impl Receiver {
@@ -122,7 +122,7 @@ impl Receiver {
             saved_at: Instant::now(),
             shared,
             store: options.store,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -204,7 +204,7 @@ impl Receiver {
                     break;
                 }
                 Err(e) => {
-                    self.follower.seek(self.state.position)?;
+                    self.follower.reopen_at(self.state.position);
                     if taken.entries == 0 {
                         return Err(e);
                     }
@@ -477,9 +477,10 @@ impl Receiver {
     }
 
     /// Whether the directory holds a segment past the one being read. A
-    /// directory that lost them all is a disk that went away.
+    /// directory that lost them all, or the lock file, is a disk that went
+    /// away, and the sender may have started a segment in its mount point.
     fn has_later(&self) -> io::Result<bool> {
-        Ok(segments(&self.base)?.last() > Some(&self.state.segment))
+        Ok(self.lock.in_place()? && segments(&self.base)?.last() > Some(&self.state.segment))
     }
 
     /// The error for damage at the read position.

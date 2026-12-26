@@ -848,9 +848,18 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
         tokio::fs::create_dir(&path).await.unwrap();
         let read = spool.pop_front().await;
         std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: an empty one");
+        spool.push(&record(15)).await.unwrap();
+        assert!(path.join("5.q").exists(), "{what}: a segment starts there");
+        for _ in 0..2 {
+            let read = spool.pop_front().await;
+            std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: a new segment");
+        }
+        tokio::fs::rename(path.join("5.q"), away.join("5.q"))
+            .await
+            .unwrap();
         tokio::fs::remove_dir_all(&path).await.unwrap();
         tokio::fs::rename(&away, &path).await.unwrap();
-        assert_reads(&mut spool, 9..15, what).await;
+        assert_reads(&mut spool, 9..16, what).await;
         assert_drained(&mut spool, what).await;
     }
 }
@@ -964,6 +973,29 @@ async fn an_unreadable_segment_opens_uncounted_and_a_refused_one_does_not_open()
     assert_reads(&mut spool, 0..3, "before it").await;
     std::assert_matches!(spool.pop_front().await, Err(SpoolError::Io(_)));
     assert_eq!(copies(&path), Vec::<PathBuf>::new());
+}
+
+/// A segment that couldn't be read is read once its path is good again, with
+/// no restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_segment_reads_again_once_its_path_does() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("again");
+    let mut spool = filled(&path, 9).await;
+    let segment = path.join("1.q");
+    let good = std::fs::read(&segment).unwrap();
+    make_unreadable(&segment);
+    assert_reads(&mut spool, 0..3, "before it").await;
+    for _ in 0..3 {
+        std::assert_matches!(spool.pop_front().await, Err(SpoolError::Io(_)));
+    }
+    std::assert_matches!(spool.set_front_aside().await, Err(SpoolError::Io(_)));
+
+    std::fs::remove_dir_all(&segment).unwrap();
+    std::fs::write(&segment, good).unwrap();
+    assert_reads(&mut spool, 3..9, "again").await;
+    assert_drained(&mut spool, "again").await;
 }
 
 /// A queue that will not open is an error, and nothing in it moves, its read

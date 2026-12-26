@@ -19,12 +19,14 @@ use parking_lot::Mutex;
 #[cfg(feature = "spool")]
 use super::state::Unsaved;
 use super::state::{Persistence, QueueState};
+use crate::io::same_file;
 
 /// An exclusive lock on a file in the queue directory. The operating system
 /// holds it while the handle is open and drops it when the process dies, so a
 /// killed process never leaves the queue locked. The file itself stays.
 pub(crate) struct FileGuard {
-    _file: File,
+    file: File,
+    path: PathBuf,
 }
 
 impl FileGuard {
@@ -49,7 +51,20 @@ impl FileGuard {
         // For a person reading the directory. The lock, not this text, decides.
         file.set_len(0)?;
         writeln!(file, "pid={}", std::process::id())?;
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self {
+            file,
+            path: path.to_path_buf(),
+        }))
+    }
+
+    /// Whether the locked file is still the one at its path. It isn't once the
+    /// volume holding the directory is unmounted.
+    pub(crate) fn in_place(&self) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok(same_file(&there, &self.file.metadata()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -326,11 +341,7 @@ impl Follower {
     /// Points the reader at another segment, keeping its buffer.
     pub(crate) fn retarget(&mut self, path: PathBuf, position: u64) {
         self.path = path;
-        self.file = None;
-        self.sealed_len = None;
-        self.start = 0;
-        self.filled = 0;
-        self.offset = position;
+        self.reopen_at(position);
         #[cfg(test)]
         {
             self.unreadable = (0..0, 0);
@@ -351,6 +362,17 @@ impl Follower {
             file.seek(SeekFrom::Start(position))?;
         }
         Ok(())
+    }
+
+    /// Drops the open file and what is buffered, and reads next from
+    /// `position`, because a handle opened before a volume went away can fail
+    /// for ever while the path reads again.
+    pub(crate) fn reopen_at(&mut self, position: u64) {
+        self.file = None;
+        self.sealed_len = None;
+        self.start = 0;
+        self.filled = 0;
+        self.offset = position;
     }
 
     /// The offset reads may reach under `limit`: the published end for the
