@@ -49,6 +49,33 @@ fn cut(segment: &Path, len: usize) {
     file.set_len(len as u64).unwrap();
 }
 
+/// Writes `bytes` over what `segment` holds at `at`.
+fn overwrite(segment: &Path, at: usize, bytes: &[u8]) {
+    let mut held = bytes_of(segment);
+    held[at..at + bytes.len()].copy_from_slice(bytes);
+    std::fs::write(segment, &held).unwrap();
+}
+
+fn bytes_of(file: &Path) -> Vec<u8> {
+    std::fs::read(file).unwrap()
+}
+
+fn remove(file: &Path) {
+    std::fs::remove_file(file).unwrap();
+}
+
+/// Puts a directory where the read position is saved, which no rename can
+/// replace, or takes it away.
+fn block_position(path: &Path, block: bool) {
+    let position = path.join(yaque::RECV_METADATA);
+    if block {
+        let _ = std::fs::remove_file(&position);
+        std::fs::create_dir(&position).unwrap();
+    } else {
+        std::fs::remove_dir(&position).unwrap();
+    }
+}
+
 /// The queue's segment files.
 fn segments(path: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(path)
@@ -162,7 +189,7 @@ async fn held_record(count: usize, bad: usize, reopen: bool, unknown_codec: bool
     if !unknown_codec {
         flip(&segment, bad * ENTRY + ENTRY - 1, 0xFF);
     }
-    let stored = std::fs::read(&segment).unwrap();
+    let stored = bytes_of(&segment);
     let entry = &stored[bad * ENTRY..][..ENTRY];
 
     #[cfg(feature = "metrics")]
@@ -182,7 +209,7 @@ async fn held_record(count: usize, bad: usize, reopen: bool, unknown_codec: bool
     if cut_at_open {
         let kept = copies(&path);
         assert_eq!(kept.len(), 1, "{what}");
-        assert_eq!(std::fs::read(&kept[0]).unwrap(), entry, "{what}");
+        assert_eq!(bytes_of(&kept[0]), entry, "{what}");
     } else {
         assert_held(&mut spool, what).await;
         assert!(copies(&path).is_empty(), "{what}: a read keeps nothing");
@@ -190,7 +217,8 @@ async fn held_record(count: usize, bad: usize, reopen: bool, unknown_codec: bool
         assert_eq!(copies(&path), std::slice::from_ref(&aside.path), "{what}");
         let name = aside.path.file_name().unwrap().to_string_lossy();
         assert_eq!(name, format!("0-{}.entry", bad * ENTRY), "{what}");
-        assert_eq!(std::fs::read(&aside.path).unwrap(), entry[4..], "{what}");
+        assert_eq!(bytes_of(&aside.path), entry[4..], "{what}");
+        assert_eq!(aside.offset, (bad * ENTRY) as u64, "{what}");
         assert_eq!(aside.stored_bytes, ENTRY as u64 - 4, "{what}");
         assert!(!aside.whole_segment, "{what}");
         assert_eq!(spool.len(), count - bad - 1, "{what}");
@@ -211,6 +239,7 @@ async fn held_record(count: usize, bad: usize, reopen: bool, unknown_codec: bool
     drop(spool);
     let mut spool = Spool::open(holding(&path)).await.unwrap();
     assert_drained(&mut spool, what).await;
+    assert_eq!(copies(&path).len(), 1, "{what}: kept once");
 }
 
 /// What hides the second record of a segment of three.
@@ -218,8 +247,14 @@ async fn held_record(count: usize, bad: usize, reopen: bool, unknown_codec: bool
 enum Hidden {
     /// Its length fails the parity check.
     Length,
+    /// Its length passes the check and runs past the segment.
+    LongLength,
     /// The segment ends this many bytes into it.
     Torn(usize),
+    /// An end marker lies over its length.
+    Marker,
+    /// Zeros lie over it, which read as entries of no bytes.
+    Zeros,
     /// Its length can't be read.
     LengthUnread,
     /// Its body can't be read.
@@ -241,6 +276,17 @@ async fn a_hidden_record_is_held_and_its_segment_kept() {
         (Hidden::Torn(10), true, false),
         (Hidden::Torn(2), false, false),
         (Hidden::Torn(2), true, false),
+        (Hidden::Torn(0), false, false),
+        (Hidden::Torn(0), true, false),
+        (Hidden::LongLength, false, false),
+        (Hidden::LongLength, true, false),
+        (Hidden::LongLength, false, true),
+        (Hidden::Marker, false, false),
+        (Hidden::Marker, true, false),
+        (Hidden::Marker, false, true),
+        (Hidden::Zeros, false, false),
+        (Hidden::Zeros, true, false),
+        (Hidden::Zeros, false, true),
         (Hidden::LengthUnread, false, false),
         (Hidden::LengthUnread, false, true),
         (Hidden::BodyUnread, false, false),
@@ -261,7 +307,13 @@ async fn hidden_record(hide: Hidden, reopen: bool, bad: usize, links: bool) {
     let segment = path.join(format!("{bad}.q"));
     match hide {
         Hidden::Length => flip(&segment, ENTRY, 0x04),
+        Hidden::LongLength => {
+            let header = yaque::Header::for_len(1 << 20).unwrap();
+            overwrite(&segment, ENTRY, &header.encode());
+        }
         Hidden::Torn(bytes) => cut(&segment, ENTRY + bytes),
+        Hidden::Marker => overwrite(&segment, ENTRY, &[0xFF; 4]),
+        Hidden::Zeros => overwrite(&segment, ENTRY, &[0; ENTRY]),
         Hidden::LengthUnread | Hidden::BodyUnread => {}
     }
     if reopen {
@@ -276,7 +328,7 @@ async fn hidden_record(hide: Hidden, reopen: bool, bad: usize, links: bool) {
     match hide {
         Hidden::LengthUnread => receiver.break_reads(at..at + 4),
         Hidden::BodyUnread => receiver.break_reads(2 * at - 1..2 * at),
-        Hidden::Length | Hidden::Torn(_) => {}
+        _ => {}
     }
     assert_reads(&mut spool, [bad * 3], what).await;
     assert_held(&mut spool, what).await;
@@ -287,80 +339,131 @@ async fn hidden_record(hide: Hidden, reopen: bool, bad: usize, links: bool) {
     assert_eq!(copies(&path), std::slice::from_ref(&aside.path), "{what}");
     assert_eq!(aside.path.file_name(), segment.file_name(), "{what}");
     let whole = !links || hide != Hidden::BodyUnread;
+    assert_eq!(aside.offset, at, "{what}");
     assert_eq!(aside.whole_segment, whole, "{what}");
+    let kept = bytes_of(&aside.path);
+    spool.push(&record(9)).await.unwrap();
+    assert_eq!(
+        bytes_of(&aside.path),
+        kept,
+        "{what}: a push leaves it as it was"
+    );
     if whole {
-        let kept = std::fs::metadata(&aside.path).unwrap().len();
-        assert_eq!(aside.stored_bytes, kept - at, "{what}");
+        assert_eq!(aside.stored_bytes, kept.len() as u64 - at, "{what}");
         assert!(!segment.exists(), "{what}: the queue has left it");
     } else {
         assert_eq!(aside.stored_bytes, at - 4, "{what}");
         assert_reads(&mut spool, [bad * 3 + 2], what).await;
     }
-    assert_eq!(spool.len(), 6 - bad * 3, "{what}");
+    assert_eq!(spool.len(), 7 - bad * 3, "{what}");
     // A segment cut short under an open queue was counted at its full length.
     if reopen || !matches!(hide, Hidden::Torn(_)) {
-        let on_disk: u64 = segments(&path)
+        let on_disk: usize = segments(&path)
             .iter()
-            .map(|file| std::fs::metadata(file).unwrap().len())
+            .map(|file| bytes_of(file).len())
             .sum();
         let counted = live(&mut spool.queue).unwrap().sender.disk_bytes();
-        assert_eq!(counted, on_disk, "{what}: the copy is not the queue's");
+        assert_eq!(
+            counted, on_disk as u64,
+            "{what}: the copy is not the queue's"
+        );
     }
 
     drop(spool);
     let mut spool = Spool::open(holding(&path)).await.unwrap();
-    assert_reads(&mut spool, bad * 3 + 3..9, what).await;
+    assert_reads(&mut spool, bad * 3 + 3..10, what).await;
     assert_drained(&mut spool, what).await;
+    assert_eq!(copies(&path).len(), 1, "{what}: kept once");
+}
+
+/// What fails while a record is set aside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The disk fills under the copy.
+    Copy,
+    /// The read position isn't written.
+    Position,
+    /// It's written, but its directory won't sync.
+    PositionSync,
+    /// Nor will it sync once the old position is written back.
+    PositionLost,
 }
 
 /// A copy that can't be made, or a read position that can't be saved, leaves
-/// the record at the front and no copy. The next try moves it.
+/// the record at the front, there and after a restart. The copy goes, unless
+/// the position on disk may have moved past the record. The next try moves it.
 #[tokio::test]
 async fn a_failed_set_aside_moves_nothing() {
+    let failures = [
+        (Failure::Copy, true),
+        (Failure::Position, true),
+        (Failure::Position, false),
+        (Failure::PositionSync, true),
+        (Failure::PositionSync, false),
+        (Failure::PositionLost, true),
+        (Failure::PositionLost, false),
+    ];
     for hide in [None, Some(Hidden::Length), Some(Hidden::BodyUnread)] {
-        for (full, links) in [(true, true), (false, true), (false, false)] {
-            let what = format!("{hide:?}, full {full}, links {links}");
-            let dir = tempdir().unwrap();
-            let path = dir.path().join("failing");
-            let mut spool = filled(&path, 9).await;
-            let last = ENTRY as u64 - 1;
-            match hide {
-                None => flip(&path.join("0.q"), ENTRY - 1, 0xFF),
-                Some(Hidden::Length) => flip(&path.join("0.q"), 0, 0x04),
-                Some(_) => {
-                    let receiver = &mut live(&mut spool.queue).unwrap().receiver;
-                    receiver.break_reads(last..last + 1);
-                }
-            }
-            assert_held(&mut spool, &what).await;
-            let position = path.join(yaque::RECV_METADATA);
-            if !full {
-                // A rename onto a directory fails.
-                let _ = std::fs::remove_file(&position);
-                std::fs::create_dir(&position).unwrap();
-            }
-            fault::set(match (full, links) {
-                (true, _) => Fault::Full,
-                (_, true) => Fault::None,
-                (_, false) => Fault::NoLinks,
-            });
-            let failed = spool.set_front_aside().await;
-            fault::set(Fault::None);
-            std::assert_matches!(failed, Err(SpoolError::Io(_)), "{what}");
-            assert!(copies(&path).is_empty(), "{what}: no copy is left");
-            assert_eq!(spool.len(), 9, "{what}");
-            assert_held(&mut spool, &what).await;
-
-            if !full {
-                std::fs::remove_dir(&position).unwrap();
-            }
-            let aside = spool.set_front_aside().await.unwrap().unwrap();
-            assert_eq!(copies(&path), [aside.path], "{what}");
-            let next = if aside.whole_segment { 3 } else { 1 };
-            assert_reads(&mut spool, next..9, &what).await;
-            assert_drained(&mut spool, &what).await;
+        for (failure, links) in failures {
+            failed_set_aside(hide, failure, links).await;
         }
     }
+}
+
+async fn failed_set_aside(hide: Option<Hidden>, failure: Failure, links: bool) {
+    let what = &format!("{hide:?}, {failure:?}, links {links}");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("failing");
+    let mut spool = filled(&path, 9).await;
+    let last = ENTRY as u64 - 1;
+    let break_body = |spool: &mut Spool| {
+        let receiver = &mut live(&mut spool.queue).unwrap().receiver;
+        receiver.break_reads(last..last + 1);
+    };
+    match hide {
+        None => flip(&path.join("0.q"), ENTRY - 1, 0xFF),
+        Some(Hidden::Length) => flip(&path.join("0.q"), 0, 0x04),
+        Some(_) => break_body(&mut spool),
+    }
+    assert_held(&mut spool, what).await;
+    if failure == Failure::Position {
+        block_position(&path, true);
+    }
+    yaque::fault::fail_saves(match failure {
+        Failure::Copy | Failure::Position => 0,
+        Failure::PositionSync => 1,
+        Failure::PositionLost => 2,
+    });
+    fault::set(match (failure, links) {
+        (Failure::Copy, _) => Fault::Full,
+        (_, true) => Fault::None,
+        (_, false) => Fault::NoLinks,
+    });
+    let failed = spool.set_front_aside().await;
+    fault::set(Fault::None);
+    std::assert_matches!(failed, Err(SpoolError::Io(_)), "{what}");
+    if failure == Failure::Position {
+        block_position(&path, false);
+    }
+    // A directory in its place can't be read as a position either.
+    let unsure = matches!(failure, Failure::Position | Failure::PositionLost);
+    let renamed = !links && hide.is_some();
+    let left = usize::from(unsure && !renamed);
+    assert_eq!(copies(&path).len(), left, "{what}");
+    assert_eq!(spool.len(), 9, "{what}");
+    assert_held(&mut spool, what).await;
+
+    drop(spool);
+    let mut spool = Spool::open(holding(&path)).await.unwrap();
+    if hide == Some(Hidden::BodyUnread) {
+        break_body(&mut spool);
+    }
+    assert_held(&mut spool, what).await;
+    let aside = spool.set_front_aside().await.unwrap().unwrap();
+    assert_eq!(copies(&path).len(), left + 1, "{what}");
+    let next = if aside.whole_segment { 3 } else { 1 };
+    assert_reads(&mut spool, next..9, what).await;
+    assert_drained(&mut spool, what).await;
 }
 
 /// A process killed after the copy and before the position is saved finds the
@@ -390,6 +493,18 @@ async fn a_kill_between_the_copy_and_the_move_loses_nothing() {
     let mut spool = Spool::open(holding(&path)).await.unwrap();
     assert_reads(&mut spool, 6..9, "renamed").await;
     assert_drained(&mut spool, "renamed").await;
+
+    // The same in segment 0, before any position was saved.
+    let path = dir.path().join("unsaved");
+    drop(filled(&path, 9).await);
+    Kept::rename(&path, &path.join("0.q")).unwrap();
+    let position = path.join(yaque::RECV_METADATA);
+    if position.exists() {
+        remove(&position);
+    }
+    let mut spool = Spool::open(holding(&path)).await.unwrap();
+    assert_reads(&mut spool, 3..9, "unsaved").await;
+    assert_drained(&mut spool, "unsaved").await;
 }
 
 /// A queue that will not open is an error, and nothing in it moves.
@@ -399,13 +514,13 @@ async fn hold_moves_nothing_when_the_queue_will_not_open() {
     let path = dir.path().join("closed");
     drop(filled(&path, 1).await);
     let stray = path.join("foo.q");
-    std::fs::write(&stray, b"x").unwrap();
+    tokio::fs::write(&stray, b"x").await.unwrap();
     std::assert_matches!(
         Spool::open(holding(&path)).await,
         Err(SpoolError::Open { message, .. }) if message.contains("foo.q")
     );
     assert_eq!(copies(&path), Vec::<PathBuf>::new());
-    std::fs::remove_file(stray).unwrap();
+    remove(&stray);
     let mut spool = Spool::open(holding(&path)).await.unwrap();
     assert_reads(&mut spool, [0], "opened").await;
 }
@@ -432,17 +547,13 @@ async fn random_damage_under_hold_loses_no_sound_record() {
         let count = segments(&path).len();
         let bad = below(count);
         let segment = path.join(format!("{bad}.q"));
-        let len = usize::try_from(std::fs::metadata(&segment).unwrap().len()).unwrap();
-        let at = below(len);
+        let at = below(bytes_of(&segment).len());
         if bad + 1 < count && below(4) == 0 {
             cut(&segment, at);
         } else {
             flip(&segment, at, u8::try_from(1 + below(255)).unwrap());
         }
-        let on_disk: Vec<Vec<u8>> = segments(&path)
-            .iter()
-            .map(|file| std::fs::read(file).unwrap())
-            .collect();
+        let on_disk: Vec<Vec<u8>> = segments(&path).iter().map(|file| bytes_of(file)).collect();
         if below(2) == 0 {
             drop(spool);
             spool = Spool::open(config).await.unwrap();
@@ -468,10 +579,7 @@ async fn random_damage_under_hold_loses_no_sound_record() {
                 "round {round}: {record:?} was never pushed, or came out of order"
             );
         }
-        let kept: Vec<Vec<u8>> = copies(&path)
-            .iter()
-            .map(|file| std::fs::read(file).unwrap())
-            .collect();
+        let kept: Vec<Vec<u8>> = copies(&path).iter().map(|file| bytes_of(file)).collect();
         for record in &records {
             assert!(
                 read.contains(record)

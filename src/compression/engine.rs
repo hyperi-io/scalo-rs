@@ -80,7 +80,7 @@ impl Compressor {
         dst.clear();
         match &mut self.state {
             State::None => {
-                dst.try_reserve(src.len()).map_err(io::Error::other)?;
+                dst.try_reserve(src.len())?;
                 dst.extend_from_slice(src);
                 Ok(())
             }
@@ -115,7 +115,7 @@ impl Compressor {
                 if src.len() > limit {
                     return Err(over_limit(limit));
                 }
-                dst.try_reserve(src.len()).map_err(io::Error::other)?;
+                dst.try_reserve(src.len())?;
                 dst.extend_from_slice(src);
                 Ok(())
             }

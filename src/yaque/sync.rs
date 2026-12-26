@@ -16,6 +16,8 @@ use std::task::Context;
 use futures_util::task::AtomicWaker;
 use parking_lot::Mutex;
 
+#[cfg(feature = "spool")]
+use super::state::Unsaved;
 use super::state::{Persistence, QueueState};
 
 /// An exclusive lock on a file in the queue directory. The operating system
@@ -195,12 +197,20 @@ impl Shared {
     ///
     /// # Errors
     ///
-    /// The save's error. The committed position is then as it was.
+    /// The save's error. The committed position is then as it was, and is
+    /// written back where the file took the new one.
     #[cfg(feature = "spool")]
-    pub(crate) fn save_position_durable(&self, state: QueueState) -> io::Result<()> {
+    pub(crate) fn save_position_durable(&self, state: QueueState) -> Result<(), Unsaved> {
         let mut position = self.position.lock();
+        let committed = position.committed;
         if let Some(persistence) = &position.persistence {
-            persistence.save_durable(state)?;
+            if let Err(error) = persistence.save_durable(state) {
+                let unmoved =
+                    !persistence.may_hold(state) || persistence.save_durable(committed).is_ok();
+                // So that the next timed save writes it again.
+                position.saved = None;
+                return Err(Unsaved { error, unmoved });
+            }
             position.saved = Some(state);
         }
         position.committed = state;

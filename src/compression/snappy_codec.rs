@@ -31,7 +31,7 @@ impl Block {
         if bound == 0 && !src.is_empty() {
             return Err(io::Error::other("input too large for a snappy block"));
         }
-        dst.try_reserve(bound).map_err(io::Error::other)?;
+        dst.try_reserve(bound)?;
         dst.resize(bound, 0);
         let written = self.encoder.compress(src, dst).map_err(io::Error::other)?;
         dst.truncate(written);
@@ -56,7 +56,7 @@ impl Block {
                 src.len()
             )));
         }
-        dst.try_reserve(size).map_err(io::Error::other)?;
+        dst.try_reserve(size)?;
         dst.resize(size, 0);
         let written = self.decoder.decompress(src, dst).map_err(invalid)?;
         dst.truncate(written);

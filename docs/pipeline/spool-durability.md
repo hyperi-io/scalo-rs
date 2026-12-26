@@ -47,7 +47,7 @@ A record's 4-byte header carries parity bits. One that fails them is damaged, an
 
 A damaged header in the newest segment is met at open, where the sender looks for its end. The records before it stay. The segment from that header on is copied into a new `corrupt-*` subdirectory, synced, then cut off, counted as `trigger="damaged_header"` with one warn. The records after it are kept there for inspection, not replayed.
 
-A record that fails its CRC is dropped, counted in `spool_damaged_entries_total{store}` with one warn, and the read goes on. Under `on_corruption: fail` that pop also returns `SpoolError::Corrupted` once. At open, a newest segment's last record that fails is a torn write, cut off and counted in `spool_torn_entries_cut_total`.
+Under `quarantine` and `fail` a record that fails its CRC is dropped, counted in `spool_damaged_entries_total{store}` with one warn, and the read goes on. Under `on_corruption: fail` that pop also returns `SpoolError::Corrupted` once. At open, a newest segment's last record that fails is a torn write, cut off and counted in `spool_torn_entries_cut_total`.
 
 Permission, full-disk, read-only and quota errors are returned under every policy, because moving the queue aside would orphan records that are still readable. Quarantined subdirectories are kept for forensics and are not counted against `max_size_bytes`. Remove them by hand once inspected.
 
@@ -71,7 +71,7 @@ A push copies nothing: the record goes to the disk from the caller's bytes, or f
 
 - 0.8 opens a 0.7 queue as it is. A 0.7 entry has no count bit, so it reads as one record, its decode capped at the 64 MiB a queue entry holds, so nothing a 0.7 build wrote is lost to the upgrade. The open restamps the queue in the 0.8.0 format, synced, before the queue takes an entry in the new format, so a 0.7 build refuses it as a later format rather than misread it.
 - An older format opens once it holds no unread record. The open counts them from the saved position by walking the headers every format shares, then deletes the segments and `recv-metadata`, writes the 0.8 stamp and logs it at info.
-- An older format still holding records is refused with `Open` under either policy, naming how many and their bytes, and nothing moves. Drain it with the release that wrote it, or remove the directory, losing them. So is one whose header count stops at a damaged header, one in a later format, and one whose `send.lock` or `recv.lock` still names a 0.6 owner. That last refusal comes before the open takes its locks, so it changes no file.
+- An older format still holding records is refused with `Open` under every policy, naming how many and their bytes, and nothing moves. Drain it with the release that wrote it, or remove the directory, losing them. So is one whose header count stops at a damaged header, one in a later format, and one whose `send.lock` or `recv.lock` still names a 0.6 owner. That last refusal comes before the open takes its locks, so it changes no file.
 
 ---
 

@@ -236,6 +236,8 @@ pub(crate) enum Unreadable {
     /// It names a codec this build lacks, or does not decompress or decode
     /// under its own. Kept.
     Codec(String),
+    /// The host had no memory to decode it into. Kept.
+    Memory(String),
 }
 
 /// When an entry was written, in milliseconds since the Unix epoch, read from
@@ -351,6 +353,9 @@ impl Decoders {
                 return Err(Unreadable::Damaged(CorruptionError(format!(
                     "the entry decodes past its {cap}-byte cap"
                 ))));
+            }
+            Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                return Err(Unreadable::Memory(e.to_string()));
             }
             Err(e) => {
                 return Err(Unreadable::Codec(format!(
@@ -474,7 +479,7 @@ pub(crate) fn open_queue(
         });
     }
     // A queue in another format is not damage: its records wait for the release that wrote them.
-    if is_environmental(open_err.kind())
+    if is_environmental(&open_err)
         || open_err.kind() == io::ErrorKind::Unsupported
         || policy != CorruptionPolicy::Quarantine
     {
@@ -532,12 +537,18 @@ fn segment_numbers(path: &Path) -> io::Result<Vec<u64>> {
 /// come again, and none is lost.
 fn repair_recv_position(path: &Path) -> io::Result<()> {
     let state = path.join(yaque::RECV_METADATA);
+    let segments = segment_numbers(path)?;
     let saved = match std::fs::read(&state) {
         Ok(saved) => saved,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // Nothing saved reads from segment 0, which may have been set aside.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if segments.first().is_none_or(|&first| first == 0) {
+                return Ok(());
+            }
+            Vec::new()
+        }
         Err(e) => return Err(e),
     };
-    let segments = segment_numbers(path)?;
     if recv_position_is_usable(path, &saved, &segments) {
         return Ok(());
     }
@@ -683,15 +694,42 @@ pub(crate) fn sync_segments(
 }
 
 /// Errors that describe the host, not the queue: quarantining would not help.
-pub(crate) fn is_environmental(kind: io::ErrorKind) -> bool {
+pub(crate) fn is_environmental(error: &io::Error) -> bool {
+    // Too many open files, in the process or on the host, has no `ErrorKind`.
+    let too_many_open: &[i32] = if cfg!(windows) { &[4] } else { &[23, 24] };
+    if error
+        .raw_os_error()
+        .is_some_and(|code| too_many_open.contains(&code))
+    {
+        return true;
+    }
     matches!(
-        kind,
+        error.kind(),
         io::ErrorKind::PermissionDenied
             | io::ErrorKind::StorageFull
             | io::ErrorKind::ReadOnlyFilesystem
             | io::ErrorKind::QuotaExceeded
             | io::ErrorKind::OutOfMemory
     )
+}
+
+/// Whether a read failed on what the disk holds: bytes that make no sense, too
+/// few of them, or a sector or checksum the disk or filesystem gave up on.
+#[cfg(feature = "spool")]
+pub(crate) fn is_damage(error: &io::Error) -> bool {
+    // EIO, EBADMSG on Linux and macOS, EUCLEAN. ERROR_CRC,
+    // ERROR_SECTOR_NOT_FOUND, ERROR_IO_DEVICE.
+    let codes: &[i32] = if cfg!(windows) {
+        &[23, 27, 1117]
+    } else {
+        &[5, 74, 94, 117]
+    };
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
 }
 
 /// Whether a write failed for want of space: a full disk, a quota, or a file
@@ -1141,22 +1179,37 @@ fn keep_tail(segment: &Path, from: u64, trigger: QuarantineTrigger) -> io::Resul
         )));
     };
     let dest = create_quarantine_dir(base)?;
-    let mut source = std::fs::File::open(segment)?;
-    source.seek(SeekFrom::Start(from))?;
     let kept = dest.join(name);
-    let mut copy = std::fs::File::create(&kept)?;
-    let bytes = io::copy(&mut source, &mut copy)?;
-    copy.sync_all()?;
-    sync_directory(&dest)?;
-    sync_directory(base)?;
+    let copy = || {
+        let mut source = std::fs::File::open(segment)?;
+        source.seek(SeekFrom::Start(from))?;
+        let mut copy = std::fs::File::create(&kept)?;
+        let bytes = io::copy(&mut source, &mut copy)?;
+        copy.sync_all()?;
+        sync_directory(&dest)?;
+        sync_directory(base)?;
+        Ok(bytes)
+    };
+    let bytes = match copy() {
+        Ok(bytes) => bytes,
+        // Each open that failed here would leave another partial copy.
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dest);
+            return Err(e);
+        }
+    };
     quarantined(trigger);
+    let what = if matches!(trigger, QuarantineTrigger::DamagedHeader) {
+        "a header in the newest spool segment is damaged; moved the segment from it aside"
+    } else {
+        "the last entry of the newest spool segment fails its CRC; moved it aside"
+    };
     tracing::warn!(
         segment = %segment.display(),
         offset = from,
         bytes,
-        trigger = trigger.label(),
         quarantined = %kept.display(),
-        "the end of the newest spool segment is damaged; moved it aside"
+        "{what}"
     );
     Ok(())
 }
@@ -1447,7 +1500,7 @@ mod tests {
             segment_bytes: 1 << 20,
             damaged_tail: Some(keep_damaged_tail),
             failed_tail: None,
-            hold_torn: false,
+            strict: None,
             ..options()
         };
         {
@@ -1491,7 +1544,7 @@ mod tests {
             whole: None,
             damaged_tail: None,
             failed_tail: None,
-            hold_torn: false,
+            strict: None,
             shape: None,
             store: "test",
         }
@@ -1659,10 +1712,18 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_error_is_not_quarantined() {
-        assert!(is_environmental(io::ErrorKind::PermissionDenied));
-        assert!(is_environmental(io::ErrorKind::StorageFull));
-        assert!(!is_environmental(io::ErrorKind::UnexpectedEof));
-        assert!(!is_environmental(io::ErrorKind::InvalidData));
+    fn an_error_of_the_host_is_not_quarantined() {
+        let no_memory = Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
+        let too_many_open = if cfg!(windows) { 4 } else { 24 };
+        for (error, host) in [
+            (io::ErrorKind::PermissionDenied.into(), true),
+            (io::ErrorKind::StorageFull.into(), true),
+            (io::Error::from(no_memory), true),
+            (io::Error::from_raw_os_error(too_many_open), true),
+            (io::ErrorKind::UnexpectedEof.into(), false),
+            (io::ErrorKind::InvalidData.into(), false),
+        ] {
+            assert_eq!(is_environmental(&error), host, "{error}");
+        }
     }
 }

@@ -13,7 +13,9 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::spool::SpoolError;
 use crate::spool_codec::{QuarantineTrigger, create_quarantine_dir, quarantined, sync_directory};
+use crate::yaque::Unsaved;
 
 /// What [`Spool::set_front_aside`](super::Spool::set_front_aside) moved past.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +25,9 @@ pub struct SetAside {
     /// path. A `.entry` file is one item as stored. A `.q` file is a whole
     /// segment, kept because the item could not be read out of it.
     pub path: PathBuf,
+    /// Where in the segment the item starts. A `.q` file also has the items
+    /// before it, which the queue delivered.
+    pub offset: u64,
     /// The stored bytes that left the queue: the item's, or the segment's from
     /// the item on when `whole_segment` is set.
     pub stored_bytes: u64,
@@ -51,18 +56,27 @@ impl Kept {
         })
     }
 
-    /// Hard-links `segment`, so the queue can go on reading it.
+    /// Hard-links `segment`, so the queue can go on reading it. `None` on a
+    /// filesystem with no hard links.
     ///
     /// # Errors
     ///
-    /// As [`write`](Self::write), and the link's on a filesystem with none.
-    pub(super) fn link(base: &Path, segment: &Path) -> io::Result<Self> {
-        Self::make(base, name_of(segment), None, |path| {
+    /// As [`write`](Self::write), and the link's.
+    pub(super) fn link(base: &Path, segment: &Path) -> io::Result<Option<Self>> {
+        let mut no_links = false;
+        let kept = Self::make(base, name_of(segment), None, |path| {
             #[cfg(test)]
-            fault::check(fault::Fault::NoLinks)?;
-            std::fs::hard_link(segment, path)?;
+            let linked = fault::check(fault::Fault::NoLinks)
+                .and_then(|()| std::fs::hard_link(segment, path));
+            #[cfg(not(test))]
+            let linked = std::fs::hard_link(segment, path);
+            linked.inspect_err(|e| no_links = has_no_links(e))?;
             sync_file(path)
-        })
+        });
+        match kept {
+            Err(_) if no_links => Ok(None),
+            kept => kept.map(Some),
+        }
     }
 
     /// Renames `segment`, which the queue must have finished with.
@@ -123,21 +137,47 @@ impl Kept {
         }
     }
 
+    /// The error of a read position that wasn't saved. The copy goes only when
+    /// a restart is sure to find the item at the front. A renamed segment goes
+    /// back either way, because the queue still reads it.
+    pub(super) fn unsaved(self, unsaved: Unsaved) -> SpoolError {
+        if unsaved.unmoved || self.renamed_from.is_some() {
+            self.undo();
+        }
+        SpoolError::Io(unsaved.error)
+    }
+
     /// Counts and logs the item as set aside.
-    pub(super) fn set_aside(self, stored_bytes: u64, whole_segment: bool) -> SetAside {
+    pub(super) fn set_aside(self, offset: u64, stored_bytes: u64, whole_segment: bool) -> SetAside {
         quarantined(QuarantineTrigger::SetAside);
         tracing::warn!(
             quarantined = %self.path.display(),
+            offset,
             stored_bytes,
             whole_segment,
             "set the spool's front entry aside"
         );
         SetAside {
             path: self.path,
+            offset,
             stored_bytes,
             whole_segment,
         }
     }
+}
+
+/// Whether a link failed because the filesystem has none, or no more for this
+/// file. Linux reports the first as a permission error.
+fn has_no_links(error: &io::Error) -> bool {
+    // Windows: ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+    let unsupported = cfg!(windows) && matches!(error.raw_os_error(), Some(1 | 50));
+    unsupported
+        || matches!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::Unsupported
+                | io::ErrorKind::TooManyLinks
+        )
 }
 
 /// Syncs a segment that may hold records pushed since the last timed sync.

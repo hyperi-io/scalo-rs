@@ -6,16 +6,19 @@
 
 ## Setting a record aside
 
-`peek`, `pop`, `pop_front`, `pop_front_into` and `recv` return the error until the caller moves past the record:
+`peek`, `pop`, `pop_front`, `pop_front_into` and `recv` return the error until the caller moves past the record. This loop delivers each record before it takes it, so a failed delivery loses none:
 
 ```rust
-match spool.pop_front().await {
-    Ok(Some(record)) => deliver(record).await?,
+match spool.peek().await {
+    Ok(Some(record)) => {
+        deliver(record).await?;
+        spool.pop().await?;
+    }
     Ok(None) => break,
     Err(error) => {
         tracing::error!(%error, "the front record can't be read");
         if let Some(aside) = spool.set_front_aside().await? {
-            report(&aside.path, aside.stored_bytes, aside.whole_segment);
+            report(&aside);
         }
     }
 }
@@ -27,20 +30,31 @@ match spool.pop_front().await {
 | --- | --- | --- |
 | Fails its CRC or won't decode | Its stored bytes, `<segment>-<offset>.entry` | The next record |
 | Its body can't be read | Its segment, `<n>.q` | The next record |
-| Its length is damaged or can't be read | Its segment, `<n>.q` | The next segment |
-| A closed segment ends inside it | Its segment, `<n>.q` | The next segment |
+| Its length is damaged, unreadable or too short | Its segment, `<n>.q` | The next segment |
+| Its segment ends too soon, or lacks its end marker | Its segment, `<n>.q` | The next segment |
 
 - In the last two rows `whole_segment` is true: the records behind it in that segment are in the file and aren't delivered.
+- `offset` is where the record starts in its segment. A `.q` file also has the records before it, which the queue already delivered.
 - A segment is kept by a hard link. On a filesystem with none it's renamed, and an unreadable body then takes the rest of its segment too.
 - It returns `None` and moves nothing when the queue is empty or the front record can be read, so a read error that has cleared costs nothing.
-- An error, a full disk included, leaves the record at the front and no copy. So does a permission or out-of-memory error reading it.
+- `clear()` drops every record, damaged ones too, and keeps no copy.
+
+---
+
+## When it fails
+
+- An error, a full disk included, leaves the record at the front. So does a host with no memory or file handles to read it with. Call it again once the cause is fixed.
+- The copy is removed, unless the read position can't be put back. The next call then keeps a second copy.
 - A kill between the copy and the save leaves the record at the front and an extra copy.
+- On a filesystem with no hard links, a kill after the rename reads on from the next segment. The `corrupt-*` file is then the only copy, with no `set_aside` count for it.
 
 ---
 
 ## At open
 
-A last record that fails its CRC is copied into a `corrupt-*` subdirectory before it's cut off, counted as `trigger="failed_tail"`. It can be a write a power loss cut short. `len()` can't count records behind a damaged length, so read until a pop returns `None`.
+A last record that fails its CRC is copied into a `corrupt-*` subdirectory before it's cut off, counted as `trigger="failed_tail"`. It can be a write a power loss cut short. A damaged length in the newest segment is met here too: the segment from it on is copied, then cut off, as `trigger="damaged_header"`. A last write a kill or a power loss stopped part way is cut off with no copy.
+
+`len()` can't count records behind a damaged length, so read until a pop returns `None`.
 
 A queue that won't open is an error, and nothing in it moves.
 

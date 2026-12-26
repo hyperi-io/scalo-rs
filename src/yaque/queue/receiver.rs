@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use super::{Options, SHAPE_BYTES, Shape, scan, segment_filename, segments};
 use crate::yaque::header::{EOF, Header};
-use crate::yaque::state::{Persistence, QueueState};
+#[cfg(feature = "spool")]
+use crate::yaque::state::Unsaved;
+use crate::yaque::state::{Persistence, QueueState, RECV_METADATA, write_position_durable};
 use crate::yaque::sync::{FileGuard, Follower, Limit, Shared};
 use crate::yaque::{MemoryGuard, count};
 
@@ -61,7 +63,7 @@ pub(crate) struct Receiver {
     reserved: u64,
     spare: Spare,
     shape: Option<fn(&[u8]) -> Shape>,
-    hold_torn: bool,
+    strict: Option<u64>,
     records_since_save: u64,
     saved_at: Instant,
     shared: Arc<Shared>,
@@ -79,6 +81,19 @@ impl Receiver {
     ) -> io::Result<Self> {
         let (persistence, saved) = Persistence::open(base)?;
         let state = start_at(saved.unwrap_or_default(), &shared);
+        let saved = match saved {
+            // A kill would otherwise find the old position past newer entries.
+            Some(old) if old != state => {
+                match write_position_durable(&base.join(RECV_METADATA), state) {
+                    Ok(()) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot save the spool's read position at open");
+                        None
+                    }
+                }
+            }
+            saved => saved,
+        };
         shared.set_persistence(persistence, state, saved);
         Ok(Self {
             base: base.to_path_buf(),
@@ -99,7 +114,7 @@ impl Receiver {
                 cap: options.recycle_bytes,
             },
             shape: options.shape,
-            hold_torn: options.hold_torn,
+            strict: options.strict,
             records_since_save: 0,
             saved_at: Instant::now(),
             shared,
@@ -110,11 +125,11 @@ impl Receiver {
 
     /// The entries, records and payload bytes queued after the committed
     /// position, read from the segments' headers and each entry's leading
-    /// bytes.
+    /// bytes. A segment that can't be read is left out.
     ///
     /// # Errors
     ///
-    /// A directory or segment read's error.
+    /// The directory read's error.
     pub(crate) fn queued(&self) -> io::Result<Queued> {
         let mut queued = Queued::default();
         for number in segments(&self.base)? {
@@ -131,6 +146,7 @@ impl Receiver {
                 from,
                 None,
                 self.shape,
+                self.strict.unwrap_or(0),
             ) {
                 Ok(found) => {
                     queued.entries += found.entries;
@@ -138,7 +154,11 @@ impl Receiver {
                     queued.bytes += found.bytes;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Err(e) => tracing::warn!(
+                    segment = number,
+                    error = %e,
+                    "cannot count a spool segment's entries"
+                ),
             }
         }
         Ok(queued)
@@ -264,7 +284,8 @@ impl Receiver {
                 break;
             }
             let end = self.follower.end(limit)?;
-            if end.saturating_sub(self.state.position) < 4 || self.follower.peek4(end)? != EOF {
+            let left = end.saturating_sub(self.state.position);
+            if left < 4 || self.follower.peek4(end)? != EOF || (left > 4 && self.strict.is_some()) {
                 break;
             }
             self.end_of_segment(false);
@@ -333,21 +354,27 @@ impl Receiver {
                 if !sealed {
                     return Ok(Next::Empty);
                 }
-                self.check_torn(left > 0)?;
+                self.damaged("ends without its marker")?;
                 self.end_of_segment(left > 0);
                 continue;
             }
             let word = self.follower.peek4(end)?;
             if word == EOF {
+                if left > 4 {
+                    self.damaged("has an end marker before its end")?;
+                }
                 self.end_of_segment(false);
                 continue;
             }
             let len = u64::from(Header::decode(word)?.len());
+            if self.strict.is_some_and(|shortest| len < shortest) {
+                self.damaged("has an entry too short to be one")?;
+            }
             if left - 4 < len {
+                self.damaged("ends inside the entry")?;
                 if !sealed {
                     return Ok(Next::Empty);
                 }
-                self.check_torn(true)?;
                 self.end_of_segment(true);
                 continue;
             }
@@ -391,24 +418,22 @@ impl Receiver {
         }
     }
 
-    /// An error for a closed segment that ends inside an entry, when the queue
-    /// holds those.
-    fn check_torn(&self, torn: bool) -> io::Result<()> {
-        if torn && self.hold_torn {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "segment {} ends inside the entry at {}",
-                    self.state.segment, self.state.position
-                ),
-            ));
+    /// An error for damage at the read position when the queue is strict.
+    fn damaged(&self, what: &str) -> io::Result<()> {
+        if self.strict.is_none() {
+            return Ok(());
         }
-        Ok(())
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "spool segment {} {what} at byte {}",
+                self.state.segment, self.state.position
+            ),
+        ))
     }
 
     /// Where the entry after the next one starts, by the next one's header.
-    /// `None` when the header can't be read, is damaged or runs past the
-    /// segment's end.
+    /// `None` when the header can't be read or is damaged.
     #[cfg(feature = "spool")]
     pub(crate) fn after_front(&mut self) -> Option<QueueState> {
         let limit = self.shared.limit(self.state.segment);
@@ -416,7 +441,8 @@ impl Receiver {
         let left = end.saturating_sub(self.state.position);
         let word = (left >= 4).then(|| self.follower.peek4(end).ok())??;
         let len = u64::from(Header::decode(word).ok()?.len());
-        (left - 4 >= len).then_some(QueueState {
+        let sound = left - 4 >= len && len >= self.strict.unwrap_or(0);
+        sound.then_some(QueueState {
             position: self.state.position + 4 + len,
             ..self.state
         })
@@ -430,7 +456,7 @@ impl Receiver {
     ///
     /// The save's error.
     #[cfg(feature = "spool")]
-    pub(crate) fn skip_to(&mut self, target: QueueState) -> io::Result<()> {
+    pub(crate) fn skip_to(&mut self, target: QueueState) -> Result<(), Unsaved> {
         self.shared.save_position_durable(target)?;
         let from = self.committed.segment;
         self.go_to(target);
@@ -612,7 +638,7 @@ mod tests {
                 whole: None,
                 damaged_tail: None,
                 failed_tail: None,
-                hold_torn: false,
+                strict: None,
                 shape,
                 store: "test",
             };

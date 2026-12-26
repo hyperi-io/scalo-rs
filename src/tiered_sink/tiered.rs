@@ -1391,7 +1391,7 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
         whole: Some(spool_codec::whole),
         damaged_tail: Some(spool_codec::keep_damaged_tail),
         failed_tail: None,
-        hold_torn: false,
+        strict: None,
         shape: Some(spool_codec::shape),
         store: STORE,
     };
@@ -3336,7 +3336,7 @@ mod tests {
             whole: None,
             damaged_tail: None,
             failed_tail: None,
-            hold_torn: false,
+            strict: None,
             shape: None,
             store: STORE,
         }

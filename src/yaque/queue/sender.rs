@@ -23,6 +23,9 @@ pub(crate) struct Sender {
     state: QueueState,
     /// A failed write's bytes are still in the segment past `state`.
     torn: bool,
+    /// The end marker is written and the next segment isn't open yet, so
+    /// nothing more goes in this one.
+    ended: bool,
     shared: Arc<Shared>,
     _lock: FileGuard,
 }
@@ -48,7 +51,7 @@ impl Sender {
         shared.add_disk(disk);
         let newest = numbers.last().copied().unwrap_or(0);
         let path = segment_filename(base, newest);
-        let found = match scan(&path, 0, options.whole, None) {
+        let found = match scan(&path, 0, options.whole, None, options.shortest()) {
             Ok(found) => Some(found),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -101,6 +104,7 @@ impl Sender {
             file,
             state,
             torn: false,
+            ended: false,
             shared,
             _lock: lock,
         })
@@ -127,7 +131,7 @@ impl Sender {
         if self.torn {
             self.cut_back()?;
         }
-        if self.state.position >= self.segment_bytes || self.wants_new_segment() {
+        if self.ended || self.state.position >= self.segment_bytes || self.wants_new_segment() {
             self.roll()?;
         }
         self.append(&mut [
@@ -150,7 +154,10 @@ impl Sender {
     /// Whether the next send starts a segment, creating a file.
     #[cfg(feature = "tiered-sink")]
     pub(crate) fn rolls_next(&self) -> bool {
-        self.torn || self.state.position >= self.segment_bytes || self.wants_new_segment()
+        self.torn
+            || self.ended
+            || self.state.position >= self.segment_bytes
+            || self.wants_new_segment()
     }
 
     /// The end of the last whole entry written.
@@ -212,18 +219,22 @@ impl Sender {
 
     /// Ends this segment with its marker and starts the next.
     ///
-    /// A start that fails leaves the sender in this segment, past the marker,
-    /// so the retry writes a second marker no receiver reaches.
+    /// A start that fails is tried again before the next write, because no
+    /// receiver reads past the marker.
     fn roll(&mut self) -> io::Result<()> {
-        self.append(&mut [IoSlice::new(&EOF)])?;
-        self.state.position += 4;
-        self.shared.add_disk(4);
-        self.shared.publish(self.state.segment, self.state.position);
+        if !self.ended {
+            self.append(&mut [IoSlice::new(&EOF)])?;
+            self.ended = true;
+            self.state.position += 4;
+            self.shared.add_disk(4);
+            self.shared.publish(self.state.segment, self.state.position);
+        }
         let next = self.state.next_segment();
         let file = Arc::new(open_segment(&self.base, next.segment)?);
         self.shared.set_open(next.segment, Arc::clone(&file));
         self.file = file;
         self.state = next;
+        self.ended = false;
         self.shared.rolled();
         self.shared.publish(next.segment, 0);
         Ok(())

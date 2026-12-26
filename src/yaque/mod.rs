@@ -22,10 +22,16 @@ mod state;
 mod sync;
 mod version;
 
+#[cfg(all(test, feature = "spool"))]
+pub(crate) use header::Header;
 pub(crate) use queue::Taken;
 pub(crate) use queue::{Held, Options, Receiver, SHAPE_BYTES, Sender, Shape, channel, segments};
 #[cfg(feature = "spool")]
 pub(crate) use queue::{Queued, segment_filename};
+#[cfg(feature = "spool")]
+pub(crate) use state::Unsaved;
+#[cfg(all(test, feature = "spool"))]
+pub(crate) use state::fault;
 pub(crate) use state::{QueueState, RECV_METADATA, write_position_durable};
 pub(crate) use sync::Shared;
 
