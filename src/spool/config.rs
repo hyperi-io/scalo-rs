@@ -40,18 +40,22 @@ pub struct SpoolConfig {
 
     /// Write a CRC32C over each record's codec tag, write time and body, and
     /// check it on read. A record that fails it is dropped and counted in
-    /// `spool_damaged_entries_total`, never returned. Default true. Off, the
-    /// field is still written, as zeros, and only the length is checked.
+    /// `spool_damaged_entries_total`, never returned, except that
+    /// [`CorruptionPolicy::Hold`] keeps it at the front until it's set aside.
+    /// Default true. Off, the field is still written, as zeros, and
+    /// only the length is checked.
     #[serde(default = "default_true")]
     pub crc: bool,
 
     /// What to do when a queue won't open, and whether a record that fails its
     /// CRC is also returned as [`SpoolError::Corrupted`](crate::spool::SpoolError::Corrupted).
     /// Default [`CorruptionPolicy::Quarantine`]: move the queue's files into a
-    /// timestamped `corrupt-*` subdirectory of `path` and start fresh, so a
-    /// poisoned cache can never stop the service. A cache another live process
-    /// holds, or one written in another spool format, is refused, never
-    /// quarantined.
+    /// timestamped `corrupt-*` subdirectory of `path` and start fresh. A cache
+    /// another live process holds, one written in another spool format, or one
+    /// whose queued records can't be counted is refused, never quarantined.
+    /// [`CorruptionPolicy::Hold`] keeps a record that can't be
+    /// read at the front until
+    /// [`Spool::set_front_aside`](crate::spool::Spool::set_front_aside).
     #[serde(default)]
     pub on_corruption: CorruptionPolicy,
 
@@ -212,6 +216,17 @@ impl SpoolConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_corruption_reads_its_three_words() {
+        use serde::de::value::{Error, StrDeserializer};
+
+        let read = |word| CorruptionPolicy::deserialize(StrDeserializer::<Error>::new(word)).ok();
+        assert_eq!(read("quarantine"), Some(CorruptionPolicy::Quarantine));
+        assert_eq!(read("fail"), Some(CorruptionPolicy::Fail));
+        assert_eq!(read("hold"), Some(CorruptionPolicy::Hold));
+        assert_eq!(read("keep"), None);
+    }
 
     #[test]
     fn test_default_config() {

@@ -31,7 +31,7 @@ impl Block {
         let len = u32::try_from(src.len())
             .map_err(|_| io::Error::other("an lz4 block holds at most 4 GiB"))?;
         let bound = LEN + block::get_maximum_output_size(src.len());
-        dst.try_reserve(bound).map_err(io::Error::other)?;
+        dst.try_reserve(bound)?;
         dst.extend_from_slice(&len.to_le_bytes());
         dst.resize(bound, 0);
         let written = block::compress_into_with_table(src, &mut dst[LEN..], &mut self.table)
@@ -59,7 +59,7 @@ pub(super) fn decompress_into(src: &[u8], dst: &mut Vec<u8>, limit: usize) -> io
             body.len()
         )));
     }
-    dst.try_reserve(size).map_err(io::Error::other)?;
+    dst.try_reserve(size)?;
     dst.resize(size, 0);
     let written = block::decompress_into(body, dst).map_err(invalid)?;
     if written != size {

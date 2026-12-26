@@ -56,8 +56,8 @@ pub struct GrpcConfig {
 
     /// Let `listen` serve plaintext in production. Default `false`: the build
     /// refuses a production listener with no `listen_tls`, so data never
-    /// arrives in the clear by accident. A loopback `listen` (127.0.0.0/8,
-    /// `::1` or `localhost`) needs no opt-in. Set `true` only for an audited
+    /// arrives in the clear by accident. A loopback `listen` (127.0.0.0/8 or
+    /// `::1`) needs no opt-in. Set `true` only for an audited
     /// case, such as mesh-encrypted in-cluster traffic.
     pub allow_insecure_transport: bool,
 
@@ -392,8 +392,9 @@ impl GrpcConfig {
 
 impl crate::transport::traits::FromCascade for GrpcConfig {}
 
-/// Whether `listen` binds a loopback address: an IP in 127.0.0.0/8, `::1`, or
-/// the host `localhost`. Traffic to it never leaves the host.
+/// Whether `listen` names loopback, so its traffic never leaves the host: an IP
+/// in 127.0.0.0/8, `::1` or `localhost`. The bind rejects `localhost`, which isn't
+/// an IP.
 fn is_loopback(listen: &str) -> bool {
     listen
         .rsplit_once(':')
@@ -433,7 +434,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "grpc:\n  listen: 0.0.0.0:6000\n  listen_tls:\n    cert_file: /etc/tls/push.pem\n    \
+            "grpc:\n  listen: 0.0.0.0:6000\n  tcp_recv_buffer_bytes: 13\n  listen_tls:\n    cert_file: /etc/tls/push.pem\n    \
              key_file: /etc/tls/push.key\n  endpoint: https://loader:6000\n  tls:\n    \
              profile: cnsa2\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
              server_name: loader\n",
@@ -450,6 +451,7 @@ mod tests {
             .unwrap();
         });
         let config = GrpcConfig::from_cascade().unwrap();
+        assert_eq!(config.tcp_recv_buffer_bytes, Some(13));
         assert_eq!(
             config.listen_tls,
             Some(ServerTlsConfig::from_files(

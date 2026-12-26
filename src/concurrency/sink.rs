@@ -41,10 +41,9 @@
 //!
 //! # Shutdown
 //!
-//! When the [`tokio_util::sync::CancellationToken`] is cancelled, the
-//! actor drains everything currently in the queue, writes a final
-//! batch, calls `drain.close()`, and exits. Use the returned
-//! [`BackgroundSinkHandle::join`] to await graceful drain.
+//! When the [`tokio_util::sync::CancellationToken`] is cancelled, the actor
+//! writes out what the queue holds, calls `drain.close()` and exits. Await
+//! the returned [`BackgroundSinkHandle::join`] to wait for that.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -963,9 +962,7 @@ mod tests {
     // ---------------------------------------------------------------
     // NON-BLOCKING-UNDER-LOAD TESTS
     //
-    // These directly address the "async + non-blocking issues are
-    // opaque" concern. They prove the hot path stays sub-microsecond
-    // even when the actor is throttled by a slow drain.
+    // A push stays cheap while a slow drain holds the actor up.
     // ---------------------------------------------------------------
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -997,9 +994,8 @@ mod tests {
             sink.try_push(i).expect("queue has space");
         }
         let elapsed = start.elapsed();
-        // Generous: average <50us per push (way above the ~100ns target,
-        // but the test must be robust against CI noise + multi-thread
-        // contention). The bench gives the real performance number.
+        // 50us a push is loose enough for a busy runner. The bench measures the
+        // real cost.
         let avg_us = elapsed.as_micros() as f64 / 10_000.0;
         assert!(
             avg_us < 50.0,
@@ -1109,7 +1105,7 @@ mod tests {
         );
 
         // A drain that leaked back would cost a whole batch drain per push. Half of one
-        // separates that from scheduler noise on a loaded runner, which reached 11ms.
+        // separates that from scheduler noise on a loaded runner.
         let mut max = Duration::ZERO;
         for i in 0..200_u32 {
             let t0 = Instant::now();

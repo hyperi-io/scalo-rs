@@ -2,8 +2,7 @@
 #
 # The operational-test Dockerfiles (scripts/operational/*) use `COPY . .` to
 # build the harness examples from source. Without this file the context
-# includes the ~32G `target/` dir and the whole of it is sent to the daemon
-# before the build starts. Keep the context to source only.
+# includes `target/`, and all of it is sent to the daemon before the build starts. Keep the context to source only.
 
 # Build artefacts (the big one)
 target/
@@ -22,7 +21,7 @@ docs/
 **/.env.*
 
 # Local dev / agent artefacts. benches/ stays in the context: Cargo.toml
-# declares seven [[bench]] targets, and cargo refuses to parse the manifest
+# declares [[bench]] targets, and cargo refuses to parse the manifest
 # when their files are missing, so excluding them breaks every image build.
 .claude/
 .codex/

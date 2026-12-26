@@ -93,7 +93,7 @@ The HARD memory source reads the container's cgroup v2 files, never host `used/t
 
 ## The latch, the gate and the byte budget
 
-The latch (`UnifiedPressure`) arms at `pause_above` and releases at `resume_below`. Memory the process keeps after a free (allocator arenas, retained pages) can hold the level above `resume_below` with no intake, which would pause the source for good. So after `max_hold_secs` (default 30) the latch admits one window and re-arms if the level is still at `pause_above`.
+The latch (`UnifiedPressure`) arms at `pause_above` and releases at `resume_below`. Memory the process keeps after a free (allocator arenas, retained pages) can hold the level above `resume_below` with no intake, which would pause the source for good. So after `max_hold_secs` (default 30) the latch admits one window and re-arms if the level is still at `pause_above`, unless [a source that doesn't expire](#a-source-that-doesnt-expire) keeps the hold.
 
 For a push source the window is one admission. For each `InboundGate` on the latch it's one resume, open until a receive returns records or 2 s pass, because a resumed Kafka consumer has to fetch before it returns anything. The byte budget never takes the window.
 
@@ -104,6 +104,18 @@ For a push source the window is one admission. For each `InboundGate` on the lat
 The budget ignores how busy a stage is, for the reason in [kafka-path.md](kafka-path.md#the-byte-budget-and-the-time-bound).
 
 `BatchEngine::run_governed` is the run path a self-regulating app calls. With a byte budget wired it streams sub-blocks sized to the budget and folds each block back into it. With the governor off it calls `run_workbatch` unchanged. The governed path needs `CommitMode::Auto`, because sub-blocks carry no source tokens, and it rejects `CommitMode::SinkManaged` with `EngineError::SinkManagedUnsupported`. The sub-block mechanics are in [backpressure.md](backpressure.md).
+
+### A source that doesn't expire
+
+`max_hold_secs` is for memory the process may never give back. A source that counts waiting work, such as uploads queued for a store, falls with no new intake, so letting more in each time a hold expires only adds to it. Its `PressureSource::hold_expires` returns `false`, or `AckHeldSource::without_expiry()` builds it that way:
+
+```rust
+pressure.attach_source(Arc::new(
+    AckHeldSource::new(uploads_waiting, 2_048).without_expiry(),
+));
+```
+
+The hold then lasts while that source reads above `resume_below`. A soft source's reading is multiplied by its weight first. Once it's at or below, `max_hold_secs` applies again to what is left, such as memory. Leave the default for a count that needs more records to fall. A batch that flushes only when full would hold intake paused for good.
 
 ## Observe
 
@@ -142,7 +154,7 @@ self_regulation:
 - `enabled` is the one key most apps touch, and `false` builds nothing.
 - `profile` sizes the byte-budget envelope: start, ceiling, step and record cap. `throughput` starts big with a high ceiling, and `low_latency` starts small so blocks stay small. It's separate from `kafka.sizing.profile`, though the names match.
 - `pause_above` and `resume_below` are the hysteresis band, and the gap stops the latch flapping. An inverted or non-finite band falls back to `0.80` and `0.65` with a warning.
-- `max_hold_secs` bounds one hold. `0` holds until the level falls to `resume_below`. [`hop_depth`](transport/backends-grpc-holds.md#hold-ladder) takes a rung's hold instead.
+- `max_hold_secs` bounds one hold, unless [a source that doesn't expire](#a-source-that-doesnt-expire) keeps it. `0` holds until the level falls to `resume_below`. [`hop_depth`](transport/backends-grpc-holds.md#hold-ladder) takes a rung's hold instead.
 - `md_factor` is how hard to brake. `0.5` halves the budget a held block.
 - `target_rho` has no effect, because the budget shrinks only while the latch holds. A config that sets it still loads.
 

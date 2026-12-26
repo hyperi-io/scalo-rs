@@ -16,13 +16,17 @@ use std::task::Context;
 use futures_util::task::AtomicWaker;
 use parking_lot::Mutex;
 
+#[cfg(feature = "spool")]
+use super::state::Unsaved;
 use super::state::{Persistence, QueueState};
+use crate::io::same_file;
 
 /// An exclusive lock on a file in the queue directory. The operating system
 /// holds it while the handle is open and drops it when the process dies, so a
 /// killed process never leaves the queue locked. The file itself stays.
 pub(crate) struct FileGuard {
-    _file: File,
+    file: File,
+    path: PathBuf,
 }
 
 impl FileGuard {
@@ -47,7 +51,20 @@ impl FileGuard {
         // For a person reading the directory. The lock, not this text, decides.
         file.set_len(0)?;
         writeln!(file, "pid={}", std::process::id())?;
-        Ok(Some(Self { _file: file }))
+        Ok(Some(Self {
+            file,
+            path: path.to_path_buf(),
+        }))
+    }
+
+    /// Whether the locked file is still the one at its path. It isn't once the
+    /// volume holding the directory is unmounted.
+    pub(crate) fn in_place(&self) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok(same_file(&there, &self.file.metadata()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -190,6 +207,31 @@ impl Shared {
         Ok(())
     }
 
+    /// Saves `state` as the committed position, synced, so it survives a power
+    /// loss.
+    ///
+    /// # Errors
+    ///
+    /// The save's error. The committed position is then as it was, and is
+    /// written back where the file took the new one.
+    #[cfg(feature = "spool")]
+    pub(crate) fn save_position_durable(&self, state: QueueState) -> Result<(), Unsaved> {
+        let mut position = self.position.lock();
+        let committed = position.committed;
+        if let Some(persistence) = &position.persistence {
+            if let Err(error) = persistence.save_durable(state) {
+                let unmoved =
+                    !persistence.may_hold(state) || persistence.save_durable(committed).is_ok();
+                // So that the next timed save writes it again.
+                position.saved = None;
+                return Err(Unsaved { error, unmoved });
+            }
+            position.saved = Some(state);
+        }
+        position.committed = state;
+        Ok(())
+    }
+
     /// Publishes the end of the last whole entry in `segment`, and wakes the receiver.
     ///
     /// The end is stored before the segment, so a receiver that sees a new
@@ -260,6 +302,9 @@ pub(crate) struct Follower {
     filled: usize,
     /// The file offset of `buf[filled]`.
     offset: u64,
+    /// Offsets in this segment whose reads fail, and the OS error they give.
+    #[cfg(test)]
+    pub(crate) unreadable: (std::ops::Range<u64>, i32),
 }
 
 impl Follower {
@@ -274,17 +319,33 @@ impl Follower {
             start: 0,
             filled: 0,
             offset: position,
+            #[cfg(test)]
+            unreadable: (0..0, 0),
+        }
+    }
+
+    /// How many of the `wanted` bytes at the offset a disk with the
+    /// `unreadable` range returns before it fails.
+    #[cfg(test)]
+    fn readable(&self, wanted: usize) -> io::Result<usize> {
+        let (bad, code) = &self.unreadable;
+        if bad.is_empty() || self.offset >= bad.end {
+            return Ok(wanted);
+        }
+        match bad.start.saturating_sub(self.offset) {
+            0 => Err(io::Error::from_raw_os_error(*code)),
+            before => Ok(wanted.min(usize::try_from(before).unwrap_or(usize::MAX))),
         }
     }
 
     /// Points the reader at another segment, keeping its buffer.
     pub(crate) fn retarget(&mut self, path: PathBuf, position: u64) {
         self.path = path;
-        self.file = None;
-        self.sealed_len = None;
-        self.start = 0;
-        self.filled = 0;
-        self.offset = position;
+        self.reopen_at(position);
+        #[cfg(test)]
+        {
+            self.unreadable = (0..0, 0);
+        }
     }
 
     /// The offset of the next unread byte.
@@ -301,6 +362,17 @@ impl Follower {
             file.seek(SeekFrom::Start(position))?;
         }
         Ok(())
+    }
+
+    /// Drops the open file and what is buffered, and reads next from
+    /// `position`, because a handle opened before a volume went away can fail
+    /// for ever while the path reads again.
+    pub(crate) fn reopen_at(&mut self, position: u64) {
+        self.file = None;
+        self.sealed_len = None;
+        self.start = 0;
+        self.filled = 0;
+        self.offset = position;
     }
 
     /// The offset reads may reach under `limit`: the published end for the
@@ -350,6 +422,10 @@ impl Follower {
         self.start += buffered;
         let rest = &mut out[buffered..];
         if !rest.is_empty() {
+            #[cfg(test)]
+            if self.readable(rest.len())? < rest.len() {
+                return Err(io::Error::from_raw_os_error(5));
+            }
             self.file()?.read_exact(rest)?;
             self.offset += rest.len() as u64;
         }
@@ -376,6 +452,8 @@ impl Follower {
                 ),
             ));
         }
+        #[cfg(test)]
+        let wanted = self.readable(wanted)?;
         let filled = self.filled;
         self.file()?;
         let Some(file) = self.file.as_mut() else {

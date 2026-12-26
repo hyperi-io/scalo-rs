@@ -24,7 +24,7 @@ transport:
       max_hold_ms: 25000            # longest a held response waits, then 503
       max_held_bytes: 268435456     # bodies held for their answer at once
       max_connections: 10000        # open sockets, excess closed at accept, 0 none
-      tcp_recv_buffer_bytes: 131072 # SO_RCVBUF per connection, 0 the kernel's sizing
+      tcp_recv_buffer_bytes: 131072 # SO_RCVBUF per connection, unset 128 KiB under a governor
       header_read_timeout_ms: 30000 # time to send a request's headers, 0 none
       acknowledgements:             # absent: off, answered at enqueue
         enabled: true               # hold each answer until delivery, once armed
@@ -67,7 +67,7 @@ transport:
 - `close()`: answers new POSTs with 503, which senders retry, and keeps every queued record: `recv` returns them, then `TransportError::Closed`. A held answer is given as its records are released, or 503 at `max_hold_ms`. Open connections finish their in-flight requests on their own, the listener is free when `close()` returns, and a client that never finishes its request does not hold it open. Dropping the transport stops the server and answers every held POST 503.
 - Shutdown order: `close()`, then `recv` until `Closed`, then flush. The `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)). Flushing first loses the records still queued.
 - Counters: receipts count in `transport_received_*`, never in `transport_sent_total`.
-- `is_healthy()`: `!closed`. Does not probe the endpoint.
+- `is_healthy()`: false once closed, and after a proxy refuses its `CONNECT` until a send succeeds. It doesn't probe the endpoint.
 
 ---
 

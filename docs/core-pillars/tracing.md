@@ -1,6 +1,11 @@
 # Tracing
 
-`otel_tracing::build_tracer_layer(&cfg)?` builds an OpenTelemetry tracer with an
+With `otel-tracing` on, which `metrics` turns on, `logger::setup_default()` and `run_app` export spans over OTLP to a collector on localhost. `otel_tracing` in the config sets the endpoint. The export needs a tokio runtime at setup.
+
+- 5% of the traces the app starts are exported. `otel_tracing.sample_ratio` or `OTEL_TRACES_SAMPLER_ARG` changes that.
+- `run_app` sends the last spans at exit. An app on `setup_default()` alone calls `otel_tracing::shutdown()` before `main` returns.
+
+An app with a subscriber of its own builds the layer itself. `otel_tracing::build_tracer_layer(&cfg)?` builds an OpenTelemetry tracer with an
 OTLP batch exporter and returns a `tracing-subscriber` layer with its
 `SdkTracerProvider`. Add the layer to your
 subscriber and `tracing::span!` / `#[instrument]` calls become OTel spans that
@@ -37,7 +42,7 @@ gRPC record the header they receive as the span's `traceparent` field.
 
 ---
 
-## Setup
+## Setup without scalo's logger
 
 ```rust
 use scalo::otel_tracing::{OtelTracingConfig, build_tracer_layer};

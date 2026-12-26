@@ -19,14 +19,13 @@
       "versioningTemplate": "docker"
     },
     {
-      "description": "The two copies of DEFAULT_BASE_IMAGE that carry no renovate comment: the contract schema default and the runtime stage shown in docs/deployment/artefacts.md. A test compares the committed schema with the Rust types, so a pull request that moves registry.rs alone fails CI.",
+      "description": "The copy of DEFAULT_BASE_IMAGE that carries no renovate comment, the contract schema default. A test compares the committed schema with the Rust types, so a pull request that moves registry.rs alone fails CI.",
       "customType": "regex",
       "managerFilePatterns": [
-        "/^charts/scalo-service/schema/deployment-contract\\.v\\d+\\.schema\\.json$/",
-        "/^docs/deployment/artefacts\\.md$/"
+        "/^charts/scalo-service/schema/deployment-contract\\.v\\d+\\.schema\\.json$/"
       ],
       "matchStrings": [
-        "(?<depName>debian):(?<currentValue>[a-z0-9][a-z0-9.-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
+        "(?<depName>ubuntu):(?<currentValue>[a-z0-9][a-z0-9.-]*)@(?<currentDigest>sha256:[a-f0-9]{64})"
       ],
       "datasourceTemplate": "docker",
       "versioningTemplate": "docker"
@@ -85,13 +84,6 @@
       "allowedVersions": "<0.19"
     },
     {
-      "description": "system-configuration stays on the 0.7 line hyper-util's client-proxy-system takes, so a macOS build compiles one copy. Lift it when a hyper-util release requires 0.8.",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["system-configuration"],
-      "allowedVersions": "<0.8",
-      "minimumReleaseAge": "7 days"
-    },
-    {
       "description": "serde-saphyr stays on 2.x: 3.0 reads a quoted scalar as text, so a Helm-rendered `port: \"8080\"` in a named config file stops the app where 2.x reads 8080. Lift it once scalo::yaml reads quoted numbers and booleans into typed fields (#952).",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["serde-saphyr"],
@@ -112,9 +104,9 @@
       "minimumReleaseAge": "7 days"
     },
     {
-      "description": "Every debian pin moves in one pull request: the loadgen Dockerfiles, DEFAULT_BASE_IMAGE and its two copies. The preset files regex-manager pins under annotated-pins, apart from the Dockerfiles, so #332 moved the Dockerfiles alone and #334 moved the rest by hand.",
+      "description": "Every ubuntu pin moves in one pull request: the loadgen Dockerfiles, DEFAULT_BASE_IMAGE and its copy in the contract schema. The preset files regex-manager pins under annotated-pins, apart from the Dockerfiles.",
       "matchDatasources": ["docker"],
-      "matchPackageNames": ["debian"],
+      "matchPackageNames": ["ubuntu"],
       "groupName": "docker-images",
       "minimumReleaseAge": "7 days"
     },

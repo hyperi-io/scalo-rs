@@ -6,7 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Bind a TCP listener with a chosen receive buffer.
+//! The listener every TCP receiver binds, and the default a pressure guard gives it.
 
 use std::io;
 use std::net::SocketAddr;
@@ -37,7 +37,7 @@ pub async fn bind_tcp(addr: SocketAddr, recv_buffer_bytes: Option<u32>) -> io::R
         None => TcpListener::bind(addr).await?,
     };
     #[cfg(all(test, feature = "transport-proxy"))]
-    test_sizes::note(&listener);
+    test_sizes::note(&listener, recv_buffer_bytes);
     Ok(listener)
 }
 
@@ -53,12 +53,7 @@ fn bind_sized(addr: SocketAddr, asked: u32) -> io::Result<TcpListener> {
     // Before `listen`: the window a peer is offered is fixed at its handshake.
     socket.set_recv_buffer_size(asked)?;
     let reported = socket.recv_buffer_size()?;
-    let granted = if cfg!(target_os = "linux") {
-        reported / 2
-    } else {
-        reported
-    };
-    if granted < asked {
+    if let Some(granted) = cut_short(u64::from(asked), u64::from(reported)) {
         tracing::warn!(
             %addr,
             asked,
@@ -68,6 +63,17 @@ fn bind_sized(addr: SocketAddr, asked: u32) -> io::Result<TcpListener> {
     }
     socket.bind(addr)?;
     socket.listen(BACKLOG)
+}
+
+/// The size granted when the kernel gave less than `asked`, from the size it
+/// reports, which on Linux is double the grant.
+pub(super) fn cut_short(asked: u64, reported: u64) -> Option<u64> {
+    let granted = if cfg!(target_os = "linux") {
+        reported / 2
+    } else {
+        reported
+    };
+    (granted < asked).then_some(granted)
 }
 
 /// The size a receiver binds with: its config's, else
@@ -81,7 +87,7 @@ pub(crate) fn recv_buffer(configured: Option<u32>, guarded: bool) -> Option<u32>
     configured.or_else(|| guarded.then_some(GUARDED_RECV_BUFFER_BYTES))
 }
 
-/// The `SO_RCVBUF` of each listener bound, which its connections inherit.
+/// The size each listener was bound with, `None` for the kernel's own.
 #[cfg(all(test, feature = "transport-proxy"))]
 mod test_sizes {
     use std::collections::HashMap;
@@ -90,12 +96,12 @@ mod test_sizes {
     use parking_lot::Mutex;
     use tokio::net::TcpListener;
 
-    pub(super) static BOUND: Mutex<Option<HashMap<SocketAddr, usize>>> = Mutex::new(None);
+    pub(super) static BOUND: Mutex<Option<HashMap<SocketAddr, Option<u32>>>> = Mutex::new(None);
 
-    pub(super) fn note(listener: &TcpListener) {
-        let size = socket2::SockRef::from(listener).recv_buffer_size().unwrap();
+    pub(super) fn note(listener: &TcpListener, asked: Option<u32>) {
         let addr = listener.local_addr().unwrap();
-        BOUND.lock().get_or_insert_default().insert(addr, size);
+        let asked = asked.filter(|&bytes| bytes > 0);
+        BOUND.lock().get_or_insert_default().insert(addr, asked);
     }
 }
 
@@ -114,11 +120,32 @@ mod tests {
         socket2::SockRef::from(&server).recv_buffer_size().unwrap()
     }
 
+    /// What the kernel reports once `asked` is set, its cap included.
+    fn reported(asked: u32) -> usize {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(asked).unwrap();
+        socket.recv_buffer_size().unwrap() as usize
+    }
+
+    #[test]
+    fn a_grant_below_the_size_asked_for_is_cut_short() {
+        let doubled = if cfg!(target_os = "linux") { 2 } else { 1 };
+        for (asked, granted, short) in [
+            (131_072, 131_072, None),
+            (131_072, 212_992, None),
+            // Doubled, the grant reads as more than was asked for.
+            (300_000, 212_992, Some(212_992)),
+            (8 << 20, 212_992, Some(212_992)),
+        ] {
+            assert_eq!(cut_short(asked, granted * doubled), short, "{asked}");
+        }
+    }
+
     #[tokio::test]
     async fn an_accepted_connection_has_the_size_asked_for() {
         for host in ["127.0.0.1:0", "[::1]:0"] {
             let addr: SocketAddr = host.parse().unwrap();
-            if std::net::TcpListener::bind(addr).is_err() {
+            if addr.is_ipv6() && std::net::TcpListener::bind(addr).is_err() {
                 continue; // no IPv6 loopback here
             }
             let kernel = accepted(&TcpListener::bind(addr).await.unwrap()).await;
@@ -128,8 +155,7 @@ mod tests {
             }
             for asked in [32 * 1024, GUARDED_RECV_BUFFER_BYTES] {
                 let listener = bind_tcp(addr, Some(asked)).await.unwrap();
-                let want = asked as usize * if cfg!(target_os = "linux") { 2 } else { 1 };
-                assert_eq!(accepted(&listener).await, want, "{host} {asked}");
+                assert_eq!(accepted(&listener).await, reported(asked), "{host} {asked}");
             }
         }
     }
@@ -169,7 +195,7 @@ mod tests {
     fn config_wins_and_a_guard_sets_the_default() {
         for (configured, guarded, want) in [
             (None, false, None),
-            (None, true, Some(GUARDED_RECV_BUFFER_BYTES)),
+            (None, true, Some(131_072)),
             (Some(4096), false, Some(4096)),
             (Some(4096), true, Some(4096)),
             (Some(0), true, Some(0)),
@@ -193,6 +219,8 @@ mod tests {
 
         use crate::governor::{Hysteresis, UnifiedPressure};
         use crate::memory::{MemoryGuard, MemoryGuardConfig};
+        use crate::tls::ServerTlsConfig;
+        use crate::tls::test_pki::{TestCa, write};
         use crate::transport::TransportBase;
         use crate::transport::grpc::{GrpcConfig, GrpcTransport};
         use crate::transport::http::{HttpTransport, HttpTransportConfig};
@@ -200,6 +228,11 @@ mod tests {
 
         let of = |addr: SocketAddr| test_sizes::BOUND.lock().as_ref().unwrap()[&addr];
         let listen = Some("127.0.0.1:0".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestCa::new("listener test CA").server("receiver");
+        let (cert, key) = (dir.path().join("server.pem"), dir.path().join("server.key"));
+        write(&cert, &server.cert_pem);
+        write(&key, &server.key_pem);
         for (configured, guarded, want) in [
             (None, false, None),
             (None, true, Some(GUARDED_RECV_BUFFER_BYTES)),
@@ -207,11 +240,6 @@ mod tests {
             (Some(32 * 1024), false, Some(32 * 1024)),
             (Some(0), true, None),
         ] {
-            // What the kernel reports for that size, or for its own.
-            let same = bind_tcp("127.0.0.1:0".parse().unwrap(), want)
-                .await
-                .unwrap();
-            let want = of(same.local_addr().unwrap());
             let case = format!("{configured:?} guarded={guarded}");
             let pressure = guarded.then(|| {
                 Arc::new(UnifiedPressure::new(
@@ -252,6 +280,11 @@ mod tests {
 
             let config = SyslogListenConfig {
                 tcp_address: listen.clone(),
+                tls_address: listen.clone(),
+                tls: Some(ServerTlsConfig {
+                    reload_interval_secs: 0,
+                    ..ServerTlsConfig::from_files(cert.clone(), key.clone())
+                }),
                 tcp_recv_buffer_bytes: configured,
                 ..SyslogListenConfig::default()
             };
@@ -259,6 +292,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(of(syslog.tcp_addr().unwrap()), want, "syslog {case}");
+            assert_eq!(of(syslog.tls_addr().unwrap()), want, "syslog TLS {case}");
             syslog.close().await.unwrap();
         }
     }

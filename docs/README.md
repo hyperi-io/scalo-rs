@@ -1,6 +1,6 @@
 # scalo docs
 
-Shared Rust library for data-plane services. A service built on `run_app` gets the config cascade, structured logs, Prometheus metrics, health probes, OTel traces, graceful shutdown and the K8s pre-stop delay from one call, and the `deployment` feature generates its deployment artefacts. Add a `Transport`, a `TieredSink`, a `BatchEngine` and the same deal extends: counters, span propagation, DLQ routing, backpressure, scaling signals.
+Shared Rust library for data-plane services. A service built on `run_app` gets the config cascade, structured logs, Prometheus and OpenTelemetry metrics, OTLP traces, health probes, graceful shutdown and the K8s pre-stop delay from one call, and the `deployment` feature generates its deployment artefacts. Add a `Transport`, a `TieredSink`, a `BatchEngine` and the same deal extends: counters, span propagation, DLQ routing, backpressure, scaling signals.
 
 Read [architecture.md](architecture.md) for the
 10,000-foot view of how the modules fit together, [integration.md](integration.md)
@@ -17,7 +17,7 @@ Wire one thing at startup and the rest comes along.
 
 - `config::setup(opts)` brings 7-layer cascade, env-var nesting, `.env`, sensitive masking, section registry. Hot reload comes with `config-reload`, the `/config` endpoint with `HttpServer`. No need to wire figment, write a settings loader, build a reload watcher.
 - `logger::setup_default()` brings structured tracing, JSON or text picked from the OTEL endpoint, CI and the terminal, colour only on a terminal, RFC 3339 timestamps, sensitive-field masking, flooding helpers. No need to install a tracing subscriber, format JSON, pick a logger crate.
-- `MetricsManager::new("app")` brings a Prometheus exporter, `/metrics` endpoint once `start_server` runs, process metrics, bounded label values, `/metrics/manifest` catalogue. No need to stand up an exporter, wire a process collector, hand-roll a manifest.
+- `MetricsManager::new("app")` brings a Prometheus exporter and OTLP push side by side, the `/metrics` endpoint once `start_server` runs, process metrics, bounded label values, `/metrics/manifest` catalogue. No need to stand up an exporter, wire a process collector, hand-roll a manifest.
 - `run_app(app)` brings all of the above + memory guard + scaling pressure + shutdown token + K8s pre-stop delay + runtime context, and the worker pool and batch engine when `worker-pool` or `worker-batch` is on. It builds the `ServiceRuntime` and hands it to `run_service`. No need to glue them together manually.
 - Any `Transport` impl brings 3-tier filter engine, DLQ routing, per-direction/action metrics, W3C traceparent propagation with `transport-trace`. No need to add filters, wire DLQ, instrument send/recv.
 - `TieredSink::new(...)` brings transport + disk-spillover spool + circuit breaker + background drain + backpressure signal (`SpoolFull` for the caller to route, usually to the DLQ). No need to compose those primitives by hand.
@@ -102,7 +102,7 @@ Runtime:
 - [transport/backends-http.md](transport/backends-http.md): the HTTP backend, receive limits, acknowledgement.
 - [transport/syslog.md](transport/syslog.md): RFC 5424 and 3164 over TCP, TLS, UDP and RELP, the message format and config.
 - [transport/syslog-failures.md](transport/syslog-failures.md): how each syslog connection failure answers, RELP, the connect resolver.
-- [transport/listener-buffers.md](transport/listener-buffers.md): the receive buffer of the TCP receivers, and binding your own.
+- [transport/listener-buffers.md](transport/listener-buffers.md): the receive buffer of the TCP receivers and binding your own.
 - [transport/syslog-receiving.md](transport/syslog-receiving.md): the syslog listeners, who they let in, UDP loss.
 - [transport/grpc.md](transport/grpc.md): gRPC `send_batch` blocks joined into one call.
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.
@@ -152,6 +152,7 @@ Pipeline:
 - [pipeline/dlq-entry.md](pipeline/dlq-entry.md): the entry format and the payload cap.
 - [pipeline/spool.md](pipeline/spool.md): disk-backed async FIFO.
 - [pipeline/spool-durability.md](pipeline/spool-durability.md): recovery, locks, quarantine, full disk, format upgrades.
+- [pipeline/spool-hold.md](pipeline/spool-hold.md): hold a record that can't be read until the caller sets it aside.
 - [pipeline/spool-compression.md](pipeline/spool-compression.md): codecs and how to choose one.
 - [pipeline/strmatch.md](pipeline/strmatch.md): grippo's regex->fast-path matcher (Byte / Literal / LiteralSet / Regex), re-exported.
 - [pipeline/parse.md](pipeline/parse.md): grippo's layered parse driver: the `parse` cascade keys and parsers by name.

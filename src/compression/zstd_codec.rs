@@ -37,8 +37,7 @@ impl Block {
             Some(compressor) => compressor,
             empty => empty.insert(bulk::Compressor::new(self.level)?),
         };
-        dst.try_reserve(::zstd::zstd_safe::compress_bound(src.len()))
-            .map_err(io::Error::other)?;
+        dst.try_reserve(::zstd::zstd_safe::compress_bound(src.len()))?;
         compressor.compress_to_buffer(src, dst).map(drop)
     }
 
@@ -57,14 +56,14 @@ impl Block {
         }
         let Some(size) = size.filter(|&size| size <= src.len().saturating_mul(RESERVE_PER_BYTE))
         else {
-            let decoder = ::zstd::stream::read::Decoder::with_buffer(src).map_err(invalid)?;
+            let decoder = ::zstd::stream::read::Decoder::with_buffer(src)?;
             return read_limited(decoder, dst, limit);
         };
         let decompressor = match &mut self.decompressor {
             Some(decompressor) => decompressor,
             empty => empty.insert(bulk::Decompressor::new()?),
         };
-        dst.try_reserve(size).map_err(io::Error::other)?;
+        dst.try_reserve(size)?;
         decompressor
             .decompress_to_buffer(src, dst)
             .map(drop)

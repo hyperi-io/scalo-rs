@@ -295,7 +295,7 @@ What you skipped:
 | --- | --- |
 | `tracing-subscriber` setup, JSON/text autodetect | `logger::setup_default` |
 | `figment` cascade, env nesting, `.env`, sensitive masking | `config::load_typed` |
-| Prometheus exporter, `/metrics` endpoint, process metrics | `MetricsManager::new` |
+| Prometheus exporter, OTLP push, `/metrics`, process metrics | `MetricsManager::new` |
 | axum server, probe routes and `/metrics` | the `MetricsManager` server |
 | OTel SDK setup, OTLP exporter, traceparent propagation | `otel-tracing` + `transport-trace` |
 | `HealthRegistry`, `/livez` / `/readyz` | `health` + the metrics server |

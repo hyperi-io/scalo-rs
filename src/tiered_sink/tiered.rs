@@ -1370,6 +1370,13 @@ type OpenedSpill = (Sender, yaque::Receiver, u64, u64, yaque::Options, u64, u64)
 /// when its front entry was written. A live owner is `SpoolLocked`, any
 /// other failure `SpoolOpen`.
 async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
+    if config.on_corruption == spool_codec::CorruptionPolicy::Hold {
+        return Err(TieredSinkError::SpoolOpen {
+            path: config.spool_path.display().to_string(),
+            message: "on_corruption: hold is for a Spool, which can set its front record aside"
+                .into(),
+        });
+    }
     // A segment's read records stay on disk until it goes, so that much of
     // the cap is held back, and the segment shrinks to a quarter of the cap.
     let segment_bytes = match config.max_spool_bytes {
@@ -1383,6 +1390,8 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
         recycle_bytes: usize::try_from(config.drain_batch_max_bytes).unwrap_or(usize::MAX),
         whole: Some(spool_codec::whole),
         damaged_tail: Some(spool_codec::keep_damaged_tail),
+        failed_tail: None,
+        strict: None,
         shape: Some(spool_codec::shape),
         store: STORE,
     };
@@ -1449,7 +1458,7 @@ fn check_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
     // Portability: libc::statvfs field widths differ across platforms.
     // Linux: f_blocks/f_bavail/f_frsize are all u64. macOS (aarch64): f_frsize
     // is c_ulong (u64) but f_blocks/f_bavail are fsblkcnt_t (u32), so only those
-    // two need the widening cast here. f_frsize is already u64. Fixes #39.
+    // two need the widening cast here. f_frsize is already u64.
     #[cfg(target_os = "macos")]
     {
         let block_size: u64 = stat.f_frsize;
@@ -2180,8 +2189,7 @@ mod tests {
     #[tokio::test]
     async fn test_drain_preserves_record_key_and_dedup() {
         // Spill a record WITH a routing key + dedup key, drain it back, and
-        // assert both survive -- this is the whole point of Record-native spill
-        // (the old byte spill would have lost them).
+        // assert both survive.
         let dir = tempdir().unwrap();
         let spool_path = dir.path().join("fidelity-queue");
 
@@ -2861,8 +2869,8 @@ mod tests {
         tiered.shutdown().await;
     }
 
-    /// C15 regression: N concurrent senders against a small cap.
-    /// Pre-fix overshot. Atomic reservation keeps total exact.
+    /// Concurrent senders never take the spool past its cap, because each
+    /// reserves its place first.
     #[tokio::test]
     async fn test_max_spool_items_not_overshooting_under_concurrency() {
         let dir = tempdir().unwrap();
@@ -3330,6 +3338,8 @@ mod tests {
             recycle_bytes: 1024,
             whole: None,
             damaged_tail: None,
+            failed_tail: None,
+            strict: None,
             shape: None,
             store: STORE,
         }
@@ -3962,6 +3972,13 @@ mod tests {
                 matches!(refused, Err(TieredSinkError::SpoolOpen { .. })),
                 "{name}: fail refuses"
             );
+            let mut holding = spilling_config(&spool);
+            holding.on_corruption = crate::spool_codec::CorruptionPolicy::Hold;
+            std::assert_matches!(
+                TieredSink::new(TestSink::new(), holding).await.err(),
+                Some(TieredSinkError::SpoolOpen { message, .. }) if message.contains("hold"),
+                "{name}: hold is the spool's alone"
+            );
 
             let opened = TieredSink::new(TestSink::new(), spilling_config(&spool)).await;
             if other_format {
@@ -4471,6 +4488,23 @@ mod tests {
             vec![b"good-1".to_vec(), b"good-2".to_vec(), b"good-3".to_vec()]
         );
         tiered.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spill_that_cannot_be_counted_fails_the_open() {
+        let dir = tempdir().unwrap();
+        spill(dir.path(), &payloads(2)).await;
+        // A directory opens as a file does, and its first read fails.
+        std::fs::create_dir_all(dir.path().join("1.q/not-a-segment")).unwrap();
+        std::fs::write(dir.path().join("2.q"), b"").unwrap();
+        let opened = TieredSink::new(TestSink::new(), spilling_config(dir.path())).await;
+        std::assert_matches!(
+            opened.err(),
+            Some(TieredSinkError::SpoolOpen { message, .. }) if message.contains("counting")
+        );
+        let moved = entries_with_prefix(dir.path(), "corrupt-");
+        assert_eq!(moved, Vec::<std::path::PathBuf>::new());
     }
 
     #[cfg(unix)]

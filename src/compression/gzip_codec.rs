@@ -34,12 +34,12 @@ impl Block {
         // A quarter of the input fits most records. Incompressible input grows
         // `dst` as deflate fills it.
         let estimate = HEADER.len() + src.len() / 4 + 64;
-        dst.try_reserve(estimate).map_err(io::Error::other)?;
+        dst.try_reserve(estimate)?;
         dst.extend_from_slice(&HEADER);
         loop {
             let consumed = usize::try_from(self.deflate.total_in()).unwrap_or(src.len());
             if dst.len() == dst.capacity() {
-                dst.try_reserve(1024).map_err(io::Error::other)?;
+                dst.try_reserve(1024)?;
             }
             let status = self
                 .deflate

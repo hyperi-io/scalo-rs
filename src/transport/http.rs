@@ -270,9 +270,9 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub listen: Option<String>,
 
-    /// Path to accept POSTs on for receive mode. Default: "/ingest". A
-    /// `{name}` segment captures what the caller put there (`/ingest/{tenant}`),
-    /// and `{*name}` the rest of the path.
+    /// Path receive mode accepts POSTs on, `/ingest` unless set. A `{name}`
+    /// segment captures what the caller put there (`/ingest/{tenant}`), and
+    /// `{*name}` the rest of the path.
     #[serde(default = "default_recv_path")]
     pub recv_path: String,
 
@@ -1422,10 +1422,7 @@ async fn ingest(
         .await
         {
             Ok(decoded) => decoded,
-            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
-                return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
-            }
-            Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+            Err(e) => return undecoded(e.kind()),
         };
         if decoded.is_empty() {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
@@ -1645,6 +1642,20 @@ fn reserve(
     u32::try_from(bytes)
         .ok()
         .and_then(|n| Arc::clone(in_flight).try_acquire_many_owned(n).ok())
+}
+
+/// The answer for a body that wasn't decoded: too large, a host short of
+/// memory, which the sender retries, or bytes that never will decode.
+#[cfg(feature = "http-server")]
+fn undecoded(error: std::io::ErrorKind) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    match error {
+        std::io::ErrorKind::FileTooLarge => {
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        }
+        std::io::ErrorKind::OutOfMemory => shed_503(),
+        _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+    }
 }
 
 /// The 503 for a spent in-flight budget, counted.
@@ -1992,7 +2003,7 @@ pub(in crate::transport) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "transport:\n  http:\n    tls:\n      profile: cnsa2\n      trust: bundle\n      \
+            "transport:\n  http:\n    tcp_recv_buffer_bytes: 13\n    tls:\n      profile: cnsa2\n      trust: bundle\n      \
              exception:\n        name: public-ca\n        reason: the API has a public CA\n        \
              signatures: public_pki\n      \
              ca_paths: /etc/tls/ca.pem\n      client_cert_path: /etc/tls/client.pem\n      \
@@ -2024,6 +2035,7 @@ pub(in crate::transport) mod tests {
             },
         );
         let config = HttpTransportConfig::from_cascade().unwrap();
+        assert_eq!(config.tcp_recv_buffer_bytes, Some(13));
         assert_eq!(
             config.tls,
             ClientTlsConfig {
@@ -3148,6 +3160,22 @@ pub(in crate::transport) mod tests {
             [Some("a".into()), Some("a".into()), Some("a b".into())]
         );
         receiver.close().await.unwrap();
+    }
+
+    /// Only bytes that can't decode are the sender's fault, so a host short of
+    /// memory gets a status the sender retries.
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn a_body_that_is_not_decoded_is_answered_by_its_cause() {
+        use std::io::ErrorKind;
+        for (error, status) in [
+            (ErrorKind::FileTooLarge, 413),
+            (ErrorKind::OutOfMemory, 503),
+            (ErrorKind::InvalidData, 400),
+            (ErrorKind::UnexpectedEof, 400),
+        ] {
+            assert_eq!(undecoded(error).status().as_u16(), status, "{error:?}");
+        }
     }
 
     /// The charge for the path captures is one header vector a record plus the

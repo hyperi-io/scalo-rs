@@ -129,7 +129,7 @@ tiered_sink:
   when_full: block
   when_full_wait_ms: 1000          # how long a blocked send waits for room. 0 returns at once
   crc: true                        # the default. false writes the CRC as zeros
-  on_corruption: quarantine
+  on_corruption: quarantine        # quarantine | fail
   sync_on_spill: false             # true syncs to disk before a spilling send returns
   sync_interval_ms: 500            # 0 turns the timed sync off
   segment_bytes: 16777216          # 16 MiB

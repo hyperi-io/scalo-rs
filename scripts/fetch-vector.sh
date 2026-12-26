@@ -44,14 +44,12 @@ case "$(uname -s)" in
         ;;
 esac
 
-# Pinned. A floating "latest" made the harness retarget on every upstream
-# release, so a break landed with nothing in the diff to explain it -- and it
-# needed network plus gh/jq on every single test run. Bump deliberately. Vector
-# minor releases change CLI flags and config schema.
+# Pinned, because Vector minor releases change CLI flags and config schema.
 # renovate: datasource=github-releases depName=vectordotdev/vector
 DEFAULT_VECTOR_VERSION="0.63.0"
 
 # The pinned version's tarballs, from the release's vector-<version>-SHA256SUMS.
+# A new DEFAULT_VECTOR_VERSION needs all three.
 pinned_sum() {
     case "$TARGET" in
         x86_64-unknown-linux-gnu) echo f55cdc13e8e1f6930ba7e812d7791e0aa443a4caf7e5d830eec4051030d4a52c ;;
@@ -66,20 +64,22 @@ if [[ -z "$WANT_SUM" && "$WANT_VERSION" == "$DEFAULT_VECTOR_VERSION" ]]; then
     WANT_SUM="$(pinned_sum)"
 fi
 
-# Version-keyed, so a fetch for one version cannot disturb another.
-VERSION_DIR="${CACHE_DIR}/${WANT_VERSION}-${TARGET}"
+if [[ -z "$WANT_SUM" ]]; then
+    echo "ERROR: no SHA256 for Vector ${WANT_VERSION} ${TARGET}: set VECTOR_SHA256" >&2
+    exit 1
+fi
+
+# Keyed by version and checksum, so a fetch for one cannot disturb another and
+# a cached binary is always one that matched the checksum asked for.
+CACHE_KEY="${WANT_VERSION}-${TARGET}-${WANT_SUM}"
+VERSION_DIR="${CACHE_DIR}/${CACHE_KEY}"
 BINARY="${VERSION_DIR}/vector"
-LOCK_DIR="${CACHE_DIR}/.lock-${WANT_VERSION}-${TARGET}"
+LOCK_DIR="${CACHE_DIR}/.lock-${CACHE_KEY}"
 
 if [[ -x "$BINARY" ]]; then
     echo "Vector ${WANT_VERSION} already cached" >&2
     echo "$BINARY"
     exit 0
-fi
-
-if [[ -z "$WANT_SUM" ]]; then
-    echo "ERROR: no SHA256 for Vector ${WANT_VERSION} ${TARGET}: set VECTOR_SHA256" >&2
-    exit 1
 fi
 
 mkdir -p "${CACHE_DIR}"

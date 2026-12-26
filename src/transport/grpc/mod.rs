@@ -945,8 +945,7 @@ impl GrpcTransport {
 
             // Bind the listener synchronously BEFORE spawning the serve task,
             // so `new()` returning is a true readiness signal -- callers connect
-            // immediately, no polling. Binding inside the spawned task let
-            // `new()` return before the socket existed.
+            // immediately, no polling.
             let listener = super::bind_tcp(addr, recv_buffer)
                 .await
                 .map_err(|e| TransportError::Config(format!("failed to bind {addr}: {e}")))?;

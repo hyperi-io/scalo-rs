@@ -82,6 +82,61 @@ impl Persistence {
         std::fs::write(&self.temporary, state.encode())?;
         std::fs::rename(&self.temporary, &self.path)
     }
+
+    /// Saves `state` with [`write_position_durable`].
+    ///
+    /// # Errors
+    ///
+    /// The write's, sync's or rename's error. A directory that won't sync
+    /// fails after the rename, so the file may hold `state`.
+    #[cfg(feature = "spool")]
+    pub(crate) fn save_durable(&self, state: QueueState) -> io::Result<()> {
+        write_position_durable(&self.path, state)?;
+        #[cfg(test)]
+        fault::check()?;
+        Ok(())
+    }
+
+    /// Whether the file holds `state`, or can't be read to tell.
+    #[cfg(feature = "spool")]
+    pub(crate) fn may_hold(&self, state: QueueState) -> bool {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => bytes == state.encode(),
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    }
+}
+
+/// A position that could not be saved.
+#[cfg(feature = "spool")]
+#[derive(Debug)]
+pub(crate) struct Unsaved {
+    pub(crate) error: io::Error,
+    /// Whether the file is sure to name the position before after a restart.
+    pub(crate) unmoved: bool,
+}
+
+/// Fails the next durable saves on a test's thread, after their rename.
+#[cfg(all(test, feature = "spool"))]
+pub(crate) mod fault {
+    use std::cell::Cell;
+    use std::io;
+
+    thread_local! {
+        static LEFT: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn fail_saves(count: u32) {
+        LEFT.set(count);
+    }
+
+    pub(super) fn check() -> io::Result<()> {
+        let Some(left) = LEFT.get().checked_sub(1) else {
+            return Ok(());
+        };
+        LEFT.set(left);
+        Err(io::Error::from_raw_os_error(5))
+    }
 }
 
 /// Writes `state` to `path` with [`write_durable`], so it survives a power

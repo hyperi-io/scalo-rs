@@ -37,43 +37,44 @@ use scalo::transport::{SendResult, TransportBase, TransportReceiver, TransportSe
 ///
 /// Runs the fetch script once per test binary via `OnceLock`. If the script fails
 /// (offline, no release build for this platform), falls back to `vector` in PATH.
+///
+/// # Panics
+///
+/// In CI with neither, where a skipped test would read as a pass.
 fn vector_binary_path() -> Option<&'static PathBuf> {
     static VECTOR_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 
     VECTOR_BIN
         .get_or_init(|| {
-            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let fetch_script = repo_root.join("scripts/fetch-vector.sh");
-
-            if fetch_script.exists()
-                && let Ok(output) = Command::new("bash").arg(&fetch_script).output()
-            {
-                if output.status.success() {
-                    let path = String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .lines()
-                        .last()
-                        .unwrap_or("")
-                        .to_string();
-                    let binary = PathBuf::from(&path);
-                    if binary.exists() {
-                        return Some(binary);
-                    }
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    eprintln!("fetch-vector.sh failed: {stderr}");
-                }
-            }
-
-            // Fall back to system PATH
-            Command::new("vector")
-                .arg("--version")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|_| PathBuf::from("vector"))
+            let binary = fetched_vector().or_else(|| {
+                Command::new("vector")
+                    .arg("--version")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|_| PathBuf::from("vector"))
+            });
+            assert!(
+                binary.is_some() || std::env::var_os("CI").is_none(),
+                "no Vector binary: see fetch-vector.sh's error above"
+            );
+            binary
         })
         .as_ref()
+}
+
+/// The binary `scripts/fetch-vector.sh` downloads or has cached.
+fn fetched_vector() -> Option<PathBuf> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fetch-vector.sh");
+    let output = Command::new("bash").arg(&script).output().ok()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("fetch-vector.sh failed: {stderr}");
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let binary = PathBuf::from(stdout.trim().lines().last()?);
+    binary.exists().then_some(binary)
 }
 
 /// Find an available port for testing.
@@ -85,9 +86,8 @@ async fn find_available_port() -> u16 {
 }
 
 /// Poll until `port` accepts a TCP connection on 127.0.0.1, bounded by
-/// `timeout`. Replaces a fixed `sleep` after spawning Vector: the binary
-/// can take anywhere from ~50 ms to several seconds to bind under load,
-/// and a sleep that's "usually enough" produces flakes when CI is busy.
+/// `timeout`. Vector takes from ~50 ms to several seconds to bind it under load,
+/// so no fixed sleep is long enough.
 async fn wait_for_port_bind(port: u16, timeout: Duration) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut backoff = Duration::from_millis(50);
@@ -606,8 +606,6 @@ sinks:
         .spawn()
         .expect("Failed to spawn vector binary");
 
-    // Wait for Vector to bind the gRPC port. Startup takes from ~50 ms to
-    // several seconds under CI contention, so poll rather than sleep a fixed time.
     wait_for_port_bind(port, Duration::from_secs(15))
         .await
         .expect("vector failed to bind gRPC port within 15s");
@@ -633,7 +631,6 @@ sinks:
     // Give Vector time to flush to file
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    // Kill Vector
     child.kill().await.expect("failed to kill vector");
     let _ = child.wait().await;
 

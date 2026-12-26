@@ -9,7 +9,6 @@ mod receiver;
 mod sender;
 
 pub(crate) use receiver::Receiver;
-#[cfg(feature = "tiered-sink")]
 pub(crate) use receiver::Taken;
 pub(crate) use sender::Sender;
 
@@ -37,6 +36,13 @@ pub(crate) struct Options {
     /// Keeps the newest segment's bytes from a damaged header on, given the
     /// segment and the header's offset, before the open cuts them off.
     pub(crate) damaged_tail: Option<fn(&Path, u64) -> io::Result<()>>,
+    /// Keeps any other end of the newest segment the open cuts off: a last
+    /// entry that `whole` fails, or one that runs past the segment.
+    pub(crate) failed_tail: Option<fn(&Path, u64) -> io::Result<()>>,
+    /// Fails the read at damage it otherwise reads past: a closed segment that
+    /// ends inside an entry or without its marker, or has one before its end,
+    /// and an entry shorter than this many bytes.
+    pub(crate) strict: Option<u64>,
     /// Reads an entry's records and decoded length from its first
     /// [`SHAPE_BYTES`] bytes. Without it each entry is one record.
     pub(crate) shape: Option<fn(&[u8]) -> Shape>,
@@ -84,15 +90,42 @@ pub(crate) fn segment_filename(base: &Path, segment: u64) -> PathBuf {
 /// `WouldBlock` when another open holds either half, `InvalidData` for a
 /// version stamp or segment name this build does not read, or the I/O error.
 pub(crate) fn channel(base: &Path, options: Options) -> io::Result<(Sender, Receiver)> {
+    open_locked(base, options, lock_queue(base)?)
+}
+
+/// Both halves' locks on a queue directory.
+pub(crate) struct Locks {
+    send: FileGuard,
+    recv: FileGuard,
+}
+
+/// Locks the queue in `base`, creating the directory if absent. Until it
+/// returns, another process may own what is in there.
+///
+/// # Errors
+///
+/// `WouldBlock` when another open holds either half, `Unsupported` for a queue
+/// an earlier format's process owns, or the I/O error.
+pub(crate) fn lock_queue(base: &Path) -> io::Result<Locks> {
     std::fs::create_dir_all(base)?;
     // Before the locks below rewrite the lock files.
     refuse_earlier_owner(base)?;
-    let send_lock = lock(base, "send.lock", "sender")?;
-    let recv_lock = lock(base, "recv.lock", "receiver")?;
+    Ok(Locks {
+        send: lock(base, "send.lock", "sender")?,
+        recv: lock(base, "recv.lock", "receiver")?,
+    })
+}
+
+/// [`channel`], once the queue is locked.
+pub(crate) fn open_locked(
+    base: &Path,
+    options: Options,
+    locks: Locks,
+) -> io::Result<(Sender, Receiver)> {
     check_queue_version(base)?;
     let shared = Arc::new(Shared::default());
-    let sender = Sender::open(base, options, Arc::clone(&shared), send_lock)?;
-    let receiver = Receiver::open(base, options, shared, recv_lock)?;
+    let sender = Sender::open(base, options, Arc::clone(&shared), locks.send)?;
+    let receiver = Receiver::open(base, options, shared, locks.recv)?;
     Ok((sender, receiver))
 }
 
@@ -195,6 +228,13 @@ pub(crate) struct Scan {
     pub(crate) len: u64,
 }
 
+impl Options {
+    /// The shortest entry that isn't damage.
+    fn shortest(&self) -> u64 {
+        self.strict.unwrap_or(0)
+    }
+}
+
 /// Payloads longer than this are skipped with a seek, and the next header is
 /// read on its own rather than through the buffer.
 const SCAN_BUFFER: usize = 64 * 1024;
@@ -203,7 +243,8 @@ const SCAN_BUFFER: usize = 64 * 1024;
 /// skipped past their first [`SHAPE_BYTES`] when `shape` counts records, and
 /// read whole only for the last when `whole` checks it. The walk stops at the
 /// end-of-segment marker, at an entry the file does not hold in full, and at
-/// a header that fails its parity check, which it reports as `damaged`.
+/// a header that fails its parity check or names an entry under `shortest`
+/// bytes, which it reports as `damaged`.
 ///
 /// # Errors
 ///
@@ -213,6 +254,7 @@ pub(crate) fn scan(
     from: u64,
     whole: Option<fn(&[u8]) -> bool>,
     shape: Option<fn(&[u8]) -> Shape>,
+    shortest: u64,
 ) -> io::Result<Scan> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -243,6 +285,10 @@ pub(crate) fn scan(
             break;
         };
         let payload = u64::from(header.len());
+        if payload < shortest {
+            found.damaged = true;
+            break;
+        }
         let next = found.end + 4 + payload;
         if next > len {
             break;
@@ -305,6 +351,8 @@ mod tests {
             recycle_bytes: 1 << 20,
             whole: None,
             damaged_tail: None,
+            failed_tail: None,
+            strict: None,
             shape: None,
             store: "test",
         }
@@ -338,10 +386,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("0.q");
             std::fs::write(&path, file).unwrap();
-            let found = scan(&path, 0, None, None).unwrap();
+            let found = scan(&path, 0, None, None, 0).unwrap();
             assert_eq!(found.entries, 3, "{name}");
             assert_eq!(found.records, 3, "{name}: one record each without a shape");
-            let counted = scan(&path, 0, None, Some(first_byte_records)).unwrap();
+            let counted = scan(&path, 0, None, Some(first_byte_records), 0).unwrap();
             assert_eq!(
                 counted.records,
                 u64::from(b'a') + 7 + u64::from(b'b'),
@@ -353,13 +401,13 @@ mod tests {
             assert_eq!(found.sealed, sealed, "{name}");
             assert_eq!(found.damaged, damaged_header, "{name}");
             assert_eq!(found.len, file.len() as u64, "{name}");
-            let from = scan(&path, entry(b"a").len() as u64, None, None).unwrap();
+            let from = scan(&path, entry(b"a").len() as u64, None, None, 0).unwrap();
             assert_eq!(from.entries, 2, "{name}: walked from the second entry");
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("0.q");
         std::fs::write(&path, &whole).unwrap();
-        let refused = scan(&path, 0, Some(|last: &[u8]| last != b"bc"), None).unwrap();
+        let refused = scan(&path, 0, Some(|last: &[u8]| last != b"bc"), None, 0).unwrap();
         assert_eq!(refused.entries, 2, "the last entry fails its check");
     }
 
@@ -598,8 +646,9 @@ mod tests {
     }
 
     /// A saved position past the segment's end, as after a power loss, is saved
-    /// again at the end. Where it can't be, the next entry starts a segment. So
-    /// entries sent before the next save are read after a kill.
+    /// again at the end. Where it can't be, the next entry starts a segment, even
+    /// when the damage left this one empty. So entries sent before the next save
+    /// are read after a kill.
     #[test]
     fn entries_sent_after_a_position_past_the_end_are_read() {
         fn lock_down(path: &Path, on: bool) {
@@ -611,7 +660,15 @@ mod tests {
             }
             let _ = (path, on);
         }
-        for save_fails in [false, true] {
+        let rows = [(1, false), (0, false), (1, true), (0, true)];
+        for (kept, save_fails, strict) in [None, Some(0)]
+            .into_iter()
+            .flat_map(|strict| rows.map(|(k, f)| (k, f, strict)))
+        {
+            let options = |segment_bytes| Options {
+                strict,
+                ..options(segment_bytes)
+            };
             let (_dir, path) = test_queue_dir();
             let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
             for body in [b"kept", b"lost", b"gone"] {
@@ -621,9 +678,14 @@ mod tests {
             receiver.commit(3, None);
             drop((sender, receiver));
             let first = File::options().write(true).open(segment_filename(&path, 0));
-            first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
+            let left = kept * entry(b"kept").len() as u64;
+            first.unwrap().set_len(left).unwrap();
 
             lock_down(&path, save_fails);
+            if save_fails && File::create(path.join("probe")).is_ok() {
+                eprintln!("skipping: root or Windows can write to a read-only directory");
+                continue;
+            }
             let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
             lock_down(&path, false);
             for body in [b"aaaa", b"bbbb", b"cccc"] {
@@ -638,7 +700,7 @@ mod tests {
             assert_eq!(
                 read,
                 [b"aaaa", b"bbbb", b"cccc"],
-                "save fails: {save_fails}"
+                "{kept} kept, save fails: {save_fails}, strict: {strict:?}"
             );
         }
     }
@@ -829,6 +891,27 @@ mod tests {
             receiver.read(10, u64::MAX, None).is_err(),
             "the next read meets it"
         );
+    }
+
+    /// A segment is lost only where the queue's own directory has a later one
+    /// and lacks it, not where it came back after a failed open or the
+    /// directory is another.
+    #[cfg(unix)]
+    #[test]
+    fn a_segment_is_lost_only_from_the_queues_own_directory() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, receiver) = channel(&path, options(16)).unwrap();
+        for _ in 0..3 {
+            send(&mut sender, b"a-record-of-twenty-b");
+        }
+        assert!(!receiver.is_lost().unwrap(), "it is there");
+        std::fs::remove_file(segment_filename(&path, 0)).unwrap();
+        assert!(receiver.is_lost().unwrap());
+        let lock = path.join("recv.lock");
+        std::fs::rename(&lock, path.join("held.lock")).unwrap();
+        assert!(!receiver.is_lost().unwrap(), "no lock file");
+        std::fs::write(&lock, "").unwrap();
+        assert!(!receiver.is_lost().unwrap(), "another lock file");
     }
 
     /// The committed position is saved every 250 entries however they are

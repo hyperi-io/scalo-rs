@@ -28,7 +28,8 @@
 //! - `platform`: the OS verifier through `rustls-platform-verifier`, which
 //!   applies the Windows and macOS policy and revocation checks, plus the CA
 //!   files.
-//! - `bundle`: the CA files and nothing else, the exclusive pin.
+//! - `bundle`: the CA files and [`ClientTls::with_roots`]'s roots alone, the
+//!   exclusive pin.
 //!
 //! Key pins ([`SpkiPin`]) add a check on top of any choice: once the chain
 //! verifies, the server's public key must match one of them.
@@ -126,7 +127,9 @@ pub enum TlsError {
     },
 
     /// The resulting trust store has no roots (would trust nothing).
-    #[error("TLS: no trusted root: `trust: bundle` needs a CA file, or the OS root store is empty")]
+    #[error(
+        "TLS: no trusted root: `trust: bundle` needs a CA file or a root in memory, or the OS root store is empty"
+    )]
     EmptyTrustStore,
 
     /// rustls rejected the assembled configuration, or a certificate does not
