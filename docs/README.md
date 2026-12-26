@@ -52,7 +52,7 @@ Data plane:
 - [self-regulation.md](self-regulation.md): on by default. The three brains (MemoryGuard / ScalingPressure / UnifiedPressure), observe and tune.
 - [backpressure.md](backpressure.md): gate the source, never the sink. The per-stage brake/commit-token table, streaming sub-blocks.
 - [kafka-path.md](kafka-path.md): the three batch sizes, sizing profiles and librdkafka names, how the byte budget moves, wire compression.
-- [kafka-consumer.md](kafka-consumer.md): rebalance protocol, static membership, fatal-client rebuild, internal group ACLs, the partition-limited diagnostic.
+- [kafka-consumer.md](kafka-consumer.md): rebalance protocol, static membership, fatal-client rebuild, consumer group ACLs, the partition-limited diagnostic.
 - [kafka-clients.md](kafka-clients.md): which clients a transport builds, topic auto-discovery, the raw librdkafka overrides.
 
 ## Core pillars and runtime
@@ -102,6 +102,7 @@ Runtime:
 - [transport/backends-http.md](transport/backends-http.md): the HTTP backend, receive limits, acknowledgement.
 - [transport/syslog.md](transport/syslog.md): RFC 5424 and 3164 over TCP, TLS, UDP and RELP, the message format and config.
 - [transport/syslog-failures.md](transport/syslog-failures.md): how each syslog connection failure answers, RELP, the connect resolver.
+- [transport/listener-buffers.md](transport/listener-buffers.md): the receive buffer of the TCP receivers and binding your own.
 - [transport/syslog-receiving.md](transport/syslog-receiving.md): the syslog listeners, who they let in, UDP loss.
 - [transport/grpc.md](transport/grpc.md): gRPC `send_batch` blocks joined into one call.
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.

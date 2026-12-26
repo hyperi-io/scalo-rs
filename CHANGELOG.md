@@ -3,6 +3,27 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.87](https://github.com/hyperi-io/scalo-rs/compare/v2.14.86...v2.14.87) (2026-12-26)
+
+### Bug Fixes
+
+* **chart:** name each ConfigMap by its content ([672ac9e](https://github.com/hyperi-io/scalo-rs/commit/672ac9e54c87c91eb9c5bce0dfe1b35a1c2c5664))
+* **config:** apply an edit made while a service starts ([6a4e011](https://github.com/hyperi-io/scalo-rs/commit/6a4e011275a6b18b969a3fcd9ae124fcf700c42a))
+* **config:** report an env var that can't be read ([a2b730a](https://github.com/hyperi-io/scalo-rs/commit/a2b730aa757e0f8fc25be5789b6e934ecc175800))
+* **dlq:** reject a DLQ config with no backend ([f8e5112](https://github.com/hyperi-io/scalo-rs/commit/f8e51126c086da66683624a4ae35acb6c81cd074))
+* **grippo:** add a grippo-html feature ([90497f7](https://github.com/hyperi-io/scalo-rs/commit/90497f741115d3cf6a01a2f2c903ac4cfdf94254))
+* **grpc:** keep headers and send one call for send_batch_each ([17f11f1](https://github.com/hyperi-io/scalo-rs/commit/17f11f17150bd1466c6dc062ac1c629c0c37e385))
+* **kafka:** drop the admin's own consumer group ([b6c80a8](https://github.com/hyperi-io/scalo-rs/commit/b6c80a8ff66435a40bb21a920bc0d84a55fd9ae8))
+* **kafka:** retry a test broker that lost its port ([94c9a95](https://github.com/hyperi-io/scalo-rs/commit/94c9a952908766d2c438d836c4a92d87f1b00952))
+* **kafka:** warn when the password is a secret reference ([b3dff44](https://github.com/hyperi-io/scalo-rs/commit/b3dff4492dee8f387bf2fcfbaefdba1aa9416bc0))
+* let apps drop the metrics dependency and prime a config watch ([0ea426e](https://github.com/hyperi-io/scalo-rs/commit/0ea426ed54d8d903a3e59b2d533ff602e7a94994))
+* **logger:** limit line length during scrubbing ([0537c26](https://github.com/hyperi-io/scalo-rs/commit/0537c26fe86cae52fe2815c3d4420dca4b2da61a))
+* **metrics:** label the delivery guarantee by source ([9887c25](https://github.com/hyperi-io/scalo-rs/commit/9887c250d39ee5d655c177642b8639161b03a63e))
+* **otel:** skip exports to the app's OTLP listener ([e7902f2](https://github.com/hyperi-io/scalo-rs/commit/e7902f2f6a946784286af6becb578bda4598a93c))
+* **otlp:** keep maps and arrays with non-finite values ([187a908](https://github.com/hyperi-io/scalo-rs/commit/187a908349f894c50c82ee04969d7d14baae8bc3))
+* **otlp:** write a repeated attribute key once ([c6f115d](https://github.com/hyperi-io/scalo-rs/commit/c6f115d63352e0e0e45759c43a309cd6b593c9d8))
+* rust DevOps in a crate. Why not just call it what it is? Thanks Lee ([816b88c](https://github.com/hyperi-io/scalo-rs/commit/816b88caab204a0b44c9b267eb2fdc3d175b2332))
+
 ## [2.14.86](https://github.com/hyperi-io/scalo-rs/compare/v2.14.85...v2.14.86) (2026-12-22)
 
 ### Bug Fixes

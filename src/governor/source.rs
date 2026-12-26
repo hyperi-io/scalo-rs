@@ -102,6 +102,28 @@ pub trait PressureSource: Send + Sync {
     fn is_hard(&self) -> bool {
         false
     }
+
+    /// Whether [`max_hold`](UnifiedPressure::with_max_hold) can end a hold
+    /// while this source reads above `resume_below`. Default `true`, which
+    /// suits memory the process may never give back. Return `false` for a
+    /// count of waiting work that falls with no new intake.
+    fn hold_expires(&self) -> bool {
+        true
+    }
+}
+
+/// The value a source competes with for the level when it reads `raw`: `raw`
+/// for a HARD one, weighted for a SOFT one, with a stray weight kept in range.
+fn effective(raw: f64, weight: f64, is_hard: bool) -> f64 {
+    if is_hard {
+        return raw;
+    }
+    let weight = if weight.is_finite() {
+        weight.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    raw * weight
 }
 
 /// HARD pressure source backed by the [`MemoryGuard`].
@@ -145,6 +167,7 @@ impl PressureSource for MemoryPressureSource {
 pub struct AckHeldSource {
     held: Arc<AtomicU64>,
     ceiling: u64,
+    hold_expires: bool,
 }
 
 impl AckHeldSource {
@@ -155,7 +178,30 @@ impl AckHeldSource {
         Self {
             held,
             ceiling: ceiling.max(1),
+            hold_expires: true,
         }
+    }
+
+    /// Keep the hold for as long as this source reads above `resume_below`,
+    /// whatever `max_hold` is.
+    ///
+    /// Only for a count that falls with no new intake. A batch that waits for
+    /// more records before it flushes would keep intake paused for good.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::{Arc, atomic::AtomicU64};
+    /// use scalo::governor::{AckHeldSource, PressureSource};
+    ///
+    /// let waiting = Arc::new(AtomicU64::new(0));
+    /// let uploads = AckHeldSource::new(waiting, 2_048).without_expiry();
+    /// assert!(!uploads.hold_expires());
+    /// ```
+    #[must_use]
+    pub fn without_expiry(mut self) -> Self {
+        self.hold_expires = false;
+        self
     }
 }
 
@@ -170,6 +216,10 @@ impl PressureSource for AckHeldSource {
 
     fn is_hard(&self) -> bool {
         true
+    }
+
+    fn hold_expires(&self) -> bool {
+        self.hold_expires
     }
 }
 
@@ -238,7 +288,7 @@ pub struct SourceReading {
     /// Whether the source is HARD (raw, never masked).
     pub is_hard: bool,
     /// The value that competed for the combined level (raw for HARD,
-    /// `raw * weight` for SOFT).
+    /// `raw * weight` for SOFT, the weight clamped to `[0.0, 1.0]`).
     pub effective: f64,
 }
 
@@ -272,7 +322,8 @@ pub struct UnifiedPressure {
     /// plus one, so one compare-exchange ends exactly the hold that was read.
     hold: AtomicU64,
     /// Longest a hold lasts with the level above `resume_below`, in clock
-    /// nanoseconds. `0` is no bound.
+    /// nanoseconds, unless a source that doesn't expire keeps it. `0` is no
+    /// bound.
     max_hold_nanos: u64,
     /// Holds that reached `max_hold_nanos` and were ended by it.
     expired_holds: AtomicU64,
@@ -319,6 +370,9 @@ impl UnifiedPressure {
     /// level and the time held, and `self_regulation_max_hold_releases_total`
     /// counts it. The evaluation after that re-arms if the level is still at
     /// `pause_above`, so the latch still brakes a level that keeps rising.
+    ///
+    /// A source whose [`hold_expires`](PressureSource::hold_expires) is `false`
+    /// keeps the hold past `max_hold` until it reads `resume_below` or less.
     ///
     /// # Examples
     ///
@@ -369,10 +423,8 @@ impl UnifiedPressure {
 
     /// Add a source after construction.
     ///
-    /// Proves the governor accepts a new signal kind (e.g. a future CPU
-    /// source) with zero change to the gate API -- existing callers of
-    /// [`level`](Self::level) / [`should_hold`](Self::should_hold) are
-    /// untouched.
+    /// It counts in [`level`](Self::level) and
+    /// [`should_hold`](Self::should_hold) from the next read.
     pub fn add_source(&mut self, source: Arc<dyn PressureSource>) {
         self.sources.get_mut().push(source);
     }
@@ -399,23 +451,18 @@ impl UnifiedPressure {
     /// with no soft source wired the cost is nil.
     #[must_use]
     pub fn level(&self) -> f64 {
-        let mut hard_max = 0.0_f64;
-        let mut soft_max = 0.0_f64;
-        for src in self.sources.read().iter() {
-            let raw = src.sample().get();
-            if src.is_hard() {
-                hard_max = hard_max.max(raw);
-            } else {
-                let w = src.weight();
-                let w = if w.is_finite() {
-                    w.clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                soft_max = soft_max.max(raw * w);
-            }
-        }
-        hard_max.max(soft_max)
+        self.max_effective(|_| true)
+    }
+
+    /// The highest effective reading over the sources `pick` keeps, `0.0` when
+    /// it keeps none.
+    fn max_effective(&self, pick: impl Fn(&dyn PressureSource) -> bool) -> f64 {
+        self.sources
+            .read()
+            .iter()
+            .filter(|src| pick(src.as_ref()))
+            .map(|src| effective(src.sample().get(), src.weight(), src.is_hard()))
+            .fold(0.0, f64::max)
     }
 
     /// Hysteretic hold latch over [`level`](Self::level), bounded in time.
@@ -425,7 +472,9 @@ impl UnifiedPressure {
     /// - Not held and `level >= pause_above` -> arm, return `true`.
     /// - Held for [`max_hold`](Self::with_max_hold) with the level still above
     ///   `resume_below` -> release for this one caller, return `false`. The
-    ///   next evaluation re-arms if the level is still at `pause_above`.
+    ///   next evaluation re-arms if the level is still at `pause_above`. A
+    ///   source that [doesn't expire](PressureSource::hold_expires) and reads
+    ///   above `resume_below` keeps the hold instead.
     /// - Otherwise -> return the current latch state (the band holds it).
     ///
     /// Beyond [`level`](Self::level) it loads the latch word and, with
@@ -448,13 +497,25 @@ impl UnifiedPressure {
         self.evaluate(false)
     }
 
-    /// Whether the hold in force has lasted `max_hold`, so the next admitting
-    /// caller ends it. Reads the latch word and the clock, never the level.
+    /// Whether the next admitting caller ends the hold in force for having
+    /// lasted `max_hold`.
     pub(crate) fn hold_reached_max(&self) -> bool {
         let hold = self.hold.load(Ordering::Acquire);
-        hold != 0
-            && self.max_hold_nanos != 0
-            && self.clock.now_nanos().saturating_sub(hold - 1) >= self.max_hold_nanos
+        hold != 0 && self.expired_after(hold).is_some()
+    }
+
+    /// How long the hold read as `hold` has lasted, once `max_hold` can end it.
+    /// Samples the sources that don't expire, and only past `max_hold`.
+    fn expired_after(&self, hold: u64) -> Option<u64> {
+        if self.max_hold_nanos == 0 {
+            return None;
+        }
+        let held_for = self.clock.now_nanos().saturating_sub(hold - 1);
+        if held_for < self.max_hold_nanos {
+            return None;
+        }
+        let kept = self.max_effective(|src| !src.hold_expires()) > self.hyst.read().resume_below;
+        (!kept).then_some(held_for)
     }
 
     /// Holds that `max_hold` has ended since the latch was built.
@@ -497,16 +558,11 @@ impl UnifiedPressure {
         true
     }
 
-    /// End the hold read as `hold` once it has lasted `max_hold`, for exactly
-    /// one caller.
+    /// End the hold read as `hold` once `max_hold` can, for exactly one caller.
     fn end_expired_hold(&self, hold: u64, level: f64) -> bool {
-        if self.max_hold_nanos == 0 {
+        let Some(held_for) = self.expired_after(hold) else {
             return false;
-        }
-        let held_for = self.clock.now_nanos().saturating_sub(hold - 1);
-        if held_for < self.max_hold_nanos {
-            return false;
-        }
+        };
         // Fails when a racing caller ended this hold, or released and re-armed it.
         if self
             .hold
@@ -576,7 +632,7 @@ impl UnifiedPressure {
             let raw = src.sample().get();
             let weight = src.weight();
             let is_hard = src.is_hard();
-            let effective = if is_hard { raw } else { raw * weight };
+            let effective = effective(raw, weight, is_hard);
             if is_hard {
                 hard_max = hard_max.max(raw);
             } else {
@@ -615,6 +671,7 @@ mod tests {
         value: AtomicU64,
         weight: f64,
         hard: bool,
+        hold_expires: bool,
     }
 
     impl MockSource {
@@ -624,7 +681,13 @@ mod tests {
                 value: AtomicU64::new(value.to_bits()),
                 weight,
                 hard,
+                hold_expires: true,
             }
+        }
+
+        fn without_expiry(mut self) -> Self {
+            self.hold_expires = false;
+            self
         }
 
         fn set(&self, value: f64) {
@@ -644,6 +707,9 @@ mod tests {
         }
         fn is_hard(&self) -> bool {
             self.hard
+        }
+        fn hold_expires(&self) -> bool {
+            self.hold_expires
         }
     }
 
@@ -729,8 +795,6 @@ mod tests {
         );
     }
 
-    /// The adversarial proving test.
-    ///
     /// Drives one `UnifiedPressure` through the full pause/resume cycle and
     /// proves the two riskiest invariants:
     ///   1. a saturated SOFT signal at weight 0.5 cannot force a hold the
@@ -1014,8 +1078,8 @@ mod tests {
         assert_eq!(latch.expired_holds(), 2);
     }
 
-    /// Falling to `resume_below` releases at once, as it always did, and is
-    /// not counted as an expired hold.
+    /// Falling to `resume_below` releases at once and is not counted as an
+    /// expired hold.
     #[test]
     fn a_level_at_resume_below_releases_as_before() {
         let (latch, mem, now) = timed_latch(0.85);
@@ -1042,6 +1106,77 @@ mod tests {
         now.store(10 * 24 * 3600 * SECOND, Ordering::Relaxed);
         assert!(latch.should_hold(), "ten days in the band, still held");
         assert_eq!(latch.expired_holds(), 0);
+    }
+
+    /// A source that doesn't expire keeps the hold past `max_hold` until it
+    /// reads `resume_below`, whatever the memory source reads beside it.
+    #[test]
+    fn a_source_without_expiry_keeps_the_hold_past_max_hold() {
+        // (name, backlog weight, HARD, backlog past max_hold, memory, still held)
+        let cases = [
+            ("full", 1.0, true, 1.0, 0.0, true),
+            ("in the band", 1.0, true, 0.70, 0.0, true),
+            ("in the band, memory over", 1.0, true, 0.70, 0.85, true),
+            ("at resume_below, memory over", 1.0, true, 0.65, 0.85, false),
+            ("at resume_below", 1.0, true, 0.65, 0.65, false),
+            ("SOFT, over once weighted", 0.9, false, 1.0, 0.0, true),
+            (
+                "SOFT, under once weighted, memory over",
+                0.5,
+                false,
+                1.0,
+                0.85,
+                false,
+            ),
+        ];
+        for (name, weight, hard, backlog_after, mem_after, held) in cases {
+            let (latch, mem, now) = timed_latch(0.85);
+            let backlog = Arc::new(MockSource::new("backlog", 1.0, weight, hard).without_expiry());
+            latch.attach_source(Arc::clone(&backlog) as Arc<dyn PressureSource>);
+            assert!(latch.should_hold(), "{name}: arms");
+
+            backlog.set(backlog_after);
+            mem.set(mem_after);
+            now.store(30 * SECOND, Ordering::Relaxed);
+            if !held {
+                assert!(!latch.should_hold(), "{name}: ends at max_hold");
+                continue;
+            }
+            for periods in [1, 2, 100] {
+                now.store(periods * 30 * SECOND, Ordering::Relaxed);
+                assert!(!latch.hold_reached_max(), "{name}: no window, {periods}");
+                assert!(latch.should_hold(), "{name}: held, {periods}");
+            }
+            assert_eq!(latch.expired_holds(), 0, "{name}");
+            backlog.set(0.0);
+            mem.set(0.0);
+            assert!(!latch.should_hold(), "{name}: releases once it drains");
+        }
+    }
+
+    /// Uploads held at their ceiling for 95 s: by default one caller is let
+    /// through every 30 s, and `without_expiry` lets none through.
+    #[test]
+    fn held_uploads_let_nothing_through_without_expiry() {
+        for (expires, expected) in [(true, 3), (false, 0)] {
+            let (latch, _mem, now) = timed_latch(0.0);
+            let waiting = Arc::new(AtomicU64::new(2_048));
+            let mut source = AckHeldSource::new(Arc::clone(&waiting), 2_048);
+            if !expires {
+                source = source.without_expiry();
+            }
+            latch.attach_source(Arc::new(source));
+
+            let mut let_through = 0;
+            for second in 0..=95 {
+                now.store(second * SECOND, Ordering::Relaxed);
+                let_through += u32::from(!latch.should_hold());
+            }
+            assert_eq!(let_through, expected, "expires: {expires}");
+
+            waiting.store(0, Ordering::Relaxed);
+            assert!(!latch.should_hold(), "expires: {expires}, drained");
+        }
     }
 
     /// A caller that admits nothing sees an expired hold as held, and leaves

@@ -27,7 +27,8 @@ pub(crate) use header::Header;
 pub(crate) use queue::Taken;
 #[cfg(feature = "spool")]
 pub(crate) use queue::segment_filename;
-pub(crate) use queue::{Held, Options, Receiver, SHAPE_BYTES, Sender, Shape, channel, segments};
+pub(crate) use queue::{Held, Options, Receiver, SHAPE_BYTES, Sender, Shape};
+pub(crate) use queue::{channel, lock_queue, open_locked, segments};
 #[cfg(feature = "spool")]
 pub(crate) use state::Unsaved;
 #[cfg(all(test, feature = "spool"))]

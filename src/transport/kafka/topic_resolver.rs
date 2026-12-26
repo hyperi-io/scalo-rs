@@ -337,7 +337,10 @@ impl TopicResolver {
         interval: std::time::Duration,
         shutdown: tokio_util::sync::CancellationToken,
     ) -> TopicRefreshHandle {
-        let initial = self.resolve().unwrap_or_default();
+        let initial = self.resolve().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "First topic listing failed, starting with no topics");
+            Vec::new()
+        });
         Arc::new(self).refresh_from(initial, interval, shutdown)
     }
 

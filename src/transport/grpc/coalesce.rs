@@ -40,7 +40,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::config::CoalesceConfig;
-use super::{BodyLimit, Framed, Wire, bodies_within};
+use super::{Answer, BodyLimit, Framed, Wire, bodies_within};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::types::SendResult;
 
@@ -81,16 +81,16 @@ impl Deadline {
 /// The answer to a caller whose deadline passed with its block unsent:
 /// `Backpressured`, so it sends again, counted as a wait that ran out rather
 /// than as a failed call.
-fn timed_out() -> SendResult {
+fn timed_out() -> Answer {
     #[cfg(feature = "metrics")]
     metrics::counter!("transport_coalesced_timeouts_total", "transport" => "grpc").increment(1);
-    SendResult::Backpressured
+    SendResult::Backpressured.into()
 }
 
 /// What the stage tells a caller about the call that carried its block.
 enum Joined {
     /// The call's result.
-    Answered(SendResult),
+    Answered(Answer),
     /// The receiver refused a call that carried other blocks too, for good or
     /// `ResourceExhausted`, so the caller sends its block again on its own.
     Alone,
@@ -239,9 +239,9 @@ impl Coalescer {
         frame: impl FnOnce() -> Vec<Framed> + Send,
         deadline: Deadline,
         again: impl FnOnce() -> Vec<Framed>,
-    ) -> SendResult {
+    ) -> Answer {
         if framed == 0 {
-            return SendResult::Ok;
+            return SendResult::Ok.into();
         }
         let mut closing = self.closing.subscribe();
         let sent = async move {
@@ -256,7 +256,7 @@ impl Coalescer {
             // resends hold records at once. A closed transport has none.
             let _slot = match deadline.bound(self.slots.acquire()).await {
                 None => return timed_out(),
-                Some(Err(_)) => return SendResult::Backpressured,
+                Some(Err(_)) => return SendResult::Backpressured.into(),
                 Some(Ok(slot)) => slot,
             };
             if deadline.passed() {
@@ -266,13 +266,13 @@ impl Coalescer {
             // Boxed, as it runs only here, so every send_batch future stays small.
             Box::pin(
                 self.wire
-                    .send_bodies(bodies_within(records, self.limits.body)),
+                    .answer_to(bodies_within(records, self.limits.body)),
             )
             .await
         };
         tokio::select! {
             biased;
-            _ = closing.wait_for(|closed| *closed) => SendResult::Backpressured,
+            _ = closing.wait_for(|closed| *closed) => SendResult::Backpressured.into(),
             result = sent => result,
         }
     }
@@ -336,7 +336,7 @@ impl Coalescer {
         };
         // Unanswered only when the call's task was dropped mid-call, and the
         // records may have been sent, so the caller sends them again.
-        Ok(answered.unwrap_or(Joined::Answered(SendResult::Backpressured)))
+        Ok(answered.unwrap_or(Joined::Answered(SendResult::Backpressured.into())))
     }
 }
 
@@ -465,20 +465,20 @@ async fn send_taken(wire: Wire, slot: OwnedSemaphorePermit, taken: Vec<Item>, bo
             let _ = reply.send(Joined::Alone);
         }
     } else {
-        answer(replies, sent.result);
+        answer(replies, sent);
     }
 }
 
 /// Answer every caller in a call with its result. A caller that has gone needs
 /// no answer.
-fn answer(replies: Vec<oneshot::Sender<Joined>>, result: SendResult) {
+fn answer(replies: Vec<oneshot::Sender<Joined>>, sent: Answer) {
     let mut replies = replies.into_iter();
     let last = replies.next_back();
     for reply in replies {
-        let _ = reply.send(Joined::Answered(result.clone()));
+        let _ = reply.send(Joined::Answered(sent.clone()));
     }
     if let Some(reply) = last {
-        let _ = reply.send(Joined::Answered(result));
+        let _ = reply.send(Joined::Answered(sent));
     }
 }
 
@@ -737,6 +737,7 @@ mod tests {
             stage
                 .send(framed, block, super::Deadline::after(0), again)
                 .await
+                .result
         })
     }
 
@@ -1553,7 +1554,7 @@ mod tests {
         );
         assert!(matches!(
             waiting.await,
-            Ok(super::Joined::Answered(SendResult::Backpressured))
+            Ok(super::Joined::Answered(sent)) if matches!(sent.result, SendResult::Backpressured)
         ));
         let (live, _waiting) = item(false, never);
         let settled = Arc::clone(&live.settled);

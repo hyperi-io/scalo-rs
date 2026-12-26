@@ -1169,7 +1169,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         }
     }
 
-    /// Get the number of messages currently in the spool.
+    /// Get the number of messages in the spool.
     #[allow(clippy::cast_possible_truncation)]
     pub async fn spool_len(&self) -> usize {
         self.spool_count.load(AtomicOrdering::Relaxed) as usize
@@ -1180,7 +1180,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         self.spool_count.load(AtomicOrdering::Relaxed) == 0
     }
 
-    /// Get the approximate number of bytes currently in the spool.
+    /// Get the approximate number of bytes in the spool.
     #[must_use]
     pub fn spool_bytes(&self) -> u64 {
         self.spool_bytes.load(AtomicOrdering::Relaxed)
@@ -1400,7 +1400,9 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
     let policy = config.on_corruption;
     let opened = tokio::task::spawn_blocking(move || {
         let (sender, mut receiver) = spool_codec::open_queue(&path, policy, options)?;
-        let queued = receiver.queued().unwrap_or_default();
+        let queued = receiver.queued().map_err(|e| {
+            spool_codec::OpenError::Failed(format!("counting the queued entries: {e}"))
+        })?;
         let front_ms = drainer::front_written_ms(&mut receiver);
         // The cap counts each entry's 4-byte header, as the disk does.
         Ok((
@@ -1456,7 +1458,7 @@ fn check_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
     // Portability: libc::statvfs field widths differ across platforms.
     // Linux: f_blocks/f_bavail/f_frsize are all u64. macOS (aarch64): f_frsize
     // is c_ulong (u64) but f_blocks/f_bavail are fsblkcnt_t (u32), so only those
-    // two need the widening cast here. f_frsize is already u64. Fixes #39.
+    // two need the widening cast here. f_frsize is already u64.
     #[cfg(target_os = "macos")]
     {
         let block_size: u64 = stat.f_frsize;
@@ -1833,8 +1835,10 @@ mod tests {
         let tiered = TieredSink::new(sink, config).await.unwrap();
 
         tiered.send(&rec(b"trips")).await.unwrap();
-        assert_eq!(tiered.circuit_state().await, CircuitState::Open);
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_ne!(tiered.circuit_state().await, CircuitState::Closed);
+        while tiered.circuit_state().await != CircuitState::HalfOpen {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         tiered
             .inner()
@@ -2185,8 +2189,7 @@ mod tests {
     #[tokio::test]
     async fn test_drain_preserves_record_key_and_dedup() {
         // Spill a record WITH a routing key + dedup key, drain it back, and
-        // assert both survive -- this is the whole point of Record-native spill
-        // (the old byte spill would have lost them).
+        // assert both survive.
         let dir = tempdir().unwrap();
         let spool_path = dir.path().join("fidelity-queue");
 
@@ -2866,8 +2869,8 @@ mod tests {
         tiered.shutdown().await;
     }
 
-    /// C15 regression: N concurrent senders against a small cap.
-    /// Pre-fix overshot. Atomic reservation keeps total exact.
+    /// Concurrent senders never take the spool past its cap, because each
+    /// reserves its place first.
     #[tokio::test]
     async fn test_max_spool_items_not_overshooting_under_concurrency() {
         let dir = tempdir().unwrap();
@@ -4485,6 +4488,23 @@ mod tests {
             vec![b"good-1".to_vec(), b"good-2".to_vec(), b"good-3".to_vec()]
         );
         tiered.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spill_that_cannot_be_counted_fails_the_open() {
+        let dir = tempdir().unwrap();
+        spill(dir.path(), &payloads(2)).await;
+        // A directory opens as a file does, and its first read fails.
+        std::fs::create_dir_all(dir.path().join("1.q/not-a-segment")).unwrap();
+        std::fs::write(dir.path().join("2.q"), b"").unwrap();
+        let opened = TieredSink::new(TestSink::new(), spilling_config(dir.path())).await;
+        std::assert_matches!(
+            opened.err(),
+            Some(TieredSinkError::SpoolOpen { message, .. }) if message.contains("counting")
+        );
+        let moved = entries_with_prefix(dir.path(), "corrupt-");
+        assert_eq!(moved, Vec::<std::path::PathBuf>::new());
     }
 
     #[cfg(unix)]

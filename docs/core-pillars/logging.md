@@ -82,9 +82,17 @@ One writer thread writes every line to stderr. A logging thread formats and mask
 
 The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_bytes` (8 MiB). With a fifth of it or less free, TRACE, DEBUG and INFO lines are dropped. WARN and ERROR wait up to 10 ms for room, then drop. A `security` event or one with an `audit` field is always queued. Drops are counted in `log_lines_dropped_total{level}` with `metrics` on, and failed writes in `log_write_errors_total`. The writer thread writes a WARN line with the drops per level at most every 10 seconds, straight to stderr so a full queue can't drop it.
 
-A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut, because container runtimes split a line past 16 KiB. A JSON line keeps its framing: the longest strings in `fields` are cut first, each to no less than 64 bytes, and `"truncated":true` ends `fields`. A line of many short fields stays over the limit and is marked. A text line loses its colour and ends `truncated=true`.
-
 At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. Before a panic message, on every platform, it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+
+## Long lines
+
+A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut before the scrub reads it, and again after it if the masks made it longer. That bounds what one line costs to scrub. Raising the limit raises that cost. It also fits container runtimes, which split a line past 16 KiB. JSON text, in `message` or any other field, reads `<elided>` when the cut before the scrub would land in it. So does a `value` whose `name` was.
+
+- A JSON line stays whole JSON, and `"truncated":true` ends `fields`. The longest strings in `fields` and `span` are cut first, each at 128 bytes or later. At most 16 strings of a JSON line are cut. Any other that would be is `<elided>`.
+- When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the largest first and the last logged first on a tie. Then whole fields go, the span's before the event's and the last logged first. The message is the last to go, unless it's JSON text or the digits rule below takes it.
+- A text line loses its colour and ends `truncated=true`.
+- The scrub reads the text twice, with and without 4,096 characters past the cut. What both agree on is kept, back to the last space. One with no space left is `<elided>`. A private key whose end is past the cut goes from its first line. If the masks make the line too long again, it's cut a second time at any character.
+- Any value with 6 or more digits in it is `<elided>` when a key beside it that says what the object is, such as `type`, `kind` or `method`, was `<elided>` or dropped.
 
 ---
 
@@ -144,6 +152,8 @@ if log_debounced(&LAST_WARN, 5_000) { tracing::warn!("udp recv backlog"); }
 
 Pair sampled / debounced calls with a metric counter -- the helper gates
 emission, the metric has the count.
+
+When you log text a sender controls, cut it to a short prefix and gate the call with `log_debounced`.
 
 For service-wide dedup of identical events (different sites, same signature), set
 `LOG_THROTTLE_ENABLED=1`. The `tracing-throttle` layer dedups by event signature

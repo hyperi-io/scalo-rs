@@ -63,7 +63,7 @@ What "accepted" means depends on the backend:
 | Kafka | Acknowledged by the broker |
 | HTTP | The endpoint returned a 2xx status |
 
-A file write can still be lost to a power loss before write-back, unless `file.durable: true` syncs each batch to disk first. Kafka acknowledges under the producer's `acks` setting, and the barrier waits up to `kafka.send_timeout_ms` -- see [The Kafka barrier](dlq-kafka.md#the-kafka-barrier). The HTTP barrier adds no wait: the write waited for the response.
+A source record is acknowledged once its entry is accepted. With `file.durable: false`, the default, that is before the entry is on disk. A crash of the app loses nothing. A power loss or a node crash loses what the kernel hadn't written back. Those records don't come again. `file.durable: true` syncs each batch to disk first. Kafka acknowledges under the producer's `acks` setting, and the barrier waits up to `kafka.send_timeout_ms` -- see [The Kafka barrier](dlq-kafka.md#the-kafka-barrier). The HTTP barrier adds no wait: the write waited for the response.
 
 An entry refused at admission (`try_send` returning `QueueFull`) never reached the queue, so `flush()` does not cover it -- `dropped()` does.
 

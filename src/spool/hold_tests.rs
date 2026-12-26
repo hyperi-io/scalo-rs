@@ -12,6 +12,9 @@ use super::*;
 use crate::spool::kept::fault::{self, Fault};
 use tempfile::tempdir;
 
+/// A disk that can't return the bytes.
+const EIO: i32 = if cfg!(windows) { 1117 } else { 5 };
+
 /// Bytes on disk of one `record-N` entry: header, prefix, body.
 const ENTRY: usize = 4 + spool_codec::PREFIX_LEN + 8;
 
@@ -343,8 +346,8 @@ async fn hidden_record(hide: Hidden, reopen: bool, bad: usize, links: bool) {
     let at = ENTRY as u64;
     let receiver = &mut live(&mut spool.queue).unwrap().receiver;
     match hide {
-        Hidden::LengthUnread => receiver.break_reads(at..at + 4),
-        Hidden::BodyUnread => receiver.break_reads(2 * at - 1..2 * at),
+        Hidden::LengthUnread => receiver.break_reads(at..at + 4, EIO),
+        Hidden::BodyUnread => receiver.break_reads(2 * at - 1..2 * at, EIO),
         _ => {}
     }
     assert_reads(&mut spool, [bad * 3], what).await;
@@ -372,7 +375,9 @@ async fn hidden_record(hide: Hidden, reopen: bool, bad: usize, links: bool) {
         assert_eq!(aside.stored_bytes, at - 4, "{what}");
         assert_reads(&mut spool, [bad * 3 + 2], what).await;
     }
-    assert_eq!(spool.len(), 7 - bad * 3, "{what}");
+    let left = 7 - bad * 3;
+    let bytes = (left * (ENTRY - 4)) as u64;
+    assert_eq!((spool.len(), spool.queued_bytes()), (left, bytes), "{what}");
     // A segment cut short under an open queue was counted at its full length.
     if reopen || !matches!(hide, Hidden::Torn(_)) {
         let on_disk: usize = segments(&path)
@@ -435,7 +440,7 @@ async fn failed_set_aside(hide: Option<Hidden>, failure: Failure, links: bool) {
     let last = ENTRY as u64 - 1;
     let break_body = |spool: &mut Spool| {
         let receiver = &mut live(&mut spool.queue).unwrap().receiver;
-        receiver.break_reads(last..last + 1);
+        receiver.break_reads(last..last + 1, EIO);
     };
     match hide {
         None => flip(&path.join("0.q"), ENTRY - 1, 0xFF),
@@ -464,6 +469,7 @@ async fn failed_set_aside(hide: Option<Hidden>, failure: Failure, links: bool) {
     if unsure && renamed {
         // A restart may read on from the next segment, so the queue does too.
         assert!(failed.unwrap().unwrap().whole_segment, "{what}");
+        assert_eq!(spool.peek().await.unwrap(), Some(record(3)), "{what}");
         if failure == Failure::Position {
             block_position(&path, false);
         }
@@ -597,10 +603,40 @@ async fn a_full_disk_at_open_leaves_the_end_in_place() {
     }
 }
 
+/// A last record that fails its CRC stays too, in a segment with no end marker.
+/// Setting it aside reads on from the next segment.
+#[tokio::test]
+async fn a_failed_last_record_left_by_a_full_disk_is_set_aside_once() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("full");
+    drop(filled(&path, 3).await);
+    flip(&path.join("0.q"), 3 * ENTRY - 1, 0xFF);
+    let config = holding(&path);
+    fault::set(Fault::Full);
+    let opened = open_queue(&path, config.on_corruption, options(&config));
+    fault::set(Fault::None);
+    drop(opened.unwrap());
+
+    let mut spool = Spool::open(config).await.unwrap();
+    spool.push(&record(9)).await.unwrap();
+    assert_reads(&mut spool, 0..2, "before it").await;
+    assert_held(&mut spool, "the last record").await;
+    let aside = spool.set_front_aside().await.unwrap().unwrap();
+    assert_eq!(aside.offset, 2 * ENTRY as u64);
+    assert_eq!(aside.stored_bytes, ENTRY as u64 - 4);
+    assert!(!aside.whole_segment);
+    assert_eq!(spool.len(), 1);
+    assert!(!path.join("0.q").exists(), "the queue has left it");
+    assert_reads(&mut spool, [9], "after it").await;
+    assert_drained(&mut spool, "after it").await;
+    assert_eq!(copies(&path), [aside.path]);
+}
+
 /// Releases before 2.14.87 could end a segment more than once.
 #[tokio::test]
 async fn a_segment_with_more_end_markers_is_sound() {
-    for more in [1, 3, 500] {
+    // 1,024 markers fill the smallest read buffer.
+    for more in [1, 3, 1023, 1024, 5000] {
         let what = &format!("{more} more");
         let dir = tempdir().unwrap();
         let path = dir.path().join("ended");
@@ -615,31 +651,274 @@ async fn a_segment_with_more_end_markers_is_sound() {
     }
 }
 
-/// `clear` empties the queue whatever is damaged in it.
+/// `clear` empties the queue whatever is damaged in it, under every policy.
 #[tokio::test]
 async fn clear_drops_damaged_records_too() {
+    for policy in [
+        CorruptionPolicy::Quarantine,
+        CorruptionPolicy::Fail,
+        CorruptionPolicy::Hold,
+    ] {
+        clear_drops_damage(policy).await;
+    }
+}
+
+async fn clear_drops_damage(policy: CorruptionPolicy) {
     let hidden = [
         Hidden::Length,
         Hidden::LongLength,
         Hidden::Torn(10),
         Hidden::Marker,
         Hidden::Zeros,
+        Hidden::LengthUnread,
+        Hidden::BodyUnread,
     ];
     for hide in hidden {
         for bad in [0, 2] {
-            let what = &format!("{hide:?} in segment {bad}");
+            // Nothing cuts a segment under an open queue, and only the segment
+            // being read can be made to fail.
+            if bad == 2
+                && matches!(
+                    hide,
+                    Hidden::Torn(_) | Hidden::LengthUnread | Hidden::BodyUnread
+                )
+            {
+                continue;
+            }
+            let what = &format!("{policy:?}: {hide:?} in segment {bad}");
             let dir = tempdir().unwrap();
             let path = dir.path().join("cleared");
-            let mut spool = filled(&path, 9).await;
-            // A segment cut under an open queue ends sooner than was published.
-            if bad == 0 || !matches!(hide, Hidden::Torn(_)) {
-                damage(&path.join(format!("{bad}.q")), hide);
+            drop(filled(&path, 9).await);
+            let config = holding(&path).on_corruption(policy);
+            let mut spool = Spool::open(config).await.unwrap();
+            damage(&path.join(format!("{bad}.q")), hide);
+            let at = ENTRY as u64;
+            let receiver = &mut live(&mut spool.queue).unwrap().receiver;
+            match hide {
+                Hidden::LengthUnread => receiver.break_reads(at..at + 4, EIO),
+                Hidden::BodyUnread => receiver.break_reads(2 * at - 1..2 * at, EIO),
+                _ => {}
             }
             spool.clear().unwrap();
             assert_drained(&mut spool, what).await;
             assert!(copies(&path).is_empty(), "{what}");
         }
     }
+}
+
+/// A push into a segment with room, behind a damaged record, is read back once
+/// the damage is cleared or moved aside, and after a restart.
+#[tokio::test]
+async fn a_push_behind_damage_in_the_open_segment_is_read() {
+    let policies = [
+        CorruptionPolicy::Quarantine,
+        CorruptionPolicy::Fail,
+        CorruptionPolicy::Hold,
+    ];
+    for policy in policies {
+        for hide in [Hidden::Length, Hidden::LongLength, Hidden::Marker] {
+            for clear in [true, false] {
+                let what = &format!("{policy:?}, {hide:?}, clear {clear}");
+                let dir = tempdir().unwrap();
+                let path = dir.path().join("roomy");
+                let config = holding(&path).on_corruption(policy).segment_bytes(1 << 20);
+                let mut spool = Spool::open(config.clone()).await.unwrap();
+                for i in 0..3 {
+                    spool.push(&record(i)).await.unwrap();
+                }
+                damage(&path.join("0.q"), hide);
+                if clear {
+                    spool.clear().unwrap();
+                } else {
+                    assert_eq!(spool.pop_front().await.unwrap(), Some(record(0)), "{what}");
+                    if policy == CorruptionPolicy::Hold {
+                        assert_held(&mut spool, what).await;
+                        spool.set_front_aside().await.unwrap().unwrap();
+                    } else {
+                        // The queue is quarantined.
+                        assert_eq!(spool.pop_front().await.unwrap(), None, "{what}");
+                    }
+                }
+                for i in [3, 4] {
+                    spool.push(&record(i)).await.unwrap();
+                }
+                assert_eq!(spool.len(), 2, "{what}");
+                assert_reads(&mut spool, [3], what).await;
+                drop(spool);
+                let mut spool = Spool::open(config).await.unwrap();
+                assert_reads(&mut spool, [4], what).await;
+                assert_drained(&mut spool, what).await;
+            }
+        }
+    }
+}
+
+/// The last record's length is 1 to 4 bytes too long, which the marker that
+/// ends the segment would fill.
+#[tokio::test]
+async fn a_length_just_past_the_open_segment_is_moved_aside_once() {
+    for over in 1..=4 {
+        let what = &format!("{over} over");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("over");
+        let mut spool = filled(&path, 3).await;
+        let header = yaque::Header::for_len(ENTRY - 4 + over).unwrap();
+        overwrite(&path.join("0.q"), 2 * ENTRY, &header.encode());
+        assert_reads(&mut spool, 0..2, what).await;
+        assert_held(&mut spool, what).await;
+        let aside = spool.set_front_aside().await.unwrap().unwrap();
+        assert!(aside.whole_segment, "{what}");
+        assert_eq!(aside.offset, 2 * ENTRY as u64, "{what}");
+        spool.push(&record(9)).await.unwrap();
+        assert_reads(&mut spool, [9], what).await;
+        assert_drained(&mut spool, what).await;
+        assert_eq!(copies(&path).len(), 1, "{what}: kept once");
+    }
+}
+
+/// A segment moved out of the directory loses its own records. A directory
+/// that went away loses none.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
+    for policy in [
+        CorruptionPolicy::Quarantine,
+        CorruptionPolicy::Fail,
+        CorruptionPolicy::Hold,
+    ] {
+        let what = &format!("{policy:?}");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("gone");
+        drop(filled(&path, 15).await);
+        remove(&path.join("1.q"));
+        let config = holding(&path).on_corruption(policy);
+        let mut spool = Spool::open(config).await.unwrap();
+        assert_eq!(spool.len(), 12, "{what}");
+        assert_reads(&mut spool, 0..3, what).await;
+        assert_reads(&mut spool, 6..9, what).await;
+
+        let away = dir.path().join("away");
+        tokio::fs::rename(&path, &away).await.unwrap();
+        std::assert_matches!(spool.pop_front().await, Err(SpoolError::Io(_)), "{what}");
+        tokio::fs::create_dir(&path).await.unwrap();
+        let read = spool.pop_front().await;
+        std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: an empty one");
+        tokio::fs::remove_dir_all(&path).await.unwrap();
+        tokio::fs::rename(&away, &path).await.unwrap();
+        assert_reads(&mut spool, 9..15, what).await;
+        assert_drained(&mut spool, what).await;
+    }
+}
+
+/// `pop` takes the record `peek` returned, under every policy.
+#[tokio::test]
+async fn a_pop_takes_the_record_a_peek_returned() {
+    for policy in [
+        CorruptionPolicy::Quarantine,
+        CorruptionPolicy::Fail,
+        CorruptionPolicy::Hold,
+    ] {
+        let dir = tempdir().unwrap();
+        let config = holding(&dir.path().join("popped")).on_corruption(policy);
+        let mut spool = Spool::open(config).await.unwrap();
+        for i in 0..4 {
+            spool.push(&record(i)).await.unwrap();
+        }
+        for i in 0..4 {
+            let front = spool.peek().await.unwrap();
+            assert_eq!(front, Some(record(i)), "{policy:?}");
+            spool.pop().await.unwrap();
+            assert_eq!(spool.len(), 3 - i, "{policy:?}");
+        }
+        assert_eq!(spool.peek().await.unwrap(), None, "{policy:?}");
+    }
+}
+
+/// A host out of memory or file handles is no damage: nothing is set aside or
+/// cleared, and the records read once it recovers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_error_sets_nothing_aside() {
+    // ENOMEM, ENFILE, EMFILE, EACCES
+    for code in [12, 23, 24, 13] {
+        let what = &format!("error {code}");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("host");
+        let mut spool = filled(&path, 3).await;
+        let last = ENTRY as u64 - 1;
+        let break_reads = |spool: &mut Spool, offsets| {
+            let receiver = &mut live(&mut spool.queue).unwrap().receiver;
+            receiver.break_reads(offsets, code);
+        };
+        break_reads(&mut spool, last..last + 1);
+        let failed = [
+            ("set aside", spool.set_front_aside().await.map(drop)),
+            ("clear", spool.clear()),
+        ];
+        for (call, failed) in failed {
+            std::assert_matches!(
+                failed,
+                Err(SpoolError::Io(e)) if e.raw_os_error() == Some(code),
+                "{what}: {call}"
+            );
+        }
+        assert!(copies(&path).is_empty(), "{what}");
+        assert_eq!(spool.len(), 3, "{what}");
+        // A length the host can't read is no damaged length.
+        break_reads(&mut spool, 0..4);
+        let queue = live(&mut spool.queue).unwrap();
+        let after = queue.receiver.after_front();
+        assert_eq!(after.unwrap_err().raw_os_error(), Some(code), "{what}");
+        break_reads(&mut spool, 0..0);
+        assert_reads(&mut spool, 0..3, what).await;
+        assert_drained(&mut spool, what).await;
+    }
+}
+
+/// Lets the host read `segment`, or refuses it. Whether it's then refused,
+/// which it never is for root.
+#[cfg(unix)]
+fn refuse(segment: &Path, on: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = std::fs::Permissions::from_mode(if on { 0o000 } else { 0o644 });
+    std::fs::set_permissions(segment, mode).unwrap();
+    std::fs::File::open(segment).is_err()
+}
+
+/// Puts a directory in place of `segment`. It opens as a file does and its
+/// reads fail, and the name in it gives it a size on every filesystem.
+#[cfg(unix)]
+fn make_unreadable(segment: &Path) {
+    remove(segment);
+    std::fs::create_dir_all(segment.join("not-a-segment")).unwrap();
+}
+
+/// A segment that can't be read opens uncounted, and one the host refuses
+/// fails the open.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_segment_opens_uncounted_and_a_refused_one_does_not_open() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("uncounted");
+    drop(filled(&path, 9).await);
+    let segment = path.join("1.q");
+    if refuse(&segment, true) {
+        std::assert_matches!(
+            Spool::open(holding(&path)).await,
+            Err(SpoolError::Open { message, .. }) if message.contains("counting")
+        );
+    } else {
+        eprintln!("skipping the refused segment: root reads every file");
+    }
+    refuse(&segment, false);
+
+    make_unreadable(&segment);
+    let mut spool = Spool::open(holding(&path)).await.unwrap();
+    assert_eq!(spool.len(), 6);
+    assert_reads(&mut spool, 0..3, "before it").await;
+    std::assert_matches!(spool.pop_front().await, Err(SpoolError::Io(_)));
+    assert_eq!(copies(&path), Vec::<PathBuf>::new());
 }
 
 /// A queue that will not open is an error, and nothing in it moves, its read

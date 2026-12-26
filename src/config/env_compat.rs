@@ -119,15 +119,15 @@ impl EnvVar {
         let value = self.get()?;
         let parsed = value.parse().ok();
         if parsed.is_none() && !value.trim().is_empty() {
-            self.warn_ignored(None, "failed to parse");
+            self.warn_ignored("failed to parse");
         }
         parsed
     }
 
     /// Warn that the value of the name in use is ignored.
-    fn warn_ignored(&self, value: Option<&str>, reason: &'static str) {
+    fn warn_ignored(&self, reason: &'static str) {
         let name = self.which_name_used().unwrap_or(&self.standard);
-        super::warn_env_ignored(name, value, reason);
+        super::warn_env_ignored(name, reason);
     }
 
     /// Get the value as a boolean.
@@ -142,7 +142,7 @@ impl EnvVar {
             "true" | "1" | "yes" | "on" => Some(true),
             "false" | "0" | "no" | "off" | "" => Some(false),
             _ => {
-                self.warn_ignored(Some(&value), "not a boolean");
+                self.warn_ignored("not a boolean");
                 None
             }
         }

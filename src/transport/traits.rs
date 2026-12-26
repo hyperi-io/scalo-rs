@@ -189,11 +189,12 @@ pub async fn boot_healthcheck<T: TransportBase>(
 
 /// The default [`TransportSender::send_batch_each`]: one `send_record` at a
 /// time. The first answer that stops a block is every later record's too.
-pub(crate) async fn send_in_turn<S: TransportSender + ?Sized>(
+pub(crate) async fn send_in_turn<'r, S: TransportSender + ?Sized>(
     sender: &S,
-    records: &[Record],
+    records: impl ExactSizeIterator<Item = &'r Record> + Send,
 ) -> Vec<SendResult> {
-    let mut results = Vec::with_capacity(records.len());
+    let count = records.len();
+    let mut results = Vec::with_capacity(count);
     for record in records {
         let result = sender.send_record(record).await;
         let stops = result.stops_block();
@@ -204,7 +205,7 @@ pub(crate) async fn send_in_turn<S: TransportSender + ?Sized>(
     }
     if let Some(stop) = results.last().filter(|r| r.stops_block()) {
         let stop = stop.clone();
-        results.resize_with(records.len(), || stop.clone());
+        results.resize_with(count, || stop.clone());
     }
     results
 }
@@ -317,7 +318,7 @@ pub trait TransportSender: TransportBase {
     /// before it awaits any delivery report overrides this, as it does
     /// [`send_batch`](Self::send_batch).
     fn send_batch_each(&self, records: &[Record]) -> impl Future<Output = Vec<SendResult>> + Send {
-        send_in_turn(self, records)
+        send_in_turn(self, records.iter())
     }
 
     /// Send a block, answering by `deadline` whatever the destination does.

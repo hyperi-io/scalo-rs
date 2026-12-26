@@ -24,6 +24,7 @@ transport:
       max_hold_ms: 25000            # longest a held response waits, then 503
       max_held_bytes: 268435456     # bodies held for their answer at once
       max_connections: 10000        # open sockets, excess closed at accept, 0 none
+      tcp_recv_buffer_bytes: 131072 # SO_RCVBUF per connection, unset 128 KiB under a governor
       header_read_timeout_ms: 30000 # time to send a request's headers, 0 none
       acknowledgements:             # absent: off, answered at enqueue
         enabled: true               # hold each answer until delivery, once armed
@@ -33,7 +34,7 @@ transport:
 
 ## Receive limits
 
-- Connections: one past `max_connections` is closed at accept and counted in `http_server_connections_closed_total{server="transport", reason="over_limit"}`. A client that hasn't sent a request's headers within `header_read_timeout_ms` is closed, so idle sockets can't pile up.
+- Connections: one past `max_connections` is closed at accept and counted in `http_server_connections_closed_total{server="transport", reason="over_limit"}`. A client that hasn't sent a request's headers within `header_read_timeout_ms` is closed, so idle sockets can't pile up. `tcp_recv_buffer_bytes` sizes each connection's receive buffer: 128 KiB by default with a pressure governor attached, else the kernel's sizing ([Receive buffer](listener-buffers.md)).
 - Admission: a POST is checked before its body is read. A held governor answers 503, then the request reserves its declared `Content-Length` (or `max_body_bytes` without one) from `max_in_flight_bytes`, and answers 503 with `Retry-After: 1` when that does not fit. The bytes stay reserved while the body's records are queued and come back as `recv` takes the last one, so bodies read and queued never exceed `max_in_flight_bytes`.
 - Body framing: `framing` splits each body into records, and `json` takes an array or NDJSON on one path, see [http.md](http.md#receiving-body-framing). A declared length over `max_body_bytes` is 413 at once. `max_in_flight_bytes` below `max_body_bytes` is refused at construction.
 - Content-Encoding: none or `identity` queues the body as it came. `gzip` and `zstd` are decoded through [`scalo::compression`](../compression.md) before the record is queued, to at most `max_body_bytes`: past that is 413, and bytes that do not decode are 400. Decoding reserves `max_body_bytes` more from `max_in_flight_bytes` for its output, answering 503 when that does not fit, and the record then holds its decoded size. Any other coding, or a list of codings, is 415 before the body is read. Nothing refused is queued.
@@ -66,7 +67,7 @@ transport:
 - `close()`: answers new POSTs with 503, which senders retry, and keeps every queued record: `recv` returns them, then `TransportError::Closed`. A held answer is given as its records are released, or 503 at `max_hold_ms`. Open connections finish their in-flight requests on their own, the listener is free when `close()` returns, and a client that never finishes its request does not hold it open. Dropping the transport stops the server and answers every held POST 503.
 - Shutdown order: `close()`, then `recv` until `Closed`, then flush. The `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)). Flushing first loses the records still queued.
 - Counters: receipts count in `transport_received_*`, never in `transport_sent_total`.
-- `is_healthy()`: `!closed`. Does not probe the endpoint.
+- `is_healthy()`: false once closed, and after a proxy refuses its `CONNECT` until a send succeeds. It doesn't probe the endpoint.
 
 ---
 

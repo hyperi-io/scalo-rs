@@ -4376,7 +4376,6 @@ mod tests {
 
     #[test]
     fn poll_cap_absent_falls_back_to_profile() {
-        // Throughput profile => 2000
         let s = sizing_for_profile(SelfRegulationProfile::Throughput);
         assert_eq!(s.effective_poll_cap(), 2000);
     }

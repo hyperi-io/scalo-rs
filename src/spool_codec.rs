@@ -268,14 +268,19 @@ pub(crate) fn unframe(raw: &[u8]) -> Result<Entry<'_>, CorruptionError> {
     let &[tag, c0, c1, c2, c3, ref rest @ ..] = prefix else {
         return Err(CorruptionError("entry prefix is cut short".into()));
     };
+    let expected = u32::from_le_bytes([c0, c1, c2, c3]);
     if tag & CHECKED != 0 {
-        let expected = u32::from_le_bytes([c0, c1, c2, c3]);
         let actual = checksum(tag, rest, body);
         if expected != actual {
             return Err(CorruptionError(format!(
                 "CRC32C mismatch (stored {expected:08x}, computed {actual:08x})"
             )));
         }
+    } else if expected != 0 {
+        // An unchecked entry is written with a zero there.
+        return Err(CorruptionError(format!(
+            "the tag {tag:02x} names no CRC32C, and {expected:08x} is stored"
+        )));
     }
     let counted = match rest {
         [_, _, _, _, _, _, _, _, r0, r1, r2, r3, d0, d1, d2, d3] => Some(Counted {
@@ -332,16 +337,14 @@ impl Decoders {
             ))));
         }
         let slot = &mut self.engines[usize::from(codec.tag())];
-        if slot.is_none() {
-            *slot = Some(
+        let engine = match slot {
+            Some(engine) => engine,
+            None => slot.insert(
                 crate::compression::Compressor::new(crate::compression::Compression::new(codec))
                     .map_err(|e| {
                         Unreadable::Codec(format!("the entry's codec {codec} cannot run here: {e}"))
                     })?,
-            );
-        }
-        let Some(engine) = slot.as_mut() else {
-            return Err(Unreadable::Codec(format!("no {codec} decoder")));
+            ),
         };
         let named = entry
             .counted
@@ -458,13 +461,19 @@ pub(crate) fn open_queue(
             path.display()
         ))
     })?;
-    repair_recv_position(path).map_err(|e| {
-        OpenError::Failed(format!(
-            "cannot repair the receive position in {}: {e}",
-            path.display()
-        ))
-    })?;
-    let open_err = match yaque::channel(path, options) {
+    let opened = match yaque::lock_queue(path) {
+        Ok(locks) => {
+            repair_recv_position(path).map_err(|e| {
+                OpenError::Failed(format!(
+                    "cannot repair the receive position in {}: {e}",
+                    path.display()
+                ))
+            })?;
+            yaque::open_locked(path, options, locks)
+        }
+        Err(e) => Err(e),
+    };
+    let open_err = match opened {
         Ok(queue) => return Ok(queue),
         Err(e) => e,
     };
@@ -521,10 +530,13 @@ pub(crate) fn quarantine_damaged(
 /// The segment numbers in `path`, skipping any `.q` file not named for one,
 /// which the queue's own open refuses.
 fn segment_numbers(path: &Path) -> io::Result<Vec<u64>> {
-    match yaque::segments(path) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(Vec::new()),
-        other => other,
+    let mut numbers = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let number = name.to_str().and_then(|name| name.strip_suffix(".q"));
+        numbers.extend(number.and_then(|number| number.parse::<u64>().ok()));
     }
+    Ok(numbers)
 }
 
 /// Replace a receive position the queue cannot use with the start of the
@@ -721,13 +733,19 @@ pub(crate) fn is_environmental(error: &io::Error) -> bool {
 /// few of them, or a sector or checksum the disk or filesystem gave up on.
 #[cfg(feature = "spool")]
 pub(crate) fn is_damage(error: &io::Error) -> bool {
-    // EIO, EBADMSG on Linux and macOS, EUCLEAN. ERROR_CRC,
-    // ERROR_SECTOR_NOT_FOUND, ERROR_READ_FAULT, ERROR_DATA_CHECKSUM_ERROR,
-    // ERROR_IO_DEVICE, ERROR_FILE_CORRUPT, ERROR_DISK_CORRUPT.
     let codes: &[i32] = if cfg!(windows) {
+        // ERROR_CRC, ERROR_SECTOR_NOT_FOUND, ERROR_READ_FAULT,
+        // ERROR_DATA_CHECKSUM_ERROR, ERROR_IO_DEVICE, ERROR_FILE_CORRUPT,
+        // ERROR_DISK_CORRUPT.
         &[23, 27, 30, 323, 1117, 1392, 1393]
+    } else if cfg!(target_os = "linux") {
+        // EIO, EBADMSG, EUCLEAN.
+        &[5, 74, 117]
+    } else if cfg!(target_os = "macos") {
+        // EIO, EBADMSG.
+        &[5, 94]
     } else {
-        &[5, 74, 94, 117]
+        &[5]
     };
     matches!(
         error.kind(),
@@ -1202,7 +1220,13 @@ fn keep_tail(segment: &Path, from: u64, trigger: QuarantineTrigger) -> io::Resul
         Ok(bytes) => bytes,
         // Each open that failed here would leave another partial copy.
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&dest);
+            if let Err(e) = std::fs::remove_dir_all(&dest) {
+                tracing::warn!(
+                    path = %dest.display(),
+                    error = %e,
+                    "cannot remove an unfinished spool copy"
+                );
+            }
             return Err(e);
         }
     };
@@ -1300,9 +1324,15 @@ mod tests {
                 // Bit 0 of the tag turns zstd into none and lz4 into gzip, the CRC catches it.
                 assert_eq!(
                     unframe(&damaged).is_err(),
-                    crc,
+                    crc || at == 1,
                     "{codec}: byte {at} flipped"
                 );
+            }
+            // A tag that lost its CRC bit, its count bit too, and every bit.
+            for tag in [framed[0] & !CHECKED, codec.tag(), 0] {
+                let mut damaged = framed.clone();
+                damaged[0] = tag;
+                assert_eq!(unframe(&damaged).is_err(), crc, "{codec}: tag {tag:02x}");
             }
 
             let before = [
@@ -1572,6 +1602,11 @@ mod tests {
         for _ in 0..3 {
             sender.send(&[], &[0; 20]).unwrap();
         }
+        // A stray file hides no segment from the first sync.
+        std::fs::write(path.join("stray.q"), b"").unwrap();
+        let mut found = segment_numbers(&path).unwrap();
+        found.sort_unstable();
+        assert_eq!(found, [0, 1, 2]);
         let first = sync_segments(&path, None, open(&sender)).unwrap();
         assert_eq!(first, 2, "the open segment");
         std::fs::remove_file(path.join("1.q")).unwrap();
@@ -1725,8 +1760,10 @@ mod tests {
         let raw = io::Error::from_raw_os_error;
         let (damage, host): (&[i32], &[i32]) = if cfg!(windows) {
             (&[23, 27, 30, 323, 1117, 1392, 1393], &[4, 5, 8, 32])
+        } else if cfg!(target_os = "linux") {
+            (&[5, 74, 117], &[12, 13, 23, 24, 94])
         } else {
-            (&[5], &[12, 13, 23, 24])
+            (&[5], &[12, 13, 23, 24, 74])
         };
         for &code in damage {
             assert!(is_damage(&raw(code)), "{code}");

@@ -58,7 +58,7 @@ pub struct TieredSinkConfig {
     pub max_spool_items: Option<usize>,
 
     /// Policy applied when the spool is full (see [`WhenFull`]).
-    /// Default `Block` (lossless backpressure -- preserves current behaviour).
+    /// Default `Block`, which loses no record.
     #[serde(default)]
     pub when_full: WhenFull,
 
@@ -128,10 +128,11 @@ pub struct TieredSinkConfig {
     /// What to do when the spill cache cannot be opened (corrupt segments /
     /// metadata). Default [`CorruptionPolicy::Quarantine`]: move the corrupt
     /// queue's files into a timestamped `corrupt-*` subdirectory of
-    /// `spool_path` and start fresh, so a poisoned spill cache can never block
-    /// startup. A cache another live sink holds, or one written in another
-    /// spool format, is refused, never quarantined.
+    /// `spool_path` and start fresh. A cache another live sink holds, one
+    /// written in another spool format, or one whose queued records can't be
+    /// counted is refused, never quarantined.
     #[serde(default)]
+    #[cfg_attr(feature = "config-schema", schemars(schema_with = "corruption_schema"))]
     pub on_corruption: CorruptionPolicy,
 
     /// Sync the spill cache to disk before `send` returns for a spilled record,
@@ -176,12 +177,18 @@ fn compression_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     ACCEPTS.schema()
 }
 
+/// The policies a tiered sink takes. It rejects `hold`.
+#[cfg(feature = "config-schema")]
+fn corruption_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "string", "enum": ["quarantine", "fail"]})
+}
+
 fn default_true() -> bool {
     true
 }
 
 fn default_send_timeout_ms() -> u64 {
-    1000 // 1 second
+    1000
 }
 
 fn default_when_full_wait_ms() -> u64 {
@@ -197,7 +204,7 @@ fn default_circuit_reset_timeout_ms() -> u64 {
 }
 
 fn default_drain_interval_ms() -> u64 {
-    100 // 100ms
+    100
 }
 
 fn default_drain_batch_max_records() -> usize {
@@ -578,6 +585,16 @@ mod tests {
         for (quantity, want) in cases {
             assert_eq!(parse_quantity(quantity), want, "{quantity:?}");
         }
+    }
+
+    /// The schema offers the policies a tiered sink takes, and `hold` isn't one.
+    #[cfg(feature = "config-schema")]
+    #[test]
+    fn the_schema_leaves_out_hold() {
+        let schema = serde_json::to_value(schemars::schema_for!(TieredSinkConfig)).unwrap();
+        let policy = &schema["properties"]["on_corruption"];
+        assert_eq!(policy["enum"], serde_json::json!(["quarantine", "fail"]));
+        assert_eq!(policy["default"], "quarantine");
     }
 
     /// Every `when_full` value parses, and one that does not exist fails the

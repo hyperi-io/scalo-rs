@@ -270,9 +270,9 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub listen: Option<String>,
 
-    /// Path to accept POSTs on for receive mode. Default: "/ingest". A
-    /// `{name}` segment captures what the caller put there (`/ingest/{tenant}`),
-    /// and `{*name}` the rest of the path.
+    /// Path receive mode accepts POSTs on, `/ingest` unless set. A `{name}`
+    /// segment captures what the caller put there (`/ingest/{tenant}`), and
+    /// `{*name}` the rest of the path.
     #[serde(default = "default_recv_path")]
     pub recv_path: String,
 
@@ -354,6 +354,13 @@ pub struct HttpTransportConfig {
     /// in `http_server_connections_closed_total{server="transport",reason="over_limit"}`.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+
+    /// Receive buffer (`SO_RCVBUF`) of each connection the receive side
+    /// accepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB
+    /// with a pressure governor attached, else the kernel's. A set size caps
+    /// one connection at about that much per round trip.
+    #[serde(default)]
+    pub tcp_recv_buffer_bytes: Option<u32>,
 
     /// Longest a response is held for its records' delivery, in ms, once
     /// acknowledgements hold it, after which it is answered 503. Default
@@ -446,6 +453,7 @@ impl Default for HttpTransportConfig {
             body_timeout_ms: default_body_timeout_ms(),
             header_read_timeout_ms: default_header_read_timeout_ms(),
             max_connections: default_max_connections(),
+            tcp_recv_buffer_bytes: None,
             max_in_flight_bytes: default_max_in_flight_bytes(),
             max_hold_ms: default_max_hold_ms(),
             max_held_bytes: default_max_held_bytes(),
@@ -781,6 +789,15 @@ impl HttpTransport {
             .transpose()?;
 
         #[cfg(feature = "http-server")]
+        let recv_buffer = {
+            #[cfg(feature = "governor")]
+            let guarded = pressure.is_some();
+            #[cfg(not(feature = "governor"))]
+            let guarded = false;
+            super::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded)
+        };
+
+        #[cfg(feature = "http-server")]
         let (receiver, local_addr, in_flight, shutdown_tx, server_handle) =
             if let Some(listen) = &config.listen {
                 let addr: std::net::SocketAddr = listen
@@ -820,7 +837,8 @@ impl HttpTransport {
                     config.body_timeout_ms,
                 );
 
-                let (bound, handle) = Box::pin(serve_receiver(config, addr, app, sd_rx)).await?;
+                let (bound, handle) =
+                    Box::pin(serve_receiver(config, addr, recv_buffer, app, sd_rx)).await?;
 
                 (
                     Some(tokio::sync::Mutex::new(Inbox {
@@ -1018,6 +1036,7 @@ fn build_receiver_router(
 async fn serve_receiver(
     config: &HttpTransportConfig,
     addr: std::net::SocketAddr,
+    recv_buffer: Option<u32>,
     app: axum::Router,
     shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> TransportResult<(
@@ -1044,7 +1063,7 @@ async fn serve_receiver(
             "HTTP recv_auth is set with no recv_tls: the credential crosses the network in clear unless TLS ends in front of this listener"
         );
     }
-    let listener = tokio::net::TcpListener::bind(addr)
+    let listener = super::bind_tcp(addr, recv_buffer)
         .await
         .map_err(|e| TransportError::Connection(format!("failed to bind to {addr}: {e}")))?;
     let bound = listener.local_addr().map_err(|e| {
@@ -1403,10 +1422,7 @@ async fn ingest(
         .await
         {
             Ok(decoded) => decoded,
-            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
-                return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
-            }
-            Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+            Err(e) => return undecoded(e.kind()),
         };
         if decoded.is_empty() {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
@@ -1626,6 +1642,20 @@ fn reserve(
     u32::try_from(bytes)
         .ok()
         .and_then(|n| Arc::clone(in_flight).try_acquire_many_owned(n).ok())
+}
+
+/// The answer for a body that wasn't decoded: too large, a host short of
+/// memory, which the sender retries, or bytes that never will decode.
+#[cfg(feature = "http-server")]
+fn undecoded(error: std::io::ErrorKind) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    match error {
+        std::io::ErrorKind::FileTooLarge => {
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        }
+        std::io::ErrorKind::OutOfMemory => shed_503(),
+        _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+    }
 }
 
 /// The 503 for a spent in-flight budget, counted.
@@ -1973,7 +2003,7 @@ pub(in crate::transport) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "transport:\n  http:\n    tls:\n      profile: cnsa2\n      trust: bundle\n      \
+            "transport:\n  http:\n    tcp_recv_buffer_bytes: 13\n    tls:\n      profile: cnsa2\n      trust: bundle\n      \
              exception:\n        name: public-ca\n        reason: the API has a public CA\n        \
              signatures: public_pki\n      \
              ca_paths: /etc/tls/ca.pem\n      client_cert_path: /etc/tls/client.pem\n      \
@@ -2005,6 +2035,7 @@ pub(in crate::transport) mod tests {
             },
         );
         let config = HttpTransportConfig::from_cascade().unwrap();
+        assert_eq!(config.tcp_recv_buffer_bytes, Some(13));
         assert_eq!(
             config.tls,
             ClientTlsConfig {
@@ -3129,6 +3160,22 @@ pub(in crate::transport) mod tests {
             [Some("a".into()), Some("a".into()), Some("a b".into())]
         );
         receiver.close().await.unwrap();
+    }
+
+    /// Only bytes that can't decode are the sender's fault, so a host short of
+    /// memory gets a status the sender retries.
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn a_body_that_is_not_decoded_is_answered_by_its_cause() {
+        use std::io::ErrorKind;
+        for (error, status) in [
+            (ErrorKind::FileTooLarge, 413),
+            (ErrorKind::OutOfMemory, 503),
+            (ErrorKind::InvalidData, 400),
+            (ErrorKind::UnexpectedEof, 400),
+        ] {
+            assert_eq!(undecoded(error).status().as_u16(), status, "{error:?}");
+        }
     }
 
     /// The charge for the path captures is one header vector a record plus the

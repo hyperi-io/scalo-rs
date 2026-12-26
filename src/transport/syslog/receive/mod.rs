@@ -360,8 +360,14 @@ impl SyslogReceiver {
             &[],
             &TransportFilterTierConfig::from_cascade()?,
         )?;
-        let tcp = bind_tcp(addresses.tcp).await?;
-        let secure = bind_tcp(addresses.tls).await?;
+        #[cfg(feature = "governor")]
+        let guarded = pressure.is_some();
+        #[cfg(not(feature = "governor"))]
+        let guarded = false;
+        let recv_buffer =
+            crate::transport::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded);
+        let tcp = bind_tcp(addresses.tcp, recv_buffer).await?;
+        let secure = bind_tcp(addresses.tls, recv_buffer).await?;
         let udp = addresses
             .udp
             .map(|addr| {
@@ -482,11 +488,14 @@ impl LogEvery {
 }
 
 /// Bind a TCP listener at `addr`, when there is one.
-async fn bind_tcp(addr: Option<SocketAddr>) -> TransportResult<Option<TcpListener>> {
+async fn bind_tcp(
+    addr: Option<SocketAddr>,
+    recv_buffer: Option<u32>,
+) -> TransportResult<Option<TcpListener>> {
     let Some(addr) = addr else {
         return Ok(None);
     };
-    TcpListener::bind(addr)
+    crate::transport::bind_tcp(addr, recv_buffer)
         .await
         .map(Some)
         .map_err(|e| TransportError::Connection(format!("syslog: failed to bind {addr}: {e}")))

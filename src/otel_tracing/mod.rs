@@ -52,9 +52,6 @@
 //! to pull in the other. They share `OtelProtocol` and the OTLP endpoint
 //! discipline but otherwise operate independently.
 
-use std::sync::Arc;
-
-use grippo::scrub::Scrubber;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::Resource;
@@ -62,6 +59,8 @@ use opentelemetry_sdk::trace::SdkTracerProvider;
 use serde::{Deserialize, Serialize};
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::Layer as _;
+
+use crate::logger::SpanScrub;
 
 mod scrub;
 
@@ -175,7 +174,7 @@ impl OtelTracingConfig {
         self.enabled
             && !resolve(self).endpoint.is_empty()
             && tokio::runtime::Handle::try_current().is_ok()
-            && !crate::otel_endpoint::is_own_listener(&resolve(self).endpoint)
+            && crate::otel_endpoint::own_listener(&resolve(self).endpoint).is_none()
     }
 }
 
@@ -298,23 +297,21 @@ pub fn build_tracer_layer<S>(
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    masked_tracer_layer(config, configured_scrubber(config)?)
+    masked_tracer_layer(config, configured_scrub(config)?)
 }
 
-/// The scrubber the `logger` config section asks for.
-fn configured_scrubber(
-    config: &OtelTracingConfig,
-) -> Result<Option<Arc<Scrubber>>, OtelTracingError> {
-    crate::logger::scrubber_from_cascade().map_err(|e| OtelTracingError::ExporterBuild {
+/// The span scrub the `logger` config section asks for.
+fn configured_scrub(config: &OtelTracingConfig) -> Result<Option<SpanScrub>, OtelTracingError> {
+    crate::logger::span_scrub_from_cascade().map_err(|e| OtelTracingError::ExporterBuild {
         protocol: config.protocol,
         source: opentelemetry_otlp::ExporterBuildError::InvalidConfiguration(e.to_string()),
     })
 }
 
-/// [`build_tracer_layer`], masking spans with `scrubber`.
+/// [`build_tracer_layer`], masking spans with `scrub`.
 fn masked_tracer_layer<S>(
     config: &OtelTracingConfig,
-    scrubber: Option<Arc<Scrubber>>,
+    scrub: Option<SpanScrub>,
 ) -> Result<
     (
         OpenTelemetryLayer<S, opentelemetry_sdk::trace::Tracer>,
@@ -343,7 +340,7 @@ where
     // Backoff starts at one scheduled delay so the first retry is the next
     // batch, then doubles while the collector stays unreachable.
     let exporter = crate::otel_backoff::GatedSpanExporter::new(
-        scrub::ScrubbedSpanExporter::new(exporter, scrubber),
+        scrub::ScrubbedSpanExporter::new(exporter, scrub),
         std::time::Duration::from_millis(resolved.batch_scheduled_delay_ms),
     );
     let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
@@ -438,18 +435,18 @@ pub fn layer_if_active<S>(config: &OtelTracingConfig) -> Option<ExportLayer<S>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    active_layer(config, || configured_scrubber(config))
+    active_layer(config, || configured_scrub(config))
 }
 
-/// [`layer_if_active`], masking spans with the logger's own `scrubber`.
+/// [`layer_if_active`], masking spans with the logger's own `scrub`.
 pub(crate) fn masked_layer_if_active<S>(
     config: &OtelTracingConfig,
-    scrubber: Option<Arc<Scrubber>>,
+    scrub: Option<SpanScrub>,
 ) -> Option<ExportLayer<S>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    active_layer(config, || Ok(scrubber))
+    active_layer(config, || Ok(scrub))
 }
 
 type ExportLayer<S> = tracing_subscriber::filter::Filtered<
@@ -460,14 +457,14 @@ type ExportLayer<S> = tracing_subscriber::filter::Filtered<
 
 fn active_layer<S>(
     config: &OtelTracingConfig,
-    scrubber: impl FnOnce() -> Result<Option<Arc<Scrubber>>, OtelTracingError>,
+    scrub: impl FnOnce() -> Result<Option<SpanScrub>, OtelTracingError>,
 ) -> Option<ExportLayer<S>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     if !config.is_active() {
-        let endpoint = resolve(config).endpoint;
-        let status = if config.enabled && crate::otel_endpoint::is_own_listener(&endpoint) {
+        let own = crate::otel_endpoint::own_listener(&resolve(config).endpoint);
+        let status = if let Some(endpoint) = own.filter(|_| config.enabled) {
             let why = "this app receives OTLP there, so it would take in its own spans. \
                        Set otel_tracing.endpoint to a collector";
             (
@@ -485,7 +482,7 @@ where
         return None;
     }
 
-    match scrubber().and_then(|scrubber| masked_tracer_layer(config, scrubber)) {
+    match scrub().and_then(|scrub| masked_tracer_layer(config, scrub)) {
         Ok((layer, provider)) => {
             let _ = TRACER_PROVIDER.set(provider);
             let resolved = resolve(config);

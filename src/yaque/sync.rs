@@ -287,9 +287,9 @@ pub(crate) struct Follower {
     filled: usize,
     /// The file offset of `buf[filled]`.
     offset: u64,
-    /// Offsets in this segment whose reads fail with `EIO`.
+    /// Offsets in this segment whose reads fail, and the OS error they give.
     #[cfg(test)]
-    pub(crate) unreadable: std::ops::Range<u64>,
+    pub(crate) unreadable: (std::ops::Range<u64>, i32),
 }
 
 impl Follower {
@@ -305,7 +305,7 @@ impl Follower {
             filled: 0,
             offset: position,
             #[cfg(test)]
-            unreadable: 0..0,
+            unreadable: (0..0, 0),
         }
     }
 
@@ -313,12 +313,12 @@ impl Follower {
     /// `unreadable` range returns before it fails.
     #[cfg(test)]
     fn readable(&self, wanted: usize) -> io::Result<usize> {
-        let bad = &self.unreadable;
+        let (bad, code) = &self.unreadable;
         if bad.is_empty() || self.offset >= bad.end {
             return Ok(wanted);
         }
         match bad.start.saturating_sub(self.offset) {
-            0 => Err(io::Error::from_raw_os_error(5)),
+            0 => Err(io::Error::from_raw_os_error(*code)),
             before => Ok(wanted.min(usize::try_from(before).unwrap_or(usize::MAX))),
         }
     }
@@ -333,7 +333,7 @@ impl Follower {
         self.offset = position;
         #[cfg(test)]
         {
-            self.unreadable = 0..0;
+            self.unreadable = (0..0, 0);
         }
     }
 

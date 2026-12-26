@@ -89,13 +89,11 @@ async fn test_send_and_receive() {
     let port = find_available_port().await;
     let (server, client) = create_pair(port).await;
 
-    // Send a message
     let result = client
         .send("test-topic", bytes::Bytes::from_static(b"hello world"))
         .await;
     std::assert_matches!(result, SendResult::Ok, "send should succeed: {result:?}");
 
-    // Receive the message
     tokio::time::sleep(Duration::from_millis(50)).await;
     let records = server.recv(10).await.expect("recv should succeed").records;
 
@@ -103,7 +101,6 @@ async fn test_send_and_receive() {
     assert_eq!(records[0].payload.as_ref(), b"hello world");
     assert_eq!(records[0].key.as_deref(), Some("test-topic"));
 
-    // Cleanup
     let _ = client.close().await;
     let _ = server.close().await;
 }
@@ -113,7 +110,6 @@ async fn test_multiple_messages() {
     let port = find_available_port().await;
     let (server, client) = create_pair(port).await;
 
-    // Send 10 messages
     for i in 0..10u32 {
         let payload = format!("message-{i}");
         let result = client.send("topic", bytes::Bytes::from(payload)).await;
@@ -124,7 +120,6 @@ async fn test_multiple_messages() {
         );
     }
 
-    // Receive all messages
     tokio::time::sleep(Duration::from_millis(100)).await;
     let records = server.recv(100).await.expect("recv should succeed").records;
 
@@ -177,7 +172,6 @@ async fn test_commit_is_noop() {
     let port = find_available_port().await;
     let (server, client) = create_pair(port).await;
 
-    // Send and receive
     let _ = client
         .send("topic", bytes::Bytes::from_static(b"data"))
         .await;
@@ -198,7 +192,6 @@ async fn test_close_prevents_operations() {
     let port = find_available_port().await;
     let (server, client) = create_pair(port).await;
 
-    // Close the transport
     client.close().await.expect("close should succeed");
 
     // Send after close should fail
@@ -957,10 +950,12 @@ fn hold_clock_until(
 async fn tls_client(addr: std::net::SocketAddr, send_timeout_ms: u64) -> GrpcTransport {
     use std::io::Write;
 
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("a P-384 key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .and_then(|params| params.self_signed(&key))
         .expect("self-signed cert");
     let mut ca = tempfile::NamedTempFile::new().expect("ca file");
-    ca.write_all(cert.cert.pem().as_bytes()).expect("write ca");
+    ca.write_all(cert.pem().as_bytes()).expect("write ca");
     ca.flush().expect("flush ca");
 
     let mut config = GrpcConfig::client(&format!("https://{addr}"));

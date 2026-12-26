@@ -109,7 +109,7 @@ let provider = SdkMeterProvider::builder()
 - `ResourceAttributes`, `ScopeAttributes` and `LogAttributes`: the pairs in request order, each value text as above. A repeated key is written once with its last value, which `ServiceName` follows, because ClickHouse can reject a row that repeats one.
 - `ResourceSchemaUrl`, `ScopeSchemaUrl`, `ScopeName`, `ScopeVersion` and `EventName`: as sent, empty when the resource or scope is missing.
 
-The rows of a resource share its text and attribute list, and the rows of a scope share theirs, so a long one is held once. Each row still writes them in full, so an app that takes requests from outside caps the bytes it writes.
+The rows of a resource share its text and attribute list, and the rows of a scope share theirs, so a long one is held once. Each row still writes them in full. Cap the bytes you write if requests come from outside.
 
 A row has no `ObservedTimestamp` and keeps `SeverityText` as sent. An app that departs from the exporter, such as a severity name derived from the number or hex for bytes, changes the row before it serialises it.
 

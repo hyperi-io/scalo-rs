@@ -149,7 +149,7 @@ impl Sender {
         if self.torn {
             self.cut_back()?;
         }
-        if self.ended || self.state.position >= self.segment_bytes || self.wants_new_segment() {
+        if self.ended || self.state.position >= self.segment_bytes || self.shared.roll_requested() {
             self.roll()?;
         }
         self.append(&mut [
@@ -175,26 +175,13 @@ impl Sender {
         self.torn
             || self.ended
             || self.state.position >= self.segment_bytes
-            || self.wants_new_segment()
+            || self.shared.roll_requested()
     }
 
     /// The end of the last whole entry written.
     #[cfg(feature = "tiered-sink")]
     pub(crate) fn position(&self) -> QueueState {
         self.state
-    }
-
-    /// Whether a failed sync asked for a new segment, and this one holds an
-    /// entry for it to leave behind.
-    fn wants_new_segment(&self) -> bool {
-        if !self.shared.roll_requested() {
-            return false;
-        }
-        if self.state.position == 0 {
-            self.shared.rolled();
-            return false;
-        }
-        true
     }
 
     /// Bytes the queue's segment files hold.
@@ -222,21 +209,11 @@ impl Sender {
         Ok(true)
     }
 
-    /// Ends the open segment and starts the next, so the receiver can leave it.
-    ///
-    /// # Errors
-    ///
-    /// The error of writing the end marker or starting the next segment.
-    #[cfg(feature = "spool")]
-    pub(crate) fn end_segment(&mut self) -> io::Result<()> {
-        self.roll()
-    }
-
     /// Ends this segment with its marker and starts the next.
     ///
     /// A start that fails is tried again before the next write, because no
     /// receiver reads past the marker.
-    fn roll(&mut self) -> io::Result<()> {
+    pub(crate) fn roll(&mut self) -> io::Result<()> {
         if self.torn {
             self.cut_back()?;
         }
@@ -301,4 +278,31 @@ fn open_segment(base: &Path, number: u64) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(segment_filename(base, number))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::channel;
+    use super::super::tests::options;
+    use super::*;
+    use crate::yaque::test_queue_dir;
+
+    /// Bytes of a failed write that couldn't be cut back go before the end
+    /// marker is written.
+    #[test]
+    fn torn_bytes_are_cut_before_the_end_marker() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(64)).unwrap();
+        sender.send(b"", b"whole").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        receiver.commit(1, None);
+        (&*sender.file).write_all(&[1, 2, 3]).unwrap();
+        sender.torn = true;
+        assert!(sender.release_drained(receiver.position()).unwrap());
+        let ended = std::fs::read(segment_filename(&path, 0)).unwrap();
+        assert_eq!(ended[4..], [&b"whole"[..], &EOF].concat());
+        sender.send(b"", b"later").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        assert_eq!(receiver.taken()[0], b"later");
+    }
 }

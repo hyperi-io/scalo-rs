@@ -276,7 +276,6 @@ impl KafkaDlqInner {
                     error!(
                         error = %e,
                         topic = %topic,
-                        reason = %entry.reason,
                         "Failed to queue DLQ entry to Kafka"
                     );
                     return Err(DlqError::Kafka(format!("DLQ send failed: {e}")));

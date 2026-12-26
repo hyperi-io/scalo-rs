@@ -1134,7 +1134,7 @@ fn note_hold(result: &DrainResult, held: &AtomicBool) {
     if let DrainResult::Held(error) = result {
         tracing::error!(
             error = %error,
-            "The spill's next entry does not read, so the drain holds and keeps it. Open the spill with a build that reads its codec"
+            "The spill's next entry does not read, so the drain holds and keeps it. Open the spill with a build that reads its codec, or free memory if there was none to read it with"
         );
     } else {
         tracing::info!("The spill's next entry reads again, so the drain resumes");

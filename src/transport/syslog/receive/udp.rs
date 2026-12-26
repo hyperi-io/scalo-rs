@@ -23,6 +23,7 @@ use super::ip_filter::IpFilter;
 use super::{Inbox, LogEvery, SyslogReceiver};
 use crate::transport::core::Meter;
 use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::listener::cut_short;
 
 /// Room for the largest datagram, or for a run of equal datagrams from one
 /// sender that the kernel joined by receive offload, which it caps at 64 KiB.
@@ -49,15 +50,16 @@ pub(super) fn bind(addr: SocketAddr, recv_buffer_bytes: usize) -> TransportResul
     socket
         .set_recv_buffer_size(recv_buffer_bytes)
         .map_err(|e| fail("SO_RCVBUF", e))?;
-    // Linux reports double the room it grants, so less than asked means
-    // net.core.rmem_max capped it.
     match socket.recv_buffer_size() {
-        Ok(granted) if granted < recv_buffer_bytes => tracing::warn!(
-            asked = recv_buffer_bytes,
-            granted,
-            "syslog UDP receive buffer is smaller than udp_recv_buffer_bytes: raise net.core.rmem_max"
-        ),
-        Ok(_) => {}
+        Ok(reported) => {
+            if let Some(granted) = cut_short(recv_buffer_bytes as u64, reported as u64) {
+                tracing::warn!(
+                    asked = recv_buffer_bytes,
+                    granted,
+                    "syslog UDP receive buffer is smaller than udp_recv_buffer_bytes: raise net.core.rmem_max"
+                );
+            }
+        }
         Err(e) => tracing::debug!(error = %e, "syslog UDP receive buffer size unreadable"),
     }
     socket

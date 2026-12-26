@@ -26,7 +26,7 @@ Seven properties of the queue.
 
 The committed position is saved in `recv-metadata` every 250 records or 350 ms, and by each timed sync. An entry counts as the records it holds.
 
-The push in the same process wakes a waiting `recv()`. There is no file watcher and no thread. Each record names its codec. A damaged record is dropped and counted, never returned. Under `on_corruption: hold` it stays at the front until the caller sets it aside ([spool-hold.md](spool-hold.md)).
+The push in the same process wakes a waiting `recv()`. There is no file watcher and no thread. Each record names its codec. A record that fails its CRC is dropped and counted, never returned. One that won't decode returns the error and stays. Under `on_corruption: hold` both stay at the front until the caller sets them aside ([spool-hold.md](spool-hold.md)).
 
 ---
 

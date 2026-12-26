@@ -9,7 +9,7 @@
 #
 # Usage:
 #   ./scripts/fetch-vector.sh              # ensure the pinned version, print path
-#   VECTOR_VERSION=0.43.0 ./scripts/fetch-vector.sh  # override the pin
+#   VECTOR_VERSION=0.62.0 VECTOR_SHA256=<sum> ./scripts/fetch-vector.sh  # override the pin
 #
 # Prints the absolute path to the vector binary on stdout (last line). Status
 # messages go to stderr.
@@ -44,19 +44,37 @@ case "$(uname -s)" in
         ;;
 esac
 
-# Pinned. A floating "latest" made the harness retarget on every upstream
-# release, so a break landed with nothing in the diff to explain it -- and it
-# needed network plus gh/jq on every single test run. Bump deliberately. Vector
-# minor releases change CLI flags and config schema.
+# Pinned, because Vector minor releases change CLI flags and config schema.
 # renovate: datasource=github-releases depName=vectordotdev/vector
 DEFAULT_VECTOR_VERSION="0.63.0"
 
-WANT_VERSION="${VECTOR_VERSION:-$DEFAULT_VECTOR_VERSION}"
+# The pinned version's tarballs, from the release's vector-<version>-SHA256SUMS.
+# A new DEFAULT_VECTOR_VERSION needs all three.
+pinned_sum() {
+    case "$TARGET" in
+        x86_64-unknown-linux-gnu) echo f55cdc13e8e1f6930ba7e812d7791e0aa443a4caf7e5d830eec4051030d4a52c ;;
+        aarch64-unknown-linux-gnu) echo c7f0139eda43604fa2d0beea811c00c48818615747d1ab55720f1be13101fabf ;;
+        arm64-apple-darwin) echo 9ee68426941755b74c5033fdad27e87484d0c4da607c5f41b379660fa2e9db1f ;;
+    esac
+}
 
-# Version-keyed, so a fetch for one version cannot disturb another.
-VERSION_DIR="${CACHE_DIR}/${WANT_VERSION}-${TARGET}"
+WANT_VERSION="${VECTOR_VERSION:-$DEFAULT_VECTOR_VERSION}"
+WANT_SUM="${VECTOR_SHA256:-}"
+if [[ -z "$WANT_SUM" && "$WANT_VERSION" == "$DEFAULT_VECTOR_VERSION" ]]; then
+    WANT_SUM="$(pinned_sum)"
+fi
+
+if [[ -z "$WANT_SUM" ]]; then
+    echo "ERROR: no SHA256 for Vector ${WANT_VERSION} ${TARGET}: set VECTOR_SHA256" >&2
+    exit 1
+fi
+
+# Keyed by version and checksum, so a fetch for one cannot disturb another and
+# a cached binary is always one that matched the checksum asked for.
+CACHE_KEY="${WANT_VERSION}-${TARGET}-${WANT_SUM}"
+VERSION_DIR="${CACHE_DIR}/${CACHE_KEY}"
 BINARY="${VERSION_DIR}/vector"
-LOCK_DIR="${CACHE_DIR}/.lock-${WANT_VERSION}-${TARGET}"
+LOCK_DIR="${CACHE_DIR}/.lock-${CACHE_KEY}"
 
 if [[ -x "$BINARY" ]]; then
     echo "Vector ${WANT_VERSION} already cached" >&2
@@ -105,6 +123,17 @@ TARBALL_NAME="vector-${WANT_VERSION}-${TARGET}.tar.gz"
 DOWNLOAD_URL="https://github.com/vectordotdev/vector/releases/download/v${WANT_VERSION}/${TARBALL_NAME}"
 
 curl -fSL --progress-bar -o "${WORK_DIR}/${TARBALL_NAME}" "$DOWNLOAD_URL"
+
+# macOS has shasum in place of sha256sum.
+if command -v sha256sum >/dev/null; then
+    GOT_SUM="$(sha256sum "${WORK_DIR}/${TARBALL_NAME}" | cut -d' ' -f1)"
+else
+    GOT_SUM="$(shasum -a 256 "${WORK_DIR}/${TARBALL_NAME}" | cut -d' ' -f1)"
+fi
+if [[ "$GOT_SUM" != "$WANT_SUM" ]]; then
+    echo "ERROR: ${TARBALL_NAME} has SHA256 ${GOT_SUM}, expected ${WANT_SUM}" >&2
+    exit 1
+fi
 
 echo "Extracting..." >&2
 tar xzf "${WORK_DIR}/${TARBALL_NAME}" -C "${WORK_DIR}"

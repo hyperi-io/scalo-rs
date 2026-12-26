@@ -56,8 +56,8 @@ pub struct GrpcConfig {
 
     /// Let `listen` serve plaintext in production. Default `false`: the build
     /// refuses a production listener with no `listen_tls`, so data never
-    /// arrives in the clear by accident. A loopback `listen` (127.0.0.0/8,
-    /// `::1` or `localhost`) needs no opt-in. Set `true` only for an audited
+    /// arrives in the clear by accident. A loopback `listen` (127.0.0.0/8 or
+    /// `::1`) needs no opt-in. Set `true` only for an audited
     /// case, such as mesh-encrypted in-cluster traffic.
     pub allow_insecure_transport: bool,
 
@@ -122,6 +122,12 @@ pub struct GrpcConfig {
     /// `transport_connections_closed_total{reason="over_limit"}`. `0` is no
     /// limit. Default 10,000.
     pub max_connections: usize,
+
+    /// Receive buffer (`SO_RCVBUF`) of each connection the receive server
+    /// accepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB
+    /// with a pressure governor or memory guard attached, else the kernel's.
+    /// A set size caps one connection at about that much per round trip.
+    pub tcp_recv_buffer_bytes: Option<u32>,
 
     /// How often the server PINGs an idle connection, in milliseconds. `0`
     /// turns the PING off. Default 60 s.
@@ -261,6 +267,7 @@ impl Default for GrpcConfig {
             max_concurrent_streams: 64,
             max_requests_per_connection: 64,
             max_connections: 10_000,
+            tcp_recv_buffer_bytes: None,
             http2_keepalive_interval_ms: 60_000,
             http2_keepalive_timeout_ms: 20_000,
             request_timeout_ms: 0,
@@ -385,8 +392,9 @@ impl GrpcConfig {
 
 impl crate::transport::traits::FromCascade for GrpcConfig {}
 
-/// Whether `listen` binds a loopback address: an IP in 127.0.0.0/8, `::1`, or
-/// the host `localhost`. Traffic to it never leaves the host.
+/// Whether `listen` names loopback, so its traffic never leaves the host: an IP
+/// in 127.0.0.0/8, `::1` or `localhost`. The bind rejects `localhost`, which isn't
+/// an IP.
 fn is_loopback(listen: &str) -> bool {
     listen
         .rsplit_once(':')
@@ -426,7 +434,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.yaml"),
-            "grpc:\n  listen: 0.0.0.0:6000\n  listen_tls:\n    cert_file: /etc/tls/push.pem\n    \
+            "grpc:\n  listen: 0.0.0.0:6000\n  tcp_recv_buffer_bytes: 13\n  listen_tls:\n    cert_file: /etc/tls/push.pem\n    \
              key_file: /etc/tls/push.key\n  endpoint: https://loader:6000\n  tls:\n    \
              profile: cnsa2\n    trust: bundle\n    ca_paths: /etc/tls/ca.pem\n    \
              server_name: loader\n",
@@ -443,6 +451,7 @@ mod tests {
             .unwrap();
         });
         let config = GrpcConfig::from_cascade().unwrap();
+        assert_eq!(config.tcp_recv_buffer_bytes, Some(13));
         assert_eq!(
             config.listen_tls,
             Some(ServerTlsConfig::from_files(

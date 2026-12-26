@@ -289,7 +289,8 @@ impl Receiver {
             }
             let end = self.follower.end(limit)?;
             let left = end.saturating_sub(self.state.position);
-            if left < 4 || self.follower.peek4(end)? != EOF || !self.ends_here(left, end)? {
+            let sealed = limit == Limit::Sealed;
+            if left < 4 || self.follower.peek4(end)? != EOF || !self.ends_here(left, end, sealed)? {
                 break;
             }
             self.end_of_segment(false);
@@ -303,10 +304,11 @@ impl Receiver {
         self.committed
     }
 
-    /// Fails reads of these offsets in the segment being read with `EIO`.
+    /// Fails reads of these offsets in the segment being read with the OS
+    /// error `code`.
     #[cfg(all(test, feature = "spool"))]
-    pub(crate) fn break_reads(&mut self, offsets: std::ops::Range<u64>) {
-        self.follower.unreadable = offsets;
+    pub(crate) fn break_reads(&mut self, offsets: std::ops::Range<u64>, code: i32) {
+        self.follower.unreadable = (offsets, code);
     }
 
     /// The position the next read starts from.
@@ -352,32 +354,47 @@ impl Receiver {
                 return Ok(Next::Empty);
             }
             let sealed = limit == Limit::Sealed;
-            let end = self.follower.end(limit)?;
+            let end = match self.follower.end(limit) {
+                Err(e) if sealed && e.kind() == io::ErrorKind::NotFound && self.has_later()? => {
+                    tracing::warn!(
+                        segment = self.state.segment,
+                        "a spool segment's file is gone; reading on from the next"
+                    );
+                    self.end_of_segment(false);
+                    continue;
+                }
+                end => end?,
+            };
             let left = end.saturating_sub(self.state.position);
+            // The sender publishes whole entries, so a cut one in the open
+            // segment is damage, and any push behind it would never be read.
+            let strict = !sealed || self.strict.is_some();
             if left < 4 {
-                if !sealed {
+                if left == 0 && !sealed {
                     return Ok(Next::Empty);
                 }
-                self.damaged("ends without its marker")?;
+                // A position past the end was saved once every entry here was read.
+                if strict && self.state.position <= end {
+                    return Err(self.damage("ends without its marker"));
+                }
                 self.end_of_segment(left > 0);
                 continue;
             }
             let word = self.follower.peek4(end)?;
             if word == EOF {
-                if !self.ends_here(left, end)? {
-                    self.damaged("has an end marker before its end")?;
+                if !self.ends_here(left, end, sealed)? {
+                    return Err(self.damage("has an end marker before its end"));
                 }
                 self.end_of_segment(false);
                 continue;
             }
             let len = u64::from(Header::decode(word)?.len());
             if self.strict.is_some_and(|shortest| len < shortest) {
-                self.damaged("has an entry too short to be one")?;
+                return Err(self.damage("has an entry too short to be one"));
             }
             if left - 4 < len {
-                self.damaged("ends inside the entry")?;
-                if !sealed {
-                    return Ok(Next::Empty);
+                if strict {
+                    return Err(self.damage("ends inside the entry"));
                 }
                 self.end_of_segment(true);
                 continue;
@@ -427,50 +444,68 @@ impl Receiver {
         }
     }
 
-    /// Whether the segment is over at the marker the reader is at. A strict
-    /// queue allows only more markers behind it, which releases before 2.14.87
-    /// wrote when the next segment wouldn't open.
-    fn ends_here(&mut self, left: u64, end: u64) -> io::Result<bool> {
-        if self.strict.is_none() || left == 4 {
+    /// Whether the segment is over at the marker the reader is at. The open
+    /// segment and a strict queue allow only more markers behind it, which
+    /// releases before 2.14.87 wrote when the next segment wouldn't open.
+    fn ends_here(&mut self, left: u64, end: u64, sealed: bool) -> io::Result<bool> {
+        if left == 4 || (sealed && self.strict.is_none()) {
             return Ok(true);
         }
-        match usize::try_from(left) {
-            Ok(left) if left <= MIN_READ_BUFFER => {
-                let rest = self.follower.peek(left, end)?;
-                Ok(rest.iter().all(|&byte| byte == EOF[0]))
-            }
-            _ => Ok(false),
-        }
+        // A buffer of markers and nothing else is no entry's bytes.
+        let peek = usize::try_from(left).map_or(MIN_READ_BUFFER, |left| left.min(MIN_READ_BUFFER));
+        let rest = self.follower.peek(peek, end)?;
+        Ok(rest.iter().all(|&byte| byte == EOF[0]))
     }
 
-    /// An error for damage at the read position when the queue is strict.
-    fn damaged(&self, what: &str) -> io::Result<()> {
-        if self.strict.is_none() {
-            return Ok(());
-        }
-        Err(io::Error::new(
+    /// Whether the directory holds a segment past the one being read. A
+    /// directory that lost them all is a disk that went away.
+    fn has_later(&self) -> io::Result<bool> {
+        Ok(segments(&self.base)?.last() > Some(&self.state.segment))
+    }
+
+    /// The error for damage at the read position.
+    fn damage(&self, what: &str) -> io::Error {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "spool segment {} {what} at byte {}",
                 self.state.segment, self.state.position
             ),
-        ))
+        )
     }
 
-    /// Where the entry after the next one starts, by the next one's header.
-    /// `None` when the header can't be read or is damaged.
+    /// Where a read that skips the next entry goes on, and the bytes stored
+    /// for that entry, by its header. That's the next segment when a closed one
+    /// ends right behind the entry, with no marker. `None` when the header is
+    /// damaged.
+    ///
+    /// # Errors
+    ///
+    /// The header's read error.
     #[cfg(feature = "spool")]
-    pub(crate) fn after_front(&mut self) -> Option<QueueState> {
+    pub(crate) fn after_front(&mut self) -> io::Result<Option<(QueueState, u64)>> {
         let limit = self.shared.limit(self.state.segment);
-        let end = self.follower.end(limit).ok()?;
+        let end = self.follower.end(limit)?;
         let left = end.saturating_sub(self.state.position);
-        let word = (left >= 4).then(|| self.follower.peek4(end).ok())??;
-        let len = u64::from(Header::decode(word).ok()?.len());
-        let sound = left - 4 >= len && len >= self.strict.unwrap_or(0);
-        sound.then_some(QueueState {
-            position: self.state.position + 4 + len,
-            ..self.state
-        })
+        if left < 4 {
+            return Ok(None);
+        }
+        let Ok(header) = Header::decode(self.follower.peek4(end)?) else {
+            return Ok(None);
+        };
+        let len = u64::from(header.len());
+        if left - 4 < len || len < self.strict.unwrap_or(0) {
+            return Ok(None);
+        }
+        let next = if limit == Limit::Sealed && left - 4 == len {
+            self.state.next_segment()
+        } else {
+            QueueState {
+                position: self.state.position + 4 + len,
+                ..self.state
+            }
+        };
+        Ok(Some((next, len)))
     }
 
     /// Reads on from `target`, with no transaction open. The position is saved

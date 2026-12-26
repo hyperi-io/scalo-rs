@@ -95,7 +95,7 @@ Eight series cover what the spill writes, how long it takes and what it finds wr
 | `spool_torn_entries_cut_total` | counter | `store` | Torn records cut off the end on open |
 | `spool_damaged_entries_total` | counter | `store` | Spilled entries dropped for a failed CRC or length check |
 | `spool_dropped_without_shutdown_total` | counter | - | Sinks dropped with records spooled, no `shutdown()` |
-| `spool_quarantined_total` | counter | `trigger` | Spill caches moved into `corrupt-*` |
+| `spool_quarantined_total` | counter | `trigger` | Spill caches, segments and records kept in `corrupt-*` |
 
 `spool_bytes_in_total` counts the spill's encoded records before compression, and `spool_bytes_written_total` what it appended to its segment files. `spool_sync_seconds` times one sync's flush, whether timed, explicit or `sync_on_spill`. A sync with nothing spilled since the last flushes nothing and records nothing.
 
@@ -113,7 +113,7 @@ These alert on the state of the spool and the sink:
 - `tiered_sink_dropped_total` rising. `drop_newest` is discarding records.
 - `spool_circuit_state` held at `2`. The sink is down and everything is going to the spool.
 - `1 - spool_disk_available_bytes / spool_disk_total_bytes` nearing `max_usage_percent`. Spool writes then return `DiskUnavailable`.
-- `spool_quarantined_total` above 0. A spill cache was set aside and its records are not replayed.
+- `spool_quarantined_total` above 0. Records were moved aside and aren't replayed. `open_failed` is a whole spill cache. `failed_tail` is the last record met at open. `damaged_header` is a whole spill cache or the end of its newest segment. `set_aside` is one record of a `Spool` under `hold`, or the rest of its segment. The warn names the `corrupt-*` path.
 
 These alert on the drain and on damage:
 

@@ -40,8 +40,8 @@ pub(crate) struct Options {
     /// entry that `whole` fails, or one that runs past the segment.
     pub(crate) failed_tail: Option<fn(&Path, u64) -> io::Result<()>>,
     /// Fails the read at damage it otherwise reads past: a closed segment that
-    /// ends without its marker or has one before its end, an entry that runs
-    /// past the open one, and an entry shorter than this many bytes.
+    /// ends inside an entry or without its marker, or has one before its end,
+    /// and an entry shorter than this many bytes.
     pub(crate) strict: Option<u64>,
     /// Reads an entry's records and decoded length from its first
     /// [`SHAPE_BYTES`] bytes. Without it each entry is one record.
@@ -90,15 +90,42 @@ pub(crate) fn segment_filename(base: &Path, segment: u64) -> PathBuf {
 /// `WouldBlock` when another open holds either half, `InvalidData` for a
 /// version stamp or segment name this build does not read, or the I/O error.
 pub(crate) fn channel(base: &Path, options: Options) -> io::Result<(Sender, Receiver)> {
+    open_locked(base, options, lock_queue(base)?)
+}
+
+/// Both halves' locks on a queue directory.
+pub(crate) struct Locks {
+    send: FileGuard,
+    recv: FileGuard,
+}
+
+/// Locks the queue in `base`, creating the directory if absent. Until it
+/// returns, another process may own what is in there.
+///
+/// # Errors
+///
+/// `WouldBlock` when another open holds either half, `Unsupported` for a queue
+/// an earlier format's process owns, or the I/O error.
+pub(crate) fn lock_queue(base: &Path) -> io::Result<Locks> {
     std::fs::create_dir_all(base)?;
     // Before the locks below rewrite the lock files.
     refuse_earlier_owner(base)?;
-    let send_lock = lock(base, "send.lock", "sender")?;
-    let recv_lock = lock(base, "recv.lock", "receiver")?;
+    Ok(Locks {
+        send: lock(base, "send.lock", "sender")?,
+        recv: lock(base, "recv.lock", "receiver")?,
+    })
+}
+
+/// [`channel`], once the queue is locked.
+pub(crate) fn open_locked(
+    base: &Path,
+    options: Options,
+    locks: Locks,
+) -> io::Result<(Sender, Receiver)> {
     check_queue_version(base)?;
     let shared = Arc::new(Shared::default());
-    let sender = Sender::open(base, options, Arc::clone(&shared), send_lock)?;
-    let receiver = Receiver::open(base, options, shared, recv_lock)?;
+    let sender = Sender::open(base, options, Arc::clone(&shared), locks.send)?;
+    let receiver = Receiver::open(base, options, shared, locks.recv)?;
     Ok((sender, receiver))
 }
 
@@ -317,7 +344,7 @@ mod tests {
 
     use crate::yaque::test_queue_dir;
 
-    fn options(segment_bytes: u64) -> Options {
+    pub(super) fn options(segment_bytes: u64) -> Options {
         Options {
             segment_bytes,
             read_buffer_bytes: 1024,
@@ -618,33 +645,64 @@ mod tests {
         }
     }
 
-    /// A saved position past the segment's end, as after a power loss, is
-    /// saved again at the end. Entries sent past the old one before the next
-    /// save are then read after a kill.
+    /// A saved position past the segment's end, as after a power loss, is saved
+    /// again at the end. Where it can't be, the next entry starts a segment, even
+    /// when the damage left this one empty. So entries sent before the next save
+    /// are read after a kill.
     #[test]
-    fn a_position_past_the_end_is_saved_where_reading_goes_on() {
-        let (_dir, path) = test_queue_dir();
-        let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
-        for body in [b"kept", b"lost", b"gone"] {
-            sender.send(b"", body).unwrap();
+    fn entries_sent_after_a_position_past_the_end_are_read() {
+        fn lock_down(path: &Path, on: bool) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if on { 0o555 } else { 0o755 };
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let _ = (path, on);
         }
-        assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
-        receiver.commit(3, None);
-        drop((sender, receiver));
-        let first = File::options().write(true).open(segment_filename(&path, 0));
-        first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
+        let rows = [(1, false), (0, false), (1, true), (0, true)];
+        for (kept, save_fails, strict) in [None, Some(0)]
+            .into_iter()
+            .flat_map(|strict| rows.map(|(k, f)| (k, f, strict)))
+        {
+            let options = |segment_bytes| Options {
+                strict,
+                ..options(segment_bytes)
+            };
+            let (_dir, path) = test_queue_dir();
+            let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+            for body in [b"kept", b"lost", b"gone"] {
+                sender.send(b"", body).unwrap();
+            }
+            assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
+            receiver.commit(3, None);
+            drop((sender, receiver));
+            let first = File::options().write(true).open(segment_filename(&path, 0));
+            let left = kept * entry(b"kept").len() as u64;
+            first.unwrap().set_len(left).unwrap();
 
-        let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
-        for body in [b"aaaa", b"bbbb", b"cccc"] {
-            sender.send(b"", body).unwrap();
+            lock_down(&path, save_fails);
+            if save_fails && File::create(path.join("probe")).is_ok() {
+                eprintln!("skipping: root or Windows can write to a read-only directory");
+                continue;
+            }
+            let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
+            lock_down(&path, false);
+            for body in [b"aaaa", b"bbbb", b"cccc"] {
+                sender.send(b"", body).unwrap();
+            }
+            // A kill saves nothing more.
+            let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
+            drop((sender, receiver));
+            std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
+            let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+            let read = take(&mut receiver, 9);
+            assert_eq!(
+                read,
+                [b"aaaa", b"bbbb", b"cccc"],
+                "{kept} kept, save fails: {save_fails}, strict: {strict:?}"
+            );
         }
-        // A kill saves nothing more.
-        let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
-        drop((sender, receiver));
-        std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
-        let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
-        assert_eq!(receiver.read(9, u64::MAX, None).unwrap().entries, 3);
-        assert_eq!(receiver.taken()[0], b"aaaa");
     }
 
     /// A next segment that can't be opened leaves the sender where it was, and

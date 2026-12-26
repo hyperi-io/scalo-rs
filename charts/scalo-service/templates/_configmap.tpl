@@ -1,7 +1,8 @@
 {{/*
 scalo-service.configMapName -- <fullname>-config-<hash of the file's name and its keys
-outside hot_paths>. A change that rolls the pods makes a second ConfigMap, so an old pod that
-restarts mid-rollout still mounts its own config. A hot edit keeps the name and is reloaded.
+outside hot_paths>. A change that rolls the pods makes a second ConfigMap. Argo CD keeps the old
+one until the new pods are healthy (PruneLast), so an old pod that restarts mid-rollout mounts
+its own config. Plain Helm deletes it in the upgrade. A hot edit keeps the name and is reloaded.
 */}}
 {{- define "scalo-service.configMapName" -}}
 {{- $contract := include "scalo-service.contract" . | fromJson -}}

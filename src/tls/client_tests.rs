@@ -140,6 +140,9 @@ fn connect(tls: &ClientTls, server: Arc<ServerConfig>) -> Outcome {
 fn each_trust_choice_trusts_what_it_names_and_nothing_else() {
     let pki = Pki::new();
     let ca_a = pki.path("ca_a.pem");
+    let mut store = RootCertStore::empty();
+    store.add_parsable_certificates(read_certs(&ca_a).unwrap());
+    let in_memory = store.roots;
     let native = || ClientTls::new(TrustChoice::Native);
     let platform = || ClientTls::new(TrustChoice::Platform);
     let cases: Vec<(&str, ClientTls, &Leaf, Outcome)> = vec![
@@ -191,6 +194,48 @@ fn each_trust_choice_trusts_what_it_names_and_nothing_else() {
             ClientTls::pinned(pki.path("ca_b.pem")).with_ca(&ca_a),
             &pki.server_a,
             Outcome::Connects,
+        ),
+        (
+            "roots in memory alone",
+            ClientTls::new(TrustChoice::Bundle).with_roots(in_memory.clone()),
+            &pki.server_a,
+            Outcome::Connects,
+        ),
+        (
+            "roots in memory alone, server from another CA",
+            ClientTls::new(TrustChoice::Bundle).with_roots(in_memory.clone()),
+            &pki.server_b,
+            Outcome::Refused,
+        ),
+        (
+            "roots in memory beside a CA file",
+            ClientTls::pinned(pki.path("ca_b.pem")).with_roots(in_memory.clone()),
+            &pki.server_a,
+            Outcome::Connects,
+        ),
+        (
+            "roots in memory beside a CA file, server from the file's CA",
+            ClientTls::pinned(pki.path("ca_b.pem")).with_roots(in_memory.clone()),
+            &pki.server_b,
+            Outcome::Connects,
+        ),
+        (
+            "roots in memory beside the OS store, server from another CA",
+            ClientTls::new(TrustChoice::Native).with_roots(in_memory.clone()),
+            &pki.server_b,
+            Outcome::Refused,
+        ),
+        (
+            "roots in memory beside the OS store",
+            ClientTls::new(TrustChoice::Native).with_roots(in_memory.clone()),
+            &pki.server_a,
+            Outcome::Connects,
+        ),
+        (
+            "platform with roots in memory",
+            platform().with_roots(in_memory),
+            &pki.server_a,
+            build_fails("takes no roots from memory"),
         ),
         (
             "a bundle with no CA file",
@@ -480,6 +525,27 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
                     rustls::CertificateError::UnknownIssuer
                 ))
             );
+        },
+    );
+}
+
+/// Roots in memory add to the OS store and never replace it.
+#[test]
+fn roots_in_memory_keep_the_os_store() {
+    let pki = Pki::new();
+    let mut store = RootCertStore::empty();
+    store.add_parsable_certificates(read_certs(&pki.path("ca_a.pem")).unwrap());
+    let tls = ClientTls::new(TrustChoice::Native).with_roots(store.roots);
+    temp_env::with_vars(
+        [
+            ("SSL_CERT_FILE", Some(pki.path("ca_b.pem").as_os_str())),
+            ("SSL_CERT_DIR", None),
+        ],
+        || {
+            for (name, server) in [("memory", &pki.server_a), ("OS store", &pki.server_b)] {
+                let got = connect(&tls, server_config(server, None));
+                assert!(is(&Outcome::Connects, &got), "{name}: {got:?}");
+            }
         },
     );
 }

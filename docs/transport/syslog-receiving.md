@@ -55,9 +55,10 @@ With the `health` feature each listener registers `transport:syslog:tcp`, `trans
 | `frame_timeout_ms` | 30000 | close a connection whose frame stalls |
 | `first_byte_timeout_ms` | 30000 | close a connection that sends nothing |
 | `max_connections` | 10000 | connections held open, see below |
+| `tcp_recv_buffer_bytes` | unset | `SO_RCVBUF` of each TCP and TLS connection, see below |
 | `ip_filter` | `disabled` | which senders are taken, see below |
 | `udp_recv_buffer_bytes` | 8388608 | `SO_RCVBUF` |
-| `udp_batch_size` | 64 | datagrams read per wake |
+| `udp_batch_size` | 64 | receive buffers read per wake, 1 to 1024 |
 | `recv_buffer_size` | 10000 | records queued for `recv` |
 | `max_queued_bytes` | 0 | payload bytes queued for `recv`, 0 is off |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
@@ -81,9 +82,20 @@ The timeouts and limits:
 - `first_byte_timeout_ms` closes a connection that sends nothing this long after it is accepted. 0 waits for ever.
 - `max_connections` is the connections the TCP listener holds open, and the TLS listener the same again. 0 holds no limit.
 - `ip_filter` is a `mode` (`disabled`, `allowlist`, `denylist`) and `cidrs`, the senders TCP, TLS and UDP take traffic from.
+- `tcp_recv_buffer_bytes` is the receive buffer of each TCP and TLS connection. Unset, it's 128 KiB with a pressure governor attached and the kernel's own sizing without one. 0 always leaves it to the kernel. See [Receive buffer](listener-buffers.md).
 - `udp_recv_buffer_bytes` is `SO_RCVBUF`. A smaller grant is logged: raise `net.core.rmem_max`.
 
-A config with no address, `tls_address` without `tls` or the other way round, an address that is not `ip:port`, a zero `max_message_bytes`, `recv_buffer_size` or `udp_batch_size`, an `ip_filter` entry that is not a CIDR, an address or a range name, a prefix length on an IPv4-mapped address (`::ffff:10.0.0.0/104`), or an `allowlist` with no `cidrs` is refused at build. Each listener binds before any serves, so a failed bind leaves none.
+The build rejects a config with:
+
+- no address, or one that isn't `ip:port`
+- `tls_address` without `tls`, or the other way round
+- a zero `max_message_bytes` or `recv_buffer_size`
+- a `udp_batch_size` outside 1 to 1024
+- an `ip_filter` entry that isn't a CIDR, an address or a range name
+- a prefix length on an IPv4-mapped address (`::ffff:10.0.0.0/104`)
+- an `allowlist` with no `cidrs`
+
+Each listener binds before any serves, so a failed bind leaves none.
 
 ---
 

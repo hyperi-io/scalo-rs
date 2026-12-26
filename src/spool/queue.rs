@@ -136,7 +136,7 @@ impl Spool {
         };
         let metrics = StoreMetrics::new(STORE, codec.codec);
         metrics.disk(sender.disk_bytes());
-        Ok(Self {
+        let spool = Self {
             queue: Some(Queue { sender, receiver }),
             config,
             len: usize::try_from(len).unwrap_or(usize::MAX),
@@ -153,7 +153,9 @@ impl Spool {
             memory: None,
             #[cfg(feature = "health")]
             _disk_health: disk_health,
-        })
+        };
+        report_depth(spool.len);
+        Ok(spool)
     }
 
     /// Reserve each record's length with `guard` before reading it, and
@@ -176,6 +178,7 @@ impl Spool {
         *self.cell.lock() = None;
         self.len = 0;
         self.bytes = 0;
+        report_depth(self.len);
         spool_codec::quarantine(&self.config.path, trigger, reason)?;
         let (sender, receiver) = open_queue(
             &self.config.path,
@@ -281,8 +284,7 @@ impl Spool {
 
         self.len += 1;
         self.bytes += written as u64;
-        #[cfg(feature = "metrics")]
-        ::metrics::gauge!("spool_queue_depth").set(self.len as f64);
+        report_depth(self.len);
         if self.config.sync_on_push {
             self.sync().await?;
         }
@@ -320,8 +322,7 @@ impl Spool {
     fn taken(&mut self, written: usize) {
         self.len = self.len.saturating_sub(1);
         self.bytes = self.bytes.saturating_sub(written as u64);
-        #[cfg(feature = "metrics")]
-        ::metrics::gauge!("spool_queue_depth").set(self.len as f64);
+        report_depth(self.len);
     }
 
     /// Once the spool is empty, ends a drained segment so its file goes.
@@ -453,9 +454,13 @@ impl Spool {
                     return Ok(Some(out));
                 }
                 Err(Unreadable::Damaged(error)) => self.drop_damaged(written, &error)?,
-                Err(Unreadable::Codec(reason) | Unreadable::Memory(reason)) => {
+                Err(Unreadable::Codec(reason)) => {
                     self.finish(false);
                     return Err(SpoolError::Decompression(reason));
+                }
+                Err(Unreadable::Memory(reason)) => {
+                    self.finish(false);
+                    return Err(no_memory(reason));
                 }
             }
         }
@@ -512,9 +517,13 @@ impl Spool {
                     return Ok(true);
                 }
                 Err(Unreadable::Damaged(error)) => self.drop_damaged(written, &error)?,
-                Err(Unreadable::Codec(reason) | Unreadable::Memory(reason)) => {
+                Err(Unreadable::Codec(reason)) => {
                     self.finish(false);
                     return Err(SpoolError::Decompression(reason));
+                }
+                Err(Unreadable::Memory(reason)) => {
+                    self.finish(false);
+                    return Err(no_memory(reason));
                 }
             }
         }
@@ -549,13 +558,21 @@ impl Spool {
                 }
                 Err(Unreadable::Memory(reason)) => {
                     self.finish(false);
-                    let error = std::io::Error::new(std::io::ErrorKind::OutOfMemory, reason);
-                    Err(SpoolError::Io(error))
+                    Err(no_memory(reason))
                 }
                 Err(_) => {
                     let kept = self.end_front_segment().and_then(|()| self.keep_front());
                     self.finish(false);
-                    self.leave_entry(kept?).map(Some)
+                    let kept = kept?;
+                    let after = live(&mut self.queue)?.receiver.after_front();
+                    let gone = || std::io::Error::other("the front entry's length has changed");
+                    match after.and_then(|after| after.ok_or_else(gone)) {
+                        Ok(after) => self.leave_entry(kept, after).map(Some),
+                        Err(e) => {
+                            kept.undo();
+                            Err(SpoolError::Io(e))
+                        }
+                    }
                 }
             },
             Err(e) if spool_codec::is_damage(&e) => self.leave_unread().map(Some),
@@ -570,7 +587,7 @@ impl Spool {
         let front = queue.receiver.front().segment;
         let open = queue.sender.shared().open_segment();
         if open.is_some_and(|(open, _)| open == front) {
-            queue.sender.end_segment()?;
+            queue.sender.roll()?;
         }
         Ok(())
     }
@@ -583,19 +600,15 @@ impl Spool {
         Ok(Kept::write(&self.config.path, &name, &receiver.taken()[0])?)
     }
 
-    /// Moves past the front entry, which `kept` has.
-    fn leave_entry(&mut self, kept: Kept) -> Result<SetAside> {
+    /// Moves past the front entry, which `kept` has, to what
+    /// [`Receiver::after_front`] returned.
+    fn leave_entry(&mut self, kept: Kept, after: (yaque::QueueState, u64)) -> Result<SetAside> {
+        let (next, stored) = after;
         let receiver = &mut live(&mut self.queue)?.receiver;
         let front = receiver.front();
-        let Some(next) = receiver.after_front() else {
-            kept.undo();
-            let error = std::io::Error::other("the front entry's length can't be read again");
-            return Err(SpoolError::Io(error));
-        };
         if let Err(e) = receiver.skip_to(next) {
             return Err(kept.unsaved(e));
         }
-        let stored = next.position - front.position - 4;
         // Its segment was ended, so it goes now if this was the last entry in it.
         if let Err(e) = receiver.sweep() {
             tracing::warn!(error = %e, "cannot release the spool's drained segment");
@@ -608,6 +621,11 @@ impl Spool {
     /// Moves past a front entry whose bytes can't be read, keeping its
     /// segment.
     fn leave_unread(&mut self) -> Result<SetAside> {
+        // Asked before the end marker, which can make a cut entry look whole.
+        let after = match live(&mut self.queue)?.receiver.after_front() {
+            Err(e) if spool_codec::is_damage(&e) => None,
+            after => after?,
+        };
         self.end_front_segment()?;
         let base = self.config.path.clone();
         let queue = live(&mut self.queue)?;
@@ -615,12 +633,10 @@ impl Spool {
         let front = queue.receiver.front();
         let segment = yaque::segment_filename(&base, front.segment);
         let len = std::fs::metadata(&segment)?.len();
-        let (kept, renamed) = match Kept::link(&base, &segment)? {
-            Some(kept) if queue.receiver.after_front().is_some() => {
-                return self.leave_entry(kept);
-            }
-            Some(kept) => (kept, false),
-            None => (Kept::rename(&base, &segment)?, true),
+        let (kept, renamed) = match (Kept::link(&base, &segment)?, after) {
+            (Some(kept), Some(after)) => return self.leave_entry(kept, after),
+            (Some(kept), None) => (kept, false),
+            (None, _) => (Kept::rename(&base, &segment)?, true),
         };
         let next = front.next_segment();
         match queue.receiver.skip_to(next) {
@@ -654,8 +670,7 @@ impl Spool {
             }
             Err(e) => tracing::warn!(error = %e, "cannot count the spool's records again"),
         }
-        #[cfg(feature = "metrics")]
-        ::metrics::gauge!("spool_queue_depth").set(self.len as f64);
+        report_depth(self.len);
     }
 
     /// Receive an item, awaiting if the queue is empty. Preferred consumer API.
@@ -722,8 +737,7 @@ impl Spool {
         }
         self.len = 0;
         self.bytes = 0;
-        #[cfg(feature = "metrics")]
-        ::metrics::gauge!("spool_queue_depth").set(0.0);
+        report_depth(self.len);
         self.release_drained();
         Ok(())
     }
@@ -779,10 +793,9 @@ impl Spool {
                 .join()
                 .await
                 .map_err(|e| SpoolError::Queue(format!("spool sync task failed: {e}")))?;
-        } else {
-            self.sync().await?;
         }
-        Ok(())
+        // Returns the ticker's last failure again, or flushes nothing.
+        self.sync().await
     }
 }
 
@@ -791,6 +804,19 @@ impl Drop for Spool {
         // The timed sync's shutdown runs one last sync.
         self.shutdown.cancel();
     }
+}
+
+/// Sets the `spool_queue_depth` gauge.
+fn report_depth(len: usize) {
+    #[cfg(feature = "metrics")]
+    ::metrics::gauge!("spool_queue_depth").set(len as f64);
+    #[cfg(not(feature = "metrics"))]
+    let _ = len;
+}
+
+/// The error for a record the host has no memory to decode.
+fn no_memory(reason: String) -> SpoolError {
+    SpoolError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, reason))
 }
 
 /// The queue options a spool opens with.
@@ -860,6 +886,37 @@ mod tests {
         assert_eq!(spool.pop_front().await.unwrap(), Some(b"world".to_vec()));
 
         assert!(spool.is_empty());
+    }
+
+    /// The depth gauge reads what the queue holds from the open on, and again
+    /// once a damaged queue is moved aside.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn the_depth_gauge_follows_an_open_and_a_quarantine() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let mut spool = Spool::create(&path).await.unwrap();
+        for _ in 0..3 {
+            spool.push(b"record").await.unwrap();
+        }
+        spool.close().await.unwrap();
+
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let depth = || {
+            let rendered = handle.render();
+            let line = rendered
+                .lines()
+                .find(|l| l.starts_with("spool_queue_depth "));
+            line.map(str::to_string)
+        };
+        let mut spool = Spool::create(&path).await.unwrap();
+        assert_eq!(depth().as_deref(), Some("spool_queue_depth 3"));
+        spool
+            .recover(spool_codec::QuarantineTrigger::DamagedHeader, "a test")
+            .unwrap();
+        assert_eq!(depth().as_deref(), Some("spool_queue_depth 0"));
     }
 
     /// `max_size_bytes` caps the bytes queued, counted as records come and
@@ -1347,12 +1404,9 @@ mod tests {
         assert_eq!(spool.pop_front().await.unwrap(), Some(data));
     }
 
-    /// yaque saves the receive position by truncating `recv-metadata` and then
-    /// writing 16 bytes, so a process killed between the two leaves it short,
-    /// and a power loss can leave it pointing at a segment that is gone. Either
-    /// way the queue refused to open, and the quarantine policy moved every
-    /// spooled record aside. The queue now reopens with its records, replaying
-    /// from its first segment: duplicates, never loss.
+    /// A read position that is short, or names a segment that is gone, still opens
+    /// the queue with its records. It replays from its first segment: duplicates,
+    /// never loss.
     #[tokio::test]
     async fn a_lost_receive_position_replays_the_queue_instead_of_quarantining() {
         let mut gone = 7_u64.to_be_bytes().to_vec();
@@ -1485,6 +1539,52 @@ mod tests {
         }
     }
 
+    /// `close` returns the last sync's failure with and without the timed sync.
+    #[tokio::test]
+    async fn close_returns_a_failed_last_sync() {
+        for sync_interval_ms in [0, 60_000] {
+            for fails in [false, true] {
+                let what = format!("every {sync_interval_ms} ms, fails {fails}");
+                let dir = tempdir().unwrap();
+                let path = dir.path().join("closing");
+                let mut config = SpoolConfig::new(&path);
+                config.sync_interval_ms = sync_interval_ms;
+                let mut spool = Spool::open(config).await.unwrap();
+                spool.push(b"a").await.unwrap();
+                if fails {
+                    // The open segment is gone from under its handle, as a
+                    // failing disk leaves it.
+                    tokio::fs::remove_file(path.join("0.q")).await.unwrap();
+                }
+                let closed = spool.close().await;
+                assert_eq!(closed.is_err(), fails, "{what}: {closed:?}");
+            }
+        }
+    }
+
+    /// A queue a 0.6 process owns is refused before its read position is
+    /// touched, one not saved yet too.
+    #[tokio::test]
+    async fn a_refused_open_leaves_the_read_position_alone() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("owned");
+        tokio::fs::create_dir_all(path.join("version"))
+            .await
+            .unwrap();
+        for (file, text) in [
+            ("version/contents", "0.6.6\n"),
+            ("1.q", ""),
+            ("send.lock", "pid=4242\ntoken=7\n"),
+        ] {
+            tokio::fs::write(path.join(file), text).await.unwrap();
+        }
+        std::assert_matches!(
+            Spool::create(&path).await,
+            Err(SpoolError::Open { message, .. }) if message.contains("pid 4242")
+        );
+        assert!(!path.join(yaque::RECV_METADATA).exists());
+    }
+
     #[tokio::test]
     async fn test_debug_format() {
         let dir = tempdir().unwrap();
@@ -1494,6 +1594,25 @@ mod tests {
         let debug = format!("{spool:?}");
         assert!(debug.contains("Spool"));
         assert!(debug.contains("test-queue"));
+    }
+
+    /// A segment the count can't read fails the open, and is never counted as
+    /// an empty queue.
+    #[tokio::test]
+    async fn a_segment_that_cannot_be_read_fails_the_open() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let mut spool = Spool::create(&path).await.unwrap();
+        spool.push(b"kept").await.unwrap();
+        drop(spool);
+        // A directory opens as a file does, and its first read fails. The name
+        // in it gives it a size on every filesystem.
+        std::fs::create_dir_all(path.join("1.q/not-a-segment")).unwrap();
+        std::fs::write(path.join("2.q"), b"").unwrap();
+
+        let failed = Spool::open(SpoolConfig::new(&path)).await.err();
+        std::assert_matches!(&failed, Some(SpoolError::Open { message, .. }) if message.contains("counting"),
+            "{failed:?}");
     }
 }
 

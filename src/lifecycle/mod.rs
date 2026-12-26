@@ -41,13 +41,15 @@
 //!   no listener socket.
 //!
 //! The gate then parks on the config file (mtime poll and SIGHUP, via
-//! [`ConfigWatch`](crate::config::watch::ConfigWatch)) and re-evaluates the
+//! [`ConfigWatch`]) and re-evaluates the
 //! app's predicate on every change, so the first config that gives the app work
 //! starts it without a restart.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::config::watch::ConfigWatch;
 
 /// How often the gate re-reads the config file while parked. Matches the
 /// reloader's default poll so an idle app and a running one see a change at the
@@ -57,7 +59,7 @@ pub const IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// Name of the health component the gate registers.
 pub const WORK_COMPONENT: &str = "work_config";
 
-/// Whether an app's configuration currently gives it work to do.
+/// Whether an app's configuration gives it work to do.
 ///
 /// Returned by `ServiceApp::work_state` (`cli-service` feature).
 /// The default for every app is [`Active`](WorkState::Active): an app that has
@@ -154,7 +156,7 @@ impl IdleGate {
         }
     }
 
-    /// Whether the gate currently reports idle.
+    /// Whether the gate reports idle.
     #[must_use]
     pub fn is_idle(&self) -> bool {
         self.idle.load(Ordering::Relaxed)
@@ -216,15 +218,20 @@ fn set_idle_gauge(idle: bool) {
 /// gate still waits on SIGHUP and shutdown, so an env-only deployment can be
 /// nudged rather than restarted.
 pub async fn wait_for_config_change(config_path: Option<&std::path::Path>) -> GateWake {
-    use crate::config::watch::ConfigWatch;
-
-    let mut watch = ConfigWatch::new(
-        config_path.map(std::path::Path::to_path_buf),
-        IDLE_POLL_INTERVAL,
-    )
-    .with_sighup(true);
+    let mut watch = idle_watch(config_path).with_sighup(true);
     watch.prime().await;
+    wait_on(&mut watch).await
+}
 
+/// The watch an idle service waits on, not primed and with SIGHUP off: once it is
+/// on, SIGHUP no longer ends the process.
+pub(crate) fn idle_watch(config_path: Option<&std::path::Path>) -> ConfigWatch {
+    let path = config_path.map(std::path::Path::to_path_buf);
+    ConfigWatch::new(path, IDLE_POLL_INTERVAL)
+}
+
+/// Park until `watch` fires or shutdown is requested.
+pub(crate) async fn wait_on(watch: &mut ConfigWatch) -> GateWake {
     #[cfg(feature = "shutdown")]
     {
         let token = crate::shutdown::token();
@@ -251,6 +258,13 @@ mod tests {
         assert!(idle.is_idle());
         assert_eq!(idle.reason(), Some("no enabled sources"));
         assert_eq!(WorkState::Active.reason(), None);
+    }
+
+    /// A service with work never takes SIGHUP over, so it still ends one.
+    #[cfg(unix)]
+    #[test]
+    fn the_idle_watch_leaves_sighup_alone_until_asked() {
+        assert!(!idle_watch(None).takes_sighup());
     }
 
     #[test]

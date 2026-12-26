@@ -109,7 +109,7 @@ if guard.under_pressure() {
 
 Apps read `runtime.memory_guard` directly. `{PREFIX}_MEMORY_LIMIT_BYTES` sets the limit, `{PREFIX}_MEMORY_PRESSURE_THRESHOLD` the threshold (0.80 by default) and `{PREFIX}_MEMORY_CGROUP_HEADROOM` the headroom (0.85 by default).
 
-Self-regulation (the `governor` feature) is on by default, and `self_regulation.enabled = false` turns it off. It reads the guard's pressure to drive the inbound brake and an AIMD byte budget, and one hold lasts at most `self_regulation.max_hold_secs` (30 by default). Its metrics are `self_regulation_*` ([self-regulation.md](../self-regulation.md)).
+Self-regulation (the `governor` feature) is on by default, and `self_regulation.enabled = false` turns it off. It reads the guard's pressure to drive the inbound brake and an AIMD byte budget, and one hold for memory lasts at most `self_regulation.max_hold_secs` (30 by default, 0 for no limit), unless `hop_depth` sets the hold or [a source that doesn't expire](../self-regulation.md#a-source-that-doesnt-expire) keeps it. Its metrics are `self_regulation_*` ([self-regulation.md](../self-regulation.md)).
 
 `ScalingPressure` takes memory through `set_memory` as a hard gate. Past `memory_gate_threshold`, 0.8 by default, the autoscaler signal jumps straight to its maximum, skipping the weighted composite, to force a scale-up before an OOM-kill. `ServiceRuntime` feeds the gate from the guard when `scaling.runtime_feed` is on ([scaling.md](../pipeline/scaling.md#runtime-feed)).
 

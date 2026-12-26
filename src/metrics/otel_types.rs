@@ -145,13 +145,12 @@ impl OtelMetricsConfig {
             && self.own_listener().is_none()
     }
 
-    /// The endpoint, when it's one the app itself listens on.
+    /// The endpoint's host and port, when the app itself listens there.
     fn own_listener(&self) -> Option<String> {
         if self.via_transport {
             return None;
         }
-        let endpoint = super::otel::push_endpoint(self);
-        crate::otel_endpoint::is_own_listener(&endpoint).then_some(endpoint)
+        crate::otel_endpoint::own_listener(&super::otel::push_endpoint(self))
     }
 
     /// Whether there is somewhere to push: the transport, or a non-blank endpoint.

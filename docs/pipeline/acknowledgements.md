@@ -96,7 +96,7 @@ Where one listener's sources go to sinks that confirm differently, `publish_by_s
 EffectiveGuarantee::publish_by_source("grpc", Some(confirmed), [("archived", unconfirmed)]);
 ```
 
-The series with no `source` covers every record whose source has none of its own. Each call replaces the listener's last set and puts the old series at 0, so call it again after a reload.
+The series with no `source` covers every record whose source has none of its own. Each call replaces the listener's last set and puts the old series at 0. Call it again after a reload.
 
 ---
 

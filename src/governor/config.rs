@@ -19,8 +19,7 @@
 //!
 //! `enabled` defaults to `true`. When the `governor` feature is compiled in,
 //! the runtime builds the pressure governor and threads it into the
-//! transports + driver. To turn it OFF (byte-identical to pre-governor
-//! behaviour), set:
+//! transports + driver. To turn it OFF, set:
 //!
 //! ```yaml
 //! self_regulation:
@@ -107,8 +106,7 @@ const fn default_max_hold_secs() -> u64 {
 #[serde(default)]
 pub struct SelfRegulationConfig {
     /// Master switch. `true` (default) -> the runtime builds the governor and
-    /// threads it into the transports + driver. `false` -> nothing is built
-    /// (byte-identical to pre-governor behaviour).
+    /// threads it into the transports + driver. `false` -> nothing is built.
     pub enabled: bool,
 
     /// Sizing profile for the AIMD byte budget.
@@ -132,8 +130,10 @@ pub struct SelfRegulationConfig {
 
     /// Longest the inbound hold lasts, in seconds, while pressure stays above
     /// `resume_below`. At the bound one window of work is admitted and the
-    /// hold re-arms if pressure is still at `pause_above`. Default `30`;
-    /// `0` holds until pressure falls to `resume_below`, however long.
+    /// hold re-arms if pressure is still at `pause_above`, unless a source
+    /// that [doesn't expire](super::PressureSource::hold_expires) keeps it.
+    /// Default `30`. `0` holds until pressure falls to `resume_below`, however
+    /// long.
     pub max_hold_secs: u64,
 
     /// This hop's depth in a chain of hops that each hold their sender's

@@ -81,7 +81,7 @@ pub mod registry;
 pub mod sensitive;
 mod yaml_file;
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "cli-service")]
 pub(crate) use load::ignored_env;
 pub use load::{
     Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_managed_text,

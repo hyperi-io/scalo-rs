@@ -28,7 +28,7 @@ The `trust` key sets which roots a server certificate may chain to.
 | --- | --- | --- |
 | `native` (default) | the OS root store | trusted beside the OS store |
 | `platform` | the OS verifier | trusted beside the OS store |
-| `bundle` | the CA files only, the exclusive pin | required |
+| `bundle` | the CA files and roots given in memory, and no others | required, unless roots are given in memory |
 
 `native` reads the OS root store through `rustls-native-certs` and rustls checks the chain. `platform` hands the chain to the OS verifier through `rustls-platform-verifier`, which applies Windows and macOS policy and revocation.
 
@@ -41,9 +41,11 @@ let os = ClientTls::new(TrustChoice::Platform);
 let config = build_client_tls(&pinned)?;
 ```
 
-`ClientTlsConfig::client_tls()` maps a section onto `ClientTls`, its exception included, and `ClientTls::with_exception` sets one in code. The exception is checked when the config is built, and a refused one fails the build with `TlsError::Exception`. The identity is a PEM certificate chain and its key, and both paths may name one file holding the pair. Every file is read when the config is built, so the build fails when a file is missing, holds no certificate or key, or the key does not match the certificate. `bundle` with no CA file trusts nothing and is refused.
+An app that holds its roots in memory passes them to `ClientTls::with_roots`, as trust anchors: `webpki_roots::TLS_SERVER_ROOTS.iter().cloned()`, or the `roots` of a rustls `RootCertStore`. `bundle` trusts them alone or beside its CA files. `native` trusts them beside the OS store. `platform` takes none and the build fails. The config keeps the profile, which rustls's own `ClientConfig::builder()` leaves out. Public roots such as `webpki_roots` need the `public-web` profile or an exception for the peer, because most public chains aren't P-384.
 
-The build logs the profile, the exception's name, the trust choice, the number of CA files and whether mutual TLS is on at info. Each file read is logged at debug and a native root that could not be read at warn. Paths are logged, never key material.
+`ClientTlsConfig::client_tls()` maps a section onto `ClientTls`, its exception included, and `ClientTls::with_exception` sets one in code. The exception is checked when the config is built, and a rejected one fails the build with `TlsError::Exception`. The identity is a PEM certificate chain and its key, and both paths may name one file holding the pair. Every file is read when the config is built, so the build fails when a file is missing, holds no certificate or key, or the key doesn't match the certificate. So does `bundle` with no CA file and no roots.
+
+At info the build logs the connection, the profile, the exception's name, the trust choice, the numbers of CA files, in-memory roots and key pins, and whether mutual TLS is on. Each file read is logged at debug and a native root that could not be read at warn. Paths are logged, never key material.
 
 ## Pins and server name
 
