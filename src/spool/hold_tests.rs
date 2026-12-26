@@ -844,8 +844,8 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
 
         let front = path.join("3.q");
         let aside = path.join("3.aside");
-        std::fs::rename(&front, &aside).unwrap();
-        std::fs::write(path.join("stray.q"), "").unwrap();
+        tokio::fs::rename(&front, &aside).await.unwrap();
+        tokio::fs::write(path.join("stray.q"), "").await.unwrap();
         let read = spool.pop_front().await;
         std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: a stray file");
         assert_eq!(
@@ -854,7 +854,7 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
             "{what}: nothing moved"
         );
         remove(&path.join("stray.q"));
-        std::fs::rename(&aside, &front).unwrap();
+        tokio::fs::rename(&aside, &front).await.unwrap();
 
         let away = dir.path().join("away");
         tokio::fs::rename(&path, &away).await.unwrap();
@@ -998,7 +998,7 @@ async fn a_segment_reads_again_once_its_path_does() {
     let path = dir.path().join("again");
     let mut spool = filled(&path, 9).await;
     let segment = path.join("1.q");
-    let good = std::fs::read(&segment).unwrap();
+    let good = tokio::fs::read(&segment).await.unwrap();
     make_unreadable(&segment);
     assert_reads(&mut spool, 0..3, "before it").await;
     for _ in 0..3 {
@@ -1006,8 +1006,8 @@ async fn a_segment_reads_again_once_its_path_does() {
     }
     std::assert_matches!(spool.set_front_aside().await, Err(SpoolError::Io(_)));
 
-    std::fs::remove_dir_all(&segment).unwrap();
-    std::fs::write(&segment, good).unwrap();
+    tokio::fs::remove_dir_all(&segment).await.unwrap();
+    tokio::fs::write(&segment, good).await.unwrap();
     assert_reads(&mut spool, 3..9, "again").await;
     assert_drained(&mut spool, "again").await;
 }
