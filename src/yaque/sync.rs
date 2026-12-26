@@ -190,6 +190,23 @@ impl Shared {
         Ok(())
     }
 
+    /// Saves `state` as the committed position, synced, so it survives a power
+    /// loss.
+    ///
+    /// # Errors
+    ///
+    /// The save's error. The committed position is then as it was.
+    #[cfg(feature = "spool")]
+    pub(crate) fn save_position_durable(&self, state: QueueState) -> io::Result<()> {
+        let mut position = self.position.lock();
+        if let Some(persistence) = &position.persistence {
+            persistence.save_durable(state)?;
+            position.saved = Some(state);
+        }
+        position.committed = state;
+        Ok(())
+    }
+
     /// Publishes the end of the last whole entry in `segment`, and wakes the receiver.
     ///
     /// The end is stored before the segment, so a receiver that sees a new
@@ -260,6 +277,9 @@ pub(crate) struct Follower {
     filled: usize,
     /// The file offset of `buf[filled]`.
     offset: u64,
+    /// Offsets in this segment whose reads fail with `EIO`.
+    #[cfg(test)]
+    pub(crate) unreadable: std::ops::Range<u64>,
 }
 
 impl Follower {
@@ -274,6 +294,22 @@ impl Follower {
             start: 0,
             filled: 0,
             offset: position,
+            #[cfg(test)]
+            unreadable: 0..0,
+        }
+    }
+
+    /// How many of the `wanted` bytes at the offset a disk with the
+    /// `unreadable` range returns before it fails.
+    #[cfg(test)]
+    fn readable(&self, wanted: usize) -> io::Result<usize> {
+        let bad = &self.unreadable;
+        if bad.is_empty() || self.offset >= bad.end {
+            return Ok(wanted);
+        }
+        match bad.start.saturating_sub(self.offset) {
+            0 => Err(io::Error::from_raw_os_error(5)),
+            before => Ok(wanted.min(usize::try_from(before).unwrap_or(usize::MAX))),
         }
     }
 
@@ -285,6 +321,10 @@ impl Follower {
         self.start = 0;
         self.filled = 0;
         self.offset = position;
+        #[cfg(test)]
+        {
+            self.unreadable = 0..0;
+        }
     }
 
     /// The offset of the next unread byte.
@@ -350,6 +390,10 @@ impl Follower {
         self.start += buffered;
         let rest = &mut out[buffered..];
         if !rest.is_empty() {
+            #[cfg(test)]
+            if self.readable(rest.len())? < rest.len() {
+                return Err(io::Error::from_raw_os_error(5));
+            }
             self.file()?.read_exact(rest)?;
             self.offset += rest.len() as u64;
         }
@@ -376,6 +420,8 @@ impl Follower {
                 ),
             ));
         }
+        #[cfg(test)]
+        let wanted = self.readable(wanted)?;
         let filled = self.filled;
         self.file()?;
         let Some(file) = self.file.as_mut() else {

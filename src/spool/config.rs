@@ -51,7 +51,9 @@ pub struct SpoolConfig {
     /// timestamped `corrupt-*` subdirectory of `path` and start fresh, so a
     /// poisoned cache can never stop the service. A cache another live process
     /// holds, or one written in another spool format, is refused, never
-    /// quarantined.
+    /// quarantined. [`CorruptionPolicy::Hold`] keeps a record that can't be
+    /// read at the front until
+    /// [`Spool::set_front_aside`](crate::spool::Spool::set_front_aside).
     #[serde(default)]
     pub on_corruption: CorruptionPolicy,
 

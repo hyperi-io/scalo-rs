@@ -61,6 +61,7 @@ pub(crate) struct Receiver {
     reserved: u64,
     spare: Spare,
     shape: Option<fn(&[u8]) -> Shape>,
+    hold_torn: bool,
     records_since_save: u64,
     saved_at: Instant,
     shared: Arc<Shared>,
@@ -98,6 +99,7 @@ impl Receiver {
                 cap: options.recycle_bytes,
             },
             shape: options.shape,
+            hold_torn: options.hold_torn,
             records_since_save: 0,
             saved_at: Instant::now(),
             shared,
@@ -270,6 +272,18 @@ impl Receiver {
         Ok(())
     }
 
+    /// Where the next read starts once the open transaction is rolled back.
+    #[cfg(feature = "spool")]
+    pub(crate) fn front(&self) -> QueueState {
+        self.committed
+    }
+
+    /// Fails reads of these offsets in the segment being read with `EIO`.
+    #[cfg(all(test, feature = "spool"))]
+    pub(crate) fn break_reads(&mut self, offsets: std::ops::Range<u64>) {
+        self.follower.unreadable = offsets;
+    }
+
     /// The position the next read starts from.
     pub(crate) fn position(&self) -> QueueState {
         self.state
@@ -319,6 +333,7 @@ impl Receiver {
                 if !sealed {
                     return Ok(Next::Empty);
                 }
+                self.check_torn(left > 0)?;
                 self.end_of_segment(left > 0);
                 continue;
             }
@@ -332,6 +347,7 @@ impl Receiver {
                 if !sealed {
                     return Ok(Next::Empty);
                 }
+                self.check_torn(true)?;
                 self.end_of_segment(true);
                 continue;
             }
@@ -373,6 +389,56 @@ impl Receiver {
             self.records.push(shape.records);
             return Ok(Next::Entry(len, shape.records));
         }
+    }
+
+    /// An error for a closed segment that ends inside an entry, when the queue
+    /// holds those.
+    fn check_torn(&self, torn: bool) -> io::Result<()> {
+        if torn && self.hold_torn {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "segment {} ends inside the entry at {}",
+                    self.state.segment, self.state.position
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Where the entry after the next one starts, by the next one's header.
+    /// `None` when the header can't be read, is damaged or runs past the
+    /// segment's end.
+    #[cfg(feature = "spool")]
+    pub(crate) fn after_front(&mut self) -> Option<QueueState> {
+        let limit = self.shared.limit(self.state.segment);
+        let end = self.follower.end(limit).ok()?;
+        let left = end.saturating_sub(self.state.position);
+        let word = (left >= 4).then(|| self.follower.peek4(end).ok())??;
+        let len = u64::from(Header::decode(word).ok()?.len());
+        (left - 4 >= len).then_some(QueueState {
+            position: self.state.position + 4 + len,
+            ..self.state
+        })
+    }
+
+    /// Reads on from `target`, with no transaction open. The position is saved
+    /// and synced first, so a failed save moves nothing. Segments left behind
+    /// are deleted.
+    ///
+    /// # Errors
+    ///
+    /// The save's error.
+    #[cfg(feature = "spool")]
+    pub(crate) fn skip_to(&mut self, target: QueueState) -> io::Result<()> {
+        self.shared.save_position_durable(target)?;
+        let from = self.committed.segment;
+        self.go_to(target);
+        self.committed = target;
+        self.records_since_save = 0;
+        self.saved_at = Instant::now();
+        self.remove_segments(from, target.segment);
+        Ok(())
     }
 
     /// Moves to the next segment. With no transaction open, the finished one
@@ -545,6 +611,8 @@ mod tests {
                 recycle_bytes: 1 << 16,
                 whole: None,
                 damaged_tail: None,
+                failed_tail: None,
+                hold_torn: false,
                 shape,
                 store: "test",
             };

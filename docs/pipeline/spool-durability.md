@@ -41,14 +41,15 @@ When a queue will not open, `on_corruption` decides (default `quarantine`). A qu
 
 - `quarantine` moves the queue's files into a new `corrupt-YYYYMMDD-HHMMSS-<nanos>-<n>/` subdirectory of the spool path and opens a fresh queue in place. The path itself is never renamed, so this works when the path is a mount point (an `emptyDir` or PVC mounted exactly at `spool_path`). Counted in `spool_quarantined_total{trigger="open_failed|damaged_header"}`, one warn with the path.
 - `fail` returns the error.
+- `hold` returns the error too, and keeps a record that can't be read at the front ([spool-hold.md](spool-hold.md)). It's for a `Spool` alone.
 
-A record's 4-byte header carries parity bits. One that fails them is damaged, and no record after it can be found, so a read that meets it quarantines the queue under either policy, counted as `trigger="damaged_header"`.
+A record's 4-byte header carries parity bits. One that fails them is damaged, and no record after it can be found, so a read that meets it quarantines the queue under `quarantine` and `fail`, counted as `trigger="damaged_header"`.
 
 A damaged header in the newest segment is met at open, where the sender looks for its end. The records before it stay. The segment from that header on is copied into a new `corrupt-*` subdirectory, synced, then cut off, counted as `trigger="damaged_header"` with one warn. The records after it are kept there for inspection, not replayed.
 
 A record that fails its CRC is dropped, counted in `spool_damaged_entries_total{store}` with one warn, and the read goes on. Under `on_corruption: fail` that pop also returns `SpoolError::Corrupted` once. At open, a newest segment's last record that fails is a torn write, cut off and counted in `spool_torn_entries_cut_total`.
 
-Permission, full-disk, read-only and quota errors are returned under either policy, because moving the queue aside would orphan records that are still readable. Quarantined subdirectories are kept for forensics and are not counted against `max_size_bytes`. Remove them by hand once inspected.
+Permission, full-disk, read-only and quota errors are returned under every policy, because moving the queue aside would orphan records that are still readable. Quarantined subdirectories are kept for forensics and are not counted against `max_size_bytes`. Remove them by hand once inspected.
 
 ---
 
@@ -83,6 +84,7 @@ With the `metrics` feature, a spool reports `spool_queue_depth` and `spool_quara
 ## Related
 
 - [spool.md](spool.md) -- the queue, its layout and its API
+- [spool-hold.md](spool-hold.md) -- keep a record that can't be read until the caller sets it aside
 - [spool-compression.md](spool-compression.md) -- the codecs
 - [tiered-sink-spill.md](tiered-sink-spill.md) -- the same locks, sync and full-disk handling in the tiered sink
 - [`../../src/spool_codec.rs`](../../src/spool_codec.rs) -- open, quarantine, sync, full disk and metrics, shared with `TieredSink`

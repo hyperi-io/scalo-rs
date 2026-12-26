@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::compression::{Codec, Compression, Compressor};
 use crate::concurrency::PeriodicWorker;
+use crate::spool::kept::{Kept, SetAside};
 use crate::spool::{CorruptionPolicy, Result, SpoolConfig, SpoolError};
 use crate::spool_codec::{
     self, CorruptionError, Decoders, FullDisk, QueueCell, StoreMetrics, SyncTicker, Unreadable,
@@ -97,7 +98,10 @@ impl Spool {
         let options = options(&config);
         let (sender, receiver, len, bytes) = tokio::task::spawn_blocking(move || {
             let (sender, receiver) = open_queue(&path, policy, options)?;
-            let queued = receiver.queued().unwrap_or_default();
+            let queued = receiver.queued().unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "cannot count the spool's records at open");
+                yaque::Queued::default()
+            });
             Ok::<_, SpoolError>((sender, receiver, queued.entries, queued.bytes))
         })
         .await
@@ -346,9 +350,9 @@ impl Spool {
         self.metrics.disk(queue.sender.disk_bytes());
     }
 
-    /// Reads the front record into the open transaction. `Ok(None)` when the
-    /// queue is empty, or after a damaged header quarantined it.
-    fn read_front(&mut self) -> Result<Option<usize>> {
+    /// Reads the front record into the open transaction. The outer error is a
+    /// closed spool's, the inner one the read's.
+    fn read_raw(&mut self) -> Result<std::io::Result<yaque::Taken>> {
         #[cfg(feature = "memory")]
         let guard = self.memory.as_deref();
         #[cfg(not(feature = "memory"))]
@@ -357,10 +361,19 @@ impl Spool {
         let read = queue.receiver.read(1, u64::MAX, guard);
         self.metrics
             .reserved(queue.receiver.reserved_bytes(), false);
-        match read {
+        Ok(read)
+    }
+
+    /// Reads the front record into the open transaction. `Ok(None)` when the
+    /// queue is empty, or after a damaged header quarantined it.
+    fn read_front(&mut self) -> Result<Option<usize>> {
+        match self.read_raw()? {
             Ok(taken) if taken.entries == 0 => Ok(None),
-            Ok(_) => Ok(Some(queue.receiver.taken()[0].len())),
+            Ok(_) => Ok(Some(live(&mut self.queue)?.receiver.taken()[0].len())),
             Err(e) if spool_codec::is_damaged_header(&e) => {
+                if self.holds() {
+                    return Err(SpoolError::Corrupted(e.to_string()));
+                }
                 self.recover(
                     spool_codec::QuarantineTrigger::DamagedHeader,
                     &e.to_string(),
@@ -396,9 +409,19 @@ impl Spool {
             .decode_into(&entry, out, spool_codec::PREVIOUS_DECODE_CAP)
     }
 
+    /// Whether a front record that can't be returned stays there.
+    fn holds(&self) -> bool {
+        self.config.on_corruption == CorruptionPolicy::Hold
+    }
+
     /// Drops the record that failed its CRC, counting it. Under `Fail` the
-    /// caller then returns [`SpoolError::Corrupted`] naming it.
+    /// caller then returns [`SpoolError::Corrupted`] naming it. Under `Hold`
+    /// that is the error and the record stays.
     fn drop_damaged(&mut self, written: usize, error: &CorruptionError) -> Result<()> {
+        if self.holds() {
+            self.finish(false);
+            return Err(SpoolError::Corrupted(error.to_string()));
+        }
         self.finish(true);
         self.taken(written);
         self.release_drained();
@@ -416,7 +439,8 @@ impl Spool {
     /// Returns an error if decompression fails or an I/O error occurs. A record
     /// that fails its CRC is dropped and counted, and under the `Fail` policy
     /// returns [`SpoolError::Corrupted`]. Under `Quarantine` the peek goes on
-    /// to the next record.
+    /// to the next record. Under `Hold` it returns `Corrupted` and the record
+    /// stays.
     pub async fn peek(&mut self) -> Result<Option<Vec<u8>>> {
         let mut out = Vec::new();
         loop {
@@ -441,8 +465,12 @@ impl Spool {
     ///
     /// # Errors
     ///
-    /// Returns an error if an I/O error occurs.
+    /// Returns an error if an I/O error occurs, and under the `Hold` policy
+    /// for an item [`peek`](Self::peek) could not return, which stays.
     pub async fn pop(&mut self) -> Result<()> {
+        if self.holds() {
+            return self.pop_front_into(&mut Vec::new()).await.map(|_| ());
+        }
         if let Some(written) = self.read_front()? {
             self.finish(true);
             self.taken(written);
@@ -469,7 +497,8 @@ impl Spool {
     /// Returns an error if decompression fails or an I/O error occurs. A record
     /// that fails its CRC is dropped and counted, and under the `Fail` policy
     /// returns [`SpoolError::Corrupted`]. Under `Quarantine` the pop goes on to
-    /// the next record.
+    /// the next record. Under `Hold` it returns `Corrupted` and the record
+    /// stays.
     pub async fn pop_front_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
         loop {
             let Some(written) = self.read_front()? else {
@@ -491,13 +520,128 @@ impl Spool {
         }
     }
 
+    /// Move past a front item that can't be returned, keeping its bytes in a
+    /// `corrupt-*` subdirectory of the spool path. Under the `Hold` policy such
+    /// an item stays at the front until then. `Ok(None)`, with nothing moved,
+    /// when the queue is empty or its front item can be read.
+    ///
+    /// The copy is synced before the queue moves on, so a kill in between
+    /// leaves the item at the front and an extra copy. A damaged length, or a
+    /// closed segment that ends inside the item, hides where the next item
+    /// starts. The whole segment is then kept and the queue reads on from the
+    /// next one: see [`SetAside::whole_segment`].
+    ///
+    /// # Errors
+    ///
+    /// The error of writing or syncing the copy or the read position, a full
+    /// disk among them. The item is then still at the front.
+    pub async fn set_front_aside(&mut self) -> Result<Option<SetAside>> {
+        match self.read_raw()? {
+            Ok(taken) if taken.entries == 0 => Ok(None),
+            Ok(_) => {
+                let kept = match self.decode_front(&mut Vec::new()) {
+                    Ok(()) => None,
+                    Err(_) => Some(self.keep_front()),
+                };
+                self.finish(false);
+                match kept.transpose()? {
+                    Some(kept) => self.leave_entry(kept).map(Some),
+                    None => Ok(None),
+                }
+            }
+            Err(e) if spool_codec::is_environmental(e.kind()) => Err(SpoolError::Io(e)),
+            Err(_) => self.leave_unread().map(Some),
+        }
+    }
+
+    /// Writes the stored bytes the open transaction has to a copy.
+    fn keep_front(&mut self) -> Result<Kept> {
+        let receiver = &live(&mut self.queue)?.receiver;
+        let front = receiver.front();
+        let name = format!("{}-{}.entry", front.segment, front.position);
+        Ok(Kept::write(&self.config.path, &name, &receiver.taken()[0])?)
+    }
+
+    /// Moves past the front entry, which `kept` has.
+    fn leave_entry(&mut self, kept: Kept) -> Result<SetAside> {
+        let receiver = &mut live(&mut self.queue)?.receiver;
+        let front = receiver.front();
+        let moved = receiver
+            .after_front()
+            .ok_or_else(|| std::io::Error::other("the front entry's length can't be read again"))
+            .and_then(|next| receiver.skip_to(next).map(|()| next));
+        let next = match moved {
+            Ok(next) => next,
+            Err(e) => {
+                kept.undo();
+                return Err(SpoolError::Io(e));
+            }
+        };
+        let stored = next.position - front.position - 4;
+        self.taken(usize::try_from(stored).unwrap_or(usize::MAX));
+        self.release_drained();
+        Ok(kept.set_aside(stored, false))
+    }
+
+    /// Moves past a front entry whose bytes can't be read, keeping its
+    /// segment.
+    fn leave_unread(&mut self) -> Result<SetAside> {
+        let base = self.config.path.clone();
+        let queue = live(&mut self.queue)?;
+        let front = queue.receiver.front();
+        let segment = yaque::segment_filename(&base, front.segment);
+        if queue.receiver.after_front().is_some() {
+            match Kept::link(&base, &segment) {
+                Ok(kept) => return self.leave_entry(kept),
+                Err(e) if spool_codec::is_full(&e) => return Err(SpoolError::Io(e)),
+                Err(_) => {}
+            }
+        }
+        // The rest of the segment goes too, so the sender has to be out of it.
+        let shared = queue.sender.shared();
+        if shared
+            .open_segment()
+            .is_some_and(|(open, _)| open == front.segment)
+        {
+            queue.sender.end_segment()?;
+        }
+        let len = std::fs::metadata(&segment)?.len();
+        let (kept, renamed) = match Kept::link(&base, &segment) {
+            Ok(kept) => (kept, false),
+            Err(e) if spool_codec::is_full(&e) => return Err(SpoolError::Io(e)),
+            Err(_) => (Kept::rename(&base, &segment)?, true),
+        };
+        if let Err(e) = queue.receiver.skip_to(front.next_segment()) {
+            kept.undo();
+            return Err(SpoolError::Io(e));
+        }
+        if renamed {
+            shared.remove_disk(len);
+        }
+        // The counts have no entry behind a damaged length, so count again.
+        match queue.receiver.queued() {
+            Ok(queued) => {
+                self.len = usize::try_from(queued.entries).unwrap_or(usize::MAX);
+                self.bytes = queued.bytes;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot count the spool after leaving a segment");
+            }
+        }
+        self.metrics.disk(shared.disk_bytes());
+        #[cfg(feature = "metrics")]
+        ::metrics::gauge!("spool_queue_depth").set(self.len as f64);
+        Ok(kept.set_aside(len.saturating_sub(front.position), true))
+    }
+
     /// Receive an item, awaiting if the queue is empty. Preferred consumer API.
     ///
     /// # Errors
     ///
     /// Returns an error if decompression fails or an I/O error occurs. A record
     /// that fails its CRC is dropped and counted, and under the `Fail` policy
-    /// returns [`SpoolError::Corrupted`] once, naming it.
+    /// returns [`SpoolError::Corrupted`] once, naming it. Under `Hold` every
+    /// call returns it until [`set_front_aside`](Self::set_front_aside).
     pub async fn recv(&mut self) -> Result<Vec<u8>> {
         loop {
             let mut out = Vec::new();
@@ -509,7 +653,9 @@ impl Spool {
         }
     }
 
-    /// Approximate item count, tracked internally.
+    /// Approximate item count, tracked internally. Items behind a damaged
+    /// length can't be counted at open, so read until a pop returns `None`
+    /// rather than until this is 0.
     #[must_use]
     pub fn len(&self) -> usize {
         self.len
@@ -606,12 +752,15 @@ impl Drop for Spool {
 
 /// The queue options a spool opens with.
 fn options(config: &SpoolConfig) -> yaque::Options {
+    let hold = config.on_corruption == CorruptionPolicy::Hold;
     yaque::Options {
         segment_bytes: config.segment_bytes,
         read_buffer_bytes: config.read_buffer_bytes,
         recycle_bytes: config.read_buffer_bytes,
         whole: Some(spool_codec::whole),
         damaged_tail: Some(spool_codec::keep_damaged_tail),
+        failed_tail: hold.then_some(spool_codec::keep_failed_tail),
+        hold_torn: hold,
         shape: Some(spool_codec::shape),
         store: STORE,
     }
@@ -1304,3 +1453,7 @@ mod tests {
         assert!(debug.contains("test-queue"));
     }
 }
+
+#[cfg(test)]
+#[path = "hold_tests.rs"]
+mod hold_tests;

@@ -101,7 +101,7 @@ Eight series cover what the spill writes, how long it takes and what it finds wr
 
 `spool_torn_entries_cut_total` counts torn records cut off the end of the spill when it opened. `spool_dropped_without_shutdown_total` counts sinks dropped with records still spooled and no completed `shutdown().await`, and stays flat after a clean `shutdown()`.
 
-`spool_quarantined_total` counts a spill cache moved into `corrupt-*` under `spool_path`. The `trigger` is `open_failed` when it would not open, `damaged_header` when the drain met a damaged header, or the open met one in the newest segment and moved the segment from it aside. See [spool-durability.md](spool-durability.md#quarantine-and-damaged-records).
+`spool_quarantined_total` counts a spill cache moved into `corrupt-*` under `spool_path`. The `trigger` is `open_failed` when it would not open, `damaged_header` when the drain met a damaged header, or the open met one in the newest segment and moved the segment from it aside. A `Spool` under `on_corruption: hold` adds `failed_tail` and `set_aside`. See [spool-durability.md](spool-durability.md#quarantine-and-damaged-records).
 
 ---
 

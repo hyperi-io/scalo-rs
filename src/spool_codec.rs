@@ -67,6 +67,12 @@ pub enum CorruptionPolicy {
     /// Surface the corruption error and do not auto-recover, for callers that
     /// want to handle it explicitly.
     Fail,
+    /// For the spool alone. A front record that is damaged, does not decode or
+    /// cannot be read stays there, and each read returns the error until
+    /// `Spool::set_front_aside` moves past it. At open, a last record that
+    /// fails its CRC is kept in a `corrupt-*` subdirectory before it is cut
+    /// off, and a queue that will not open is an error, as under `Fail`.
+    Hold,
 }
 
 /// An entry's stored bytes failed their CRC32C check, or are too short to hold its prefix.
@@ -374,6 +380,12 @@ pub(crate) enum QuarantineTrigger {
     OpenFailed,
     /// A header failed its parity check, so no later entry can be found.
     DamagedHeader,
+    /// The last entry failed its CRC at open.
+    #[cfg(feature = "spool")]
+    FailedTail,
+    /// The caller moved past the front entry.
+    #[cfg(feature = "spool")]
+    SetAside,
 }
 
 impl QuarantineTrigger {
@@ -381,6 +393,10 @@ impl QuarantineTrigger {
         match self {
             Self::OpenFailed => "open_failed",
             Self::DamagedHeader => "damaged_header",
+            #[cfg(feature = "spool")]
+            Self::FailedTail => "failed_tail",
+            #[cfg(feature = "spool")]
+            Self::SetAside => "set_aside",
         }
     }
 }
@@ -460,7 +476,7 @@ pub(crate) fn open_queue(
     // A queue in another format is not damage: its records wait for the release that wrote them.
     if is_environmental(open_err.kind())
         || open_err.kind() == io::ErrorKind::Unsupported
-        || policy == CorruptionPolicy::Fail
+        || policy != CorruptionPolicy::Quarantine
     {
         return Err(OpenError::Failed(open_err.to_string()));
     }
@@ -570,7 +586,7 @@ fn recv_position_is_usable(path: &Path, saved: &[u8], segments: &[u64]) -> bool 
         reason = "only the unix and Windows flushes can fail"
     )
 )]
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(path)?.sync_all()?;
     #[cfg(windows)]
@@ -667,7 +683,7 @@ pub(crate) fn sync_segments(
 }
 
 /// Errors that describe the host, not the queue: quarantining would not help.
-fn is_environmental(kind: io::ErrorKind) -> bool {
+pub(crate) fn is_environmental(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
         io::ErrorKind::PermissionDenied
@@ -1087,7 +1103,7 @@ pub(crate) fn quarantine(
 }
 
 /// Counts one quarantine in `spool_quarantined_total{trigger}`.
-fn quarantined(trigger: QuarantineTrigger) {
+pub(crate) fn quarantined(trigger: QuarantineTrigger) {
     #[cfg(feature = "metrics")]
     ::metrics::counter!("spool_quarantined_total", "trigger" => trigger.label()).increment(1);
     #[cfg(not(feature = "metrics"))]
@@ -1103,6 +1119,20 @@ fn quarantined(trigger: QuarantineTrigger) {
 /// The copy's, a sync's or the subdirectory create's [`io::Error`]. The open
 /// then fails, and cuts nothing.
 pub(crate) fn keep_damaged_tail(segment: &Path, from: u64) -> io::Result<()> {
+    keep_tail(segment, from, QuarantineTrigger::DamagedHeader)
+}
+
+/// [`keep_damaged_tail`] for a last entry that failed its CRC, counted as
+/// `trigger="failed_tail"`. A write a kill cut short can look the same.
+///
+/// # Errors
+/// As [`keep_damaged_tail`].
+#[cfg(feature = "spool")]
+pub(crate) fn keep_failed_tail(segment: &Path, from: u64) -> io::Result<()> {
+    keep_tail(segment, from, QuarantineTrigger::FailedTail)
+}
+
+fn keep_tail(segment: &Path, from: u64, trigger: QuarantineTrigger) -> io::Result<()> {
     use std::io::{Seek as _, SeekFrom};
     let (Some(base), Some(name)) = (segment.parent(), segment.file_name()) else {
         return Err(io::Error::other(format!(
@@ -1119,13 +1149,14 @@ pub(crate) fn keep_damaged_tail(segment: &Path, from: u64) -> io::Result<()> {
     copy.sync_all()?;
     sync_directory(&dest)?;
     sync_directory(base)?;
-    quarantined(QuarantineTrigger::DamagedHeader);
+    quarantined(trigger);
     tracing::warn!(
         segment = %segment.display(),
         offset = from,
         bytes,
+        trigger = trigger.label(),
         quarantined = %kept.display(),
-        "a header in the newest spool segment is damaged; moved the segment from it aside"
+        "the end of the newest spool segment is damaged; moved it aside"
     );
     Ok(())
 }
@@ -1136,7 +1167,7 @@ fn quarantine_stamp(now: &jiff::ZonedDateTime) -> String {
 }
 
 /// Create a uniquely named quarantine subdirectory inside `path`.
-fn create_quarantine_dir(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn create_quarantine_dir(path: &Path) -> io::Result<PathBuf> {
     let stamp = quarantine_stamp(&jiff::ZonedDateTime::now());
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
     for n in 0..100u32 {
@@ -1415,6 +1446,8 @@ mod tests {
         let options = yaque::Options {
             segment_bytes: 1 << 20,
             damaged_tail: Some(keep_damaged_tail),
+            failed_tail: None,
+            hold_torn: false,
             ..options()
         };
         {
@@ -1457,6 +1490,8 @@ mod tests {
             recycle_bytes: 1 << 16,
             whole: None,
             damaged_tail: None,
+            failed_tail: None,
+            hold_torn: false,
             shape: None,
             store: "test",
         }

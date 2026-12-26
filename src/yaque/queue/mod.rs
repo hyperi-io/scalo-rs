@@ -8,8 +8,9 @@
 mod receiver;
 mod sender;
 
+#[cfg(feature = "spool")]
+pub(crate) use receiver::Queued;
 pub(crate) use receiver::Receiver;
-#[cfg(feature = "tiered-sink")]
 pub(crate) use receiver::Taken;
 pub(crate) use sender::Sender;
 
@@ -37,6 +38,12 @@ pub(crate) struct Options {
     /// Keeps the newest segment's bytes from a damaged header on, given the
     /// segment and the header's offset, before the open cuts them off.
     pub(crate) damaged_tail: Option<fn(&Path, u64) -> io::Result<()>>,
+    /// Keeps the newest segment's last entry when `whole` fails it, before the
+    /// open cuts it off.
+    pub(crate) failed_tail: Option<fn(&Path, u64) -> io::Result<()>>,
+    /// Whether a closed segment that ends inside an entry fails the read, where
+    /// it is otherwise deleted and read past.
+    pub(crate) hold_torn: bool,
     /// Reads an entry's records and decoded length from its first
     /// [`SHAPE_BYTES`] bytes. Without it each entry is one record.
     pub(crate) shape: Option<fn(&[u8]) -> Shape>,
@@ -191,6 +198,8 @@ pub(crate) struct Scan {
     pub(crate) sealed: bool,
     /// Whether the walk stopped at a header that fails its parity check.
     pub(crate) damaged: bool,
+    /// Whether it stopped at a last entry of full length that `whole` failed.
+    pub(crate) failed: bool,
     /// The file's length.
     pub(crate) len: u64,
 }
@@ -257,6 +266,7 @@ pub(crate) fn scan(
                 reader.read_exact(&mut last)?;
             }
             if !whole(&last) {
+                found.failed = true;
                 break;
             }
             Shape::of(shape, &last).records
@@ -305,6 +315,8 @@ mod tests {
             recycle_bytes: 1 << 20,
             whole: None,
             damaged_tail: None,
+            failed_tail: None,
+            hold_torn: false,
             shape: None,
             store: "test",
         }

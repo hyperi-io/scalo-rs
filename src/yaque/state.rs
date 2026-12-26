@@ -82,6 +82,16 @@ impl Persistence {
         std::fs::write(&self.temporary, state.encode())?;
         std::fs::rename(&self.temporary, &self.path)
     }
+
+    /// Saves `state` with [`write_position_durable`].
+    ///
+    /// # Errors
+    ///
+    /// The write's, sync's or rename's error.
+    #[cfg(feature = "spool")]
+    pub(crate) fn save_durable(&self, state: QueueState) -> io::Result<()> {
+        write_position_durable(&self.path, state)
+    }
 }
 
 /// Writes `state` to `path` with [`write_durable`], so it survives a power

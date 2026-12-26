@@ -66,7 +66,12 @@ impl Sender {
                 let end = found.map_or_default(|f| f.end);
                 let file = open_segment(base, newest)?;
                 if let Some(found) = found.filter(|f| f.len > f.end) {
-                    if let Some(keep) = options.damaged_tail.filter(|_| found.damaged) {
+                    let keep = if found.damaged {
+                        options.damaged_tail
+                    } else {
+                        options.failed_tail.filter(|_| found.failed)
+                    };
+                    if let Some(keep) = keep {
                         keep(&path, end)?;
                     } else {
                         count("spool_torn_entries_cut_total", options.store);
@@ -190,6 +195,19 @@ impl Sender {
         }
         self.roll()?;
         Ok(true)
+    }
+
+    /// Ends the open segment and starts the next, so the receiver can leave it.
+    ///
+    /// # Errors
+    ///
+    /// The error of writing the end marker or starting the next segment.
+    #[cfg(feature = "spool")]
+    pub(crate) fn end_segment(&mut self) -> io::Result<()> {
+        if self.torn {
+            self.cut_back()?;
+        }
+        self.roll()
     }
 
     /// Ends this segment with its marker and starts the next.

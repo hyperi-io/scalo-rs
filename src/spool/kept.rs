@@ -1,0 +1,189 @@
+// Project:   scalo
+// File:      src/spool/kept.rs
+// Purpose:   Copies of the entries a caller sets aside
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! Copies of the entries a caller sets aside, each in a `corrupt-*`
+//! subdirectory of its own.
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::spool_codec::{QuarantineTrigger, create_quarantine_dir, quarantined, sync_directory};
+
+/// What [`Spool::set_front_aside`](super::Spool::set_front_aside) moved past.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SetAside {
+    /// The file that has the bytes, in a `corrupt-*` subdirectory of the spool
+    /// path. A `.entry` file is one item as stored. A `.q` file is a whole
+    /// segment, kept because the item could not be read out of it.
+    pub path: PathBuf,
+    /// The stored bytes that left the queue: the item's, or the segment's from
+    /// the item on when `whole_segment` is set.
+    pub stored_bytes: u64,
+    /// Whether the rest of the segment left the queue too. The items behind
+    /// this one in it are in `path` and are not delivered.
+    pub whole_segment: bool,
+}
+
+/// A synced copy. Dropped, it stays on disk.
+pub(super) struct Kept {
+    path: PathBuf,
+    /// The segment `path` was renamed from, when it was not linked.
+    renamed_from: Option<PathBuf>,
+}
+
+impl Kept {
+    /// Writes `bytes` to `name`.
+    ///
+    /// # Errors
+    ///
+    /// The subdirectory create's, the write's or a sync's error. Nothing is
+    /// left behind.
+    pub(super) fn write(base: &Path, name: &str, bytes: &[u8]) -> io::Result<Self> {
+        Self::make(base, name.as_ref(), None, |path| {
+            crate::io::write_durable(path, bytes)
+        })
+    }
+
+    /// Hard-links `segment`, so the queue can go on reading it.
+    ///
+    /// # Errors
+    ///
+    /// As [`write`](Self::write), and the link's on a filesystem with none.
+    pub(super) fn link(base: &Path, segment: &Path) -> io::Result<Self> {
+        Self::make(base, name_of(segment), None, |path| {
+            #[cfg(test)]
+            fault::check(fault::Fault::NoLinks)?;
+            std::fs::hard_link(segment, path)?;
+            sync_file(path)
+        })
+    }
+
+    /// Renames `segment`, which the queue must have finished with.
+    ///
+    /// # Errors
+    ///
+    /// As [`write`](Self::write). The segment is then where it was.
+    pub(super) fn rename(base: &Path, segment: &Path) -> io::Result<Self> {
+        Self::make(base, name_of(segment), Some(segment), |path| {
+            std::fs::rename(segment, path)?;
+            sync_file(path)
+        })
+    }
+
+    fn make(
+        base: &Path,
+        name: &OsStr,
+        renamed_from: Option<&Path>,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let dir = create_quarantine_dir(base)?;
+        let kept = Self {
+            path: dir.join(name),
+            renamed_from: renamed_from.map(Path::to_path_buf),
+        };
+        let filled = fill(&kept.path);
+        #[cfg(test)]
+        let filled = filled.and_then(|()| fault::check(fault::Fault::Full));
+        let filled = filled
+            .and_then(|()| sync_directory(&dir))
+            .and_then(|()| sync_directory(base));
+        match filled {
+            Ok(()) => Ok(kept),
+            Err(e) => {
+                kept.undo();
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes the copy, or puts a renamed segment back.
+    pub(super) fn undo(self) {
+        let undone = match &self.renamed_from {
+            Some(segment) => std::fs::rename(&self.path, segment),
+            None => std::fs::remove_file(&self.path),
+        };
+        let undone = match undone {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            // The copy may never have been made. Its directory was.
+            _ => self.path.parent().map_or(Ok(()), std::fs::remove_dir),
+        };
+        if let Err(e) = undone {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %e,
+                "cannot remove an unfinished spool copy"
+            );
+        }
+    }
+
+    /// Counts and logs the item as set aside.
+    pub(super) fn set_aside(self, stored_bytes: u64, whole_segment: bool) -> SetAside {
+        quarantined(QuarantineTrigger::SetAside);
+        tracing::warn!(
+            quarantined = %self.path.display(),
+            stored_bytes,
+            whole_segment,
+            "set the spool's front entry aside"
+        );
+        SetAside {
+            path: self.path,
+            stored_bytes,
+            whole_segment,
+        }
+    }
+}
+
+/// Syncs a segment that may hold records pushed since the last timed sync.
+/// Windows flushes only a handle opened to write.
+fn sync_file(path: &Path) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+/// A segment path's file name.
+fn name_of(segment: &Path) -> &OsStr {
+    segment.file_name().unwrap_or(segment.as_os_str())
+}
+
+/// Failures a test gives the copies made on its thread.
+#[cfg(test)]
+pub(super) mod fault {
+    use std::cell::Cell;
+    use std::io;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        None,
+        /// A filesystem with no hard links, as Linux reports one.
+        NoLinks,
+        /// The disk fills once the copy is made.
+        Full,
+    }
+
+    thread_local! {
+        static SET: Cell<Fault> = const { Cell::new(Fault::None) };
+    }
+
+    pub(crate) fn set(fault: Fault) {
+        SET.set(fault);
+    }
+
+    pub(super) fn check(fault: Fault) -> io::Result<()> {
+        if SET.get() != fault {
+            return Ok(());
+        }
+        Err(match fault {
+            Fault::Full => io::ErrorKind::StorageFull.into(),
+            _ => io::ErrorKind::PermissionDenied.into(),
+        })
+    }
+}
