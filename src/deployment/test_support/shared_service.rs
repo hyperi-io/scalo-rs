@@ -880,6 +880,7 @@ if [ -n "$2" ]; then
   printf '%s removed %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$2" >> "$3"
 fi
 ) </dev/null >/dev/null 2>&1 &"#;
+    // A build runner looks for this process name, and waits for it before it ends a finished job.
     let started = Command::new("sh")
         .args(["-c", script, "shared-service-watcher"])
         .arg(owner.to_string())

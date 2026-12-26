@@ -1229,7 +1229,7 @@ The 30 s wait and the `File` variant changed after v2.12.10 -- see [`kafka.send_
 
 ### Internal Kafka group ids derive from the app's config (BEHAVIOUR CHANGE)
 
-The `KafkaAdmin` offset-query consumer used the fixed group id `__hs_admin_internal`, and a producer-only `KafkaTransport` used `__scalo_producer_only`. A broker granting groups by prefix refused both, logging `GroupAuthorizationFailed` on every start. They are now `<group>-admin` (or `<client_id>-admin`) and `<client_id>-producer-only`. See [kafka-consumer.md](kafka-consumer.md#consumer-groups-and-broker-acls).
+The `KafkaAdmin` offset-query consumer used the fixed group id `__hs_admin_internal`, and a producer-only `KafkaTransport` used `__scalo_producer_only`. A broker granting groups by prefix rejected both, logging `GroupAuthorizationFailed` on every start. They became `<group>-admin` (or `<client_id>-admin`) and `<client_id>-producer-only`. Later releases use neither: see [kafka-consumer.md](kafka-consumer.md#consumer-groups-and-broker-acls).
 
 Neither consumer ever joined its group or committed an offset, so no offsets are stranded under the old names. A transport with an empty `group` now subscribes to nothing even when `topics` is set. Before, it joined `__scalo_producer_only` on those topics.
 

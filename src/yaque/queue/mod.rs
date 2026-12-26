@@ -298,7 +298,7 @@ mod tests {
 
     use crate::yaque::test_queue_dir;
 
-    fn options(segment_bytes: u64) -> Options {
+    pub(super) fn options(segment_bytes: u64) -> Options {
         Options {
             segment_bytes,
             read_buffer_bytes: 1024,
@@ -594,6 +594,73 @@ mod tests {
             assert!(taken.entries >= 1, "the drain went on under pressure");
             drained += taken.entries;
             receiver.commit(taken.entries, Some(&guard));
+        }
+    }
+
+    /// A saved position past the segment's end, as after a power loss, is saved
+    /// again at the end. Where it can't be, the next entry starts a segment. So
+    /// entries sent before the next save are read after a kill.
+    #[test]
+    fn entries_sent_after_a_position_past_the_end_are_read() {
+        fn lock_down(path: &Path, on: bool) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if on { 0o555 } else { 0o755 };
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let _ = (path, on);
+        }
+        for save_fails in [false, true] {
+            let (_dir, path) = test_queue_dir();
+            let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+            for body in [b"kept", b"lost", b"gone"] {
+                sender.send(b"", body).unwrap();
+            }
+            assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
+            receiver.commit(3, None);
+            drop((sender, receiver));
+            let first = File::options().write(true).open(segment_filename(&path, 0));
+            first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
+
+            lock_down(&path, save_fails);
+            let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
+            lock_down(&path, false);
+            for body in [b"aaaa", b"bbbb", b"cccc"] {
+                sender.send(b"", body).unwrap();
+            }
+            // A kill saves nothing more.
+            let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
+            drop((sender, receiver));
+            std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
+            let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+            let read = take(&mut receiver, 9);
+            assert_eq!(
+                read,
+                [b"aaaa", b"bbbb", b"cccc"],
+                "save fails: {save_fails}"
+            );
+        }
+    }
+
+    /// A next segment that can't be opened leaves the sender where it was, and
+    /// what it sends after that is read.
+    #[test]
+    fn an_entry_sent_after_a_failed_roll_is_read() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(64)).unwrap();
+        sender.send(b"", b"before").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        receiver.commit(1, None);
+        let next = segment_filename(&path, 1);
+        std::fs::create_dir(&next).unwrap();
+        assert!(sender.release_drained(receiver.position()).is_err());
+        std::fs::remove_dir(&next).unwrap();
+        for body in [&b"after"[..], b"last"] {
+            sender.send(b"", body).unwrap();
+            assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+            assert_eq!(receiver.taken()[0], body);
+            receiver.commit(1, None);
         }
     }
 

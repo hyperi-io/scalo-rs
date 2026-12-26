@@ -84,7 +84,7 @@ A backend that cannot start is left out, and the others run. On a read-only root
 
 With no backend running the DLQ stays enabled and logs an ERROR at start. `write_confirmed` then returns `Err(DlqError::AllBackendsFailed(..))`, so a caller holding a source acknowledgement keeps it and nothing is lost, and the pipeline holds the block until a restart finds a backend. `send` and `try_send` hold no acknowledgement, so they count the entry in `dropped()` as a disabled DLQ does.
 
-`DlqConfig::validate()` rejects a config that can never start a backend, such as `mode: kafka_only` in a build without `dlq-kafka`, or a lone file backend with `naming: numbered` and gzip. Call it at the end of `load_config`, after `apply_flat_env`, so `config-check` and startup both report it:
+`DlqConfig::validate()` rejects a config that can never start a backend, such as `mode: kafka_only` with HTTP off in a build without `dlq-kafka`, or a lone file backend with `naming: numbered` and gzip. Call it at the end of `load_config`, after `apply_flat_env`, so `config-check` and startup both report it:
 
 ```rust
 config.dlq.validate().map_err(|e| CliError::Config(e.to_string()))?;
@@ -176,7 +176,7 @@ The methods and types of `Dlq`, with the longer notes after the table.
 
 `dropped()` totals queue overflow (`dlq_dropped_total{reason="overflow"}`) + disabled-DLQ sends + batches every backend refused + Kafka entries a barrier or the shutdown found lost (`dlq_dropped_total{reason="backends_failed"}` + rate-limited ERROR). A loss `write_confirmed` returns to its caller is in none of them.
 
-`DlqEntry::new` takes `.with_destination(...)`, `.with_source(...)`, `.with_attempts(...)` and `.truncate_to(max_bytes)`. `DlqError` is one of `Io`, `Serialization`, `File`, `Kafka`, `BackendError`, `AllBackendsFailed`, `NotConfigured`, `QueueFull`, `Closed` or `Refused`. `RefusedEntries` has `len()`, and `contains(&entry)` for an entry as the DLQ wrote it.
+`DlqEntry::new` takes `.with_destination(...)`, `.with_source(...)`, `.with_attempts(...)` and `.truncate_to(max_bytes)`. `DlqError` is one of `Io`, `Serialization`, `File`, `Kafka`, `BackendError`, `AllBackendsFailed`, `NotConfigured`, `NoBackend`, `QueueFull`, `Closed` or `Refused`. `RefusedEntries` has `len()`, and `contains(&entry)` for an entry as the DLQ wrote it.
 
 `Dlq` is `Clone` -- clones share the same drain. The single-owner shutdown handle lives inside `Arc<AsyncMutex<Option<...>>>` so any clone can call `shutdown()`.
 

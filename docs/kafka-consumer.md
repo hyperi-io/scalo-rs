@@ -1,6 +1,6 @@
 # Kafka consumer groups
 
-How a scalo Kafka consumer joins, keeps and loses its group: the rebalance protocol, static membership, a client librdkafka marks fatal, the broker ACLs its internal group needs, and the partition-limited diagnostic. Batch sizing and the sizing profiles are in [kafka-path.md](kafka-path.md).
+How a scalo Kafka consumer joins, keeps and loses its group: the rebalance protocol, static membership, a client librdkafka marks fatal, the broker ACLs its groups need, and the partition-limited diagnostic. Batch sizing and the sizing profiles are in [kafka-path.md](kafka-path.md).
 
 ## KIP / Kafka 4.0 notes
 
@@ -46,7 +46,7 @@ The value MUST be unique per replica -- two replicas sharing one `group.instance
 
 ## Consumer groups and broker ACLs
 
-scalo joins and looks up only the groups you name. Topic auto-discovery and `KafkaAdmin` read topics, partitions and watermarks through a client with no group. `KafkaAdmin::get_consumer_lag` and the offset resets build a consumer in the `group_id` you pass, so a broker that grants groups by prefix has to grant that one.
+A receiving transport joins `group`, which is `scalo-consumer` when unset. Topic auto-discovery and `KafkaAdmin` read topics, partitions and watermarks through a client with no group. `KafkaAdmin::get_consumer_lag` and the offset resets build a consumer in the `group_id` you pass, so a broker that grants groups by prefix has to grant that one.
 
 ## Partition-limited diagnostic
 

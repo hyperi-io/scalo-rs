@@ -131,7 +131,7 @@ fn apply_flat_vars_in<T>(
         if (var.set)(config, &value) {
             tracing::debug!(env_var = %key, "flat env override applied");
         } else {
-            super::warn_env_ignored(&key, None, "failed to parse");
+            super::warn_env_ignored(&key, "failed to parse");
         }
     }
 }
@@ -375,7 +375,7 @@ mod tests {
     }
 
     /// A fallback that doesn't parse is named as it was set, not as the prefix's.
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "cli-service")]
     #[test]
     fn an_ignored_fallback_is_named_as_it_was_set() {
         let mut probe = Probe::default();

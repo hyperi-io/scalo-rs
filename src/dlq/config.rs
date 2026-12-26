@@ -34,8 +34,6 @@ use serde::{Deserialize, Serialize};
 
 use super::error::DlqError;
 
-// Re-export RotationPeriod from the shared io module so existing consumers
-// of `dlq::RotationPeriod` continue to work without changes.
 use crate::compression::{Codec, Compression};
 #[cfg(feature = "config")]
 use crate::config::flat_env::{ApplyFlatEnv, EnvVarDoc, parse_flag};
@@ -63,7 +61,7 @@ pub enum DlqMode {
     /// File backend only (no Kafka dependency).
     FileOnly,
 
-    /// Kafka backend only (matches a typical consumer's current behaviour).
+    /// Kafka backend only.
     KafkaOnly,
 }
 

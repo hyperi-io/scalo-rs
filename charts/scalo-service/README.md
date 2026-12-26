@@ -23,7 +23,7 @@ The contract is the JSON `scalo::deployment::DeploymentContract` serialises, at 
 
 ## Package layout
 
-Each path in the library chart and what it holds.
+Paths in the library chart.
 
 | Path | Holds |
 | --- | --- |
@@ -62,7 +62,7 @@ Before rendering a thin chart, fetch the library into its `charts/` with `helm d
 
 A release pipeline runs these steps after it builds the image. Nothing here depends on a particular tool: they reproduce a thin chart by hand or in any language.
 
-1. Validate the contract. Pick `schema/deployment-contract.v<N>.schema.json` for the contract's `schema_version`. With no such file, this release can't render the contract. The contract must validate against it.
+1. Validate the contract. Pick `schema/deployment-contract.v<N>.schema.json` for the contract's `schema_version`. With no such file, this release can't render the contract.
 2. Copy the skeleton. Copy `skeleton/` to a directory named after the contract's `app_name`.
 3. Write `files/contract.json`. The contract, byte for byte as the service emitted or committed it.
 4. Fill in `Chart.yaml`. Set `name` to `app_name`, `version` to the service's release version, and `appVersion` to the image tag exactly as pushed, `v` included. Set `description` to the contract's when it has one. Replace `dependencies` with one entry: `name: scalo-service`, the library `version`, and the `repository` it is pulled from.
@@ -98,19 +98,17 @@ Each object the library renders, its name, and the condition that renders it.
 | anything | as given | each `extraObjects` entry |
 
 - ServiceAccount: it renders when `serviceAccount.create` is set. Otherwise it renders unless the contract's `service_account` is `none`.
-- PodDisruptionBudget: it never renders for a singleton. It sets `unhealthyPodEvictionPolicy: AlwaysAllow`, so a pod that is not Ready never blocks a drain.
+- PodDisruptionBudget: it never renders for a singleton. It sets `unhealthyPodEvictionPolicy: AlwaysAllow`, so an unready pod never blocks a drain.
 
 `<fullname>` is `fullnameOverride`, else the chart name. The release name is never part of it. The Deployment selector is `app.kubernetes.io/name: <fullname>` and nothing else, because a selector is immutable and any other label in it would force every Deployment to be deleted and recreated. A service that runs several instances gives each its own `fullnameOverride`.
 
 A persistent writable path is a claim beside a Deployment that recreates its pod, not a StatefulSet: the claim keeps the name `<fullname>-<path name>` across upgrades, where a StatefulSet's claim template names claims after the set and the ordinal.
 
-A ConfigMap's hash covers what rolls the pods: the config outside `hot_paths`, or the set's files. An old pod that restarts mid-rollout mounts its own config, and Argo CD deletes the old ConfigMap last. A sidecar includes `scalo-service.configMapName` or `scalo-service.fileSetName`.
+A ConfigMap's hash covers what rolls the pods: the config outside `hot_paths`, or the set's files. With automated pruning, Argo CD deletes the old ConfigMap once new pods are healthy. Plain Helm deletes it in the upgrade, and an old pod recreated mid-rollout can't start. A sidecar includes `scalo-service.configMapName` or `scalo-service.fileSetName`.
 
-The config file and every file set sit base64-encoded under the ConfigMap's `binaryData`, because Helm deletes the text `<no value>` from plain data. The mounted files are the plain bytes, and base64 adds a third to their size inside the ConfigMap's 1 MiB limit.
+The config file and every file set sit base64-encoded under the ConfigMap's `binaryData`, because Helm deletes the text `<no value>` from plain data, which would reach the pod as an empty string or a null. The mounted files are the plain bytes. Base64 adds a third to their size, inside the ConfigMap's 1 MiB limit.
 
 ## Contract fields the library reads
-
-Each contract field the library reads, what it renders, and what applies when the field is absent.
 
 <details>
 <summary>All contract fields, in the order the library reads them</summary>
@@ -239,7 +237,7 @@ Each standard value the thin chart accepts, its default, and what it sets.
 
 ### Values schema
 
-`skeleton/values.schema.json` types these keys. It marks `replicaCount`, `resources`, `keda`, `autoscaling`, `terminationGracePeriodSeconds` and `pdb` as big dials, and the probes, scheduling, `otel`, `versionCheck` and `reload` as small ones, with the same `x-scalo-dial` keyword app dials carry.
+`skeleton/values.schema.json` types these keys. It marks `replicaCount`, `resources`, `keda`, `autoscaling`, `terminationGracePeriodSeconds` and `pdb` as big dials, and the probes, scheduling, `otel`, `versionCheck` and `reload` as small ones, with the same `x-scalo-dial` keyword app dials carry. Objects stay open to keys it doesn't list.
 
 ### Workload notes
 
@@ -252,7 +250,7 @@ Each standard value the thin chart accepts, its default, and what it sets.
 - `config`: dials are validated and other keys pass. A key set to null is left out, so the app's default applies.
 - `fileSets.<set>.files[{name, content}]`: each file mounts byte for byte (see [What the library renders](#what-the-library-renders)).
 
-Config keys that are not dials still reach the app, through `config` or `configOverrides`, but the schema does not validate them. A stored overlay therefore never pins a key a later app release drops.
+Config keys that are not dials still reach the app, through `config` or `configOverrides`, but the schema doesn't validate them. A stored overlay therefore never pins a key a later app release drops.
 
 ### Network and environment notes
 
@@ -276,6 +274,6 @@ Config keys that are not dials still reach the app, through `config` or `configO
 charts/scalo-service/tests/run.sh
 ```
 
-It installs the pinned helm, helm-unittest and kubeconform into `~/.cache/scalo-rs/chart-tools` (or `SCALO_CHART_TOOLS`), then for each thin chart under `tests/fixtures/` checks it matches the skeleton, runs `helm lint --strict` and the helm-unittest suites, and renders the defaults and each `ci/*-values.yaml` through `kubeconform -strict`. Each case under `tests/expected-fail/` swaps a contract or values into a fixture and must be refused with the message its `case` file names.
+It installs the pinned helm, helm-unittest and kubeconform into `~/.cache/scalo-rs/chart-tools` (or `SCALO_CHART_TOOLS`), then for each thin chart under `tests/fixtures/` checks it matches the skeleton, runs `helm lint --strict` and the helm-unittest suites, and renders the defaults and each `ci/*-values.yaml` through `kubeconform -strict`. Each case under `tests/expected-fail/` swaps a contract or values into a fixture and must be rejected with the message its `case` file names.
 
 The chart is Apache-2.0, as scalo is.

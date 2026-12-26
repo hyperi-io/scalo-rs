@@ -47,7 +47,7 @@ The table lists the three tiers and what each adds.
 
 scalo gates most of the series it emits itself, the tiered sink's, the transports' and the spool's among them, on the `metrics` feature. A build where nothing enables `metrics` compiles them out, `otel-metrics` on its own included. A few are compiled in under `metrics-core` alone and go to a recorder the app installs: the syslog transport's (bar `header_not_printable_ascii`), `tls_*`, `dlq_dropped_total`, `http_server_connections_closed_total`, `transport_filtered_total`, gRPC's `transport_connections_closed_total` and `wasm_*`. `pod_eviction_received_total` is compiled in under `metrics` or `otel-metrics`. Cargo unifies features across the build, so a library that depends on scalo without `metrics` still gets them once the service binary enables it.
 
-A library crate that records its own series depends on the `metrics` crate directly, on the semver-compatible release scalo depends on so both share one global recorder, and leaves scalo's metrics feature to the service binary. scalo does not re-export the `metrics` crate, so `metrics-core` gives a dependent crate no macros.
+A library crate that records its own series depends on the `metrics` crate directly, on the semver-compatible release scalo depends on so both share one global recorder, and leaves scalo's metrics feature to the service binary. `metrics-core` on its own gives it no macros: scalo's re-exports of the crate come with `metrics` or `otel-metrics`.
 
 ---
 
@@ -118,7 +118,7 @@ batching config.
 
 The endpoint (`metrics.otel.endpoint`, or `OTEL_EXPORTER_OTLP_ENDPOINT`) is `http://localhost` by default. `http://` naming no port takes 4317 under `grpc` and 4318 under `http`, `https://` naming none keeps 443, and a named port is used as given. On `http`, `/v1/metrics` is appended unless the endpoint ends in it.
 
-An exporter stays off and logs a warning when its endpoint is one of the app's own `ServiceApp::otlp_listeners`, so an app that receives OTLP doesn't take in its own telemetry.
+An exporter stays off and logs a warning when its endpoint is one of the app's own `ServiceApp::otlp_listeners`, so an app that receives OTLP doesn't take in its own telemetry. A push with `metrics.otel.via_transport` isn't checked.
 
 An `https://` endpoint exports on scalo's client TLS, from the `metrics.otel.tls` section every scalo client reads, or its defaults when there is none, so a collector on a private CA needs only `trust` and `ca_paths` ([../api/tls.md](../api/tls.md)). A `tls` section beside an `http://` endpoint fails the exporter's build, and `server_name` is taken under `grpc` only. An `http://` endpoint exports in plaintext. TLS needs scalo's `tls` feature: without it a `tls` section fails the load and an `https://` endpoint fails the exporter's build.
 
