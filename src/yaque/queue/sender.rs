@@ -269,3 +269,30 @@ fn open_segment(base: &Path, number: u64) -> io::Result<File> {
         .truncate(false)
         .open(segment_filename(base, number))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::channel;
+    use super::super::tests::options;
+    use super::*;
+    use crate::yaque::test_queue_dir;
+
+    /// Bytes of a failed write that couldn't be cut back go before the end
+    /// marker is written.
+    #[test]
+    fn torn_bytes_are_cut_before_the_end_marker() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(64)).unwrap();
+        sender.send(b"", b"whole").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        receiver.commit(1, None);
+        (&*sender.file).write_all(&[1, 2, 3]).unwrap();
+        sender.torn = true;
+        assert!(sender.release_drained(receiver.position()).unwrap());
+        let ended = std::fs::read(segment_filename(&path, 0)).unwrap();
+        assert_eq!(ended[4..], [&b"whole"[..], &EOF].concat());
+        sender.send(b"", b"later").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        assert_eq!(receiver.taken()[0], b"later");
+    }
+}

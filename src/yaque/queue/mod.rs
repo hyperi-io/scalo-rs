@@ -298,7 +298,7 @@ mod tests {
 
     use crate::yaque::test_queue_dir;
 
-    fn options(segment_bytes: u64) -> Options {
+    pub(super) fn options(segment_bytes: u64) -> Options {
         Options {
             segment_bytes,
             read_buffer_bytes: 1024,
