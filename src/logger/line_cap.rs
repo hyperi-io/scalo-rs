@@ -303,7 +303,7 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
         if over == 0 {
             break;
         }
-        if holds_json(&line[value.text()], true) {
+        if string_holds_json(&line[value.at.clone()]) {
             over = over.saturating_sub(value.at.len() - ELIDED_JSON.len());
             value.fate = Fate::Elided;
             continue;
@@ -386,22 +386,17 @@ fn drop_elided(values: &mut [Value], len: usize, max: usize) {
 
 /// Whether `text` opens and closes as a JSON object or list does. Cut, it no
 /// longer parses, and the scrub reads what is left as plain text.
-pub(crate) fn holds_json(text: &[u8], is_json: bool) -> bool {
-    let mut from = 0;
-    while is_space(&text[from..], is_json) {
-        from += if text[from] == b'\\' { 2 } else { 1 };
-    }
-    let mut to = text.len();
-    while to > from {
-        if text[to - 1].is_ascii_whitespace() {
-            to -= 1;
-        } else if is_json && matches!(text[from..to], [.., b'\\', b'n' | b'r' | b't']) {
-            to -= 2;
-        } else {
-            break;
-        }
-    }
-    matches!(text[from..to], [b'{', .., b'}'] | [b'[', .., b']'])
+pub(crate) fn holds_json(text: &str) -> bool {
+    matches!(
+        text.trim_ascii().as_bytes(),
+        [b'{', .., b'}'] | [b'[', .., b']']
+    )
+}
+
+/// [`holds_json`] of a string as JSON writes it, quotes and all. One that can't
+/// be read counts as JSON.
+fn string_holds_json(string: &[u8]) -> bool {
+    serde_json::from_slice::<String>(string).map_or(true, |text| holds_json(&text))
 }
 
 /// Elide each value whose name in the same object isn't whole any more. Returns

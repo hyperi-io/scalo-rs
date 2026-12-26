@@ -1842,6 +1842,14 @@ mod tests {
                 line(serde_json::json!({ "message": body(&pad) })),
             ),
             (
+                "a map as the message, opened by escapes",
+                line(serde_json::json!({ "message": body(&pad) })).replacen(
+                    r#":"{"#,
+                    r#":"\u0020\u007b"#,
+                    1,
+                ),
+            ),
+            (
                 "a map as the message, its name past the cut",
                 line(serde_json::json!({
                     "message": format!(r#"{{"value": "hunter2xyz", "pad": "{pad}", "name": "DB_PASSWORD"}}"#)
@@ -1864,6 +1872,15 @@ mod tests {
             let out = written(&text, 16_000, true);
             assert!(!out.contains("hunter2xyz"), "{case}: {out}");
             assert!(out.contains("<elided>"), "{case}: {out}");
+            assert!(out.len() <= 16_000, "{case}: {} bytes", out.len());
+            let read: serde_json::Value = serde_json::from_str(&out).expect(case);
+            let message = if case.contains("message") {
+                "<elided>"
+            } else {
+                "m"
+            };
+            assert_eq!(read["fields"]["message"], message, "{case}");
+            assert_eq!(read["fields"]["truncated"], true, "{case}");
         }
         // A `type` left out, which marks the bare number in the message as a card's.
         let card = format!("4111{}", "1".repeat(12));

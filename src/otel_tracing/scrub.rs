@@ -106,22 +106,17 @@ impl Masking<'_> {
         }
     }
 
-    /// Cut an attribute's `text` to what this span has left, or elide it whole
-    /// when it holds JSON.
-    fn fit_attribute(&mut self, text: &mut String) -> Fit {
-        if text.len() <= self.left || !holds_json(text.as_bytes(), false) {
-            return self.fit(text);
-        }
-        self.left = self.left.saturating_sub(ELIDED.len());
-        ELIDED.clone_into(text);
-        Fit::Elided
-    }
-
-    /// Cut `text` to what this span has left.
+    /// Cut `text` to what this span has left, or elide it whole when it holds
+    /// JSON.
     fn fit(&mut self, text: &mut String) -> Fit {
         if text.len() <= self.left {
             self.left -= text.len();
             return Fit::Whole;
+        }
+        if text.len() > ELIDED.len() && holds_json(text) {
+            self.left = self.left.saturating_sub(ELIDED.len());
+            ELIDED.clone_into(text);
+            return Fit::Elided;
         }
         let keep = text.floor_char_boundary(std::mem::take(&mut self.left));
         if keep >= SHORTEST {
@@ -244,9 +239,7 @@ impl Masking<'_> {
 
     /// Cut each string of `value` to what this span has left.
     fn fit_value(&mut self, mut value: Json) -> (Json, Vec<Fit>) {
-        let mut fits: Vec<Fit> = strings(&mut value)
-            .map(|text| self.fit_attribute(text))
-            .collect();
+        let mut fits: Vec<Fit> = strings(&mut value).map(|text| self.fit(text)).collect();
         // An item can be masked by the one before it, as after `--password`.
         if value.is_array() && fits.iter().any(|&fit| fit != Fit::Whole) {
             strings(&mut value).for_each(|text| ELIDED.clone_into(text));
@@ -724,5 +717,17 @@ mod tests {
             assert!(!body.contains("hunter2xyz"), "{case}: {body}");
             assert_eq!(body == ELIDED, pad > 1, "{case}: {body}");
         }
+        // A message in a span is an event's name, and an error is the span's status.
+        let body = format!(r#"{{"env": [{pair}], "pad": "{}"}}"#, "word ".repeat(4_000));
+        let named = exported(&settings, &body, |_| {});
+        assert_eq!(named.name, ELIDED);
+        let span = exported(&settings, "s", |span| {
+            span.set_status(Status::error(body.clone()));
+        });
+        assert_eq!(span.status, Status::error(ELIDED));
+        let span = exported(&settings, "s", |span| {
+            span.add_event(body.clone(), Vec::new());
+        });
+        assert_eq!(span.events.events[0].name, ELIDED);
     }
 }
