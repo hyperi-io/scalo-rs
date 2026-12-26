@@ -8,8 +8,6 @@
 mod receiver;
 mod sender;
 
-#[cfg(feature = "spool")]
-pub(crate) use receiver::Queued;
 pub(crate) use receiver::Receiver;
 pub(crate) use receiver::Taken;
 pub(crate) use sender::Sender;
@@ -38,8 +36,8 @@ pub(crate) struct Options {
     /// Keeps the newest segment's bytes from a damaged header on, given the
     /// segment and the header's offset, before the open cuts them off.
     pub(crate) damaged_tail: Option<fn(&Path, u64) -> io::Result<()>>,
-    /// Keeps the newest segment's last entry when `whole` fails it, before the
-    /// open cuts it off.
+    /// Keeps any other end of the newest segment the open cuts off: a last
+    /// entry that `whole` fails, or one that runs past the segment.
     pub(crate) failed_tail: Option<fn(&Path, u64) -> io::Result<()>>,
     /// Fails the read at damage it otherwise reads past: a closed segment that
     /// ends without its marker or has one before its end, an entry that runs
@@ -199,8 +197,6 @@ pub(crate) struct Scan {
     pub(crate) sealed: bool,
     /// Whether the walk stopped at a header that fails its parity check.
     pub(crate) damaged: bool,
-    /// Whether it stopped at a last entry of full length that `whole` failed.
-    pub(crate) failed: bool,
     /// The file's length.
     pub(crate) len: u64,
 }
@@ -280,7 +276,6 @@ pub(crate) fn scan(
                 reader.read_exact(&mut last)?;
             }
             if !whole(&last) {
-                found.failed = true;
                 break;
             }
             Shape::of(shape, &last).records

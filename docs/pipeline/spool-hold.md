@@ -6,7 +6,7 @@
 
 ## Setting a record aside
 
-`peek`, `pop`, `pop_front`, `pop_front_into` and `recv` return the error until the caller moves past the record. This loop delivers each record before it takes it, so a failed delivery loses none:
+`peek`, `pop`, `pop_front`, `pop_front_into` and `recv` return the error until the caller moves past the record. This loop delivers each record before it takes it, so a failed delivery loses none. A failed `pop` or a kill between the two delivers the record again:
 
 ```rust
 match spool.peek().await {
@@ -44,15 +44,15 @@ match spool.peek().await {
 ## When it fails
 
 - An error, a full disk included, leaves the record at the front. So does a host with no memory or file handles to read it with. Call it again once the cause is fixed.
-- The copy is removed, unless the read position can't be put back. The next call then keeps a second copy.
+- The copy is removed, unless the read position can't be put back. The next call then keeps a second copy. A restart before that call may read on past the record, so don't delete the first one.
 - A kill between the copy and the save leaves the record at the front and an extra copy.
-- On a filesystem with no hard links, a kill after the rename reads on from the next segment. The `corrupt-*` file is then the only copy, with no `set_aside` count for it.
+- On a filesystem with no hard links, a kill after the rename reads on from the next segment. The `corrupt-*` file is then the only copy, with no `set_aside` count for it. A read position that can't be saved or put back doesn't stop the move there, and is logged.
 
 ---
 
 ## At open
 
-A last record that fails its CRC is copied into a `corrupt-*` subdirectory before it's cut off, counted as `trigger="failed_tail"`. It can be a write a power loss cut short. A damaged length in the newest segment is met here too: the segment from it on is copied, then cut off, as `trigger="damaged_header"`. A last write a kill or a power loss stopped part way is cut off with no copy.
+A last record that fails its CRC or runs past its segment is copied into a `corrupt-*` subdirectory before it's cut off, counted as `trigger="failed_tail"`. It can be a write a kill or a power loss cut short. A damaged length in the newest segment is met here too: the segment from it on is copied, then cut off, as `trigger="damaged_header"`.
 
 `len()` can't count records behind a damaged length, so read until a pop returns `None`.
 

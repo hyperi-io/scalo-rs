@@ -537,7 +537,11 @@ fn segment_numbers(path: &Path) -> io::Result<Vec<u64>> {
 /// come again, and none is lost.
 fn repair_recv_position(path: &Path) -> io::Result<()> {
     let state = path.join(yaque::RECV_METADATA);
-    let segments = segment_numbers(path)?;
+    let segments = match yaque::segments(path) {
+        // The open refuses such a directory, and nothing in it moves.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
+        segments => segments?,
+    };
     let saved = match std::fs::read(&state) {
         Ok(saved) => saved,
         // Nothing saved reads from segment 0, which may have been set aside.
@@ -718,9 +722,10 @@ pub(crate) fn is_environmental(error: &io::Error) -> bool {
 #[cfg(feature = "spool")]
 pub(crate) fn is_damage(error: &io::Error) -> bool {
     // EIO, EBADMSG on Linux and macOS, EUCLEAN. ERROR_CRC,
-    // ERROR_SECTOR_NOT_FOUND, ERROR_IO_DEVICE.
+    // ERROR_SECTOR_NOT_FOUND, ERROR_READ_FAULT, ERROR_DATA_CHECKSUM_ERROR,
+    // ERROR_IO_DEVICE, ERROR_FILE_CORRUPT, ERROR_DISK_CORRUPT.
     let codes: &[i32] = if cfg!(windows) {
-        &[23, 27, 1117]
+        &[23, 27, 30, 323, 1117, 1392, 1393]
     } else {
         &[5, 74, 94, 117]
     };
@@ -1160,8 +1165,9 @@ pub(crate) fn keep_damaged_tail(segment: &Path, from: u64) -> io::Result<()> {
     keep_tail(segment, from, QuarantineTrigger::DamagedHeader)
 }
 
-/// [`keep_damaged_tail`] for a last entry that failed its CRC, counted as
-/// `trigger="failed_tail"`. A write a kill cut short can look the same.
+/// [`keep_damaged_tail`] for a last entry that fails its CRC or runs past the
+/// segment, counted as `trigger="failed_tail"`. A write a kill cut short can look
+/// the same.
 ///
 /// # Errors
 /// As [`keep_damaged_tail`].
@@ -1202,7 +1208,7 @@ fn keep_tail(segment: &Path, from: u64, trigger: QuarantineTrigger) -> io::Resul
     let what = if matches!(trigger, QuarantineTrigger::DamagedHeader) {
         "a header in the newest spool segment is damaged; moved the segment from it aside"
     } else {
-        "the last entry of the newest spool segment fails its CRC; moved it aside"
+        "the newest spool segment doesn't end in a sound entry; moved its end aside"
     };
     tracing::warn!(
         segment = %segment.display(),
@@ -1709,6 +1715,26 @@ mod tests {
             assert!(is_full(&kind.into()), "{kind:?}");
         }
         assert!(!is_full(&io::ErrorKind::PermissionDenied.into()));
+    }
+
+    #[cfg(feature = "spool")]
+    #[test]
+    fn damage_is_told_from_the_host() {
+        let raw = io::Error::from_raw_os_error;
+        let (damage, host): (&[i32], &[i32]) = if cfg!(windows) {
+            (&[23, 27, 30, 323, 1117, 1392, 1393], &[4, 5, 8, 32])
+        } else {
+            (&[5], &[12, 13, 23, 24])
+        };
+        for &code in damage {
+            assert!(is_damage(&raw(code)), "{code}");
+        }
+        for &code in host {
+            assert!(!is_damage(&raw(code)), "{code}");
+        }
+        assert!(is_damage(&io::ErrorKind::InvalidData.into()));
+        assert!(is_damage(&io::ErrorKind::UnexpectedEof.into()));
+        assert!(!is_damage(&io::ErrorKind::Other.into()));
     }
 
     #[test]

@@ -138,10 +138,9 @@ impl Kept {
     }
 
     /// The error of a read position that wasn't saved. The copy goes only when
-    /// a restart is sure to find the item at the front. A renamed segment goes
-    /// back either way, because the queue still reads it.
+    /// a restart is sure to find the item.
     pub(super) fn unsaved(self, unsaved: Unsaved) -> SpoolError {
-        if unsaved.unmoved || self.renamed_from.is_some() {
+        if unsaved.unmoved {
             self.undo();
         }
         SpoolError::Io(unsaved.error)

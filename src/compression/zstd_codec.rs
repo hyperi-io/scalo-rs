@@ -56,7 +56,7 @@ impl Block {
         }
         let Some(size) = size.filter(|&size| size <= src.len().saturating_mul(RESERVE_PER_BYTE))
         else {
-            let decoder = ::zstd::stream::read::Decoder::with_buffer(src).map_err(invalid)?;
+            let decoder = ::zstd::stream::read::Decoder::with_buffer(src)?;
             return read_limited(decoder, dst, limit);
         };
         let decompressor = match &mut self.decompressor {

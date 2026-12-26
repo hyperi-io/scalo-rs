@@ -98,10 +98,10 @@ impl Spool {
         let options = options(&config);
         let (sender, receiver, len, bytes) = tokio::task::spawn_blocking(move || {
             let (sender, receiver) = open_queue(&path, policy, options)?;
-            let queued = receiver.queued().unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "cannot count the spool's records at open");
-                yaque::Queued::default()
-            });
+            let queued = receiver.queued().map_err(|e| SpoolError::Open {
+                path: path.display().to_string(),
+                message: format!("counting the queued entries: {e}"),
+            })?;
             Ok::<_, SpoolError>((sender, receiver, queued.entries, queued.bytes))
         })
         .await
@@ -596,6 +596,10 @@ impl Spool {
             return Err(kept.unsaved(e));
         }
         let stored = next.position - front.position - 4;
+        // Its segment was ended, so it goes now if this was the last entry in it.
+        if let Err(e) = receiver.sweep() {
+            tracing::warn!(error = %e, "cannot release the spool's drained segment");
+        }
         self.taken(usize::try_from(stored).unwrap_or(usize::MAX));
         self.release_drained();
         Ok(kept.set_aside(front.position, stored, false))
@@ -618,8 +622,16 @@ impl Spool {
             Some(kept) => (kept, false),
             None => (Kept::rename(&base, &segment)?, true),
         };
-        if let Err(e) = queue.receiver.skip_to(front.next_segment()) {
-            return Err(kept.unsaved(e));
+        let next = front.next_segment();
+        match queue.receiver.skip_to(next) {
+            Ok(()) => {}
+            // The file may name the next segment already, and a restart would
+            // then skip one put back. Its copy is synced, so it stays there.
+            Err(e) if renamed && !e.unmoved => {
+                tracing::warn!(error = %e.error, "cannot save the spool's read position");
+                queue.receiver.move_to(next);
+            }
+            Err(e) => return Err(kept.unsaved(e)),
         }
         if renamed {
             shared.remove_disk(len);
@@ -691,8 +703,16 @@ impl Spool {
             let taken = match queue.receiver.read(1024, 4 << 20, None) {
                 Ok(taken) => taken,
                 Err(e) => {
-                    self.recount();
-                    return Err(SpoolError::Io(e));
+                    let skipped = if spool_codec::is_damage(&e) {
+                        self.drop_front_segment()
+                    } else {
+                        Err(SpoolError::Io(e))
+                    };
+                    if skipped.is_err() {
+                        self.recount();
+                    }
+                    skipped?;
+                    continue;
                 }
             };
             if taken.entries == 0 {
@@ -706,6 +726,14 @@ impl Spool {
         ::metrics::gauge!("spool_queue_depth").set(0.0);
         self.release_drained();
         Ok(())
+    }
+
+    /// Moves to the next segment, dropping what is left of the front one.
+    fn drop_front_segment(&mut self) -> Result<()> {
+        self.end_front_segment()?;
+        let receiver = &mut live(&mut self.queue)?.receiver;
+        let next = receiver.front().next_segment();
+        receiver.skip_to(next).map_err(|e| SpoolError::Io(e.error))
     }
 
     /// Get the configuration for this spool.

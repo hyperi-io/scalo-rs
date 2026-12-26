@@ -56,6 +56,12 @@ fn overwrite(segment: &Path, at: usize, bytes: &[u8]) {
     std::fs::write(segment, &held).unwrap();
 }
 
+fn append(segment: &Path, bytes: &[u8]) {
+    let mut held = bytes_of(segment);
+    held.extend_from_slice(bytes);
+    std::fs::write(segment, &held).unwrap();
+}
+
 fn bytes_of(file: &Path) -> Vec<u8> {
     std::fs::read(file).unwrap()
 }
@@ -222,6 +228,11 @@ async fn held_record(count: usize, bad: usize, reopen: bool, unknown_codec: bool
         assert_eq!(aside.stored_bytes, ENTRY as u64 - 4, "{what}");
         assert!(!aside.whole_segment, "{what}");
         assert_eq!(spool.len(), count - bad - 1, "{what}");
+        assert_eq!(
+            segment.exists(),
+            bad < count - 1,
+            "{what}: goes once drained"
+        );
     }
     #[cfg(feature = "metrics")]
     {
@@ -261,6 +272,21 @@ enum Hidden {
     BodyUnread,
 }
 
+/// Damages the second record of `segment`, where the file can show it.
+fn damage(segment: &Path, hide: Hidden) {
+    match hide {
+        Hidden::Length => flip(segment, ENTRY, 0x04),
+        Hidden::LongLength => {
+            let header = yaque::Header::for_len(1 << 20).unwrap();
+            overwrite(segment, ENTRY, &header.encode());
+        }
+        Hidden::Torn(bytes) => cut(segment, ENTRY + bytes),
+        Hidden::Marker => overwrite(segment, ENTRY, &[0xFF; 4]),
+        Hidden::Zeros => overwrite(segment, ENTRY, &[0; ENTRY]),
+        Hidden::LengthUnread | Hidden::BodyUnread => {}
+    }
+}
+
 /// A record hidden in a closed segment or the open one is held. Setting it
 /// aside keeps the segment and reads on from the next, or from the next record
 /// where only the body can't be read. Without hard links the segment is
@@ -284,6 +310,7 @@ async fn a_hidden_record_is_held_and_its_segment_kept() {
         (Hidden::Marker, false, false),
         (Hidden::Marker, true, false),
         (Hidden::Marker, false, true),
+        (Hidden::Marker, true, true),
         (Hidden::Zeros, false, false),
         (Hidden::Zeros, true, false),
         (Hidden::Zeros, false, true),
@@ -305,17 +332,7 @@ async fn hidden_record(hide: Hidden, reopen: bool, bad: usize, links: bool) {
     let path = dir.path().join("hidden");
     let mut spool = filled(&path, 9).await;
     let segment = path.join(format!("{bad}.q"));
-    match hide {
-        Hidden::Length => flip(&segment, ENTRY, 0x04),
-        Hidden::LongLength => {
-            let header = yaque::Header::for_len(1 << 20).unwrap();
-            overwrite(&segment, ENTRY, &header.encode());
-        }
-        Hidden::Torn(bytes) => cut(&segment, ENTRY + bytes),
-        Hidden::Marker => overwrite(&segment, ENTRY, &[0xFF; 4]),
-        Hidden::Zeros => overwrite(&segment, ENTRY, &[0; ENTRY]),
-        Hidden::LengthUnread | Hidden::BodyUnread => {}
-    }
+    damage(&segment, hide);
     if reopen {
         drop(spool);
         spool = Spool::open(holding(&path)).await.unwrap();
@@ -441,14 +458,27 @@ async fn failed_set_aside(hide: Option<Hidden>, failure: Failure, links: bool) {
     });
     let failed = spool.set_front_aside().await;
     fault::set(Fault::None);
+    // A directory in its place can't be read as a position either.
+    let unsure = matches!(failure, Failure::Position | Failure::PositionLost);
+    let renamed = !links && hide.is_some();
+    if unsure && renamed {
+        // A restart may read on from the next segment, so the queue does too.
+        assert!(failed.unwrap().unwrap().whole_segment, "{what}");
+        if failure == Failure::Position {
+            block_position(&path, false);
+        }
+        drop(spool);
+        let mut spool = Spool::open(holding(&path)).await.unwrap();
+        assert_reads(&mut spool, 3..9, what).await;
+        assert_drained(&mut spool, what).await;
+        assert_eq!(copies(&path).len(), 1, "{what}: kept once");
+        return;
+    }
     std::assert_matches!(failed, Err(SpoolError::Io(_)), "{what}");
     if failure == Failure::Position {
         block_position(&path, false);
     }
-    // A directory in its place can't be read as a position either.
-    let unsure = matches!(failure, Failure::Position | Failure::PositionLost);
-    let renamed = !links && hide.is_some();
-    let left = usize::from(unsure && !renamed);
+    let left = usize::from(unsure);
     assert_eq!(copies(&path).len(), left, "{what}");
     assert_eq!(spool.len(), 9, "{what}");
     assert_held(&mut spool, what).await;
@@ -507,12 +537,83 @@ async fn a_kill_between_the_copy_and_the_move_loses_nothing() {
     assert_drained(&mut spool, "unsaved").await;
 }
 
-/// A queue that will not open is an error, and nothing in it moves.
+/// The end of the newest segment is copied before an open cuts it off,
+/// however many records it holds.
+#[tokio::test]
+async fn the_end_cut_off_at_open_is_kept() {
+    for hide in [Hidden::LongLength, Hidden::Torn(10), Hidden::Zeros] {
+        let what = &format!("{hide:?}");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cut");
+        drop(filled(&path, 3).await);
+        let segment = path.join("0.q");
+        damage(&segment, hide);
+        let stored = bytes_of(&segment);
+        let mut spool = Spool::open(holding(&path)).await.unwrap();
+        assert_eq!(spool.len(), 1, "{what}");
+        let kept = copies(&path);
+        assert_eq!(kept.len(), 1, "{what}");
+        assert_eq!(bytes_of(&kept[0]), stored[ENTRY..], "{what}");
+        assert_reads(&mut spool, [0], what).await;
+        assert_drained(&mut spool, what).await;
+    }
+}
+
+/// Releases before 2.14.87 could end a segment more than once.
+#[tokio::test]
+async fn a_segment_with_more_end_markers_is_sound() {
+    for more in [1, 3, 500] {
+        let what = &format!("{more} more");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ended");
+        drop(filled(&path, 9).await);
+        for segment in ["0.q", "1.q"] {
+            append(&path.join(segment), &[0xFF; 4].repeat(more));
+        }
+        let mut spool = Spool::open(holding(&path)).await.unwrap();
+        assert_reads(&mut spool, 0..9, what).await;
+        assert_drained(&mut spool, what).await;
+        assert!(copies(&path).is_empty(), "{what}");
+    }
+}
+
+/// `clear` empties the queue whatever is damaged in it.
+#[tokio::test]
+async fn clear_drops_damaged_records_too() {
+    let hidden = [
+        Hidden::Length,
+        Hidden::LongLength,
+        Hidden::Torn(10),
+        Hidden::Marker,
+        Hidden::Zeros,
+    ];
+    for hide in hidden {
+        for bad in [0, 2] {
+            let what = &format!("{hide:?} in segment {bad}");
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("cleared");
+            let mut spool = filled(&path, 9).await;
+            // A segment cut under an open queue ends sooner than was published.
+            if bad == 0 || !matches!(hide, Hidden::Torn(_)) {
+                damage(&path.join(format!("{bad}.q")), hide);
+            }
+            spool.clear().unwrap();
+            assert_drained(&mut spool, what).await;
+            assert!(copies(&path).is_empty(), "{what}");
+        }
+    }
+}
+
+/// A queue that will not open is an error, and nothing in it moves, its read
+/// position included.
 #[tokio::test]
 async fn hold_moves_nothing_when_the_queue_will_not_open() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("closed");
-    drop(filled(&path, 1).await);
+    let mut spool = filled(&path, 3).await;
+    assert_reads(&mut spool, 0..2, "before").await;
+    spool.sync().await.unwrap();
+    drop(spool);
     let stray = path.join("foo.q");
     tokio::fs::write(&stray, b"x").await.unwrap();
     std::assert_matches!(
@@ -522,7 +623,8 @@ async fn hold_moves_nothing_when_the_queue_will_not_open() {
     assert_eq!(copies(&path), Vec::<PathBuf>::new());
     remove(&stray);
     let mut spool = Spool::open(holding(&path)).await.unwrap();
-    assert_reads(&mut spool, [0], "opened").await;
+    assert_reads(&mut spool, [2], "opened").await;
+    assert_drained(&mut spool, "opened").await;
 }
 
 /// Random damage to one segment: records come back whole and in order, and

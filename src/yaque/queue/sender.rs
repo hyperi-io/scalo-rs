@@ -72,7 +72,7 @@ impl Sender {
                     let keep = if found.damaged {
                         options.damaged_tail
                     } else {
-                        options.failed_tail.filter(|_| found.failed)
+                        options.failed_tail
                     };
                     if let Some(keep) = keep {
                         keep(&path, end)?;
@@ -211,9 +211,6 @@ impl Sender {
     /// The error of writing the end marker or starting the next segment.
     #[cfg(feature = "spool")]
     pub(crate) fn end_segment(&mut self) -> io::Result<()> {
-        if self.torn {
-            self.cut_back()?;
-        }
         self.roll()
     }
 
@@ -222,6 +219,9 @@ impl Sender {
     /// A start that fails is tried again before the next write, because no
     /// receiver reads past the marker.
     fn roll(&mut self) -> io::Result<()> {
+        if self.torn {
+            self.cut_back()?;
+        }
         if !self.ended {
             self.append(&mut [IoSlice::new(&EOF)])?;
             self.ended = true;

@@ -13,12 +13,13 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use super::{Options, SHAPE_BYTES, Shape, scan, segment_filename, segments};
+use crate::spool_codec::is_environmental;
 use crate::yaque::header::{EOF, Header};
 #[cfg(feature = "spool")]
 use crate::yaque::state::Unsaved;
 use crate::yaque::state::{Persistence, QueueState, RECV_METADATA, write_position_durable};
 use crate::yaque::sync::{FileGuard, Follower, Limit, Shared};
-use crate::yaque::{MemoryGuard, count};
+use crate::yaque::{MIN_READ_BUFFER, MemoryGuard, count};
 
 /// The receiver saves its committed position after this many records, an
 /// entry counting as the records its shape names...
@@ -88,6 +89,8 @@ impl Receiver {
                     Ok(()) => Some(state),
                     Err(e) => {
                         tracing::warn!(error = %e, "cannot save the spool's read position at open");
+                        // The next entry then starts a segment the old position isn't in.
+                        shared.request_roll();
                         None
                     }
                 }
@@ -125,11 +128,11 @@ impl Receiver {
 
     /// The entries, records and payload bytes queued after the committed
     /// position, read from the segments' headers and each entry's leading
-    /// bytes. A segment that can't be read is left out.
+    /// bytes. A strict queue leaves out a segment too damaged to read.
     ///
     /// # Errors
     ///
-    /// The directory read's error.
+    /// The directory read's error, or a segment's.
     pub(crate) fn queued(&self) -> io::Result<Queued> {
         let mut queued = Queued::default();
         for number in segments(&self.base)? {
@@ -154,6 +157,7 @@ impl Receiver {
                     queued.bytes += found.bytes;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if self.strict.is_none() || is_environmental(&e) => return Err(e),
                 Err(e) => tracing::warn!(
                     segment = number,
                     error = %e,
@@ -285,7 +289,7 @@ impl Receiver {
             }
             let end = self.follower.end(limit)?;
             let left = end.saturating_sub(self.state.position);
-            if left < 4 || self.follower.peek4(end)? != EOF || (left > 4 && self.strict.is_some()) {
+            if left < 4 || self.follower.peek4(end)? != EOF || !self.ends_here(left, end)? {
                 break;
             }
             self.end_of_segment(false);
@@ -360,7 +364,7 @@ impl Receiver {
             }
             let word = self.follower.peek4(end)?;
             if word == EOF {
-                if left > 4 {
+                if !self.ends_here(left, end)? {
                     self.damaged("has an end marker before its end")?;
                 }
                 self.end_of_segment(false);
@@ -398,15 +402,20 @@ impl Receiver {
             if guard.is_some() && !reserved && !self.taken.is_empty() {
                 return Ok(Next::HeldBack);
             }
-            let mut buffer = self.spare.take(len)?;
-            self.follower.consume(4);
-            if let Err(e) = self.follower.read_into(&mut buffer) {
-                if let (Some(guard), true) = (guard, reserved) {
-                    guard.release(reserve);
+            let read = self.spare.take(len).and_then(|mut buffer| {
+                self.follower.consume(4);
+                match self.follower.read_into(&mut buffer) {
+                    Ok(()) => Ok(buffer),
+                    Err(e) => {
+                        self.spare.put(buffer);
+                        Err(e)
+                    }
                 }
-                self.spare.put(buffer);
-                return Err(e);
+            });
+            if let (Err(_), Some(guard), true) = (&read, guard, reserved) {
+                guard.release(reserve);
             }
+            let buffer = read?;
             if reserved {
                 self.reserved += reserve;
             }
@@ -415,6 +424,22 @@ impl Receiver {
             self.ends.push(self.state);
             self.records.push(shape.records);
             return Ok(Next::Entry(len, shape.records));
+        }
+    }
+
+    /// Whether the segment is over at the marker the reader is at. A strict
+    /// queue allows only more markers behind it, which releases before 2.14.87
+    /// wrote when the next segment wouldn't open.
+    fn ends_here(&mut self, left: u64, end: u64) -> io::Result<bool> {
+        if self.strict.is_none() || left == 4 {
+            return Ok(true);
+        }
+        match usize::try_from(left) {
+            Ok(left) if left <= MIN_READ_BUFFER => {
+                let rest = self.follower.peek(left, end)?;
+                Ok(rest.iter().all(|&byte| byte == EOF[0]))
+            }
+            _ => Ok(false),
         }
     }
 
@@ -458,13 +483,21 @@ impl Receiver {
     #[cfg(feature = "spool")]
     pub(crate) fn skip_to(&mut self, target: QueueState) -> Result<(), Unsaved> {
         self.shared.save_position_durable(target)?;
+        self.move_to(target);
+        Ok(())
+    }
+
+    /// As [`skip_to`](Self::skip_to) without the save, which the next timed
+    /// one makes.
+    #[cfg(feature = "spool")]
+    pub(crate) fn move_to(&mut self, target: QueueState) {
         let from = self.committed.segment;
         self.go_to(target);
         self.committed = target;
+        self.shared.commit(target);
         self.records_since_save = 0;
         self.saved_at = Instant::now();
         self.remove_segments(from, target.segment);
-        Ok(())
     }
 
     /// Moves to the next segment. With no transaction open, the finished one
