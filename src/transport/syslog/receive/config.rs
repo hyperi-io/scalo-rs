@@ -71,6 +71,11 @@ pub struct SyslogListenConfig {
     /// listener the same again. One past it is closed as it is accepted.
     /// 0 holds no limit. Default 10000.
     pub max_connections: usize,
+    /// Receive buffer (`SO_RCVBUF`) of each TCP and TLS connection, in bytes.
+    /// 0 leaves the size to the kernel. Unset, 128 KiB with a pressure governor
+    /// attached, else the kernel's. A set size caps one connection at about
+    /// that much per round trip.
+    pub tcp_recv_buffer_bytes: Option<u32>,
     /// Which senders TCP, TLS and UDP take traffic from. A refused connection
     /// is closed as it is accepted, and a refused datagram dropped. Default
     /// `disabled`, every sender.
@@ -112,6 +117,7 @@ impl Default for SyslogListenConfig {
             idle_timeout_ms: 600_000,
             first_byte_timeout_ms: 30_000,
             max_connections: 10_000,
+            tcp_recv_buffer_bytes: None,
             ip_filter: IpFilterConfig::default(),
             frame_timeout_ms: 30_000,
             udp_recv_buffer_bytes: 8 * 1024 * 1024,

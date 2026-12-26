@@ -1155,7 +1155,7 @@ fn every_listen_key_reaches_the_config_through_the_cascade() {
          max_message_bytes: 1000\n      max_frame_bytes: 2000\n      carriage_returns: keep\n      \
          tcp_keepalive_secs: 3\n      idle_timeout_ms: 4\n      frame_timeout_ms: 5\n      \
          udp_recv_buffer_bytes: 6\n      udp_batch_size: 7\n      recv_buffer_size: 8\n      \
-         max_queued_bytes: 12\n      recv_timeout_ms: 9\n      first_byte_timeout_ms: 10\n      max_connections: 11\n      \
+         max_queued_bytes: 12\n      recv_timeout_ms: 9\n      first_byte_timeout_ms: 10\n      max_connections: 11\n      tcp_recv_buffer_bytes: 13\n      \
          ip_filter:\n        mode: denylist\n        cidrs: [\"10.0.0.0/8\"]\n      \
          filters_in:\n        - expression: 'level == \"debug\"'\n          action: drop\n",
     )
@@ -1216,6 +1216,7 @@ fn every_listen_key_reaches_the_config_through_the_cascade() {
         recv_timeout_ms: 9,
         first_byte_timeout_ms: 100,
         max_connections: 110,
+        tcp_recv_buffer_bytes: Some(13),
         ip_filter: IpFilterConfig {
             mode: IpFilterMode::Allowlist,
             cidrs: vec!["10.0.0.0/8".into()],
