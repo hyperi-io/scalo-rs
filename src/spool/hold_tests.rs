@@ -559,6 +559,44 @@ async fn the_end_cut_off_at_open_is_kept() {
     }
 }
 
+/// With no room to copy it, the end stays where it is and the queue opens. It's
+/// held once the records before it are read.
+#[tokio::test]
+async fn a_full_disk_at_open_leaves_the_end_in_place() {
+    for hide in [
+        Hidden::Length,
+        Hidden::LongLength,
+        Hidden::Torn(10),
+        Hidden::Torn(2),
+    ] {
+        let what = &format!("{hide:?}");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("full");
+        drop(filled(&path, 3).await);
+        let segment = path.join("0.q");
+        damage(&segment, hide);
+        let stored = bytes_of(&segment);
+        let config = holding(&path);
+        // `Spool::open` opens on another thread, which this fault can't reach.
+        fault::set(Fault::Full);
+        let opened = open_queue(&path, config.on_corruption, options(&config));
+        fault::set(Fault::None);
+        drop(opened.unwrap());
+        assert_eq!(bytes_of(&segment), stored, "{what}: nothing is cut");
+        assert!(copies(&path).is_empty(), "{what}");
+
+        let mut spool = Spool::open(config).await.unwrap();
+        spool.push(&record(9)).await.unwrap();
+        assert_reads(&mut spool, [0], what).await;
+        assert_held(&mut spool, what).await;
+        let aside = spool.set_front_aside().await.unwrap().unwrap();
+        assert_eq!(aside.offset, ENTRY as u64, "{what}");
+        assert_eq!(bytes_of(&aside.path), stored, "{what}");
+        assert_reads(&mut spool, [9], what).await;
+        assert_drained(&mut spool, what).await;
+    }
+}
+
 /// Releases before 2.14.87 could end a segment more than once.
 #[tokio::test]
 async fn a_segment_with_more_end_markers_is_sound() {

@@ -195,7 +195,7 @@ fn name_of(segment: &Path) -> &OsStr {
 
 /// Failures a test gives the copies made on its thread.
 #[cfg(test)]
-pub(super) mod fault {
+pub(crate) mod fault {
     use std::cell::Cell;
     use std::io;
 
@@ -216,7 +216,7 @@ pub(super) mod fault {
         SET.set(fault);
     }
 
-    pub(super) fn check(fault: Fault) -> io::Result<()> {
+    pub(crate) fn check(fault: Fault) -> io::Result<()> {
         if SET.get() != fault {
             return Ok(());
         }

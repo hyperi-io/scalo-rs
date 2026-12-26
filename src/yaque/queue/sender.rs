@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Options, scan, segment_filename, segments};
+use crate::spool_codec::is_full;
 use crate::yaque::count;
 use crate::yaque::header::{EOF, Header, MAX_LEN};
 use crate::yaque::state::QueueState;
@@ -67,15 +68,36 @@ impl Sender {
             }
             found => {
                 let end = found.map_or_default(|f| f.end);
-                let file = open_segment(base, newest)?;
+                let mut file = open_segment(base, newest)?;
+                let mut state = QueueState {
+                    segment: newest,
+                    position: end,
+                };
                 if let Some(found) = found.filter(|f| f.len > f.end) {
                     let keep = if found.damaged {
                         options.damaged_tail
                     } else {
                         options.failed_tail
                     };
-                    if let Some(keep) = keep {
-                        keep(&path, end)?;
+                    let kept = keep.map(|keep| keep(&path, end));
+                    if let Some(Err(e)) = &kept
+                        && options.strict.is_some()
+                        && is_full(e)
+                    {
+                        // Nothing is cut that isn't kept, and a read meets the
+                        // damage in what is now a closed segment.
+                        tracing::warn!(
+                            segment = %path.display(),
+                            offset = end,
+                            error = %e,
+                            "no room to copy the damaged end of the newest spool segment; left it there"
+                        );
+                        state = state.next_segment();
+                        file = open_segment(base, state.segment)?;
+                    } else if let Some(kept) = kept {
+                        kept?;
+                        file.set_len(end)?;
+                        shared.remove_disk(found.len - end);
                     } else {
                         count("spool_torn_entries_cut_total", options.store);
                         tracing::warn!(
@@ -83,14 +105,10 @@ impl Sender {
                             torn_bytes = found.len - found.end,
                             "cutting a torn entry off the end of the spool"
                         );
+                        file.set_len(end)?;
+                        shared.remove_disk(found.len - end);
                     }
-                    file.set_len(end)?;
-                    shared.remove_disk(found.len - end);
                 }
-                let state = QueueState {
-                    segment: newest,
-                    position: end,
-                };
                 (state, file)
             }
         };

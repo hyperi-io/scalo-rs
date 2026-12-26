@@ -1190,6 +1190,8 @@ fn keep_tail(segment: &Path, from: u64, trigger: QuarantineTrigger) -> io::Resul
         let mut source = std::fs::File::open(segment)?;
         source.seek(SeekFrom::Start(from))?;
         let mut copy = std::fs::File::create(&kept)?;
+        #[cfg(all(test, feature = "spool"))]
+        crate::spool::fault::check(crate::spool::fault::Fault::Full)?;
         let bytes = io::copy(&mut source, &mut copy)?;
         copy.sync_all()?;
         sync_directory(&dest)?;

@@ -52,6 +52,8 @@
 mod config;
 mod error;
 mod kept;
+#[cfg(test)]
+pub(crate) use kept::fault;
 mod queue;
 
 pub use config::{CorruptionPolicy, SpoolConfig};

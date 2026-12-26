@@ -52,7 +52,7 @@ match spool.peek().await {
 
 ## At open
 
-A last record that fails its CRC or runs past its segment is copied into a `corrupt-*` subdirectory before it's cut off, counted as `trigger="failed_tail"`. It can be a write a kill or a power loss cut short. A damaged length in the newest segment is met here too: the segment from it on is copied, then cut off, as `trigger="damaged_header"`.
+A last record that fails its CRC or runs past its segment is copied into a `corrupt-*` subdirectory before it's cut off, counted as `trigger="failed_tail"`. It can be a write a kill or a power loss cut short. A damaged length in the newest segment is met here too: the segment from it on is copied, then cut off, as `trigger="damaged_header"`. On a disk with no room for the copy nothing is cut. The queue opens, and a read meets the damage where it is.
 
 `len()` can't count records behind a damaged length, so read until a pop returns `None`.
 
