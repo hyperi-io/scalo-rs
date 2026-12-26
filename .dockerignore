@@ -18,8 +18,8 @@ target/
 docs/
 
 # Local secrets -- never let these land in a builder layer
-.env
-.env.*
+**/.env
+**/.env.*
 
 # Local dev / agent artefacts. benches/ stays in the context: Cargo.toml
 # declares seven [[bench]] targets, and cargo refuses to parse the manifest
@@ -35,4 +35,4 @@ docs/
 .vscode/
 .idea/
 **/*.swp
-.DS_Store
+**/.DS_Store

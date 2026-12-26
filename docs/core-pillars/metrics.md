@@ -1,6 +1,6 @@
 # Metrics
 
-`MetricsManager::new("dfe_loader")` installs a global `metrics` recorder and builds a
+`MetricsManager::new("loader")` installs a global `metrics` recorder and builds a
 Prometheus exporter, and its `start_server` serves `/metrics`. Any module then calls
 `metrics::counter!` / `gauge!` / `histogram!` -- the macros are no-ops with no
 recorder, so library code compiles without the metrics feature.
@@ -56,7 +56,7 @@ A library crate that records its own series depends on the `metrics` crate direc
 ```rust
 use scalo::metrics::MetricsManager;
 
-let mut mgr = MetricsManager::new("dfe_loader");
+let mut mgr = MetricsManager::new("loader");
 
 // Construct metrics -- each call also registers a descriptor
 let flushed = mgr.counter("batches_flushed_total", "Batches flushed");
@@ -73,7 +73,7 @@ mgr.start_server("0.0.0.0:9090").await?;
 ```
 
 Names are namespace-prefixed automatically -- `counter("foo")` records as
-`dfe_loader_foo`. The `metrics::counter!` / `gauge!` / `histogram!` macros take the bare name too: the recorder prefixes every key, so `counter!("dfe_loader_foo")` records as `dfe_loader_dfe_loader_foo`. Use `*_with_labels` so the label keys and group land in the
+`loader_foo`. The `metrics::counter!` / `gauge!` / `histogram!` macros take the bare name too: the recorder prefixes every key, so `counter!("loader_foo")` records as `loader_loader_foo`. Use `*_with_labels` so the label keys and group land in the
 manifest (nearly always: unlabelled metrics are rare in data-plane pipelines).
 
 Single-binary services use `ServiceRuntime` from `cli`, which constructs the manager, attaches its `ScalingPressure` so `/scaling/pressure` serves it, and starts the listener with `start_server`. The app sets its own readiness callback. `/memory/pressure` is served by `start_server_with_routes` only, so a service on `ServiceRuntime` does not answer it. See [../runtime/service-runtime.md](../runtime/service-runtime.md).

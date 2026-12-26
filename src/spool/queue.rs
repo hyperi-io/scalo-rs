@@ -97,7 +97,10 @@ impl Spool {
         let options = options(&config);
         let (sender, receiver, len, bytes) = tokio::task::spawn_blocking(move || {
             let (sender, receiver) = open_queue(&path, policy, options)?;
-            let queued = receiver.queued().unwrap_or_default();
+            let queued = receiver.queued().map_err(|e| SpoolError::Open {
+                path: path.display().to_string(),
+                message: format!("counting the queued entries: {e}"),
+            })?;
             Ok::<_, SpoolError>((sender, receiver, queued.entries, queued.bytes))
         })
         .await
@@ -1302,5 +1305,23 @@ mod tests {
         let debug = format!("{spool:?}");
         assert!(debug.contains("Spool"));
         assert!(debug.contains("test-queue"));
+    }
+
+    /// A segment the count can't read fails the open, and is never counted as
+    /// an empty queue.
+    #[tokio::test]
+    async fn a_segment_that_cannot_be_read_fails_the_open() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let mut spool = Spool::create(&path).await.unwrap();
+        spool.push(b"kept").await.unwrap();
+        drop(spool);
+        // A directory opens as a file does, and its first read fails.
+        std::fs::create_dir(path.join("1.q")).unwrap();
+        std::fs::write(path.join("2.q"), b"").unwrap();
+
+        let failed = Spool::open(SpoolConfig::new(&path)).await.err();
+        std::assert_matches!(&failed, Some(SpoolError::Open { message, .. }) if message.contains("counting"),
+            "{failed:?}");
     }
 }

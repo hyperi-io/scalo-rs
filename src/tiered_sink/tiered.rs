@@ -1391,7 +1391,9 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
     let policy = config.on_corruption;
     let opened = tokio::task::spawn_blocking(move || {
         let (sender, mut receiver) = spool_codec::open_queue(&path, policy, options)?;
-        let queued = receiver.queued().unwrap_or_default();
+        let queued = receiver.queued().map_err(|e| {
+            spool_codec::OpenError::Failed(format!("counting the queued entries: {e}"))
+        })?;
         let front_ms = drainer::front_written_ms(&mut receiver);
         // The cap counts each entry's 4-byte header, as the disk does.
         Ok((

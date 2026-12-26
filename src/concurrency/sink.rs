@@ -8,15 +8,15 @@
 
 //! Generic fire-and-forget durable sink built on bounded `mpsc` +
 //! background actor. Consumer hot path is sync-shaped and never blocks
-//! the tokio runtime -- `try_push` is ~100 ns push to an mpsc queue.
+//! the tokio runtime -- `try_push` only pushes to an mpsc queue.
 //!
 //! See the `concurrency` module documentation for the design
 //! rationale and canonical usage of these three primitives.
 //!
 //! # The contract
 //!
-//! - [`BackgroundSink::try_push`] returns immediately. ~100 ns when the
-//!   queue has space. `Err(SinkError::Overflow)` if full (Drop mode).
+//! - [`BackgroundSink::try_push`] returns immediately.
+//!   `Err(SinkError::Overflow)` if the queue is full (Drop mode).
 //! - [`BackgroundSink::push_blocking`] is `async` and awaits queue
 //!   space. Use when the caller can yield.
 //! - [`BackgroundSink::flush`] is `async` and resolves only after every
@@ -303,7 +303,7 @@ impl<T: Send + 'static> BackgroundSink<T> {
         )
     }
 
-    /// Sync-shaped fire-and-forget push. ~100 ns happy path. Never
+    /// Sync-shaped fire-and-forget push. Never
     /// awaits, never blocks the runtime, never holds a lock.
     ///
     /// - `Overflow::Drop` (default): returns `Err(Overflow)` immediately
