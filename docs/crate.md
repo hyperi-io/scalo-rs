@@ -11,7 +11,7 @@ scalo is built for the hot path. For APIs, orchestrators and integration glue th
 Config and logging are on by default, and each feature you add [wires itself in](https://github.com/hyperi-io/scalo-rs/blob/main/docs/auto-wiring.md).
 
 - Reads [config](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/config.md) in seven layers, and [secrets](https://github.com/hyperi-io/scalo-rs/blob/main/docs/api/secrets.md) from files, OpenBao, Vault or AWS.
-- Writes [logs](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/logging.md) that mask the secrets it recognises, and serves Prometheus and OTLP [metrics](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/metrics.md).
+- Writes [logs](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/logging.md) that mask the secrets it recognises, and gives [metrics](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/metrics.md) to both Prometheus and OpenTelemetry out of the box, with OTLP [traces](https://github.com/hyperi-io/scalo-rs/blob/main/docs/core-pillars/tracing.md).
 - Gives a service [`run`, `config-check` and `generate-artefacts` commands](https://github.com/hyperi-io/scalo-rs/blob/main/docs/runtime/service-runtime.md), their flags layered over the config cascade.
 - Applies CNSA 2.0 post-quantum [TLS](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-profiles.md) as standard to every client and server it builds.
 - Generates the Dockerfile, Helm chart input and [KEDA](https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/keda.md) scaling from a [deployment contract](https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/contract.md) you declare.
@@ -53,7 +53,7 @@ The default is `config` and `logger`. Everything else is opt-in, so you pay only
 | Feature | Adds |
 | --- | --- |
 | `config`, `logger` | The cascade and the logger (default) |
-| `metrics` | Prometheus, health probes, OTLP push and spans |
+| `metrics` | Prometheus and OpenTelemetry out of the box, health probes |
 | `memory` | The cgroup-aware memory guard |
 | `cli-service` | `ServiceApp`, its CLI and the service runtime |
 | `transport-<name>` | one transport each: kafka, grpc, http, file, pipe, memory |

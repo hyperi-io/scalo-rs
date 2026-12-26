@@ -18,7 +18,7 @@ scalo pre-integrates what an enterprise app or service at scale needs into a sin
 Config and logging are on by default, and each feature you add [wires itself in](docs/auto-wiring.md).
 
 - Reads [config](docs/core-pillars/config.md) in seven layers, and [secrets](docs/api/secrets.md) from files, OpenBao, Vault or AWS.
-- Writes [logs](docs/core-pillars/logging.md) that mask the secrets it recognises, and serves Prometheus and OTLP [metrics](docs/core-pillars/metrics.md).
+- Writes [logs](docs/core-pillars/logging.md) that mask the secrets it recognises, and gives [metrics](docs/core-pillars/metrics.md) to both Prometheus and OpenTelemetry out of the box, with OTLP [traces](docs/core-pillars/tracing.md).
 - Gives a service [`run`, `config-check` and `generate-artefacts` commands](docs/runtime/service-runtime.md), their flags layered over the config cascade.
 - Applies CNSA 2.0 post-quantum [TLS](docs/tls-profiles.md) as standard to every client and server it builds.
 - Generates the Dockerfile, Helm chart input and [KEDA](docs/deployment/keda.md) scaling from a [deployment contract](docs/deployment/contract.md) you declare.
