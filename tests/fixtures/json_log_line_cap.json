@@ -105,6 +105,38 @@
       }
     },
     {
+      "name": "the largest go first, so short values after them stay",
+      "fields": [
+        [
+          "message",
+          "login failed"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          400
+        ],
+        [
+          "user",
+          "a-user-longer-than-the-placeholder"
+        ],
+        [
+          "source_ip",
+          "192.0.2.17"
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "f0": "cut",
+        "f399": "<elided>",
+        "user": "whole",
+        "source_ip": "whole"
+      }
+    },
+    {
       "name": "a value shorter than the placeholder stays",
       "fields": [
         [
@@ -260,7 +292,10 @@
         ],
         [
           "name",
-          "the long name"
+          {
+            "text": "the long name ",
+            "times": 80
+          }
         ]
       ],
       "want": {
@@ -291,7 +326,10 @@
         ],
         [
           "cs1Label",
-          "the long label"
+          {
+            "text": "the long label ",
+            "times": 80
+          }
         ]
       ],
       "want": {
@@ -448,7 +486,10 @@
         ],
         [
           "cs1_label",
-          "the long label"
+          {
+            "text": "the long label ",
+            "times": 80
+          }
         ]
       ],
       "want": {
@@ -483,7 +524,10 @@
         ],
         [
           "scheme",
-          "the long scheme"
+          {
+            "text": "the long scheme ",
+            "times": 80
+          }
         ]
       ],
       "want": {
@@ -519,7 +563,10 @@
         ],
         [
           "scheme",
-          "the long scheme"
+          {
+            "text": "the long scheme ",
+            "times": 80
+          }
         ]
       ],
       "want": {

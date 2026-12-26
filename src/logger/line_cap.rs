@@ -241,9 +241,10 @@ impl Value {
 /// Cut a JSON line, or `None` when `line` isn't an object.
 ///
 /// Values go before any string is cut, while the line is over `max` even with
-/// every string at [`SHORTEST`]: the outer spans, then the span's own fields and
-/// the event's from the last, the message after all of them. Then the longest
-/// strings are cut, or all of them when a value has gone.
+/// every string at [`SHORTEST`]: the outer spans, then the largest values, then
+/// whole members from the last, the span's before the event's. The message goes
+/// after all of them. Then the longest strings are cut, or all of them when a
+/// value has gone.
 fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     // The mark goes on after the scrub, and nothing is cut to fit it then.
     let max = max.saturating_sub(TRUNCATED_JSON.len());
@@ -270,7 +271,10 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
         edits.push((spans, "[]"));
     }
     if let Some((message, rest)) = values.split_first_mut() {
-        for value in rest.iter_mut().rev() {
+        // The largest first, so a long value can't take a short one after it.
+        let mut largest: Vec<&mut Value> = rest.iter_mut().rev().collect();
+        largest.sort_by_key(|value| Reverse(value.floor()));
+        for value in largest {
             if least > max && value.floor() > ELIDED_JSON.len() {
                 least -= value.floor() - ELIDED_JSON.len();
                 value.fate = Fate::Elided;

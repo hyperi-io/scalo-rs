@@ -1858,7 +1858,7 @@ mod tests {
             (
                 "a name left out",
                 format!(
-                    r#"{{"fields":{{"message":"m","value":"hunter2xyz",{many}"name":"postgres-admin-password"}}}}"#
+                    r#"{{"fields":{{"message":"m","value":"hunter2xyz",{many}"name":"{pad} DB_PASSWORD"}}}}"#
                 ),
             ),
             (
@@ -1884,8 +1884,9 @@ mod tests {
         }
         // A `type` left out, which marks the bare number in the message as a card's.
         let card = format!("4111{}", "1".repeat(12));
-        let text =
-            format!(r#"{{"fields":{{"message":"charged {card}",{many}"type":"debit card"}}}}"#);
+        let text = format!(
+            r#"{{"fields":{{"message":"charged {card}",{many}"type":"{pad} debit card"}}}}"#
+        );
         let out = written(&text, 16_000, true);
         assert!(!out.contains(&card) && !out.contains("debit"), "{out}");
         // A list is kept or goes whole, so a pair in it keeps its name.
@@ -1898,7 +1899,7 @@ mod tests {
         }
         // A label that goes for its digits, once the `type` has gone.
         let text = format!(
-            r#"{{"fields":{{"message":"m","cs1":"hunter2xyz","cs1_label":"123456_DB_PASSWORD",{many}"type":"debit card"}}}}"#
+            r#"{{"fields":{{"message":"m","cs1":"hunter2xyz","cs1_label":"123456_DB_PASSWORD",{many}"type":"{pad} debit card"}}}}"#
         );
         let out = written(&text, 16_000, true);
         assert!(!out.contains("hunter2xyz"), "{out}");
@@ -1912,7 +1913,7 @@ mod tests {
             ("category", "val"),
         ] {
             let text = format!(
-                r#"{{"fields":{{"message":"m","{value}":"hunter2xyz",{many}"{name}":"DB_PASSWORD"}}}}"#
+                r#"{{"fields":{{"message":"m","{value}":"hunter2xyz",{many}"{name}":"{pad} DB_PASSWORD"}}}}"#
             );
             let out = written(&text, 16_000, true);
             assert!(!out.contains("hunter2xyz"), "{name}: {out}");
@@ -2209,6 +2210,33 @@ mod tests {
         }
     }
 
+    /// A list too long for the limit goes before the short values logged after it.
+    #[test]
+    fn the_largest_value_goes_before_a_later_short_one() {
+        let ints: Vec<u32> = (0..6_000).collect();
+        let user = "user-of-more-than-ten-bytes";
+        for (event, span) in [(true, false), (false, true), (true, true)] {
+            let fields = |list: bool| {
+                let mut fields = serde_json::json!({ "message": "login failed" });
+                if list {
+                    fields["payload"] = ints.clone().into();
+                }
+                fields["user"] = user.into();
+                fields["source_ip"] = "192.0.2.17".into();
+                fields
+            };
+            let line = serde_json::json!({ "fields": fields(event), "span": fields(span) });
+            let out = written(&format!("{line}\n"), MAX_LINE_BYTES, true);
+            let out: serde_json::Value = serde_json::from_str(&out).expect("whole JSON");
+            for (object, list) in [("fields", event), ("span", span)] {
+                let object = &out[object];
+                assert_eq!(object["user"], user);
+                assert_eq!(object["source_ip"], "192.0.2.17");
+                assert!(!list || object["payload"] == "<elided>", "{object}");
+            }
+        }
+    }
+
     /// The record cap cases scalo-py runs too.
     #[test]
     fn cap_cases_match_the_shared_corpus() {
@@ -2231,7 +2259,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/json_log_line_cap.json"))
                 .expect("corpus parses");
         let rows = corpus["rows"].as_array().expect("rows");
-        assert!(rows.len() >= 17, "corpus lost its cap cases");
+        assert!(rows.len() >= 18, "corpus lost its cap cases");
         for row in rows {
             let mut fields = Vec::new();
             for field in row["fields"].as_array().expect("fields") {
