@@ -34,6 +34,8 @@ fi
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 cp -R "$library" "$stage/scalo-service"
+# helm-unittest resolves a chart against the working directory, and gets it wrong from a symlinked one.
+cd -P "$stage"
 fixtures="$stage/scalo-service/tests/fixtures"
 failures=0
 
