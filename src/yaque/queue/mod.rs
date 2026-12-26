@@ -893,6 +893,27 @@ mod tests {
         );
     }
 
+    /// A segment is lost only where the queue's own directory has a later one
+    /// and lacks it, not where it came back after a failed open or the
+    /// directory is another.
+    #[cfg(unix)]
+    #[test]
+    fn a_segment_is_lost_only_from_the_queues_own_directory() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, receiver) = channel(&path, options(16)).unwrap();
+        for _ in 0..3 {
+            send(&mut sender, b"a-record-of-twenty-b");
+        }
+        assert!(!receiver.is_lost().unwrap(), "it is there");
+        std::fs::remove_file(segment_filename(&path, 0)).unwrap();
+        assert!(receiver.is_lost().unwrap());
+        let lock = path.join("recv.lock");
+        std::fs::rename(&lock, path.join("held.lock")).unwrap();
+        assert!(!receiver.is_lost().unwrap(), "no lock file");
+        std::fs::write(&lock, "").unwrap();
+        assert!(!receiver.is_lost().unwrap(), "another lock file");
+    }
+
     /// The committed position is saved every 250 entries however they are
     /// batched, and again on drop.
     #[test]

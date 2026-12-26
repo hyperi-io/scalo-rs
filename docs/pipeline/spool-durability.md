@@ -51,7 +51,7 @@ Under `quarantine` and `fail` a record that fails its CRC is dropped, counted in
 
 The open returns a permission, full-disk, read-only, quota, out-of-memory or too-many-open-files error under every policy, because moving the queue aside would orphan records that are still readable. The exception is `hold` with no room to copy a damaged tail ([At open](spool-hold.md#at-open)).
 
-The open also returns the error of an older segment it can't read. `hold` leaves that segment out of the count instead, unless the error is one of those above. Restore the disk, or move that `.q` file out of the spool path and lose its records. The read logs the gap and goes on from the next segment. Quarantined subdirectories are kept for forensics and are not counted against `max_size_bytes`. Remove them by hand once inspected.
+The open also returns the error of an older segment it can't read. `hold` leaves that segment out of the count instead, unless the error is one of those above. Restore the disk, or move that `.q` file out of the spool path and lose its records. The read logs the gap and goes on from the next segment. Where the volume was remounted under the running process, restart the process as well. Quarantined subdirectories are kept for forensics and are not counted against `max_size_bytes`. Remove them by hand once inspected.
 
 ---
 

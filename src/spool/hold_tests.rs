@@ -842,6 +842,20 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
         assert_reads(&mut spool, 0..3, what).await;
         assert_reads(&mut spool, 6..9, what).await;
 
+        let front = path.join("3.q");
+        let aside = path.join("3.aside");
+        std::fs::rename(&front, &aside).unwrap();
+        std::fs::write(path.join("stray.q"), "").unwrap();
+        let read = spool.pop_front().await;
+        std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: a stray file");
+        assert_eq!(
+            copies(&path),
+            Vec::<PathBuf>::new(),
+            "{what}: nothing moved"
+        );
+        remove(&path.join("stray.q"));
+        std::fs::rename(&aside, &front).unwrap();
+
         let away = dir.path().join("away");
         tokio::fs::rename(&path, &away).await.unwrap();
         std::assert_matches!(spool.pop_front().await, Err(SpoolError::Io(_)), "{what}");

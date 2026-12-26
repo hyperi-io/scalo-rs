@@ -355,7 +355,7 @@ impl Receiver {
             }
             let sealed = limit == Limit::Sealed;
             let end = match self.follower.end(limit) {
-                Err(e) if sealed && e.kind() == io::ErrorKind::NotFound && self.has_later()? => {
+                Err(e) if sealed && e.kind() == io::ErrorKind::NotFound && self.is_lost()? => {
                     tracing::warn!(
                         segment = self.state.segment,
                         "a spool segment's file is gone; reading on from the next"
@@ -476,11 +476,20 @@ impl Receiver {
         Ok(true)
     }
 
-    /// Whether the directory holds a segment past the one being read. A
-    /// directory that lost them all, or the lock file, is a disk that went
-    /// away, and the sender may have started a segment in its mount point.
-    fn has_later(&self) -> io::Result<bool> {
-        Ok(self.lock.in_place()? && segments(&self.base)?.last() > Some(&self.state.segment))
+    /// Whether the directory has lost the segment being read and holds a later
+    /// one. A directory that lost them all, or the lock file, is a disk that
+    /// went away, and the sender may have started a segment in its mount point.
+    /// It can come back at any time, so the lock file is looked for on both
+    /// sides of the listing.
+    pub(super) fn is_lost(&self) -> io::Result<bool> {
+        if !self.lock.in_place()? {
+            return Ok(false);
+        }
+        // Its `InvalidData`, for a stray `.q` file, would read as a damaged queue.
+        let held = segments(&self.base).map_err(io::Error::other)?;
+        let front = self.state.segment;
+        let is_lost = !held.contains(&front) && held.last() > Some(&front);
+        Ok(is_lost && self.lock.in_place()?)
     }
 
     /// The error for damage at the read position.
