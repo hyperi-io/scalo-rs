@@ -1218,6 +1218,28 @@ impl<S: TransportSender + 'static> TieredSink<S> {
         self.disk_available.load(AtomicOrdering::Relaxed)
     }
 
+    /// Whether the spool would take a small record: the disk is available and
+    /// neither cap is reached.
+    pub(crate) fn has_room(&self) -> bool {
+        let items = self.spool_count.load(AtomicOrdering::Relaxed);
+        let bytes = self.spool_bytes.load(AtomicOrdering::Relaxed);
+        let room = |max: u64| max.saturating_sub(self.segment_reserve);
+        self.is_disk_available()
+            && self
+                .config
+                .max_spool_items
+                .is_none_or(|max| items < max as u64)
+            && self
+                .config
+                .max_spool_bytes
+                .is_none_or(|max| bytes < room(max))
+    }
+
+    /// The wrapped sender, for an owner that closes it after the shutdown.
+    pub(crate) fn sender(&self) -> Arc<S> {
+        Arc::clone(&self.sink)
+    }
+
     /// Get the current circuit breaker state.
     pub async fn circuit_state(&self) -> CircuitState {
         self.circuit.state().await

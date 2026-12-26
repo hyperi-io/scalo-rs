@@ -372,6 +372,13 @@ pub struct TransportConfig {
     #[serde(default)]
     pub otlp: Option<super::otlp::OtlpConfig>,
 
+    /// Spill to disk while this sender's destination is down or busy
+    /// (`tiered-sink` feature). A sender with it needs `delivery: flush`,
+    /// because a spilled record isn't acknowledged yet. Receivers ignore it.
+    #[cfg(feature = "tiered-sink")]
+    #[serde(default)]
+    pub tiered: Option<crate::tiered_sink::TieredSinkConfig>,
+
     // Placeholder fields when features are disabled
     #[cfg(not(feature = "transport-kafka"))]
     #[serde(default, skip)]

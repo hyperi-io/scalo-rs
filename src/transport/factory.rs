@@ -264,6 +264,21 @@ impl AnySender {
     /// below `config.delivery`. `key` is where the config was read from.
     async fn build(config: &super::TransportConfig, key: Option<&str>) -> TransportResult<Self> {
         let sender = Self::construct(config).await?;
+        #[cfg(feature = "tiered-sink")]
+        let sender = match config.tiered.clone() {
+            // Boxed, so a sender with no spool doesn't pay for this future's size.
+            Some(tiered) => {
+                let tiered = Box::pin(crate::tiered_sink::TieredSender::new(sender, tiered));
+                Self::custom(tiered.await?)
+            }
+            None => sender,
+        };
+        #[cfg(not(feature = "tiered-sink"))]
+        if config.custom.contains_key("tiered") {
+            return Err(TransportError::Config(
+                "a `tiered` section needs the `tiered-sink` feature".into(),
+            ));
+        }
         let guarantee = sender.delivery_guarantee();
         if let Err(refused) = config.delivery.check(sender.name(), guarantee, key) {
             tracing::error!(
@@ -284,7 +299,7 @@ impl AnySender {
             key = key.unwrap_or(""),
             guarantee = %guarantee,
             delivery = %config.delivery,
-            custom = matches!(sender, Self::Custom(_)),
+            custom = matches!(config.transport_type, TransportType::Custom(_)),
             "transport sender built"
         );
         Ok(sender)

@@ -134,6 +134,8 @@ Bounded retry with backoff is [`SinkStack`](../pipeline/sink-stack.md)'s
 job, and it composes on top: `RoutedSender` implements `TransportSender`,
 so a stack wraps the whole set.
 
+A route with a `tiered` section spills to disk instead, so one destination that's down doesn't hold up the rest. See [tiered-sink.md](../pipeline/tiered-sink.md#from-transport-config).
+
 ---
 
 ## Composition with `AnySender`
