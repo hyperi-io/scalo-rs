@@ -26,7 +26,7 @@ Seven properties of the queue.
 
 The committed position is saved in `recv-metadata` every 250 records or 350 ms, and by each timed sync. An entry counts as the records it holds.
 
-The push in the same process wakes a waiting `recv()`. There is no file watcher and no thread. Each record names its codec. A damaged record is dropped and counted, never returned.
+The push in the same process wakes a waiting `recv()`. There is no file watcher and no thread. Each record names its codec. A damaged record is dropped and counted, never returned. Under `on_corruption: hold` it stays at the front until the caller sets it aside ([spool-hold.md](spool-hold.md)).
 
 ---
 
@@ -104,7 +104,7 @@ spool:
   compress: true               # the default is false
   compression_level: 3          # 1-22. A level outside it fails Spool::open
   crc: true                     # the default. false writes the CRC as zeros
-  on_corruption: quarantine     # quarantine | fail, when the queue won't open
+  on_corruption: quarantine     # quarantine | fail | hold
   max_items: 1000000
   max_size_bytes: 10737418240   # 10 GiB
   sync_on_push: false           # true syncs to disk before every push returns
@@ -159,6 +159,7 @@ The methods and types of `Spool`, with the longer notes after the table.
 | `pop_front_into(&mut buf).await` | `pop_front` into the caller's buffer |
 | `peek().await` | Read without removing (guard rollback) |
 | `pop().await` | Remove front without returning value |
+| `set_front_aside().await` | Move past a front record that can't be read |
 | `len() / is_empty()` | Item count (tracked internally) |
 | `queued_bytes()` | Bytes of the records queued |
 | `file_size()` | Directory size in bytes, consumed records included |
@@ -166,6 +167,7 @@ The methods and types of `Spool`, with the longer notes after the table.
 | `close().await` | Stop the timed sync after one last sync |
 | `with_memory_guard(guard)` | Reserve record length before reading (`memory` feature) |
 | `config() -> &SpoolConfig` | Active config |
+| `SetAside` | What `set_front_aside` kept and where |
 | `SpoolError` | The error type |
 
 </details>
@@ -179,6 +181,7 @@ Under `sync_on_push`, `push` syncs after it writes and before it returns, and a 
 ## Related
 
 - [spool-durability.md](spool-durability.md) -- recovery, locks, quarantine, full disk, format upgrades and metrics
+- [spool-hold.md](spool-hold.md) -- hold a record that can't be read until the caller sets it aside
 - [spool-compression.md](spool-compression.md) -- the codecs and how to choose one
 - [tiered-sink.md](tiered-sink.md) -- transport, its own spill queue, circuit breaker and drain in one
 - [dlq.md](dlq.md) -- where to send messages when spool is full

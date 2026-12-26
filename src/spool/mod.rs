@@ -51,10 +51,14 @@
 
 mod config;
 mod error;
+mod kept;
+#[cfg(test)]
+pub(crate) use kept::fault;
 mod queue;
 
 pub use config::{CorruptionPolicy, SpoolConfig};
 pub use error::SpoolError;
+pub use kept::SetAside;
 pub use queue::Spool;
 
 /// Result type for spool operations.

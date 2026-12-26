@@ -9,7 +9,6 @@ mod receiver;
 mod sender;
 
 pub(crate) use receiver::Receiver;
-#[cfg(feature = "tiered-sink")]
 pub(crate) use receiver::Taken;
 pub(crate) use sender::Sender;
 
@@ -37,6 +36,13 @@ pub(crate) struct Options {
     /// Keeps the newest segment's bytes from a damaged header on, given the
     /// segment and the header's offset, before the open cuts them off.
     pub(crate) damaged_tail: Option<fn(&Path, u64) -> io::Result<()>>,
+    /// Keeps any other end of the newest segment the open cuts off: a last
+    /// entry that `whole` fails, or one that runs past the segment.
+    pub(crate) failed_tail: Option<fn(&Path, u64) -> io::Result<()>>,
+    /// Fails the read at damage it otherwise reads past: a closed segment that
+    /// ends without its marker or has one before its end, an entry that runs
+    /// past the open one, and an entry shorter than this many bytes.
+    pub(crate) strict: Option<u64>,
     /// Reads an entry's records and decoded length from its first
     /// [`SHAPE_BYTES`] bytes. Without it each entry is one record.
     pub(crate) shape: Option<fn(&[u8]) -> Shape>,
@@ -195,6 +201,13 @@ pub(crate) struct Scan {
     pub(crate) len: u64,
 }
 
+impl Options {
+    /// The shortest entry that isn't damage.
+    fn shortest(&self) -> u64 {
+        self.strict.unwrap_or(0)
+    }
+}
+
 /// Payloads longer than this are skipped with a seek, and the next header is
 /// read on its own rather than through the buffer.
 const SCAN_BUFFER: usize = 64 * 1024;
@@ -203,7 +216,8 @@ const SCAN_BUFFER: usize = 64 * 1024;
 /// skipped past their first [`SHAPE_BYTES`] when `shape` counts records, and
 /// read whole only for the last when `whole` checks it. The walk stops at the
 /// end-of-segment marker, at an entry the file does not hold in full, and at
-/// a header that fails its parity check, which it reports as `damaged`.
+/// a header that fails its parity check or names an entry under `shortest`
+/// bytes, which it reports as `damaged`.
 ///
 /// # Errors
 ///
@@ -213,6 +227,7 @@ pub(crate) fn scan(
     from: u64,
     whole: Option<fn(&[u8]) -> bool>,
     shape: Option<fn(&[u8]) -> Shape>,
+    shortest: u64,
 ) -> io::Result<Scan> {
     let file = File::open(path)?;
     let len = file.metadata()?.len();
@@ -243,6 +258,10 @@ pub(crate) fn scan(
             break;
         };
         let payload = u64::from(header.len());
+        if payload < shortest {
+            found.damaged = true;
+            break;
+        }
         let next = found.end + 4 + payload;
         if next > len {
             break;
@@ -305,6 +324,8 @@ mod tests {
             recycle_bytes: 1 << 20,
             whole: None,
             damaged_tail: None,
+            failed_tail: None,
+            strict: None,
             shape: None,
             store: "test",
         }
@@ -338,10 +359,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("0.q");
             std::fs::write(&path, file).unwrap();
-            let found = scan(&path, 0, None, None).unwrap();
+            let found = scan(&path, 0, None, None, 0).unwrap();
             assert_eq!(found.entries, 3, "{name}");
             assert_eq!(found.records, 3, "{name}: one record each without a shape");
-            let counted = scan(&path, 0, None, Some(first_byte_records)).unwrap();
+            let counted = scan(&path, 0, None, Some(first_byte_records), 0).unwrap();
             assert_eq!(
                 counted.records,
                 u64::from(b'a') + 7 + u64::from(b'b'),
@@ -353,13 +374,13 @@ mod tests {
             assert_eq!(found.sealed, sealed, "{name}");
             assert_eq!(found.damaged, damaged_header, "{name}");
             assert_eq!(found.len, file.len() as u64, "{name}");
-            let from = scan(&path, entry(b"a").len() as u64, None, None).unwrap();
+            let from = scan(&path, entry(b"a").len() as u64, None, None, 0).unwrap();
             assert_eq!(from.entries, 2, "{name}: walked from the second entry");
         }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("0.q");
         std::fs::write(&path, &whole).unwrap();
-        let refused = scan(&path, 0, Some(|last: &[u8]| last != b"bc"), None).unwrap();
+        let refused = scan(&path, 0, Some(|last: &[u8]| last != b"bc"), None, 0).unwrap();
         assert_eq!(refused.entries, 2, "the last entry fails its check");
     }
 
@@ -594,6 +615,56 @@ mod tests {
             assert!(taken.entries >= 1, "the drain went on under pressure");
             drained += taken.entries;
             receiver.commit(taken.entries, Some(&guard));
+        }
+    }
+
+    /// A saved position past the segment's end, as after a power loss, is
+    /// saved again at the end. Entries sent past the old one before the next
+    /// save are then read after a kill.
+    #[test]
+    fn a_position_past_the_end_is_saved_where_reading_goes_on() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+        for body in [b"kept", b"lost", b"gone"] {
+            sender.send(b"", body).unwrap();
+        }
+        assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
+        receiver.commit(3, None);
+        drop((sender, receiver));
+        let first = File::options().write(true).open(segment_filename(&path, 0));
+        first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
+
+        let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
+        for body in [b"aaaa", b"bbbb", b"cccc"] {
+            sender.send(b"", body).unwrap();
+        }
+        // A kill saves nothing more.
+        let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
+        drop((sender, receiver));
+        std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
+        let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+        assert_eq!(receiver.read(9, u64::MAX, None).unwrap().entries, 3);
+        assert_eq!(receiver.taken()[0], b"aaaa");
+    }
+
+    /// A next segment that can't be opened leaves the sender where it was, and
+    /// what it sends after that is read.
+    #[test]
+    fn an_entry_sent_after_a_failed_roll_is_read() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(64)).unwrap();
+        sender.send(b"", b"before").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        receiver.commit(1, None);
+        let next = segment_filename(&path, 1);
+        std::fs::create_dir(&next).unwrap();
+        assert!(sender.release_drained(receiver.position()).is_err());
+        std::fs::remove_dir(&next).unwrap();
+        for body in [&b"after"[..], b"last"] {
+            sender.send(b"", body).unwrap();
+            assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+            assert_eq!(receiver.taken()[0], body);
+            receiver.commit(1, None);
         }
     }
 

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Options, scan, segment_filename, segments};
+use crate::spool_codec::is_full;
 use crate::yaque::count;
 use crate::yaque::header::{EOF, Header, MAX_LEN};
 use crate::yaque::state::QueueState;
@@ -23,6 +24,9 @@ pub(crate) struct Sender {
     state: QueueState,
     /// A failed write's bytes are still in the segment past `state`.
     torn: bool,
+    /// The end marker is written and the next segment isn't open yet, so
+    /// nothing more goes in this one.
+    ended: bool,
     shared: Arc<Shared>,
     _lock: FileGuard,
 }
@@ -48,7 +52,7 @@ impl Sender {
         shared.add_disk(disk);
         let newest = numbers.last().copied().unwrap_or(0);
         let path = segment_filename(base, newest);
-        let found = match scan(&path, 0, options.whole, None) {
+        let found = match scan(&path, 0, options.whole, None, options.shortest()) {
             Ok(found) => Some(found),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -64,10 +68,36 @@ impl Sender {
             }
             found => {
                 let end = found.map_or_default(|f| f.end);
-                let file = open_segment(base, newest)?;
+                let mut file = open_segment(base, newest)?;
+                let mut state = QueueState {
+                    segment: newest,
+                    position: end,
+                };
                 if let Some(found) = found.filter(|f| f.len > f.end) {
-                    if let Some(keep) = options.damaged_tail.filter(|_| found.damaged) {
-                        keep(&path, end)?;
+                    let keep = if found.damaged {
+                        options.damaged_tail
+                    } else {
+                        options.failed_tail
+                    };
+                    let kept = keep.map(|keep| keep(&path, end));
+                    if let Some(Err(e)) = &kept
+                        && options.strict.is_some()
+                        && is_full(e)
+                    {
+                        // Nothing is cut that isn't kept, and a read meets the
+                        // damage in what is now a closed segment.
+                        tracing::warn!(
+                            segment = %path.display(),
+                            offset = end,
+                            error = %e,
+                            "no room to copy the damaged end of the newest spool segment; left it there"
+                        );
+                        state = state.next_segment();
+                        file = open_segment(base, state.segment)?;
+                    } else if let Some(kept) = kept {
+                        kept?;
+                        file.set_len(end)?;
+                        shared.remove_disk(found.len - end);
                     } else {
                         count("spool_torn_entries_cut_total", options.store);
                         tracing::warn!(
@@ -75,14 +105,10 @@ impl Sender {
                             torn_bytes = found.len - found.end,
                             "cutting a torn entry off the end of the spool"
                         );
+                        file.set_len(end)?;
+                        shared.remove_disk(found.len - end);
                     }
-                    file.set_len(end)?;
-                    shared.remove_disk(found.len - end);
                 }
-                let state = QueueState {
-                    segment: newest,
-                    position: end,
-                };
                 (state, file)
             }
         };
@@ -96,6 +122,7 @@ impl Sender {
             file,
             state,
             torn: false,
+            ended: false,
             shared,
             _lock: lock,
         })
@@ -122,7 +149,7 @@ impl Sender {
         if self.torn {
             self.cut_back()?;
         }
-        if self.state.position >= self.segment_bytes || self.wants_new_segment() {
+        if self.ended || self.state.position >= self.segment_bytes || self.wants_new_segment() {
             self.roll()?;
         }
         self.append(&mut [
@@ -145,7 +172,10 @@ impl Sender {
     /// Whether the next send starts a segment, creating a file.
     #[cfg(feature = "tiered-sink")]
     pub(crate) fn rolls_next(&self) -> bool {
-        self.torn || self.state.position >= self.segment_bytes || self.wants_new_segment()
+        self.torn
+            || self.ended
+            || self.state.position >= self.segment_bytes
+            || self.wants_new_segment()
     }
 
     /// The end of the last whole entry written.
@@ -192,20 +222,37 @@ impl Sender {
         Ok(true)
     }
 
+    /// Ends the open segment and starts the next, so the receiver can leave it.
+    ///
+    /// # Errors
+    ///
+    /// The error of writing the end marker or starting the next segment.
+    #[cfg(feature = "spool")]
+    pub(crate) fn end_segment(&mut self) -> io::Result<()> {
+        self.roll()
+    }
+
     /// Ends this segment with its marker and starts the next.
     ///
-    /// A start that fails leaves the sender in this segment, past the marker,
-    /// so the retry writes a second marker no receiver reaches.
+    /// A start that fails is tried again before the next write, because no
+    /// receiver reads past the marker.
     fn roll(&mut self) -> io::Result<()> {
-        self.append(&mut [IoSlice::new(&EOF)])?;
-        self.state.position += 4;
-        self.shared.add_disk(4);
-        self.shared.publish(self.state.segment, self.state.position);
+        if self.torn {
+            self.cut_back()?;
+        }
+        if !self.ended {
+            self.append(&mut [IoSlice::new(&EOF)])?;
+            self.ended = true;
+            self.state.position += 4;
+            self.shared.add_disk(4);
+            self.shared.publish(self.state.segment, self.state.position);
+        }
         let next = self.state.next_segment();
         let file = Arc::new(open_segment(&self.base, next.segment)?);
         self.shared.set_open(next.segment, Arc::clone(&file));
         self.file = file;
         self.state = next;
+        self.ended = false;
         self.shared.rolled();
         self.shared.publish(next.segment, 0);
         Ok(())

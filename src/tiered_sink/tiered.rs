@@ -1370,6 +1370,13 @@ type OpenedSpill = (Sender, yaque::Receiver, u64, u64, yaque::Options, u64, u64)
 /// when its front entry was written. A live owner is `SpoolLocked`, any
 /// other failure `SpoolOpen`.
 async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
+    if config.on_corruption == spool_codec::CorruptionPolicy::Hold {
+        return Err(TieredSinkError::SpoolOpen {
+            path: config.spool_path.display().to_string(),
+            message: "on_corruption: hold is for a Spool, which can set its front record aside"
+                .into(),
+        });
+    }
     // A segment's read records stay on disk until it goes, so that much of
     // the cap is held back, and the segment shrinks to a quarter of the cap.
     let segment_bytes = match config.max_spool_bytes {
@@ -1383,6 +1390,8 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
         recycle_bytes: usize::try_from(config.drain_batch_max_bytes).unwrap_or(usize::MAX),
         whole: Some(spool_codec::whole),
         damaged_tail: Some(spool_codec::keep_damaged_tail),
+        failed_tail: None,
+        strict: None,
         shape: Some(spool_codec::shape),
         store: STORE,
     };
@@ -3326,6 +3335,8 @@ mod tests {
             recycle_bytes: 1024,
             whole: None,
             damaged_tail: None,
+            failed_tail: None,
+            strict: None,
             shape: None,
             store: STORE,
         }
@@ -3957,6 +3968,13 @@ mod tests {
             assert!(
                 matches!(refused, Err(TieredSinkError::SpoolOpen { .. })),
                 "{name}: fail refuses"
+            );
+            let mut holding = spilling_config(&spool);
+            holding.on_corruption = crate::spool_codec::CorruptionPolicy::Hold;
+            std::assert_matches!(
+                TieredSink::new(TestSink::new(), holding).await.err(),
+                Some(TieredSinkError::SpoolOpen { message, .. }) if message.contains("hold"),
+                "{name}: hold is the spool's alone"
             );
 
             let opened = TieredSink::new(TestSink::new(), spilling_config(&spool)).await;

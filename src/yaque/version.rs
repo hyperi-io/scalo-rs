@@ -192,7 +192,7 @@ fn unread(base: &Path) -> io::Result<Option<(u64, u64)>> {
         } else {
             0
         };
-        let found = scan(&segment_filename(base, number), start, None, None)?;
+        let found = scan(&segment_filename(base, number), start, None, None, 0)?;
         if found.damaged {
             return Ok(None);
         }

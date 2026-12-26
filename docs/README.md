@@ -151,6 +151,7 @@ Pipeline:
 - [pipeline/dlq-entry.md](pipeline/dlq-entry.md): the entry format and the payload cap.
 - [pipeline/spool.md](pipeline/spool.md): disk-backed async FIFO.
 - [pipeline/spool-durability.md](pipeline/spool-durability.md): recovery, locks, quarantine, full disk, format upgrades.
+- [pipeline/spool-hold.md](pipeline/spool-hold.md): hold a record that can't be read until the caller sets it aside.
 - [pipeline/spool-compression.md](pipeline/spool-compression.md): codecs and how to choose one.
 - [pipeline/strmatch.md](pipeline/strmatch.md): grippo's regex->fast-path matcher (Byte / Literal / LiteralSet / Regex), re-exported.
 - [pipeline/parse.md](pipeline/parse.md): grippo's layered parse driver: the `parse` cascade keys and parsers by name.

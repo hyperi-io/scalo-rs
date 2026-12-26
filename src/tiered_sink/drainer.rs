@@ -788,7 +788,7 @@ async fn deliver<S: TransportSender>(
                     unreadable.push(DrainResult::Corrupt);
                     DeliveryStatus::Errored
                 }
-                Err(Unreadable::Codec(e)) => {
+                Err(Unreadable::Codec(e) | Unreadable::Memory(e)) => {
                     wrong_codec = Some((index, e));
                     break;
                 }
