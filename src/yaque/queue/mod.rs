@@ -597,6 +597,56 @@ mod tests {
         }
     }
 
+    /// A saved position past the segment's end, as after a power loss, is
+    /// saved again at the end. Entries sent past the old one before the next
+    /// save are then read after a kill.
+    #[test]
+    fn a_position_past_the_end_is_saved_where_reading_goes_on() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+        for body in [b"kept", b"lost", b"gone"] {
+            sender.send(b"", body).unwrap();
+        }
+        assert_eq!(receiver.read(3, u64::MAX, None).unwrap().entries, 3);
+        receiver.commit(3, None);
+        drop((sender, receiver));
+        let first = File::options().write(true).open(segment_filename(&path, 0));
+        first.unwrap().set_len(entry(b"kept").len() as u64).unwrap();
+
+        let (mut sender, receiver) = channel(&path, options(1 << 20)).unwrap();
+        for body in [b"aaaa", b"bbbb", b"cccc"] {
+            sender.send(b"", body).unwrap();
+        }
+        // A kill saves nothing more.
+        let saved = std::fs::read(path.join(crate::yaque::RECV_METADATA)).unwrap();
+        drop((sender, receiver));
+        std::fs::write(path.join(crate::yaque::RECV_METADATA), saved).unwrap();
+        let (_sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();
+        assert_eq!(receiver.read(9, u64::MAX, None).unwrap().entries, 3);
+        assert_eq!(receiver.taken()[0], b"aaaa");
+    }
+
+    /// A next segment that can't be opened leaves the sender where it was, and
+    /// what it sends after that is read.
+    #[test]
+    fn an_entry_sent_after_a_failed_roll_is_read() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(64)).unwrap();
+        sender.send(b"", b"before").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        receiver.commit(1, None);
+        let next = segment_filename(&path, 1);
+        std::fs::create_dir(&next).unwrap();
+        assert!(sender.release_drained(receiver.position()).is_err());
+        std::fs::remove_dir(&next).unwrap();
+        for body in [&b"after"[..], b"last"] {
+            sender.send(b"", body).unwrap();
+            assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+            assert_eq!(receiver.taken()[0], body);
+            receiver.commit(1, None);
+        }
+    }
+
     /// A segment the receiver has drained is ended and deleted at once, so
     /// the queue stops holding the disk.
     #[test]

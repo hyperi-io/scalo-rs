@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::{Options, SHAPE_BYTES, Shape, scan, segment_filename, segments};
 use crate::yaque::header::{EOF, Header};
-use crate::yaque::state::{Persistence, QueueState};
+use crate::yaque::state::{Persistence, QueueState, RECV_METADATA, write_position_durable};
 use crate::yaque::sync::{FileGuard, Follower, Limit, Shared};
 use crate::yaque::{MemoryGuard, count};
 
@@ -78,6 +78,19 @@ impl Receiver {
     ) -> io::Result<Self> {
         let (persistence, saved) = Persistence::open(base)?;
         let state = start_at(saved.unwrap_or_default(), &shared);
+        let saved = match saved {
+            // A kill would otherwise find the old position past newer entries.
+            Some(old) if old != state => {
+                match write_position_durable(&base.join(RECV_METADATA), state) {
+                    Ok(()) => Some(state),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot save the spool's read position at open");
+                        None
+                    }
+                }
+            }
+            saved => saved,
+        };
         shared.set_persistence(persistence, state, saved);
         Ok(Self {
             base: base.to_path_buf(),
