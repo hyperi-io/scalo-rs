@@ -445,11 +445,14 @@ impl Receiver {
     }
 
     /// Whether the segment is over at the marker the reader is at. The open
-    /// segment and a strict queue allow only more markers behind it, which
+    /// segment has nothing behind it. A strict queue allows more markers, which
     /// releases before 2.14.87 wrote when the next segment wouldn't open.
     fn ends_here(&mut self, left: u64, end: u64, sealed: bool) -> io::Result<bool> {
-        if left == 4 || (sealed && self.strict.is_none()) {
+        if left == 4 {
             return Ok(true);
+        }
+        if !sealed || self.strict.is_none() {
+            return Ok(sealed);
         }
         let ended = self.markers_alone(left, end);
         if !matches!(ended, Ok(true)) {

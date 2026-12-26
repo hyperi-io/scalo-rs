@@ -267,6 +267,8 @@ enum Hidden {
     Torn(usize),
     /// An end marker lies over its length.
     Marker,
+    /// End markers lie over it and the record behind it.
+    Markers,
     /// Zeros lie over it, which read as entries of no bytes.
     Zeros,
     /// Its length can't be read.
@@ -285,6 +287,7 @@ fn damage(segment: &Path, hide: Hidden) {
         }
         Hidden::Torn(bytes) => cut(segment, ENTRY + bytes),
         Hidden::Marker => overwrite(segment, ENTRY, &[0xFF; 4]),
+        Hidden::Markers => overwrite(segment, ENTRY, &[0xFF; 2 * ENTRY]),
         Hidden::Zeros => overwrite(segment, ENTRY, &[0; ENTRY]),
         Hidden::LengthUnread | Hidden::BodyUnread => {}
     }
@@ -314,6 +317,7 @@ async fn a_hidden_record_is_held_and_its_segment_kept() {
         (Hidden::Marker, true, false),
         (Hidden::Marker, false, true),
         (Hidden::Marker, true, true),
+        (Hidden::Markers, false, true),
         (Hidden::Zeros, false, false),
         (Hidden::Zeros, true, false),
         (Hidden::Zeros, false, true),
@@ -654,8 +658,9 @@ async fn a_segment_with_more_end_markers_is_sound() {
 /// A page that reads as end markers can hide sound records behind it.
 #[tokio::test]
 async fn a_record_past_many_end_markers_is_not_deleted() {
-    for more in [1, 1022, 1023, 1024, 5000] {
-        let what = &format!("a record past {more} more");
+    let rows = [1, 1022, 1023, 1024, 5000].map(|more| [(more, false), (more, true)]);
+    for (more, last_damaged) in rows.into_iter().flatten() {
+        let what = &format!("a record past {more} more, last damaged {last_damaged}");
         let dir = tempdir().unwrap();
         let path = dir.path().join("hidden");
         drop(filled(&path, 9).await);
@@ -663,10 +668,20 @@ async fn a_record_past_many_end_markers_is_not_deleted() {
         let entry = bytes_of(&segment)[..ENTRY].to_vec();
         append(&segment, &[0xFF; 4].repeat(more));
         append(&segment, &entry);
+        if last_damaged {
+            flip(&segment, 3 * ENTRY - 1, 1);
+        }
         let stored = bytes_of(&segment);
 
         let mut spool = Spool::open(holding(&path)).await.unwrap();
-        assert_reads(&mut spool, 0..3, what).await;
+        if last_damaged {
+            assert_reads(&mut spool, 0..2, what).await;
+            assert_held(&mut spool, what).await;
+            let last = spool.set_front_aside().await.unwrap().unwrap();
+            assert!(!last.whole_segment, "{what}");
+        } else {
+            assert_reads(&mut spool, 0..3, what).await;
+        }
         assert_held(&mut spool, what).await;
         let aside = spool.set_front_aside().await.unwrap().unwrap();
         assert!(aside.whole_segment, "{what}");
@@ -741,7 +756,12 @@ async fn a_push_behind_damage_in_the_open_segment_is_read() {
         CorruptionPolicy::Hold,
     ];
     for policy in policies {
-        for hide in [Hidden::Length, Hidden::LongLength, Hidden::Marker] {
+        for hide in [
+            Hidden::Length,
+            Hidden::LongLength,
+            Hidden::Marker,
+            Hidden::Markers,
+        ] {
             for clear in [true, false] {
                 let what = &format!("{policy:?}, {hide:?}, clear {clear}");
                 let dir = tempdir().unwrap();
