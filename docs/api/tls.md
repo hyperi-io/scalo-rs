@@ -41,6 +41,8 @@ let os = ClientTls::new(TrustChoice::Platform);
 let config = build_client_tls(&pinned)?;
 ```
 
+An app that holds its roots in memory passes them to `ClientTls::with_roots`, as trust anchors: `webpki_roots::TLS_SERVER_ROOTS.iter().cloned()`, or the `roots` of a rustls `RootCertStore`. `bundle` trusts them alone and `native` beside the OS store. `platform` takes none and the build fails. The config keeps the profile, which rustls's own `ClientConfig::builder()` leaves out.
+
 `ClientTlsConfig::client_tls()` maps a section onto `ClientTls`, its exception included, and `ClientTls::with_exception` sets one in code. The exception is checked when the config is built, and a refused one fails the build with `TlsError::Exception`. The identity is a PEM certificate chain and its key, and both paths may name one file holding the pair. Every file is read when the config is built, so the build fails when a file is missing, holds no certificate or key, or the key does not match the certificate. `bundle` with no CA file trusts nothing and is refused.
 
 The build logs the profile, the exception's name, the trust choice, the number of CA files and whether mutual TLS is on at info. Each file read is logged at debug and a native root that could not be read at warn. Paths are logged, never key material.
