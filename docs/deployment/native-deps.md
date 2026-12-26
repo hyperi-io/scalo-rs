@@ -161,12 +161,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        > /etc/apt/sources.list.d/example.list \
     && apt-get update && apt-get install -y --no-install-recommends \
        example-runtime libgit2-1.9 \
-    && apt-get purge -y --auto-remove curl gnupg \
+    && apt-mark auto curl gnupg && apt-get autoremove -y --purge \
     && rm -rf /var/lib/apt/lists/*
 ```
 
 `gnupg` is pulled in automatically whenever a custom repo is needed
-(for the fingerprint check and `gpg --dearmor`).
+(for the fingerprint check and `gpg --dearmor`). `curl` or `gnupg` stays in the image when the contract lists it or an installed package needs it.
 
 Package versions are deliberately not pinned, and the `# hadolint ignore=DL3008`
 pragma says so to the linter. Debian's archive drops a superseded version, so a

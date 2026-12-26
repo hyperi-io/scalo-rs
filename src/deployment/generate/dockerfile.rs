@@ -270,14 +270,22 @@ fn ip_header(labels: &OciLabels) -> String {
 }
 
 /// The liveness check the image and the compose fragment both run, as the
-/// quoted `bash -c` argument of an exec array: bash builtins only, because a
-/// production image has no HTTP client. A status other than 200 exits 1.
+/// quoted items after `bash -c` in an exec array: bash builtins only, because
+/// a production image has no HTTP client. A status outside 2xx and 3xx exits 1.
+///
+/// The path is an argument, so nothing in it reaches the shell or the format.
+/// The `Host` header is for an app that rejects a request without one.
 pub(super) fn liveness_check(contract: &DeploymentContract) -> String {
     format!(
-        r#""exec 3<>/dev/tcp/localhost/{port} && printf 'GET {path} HTTP/1.0\\r\\n\\r\\n' >&3 && read -r _ code _ <&3 && [ \"$code\" = 200 ]""#,
+        r#""exec 3<>/dev/tcp/localhost/{port} && printf 'GET %s HTTP/1.0\\r\\nHost: localhost:{port}\\r\\n\\r\\n' \"$1\" >&3 && read -r _ code _ <&3 && [[ $code = [23]?? ]]", "health", {path}"#,
         port = contract.metrics_port,
-        path = contract.health.liveness_path,
+        path = json_quoted(&contract.health.liveness_path),
     )
+}
+
+/// `text` as a JSON string, the form an exec array takes.
+pub(in crate::deployment) fn json_quoted(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
 }
 
 /// The ENV naming the contract's `openssl_conf`, the file a Kafka client
@@ -318,7 +326,7 @@ USER 1000
 {openssl_conf}
 EXPOSE {expose_ports}
 
-# bash builtins only, so the image needs no HTTP client. A status other than 200 exits 1.
+# bash builtins only, so the image needs no HTTP client. A status outside 2xx and 3xx exits 1.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD ["bash", "-c", {liveness_check}]
 
@@ -412,6 +420,16 @@ fn shell_quote(v: &str) -> String {
     format!("'{}'", v.replace('\'', "'\\''"))
 }
 
+/// Whether the contract installs `name`, whatever version, architecture or
+/// release the entry asks for.
+fn lists_package(deps: &crate::deployment::native_deps::NativeDepsContract, name: &str) -> bool {
+    deps.apt_repos
+        .iter()
+        .flat_map(|repo| &repo.packages)
+        .chain(&deps.apt_packages)
+        .any(|entry| entry.split(['=', ':', '/']).next() == Some(name))
+}
+
 /// Build the apt-get RUN block from native deps contract and image profile.
 ///
 /// When custom APT repos are needed (e.g., Confluent for librdkafka), emits
@@ -432,7 +450,7 @@ fn build_apt_block(
         base_pkgs.extend_from_slice(DEV_TOOLS);
     }
 
-    // The key import needs curl and gnupg. A production image purges them in
+    // The key import needs curl and gnupg. A production image removes them in
     // the same layer, once the repo's packages are in.
     let fetch_tools: &[&str] = if deps.apt_repos.is_empty() {
         &[]
@@ -562,10 +580,16 @@ fn build_apt_block(
             repo.packages.join(" ")
         ));
     }
-    if !is_dev && !fetch_tools.is_empty() {
+    // Marked automatic, so apt keeps one that an installed package needs.
+    let unlisted: Vec<&str> = fetch_tools
+        .iter()
+        .copied()
+        .filter(|tool| !lists_package(deps, tool))
+        .collect();
+    if !is_dev && !unlisted.is_empty() {
         out.push_str(&format!(
-            "    && apt-get purge -y --auto-remove {} \\\n",
-            fetch_tools.join(" ")
+            "    && apt-mark auto {} && apt-get autoremove -y --purge \\\n",
+            unlisted.join(" ")
         ));
     }
     out.push_str("    && rm -rf /var/lib/apt/lists/*\n");
