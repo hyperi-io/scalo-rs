@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use git2::{BranchType, Repository, Signature};
+use git2::{BranchType, Index, Repository, Signature};
 
 use crate::directory_config::error::{DirectoryConfigError, DirectoryConfigResult};
 
@@ -23,7 +23,8 @@ fn open_repo(dir: &Path) -> DirectoryConfigResult<Repository> {
         .map_err(|e| DirectoryConfigError::GitError(format!("failed to open repository: {e}")))
 }
 
-/// Stage a file and commit with the given message.
+/// Stage a file and commit it alone with the given message. Whatever else is
+/// staged stays staged.
 ///
 /// Returns the short commit hash on success.
 pub fn git_add_and_commit(
@@ -45,9 +46,22 @@ pub fn git_add_and_commit(
     index
         .write()
         .map_err(|e| DirectoryConfigError::GitError(format!("failed to write index: {e}")))?;
-    let tree_oid = index
-        .write_tree()
-        .map_err(|e| DirectoryConfigError::GitError(format!("failed to write tree: {e}")))?;
+
+    // Get parent commit (HEAD), if any
+    let parent_commit = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+    let tree_oid = (|| {
+        let mut only = Index::new()?;
+        if let Some(parent) = &parent_commit {
+            only.read_tree(&parent.tree()?)?;
+        }
+        if let Some(entry) = index.get_path(Path::new(file), 0) {
+            only.add(&entry)?;
+        }
+        only.write_tree_to(&repo)
+    })()
+    .map_err(|e: git2::Error| {
+        DirectoryConfigError::GitError(format!("failed to write tree: {e}"))
+    })?;
 
     let tree = repo
         .find_tree(tree_oid)
@@ -56,8 +70,6 @@ pub fn git_add_and_commit(
     let sig = Signature::now(author_name, author_email)
         .map_err(|e| DirectoryConfigError::GitError(format!("failed to create signature: {e}")))?;
 
-    // Get parent commit (HEAD), if any
-    let parent_commit = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
     let parents: Vec<&git2::Commit<'_>> = parent_commit.iter().collect();
 
     let commit_oid = repo
@@ -116,7 +128,7 @@ pub fn git_list_branches(dir: &Path) -> DirectoryConfigResult<Vec<String>> {
     for branch_result in branches {
         let (branch, _) = branch_result
             .map_err(|e| DirectoryConfigError::GitError(format!("branch iteration: {e}")))?;
-        if let Some(name) = branch.name().ok().flatten() {
+        if let Ok(name) = branch.name() {
             names.push(name.to_string());
         }
     }

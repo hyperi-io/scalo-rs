@@ -23,10 +23,8 @@ use super::common::{on_one_line, protocol_suffix};
 
 /// Generate a Dockerfile from the deployment contract.
 ///
-/// When `native_deps` is populated (via [`NativeDepsContract::for_scalo_features`](crate::deployment::NativeDepsContract::for_scalo_features)),
-/// the generated Dockerfile automatically includes custom APT repo setup and
-/// runtime package installation. If `native_deps` is empty, only base utilities
-/// are installed.
+/// The generated Dockerfile installs the packages and APT repos `native_deps`
+/// holds. If it is empty, only base utilities are installed.
 ///
 /// `identity`, when provided, stamps three `<namespace>.contract.*` LABEL
 /// lines on the image, under the contract's `oci_labels.label_namespace`

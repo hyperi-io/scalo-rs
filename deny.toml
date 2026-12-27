@@ -5,7 +5,6 @@ all-features = true
 [advisories]
 yanked = "warn"
 ignore = [
-    { id = "RUSTSEC-2026-0706", reason = "Only DiffBinaryFile::data() is unsound, and scalo calls no git2 diff API. The fix, git2 0.22, links a system libgit2 only from 2.0, and Ubuntu 26.04 has 1.9. Drop with the move to git2 0.22." },
 ]
 
 [licenses]

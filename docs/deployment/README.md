@@ -17,7 +17,7 @@ so a reviewer sees the diff when the contract changes.
 | [addons.md](addons.md) | downloaded binaries pinned to a SHA-256 |
 | [artefacts.md](artefacts.md) | what each generator emits, file by file |
 | [scalo-service chart](../../charts/scalo-service/README.md) | the library chart, and assembling a thin chart |
-| [native-deps.md](native-deps.md) | feature to APT package map, base release |
+| [native-deps.md](native-deps.md) | the image's APT packages and repos, base release |
 | [keda.md](keda.md) | `KedaContract`, the triggers the chart derives, fallback HPA |
 | [conformance.md](conformance.md) | the harness proving acknowledged records arrive |
 

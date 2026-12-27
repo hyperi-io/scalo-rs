@@ -87,6 +87,8 @@ pub struct BlockPieces<'f> {
     /// The sink call in progress.
     call: &'f parking_lot::Mutex<SinkCall>,
     retry: &'f RetryWindow<'f>,
+    /// Set once a sink that commits has the block, whose release is then its own.
+    taken: &'f AtomicBool,
 }
 
 /// One sink call, for the outage report: its own pieces are merged apart from
@@ -606,18 +608,21 @@ struct HeldBlock<'r, R: TransportReceiver> {
     tokens: Vec<R::Token>,
     /// Released `Errored` on drop, until the block is released or let go.
     held: bool,
+    /// Whether the sink took it (`SinkManaged`), so nothing here releases it.
+    taken: &'r AtomicBool,
 }
 
 impl<R: TransportReceiver> HeldBlock<'_, R> {
-    /// Release the block with `status`. It stays held until the release
-    /// completes.
+    /// Release the block with `status`, unless the sink took it. It stays held
+    /// until the release completes.
     async fn release(mut self, status: DeliveryStatus) {
-        release_source(self.receiver, &self.tokens, status).await;
+        if !self.taken.load(Ordering::Relaxed) {
+            release_source(self.receiver, &self.tokens, status).await;
+        }
         self.held = false;
     }
 
-    /// Leave the release to the sink (`SinkManaged`) or to the receipt
-    /// release that already happened.
+    /// Leave the release to the receipt release that already happened.
     fn let_go(mut self) {
         self.held = false;
     }
@@ -625,7 +630,7 @@ impl<R: TransportReceiver> HeldBlock<'_, R> {
 
 impl<R: TransportReceiver> Drop for HeldBlock<'_, R> {
     fn drop(&mut self) {
-        if self.held {
+        if self.held && !self.taken.load(Ordering::Relaxed) {
             release_abandoned(self.receiver, &self.tokens);
         }
     }
@@ -672,10 +677,12 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             None => batch.commit_tokens.clone(),
             Some(_) => std::mem::take(&mut batch.commit_tokens),
         };
+        let taken = AtomicBool::new(false);
         let block = HeldBlock {
             receiver: self.receiver,
             tokens,
             held: self.mode == AckMode::Hold,
+            taken: &taken,
         };
 
         let (finalizer, merged) = merged_channel();
@@ -686,6 +693,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             refused: &refused,
             call: &call,
             retry: self.retry,
+            taken: &taken,
         };
         let inbound: Vec<DeadLetter> = std::mem::take(&mut batch.dlq_entries)
             .into_iter()
@@ -732,11 +740,10 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             self.release_errored(block).await;
             return Ok(Delivery::Abandoned);
         };
-        let is_ours = self.commit == CommitMode::Auto || matches!(end, SinkEnd::Unplaced);
-        if is_ours && self.mode != AckMode::AtReceipt {
-            block.release(status).await;
-        } else {
+        if self.mode == AckMode::AtReceipt {
             block.let_go();
+        } else {
+            block.release(status).await;
         }
         if status == DeliveryStatus::Errored && !self.push && self.mode != AckMode::AtReceipt {
             return Err(EngineError::Sink(
@@ -793,14 +800,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         match self.sink_held(sink, &out, pieces, give_up).await {
             Ok(SinkEnd::Sunk) => {
                 piece.report(DeliveryStatus::Delivered);
-                match self
-                    .dead_letter(pieces.take_refused(), pieces, give_up)
-                    .await?
-                {
-                    // The sink has the block, so its release is the sink's.
-                    SinkEnd::Unplaced => Ok(SinkEnd::Sunk),
-                    end => Ok(end),
-                }
+                pieces.taken.store(is_sink_release, Ordering::Relaxed);
+                self.dead_letter(pieces.take_refused(), pieces, give_up)
+                    .await
             }
             Ok(SinkEnd::Expired) => {
                 piece.report(DeliveryStatus::Errored);

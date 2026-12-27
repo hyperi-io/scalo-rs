@@ -127,8 +127,14 @@ pub(crate) fn open_locked(
 ) -> io::Result<(Sender, Receiver)> {
     check_queue_version(base)?;
     let shared = Arc::new(Shared::default());
-    let sender = Sender::open(base, options, Arc::clone(&shared), locks.home, locks.send)?;
-    let receiver = Receiver::open(base, options, shared, locks.recv)?;
+    let sender = Sender::open(
+        base,
+        options,
+        Arc::clone(&shared),
+        locks.home.clone(),
+        locks.send,
+    )?;
+    let receiver = Receiver::open(base, options, shared, locks.home, locks.recv)?;
     Ok((sender, receiver))
 }
 
@@ -912,9 +918,14 @@ mod tests {
         assert!(receiver.is_lost().unwrap());
         let lock = path.join("recv.lock");
         std::fs::rename(&lock, path.join("held.lock")).unwrap();
-        assert!(!receiver.is_lost().unwrap(), "no lock file");
+        assert!(receiver.is_lost().unwrap(), "no lock file");
         std::fs::write(&lock, "").unwrap();
-        assert!(!receiver.is_lost().unwrap(), "another lock file");
+        assert!(!receiver.is_lost().unwrap(), "another open's lock file");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::rename(&path, path.with_extension("volume")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(segment_filename(&path, 2), "").unwrap();
+        assert!(!receiver.is_lost().unwrap(), "another directory");
     }
 
     /// A roll writes nothing into the mount point an unmounted volume leaves,

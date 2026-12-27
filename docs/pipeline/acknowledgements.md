@@ -32,7 +32,7 @@ Once every piece has reported, the loop calls `TransportReceiver::release` once 
 
 A push source gives each block a hold deadline (`TransportReceiver::hold_deadline`). A block the sink is still refusing 100 ms before it is released `Errored`, so the sender is answered before its own deadline and retries, and the loop moves to the next block. A pull source has no deadline and keeps the hold-and-retry of the other run loops.
 
-A block the loop stops holding before it is released -- a panic in `process` or the sink, or the run future dropped mid-block by a `select!` or an aborted task -- is released `Errored` as it goes. A push source answers its sender at once and frees the bytes the request held, rather than keeping them until the transport is dropped. That release runs from a drop, which cannot await, so it is polled once: a custom receiver's `release` does an `Errored` release before its first `.await`, or the block stays unreleased and a WARN says so.
+A block the loop stops holding before it is released -- a panic in `process` or the sink, or the run future dropped mid-block by a `select!` or an aborted task -- is released `Errored` as it goes, unless a `SinkManaged` sink took it. A push source answers its sender at once and frees the bytes the request held, rather than keeping them until the transport is dropped. That release runs from a drop, which cannot await, so it is polled once: a custom receiver's `release` does an `Errored` release before its first `.await`, or the block stays unreleased and a WARN says so.
 
 ---
 

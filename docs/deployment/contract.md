@@ -399,7 +399,7 @@ hook that exposes the contract to the CLI. These pages sit around the contract.
 
 - [ports.md](ports.md) and [resources.md](resources.md) -- ports, dials and hot paths, and the pod's paths, resources, security and memory
 - [../../charts/scalo-service/README.md](../../charts/scalo-service/README.md) -- the library chart that renders a contract, and the thin-chart format
-- [native-deps.md](native-deps.md) and [keda.md](keda.md) -- the APT packages it detects, and the autoscaling contract
+- [native-deps.md](native-deps.md) and [keda.md](keda.md) -- the APT packages an app adds, and the autoscaling contract
 - [../auto-wiring.md](../auto-wiring.md) -- singleton pattern
 - [../integration.md](../integration.md) -- `ServiceApp` trait
 - [../feature-flags.md](../feature-flags.md) -- `deployment`, `cli`

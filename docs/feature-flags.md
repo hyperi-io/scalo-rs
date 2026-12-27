@@ -80,7 +80,7 @@ Pulls in everything except the features listed in [Features outside full](featur
 
 ## Native dependencies
 
-Some features pull in `*-sys` crates that link C libraries. The hyperi-ci release build links them statically, so only libgit2 needs a runtime package. A local `cargo build --release` links through pkg-config.
+Some features pull in `*-sys` crates that link C libraries. The hyperi-ci release build links them statically, so none needs a runtime package. A local `cargo build --release` links through pkg-config.
 
 Per feature, the `-sys` crate and the packages a build and a run need:
 
@@ -88,7 +88,7 @@ Per feature, the `-sys` crate and the packages a build and a run need:
 | --- | --- | --- | --- |
 | `transport-kafka` | `rdkafka-sys` | see below | statically linked |
 | `transport-kafka-config` | - | - | - |
-| `directory-config-git` | `libgit2-sys`, `libz-sys` | `libgit2-dev`, `zlib1g-dev` | `libgit2-1.9` (release-specific) |
+| `directory-config-git` | `libgit2-sys`, `libz-sys` | bundled source | static, zlib from the base image or the prefix |
 | `spool` / `compression` | `zstd-sys` | bundled source | statically linked |
 | `tls`, `secrets-aws` | `aws-lc-sys` | compiled from source | statically linked |
 
@@ -96,7 +96,7 @@ Per feature, the `-sys` crate and the packages a build and a run need:
 
 For `transport-kafka` the build also uses `rustls-native-certs` (pure Rust) to read the OS store for `trust: native` beside CA files. A release build uses hyperi-ci's static librdkafka and OpenSSL prefix. A dev build uses `librdkafka-dev`, no older than the librdkafka in the resolved `rdkafka-sys` version's `+` suffix. On macOS it needs `cmake` (bundled source).
 
-The libgit2 package name has the library version in it. So it differs per base release - the value above is for the default base. The build variables, the full table and the `NativeDepsContract` that wires this into generated artefacts are in [deployment/native-deps.md](deployment/native-deps.md).
+The build variables and the `NativeDepsContract` that puts an app's own packages into generated artefacts are in [deployment/native-deps.md](deployment/native-deps.md).
 
 ---
 

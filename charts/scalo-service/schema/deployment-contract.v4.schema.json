@@ -116,7 +116,7 @@
       "default": "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
     },
     "native_deps": {
-      "description": "Runtime native dependencies for the container image.\n\nUse [`NativeDepsContract::for_scalo_features`] to auto-populate from\nscalo feature flags. The Dockerfile generator emits the correct\nAPT repo setup and package installation commands.",
+      "description": "Runtime native dependencies for the container image.\n\n[`NativeDepsContract::for_scalo_features`] resolves the distro release,\nand the app adds its own packages and APT repos.",
       "$ref": "#/$defs/NativeDepsContract",
       "default": {
         "apt_repos": [],
@@ -535,7 +535,7 @@
       }
     },
     "NativeDepsContract": {
-      "description": "Runtime native dependencies for a container image.\n\nPopulated via [`NativeDepsContract::for_features`] (explicit distro) or\n[`NativeDepsContract::for_scalo_features`] (distro resolved from the\ncascade or the base image) -- pass the list of scalo features your app\nenables, get back the runtime packages and any custom APT repos needed.",
+      "description": "Runtime native dependencies for a container image.\n\nPopulated via [`NativeDepsContract::for_features`] (explicit distro) or\n[`NativeDepsContract::for_scalo_features`] (distro resolved from the\ncascade or the base image). A release build links the C libraries scalo\nuses into the binary, so both return no package. The app pushes its own\nonto [`apt_packages`](Self::apt_packages) and [`apt_repos`](Self::apt_repos).",
       "type": "object",
       "properties": {
         "apt_repos": {

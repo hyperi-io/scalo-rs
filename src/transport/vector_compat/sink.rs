@@ -23,7 +23,7 @@ use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
 use crate::tls::ClientTlsConfig;
 use crate::transport::ConnectResolver;
 use crate::transport::error::{TransportError, TransportResult};
-use crate::transport::grpc::{GrpcConfig, RESEND, RESEND_FOR, refused_for_size};
+use crate::transport::grpc::{GrpcConfig, HOLD_EXPIRED, RESEND, RESEND_FOR, refused_for_size};
 use crate::transport::tonic_channel::{self, Channels, lazy_channel};
 use crate::transport::work_batch::Record;
 
@@ -464,9 +464,11 @@ fn push_failed(status: &tonic::Status) -> TransportError {
     TransportError::Send(format!("Vector PushEvents failed: {status}"))
 }
 
-/// Whether the source answered that it has no room yet.
+/// Whether the source answered that it has no room yet. One that held the
+/// request past its limit may still deliver it.
 fn is_busy(status: &tonic::Status) -> bool {
     std::error::Error::source(status).is_none()
+        && status.metadata().get(HOLD_EXPIRED).is_none()
         && matches!(
             status.code(),
             tonic::Code::Unavailable | tonic::Code::ResourceExhausted
@@ -948,6 +950,7 @@ mod tests {
                 bad,
                 busy_after,
                 busy_for: NEVER,
+                holds: false,
                 refusals: AtomicUsize::new(0),
                 pushes: Arc::default(),
             };
@@ -986,28 +989,32 @@ mod tests {
     }
 
     /// A source that takes the start of a block and has no room for the next
-    /// request gets that request again, and each event once.
+    /// request gets that request again, and each event once. One that held the
+    /// request past its limit may have it, so it isn't sent again.
     #[tokio::test]
     async fn a_source_busy_part_way_gets_the_rest_and_no_event_twice() {
-        let source = Picky {
-            most: 10,
-            bad: usize::MAX,
-            busy_after: 2,
-            busy_for: 2,
-            refusals: AtomicUsize::new(0),
-            pushes: Arc::default(),
-        };
-        let pushes = Arc::clone(&source.pushes);
-        let addr = serve(source).await;
-        let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
-            .expect("client")
-            .with_max_request_bytes(1);
-        let events = [0, 1, 2, 3].map(|seq| serde_json::json!({ "seq": seq }));
+        for (holds, taken) in [(false, &[[0], [1], [2], [3]][..]), (true, &[[0], [1]])] {
+            let source = Picky {
+                most: 10,
+                bad: usize::MAX,
+                busy_after: 2,
+                busy_for: 2,
+                holds,
+                refusals: AtomicUsize::new(0),
+                pushes: Arc::default(),
+            };
+            let pushes = Arc::clone(&source.pushes);
+            let addr = serve(source).await;
+            let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+                .expect("client")
+                .with_max_request_bytes(1);
+            let events = [0, 1, 2, 3].map(|seq| serde_json::json!({ "seq": seq }));
 
-        let refused = client.send_events_rejected(&events).await.expect("sent");
+            let sent = client.send_events_rejected(&events).await;
 
-        assert_eq!(refused.len(), 0);
-        assert_eq!(*pushes.lock(), [[0], [1], [2], [3]]);
+            assert_eq!(sent.is_err(), holds, "{sent:?}");
+            assert_eq!(*pushes.lock(), taken, "holds {holds}");
+        }
     }
 
     /// A record the source refuses for good comes back with the deep one, in the
@@ -1019,6 +1026,7 @@ mod tests {
             bad: 3,
             busy_after: usize::MAX,
             busy_for: 0,
+            holds: false,
             refusals: AtomicUsize::new(0),
             pushes: Arc::default(),
         };
@@ -1050,6 +1058,8 @@ mod tests {
         busy_after: usize,
         /// The pushes it refuses as busy before it has room again.
         busy_for: usize,
+        /// It answers busy after holding the push past its limit.
+        holds: bool,
         refusals: AtomicUsize,
         /// The `seq` of each event of each push taken.
         pushes: Arc<parking_lot::Mutex<Vec<Vec<usize>>>>,
@@ -1080,7 +1090,12 @@ mod tests {
             if pushes.len() == self.busy_after
                 && self.refusals.fetch_add(1, Ordering::SeqCst) < self.busy_for
             {
-                return Err(tonic::Status::unavailable("busy"));
+                let mut busy = tonic::Status::unavailable("busy");
+                if self.holds {
+                    let expired = tonic::metadata::MetadataValue::from(1_u32);
+                    busy.metadata_mut().insert(HOLD_EXPIRED, expired);
+                }
+                return Err(busy);
             }
             pushes.push(held);
             Ok(tonic::Response::new(vector::PushEventsResponse {}))

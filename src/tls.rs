@@ -165,7 +165,7 @@ pub enum TlsError {
     },
 
     /// Client certificates are asked for with no CA to check them against.
-    #[error("TLS: client_auth `{mode}` needs `ca_files` or `ca_secret`")]
+    #[error("TLS: client_auth `{mode}` needs a client CA, from `ca_files`, `ca_secret` or the app")]
     ClientCaRequired {
         /// The configured mode.
         mode: ClientAuth,

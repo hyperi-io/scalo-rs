@@ -87,6 +87,7 @@ fn parity_contract() -> DeploymentContract {
         &["transport-kafka", "spool", "directory-config-git"],
         BaseDistro::Trixie,
     );
+    native_deps.apt_packages.push("libgit2-1.9".into());
     native_deps.apt_repos.push(AptRepoContract {
         key_url: "https://apt.vendor.example/archive.key".into(),
         keyring: "/usr/share/keyrings/vendor.gpg".into(),

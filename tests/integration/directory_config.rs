@@ -896,6 +896,49 @@ mod git_tests {
         assert_ne!(branches, [] as [std::string::String; 0]);
     }
 
+    /// A commit takes the edited table alone, and a change event goes out for
+    /// an edit whose commit then fails.
+    #[tokio::test]
+    async fn a_commit_holds_its_own_edit_and_a_failed_one_is_still_announced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init_git_repo(tmp.path());
+        let store = DirectoryConfigStore::new(git_config(tmp.path()))
+            .await
+            .unwrap();
+        store.set("first", "k", 1.into(), None).await.unwrap();
+
+        tokio::fs::write(tmp.path().join("staged.txt"), "wip")
+            .await
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.read(true).unwrap();
+        index.add_path(std::path::Path::new("staged.txt")).unwrap();
+        index.write().unwrap();
+        store.set("second", "k", 2.into(), None).await.unwrap();
+
+        let head = repo.head().unwrap().peel_to_tree().unwrap();
+        for (file, is_committed) in [
+            ("first.yaml", true),
+            ("second.yaml", true),
+            ("staged.txt", false),
+        ] {
+            assert_eq!(head.get_name(file).is_some(), is_committed, "{file}");
+        }
+        index.read(true).unwrap();
+        assert!(
+            index
+                .get_path(std::path::Path::new("staged.txt"), 0)
+                .is_some()
+        );
+
+        let mut events = store.on_change();
+        tokio::fs::write(tmp.path().join(".git/index.lock"), "")
+            .await
+            .unwrap();
+        assert!(store.set("second", "k", 3.into(), None).await.is_err());
+        assert_eq!(events.try_recv().unwrap().table, "second");
+    }
+
     #[tokio::test]
     async fn test_git_write_creates_commit() {
         let tmp = tempfile::tempdir().unwrap();
