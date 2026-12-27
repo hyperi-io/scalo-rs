@@ -185,11 +185,17 @@ impl OtlpConfig {
             ));
         }
         Ok(if is_http {
+            let strip = |url| {
+                [Signal::Logs, Signal::Metrics]
+                    .into_iter()
+                    .find_map(|named| strip_signal_path(url, named.path()))
+            };
+            // The signal path may end a query parameter, for a gateway that forwards to it.
+            if let Some(base) = strip(endpoint.as_ref()) {
+                return Ok(format!("{base}{}", signal.path()));
+            }
             let (path, query) = split_query(&endpoint);
-            let base = [Signal::Logs, Signal::Metrics]
-                .into_iter()
-                .find_map(|named| strip_signal_path(path, named.path()))
-                .unwrap_or(path);
+            let base = strip(path).unwrap_or(path);
             format!("{}{query}", append_signal_path(base, signal.path()))
         } else {
             endpoint.to_string()
@@ -423,6 +429,15 @@ mod tests {
                 Ok((
                     "http://gateway:4320/otlp/v1/logs",
                     "http://gateway:4320/otlp/v1/metrics",
+                    None,
+                )),
+            ),
+            (
+                "an http url ending in a signal path inside its query",
+                OtlpConfig::http("http://gateway:80/f?url=http://collector:4318/v1/logs"),
+                Ok((
+                    "http://gateway:80/f?url=http://collector:4318/v1/logs",
+                    "http://gateway:80/f?url=http://collector:4318/v1/metrics",
                     None,
                 )),
             ),

@@ -222,10 +222,14 @@ fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
 /// scalo's `endpoint` and `OTEL_EXPORTER_OTLP_ENDPOINT` are base URLs that each
 /// signal appends its own path to, and the exporter POSTs to whatever endpoint
 /// its builder is handed, unchanged. An endpoint already ending in the signal
-/// path is returned as it is, so a full signal URL is never doubled.
+/// path is returned as it is, so a full signal URL is never doubled and a
+/// gateway can take that URL as a query parameter.
 ///
 /// gRPC has no per-signal path, so this applies to the HTTP protocol only.
 pub(crate) fn append_signal_path(endpoint: &str, signal_path: &str) -> String {
+    if strip_signal_path(endpoint, signal_path).is_some() {
+        return endpoint.trim_end_matches('/').to_owned();
+    }
     let (base, query) = split_query(endpoint);
     let trimmed = base.trim_end_matches('/');
     if strip_signal_path(trimmed, signal_path).is_some() {
@@ -380,6 +384,10 @@ mod tests {
             (
                 "https://gateway.example/v1/traces?tenant=a",
                 "https://gateway.example/v1/traces?tenant=a",
+            ),
+            (
+                "https://gateway.example/forward?url=http://collector:4318/v1/traces",
+                "https://gateway.example/forward?url=http://collector:4318/v1/traces",
             ),
         ] {
             assert_eq!(append_signal_path(endpoint, "v1/traces"), want);
