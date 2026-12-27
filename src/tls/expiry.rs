@@ -113,12 +113,13 @@ impl ExpiryWatch {
                 "Can't read when a TLS certificate expires"
             );
         }
+        expiries.sort_by_key(|e| e.at);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if expiries.is_empty() {
-            // No date, rather than the one of the certificate before.
+            // Under the lock, so a report can't put the last certificate's date back.
             self.publish(role, f64::NAN);
         }
-        expiries.sort_by_key(|e| e.at);
-        self.held.lock().unwrap_or_else(PoisonError::into_inner)[role as usize] = Held {
+        held[role as usize] = Held {
             expiries,
             warned: None,
         };

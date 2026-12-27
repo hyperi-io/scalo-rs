@@ -66,9 +66,19 @@ impl FileGuard {
             Err(e) => Err(e),
         }
     }
+
+    /// Whether another file is at the path, as when a second open locked a new
+    /// one after a cleanup job deleted this one.
+    pub(crate) fn is_replaced(&self) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok(!same_file(&there, &self.file.metadata()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
-/// A queue's directory, as it was when the queue opened.
+/// A queue's directory, as it was before the queue was locked.
 pub(crate) struct Home {
     path: PathBuf,
     opened: std::fs::Metadata,

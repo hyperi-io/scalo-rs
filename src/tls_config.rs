@@ -916,7 +916,7 @@ mod tests {
     }
 
     /// A private key pasted where a pin belongs shows in neither the error nor
-    /// the line `config-check` prints.
+    /// the line it renders.
     #[cfg(feature = "yaml")]
     #[test]
     fn a_key_pasted_into_a_pin_is_not_shown() {

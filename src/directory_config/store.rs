@@ -41,6 +41,9 @@ pub struct DirectoryConfigStore {
     /// Held from a read of the files to the cache's update, by an edit and by a
     /// refresh, so neither puts an older table over the other's.
     edits: Arc<tokio::sync::Mutex<()>>,
+    /// Held through an edit and its commit, so each commit holds its own edit and
+    /// a slow push delays no refresh.
+    commits: tokio::sync::Mutex<()>,
 }
 
 impl DirectoryConfigStore {
@@ -70,6 +73,7 @@ impl DirectoryConfigStore {
             change_tx,
             shutdown_tx: None,
             edits: Arc::default(),
+            commits: tokio::sync::Mutex::default(),
         };
 
         // Initial load
@@ -216,6 +220,7 @@ impl DirectoryConfigStore {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        let _committing = self.commits.lock().await;
         let editing = self.edits.lock().await;
         let doc = edit_table(&file_path, true, |doc| {
             // A conflict placed nothing, so nothing is written or broadcast.
@@ -275,6 +280,7 @@ impl DirectoryConfigStore {
             return Err(DirectoryConfigError::TableNotFound(table.to_string()));
         }
 
+        let _committing = self.commits.lock().await;
         let editing = self.edits.lock().await;
         let doc = edit_table(&file_path, false, |doc| {
             if remove_yaml_key(doc, key) {

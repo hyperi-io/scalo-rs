@@ -938,6 +938,56 @@ mod git_tests {
         assert_eq!(latest.message().unwrap(), "test: add app config");
     }
 
+    /// Edits made at once each get a commit that holds that edit and no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_sets_each_commit_their_own_edit() {
+        const EDITS: usize = 24;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = init_git_repo(tmp.path());
+        let store = DirectoryConfigStore::new(git_config(tmp.path()))
+            .await
+            .unwrap();
+        let store = std::sync::Arc::new(store);
+        let mut sets = tokio::task::JoinSet::new();
+        for n in 0..EDITS {
+            let store = std::sync::Arc::clone(&store);
+            sets.spawn(async move {
+                let (table, key) = (format!("t{}", n % 2), format!("k{n}"));
+                store.set(&table, &key, n.into(), Some(&key)).await
+            });
+        }
+        while let Some(set) = sets.join_next().await {
+            set.unwrap().unwrap();
+        }
+
+        let mut commit = repo.head().unwrap().peel_to_commit().unwrap();
+        for _ in 0..EDITS {
+            let parent = commit.parent(0).unwrap();
+            let (new, old) = (commit.tree().unwrap(), parent.tree().unwrap());
+            let diff = repo
+                .diff_tree_to_tree(Some(&old), Some(&new), None)
+                .unwrap();
+            let mut added = Vec::new();
+            diff.foreach(
+                &mut |_, _| true,
+                None,
+                None,
+                Some(&mut |_, _, line| {
+                    if line.origin() == '+' {
+                        added.push(String::from_utf8_lossy(line.content()).trim().to_string());
+                    }
+                    true
+                }),
+            )
+            .unwrap();
+            let key = commit.message().unwrap().to_string();
+            let value = key.trim_start_matches('k');
+            assert_eq!(added, [format!("{key}: {value}")]);
+            commit = parent;
+        }
+        assert_eq!(commit.parent_count(), 0, "one commit an edit");
+    }
+
     #[tokio::test]
     async fn test_git_delete_creates_commit() {
         let tmp = tempfile::tempdir().unwrap();

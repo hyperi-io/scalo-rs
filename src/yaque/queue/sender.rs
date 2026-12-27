@@ -29,7 +29,7 @@ pub(crate) struct Sender {
     ended: bool,
     shared: Arc<Shared>,
     home: Home,
-    _lock: FileGuard,
+    lock: FileGuard,
 }
 
 impl Sender {
@@ -44,6 +44,7 @@ impl Sender {
         base: &Path,
         options: Options,
         shared: Arc<Shared>,
+        home: Home,
         lock: FileGuard,
     ) -> io::Result<Self> {
         let numbers = segments(base)?;
@@ -126,8 +127,8 @@ impl Sender {
             torn: false,
             ended: false,
             shared,
-            home: Home::of(base)?,
-            _lock: lock,
+            home,
+            lock,
         })
     }
 
@@ -243,13 +244,18 @@ impl Sender {
         Ok(())
     }
 
-    /// An error unless the queue's own directory is at its path.
+    /// An error unless the queue's own directory is at its path and no other
+    /// open has locked it since.
     fn check_home(&self) -> io::Result<()> {
-        if self.home.in_place()? {
+        let fault = if !self.home.in_place()? {
+            "the spool's directory was replaced or its volume is gone"
+        } else if self.lock.is_replaced()? {
+            "another open has taken over the spool"
+        } else {
             return Ok(());
-        }
+        };
         Err(io::Error::other(format!(
-            "the spool's directory was replaced or its volume is gone: {}",
+            "{fault}: {}",
             self.base.display()
         )))
     }

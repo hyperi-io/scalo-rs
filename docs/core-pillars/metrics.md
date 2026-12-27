@@ -25,8 +25,8 @@ The table lists the gauges the refresh sets and where each is read.
 | `process_resident_memory_bytes` | `By` | everywhere sysinfo reads the process |
 | `process_virtual_memory_bytes` | `By` | everywhere sysinfo reads the process |
 | `process_start_time_seconds` | `s` | everywhere sysinfo reads the process |
-| `process_open_fds` | none | Linux |
-| `process_open_handles` | none | Windows |
+| `process_open_fds` | `{count}` | Linux |
+| `process_open_handles` | `{count}` | Windows |
 | `container_memory_limit_bytes` | `By` | Linux, cgroup v1 or v2 |
 | `container_memory_usage_bytes` | `By` | Linux, cgroup v1 or v2 |
 | `container_cpu_limit_cores` | none | Linux, cgroup v1 or v2 |

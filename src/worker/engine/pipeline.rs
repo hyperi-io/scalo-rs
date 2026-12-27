@@ -545,7 +545,7 @@ enum SinkEnd {
     Expired,
     /// The sink still refused it when the retry window after shutdown closed.
     Abandoned,
-    /// The DLQ closed before it held the dead letters.
+    /// The DLQ doesn't hold the dead letters, and the sink never got the block.
     Unplaced,
 }
 
@@ -732,7 +732,8 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             self.release_errored(block).await;
             return Ok(Delivery::Abandoned);
         };
-        if matches!(self.commit, CommitMode::Auto) && self.mode != AckMode::AtReceipt {
+        let is_ours = self.commit == CommitMode::Auto || matches!(end, SinkEnd::Unplaced);
+        if is_ours && self.mode != AckMode::AtReceipt {
             block.release(status).await;
         } else {
             block.let_go();
@@ -776,11 +777,13 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 }),
         );
         self.screen_out(&mut out.records, &mut dead);
+        // A sink that commits would release dead letters no DLQ holds.
+        let is_sink_release =
+            self.commit == CommitMode::SinkManaged && self.mode != AckMode::AtReceipt;
         match self.dead_letter(dead, pieces, give_up).await? {
             SinkEnd::Sunk => {}
-            // A sink that commits would release dead letters no DLQ holds.
-            SinkEnd::Unplaced
-                if self.commit != CommitMode::SinkManaged || self.mode == AckMode::AtReceipt => {}
+            SinkEnd::Unplaced if !is_sink_release => {}
+            SinkEnd::Expired if is_sink_release => return Ok(SinkEnd::Unplaced),
             end => return Ok(end),
         }
         if !self.commit.wants_sink(&out) {
@@ -790,8 +793,14 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         match self.sink_held(sink, &out, pieces, give_up).await {
             Ok(SinkEnd::Sunk) => {
                 piece.report(DeliveryStatus::Delivered);
-                self.dead_letter(pieces.take_refused(), pieces, give_up)
-                    .await
+                match self
+                    .dead_letter(pieces.take_refused(), pieces, give_up)
+                    .await?
+                {
+                    // The sink has the block, so its release is the sink's.
+                    SinkEnd::Unplaced => Ok(SinkEnd::Sunk),
+                    end => Ok(end),
+                }
             }
             Ok(SinkEnd::Expired) => {
                 piece.report(DeliveryStatus::Errored);
@@ -1038,12 +1047,23 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             // window closes is dropped, so a hung sink cannot hold shutdown.
             let began = tokio::time::Instant::now();
             pieces.start_call(began);
+            let call = sink(batch, pieces);
+            let attempt = async {
+                // A block with no records says nothing about the downstream.
+                if is_empty {
+                    call.await
+                } else {
+                    self.retry.watched(began, call).await
+                }
+            };
             let result = tokio::select! {
                 biased;
-                result = self.retry.watched(began, sink(batch, pieces)) => result,
+                result = attempt => result,
                 () = until(give_up) => {
                     pieces.end_call(false, is_empty);
-                    self.retry.sink_unconfirmed(began);
+                    if !is_empty {
+                        self.retry.sink_unconfirmed(began);
+                    }
                     return Ok(SinkEnd::Expired);
                 }
                 () = self.retry.closed() => return Ok(SinkEnd::Abandoned),
@@ -1057,7 +1077,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 Err(e) if e.is_transient() => {
                     failures = failures.saturating_add(1);
                     note_transient("sink", &e, failures);
-                    self.retry.sink_failed(began);
+                    if !is_empty {
+                        self.retry.sink_failed(began);
+                    }
                     tokio::select! {
                         biased;
                         () = self.retry.closed() => return Ok(SinkEnd::Abandoned),

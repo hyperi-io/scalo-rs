@@ -5609,17 +5609,76 @@ async fn what_process_reports_through_its_scope_is_counted_and_routed() {
     }
 }
 
-/// A sink that commits never sees a block whose dead letters a DLQ that has
-/// shut down didn't take, so their source is read again.
+/// A sink that can't release a block with no records is no downstream outage.
+#[cfg(feature = "scaling")]
+#[tokio::test(start_paused = true)]
+async fn a_block_with_no_records_reports_no_outage() {
+    use crate::scaling::{ScalingComponent, ScalingPressure, ScalingPressureConfig};
+
+    let pressure = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        vec![ScalingComponent::new("kafka_lag", 1.0, 1.0)],
+    ));
+    pressure.set_component("kafka_lag", 1.0);
+    let mut engine = default_engine();
+    engine.set_scaling_pressure(Arc::clone(&pressure));
+    let source = HeldSource::new(AckKind::Pull, vec![vec![0]]);
+    let shutdown = CancellationToken::new();
+    let recovery = tokio::time::Instant::now() + Duration::from_secs(30);
+    engine
+        .pipeline(&source)
+        .commit(CommitMode::SinkManaged)
+        .shutdown(shutdown.clone())
+        .run(
+            |mut batch, _scope| {
+                batch.records.clear();
+                Ok(batch)
+            },
+            |_out: &WorkBatch<_>| {
+                assert!(pressure.calculate() > 0.0);
+                let result = if tokio::time::Instant::now() < recovery {
+                    Err(crate::transport::TransportError::Backpressure.into())
+                } else {
+                    shutdown.cancel();
+                    Ok(())
+                };
+                std::future::ready(result)
+            },
+        )
+        .await
+        .expect("clean shutdown");
+    assert!(pressure.calculate() > 0.0);
+}
+
+/// A sink that commits never sees a block whose dead letters the DLQ didn't
+/// take, shut down or refusing until the hold ends. The engine answers a push sender, and a pull source is
+/// read again.
 #[cfg(feature = "dlq")]
 #[tokio::test]
 async fn a_closed_dlq_keeps_the_block_from_a_sink_that_commits() {
-    for keeps_a_record in [false, true] {
+    for (kind, keeps_a_record, is_closed) in [
+        (AckKind::Pull, false, true),
+        (AckKind::Pull, true, true),
+        (AckKind::Push, false, true),
+        (AckKind::Push, true, true),
+        (AckKind::Push, true, false),
+    ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let dlq_shutdown = CancellationToken::new();
         let dlq = file_dlq(dir.path(), &dlq_shutdown);
-        dlq.shutdown().await.expect("the DLQ stops");
-        let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1]]);
+        if is_closed {
+            dlq.shutdown().await.expect("the DLQ stops");
+        } else {
+            let svc = dir.path().join("svc");
+            tokio::fs::remove_dir_all(&svc)
+                .await
+                .expect("remove dlq dir");
+            tokio::fs::write(&svc, b"not a directory")
+                .await
+                .expect("plant file");
+        }
+        let source = HeldSource::new(kind, vec![vec![0, 1]]).holding_for(Duration::from_secs(2));
+        let shutdown = CancellationToken::new();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let ended = tokio::time::timeout(
             Duration::from_secs(30),
@@ -5627,9 +5686,10 @@ async fn a_closed_dlq_keeps_the_block_from_a_sink_that_commits() {
                 .with_dlq(dlq)
                 .pipeline(&source)
                 .commit(CommitMode::SinkManaged)
-                .shutdown(CancellationToken::new())
+                .shutdown(shutdown.clone())
                 .run(
                     |mut batch, scope: &BatchScope<'_>| {
+                        shutdown.cancel();
                         batch.records.truncate(usize::from(keeps_a_record));
                         scope.dead_letter(crate::transport::filter::FilteredDlqEntry {
                             payload: b"{}".to_vec(),
@@ -5646,8 +5706,16 @@ async fn a_closed_dlq_keeps_the_block_from_a_sink_that_commits() {
         )
         .await
         .expect("the run ends");
-        assert!(ended.is_err(), "keeps a record {keeps_a_record}");
-        assert_eq!(calls.load(Ordering::Relaxed), 0, "{keeps_a_record}");
+        let case = format!("{kind:?}, keeps a record {keeps_a_record}, closed {is_closed}");
+        assert_eq!(ended.is_err(), kind == AckKind::Pull, "{case}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{case}");
+        assert_eq!(
+            source.released(),
+            vec![(vec![0, 1], DeliveryStatus::Errored)],
+            "{case}"
+        );
+        assert!(source.commits.lock().is_empty(), "{case}");
+        dlq_shutdown.cancel();
     }
 }
 

@@ -80,14 +80,18 @@ async fn assert_samples_are_freed(case: &str) {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let histogram = metrics::histogram!("upkeep_probe_seconds");
     let baseline = LIVE.load(Ordering::Relaxed);
+    // The most held, as an upkeep can drain some while others are recorded.
+    let mut recorded = 0;
     for i in 0..SAMPLES {
         #[expect(
             clippy::cast_precision_loss,
             reason = "a sample count is far below 2^52"
         )]
         histogram.record(i as f64);
+        if i % 1_000 == 0 {
+            recorded = recorded.max(LIVE.load(Ordering::Relaxed) - baseline);
+        }
     }
-    let recorded = LIVE.load(Ordering::Relaxed) - baseline;
     assert!(
         recorded > 4 * 1024 * 1024,
         "{case}: the samples were held at all: {recorded} bytes over baseline"
