@@ -3,6 +3,16 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.88](https://github.com/hyperi-io/scalo-rs/compare/v2.14.87...v2.14.88) (2026-12-27)
+
+### Bug Fixes
+
+* **ci:** give a fork's pull request a runner ([db17a4f](https://github.com/hyperi-io/scalo-rs/commit/db17a4fadb5bce011a4cc277b6dbae57d0711953))
+* report a spool that can't be counted at start ([ad97b48](https://github.com/hyperi-io/scalo-rs/commit/ad97b487361ad2c8ae3d496fa75cea5f5f440252))
+* **spool:** hold a record that can't be read until it is set aside ([30aeafe](https://github.com/hyperi-io/scalo-rs/commit/30aeafe42625a54e41851a5287155980e347a532))
+* **tls:** trust roots held in memory ([246aa90](https://github.com/hyperi-io/scalo-rs/commit/246aa901f64e8054eed8bf00d8e675400d6031fa))
+* **transport:** size receive buffers ([3917c4d](https://github.com/hyperi-io/scalo-rs/commit/3917c4d7d8ca781800e2f58d32efce2e0ba0c2d6)), closes [#1030](https://github.com/hyperi-io/scalo-rs/issues/1030)
+
 ## [2.14.87](https://github.com/hyperi-io/scalo-rs/compare/v2.14.86...v2.14.87) (2026-12-26)
 
 ### Bug Fixes
