@@ -26,7 +26,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
@@ -154,6 +154,8 @@ struct Inner {
     resolver: Arc<CertResolver>,
     server_config: ArcSwap<ServerConfig>,
     state: Mutex<ReloadState>,
+    /// Held while a change of client CA replaces `server_config`.
+    client_ca: SyncMutex<ClientCa>,
     refusals: RefusalLog,
     expiry: ExpiryWatch,
 }
@@ -161,8 +163,14 @@ struct Inner {
 /// What the last successful load read, and the reload failure being reported.
 struct ReloadState {
     identity: u64,
-    client_ca: u64,
     failure: Option<String>,
+}
+
+/// Where the client CA in service came from, with its change detector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientCa {
+    Sources(u64),
+    App(u64),
 }
 
 impl fmt::Debug for ServerTls {
@@ -222,7 +230,8 @@ impl ServerTls {
 
         let key = certified_key(&material.cert, &material.key, &provider)?;
         let resolver = Arc::new(CertResolver::new(key));
-        let verifier = client_verifier(config.client_auth, material.ca.as_deref(), &provider)?;
+        let cas = material.client_cas()?;
+        let verifier = client_verifier(config.client_auth, cas.as_deref(), &provider)?;
         let server_config =
             build_server_config(&options, &settings, &provider, verifier, &resolver)?;
         settings.log_exception(options.connection.as_deref());
@@ -236,8 +245,8 @@ impl ServerTls {
 
         let expiry = ExpiryWatch::new(options.connection.as_deref());
         expiry.hold(Role::Server, &resolver.current().cert);
-        if let Some(ca) = &material.ca {
-            expiry.hold(Role::ClientCa, &certificates("client CA", ca)?);
+        if let Some(cas) = &cas {
+            expiry.hold(Role::ClientCa, cas);
         }
         expiry.report(SystemTime::now());
 
@@ -251,9 +260,9 @@ impl ServerTls {
                 server_config: ArcSwap::from_pointee(server_config),
                 state: Mutex::new(ReloadState {
                     identity: material.identity(),
-                    client_ca: material.client_ca(),
                     failure: None,
                 }),
+                client_ca: SyncMutex::new(ClientCa::Sources(material.client_ca())),
                 refusals: RefusalLog::default(),
                 expiry,
             }),
@@ -410,6 +419,53 @@ impl ServerTls {
         result
     }
 
+    /// Check client certificates against `cas` as `mode` says, from the next
+    /// handshake on. For an app that picks its CAs itself, such as one a tenant.
+    ///
+    /// From the first call `client_auth`, `ca_files` and `ca_secret` are no
+    /// longer read, and a reload replaces the server certificate alone. The same
+    /// `mode` and `cas` again change nothing. A listener that starts with
+    /// `client_auth: none` admits every client until the first call, so make it
+    /// before the listener accepts.
+    ///
+    /// # Errors
+    ///
+    /// [`TlsError::ClientCaRequired`] when `mode` asks for a certificate and
+    /// `cas` is empty, and [`TlsError::InvalidPem`] or [`TlsError::Build`] when
+    /// none of them is a CA rustls can use. The CAs in service stay.
+    pub fn set_client_ca(
+        &self,
+        mode: ClientAuth,
+        cas: Vec<CertificateDer<'static>>,
+    ) -> Result<(), TlsError> {
+        let inner = &self.inner;
+        let mut hasher = DefaultHasher::new();
+        std::mem::discriminant(&mode).hash(&mut hasher);
+        cas.hash(&mut hasher);
+        let new = ClientCa::App(hasher.finish());
+
+        let mut client_ca = inner.client_ca();
+        if *client_ca == new {
+            return Ok(());
+        }
+        let cas = Some(cas).filter(|cas| !cas.is_empty());
+        let verifier = client_verifier(mode, cas.as_deref(), &inner.provider)?;
+        let config = inner.build(verifier)?;
+        let cas = cas.unwrap_or_default();
+        inner.expiry.hold(Role::ClientCa, &cas);
+        inner.server_config.store(Arc::new(config));
+        *client_ca = new;
+        drop(client_ca);
+        inner.expiry.report(SystemTime::now());
+        tracing::info!(
+            connection = inner.options.connection.as_deref().unwrap_or(""),
+            client_auth = %mode,
+            certificates = cas.len(),
+            "TLS client CA set by the app"
+        );
+        Ok(())
+    }
+
     /// Poll the sources every `reload_interval_secs` and report the expiries
     /// while a clone is alive.
     fn spawn_upkeep(&self) {
@@ -454,10 +510,33 @@ impl ServerTls {
 }
 
 impl Inner {
+    fn client_ca(&self) -> MutexGuard<'_, ClientCa> {
+        self.client_ca
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The config that checks clients with `verifier`.
+    fn build(&self, verifier: Arc<dyn ClientCertVerifier>) -> Result<ServerConfig, TlsError> {
+        build_server_config(
+            &self.options,
+            &self.settings,
+            &self.provider,
+            verifier,
+            &self.resolver,
+        )
+    }
+
     async fn try_reload(&self, state: &mut ReloadState) -> Result<Reloaded, TlsError> {
-        let material = Sources::of(&self.config)?.read().await?;
+        let mut sources = Sources::of(&self.config)?;
+        let in_service = *self.client_ca();
+        let is_apps = matches!(in_service, ClientCa::App(_));
+        if is_apps {
+            sources.ca = None;
+        }
+        let material = sources.read().await?;
         let identity = material.identity();
-        let client_ca = material.client_ca();
+        let client_ca = ClientCa::Sources(material.client_ca());
 
         let key = if identity == state.identity {
             None
@@ -468,23 +547,13 @@ impl Inner {
                 &self.provider,
             )?)
         };
-        let server_config = if client_ca == state.client_ca {
+        let server_config = if is_apps || client_ca == in_service {
             None
         } else {
-            let verifier = client_verifier(
-                self.config.client_auth,
-                material.ca.as_deref(),
-                &self.provider,
-            )?;
-            let config = build_server_config(
-                &self.options,
-                &self.settings,
-                &self.provider,
-                verifier,
-                &self.resolver,
-            )?;
-            let cas = certificates("client CA", material.ca.as_deref().unwrap_or_default())?;
-            Some((config, cas))
+            let cas = material.client_cas()?;
+            let verifier =
+                client_verifier(self.config.client_auth, cas.as_deref(), &self.provider)?;
+            Some((self.build(verifier)?, cas.unwrap_or_default()))
         };
 
         let mut reloaded = Reloaded::default();
@@ -495,10 +564,14 @@ impl Inner {
             reloaded.certificate = true;
         }
         if let Some((server_config, cas)) = server_config {
-            self.expiry.hold(Role::ClientCa, &cas);
-            self.server_config.store(Arc::new(server_config));
-            state.client_ca = client_ca;
-            reloaded.client_ca = true;
+            let mut current = self.client_ca();
+            // The app can set its own while the sources are read.
+            if *current == in_service {
+                self.expiry.hold(Role::ClientCa, &cas);
+                self.server_config.store(Arc::new(server_config));
+                *current = client_ca;
+                reloaded.client_ca = true;
+            }
         }
         self.expiry.report(SystemTime::now());
         Ok(reloaded)
@@ -677,6 +750,13 @@ impl Material {
         hasher.finish()
     }
 
+    fn client_cas(&self) -> Result<Option<Vec<CertificateDer<'static>>>, TlsError> {
+        self.ca
+            .as_deref()
+            .map(|pem| certificates("client CA", pem))
+            .transpose()
+    }
+
     /// Change detector for the client CA.
     fn client_ca(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -719,23 +799,22 @@ fn certified_key(
         .map_err(|e| TlsError::Build(format!("certificate and private key: {e}")))
 }
 
-/// The client-certificate check for `mode`, against the CA in `ca_pem`.
+/// The client-certificate check for `mode`, against `cas`.
 fn client_verifier(
     mode: ClientAuth,
-    ca_pem: Option<&[u8]>,
+    cas: Option<&[CertificateDer<'static>]>,
     provider: &Arc<CryptoProvider>,
 ) -> Result<Arc<dyn ClientCertVerifier>, TlsError> {
     if mode == ClientAuth::None {
         return Ok(WebPkiClientVerifier::no_client_auth());
     }
-    let ca_pem = ca_pem.ok_or(TlsError::ClientCaRequired { mode })?;
-    let certs = certificates("client CA", ca_pem)?;
+    let cas = cas.ok_or(TlsError::ClientCaRequired { mode })?;
     let mut roots = RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    let (added, _ignored) = roots.add_parsable_certificates(cas.iter().cloned());
     if added == 0 {
         return Err(TlsError::InvalidPem {
             what: "client CA",
-            reason: "no CA certificate in the PEM data".to_string(),
+            reason: "no CA certificate that can be read".to_string(),
         });
     }
     let builder =

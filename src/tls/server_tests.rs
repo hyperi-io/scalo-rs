@@ -15,7 +15,7 @@ use tempfile::{NamedTempFile, TempDir};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 
-use super::{ClientAuth, HandshakeError, Reloaded, ServerTls, ServerTlsConfig};
+use super::{ClientAuth, HandshakeError, Reloaded, ServerTls, ServerTlsConfig, certificates};
 use crate::tls::TlsError;
 use crate::tls::test_pki::{KEY_HEADER, Leaf, TestCa, connect, connector, pasted_key, write};
 
@@ -477,6 +477,83 @@ async fn a_rotated_client_ca_admits_the_new_clients() {
     );
     let outcome = handshake(&tls, &new_client).await;
     assert!(outcome.server.is_ok(), "{:?}", outcome.server);
+}
+
+/// The app's CAs replace the ones in the config for good. A refused set and a
+/// reload both leave them in service.
+#[tokio::test]
+async fn an_app_sets_the_client_ca() {
+    let server_ca = TestCa::new("server ca");
+    let (files_ca, app_ca) = (TestCa::new("files ca"), TestCa::new("app ca"));
+    let files = Files::new(&server_ca.server("server"), &files_ca.pem());
+    let from_files = connector(&server_ca.pem(), Some(&files_ca.client("files")), &[]);
+    let from_app = connector(&server_ca.pem(), Some(&app_ca.client("app")), &[]);
+    let anyone = connector(&server_ca.pem(), None, &[]);
+    let cas = |pem: &str| certificates("client CA", pem.as_bytes()).unwrap();
+
+    for client_auth in [ClientAuth::None, ClientAuth::Required] {
+        write(&files.ca(), &files_ca.pem());
+        files.serve(&server_ca.server("server"));
+        let config = ServerTlsConfig {
+            client_auth,
+            ca_files: match client_auth {
+                ClientAuth::None => Vec::new(),
+                _ => vec![files.ca()],
+            },
+            ..files.config()
+        };
+        let tls = ServerTls::load(&config).await.unwrap();
+        let admits = async |step: &str, expected: [bool; 3]| {
+            let mut admitted = [false; 3];
+            for (admitted, client) in admitted.iter_mut().zip([&from_files, &from_app, &anyone]) {
+                *admitted = handshake(&tls, client).await.server.is_ok();
+            }
+            assert_eq!(admitted, expected, "{client_auth}: {step}");
+        };
+
+        let app = cas(&app_ca.pem());
+        tls.set_client_ca(ClientAuth::Required, app.clone())
+            .unwrap();
+        admits("set", [false, true, false]).await;
+
+        let in_service = tls.server_config();
+        tls.set_client_ca(ClientAuth::Required, app.clone())
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&in_service, &tls.server_config()),
+            "the same again"
+        );
+
+        for (bad, error) in [
+            (Vec::new(), "no CA for required"),
+            (
+                vec![CertificateDer::from(b"junk".to_vec())],
+                "invalid client CA",
+            ),
+        ] {
+            let refused = tls.set_client_ca(ClientAuth::Required, bad).unwrap_err();
+            assert_eq!(kind(&refused), error);
+        }
+        assert!(Arc::ptr_eq(&in_service, &tls.server_config()), "refused");
+
+        // A CA file that goes away holds up no renewal of the certificate.
+        tokio::fs::remove_file(files.ca()).await.unwrap();
+        files.serve(&server_ca.server("renewed"));
+        let reloaded = tls.reload().await.unwrap();
+        assert_eq!(
+            reloaded,
+            Reloaded {
+                certificate: true,
+                client_ca: false
+            }
+        );
+        admits("reloaded", [false, true, false]).await;
+
+        tls.set_client_ca(ClientAuth::Optional, app).unwrap();
+        admits("optional", [false, true, true]).await;
+        tls.set_client_ca(ClientAuth::None, Vec::new()).unwrap();
+        admits("none", [true, true, true]).await;
+    }
 }
 
 #[tokio::test]
