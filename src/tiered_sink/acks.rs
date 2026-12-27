@@ -38,19 +38,6 @@ impl Acks {
         self.waiting.lock()
     }
 
-    /// Reports `status` for every piece whose entry ends at or below `end`,
-    /// outside the lock.
-    pub(crate) fn report_through(&self, end: QueueState, status: DeliveryStatus) {
-        let done: Vec<PieceFinalizer> = {
-            let mut waiting = self.waiting.lock();
-            let through = waiting.partition_point(|(at, _)| *at <= end);
-            waiting.drain(..through).map(|(_, piece)| piece).collect()
-        };
-        for piece in done {
-            piece.report(status);
-        }
-    }
-
     /// Reports each piece waiting on one of the `drained` entries, given in
     /// read order by where each ends, with that entry's status. A piece at or
     /// below the last that names none of them reports `Errored`, so its
@@ -88,13 +75,24 @@ impl Waiters for Acks {
         shared.published()
     }
 
-    fn settle(&self, end: QueueState, synced: bool) {
+    /// Reports outside the lock.
+    fn settle(&self, end: QueueState, synced: bool, is_current: &dyn Fn() -> bool) {
         let status = if synced {
             DeliveryStatus::Delivered
         } else {
             DeliveryStatus::Errored
         };
-        self.report_through(end, status);
+        let done: Vec<PieceFinalizer> = {
+            let mut waiting = self.waiting.lock();
+            if !is_current() {
+                return;
+            }
+            let through = waiting.partition_point(|(at, _)| *at <= end);
+            waiting.drain(..through).map(|(_, piece)| piece).collect()
+        };
+        for piece in done {
+            piece.report(status);
+        }
     }
 }
 
@@ -109,6 +107,7 @@ mod tests {
 
     /// A piece reports once its end is reached, in write order, across a
     /// segment boundary, and a failure reports every one it reaches Errored.
+    /// The sync of a queue set aside reports none.
     #[test]
     fn pieces_report_through_an_end_in_write_order() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -123,9 +122,11 @@ mod tests {
             finalizer.seal();
         }
         let reported = || rx.try_iter().collect::<Vec<_>>();
-        acks.report_through(at(0, 15), DeliveryStatus::Delivered);
+        acks.settle(at(1, 9), true, &|| false);
+        assert_eq!(reported(), []);
+        acks.settle(at(0, 15), true, &|| true);
         assert_eq!(reported(), [(0, DeliveryStatus::Delivered)]);
-        acks.settle(at(1, 5), false);
+        acks.settle(at(1, 5), false, &|| true);
         assert_eq!(
             reported(),
             [(1, DeliveryStatus::Errored), (2, DeliveryStatus::Errored)]

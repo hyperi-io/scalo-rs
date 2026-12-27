@@ -27,7 +27,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
 use rustls::crypto::CryptoProvider;
@@ -42,11 +42,15 @@ use tokio::sync::Mutex;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
+use super::expiry::{ExpiryWatch, Role};
 use super::profile::ProfileSettings;
 use super::refusal::{Offer, Refusal, RefusalLog};
 use super::{TlsError, check_path};
 use crate::crypto::KeyShare;
 use crate::tls_config::{ClientAuth, ServerTlsConfig, TlsFailure};
+
+/// How often the expiries are looked at when `reload_interval_secs` is 0.
+const EXPIRY_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Code-side choices for a [`ServerTls`], as opposed to deployment config.
 #[derive(Debug, Clone, Default)]
@@ -135,7 +139,7 @@ impl ResolvesServerCert for CertResolver {
 
 /// Server TLS whose certificate reloads from its sources.
 ///
-/// Clones share one certificate, one config and one reload task. The task
+/// Clones share one certificate, one config and one background task. The task
 /// stops once the last clone is dropped.
 #[derive(Clone)]
 pub struct ServerTls {
@@ -151,6 +155,7 @@ struct Inner {
     server_config: ArcSwap<ServerConfig>,
     state: Mutex<ReloadState>,
     refusals: RefusalLog,
+    expiry: ExpiryWatch,
 }
 
 /// What the last successful load read, and the reload failure being reported.
@@ -179,8 +184,9 @@ impl ServerTls {
         Self::load_with(config, ServerTlsOptions::default()).await
     }
 
-    /// Read the sources, build the config, and start the reload task when
-    /// `reload_interval_secs` is above zero. Call inside a tokio runtime.
+    /// Read the sources, build the config, and start the task that reloads
+    /// them every `reload_interval_secs` and reports when the certificates
+    /// expire. Call inside a tokio runtime.
     ///
     /// # Errors
     ///
@@ -228,6 +234,13 @@ impl ServerTls {
             "TLS server config built"
         );
 
+        let expiry = ExpiryWatch::new(options.connection.as_deref());
+        expiry.hold(Role::Server, &resolver.current().cert);
+        if let Some(ca) = &material.ca {
+            expiry.hold(Role::ClientCa, &certificates("client CA", ca)?);
+        }
+        expiry.report(SystemTime::now());
+
         let tls = Self {
             inner: Arc::new(Inner {
                 config: config.clone(),
@@ -242,9 +255,10 @@ impl ServerTls {
                     failure: None,
                 }),
                 refusals: RefusalLog::default(),
+                expiry,
             }),
         };
-        tls.spawn_reload();
+        tls.spawn_upkeep();
         Ok(tls)
     }
 
@@ -396,12 +410,15 @@ impl ServerTls {
         result
     }
 
-    /// Poll the sources every `reload_interval_secs` while a clone is alive.
-    fn spawn_reload(&self) {
-        let period = Duration::from_secs(self.inner.config.reload_interval_secs);
-        if period.is_zero() {
-            return;
-        }
+    /// Poll the sources every `reload_interval_secs` and report the expiries
+    /// while a clone is alive.
+    fn spawn_upkeep(&self) {
+        let reloads = self.inner.config.reload_interval_secs > 0;
+        let period = if reloads {
+            Duration::from_secs(self.inner.config.reload_interval_secs)
+        } else {
+            EXPIRY_INTERVAL
+        };
         let weak: Weak<Inner> = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(period);
@@ -412,8 +429,12 @@ impl ServerTls {
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
-                // reload logs and counts its own outcome.
-                let _ = ServerTls { inner }.reload().await;
+                let tls = ServerTls { inner };
+                if reloads {
+                    // reload logs and counts its own outcome.
+                    let _ = tls.reload().await;
+                }
+                tls.inner.expiry.report(SystemTime::now());
             }
         });
     }
@@ -442,26 +463,31 @@ impl Inner {
                 material.ca.as_deref(),
                 &self.provider,
             )?;
-            Some(build_server_config(
+            let config = build_server_config(
                 &self.options,
                 &self.settings,
                 &self.provider,
                 verifier,
                 &self.resolver,
-            )?)
+            )?;
+            let cas = certificates("client CA", material.ca.as_deref().unwrap_or_default())?;
+            Some((config, cas))
         };
 
         let mut reloaded = Reloaded::default();
         if let Some(key) = key {
+            self.expiry.hold(Role::Server, &key.cert);
             self.resolver.current.store(Arc::new(key));
             state.identity = identity;
             reloaded.certificate = true;
         }
-        if let Some(server_config) = server_config {
+        if let Some((server_config, cas)) = server_config {
+            self.expiry.hold(Role::ClientCa, &cas);
             self.server_config.store(Arc::new(server_config));
             state.client_ca = client_ca;
             reloaded.client_ca = true;
         }
+        self.expiry.report(SystemTime::now());
         Ok(reloaded)
     }
 }

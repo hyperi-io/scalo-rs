@@ -251,7 +251,7 @@ secrets-aws = ["secrets", "aws-config", "aws-sdk-secretsmanager"]
 secrets-all = ["secrets-vault", "secrets-aws"]
 
 # docs/api/tls.md
-tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:arc-swap", "dep:sha2", "dep:zeroize", "base64", "serde_json", "tokio", "tracing", "dep:hyper-util", "dep:http", "dep:hyper-rustls", "tower"]
+tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-platform-verifier", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:x509-parser", "dep:arc-swap", "dep:sha2", "dep:zeroize", "base64", "serde_json", "tokio", "tracing", "dep:hyper-util", "dep:http", "dep:hyper-rustls", "tower"]
 
 # The wasmtime host runtime. Off by default and out of `full`: it adds the compiler to the build.
 wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:sha2", "dep:sigstore-verify", "dep:arc-swap", "metrics-core", "tokio", "tracing"]
@@ -349,6 +349,8 @@ rustls-native-certs = { version = ">=0.8.5, <0.9", optional = true }
 # The OS verifier behind `TrustChoice::Platform`, already in the graph through reqwest.
 rustls-platform-verifier = { version = ">=0.7.1, <0.8", optional = true }
 rustls-pki-types = { version = ">=1.16.0, <2", features = ["std"], optional = true }
+# Reads when a served certificate expires, which rustls doesn't publish. No `verify` feature, so no crypto crate is added.
+x509-parser = { version = ">=0.18.1, <0.19", default-features = false, optional = true }
 # The provider comes from the rustls entry above.
 tokio-rustls = { version = ">=0.26.6, <0.27", default-features = false, features = ["logging", "tls12"], optional = true }
 # The HTTPS connector on `tls`: the URI-host name check and the stream wrapper. No provider feature, so no crypto crate is added.

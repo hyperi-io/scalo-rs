@@ -132,6 +132,16 @@ A certificate written before its key fails the key match for one poll and lands 
 
 `ServerTls::reload()` runs the same reload on demand, for a caller with its own trigger such as a secrets rotation event. It returns `Reloaded { certificate, client_ca }`.
 
+### Expiry
+
+`tls_certificate_expiry_timestamp_seconds{listener, certificate}` is the Unix time the first of a listener's certificates expires. `certificate` is `server` for the chain served and `client_ca` for the client CAs. A renewal moves the same series, so an alert needs no certificate name:
+
+```promql
+tls_certificate_expiry_timestamp_seconds - time() < 14 * 86400
+```
+
+From 30 days before the expiry, one warning a day names the certificate's subject and the first 8 hex digits of its SHA-256. A client CA past its expiry still verifies clients, because rustls doesn't check a trust anchor's dates.
+
 ---
 
 ## Accepting connections
@@ -155,6 +165,7 @@ tokio::spawn(async move {
 | `tls_client_handshakes_total` | `protocol`, `exception` |
 | `tls_handshake_failures_total` | `reason` |
 | `tls_certificate_reloads_total` | `result` |
+| `tls_certificate_expiry_timestamp_seconds` | `listener`, `certificate` |
 | `tls_tls12_handshakes_total` | `role`, `profile` |
 | `kafka_tls_floor` | `state` |
 

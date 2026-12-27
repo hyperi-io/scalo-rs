@@ -622,3 +622,45 @@ async fn a_refused_offer_is_logged_once_an_address() {
         }
     }
 }
+
+/// The gauge has one series for each role. A renewal moves it, and the log
+/// names a certificate that has expired.
+#[cfg(all(feature = "logger", feature = "metrics"))]
+#[tokio::test]
+async fn a_renewal_moves_the_expiry_gauge() {
+    let ca = TestCa::new("expiry ca");
+    let files = Files::new(&ca.server_until("old", 2020), &ca.pem());
+    let config = ServerTlsConfig {
+        client_auth: ClientAuth::Required,
+        ca_files: vec![files.ca()],
+        ..files.config()
+    };
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let (log, subscriber) = log_file();
+    let _logging = tracing::subscriber::set_default(subscriber);
+    let expiry = |role: &str| -> Option<f64> {
+        let text = recorder.handle().render();
+        let series = format!(
+            "tls_certificate_expiry_timestamp_seconds{{listener=\"the listener\",certificate=\"{role}\"}} "
+        );
+        let mut values = text.lines().filter_map(|line| line.strip_prefix(&series));
+        let value = values.next().and_then(|value| value.parse().ok());
+        assert_eq!(values.count(), 0, "one series for {role}: {text}");
+        value
+    };
+
+    let options = super::ServerTlsOptions::default().with_connection("the listener");
+    let tls = ServerTls::load_with(&config, options).await.unwrap();
+    assert_eq!(expiry("server"), Some(1_577_836_800.0), "2020");
+    assert!(expiry("client_ca").is_some_and(|at| at > 4_000_000_000.0));
+
+    files.serve(&ca.server_until("new", 2090));
+    tls.reload().await.unwrap();
+    assert_eq!(expiry("server"), Some(3_786_912_000.0), "2090");
+
+    let log = std::fs::read_to_string(log.path()).expect("read");
+    let warned: Vec<&str> = log.lines().filter(|l| l.contains("has expired")).collect();
+    assert_eq!(warned.len(), 1, "{log}");
+    assert!(warned[0].contains("CN=old"), "{log}");
+}

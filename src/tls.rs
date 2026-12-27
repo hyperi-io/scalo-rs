@@ -69,6 +69,7 @@ use rustls::{NamedGroup, ProtocolVersion};
 mod client;
 mod connector;
 mod exception;
+mod expiry;
 mod failure;
 pub(crate) mod hybrid;
 mod lists;
