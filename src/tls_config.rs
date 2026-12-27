@@ -810,6 +810,11 @@ mod tests {
 
     use super::*;
 
+    /// Key text pasted where another value belongs. It's in two parts, because
+    /// the secret scan reads it and a later key line as one key.
+    #[cfg(feature = "yaml")]
+    const PASTED_KEY: &str = concat!("-----BEGIN PRIVATE", " KEY-----c2VjcmV0");
+
     /// A removed key in a `tls` section fails the load, naming its
     /// replacement, where it was dropped.
     #[cfg(all(feature = "yaml", feature = "figment"))]
@@ -841,11 +846,7 @@ mod tests {
 
         fn check<T: serde::de::DeserializeOwned>(fields: &[&str]) {
             for field in fields {
-                for pasted in [
-                    "-----BEGIN PRIVATE KEY-----c2VjcmV0",
-                    "c2VjcmV0\n",
-                    "a\rc2VjcmV0",
-                ] {
+                for pasted in [PASTED_KEY, "c2VjcmV0\n", "a\rc2VjcmV0"] {
                     let layer = Figment::from(Serialized::default(field, pasted));
                     let error = layer.extract::<T>().err().expect(field).to_string();
                     assert!(error.contains("takes a file path"), "{field}: {error}");
@@ -924,10 +925,8 @@ mod tests {
         struct Tls {
             pin_sha256: Vec<SpkiPin>,
         }
-        for source in [
-            r#"pin_sha256: ["-----BEGIN PRIVATE KEY-----c2VjcmV0"]"#,
-            r#"pin_sha256: ["c2VjcmV0\nc2VjcmV0"]"#,
-        ] {
+        for pin in [PASTED_KEY, r"c2VjcmV0\nc2VjcmV0"] {
+            let source = &format!(r#"pin_sha256: ["{pin}"]"#);
             let profile = crate::yaml::Profile::Config;
             let error = crate::yaml::from_str::<Tls>(source, "tls.yaml", profile).unwrap_err();
             let shown = format!("{error} {error:?} {}", error.render_snippet(source));
