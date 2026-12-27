@@ -74,7 +74,7 @@ flowchart LR
     class dropped error
 ```
 
-*Figure 1. L4 Detail -- DLQ cascade. `send` and `flush` count a loss in `dropped()`, and `write_confirmed` returns it to its caller.* Up: [L4 Detail -- Pipeline stages](README.md).
+*Figure 1. L4 Detail -- DLQ cascade, for an entry Kafka is given whole. One it would be given cut goes to the later backend first. `send` and `flush` count a loss in `dropped()`, and `write_confirmed` returns it to its caller.* Up: [L4 Detail -- Pipeline stages](README.md).
 
 Each entry that falls through and lands counts once in `dlq_cascade_fallthrough_total{from, to, reason}`: `from` is the backend that gave it up, `to` the one that took it, and `reason` is `write_refused` (the backend refused the write itself), `delivery_failed` (the broker refused it) or `ack_timeout` (no ack came in time, so it expired or was purged). A rising `reason="ack_timeout"` with `to="file"` is a broker outage the file backend is covering.
 
@@ -105,7 +105,7 @@ dlq:
   enabled: true
   mode: cascade
   queue_capacity: 10000         # entries that wait for the drain
-  max_queued_bytes: 67108864     # bytes that wait with them, 0 for no limit
+  max_queued_bytes: 67108864     # bytes that wait or are being written, 0 for no limit
   batch_size: 256                # drain coalescence
   flush_interval_ms: 100         # partial-batch flush
   # max_payload_bytes: 524288    # unset cuts only what Kafka is given; a number cuts everywhere, null nowhere

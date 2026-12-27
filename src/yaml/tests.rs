@@ -345,6 +345,15 @@ fn render_snippet_masks_a_value_with_a_colon_of_its_own() {
         "port: 1\ndb: {password:\ns3cr3t: 1}\n",
         "db:\n  \"pass\\u0077ord\": s3cr3t\n",
         "db:\n  db:password: s3cr3t\n",
+        "db: password: s3cr3t\n",
+        "db: \"password\":s3cr3t\n",
+        "db: url: password:\ts3cr3t\n",
+        "port: 1\ndb: {url: h:\"x, password: \"abc}\n  s3cr3t: 1\", port: notanumber}\n",
+        "args: [a:\"b, \"]\n  user: s3cr3t\" x]\n",
+        "\u{a0}# db: {password: \"abc\n  s3cr3t: 1\" x}\n",
+        "db: { # }\npassword:\ns3cr3t: 1 }\n",
+        "port: 1\ndb}: {password:\ns3cr3t: 1}\n",
+        "password: 'it''s\ns3cr3t: 1' x\n",
         "db: 1 # token: s3cr3t\n",
         "db:\r  password: s3cr3t\r",
         "{\n  \"db\":\n  {\n    \"password\": \"s3cr3t\"\n  }\n}\n",
@@ -354,6 +363,21 @@ fn render_snippet_masks_a_value_with_a_colon_of_its_own() {
         assert!(!snippet.contains("s3cr3t"), "{source}: {snippet}");
         assert!(snippet.contains("***REDACTED***"), "{source}: {snippet}");
     }
+}
+
+/// A list that closes on its own line hides nothing after it.
+#[test]
+fn render_snippet_shows_a_line_after_a_closed_list() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
+    struct App {
+        hosts: Vec<String>,
+        port: u16,
+    }
+    let source = "hosts: [\"a\"]\nport: notanumber\n";
+    let err = from_str::<App>(source, "c.yaml", Profile::Config).unwrap_err();
+    let snippet = err.render_snippet(source);
+    assert!(snippet.contains("port: notanumber"), "{snippet}");
 }
 
 /// A list item has no key, whatever colon its value holds.

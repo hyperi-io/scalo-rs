@@ -6290,6 +6290,7 @@ dependencies = [
  "wat",
  "windows 0.101.0",
  "windows-registry",
+ "x509-parser",
  "zeroize",
  "zstd",
 ]

@@ -1,0 +1,209 @@
+// Project:   scalo
+// File:      src/tls/expiry.rs
+// Purpose:   When a listener's certificates expire, as a gauge and a daily warning
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! When a listener's certificates expire.
+//!
+//! The gauge has one series for the chain served and one for the client CAs,
+//! each the earliest expiry among them. A series for each certificate would
+//! outlive a renewal and report the old one as expired.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rustls_pki_types::CertificateDer;
+use sha2::Digest as _;
+
+const DAY: i64 = 24 * 60 * 60;
+
+/// How long before an expiry the daily warning starts.
+const WARN_FROM: i64 = 30 * DAY;
+
+/// What a certificate does for the listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    /// The chain the listener serves.
+    Server,
+    /// The CAs a client certificate is checked against.
+    ClientCa,
+}
+
+impl Role {
+    const ALL: [Self; 2] = [Self::Server, Self::ClientCa];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Server => "server",
+            Self::ClientCa => "client_ca",
+        }
+    }
+}
+
+/// One certificate's expiry, in seconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Expiry {
+    at: i64,
+    subject: String,
+    /// The first 4 bytes of its SHA-256, as hex.
+    sha256: String,
+}
+
+impl Expiry {
+    fn of(cert: &CertificateDer<'_>) -> Option<Self> {
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert).ok()?;
+        let digest = sha2::Sha256::digest(cert);
+        Some(Self {
+            at: parsed.validity().not_after.timestamp(),
+            subject: parsed.subject().to_string(),
+            sha256: format!("{:08x}", u32::from_be_bytes(*digest.first_chunk()?)),
+        })
+    }
+}
+
+/// The certificates in one [`Role`], the first to expire first.
+#[derive(Debug, Default)]
+struct Held {
+    expiries: Vec<Expiry>,
+    warned: Option<i64>,
+}
+
+impl Held {
+    /// The first to expire and how many are within [`WARN_FROM`], when a
+    /// warning is due at `now`.
+    fn warning(&mut self, now: i64) -> Option<(&Expiry, usize)> {
+        let near = |e: &&Expiry| e.at.saturating_sub(now) < WARN_FROM;
+        let count = self.expiries.iter().take_while(near).count();
+        if count == 0 || self.warned.is_some_and(|at| now.saturating_sub(at) < DAY) {
+            return None;
+        }
+        self.warned = Some(now);
+        self.expiries.first().map(|first| (first, count))
+    }
+}
+
+/// The expiries of one listener's certificates.
+#[derive(Debug)]
+pub(super) struct ExpiryWatch {
+    listener: String,
+    held: Mutex<[Held; 2]>,
+}
+
+impl ExpiryWatch {
+    pub(super) fn new(listener: Option<&str>) -> Self {
+        Self {
+            listener: listener.unwrap_or_default().to_string(),
+            held: Mutex::default(),
+        }
+    }
+
+    /// Replaces the certificates held for `role`. The next
+    /// [`report`](Self::report) warns about them again.
+    pub(super) fn hold(&self, role: Role, certs: &[CertificateDer<'_>]) {
+        let mut expiries: Vec<Expiry> = certs.iter().filter_map(Expiry::of).collect();
+        let unread = certs.len() - expiries.len();
+        if unread > 0 {
+            tracing::warn!(
+                listener = self.listener,
+                certificate = role.label(),
+                unread,
+                "Can't read when a TLS certificate expires"
+            );
+        }
+        expiries.sort_by_key(|e| e.at);
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if expiries.is_empty() {
+            // Under the lock, so a report can't put the last certificate's date back.
+            self.publish(role, f64::NAN);
+        }
+        held[role as usize] = Held {
+            expiries,
+            warned: None,
+        };
+    }
+
+    #[cfg_attr(
+        not(feature = "metrics-core"),
+        expect(clippy::unused_self, reason = "the listener labels the gauge")
+    )]
+    fn publish(&self, role: Role, at: f64) {
+        #[cfg(feature = "metrics-core")]
+        metrics::gauge!(
+            "tls_certificate_expiry_timestamp_seconds",
+            "listener" => self.listener.clone(),
+            "certificate" => role.label()
+        )
+        .set(at);
+        #[cfg(not(feature = "metrics-core"))]
+        let _ = (role, at);
+    }
+
+    /// Sets the gauge, and warns once a day about a certificate within 30 days
+    /// of its expiry or past it.
+    pub(super) fn report(&self, now: SystemTime) {
+        let now = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        for role in Role::ALL {
+            let held = &mut held[role as usize];
+            if let Some(first) = held.expiries.first() {
+                self.publish(role, first.at as f64);
+            }
+            if let Some((first, count)) = held.warning(now) {
+                let days_left = first.at.saturating_sub(now).div_euclid(DAY);
+                let message = if days_left < 0 {
+                    "TLS certificate has expired"
+                } else {
+                    "TLS certificate expires within 30 days"
+                };
+                tracing::warn!(
+                    listener = self.listener,
+                    certificate = role.label(),
+                    subject = first.subject,
+                    sha256 = first.sha256,
+                    days_left,
+                    count,
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Certificates that expire on day 100 and day 110 warn once a day from
+    /// day 70, name the first of them, and go on after it expires.
+    #[test]
+    fn a_warning_comes_once_a_day_from_thirty_days_out() {
+        let expiry = |day: i64| Expiry {
+            at: day * DAY,
+            subject: format!("CN=day {day}"),
+            sha256: String::new(),
+        };
+        let mut held = Held {
+            expiries: vec![expiry(100), expiry(110)],
+            warned: None,
+        };
+        for (now, want) in [
+            (70 * DAY, None),
+            (70 * DAY + 1, Some(1)),
+            (71 * DAY, None),
+            (71 * DAY + 1, Some(1)),
+            (81 * DAY, Some(2)),
+            (101 * DAY, Some(2)),
+        ] {
+            let warned = held.warning(now).map(|(first, count)| {
+                assert_eq!(first.subject, "CN=day 100", "{now}");
+                count
+            });
+            assert_eq!(warned, want, "at {now}");
+        }
+    }
+}

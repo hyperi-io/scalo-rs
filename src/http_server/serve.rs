@@ -22,8 +22,9 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use hyper::body::{Body as _, Frame, Incoming, SizeHint};
+use hyper::server::conn::http1;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto::Builder;
+use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -58,7 +59,7 @@ pub(crate) async fn serve<L>(
     L::Addr: Clone + Send + Sync + 'static,
 {
     let cap = ConnectionCap::new(limits.max_open_connections);
-    let builder = builder(limits);
+    let (http1, any) = builders(limits);
     let (stop, stopping) = watch::channel(());
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
@@ -94,40 +95,68 @@ pub(crate) async fn serve<L>(
             io,
             activity: Arc::clone(&activity),
         };
-        let connection = builder
-            .serve_connection_with_upgrades(TokioIo::new(io), service)
-            .into_owned();
-        let limit = limits.header_read_timeout.unwrap_or_default();
-        let mut stopping = stopping.clone();
-        tokio::spawn(async move {
-            let _slot = slot;
-            let mut connection = std::pin::pin!(connection);
-            let ended = tokio::select! {
-                ended = connection.as_mut() => Some(ended),
-                _ = stopping.changed() => {
-                    connection.as_mut().graceful_shutdown();
-                    Some(connection.as_mut().await)
-                }
-                () = activity.idle_for(limit, limit), if limits.header_read_timeout.is_some() => {
-                    // Tells an HTTP/2 client to send nothing more here. One
-                    // already on its way is served, and gets the whole limit.
-                    connection.as_mut().graceful_shutdown();
-                    tokio::select! {
-                        ended = connection.as_mut() => Some(ended),
-                        () = activity.idle_for(GOAWAY_GRACE, limit) => None,
-                    }
-                }
-            };
-            if let Some(Err(e)) = ended {
-                tracing::debug!(server, error = %e, "HTTP connection ended with an error");
-            }
-        });
+        let io = TokioIo::new(io);
+        let open = Open {
+            _slot: slot,
+            activity,
+            idle_limit: limits.header_read_timeout,
+            stopping: stopping.clone(),
+            server,
+        };
+        if limits.http2 {
+            let connection = any.serve_connection_with_upgrades(io, service).into_owned();
+            tokio::spawn(open.run(connection, |c| c.graceful_shutdown()));
+        } else {
+            let connection = http1.serve_connection(io, service).with_upgrades();
+            tokio::spawn(open.run(connection, |c| c.graceful_shutdown()));
+        }
     }
     // Closes the socket, so no client waits in the backlog through the drain.
     drop(listener);
     drop(stopping);
     let _ = stop.send(());
     stop.closed().await;
+}
+
+/// One open connection, and what ends it besides its client.
+struct Open<S> {
+    _slot: S,
+    activity: Arc<Activity>,
+    idle_limit: Option<Duration>,
+    stopping: watch::Receiver<()>,
+    server: &'static str,
+}
+
+impl<S> Open<S> {
+    /// Drive `connection` to its end. `finish` tells it to take no more requests.
+    async fn run<C, E>(mut self, connection: C, finish: impl Fn(Pin<&mut C>))
+    where
+        C: Future<Output = Result<(), E>>,
+        E: std::fmt::Display,
+    {
+        let limit = self.idle_limit.unwrap_or_default();
+        let activity = &self.activity;
+        let mut connection = std::pin::pin!(connection);
+        let ended = tokio::select! {
+            ended = connection.as_mut() => Some(ended),
+            _ = self.stopping.changed() => {
+                finish(connection.as_mut());
+                Some(connection.as_mut().await)
+            }
+            () = activity.idle_for(limit, limit), if self.idle_limit.is_some() => {
+                // Tells an HTTP/2 client to send nothing more here. One
+                // already on its way is served, and gets the whole limit.
+                finish(connection.as_mut());
+                tokio::select! {
+                    ended = connection.as_mut() => Some(ended),
+                    () = activity.idle_for(GOAWAY_GRACE, limit) => None,
+                }
+            }
+        };
+        if let Some(Err(e)) = ended {
+            tracing::debug!(server = self.server, error = %e, "HTTP connection ended with an error");
+        }
+    }
 }
 
 /// How long an idle connection told to finish has before it's cut.
@@ -300,22 +329,24 @@ impl hyper::body::Body for Followed {
     }
 }
 
-fn builder(limits: Limits) -> Builder<TokioExecutor> {
-    let mut builder = Builder::new(TokioExecutor::new());
-    builder
-        .http1()
+/// The builder of an HTTP/1 connection, and of one that can be HTTP/2 as well.
+///
+/// They are two because `auto::Builder::http1_only` does nothing for a
+/// connection served with upgrades.
+fn builders(limits: Limits) -> (http1::Builder, auto::Builder<TokioExecutor>) {
+    let mut http1 = http1::Builder::new();
+    http1
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout);
+    let mut any = auto::Builder::new(TokioExecutor::new());
+    any.http1()
         .timer(TokioTimer::new())
         .header_read_timeout(limits.header_read_timeout);
     // CONNECT, so HTTP/2 websockets work as they do under axum::serve.
-    builder
-        .http2()
+    any.http2()
         .timer(TokioTimer::new())
         .enable_connect_protocol();
-    if limits.http2 {
-        builder
-    } else {
-        builder.http1_only()
-    }
+    (http1, any)
 }
 
 #[cfg(test)]
@@ -367,6 +398,41 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out));
         read.await.expect("closed within 5 s").expect("read");
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The HTTP/2 preface is answered with a SETTINGS frame. With HTTP/2 off it
+    /// is a bad HTTP/1 request, and the connection closes.
+    #[tokio::test]
+    async fn http2_is_served_only_when_it_is_on() {
+        for http2 in [true, false] {
+            let limits = Limits {
+                http2,
+                ..limits(0, Duration::from_secs(5))
+            };
+            let (addr, _stop) = server(limits).await;
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+                .await
+                .expect("write");
+            let mut head = [0_u8; 12];
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut head));
+            let read = read.await.expect("an answer or a close within 5 s");
+            // Byte 3 of a frame is its type, 4 for SETTINGS.
+            let is_settings = read.is_ok() && head[3] == 4 && !head.starts_with(b"HTTP");
+            assert_eq!(is_settings, http2, "http2 {http2}: {head:?}");
+
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream
+                .write_all(b"GET /peer HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write");
+            let response = until_closed(&mut stream).await;
+            assert!(
+                response.starts_with("HTTP/1.1 200"),
+                "http2 {http2}: {response}"
+            );
+        }
     }
 
     #[tokio::test]

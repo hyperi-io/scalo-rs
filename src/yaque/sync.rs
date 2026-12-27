@@ -66,6 +66,41 @@ impl FileGuard {
             Err(e) => Err(e),
         }
     }
+
+    /// Whether another file is at the path, as when a second open locked a new
+    /// one after a cleanup job deleted this one.
+    pub(crate) fn is_replaced(&self) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok(!same_file(&there, &self.file.metadata()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// A queue's directory, as it was before the queue was locked.
+pub(crate) struct Home {
+    path: PathBuf,
+    opened: std::fs::Metadata,
+}
+
+impl Home {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            opened: std::fs::metadata(path)?,
+        })
+    }
+
+    /// Whether the directory at the path is still that one. It isn't while its
+    /// volume is unmounted, which leaves the bare mount point there.
+    pub(crate) fn in_place(&self) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok(same_file(&there, &self.opened)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Where the receiver may read up to in one segment.

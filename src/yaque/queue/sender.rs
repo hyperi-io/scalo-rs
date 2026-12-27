@@ -14,7 +14,7 @@ use crate::spool_codec::is_full;
 use crate::yaque::count;
 use crate::yaque::header::{EOF, Header, MAX_LEN};
 use crate::yaque::state::{Persistence, QueueState};
-use crate::yaque::sync::{FileGuard, Shared};
+use crate::yaque::sync::{FileGuard, Home, Shared};
 
 /// The sending half of a queue.
 pub(crate) struct Sender {
@@ -28,7 +28,8 @@ pub(crate) struct Sender {
     /// nothing more goes in this one.
     ended: bool,
     shared: Arc<Shared>,
-    _lock: FileGuard,
+    home: Home,
+    lock: FileGuard,
 }
 
 impl Sender {
@@ -43,6 +44,7 @@ impl Sender {
         base: &Path,
         options: Options,
         shared: Arc<Shared>,
+        home: Home,
         lock: FileGuard,
     ) -> io::Result<Self> {
         let numbers = segments(base)?;
@@ -125,7 +127,8 @@ impl Sender {
             torn: false,
             ended: false,
             shared,
-            _lock: lock,
+            home,
+            lock,
         })
     }
 
@@ -213,8 +216,12 @@ impl Sender {
     /// Ends this segment with its marker and starts the next.
     ///
     /// A start that fails is tried again before the next write, because no
-    /// receiver reads past the marker.
+    /// receiver reads past the marker. It fails while the directory isn't the
+    /// queue's own: an unmounted volume leaves its mount point there, and a
+    /// segment written into that is hidden once the volume is back.
     pub(crate) fn roll(&mut self) -> io::Result<()> {
+        // First, so the marker can't go over another owner's entry.
+        self.check_home()?;
         if self.torn {
             self.cut_back()?;
         }
@@ -227,6 +234,8 @@ impl Sender {
         }
         let next = self.state.next_segment();
         let file = Arc::new(open_segment(&self.base, next.segment)?);
+        // The volume can go between the check and the open.
+        self.check_home()?;
         self.shared.set_open(next.segment, Arc::clone(&file));
         self.file = file;
         self.state = next;
@@ -234,6 +243,22 @@ impl Sender {
         self.shared.rolled();
         self.shared.publish(next.segment, 0);
         Ok(())
+    }
+
+    /// An error unless the queue's own directory is at its path and no other
+    /// open has locked it since.
+    fn check_home(&self) -> io::Result<()> {
+        let fault = if !self.home.in_place()? {
+            "the spool's directory was replaced or its volume is gone"
+        } else if self.lock.is_replaced()? {
+            "another open has taken over the spool"
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!(
+            "{fault}: {}",
+            self.base.display()
+        )))
     }
 
     /// Writes `slices` in full at the end of the segment, or cuts the segment

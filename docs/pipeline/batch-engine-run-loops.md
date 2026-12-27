@@ -17,7 +17,7 @@ Four async methods drive the engine from a `TransportReceiver`, one `WorkBatch` 
 
 `run_governed` sends byte-budget sub-blocks with the governor on, and the whole block with it off. `run_workbatch` is for a transform that calls `codec::parse` when it needs a field. `run_workbatch_parsed` hands `process` a `ParsedBatch` (records, parsed payloads, `FieldInterner`), pre-parsed on the pool.
 
-`process` must keep the block's `commit_tokens` (`WorkBatch::map_records` does). `CommitMode::Auto` has the engine commit them once the sink takes the block, and `CommitMode::SinkManaged` leaves the commit to the sink, which lets it defer until a downstream write lands. The sub-block paths take `Auto` only. The optional ticker fires inside the loop's `biased` `select!`, after the shutdown arm.
+`process` must keep the block's `commit_tokens` (`WorkBatch::map_records` does). `CommitMode::Auto` has the engine commit them once the sink takes the block, and `CommitMode::SinkManaged` leaves the commit to the sink, which lets it defer until a downstream write lands. A `SinkManaged` sink is also handed a block with every record filtered out, for its tokens. The sub-block paths take `Auto` only. The optional ticker fires inside the loop's `biased` `select!`, after the shutdown arm.
 
 `process` runs in `block_in_place` on multi-thread runtimes, inline otherwise.
 

@@ -488,6 +488,13 @@ fn tls(registry: &MetricRegistry) {
                 "Server certificate reloads, by result",
             )
             .labels(&["result"]),
+            Series::gauge(
+                "tls_certificate_expiry_timestamp_seconds",
+                "Unix time the first of a listener's certificates expires, for the chain it \
+                 serves (server) and its client CAs (client_ca)",
+            )
+            .unit(metrics::Unit::Seconds)
+            .labels(&["listener", "certificate"]),
             Series::counter(
                 "tls_tls12_handshakes_total",
                 "TLS 1.2 handshakes, which only a TLS exception allows, by role and profile",

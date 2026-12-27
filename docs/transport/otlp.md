@@ -94,6 +94,7 @@ let provider = SdkMeterProvider::builder()
 - Units: the meter provider's. `MetricsManager` exports the facade's as UCUM codes, `By` for bytes ([../core-pillars/metrics.md](../core-pillars/metrics.md#otel-units-and-resource)).
 - Temporality: cumulative. A failed export is not retried: the next one that lands carries the totals.
 - Results: a collector answer maps as for logs, and anything but `Ok` is an export error the SDK reports, `rejected_data_points` included. A metric export moves no `transport_*` counter, runs no filter and is logged at debug.
+- An app's own requests: `transport.export_metrics(request)` sends an `ExportMetricsServiceRequest` (exported from `scalo::transport::otlp`) and returns a `SendResult`. It is for metrics the app gathers itself, such as a host's.
 - Shutdown: the exporter's stops it exporting and leaves the transport open for its logs. A closed transport fails every metric export.
 
 `MetricsManager` pushes through the transport with `metrics.otel.via_transport: true`, which builds one from `transport.otlp`, or with `MetricsManager::with_otlp_transport(config, transport)`, which shares the app's own. Push then needs no `/metrics` server, and the process and container gauges refresh with it ([../core-pillars/metrics.md](../core-pillars/metrics.md#otel-mode)).

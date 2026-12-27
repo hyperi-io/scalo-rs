@@ -21,6 +21,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use tracing::{debug, warn};
@@ -33,6 +34,10 @@ const KEEP_UNCOMPRESSED: usize = 6;
 
 /// Suffix format of a rotated file, in local time.
 const STAMP_FORMAT: &str = "%Y%m%dT%H%M%S";
+
+/// How far a clock can go back and rotated names still sort in the order the
+/// files were written. Covers the end of daylight saving, two hours in one zone.
+const CLOCK_BACK: SignedDuration = SignedDuration::from_hours(2);
 
 /// Length of a formatted [`STAMP_FORMAT`] for years 1000 to 9999.
 const STAMP_LEN: usize = 15;
@@ -467,15 +472,27 @@ pub(super) fn rename_live(live: &Path, naming: RotatedNaming) -> io::Result<Path
     }
 }
 
+/// The stamp and number of the next rotated file. A reader takes the files in
+/// name order, so a clock that went back keeps the newest file's stamp.
+fn next_stamp(now: &ZonedDateTime, newest: Option<&Rotated>) -> (String, u32) {
+    let at = stamp(now);
+    let Some(newest) = newest.filter(|newest| newest.stamp >= at) else {
+        return (at, 0);
+    };
+    let is_near = DateTime::strptime(STAMP_FORMAT, &newest.stamp)
+        .is_ok_and(|newest| newest.duration_since(now.datetime()) <= CLOCK_BACK);
+    if is_near {
+        (newest.stamp.clone(), newest.number.saturating_add(1))
+    } else {
+        (at, 0)
+    }
+}
+
 fn rename_stamped(live: &Path) -> io::Result<PathBuf> {
-    let now = stamp(&ZonedDateTime::now());
     let existing = rotated_files(live)?;
-    let mut number = existing
-        .first()
-        .filter(|newest| newest.stamp == now)
-        .map_or_default(|newest| newest.number + 1);
+    let (at, mut number) = next_stamp(&ZonedDateTime::now(), existing.first());
     loop {
-        let target = rotated_name(live, &now, number);
+        let target = rotated_name(live, &at, number);
         let taken = Codec::ALL
             .into_iter()
             .filter_map(Codec::extension)
@@ -792,6 +809,31 @@ mod tests {
         ] {
             let at: ZonedDateTime = instant.parse().unwrap();
             assert_eq!(stamp(&at), want, "{instant}");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_keeps_the_names_in_order() {
+        // (newest rotated stamp and number, stamp and number of the next)
+        let cases = [
+            (None, ("20260405T021000", 0)),
+            (Some(("20260405T020959", 3)), ("20260405T021000", 0)),
+            (Some(("20260405T021000", 0)), ("20260405T021000", 1)),
+            (Some(("20260405T025000", 4)), ("20260405T025000", 5)),
+            (Some(("20260405T041000", 0)), ("20260405T041000", 1)),
+            (Some(("20260405T041001", 0)), ("20260405T021000", 0)),
+            (Some(("20269999T999999", 0)), ("20260405T021000", 0)),
+        ];
+        let now: ZonedDateTime = "2026-04-05T02:10:00+10:00[+10:00]".parse().unwrap();
+        for (newest, (at, number)) in cases {
+            let newest = newest.map(|(at, number)| Rotated {
+                path: PathBuf::new(),
+                stamp: at.to_owned(),
+                number,
+                compressed: false,
+            });
+            let next = next_stamp(&now, newest.as_ref());
+            assert_eq!(next, (at.to_owned(), number), "{newest:?}");
         }
     }
 }

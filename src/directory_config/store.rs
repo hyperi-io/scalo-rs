@@ -38,6 +38,12 @@ pub struct DirectoryConfigStore {
     write_mode: WriteMode,
     change_tx: broadcast::Sender<ChangeEvent>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Held from a read of the files to the cache's update, by an edit and by a
+    /// refresh, so neither puts an older table over the other's.
+    edits: Arc<tokio::sync::Mutex<()>>,
+    /// Held through an edit and its commit, so this store's edits are committed
+    /// one at a time and in order.
+    commits: tokio::sync::Mutex<()>,
 }
 
 impl DirectoryConfigStore {
@@ -66,6 +72,8 @@ impl DirectoryConfigStore {
             write_mode,
             change_tx,
             shutdown_tx: None,
+            edits: Arc::default(),
+            commits: tokio::sync::Mutex::default(),
         };
 
         // Initial load
@@ -92,6 +100,7 @@ impl DirectoryConfigStore {
 
         let cache = self.cache.clone();
         let timestamps = self.timestamps.clone();
+        let edits = Arc::clone(&self.edits);
         let directory = self.config.directory.clone();
         let interval = self.config.refresh_interval;
         let change_tx = self.change_tx.clone();
@@ -100,6 +109,7 @@ impl DirectoryConfigStore {
             refresh_loop(
                 cache,
                 timestamps,
+                edits,
                 directory,
                 interval,
                 change_tx,
@@ -210,18 +220,11 @@ impl DirectoryConfigStore {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        // Load current content or start with empty mapping
-        let mut doc = if file_path.exists() {
-            load_yaml_file(&file_path)?
-        } else {
-            serde_json::Value::Object(serde_json::Map::new())
-        };
-
-        // Set the key (supports dot-notation). A conflict placed nothing, so
-        // refuse here rather than commit and broadcast a change that is not
-        // in the file.
-        set_yaml_key(&mut doc, key, value).map_err(|prefix| {
-            DirectoryConfigError::KeyPathConflict {
+        let _committing = self.commits.lock().await;
+        let editing = self.edits.lock().await;
+        let doc = edit_table(&file_path, true, |doc| {
+            // A conflict placed nothing, so nothing is written or broadcast.
+            set_yaml_key(doc, key, value).map_err(|prefix| DirectoryConfigError::KeyPathConflict {
                 table: table.to_string(),
                 key: key.to_string(),
                 holder: if prefix.is_empty() {
@@ -229,16 +232,14 @@ impl DirectoryConfigStore {
                 } else {
                     format!("{table}.{prefix}")
                 },
-            }
+            })
         })?;
-
-        // Write with advisory lock
-        write_yaml_locked(&file_path, &doc)?;
 
         {
             let mut cache = self.cache.write().await;
             cache.insert(table.to_string(), doc);
         }
+        drop(editing);
 
         // Git commit if applicable
         let (branch, commit) = self.maybe_git_commit(table, message).await?;
@@ -279,21 +280,23 @@ impl DirectoryConfigStore {
             return Err(DirectoryConfigError::TableNotFound(table.to_string()));
         }
 
-        let mut doc = load_yaml_file(&file_path)?;
-
-        if !remove_yaml_key(&mut doc, key) {
-            return Err(DirectoryConfigError::KeyNotFound {
+        let _committing = self.commits.lock().await;
+        let editing = self.edits.lock().await;
+        let doc = edit_table(&file_path, false, |doc| {
+            if remove_yaml_key(doc, key) {
+                return Ok(());
+            }
+            Err(DirectoryConfigError::KeyNotFound {
                 table: table.to_string(),
                 key: key.to_string(),
-            });
-        }
-
-        write_yaml_locked(&file_path, &doc)?;
+            })
+        })?;
 
         {
             let mut cache = self.cache.write().await;
             cache.insert(table.to_string(), doc);
         }
+        drop(editing);
 
         let (branch, commit) = self.maybe_git_commit(table, message).await?;
 
@@ -594,33 +597,30 @@ async fn load_tables_recursive(
             .and_then(|m| m.modified().ok())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
 
-        match read_table(&path).await {
-            Ok(contents) => match parse_table(&contents, &path) {
-                Ok(value) => {
-                    new_cache.insert(table_name.clone(), value);
-                    new_timestamps.insert(table_name, modified);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        file = %path.display(),
-                        error = %e,
-                        "Corrupt YAML, keeping last known good"
-                    );
-                    let existing = cache.read().await;
-                    if let Some(existing_value) = existing.get(&table_name) {
-                        new_cache.insert(table_name.clone(), existing_value.clone());
-                    }
-                    if let Some(ts) = timestamps.read().await.get(&table_name) {
-                        new_timestamps.insert(table_name, *ts);
-                    }
-                }
-            },
+        let read = match read_table(&path).await {
+            Ok(contents) => parse_table(&contents, &path),
+            // Deleted since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e.into()),
+        };
+        match read {
+            Ok(value) => {
+                new_cache.insert(table_name.clone(), value);
+                new_timestamps.insert(table_name, modified);
+            }
             Err(e) => {
                 tracing::warn!(
                     file = %path.display(),
                     error = %e,
-                    "Failed to read file"
+                    "Can't read this table, keeping the last good one"
                 );
+                let existing = cache.read().await;
+                if let Some(existing_value) = existing.get(&table_name) {
+                    new_cache.insert(table_name.clone(), existing_value.clone());
+                }
+                if let Some(ts) = timestamps.read().await.get(&table_name) {
+                    new_timestamps.insert(table_name, *ts);
+                }
             }
         }
     }
@@ -641,13 +641,7 @@ fn parse_table(contents: &str, path: &Path) -> DirectoryConfigResult<serde_json:
     })
 }
 
-/// Load a single YAML file (blocking, for write operations).
-fn load_yaml_file(path: &Path) -> DirectoryConfigResult<serde_json::Value> {
-    let contents = table_text(path, crate::capped_read::read(path, table_limit())?)?;
-    parse_table(&contents, path)
-}
-
-/// [`load_yaml_file`]'s read on the async runtime.
+/// A table file's text, read on the async runtime.
 async fn read_table(path: &Path) -> std::io::Result<String> {
     table_text(
         path,
@@ -668,41 +662,53 @@ fn table_text(path: &Path, read: Option<Vec<u8>>) -> std::io::Result<String> {
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// Write YAML to file with advisory file lock.
+/// Read the table at `path`, apply `edit` and write it back, all under one
+/// advisory lock, so an edit by another process isn't written over. With
+/// `create`, a file that isn't there starts as an empty table. An `edit` that
+/// fails leaves the file as it was.
 ///
-/// Acquires the advisory lock BEFORE truncating, then writes through the
-/// SAME handle the lock was acquired on. Truncating at open, or writing
-/// through a separate handle, would happen outside the lock and defeat the
-/// advisory protection the function name promises.
-fn write_yaml_locked(path: &Path, value: &serde_json::Value) -> DirectoryConfigResult<()> {
+/// Every step uses the handle the lock is on. Windows refuses a read through
+/// another one.
+fn edit_table(
+    path: &Path,
+    create: bool,
+    edit: impl FnOnce(&mut serde_json::Value) -> DirectoryConfigResult<()>,
+) -> DirectoryConfigResult<serde_json::Value> {
     use std::io::{Seek, SeekFrom, Write};
 
-    let yaml_str = crate::yaml::to_string(value)
-        .map_err(|e| DirectoryConfigError::SerializationError(e.message().to_string()))?;
-
-    // Open/create the file WITHOUT truncating yet -- we want to hold the
-    // lock before we destructively modify it. If two writers race, the
-    // second one blocks here.
     let mut file = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .open(path)?;
-
-    // Acquire the advisory exclusive lock. Held until `file` drops.
+    // Held until `file` drops.
     file.lock().map_err(DirectoryConfigError::IoError)?;
 
-    // Now that we hold the lock, truncate the file in place and write
-    // through the SAME handle. Sequence: rewind to 0, write bytes,
-    // truncate to the new length (handles shrinks correctly).
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(yaml_str.as_bytes())?;
-    file.set_len(yaml_str.len() as u64)?;
-    file.sync_data()?;
+    let text = table_text(path, crate::capped_read::read_from(&file, table_limit())?)?;
+    let mut doc = if text.is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        parse_table(&text, path)?
+    };
+    edit(&mut doc)?;
+    let yaml = crate::yaml::to_string(&doc)
+        .map_err(|e| DirectoryConfigError::SerializationError(e.message().to_string()))?;
 
-    file.unlock().map_err(DirectoryConfigError::IoError)?;
-
-    Ok(())
+    let mut put = |text: &str| {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)?;
+        file.sync_data()
+    };
+    if let Err(e) = put(&yaml) {
+        // A full disk can cut the new text short. The old one still has its room.
+        if let Err(undo) = put(&text) {
+            tracing::error!(file = %path.display(), error = %undo, "Can't put the table back");
+        }
+        return Err(e.into());
+    }
+    Ok(doc)
 }
 
 /// Navigate a table value using dot-notation key path.
@@ -873,6 +879,38 @@ mod tests {
 
         assert_eq!(holder, "database");
         assert_eq!(doc, before, "a refused write leaves the document alone");
+    }
+
+    /// Writers of one table through two stores, as two processes have, each keep
+    /// the others' keys, in the file and in their own cache.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_sets_keep_every_key() {
+        const KEYS: usize = 40;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = DirectoryConfigStoreConfig {
+            directory: tmp.path().to_path_buf(),
+            git_enabled: false,
+            ..Default::default()
+        };
+        let stores = [
+            Arc::new(DirectoryConfigStore::new(config.clone()).await.unwrap()),
+            Arc::new(DirectoryConfigStore::new(config).await.unwrap()),
+        ];
+        let mut sets = tokio::task::JoinSet::new();
+        for n in 0..KEYS {
+            let store = Arc::clone(&stores[n % 2]);
+            sets.spawn(async move { store.set("t", &format!("k{n}"), n.into(), None).await });
+        }
+        while let Some(set) = sets.join_next().await {
+            set.unwrap().unwrap();
+        }
+        let text = std::fs::read_to_string(tmp.path().join("t.yaml")).unwrap();
+        assert_eq!(text.lines().count(), KEYS, "{text}");
+        let kept = stores[0].get("t").await.unwrap();
+        let own = (0..KEYS).step_by(2).map(|n| format!("k{n}"));
+        for key in own {
+            assert!(kept.get(&key).is_some(), "{key} is in the cache");
+        }
     }
 
     /// Writing one key keeps the order of every other key in the file.

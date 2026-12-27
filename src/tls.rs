@@ -69,6 +69,7 @@ use rustls::{NamedGroup, ProtocolVersion};
 mod client;
 mod connector;
 mod exception;
+mod expiry;
 mod failure;
 pub(crate) mod hybrid;
 mod lists;
@@ -85,6 +86,7 @@ mod openssl_interop_tests;
 pub mod origins;
 mod pin;
 mod profile;
+mod refusal;
 mod server;
 #[cfg(test)]
 pub(crate) mod test_pki;

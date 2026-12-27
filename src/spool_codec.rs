@@ -984,8 +984,10 @@ pub(crate) trait Waiters: Send + Sync {
     fn end(&self, shared: &yaque::Shared) -> Option<QueueState>;
 
     /// Reports every waiter at or below `end`: durable when `synced`, failed
-    /// when the sync that covered it failed.
-    fn settle(&self, end: QueueState, synced: bool);
+    /// when the sync that covered it failed. None once `is_current`, read
+    /// under the lock of [`end`](Self::end), says the queue synced was set
+    /// aside: the fresh one counts its ends from the start again.
+    fn settle(&self, end: QueueState, synced: bool, is_current: &dyn Fn() -> bool);
 }
 
 /// What one sync did.
@@ -1036,7 +1038,11 @@ pub(crate) async fn sync_queue(
             shared.request_roll();
         }
         if let (Some(waiters), Some(end)) = (waiters, end) {
-            waiters.settle(end, synced.is_ok());
+            waiters.settle(end, synced.is_ok(), &|| {
+                cell.lock()
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, &shared))
+            });
         }
         synced
     })
@@ -1665,6 +1671,48 @@ mod tests {
             Synced::Flushed,
             "the new segment flushes"
         );
+    }
+
+    /// A sync tells its waiters whether the queue it flushed is still the open
+    /// one, for a quarantine that swapped it meanwhile.
+    #[tokio::test]
+    async fn a_sync_knows_when_its_queue_was_set_aside() {
+        struct Swaps {
+            cell: QueueCell,
+            to: Option<Arc<yaque::Shared>>,
+            current: parking_lot::Mutex<Option<bool>>,
+        }
+        impl Waiters for Swaps {
+            fn end(&self, shared: &yaque::Shared) -> Option<QueueState> {
+                if let Some(fresh) = &self.to {
+                    *self.cell.lock() = Some(Arc::clone(fresh));
+                }
+                shared.published()
+            }
+            fn settle(&self, _end: QueueState, synced: bool, is_current: &dyn Fn() -> bool) {
+                assert!(synced);
+                *self.current.lock() = Some(is_current());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let (mut sender, _receiver) = open_queue(&path, CorruptionPolicy::Fail, options()).unwrap();
+        sender.send(&[], b"one").unwrap();
+        let (fresh, _fresh_receiver) =
+            open_queue(&dir.path().join("fresh"), CorruptionPolicy::Fail, options()).unwrap();
+        for (to, want) in [(None, true), (Some(fresh.shared()), false)] {
+            let cell: QueueCell = Arc::new(parking_lot::Mutex::new(Some(sender.shared())));
+            let waiters = Arc::new(Swaps {
+                cell: Arc::clone(&cell),
+                to,
+                current: parking_lot::Mutex::default(),
+            });
+            let waiting: Arc<dyn Waiters> = Arc::clone(&waiters) as Arc<dyn Waiters>;
+            sync_queue(path.clone(), "test", cell, Some(waiting))
+                .await
+                .unwrap();
+            assert_eq!(*waiters.current.lock(), Some(want));
+        }
     }
 
     /// The first sync flushes each directory up to the root, and later syncs

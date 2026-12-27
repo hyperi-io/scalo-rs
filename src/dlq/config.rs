@@ -86,7 +86,7 @@ pub struct DlqConfig {
 
     /// Bounded mpsc capacity. When the queue is full, `try_send` returns
     /// `QueueFull` (overflow=Drop). Sized for failure-burst tolerance.
-    /// Default 10_000.
+    /// Default 10_000. 0 counts as 1.
     pub queue_capacity: usize,
 
     /// Bytes of entries that wait in the queue or in a write, each rounded up
@@ -100,7 +100,7 @@ pub struct DlqConfig {
     pub batch_size: usize,
 
     /// Flush a partial batch after this duration, even if not full.
-    /// Default 100 ms.
+    /// Default 100 ms. 0 counts as 1.
     pub flush_interval_ms: u64,
 
     /// Bytes an entry's payload and copied header values keep together, on

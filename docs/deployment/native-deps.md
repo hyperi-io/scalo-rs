@@ -152,6 +152,7 @@ FROM debian:trixie-slim AS apt-keys
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg \
+    && mkdir -p /usr/share/keyrings \
     && curl -fsSL https://apt.example.com/archive.key -o /tmp/repo-key.asc \
     && GNUPGHOME="$(mktemp -d)" && export GNUPGHOME \
     && gpg --batch --import /tmp/repo-key.asc \
@@ -180,7 +181,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 Fetching a key puts neither `curl` nor `gnupg` in the runtime image. List one the app calls in `apt_packages`. A development image has `curl`.
 
-Each repo needs a `keyring` file name of its own, extension aside, because its sources list is named after it.
+Each repo's `keyring` is an absolute path ending in `.gpg`, in a folder the build makes when it isn't there. Each part of the path takes letters, digits, `.`, `_` and `-`, and can't start with a dot. The file name is the repo's own, because its sources list is named after it.
 
 Package versions are deliberately not pinned, and the `# hadolint ignore=DL3008`
 pragma says so to the linter. Debian's archive drops a superseded version, so a

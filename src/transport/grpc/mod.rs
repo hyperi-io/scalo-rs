@@ -872,7 +872,10 @@ impl GrpcTransport {
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
             let listen_tls = load_listen_tls(config).await?;
 
-            let (tx, rx) = mpsc::channel(config.recv_buffer_size);
+            let (tx, rx) = mpsc::channel(super::error::queue_capacity(
+                "recv_buffer_size",
+                config.recv_buffer_size,
+            )?);
             let (sd_tx, sd_rx) = oneshot::channel();
 
             // Held bytes near the ceiling hold the same latch the governor's
@@ -1826,7 +1829,11 @@ impl Wire {
                 if answer.result.is_ok() {
                     break;
                 }
-                let is_full = answer.code == Some(tonic::Code::ResourceExhausted);
+                // A receiver under memory pressure answers `Unavailable`.
+                let is_full = matches!(
+                    answer.code,
+                    Some(tonic::Code::ResourceExhausted | tonic::Code::Unavailable)
+                );
                 failures += 1;
                 let wait = RESEND.next_delay(failures, answer.retry_in);
                 let now = tokio::time::Instant::now();
@@ -1916,6 +1923,10 @@ impl Wire {
                 if std::error::Error::source(&status).is_none() {
                     code = Some(if refused_for_size(&status) {
                         tonic::Code::OutOfRange
+                    } else if status.metadata().get(HOLD_EXPIRED).is_some() {
+                        // It may still be delivered, so it doesn't go again as
+                        // one a full receiver turned away does.
+                        tonic::Code::DeadlineExceeded
                     } else {
                         status.code()
                     });

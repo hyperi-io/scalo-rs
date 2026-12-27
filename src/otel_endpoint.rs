@@ -105,15 +105,20 @@ pub(crate) fn own_listener(endpoint: &str) -> Option<String> {
 }
 
 /// `text` with `endpoint`, where an exporter's error quotes it, cut to what
-/// [`shown`] gives. The exporter quotes it with no slash at its end, as
-/// [`append_signal_path`] builds it.
+/// [`shown`] gives. The exporter quotes it as [`append_signal_path`] builds it,
+/// with the signal path before a query, or with no slash at its end.
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 pub(crate) fn without_path(text: &str, endpoint: &str) -> String {
     let quoted = endpoint.trim_end_matches('/');
     if quoted.is_empty() {
         return text.to_owned();
     }
-    text.replace(quoted, &shown(endpoint))
+    let shown = shown(endpoint);
+    ["v1/traces", "v1/metrics"]
+        .iter()
+        .map(|signal| append_signal_path(endpoint, signal))
+        .chain([quoted.to_owned()])
+        .fold(text.to_owned(), |text, url| text.replace(&url, &shown))
 }
 
 /// `endpoint` as a log line shows it: its host and port, because a path can
@@ -221,12 +226,18 @@ fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
 ///
 /// gRPC has no per-signal path, so this applies to the HTTP protocol only.
 pub(crate) fn append_signal_path(endpoint: &str, signal_path: &str) -> String {
-    let trimmed = endpoint.trim_end_matches('/');
+    let (base, query) = split_query(endpoint);
+    let trimmed = base.trim_end_matches('/');
     if strip_signal_path(trimmed, signal_path).is_some() {
-        trimmed.to_string()
+        format!("{trimmed}{query}")
     } else {
-        format!("{trimmed}/{signal_path}")
+        format!("{trimmed}/{signal_path}{query}")
     }
+}
+
+/// `endpoint` up to its query, and the query with its `?`.
+pub(crate) fn split_query(endpoint: &str) -> (&str, &str) {
+    endpoint.split_at(endpoint.find('?').unwrap_or(endpoint.len()))
 }
 
 /// `endpoint` up to its trailing `signal_path`, or `None` when it does not end
@@ -343,6 +354,36 @@ mod tests {
             append_signal_path("http://collector:4318/v1/metrics/", "v1/metrics"),
             "http://collector:4318/v1/metrics"
         );
+    }
+
+    /// The exporter quotes the URL it was given, a key in its query included.
+    #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+    #[test]
+    fn a_quoted_signal_url_is_cut_to_its_host() {
+        let endpoint = "https://gateway.example/otlp?token=s3cr3t";
+        for signal in ["v1/traces", "v1/metrics"] {
+            let quoted = format!("invalid '{}': no", append_signal_path(endpoint, signal));
+            assert_eq!(
+                without_path(&quoted, endpoint),
+                "invalid 'gateway.example:443': no"
+            );
+        }
+    }
+
+    #[test]
+    fn the_signal_path_goes_before_a_query() {
+        for (endpoint, want) in [
+            (
+                "https://gateway.example/otlp/?tenant=a/b",
+                "https://gateway.example/otlp/v1/traces?tenant=a/b",
+            ),
+            (
+                "https://gateway.example/v1/traces?tenant=a",
+                "https://gateway.example/v1/traces?tenant=a",
+            ),
+        ] {
+            assert_eq!(append_signal_path(endpoint, "v1/traces"), want);
+        }
     }
 
     #[test]

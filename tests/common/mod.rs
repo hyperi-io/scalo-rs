@@ -31,8 +31,6 @@ pub const SUITE: scalo::deployment::test_support::shared_service::Suite =
         tmp_dir: option_env!("CARGO_TARGET_TMPDIR"),
     };
 
-/// `name` made unique to this test process, for a topic, consumer group or
-/// secret path on a service other tests share.
 /// A password for test configs and refused-credential cases: random per test
 /// process, so no credential sits in the source.
 pub fn test_password() -> &'static str {
@@ -45,6 +43,8 @@ pub fn test_password() -> &'static str {
     })
 }
 
+/// `name` made unique to this test process, for a topic, consumer group or
+/// secret path on a service other tests share.
 pub fn unique(name: &str) -> String {
     format!("{name}-p{}", std::process::id())
 }

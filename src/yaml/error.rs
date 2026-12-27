@@ -179,8 +179,8 @@ impl YamlError {
     /// list item with no key, a comment, and PEM text or a line break where a
     /// path belongs. Only the one line is shown. Empty when the error has no line.
     ///
-    /// Meant for a person at a terminal, such as `config-check`. Logs take
-    /// the `Display` form, which quotes nothing.
+    /// Meant for a person at a terminal. Logs take the `Display` form, which
+    /// quotes nothing.
     #[must_use]
     pub fn render_snippet(&self, source: &str) -> String {
         let Some(line_no) = self.line else {
@@ -225,7 +225,11 @@ fn shown(lines: &[&str], index: usize, is_pasted: bool) -> String {
     let Some((key, value)) = plain_key(&line[lead.len()..]).filter(|_| !is_loose) else {
         return format!("{lead}{MASK}");
     };
-    if is_pasted || crate::sensitive::is_sensitive_name(key) || value.contains(['{', '[', '#']) {
+    let quoted = value.trim_start_matches(BLANK);
+    let is_unclear = value.contains(['{', '[', '#'])
+        || has_key(value)
+        || (quoted.starts_with(['"', '\'']) && !past_quoted(quoted).is_some_and(ends));
+    if is_pasted || is_unclear || crate::sensitive::is_sensitive_name(key) {
         return format!("{} {MASK}", &line[..line.len() - value.len()]);
     }
     printable(line)
@@ -244,27 +248,110 @@ fn plain_key(trimmed: &str) -> Option<(&str, &str)> {
     (is_key && (value.is_empty() || value.starts_with(' '))).then_some((key, value))
 }
 
-/// Whether `lines` leave a `{`, a `[` or a quoted value open, inside which
-/// indentation says nothing.
+/// Whether `lines` may leave a `{`, a `[` or a quoted value open, inside which
+/// indentation says nothing. One left open is taken to stay so, and a line this
+/// can't read counts as leaving one.
 fn is_inside_a_value(lines: &[&str]) -> bool {
-    let mut depth = 0_usize;
-    for line in lines {
-        for c in line.chars() {
-            match c {
-                '{' | '[' => depth += 1,
-                '}' | ']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
+    !lines.iter().all(|line| is_whole(line))
+}
+
+/// What YAML takes for a blank. Any other space, such as a no-break one, is text.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// Whether `text` has a colon that ends a key.
+fn has_key(text: &str) -> bool {
+    text.split(':')
+        .skip(1)
+        .any(|after| after.is_empty() || after.starts_with(BLANK))
+}
+
+/// Whether what `line` opens, it closes.
+fn is_whole(line: &str) -> bool {
+    let trimmed = line.trim_matches(BLANK);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    let key = plain_key(trimmed);
+    let mut value = key.map_or(trimmed, |(_, value)| value.trim_start_matches(BLANK));
+    while let Some(item) = value.strip_prefix("- ") {
+        value = item.trim_start_matches(BLANK);
+    }
+    let brackets = |of: [char; 2]| value.matches(of).count();
+    match value.chars().next() {
+        Some('"' | '\'') => past_quoted(value).is_some_and(ends),
+        Some('{' | '[') => past_flow(value).is_some_and(ends),
+        // A quote or a bracket inside plain text is only text.
+        Some(first) if key.is_some() && !"!&*?%@`".contains(first) => {
+            brackets(['{', '[']) <= brackets(['}', ']'])
         }
-        let value = plain_key(line.trim_start()).map_or(*line, |(_, value)| value);
-        let value = value.trim_start_matches(['-', ' ']);
-        if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
-            && value.matches(quote).count() == 1
-        {
-            return true;
+        _ => !value.contains(['{', '[', '}', ']', '"', '\'']),
+    }
+}
+
+/// Whether only a comment can follow a value.
+fn ends(rest: &str) -> bool {
+    let after = rest.trim_start_matches(BLANK);
+    after.is_empty() || (after.len() < rest.len() && after.starts_with('#'))
+}
+
+/// What follows the quoted text `text` starts with, `None` when it stays open.
+fn past_quoted(text: &str) -> Option<&str> {
+    let mut chars = text.char_indices();
+    let (_, quote) = chars.next()?;
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' && quote == '"' {
+            chars.next();
+        } else if c == quote {
+            let rest = &text[at + 1..];
+            // `''` is a quote inside single-quoted text.
+            if quote != '\'' || !rest.starts_with('\'') {
+                return Some(rest);
+            }
+            chars.next();
         }
     }
-    depth > 0
+    None
+}
+
+/// What follows the `{..}` or `[..]` that `text` starts with, `None` when it
+/// stays open or holds a quote or a `#` where it could be read two ways.
+fn past_flow(text: &str) -> Option<&str> {
+    let (mut rest, mut depth, mut before) = (text, 0_usize, ' ');
+    // Whether a quote here opens a value. `a:"b"` is all plain text, unless the
+    // key is quoted too.
+    let mut can_open = false;
+    while let Some(c) = rest.chars().next() {
+        if matches!(c, '"' | '\'') {
+            if !can_open {
+                return None;
+            }
+            rest = past_quoted(rest)?;
+            (before, can_open) = (c, false);
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '#' => return None,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(rest);
+                }
+            }
+            _ => {}
+        }
+        can_open = match c {
+            '{' | '[' | ',' => true,
+            ':' => matches!(before, '"' | '\''),
+            ' ' => can_open || before == ':',
+            _ => false,
+        };
+        if c != ' ' {
+            before = c;
+        }
+    }
+    None
 }
 
 /// Whether a line `index` sits under names a secret, or has no plain key.
@@ -272,7 +359,7 @@ fn under_unshown_key(lines: &[&str], index: usize) -> bool {
     let mut indent = indentation(lines[index]);
     let mut is_item = lines[index].trim_start().starts_with('-');
     for line in lines[..index].iter().rev() {
-        let trimmed = line.trim_start();
+        let trimmed = line.trim_start_matches(BLANK);
         if indent == 0 && !is_item {
             break;
         }
@@ -312,4 +399,47 @@ fn printable(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line is whole when nothing it opens is left open.
+    #[test]
+    fn a_line_is_whole_when_it_closes_what_it_opens() {
+        for whole in [
+            "",
+            "# don't {",
+            "port: 1 # don't",
+            "note: it's fine",
+            "path: ${ROOT}/x",
+            "hosts: [\"a\", 'b']",
+            "hosts: [\"a]\", {k: 'it''s'}] # both",
+            "name: \"a \\\" b\"",
+            "- 'it''s'",
+            "- - plain",
+            "a: {\"b\":\"c\", d: 'e'}",
+            "text: |",
+        ] {
+            assert!(is_whole(whole), "{whole}");
+        }
+        for open in [
+            "db: {password:",
+            "db}: {password:",
+            "db: { # }",
+            "password: 'it''s",
+            "password: \"a\\\"",
+            "\"password\": \"abc",
+            "db: !!str \"abc",
+            "hosts: [\"a]\"",
+            "hosts: [it's]",
+            "a: x{y",
+            "db: {url: h:\"x, password: \"abc}",
+            "args: [a:\"b, \"]",
+            "\u{a0}# db: {password: \"abc",
+        ] {
+            assert!(!is_whole(open), "{open}");
+        }
+    }
 }

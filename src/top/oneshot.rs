@@ -33,7 +33,8 @@ use super::TopError;
 use super::config::{TopConfig, TopOutputMode};
 use super::metrics::{self, MetricSample, MetricType};
 
-/// Run a single scrape and print results to stdout.
+/// Run a single scrape and print results to stdout, as JSON in that mode and as
+/// a table in any other.
 ///
 /// # Errors
 ///
@@ -47,9 +48,8 @@ pub fn run_oneshot(config: &TopConfig) -> Result<(), TopError> {
     let samples = filter_samples(&scrape.samples, filter.as_ref());
 
     match config.output_mode {
-        TopOutputMode::Once => print_table(&samples, &config.metrics_url),
+        TopOutputMode::Once | TopOutputMode::Tui => print_table(&samples, &config.metrics_url),
         TopOutputMode::Json => write_stdout(&json_of(&samples)),
-        TopOutputMode::Tui => unreachable!("oneshot called with TUI mode"),
     }
 }
 

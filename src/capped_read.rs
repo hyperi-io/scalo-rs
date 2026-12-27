@@ -18,10 +18,17 @@ use std::path::Path;
 ///
 /// The open or read failing.
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    read_from(std::fs::File::open(path)?, limit)
+}
+
+/// [`read`] from an open file.
+///
+/// # Errors
+///
+/// The read failing.
+pub(crate) fn read_from(source: impl Read, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(past(limit))
-        .read_to_end(&mut bytes)?;
+    source.take(past(limit)).read_to_end(&mut bytes)?;
     Ok((bytes.len() <= limit).then_some(bytes))
 }
 

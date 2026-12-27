@@ -890,17 +890,12 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
         tokio::fs::create_dir(&path).await.unwrap();
         let read = spool.pop_front().await;
         std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: an empty one");
-        spool.push(&record(15)).await.unwrap();
-        assert!(path.join("5.q").exists(), "{what}: a segment starts there");
-        for _ in 0..2 {
-            let read = spool.pop_front().await;
-            std::assert_matches!(read, Err(SpoolError::Io(_)), "{what}: a new segment");
-        }
-        tokio::fs::rename(path.join("5.q"), away.join("5.q"))
-            .await
-            .unwrap();
-        tokio::fs::remove_dir_all(&path).await.unwrap();
+        let pushed = spool.push(&record(15)).await;
+        std::assert_matches!(pushed, Err(SpoolError::Io(_)), "{what}: a push there");
+        // Takes only an empty directory, so nothing was written into it.
+        tokio::fs::remove_dir(&path).await.unwrap();
         tokio::fs::rename(&away, &path).await.unwrap();
+        spool.push(&record(15)).await.unwrap();
         assert_reads(&mut spool, 9..16, what).await;
         assert_drained(&mut spool, what).await;
     }

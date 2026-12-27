@@ -51,7 +51,7 @@ use tokio::sync::mpsc;
 /// Accumulator configuration.
 #[derive(Debug, Clone)]
 pub struct AccumulatorConfig {
-    /// Channel capacity (bounded -- pushers get error when full).
+    /// Channel capacity (bounded -- pushers get error when full). 0 counts as 1.
     pub channel_capacity: usize,
     /// Maximum items per batch before auto-drain.
     pub max_items: usize,
@@ -107,8 +107,11 @@ impl<T: Send + 'static> BatchAccumulator<T> {
     /// sharing across HTTP/gRPC handlers. The drain handle is used by a single
     /// background task to receive batches.
     #[must_use]
-    pub fn new(config: AccumulatorConfig) -> (Self, BatchDrainer<T>) {
-        let (tx, rx) = mpsc::channel(config.channel_capacity);
+    pub fn new(mut config: AccumulatorConfig) -> (Self, BatchDrainer<T>) {
+        // Either at 0 is met by an empty batch, which reads as the end.
+        config.max_items = config.max_items.max(1);
+        config.max_bytes = config.max_bytes.max(1);
+        let (tx, rx) = mpsc::channel(config.channel_capacity.max(1));
         let drainer = BatchDrainer {
             rx,
             buffer: Vec::with_capacity(config.max_items),
@@ -287,6 +290,20 @@ impl<T> BatchDrainer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A limit of 0 reads as 1, so no empty batch says the accumulator closed.
+    #[tokio::test]
+    async fn a_zero_limit_still_batches() {
+        let (acc, mut drainer) = BatchAccumulator::new(AccumulatorConfig {
+            channel_capacity: 0,
+            max_items: 0,
+            max_bytes: 0,
+            max_wait: Duration::from_mins(1),
+        });
+        let (pushed, batch) = tokio::join!(acc.push(7, 1), drainer.next_batch());
+        pushed.unwrap();
+        assert_eq!(batch, [7]);
+    }
 
     #[tokio::test]
     async fn test_drain_on_item_count() {

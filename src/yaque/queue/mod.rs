@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::header::{EOF, Header};
-use super::sync::{FileGuard, Shared};
+use super::sync::{FileGuard, Home, Shared};
 use super::version::{check_queue_version, refuse_earlier_owner};
 
 /// What a queue opens with.
@@ -95,6 +95,7 @@ pub(crate) fn channel(base: &Path, options: Options) -> io::Result<(Sender, Rece
 
 /// Both halves' locks on a queue directory.
 pub(crate) struct Locks {
+    home: Home,
     send: FileGuard,
     recv: FileGuard,
 }
@@ -111,6 +112,8 @@ pub(crate) fn lock_queue(base: &Path) -> io::Result<Locks> {
     // Before the locks below rewrite the lock files.
     refuse_earlier_owner(base)?;
     Ok(Locks {
+        // First, so a volume mounted after the locks isn't taken for the queue's.
+        home: Home::of(base)?,
         send: lock(base, "send.lock", "sender")?,
         recv: lock(base, "recv.lock", "receiver")?,
     })
@@ -124,7 +127,7 @@ pub(crate) fn open_locked(
 ) -> io::Result<(Sender, Receiver)> {
     check_queue_version(base)?;
     let shared = Arc::new(Shared::default());
-    let sender = Sender::open(base, options, Arc::clone(&shared), locks.send)?;
+    let sender = Sender::open(base, options, Arc::clone(&shared), locks.home, locks.send)?;
     let receiver = Receiver::open(base, options, shared, locks.recv)?;
     Ok((sender, receiver))
 }
@@ -912,6 +915,68 @@ mod tests {
         assert!(!receiver.is_lost().unwrap(), "no lock file");
         std::fs::write(&lock, "").unwrap();
         assert!(!receiver.is_lost().unwrap(), "another lock file");
+    }
+
+    /// A roll writes nothing into the mount point an unmounted volume leaves,
+    /// and goes on once the volume is back.
+    #[cfg(unix)]
+    #[test]
+    fn a_roll_waits_for_the_queues_own_directory() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(16)).unwrap();
+        send(&mut sender, b"a-record-of-twenty-b");
+        let volume = path.with_extension("volume");
+        std::fs::rename(&path, &volume).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..2 {
+            let refused = sender.roll().unwrap_err();
+            assert!(refused.to_string().contains("volume is gone"), "{refused}");
+        }
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&volume, &path).unwrap();
+        send(&mut sender, b"after");
+        assert_eq!(take(&mut receiver, 7).len(), 2);
+    }
+
+    /// A cleanup job that takes the lock file stops no writes.
+    #[cfg(unix)]
+    #[test]
+    fn a_roll_goes_on_without_the_lock_file() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, _receiver) = channel(&path, options(16)).unwrap();
+        std::fs::remove_file(path.join("send.lock")).unwrap();
+        sender.roll().unwrap();
+        assert!(path.join("1.q").exists());
+    }
+
+    /// With both lock files deleted a second open takes the queue, and a roll of
+    /// the first writes nothing over its entries.
+    #[cfg(unix)]
+    #[test]
+    fn a_roll_stops_once_another_open_has_the_queue() {
+        let (_dir, path) = test_queue_dir();
+        let (mut first, _reads) = channel(&path, options(16)).unwrap();
+        for name in ["send.lock", "recv.lock"] {
+            std::fs::remove_file(path.join(name)).unwrap();
+        }
+        let (mut second, mut reads) = channel(&path, options(64)).unwrap();
+        send(&mut second, b"entry");
+        let refused = first.roll().unwrap_err();
+        assert!(refused.to_string().contains("another open"), "{refused}");
+        assert_eq!(take(&mut reads, 7).len(), 1);
+    }
+
+    /// A volume mounted once the queue is locked isn't the queue's directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_in_during_the_open_is_not_the_queues() {
+        let (_dir, path) = test_queue_dir();
+        let locks = lock_queue(&path).unwrap();
+        std::fs::rename(&path, path.with_extension("bare")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (mut sender, _receiver) = open_locked(&path, options(16), locks).unwrap();
+        assert!(sender.roll().is_err());
     }
 
     /// The committed position is saved every 250 entries however they are

@@ -154,6 +154,13 @@ impl TestCa {
         self.leaf_on(name, ExtendedKeyUsagePurpose::ServerAuth, key, LEAF_HOSTS)
     }
 
+    /// A `localhost` server certificate that expires as `year` starts.
+    #[cfg(all(feature = "logger", feature = "metrics"))]
+    pub(crate) fn server_until(&self, name: &str, year: i32) -> Leaf {
+        let usage = ExtendedKeyUsagePurpose::ServerAuth;
+        self.leaf_until(name, usage, (self.leaf_key)(), LEAF_HOSTS, Some(year))
+    }
+
     fn leaf(&self, name: &str, usage: ExtendedKeyUsagePurpose) -> Leaf {
         self.leaf_on(name, usage, (self.leaf_key)(), LEAF_HOSTS)
     }
@@ -165,10 +172,24 @@ impl TestCa {
         key: KeyPair,
         hosts: &[&str],
     ) -> Leaf {
+        self.leaf_until(name, usage, key, hosts, None)
+    }
+
+    fn leaf_until(
+        &self,
+        name: &str,
+        usage: ExtendedKeyUsagePurpose,
+        key: KeyPair,
+        hosts: &[&str],
+        year: Option<i32>,
+    ) -> Leaf {
         let names: Vec<String> = hosts.iter().map(|h| (*h).to_string()).collect();
         let mut params = CertificateParams::new(names).unwrap();
         params.distinguished_name.push(DnType::CommonName, name);
         params.extended_key_usages = vec![usage];
+        if let Some(year) = year {
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+        }
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         Leaf {
             cert_pem: cert.pem(),

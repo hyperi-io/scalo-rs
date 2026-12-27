@@ -46,6 +46,8 @@ pub use metrics::OtlpMetricExporter;
 /// The request [`log_rows`] reads. It decodes from protobuf with `prost` and
 /// from OTLP/JSON with `serde_json`.
 pub use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+/// The request [`OtlpTransport::export_metrics`] sends.
+pub use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 pub use record::SEVERITY_HEADER;
 
 use std::time::Duration;
@@ -56,7 +58,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::{
 };
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
-    ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+    ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
 };
 use prost::Message as _;
 use tokio::time::Instant;
@@ -367,10 +369,15 @@ impl OtlpTransport {
 
     /// Send one metric export request, answering within `timeout_ms`.
     ///
+    /// For metrics an app has gathered itself. Its own come from
+    /// [`OtlpMetricExporter`]. The request goes out as it is, its resource
+    /// included. The result reads as for a block of logs, and a partial success
+    /// that rejects data points is a `Reject`, which the caller must not send
+    /// again.
+    ///
     /// A metric export carries no records, so no filter runs and no record
-    /// counter moves. It is logged at debug: [`OtlpMetricExporter`] hands the
-    /// result to the SDK, which reports it.
-    async fn export_metrics(&self, request: ExportMetricsServiceRequest) -> SendResult {
+    /// counter moves. It is logged at debug, and the caller reports a failure.
+    pub async fn export_metrics(&self, request: ExportMetricsServiceRequest) -> SendResult {
         if self.lifecycle.is_closed() {
             return SendResult::Fatal(TransportError::Closed);
         }

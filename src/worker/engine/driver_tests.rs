@@ -225,49 +225,78 @@ async fn auto_commits_after_sink_ok() {
     assert_eq!(transport.committed_sequence(), 2);
 }
 
-/// `CommitMode::SinkManaged` leaves the commit to the sink -- the engine
-/// does not commit.
+/// `CommitMode::SinkManaged` leaves the commit to the sink, so the sink is
+/// handed the tokens of a block with every record filtered out. Under `Auto`
+/// the engine commits that block and the sink never sees it.
 #[tokio::test]
-async fn sink_managed_does_not_commit_in_engine() {
-    let transport = mem_transport(50);
-    transport
-        .inject(None, br#"{"a":1}"#.to_vec())
-        .await
-        .unwrap(); // seq 0
-    transport
-        .inject(None, br#"{"b":2}"#.to_vec())
-        .await
-        .unwrap(); // seq 1
-    // Drain seq 0 so the block carries seq 1 -- a commit would push the
-    // sequence past its initial 0.
-    let _ = transport.recv(1).await.unwrap();
+async fn sink_managed_hands_the_sink_every_block_and_commits_none() {
+    type Batch = WorkBatch<crate::transport::memory::MemoryToken>;
 
-    let engine = default_engine();
-    let shutdown = CancellationToken::new();
-    cancel_after(shutdown.clone(), 200);
-
-    engine
-        .run_workbatch(
-            &transport,
-            shutdown,
-            |batch, _scope| Ok(batch),
-            // Sink does NOT commit here -- it could, but we prove the engine
-            // does not commit on its behalf.
-            |_out: &WorkBatch<_>| async { Ok(()) },
+    for (commit, is_pipeline, seen_by_sink, committed) in [
+        (
             CommitMode::SinkManaged,
-            None::<(
-                Duration,
-                fn() -> std::future::Ready<Result<(), EngineError>>,
-            )>,
-        )
-        .await
-        .unwrap();
+            false,
+            vec![(0, vec![0, 1]), (1, vec![2])],
+            vec![],
+        ),
+        (
+            CommitMode::SinkManaged,
+            true,
+            vec![(0, vec![0, 1]), (1, vec![2])],
+            vec![],
+        ),
+        (CommitMode::Auto, false, vec![(1, vec![2])], vec![0, 1, 2]),
+        (CommitMode::Auto, true, vec![(1, vec![2])], vec![0, 1, 2]),
+    ] {
+        let case = format!("{commit:?}, pipeline {is_pipeline}");
+        let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1], vec![2]]);
+        let engine = default_engine();
+        let shutdown = CancellationToken::new();
+        let seen = parking_lot::Mutex::new(Vec::new());
+        let process = |mut batch: Batch, _scope: &BatchScope<'_>| {
+            if batch.commit_tokens.len() == 2 {
+                batch.records.clear();
+            }
+            Ok(batch)
+        };
+        let sink = |out: &Batch| {
+            let seqs: Vec<u64> = out.commit_tokens.iter().map(|t| t.seq).collect();
+            if seqs == [2] {
+                shutdown.cancel();
+            }
+            seen.lock().push((out.records.len(), seqs));
+            std::future::ready(Ok(()))
+        };
 
-    assert_eq!(
-        transport.committed_sequence(),
-        0,
-        "SinkManaged: engine must not commit -- sequence stays at initial 0"
-    );
+        let run = async {
+            if is_pipeline {
+                engine
+                    .pipeline(&source)
+                    .commit(commit)
+                    .shutdown(shutdown.clone())
+                    .run(process, sink)
+                    .await
+            } else {
+                engine
+                    .run_workbatch(
+                        &source,
+                        shutdown.clone(),
+                        process,
+                        sink,
+                        commit,
+                        no_ticker(),
+                    )
+                    .await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the last block never reached the sink"))
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+        assert_eq!(*seen.lock(), seen_by_sink, "{case}: blocks the sink saw");
+        assert_eq!(*source.commits.lock(), committed, "{case}: engine commits");
+    }
 }
 
 /// The ticker fires on its interval. Shutdown stops the loop cleanly.
@@ -5576,6 +5605,116 @@ async fn what_process_reports_through_its_scope_is_counted_and_routed() {
             vec![(vec![0, 1, 2], status)],
             "{dropped} dropped"
         );
+        dlq_shutdown.cancel();
+    }
+}
+
+/// A sink that can't release a block with no records is no downstream outage.
+#[cfg(feature = "scaling")]
+#[tokio::test(start_paused = true)]
+async fn a_block_with_no_records_reports_no_outage() {
+    use crate::scaling::{ScalingComponent, ScalingPressure, ScalingPressureConfig};
+
+    let pressure = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        vec![ScalingComponent::new("kafka_lag", 1.0, 1.0)],
+    ));
+    pressure.set_component("kafka_lag", 1.0);
+    let mut engine = default_engine();
+    engine.set_scaling_pressure(Arc::clone(&pressure));
+    let source = HeldSource::new(AckKind::Pull, vec![vec![0]]);
+    let shutdown = CancellationToken::new();
+    let recovery = tokio::time::Instant::now() + Duration::from_secs(30);
+    engine
+        .pipeline(&source)
+        .commit(CommitMode::SinkManaged)
+        .shutdown(shutdown.clone())
+        .run(
+            |mut batch, _scope| {
+                batch.records.clear();
+                Ok(batch)
+            },
+            |_out: &WorkBatch<_>| {
+                assert!(pressure.calculate() > 0.0);
+                let result = if tokio::time::Instant::now() < recovery {
+                    Err(crate::transport::TransportError::Backpressure.into())
+                } else {
+                    shutdown.cancel();
+                    Ok(())
+                };
+                std::future::ready(result)
+            },
+        )
+        .await
+        .expect("clean shutdown");
+    assert!(pressure.calculate() > 0.0);
+}
+
+/// A sink that commits never sees a block whose dead letters the DLQ didn't
+/// take, shut down or refusing until the hold ends. The engine answers a push sender, and a pull source is
+/// read again.
+#[cfg(feature = "dlq")]
+#[tokio::test]
+async fn a_closed_dlq_keeps_the_block_from_a_sink_that_commits() {
+    for (kind, keeps_a_record, is_closed) in [
+        (AckKind::Pull, false, true),
+        (AckKind::Pull, true, true),
+        (AckKind::Push, false, true),
+        (AckKind::Push, true, true),
+        (AckKind::Push, true, false),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dlq_shutdown = CancellationToken::new();
+        let dlq = file_dlq(dir.path(), &dlq_shutdown);
+        if is_closed {
+            dlq.shutdown().await.expect("the DLQ stops");
+        } else {
+            let svc = dir.path().join("svc");
+            tokio::fs::remove_dir_all(&svc)
+                .await
+                .expect("remove dlq dir");
+            tokio::fs::write(&svc, b"not a directory")
+                .await
+                .expect("plant file");
+        }
+        let source = HeldSource::new(kind, vec![vec![0, 1]]).holding_for(Duration::from_secs(2));
+        let shutdown = CancellationToken::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(30),
+            default_engine()
+                .with_dlq(dlq)
+                .pipeline(&source)
+                .commit(CommitMode::SinkManaged)
+                .shutdown(shutdown.clone())
+                .run(
+                    |mut batch, scope: &BatchScope<'_>| {
+                        shutdown.cancel();
+                        batch.records.truncate(usize::from(keeps_a_record));
+                        scope.dead_letter(crate::transport::filter::FilteredDlqEntry {
+                            payload: b"{}".to_vec(),
+                            key: None,
+                            reason: "poison".into(),
+                        });
+                        Ok(batch)
+                    },
+                    |_out: &WorkBatch<_>| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        std::future::ready(Ok(()))
+                    },
+                ),
+        )
+        .await
+        .expect("the run ends");
+        let case = format!("{kind:?}, keeps a record {keeps_a_record}, closed {is_closed}");
+        assert_eq!(ended.is_err(), kind == AckKind::Pull, "{case}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{case}");
+        assert_eq!(
+            source.released(),
+            vec![(vec![0, 1], DeliveryStatus::Errored)],
+            "{case}"
+        );
+        assert!(source.commits.lock().is_empty(), "{case}");
         dlq_shutdown.cancel();
     }
 }

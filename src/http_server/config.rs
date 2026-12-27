@@ -74,7 +74,7 @@ pub struct HttpServerConfig {
     pub enable_config_endpoint: bool,
 
     /// Serve HTTP/2 as well as HTTP/1. Default true. False serves HTTP/1
-    /// only.
+    /// only, and the `tls` section then offers no `h2`.
     #[serde(default = "default_true")]
     pub enable_http2: bool,
 

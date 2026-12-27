@@ -25,11 +25,11 @@ The table lists the gauges the refresh sets and where each is read.
 | `process_resident_memory_bytes` | `By` | everywhere sysinfo reads the process |
 | `process_virtual_memory_bytes` | `By` | everywhere sysinfo reads the process |
 | `process_start_time_seconds` | `s` | everywhere sysinfo reads the process |
-| `process_open_fds` | `1` | Linux |
-| `process_open_handles` | `1` | Windows |
+| `process_open_fds` | `{count}` | Linux |
+| `process_open_handles` | `{count}` | Windows |
 | `container_memory_limit_bytes` | `By` | Linux, cgroup v1 or v2 |
 | `container_memory_usage_bytes` | `By` | Linux, cgroup v1 or v2 |
-| `container_cpu_limit_cores` | `1` | Linux, cgroup v1 or v2 |
+| `container_cpu_limit_cores` | none | Linux, cgroup v1 or v2 |
 
 ---
 
@@ -102,7 +102,7 @@ The table lists each path the server answers and what it returns.
 `/metrics/manifest` is matched before `/metrics` in the prefix-match handler --
 don't reorder.
 
-The listener drains recorded histogram samples into their series every 5 s, scrape or no scrape, and frees the drained blocks, so a service nobody scrapes does not hold every sample it ever recorded.
+A `MetricsManager` drains recorded histogram samples into their series every 5 s and frees the drained blocks, with or without a listener. A service that only pushes OTLP doesn't hold every sample it ever recorded. The drain needs a Tokio runtime, so a manager built outside one starts it with its listener.
 
 `start_server` serves at most 64 connections at once and closes one past that unanswered, counted in `metrics_server_connections_refused_total`. Each gets 5 s to send a request line of at most 8 KiB, and the server gives itself 10 s to write the response, so a client that stops reading releases its socket and the rendered body.
 
@@ -136,7 +136,7 @@ The export side of OTel mode: how names, units and the replica identity reach th
 
 Each metric name exports as one OTel metric, with one stream per label set, however often a macro registers it. scalo keeps one handle per key and gives every instrument of a name the unit and description of its first `describe_*`, because OTel splits instruments that differ in either. A describe after the name's first use is ignored. A gauge's increments, decrements and sets run one at a time, so the value it exports is its running value.
 
-Units export as the UCUM codes the semantic conventions use: `Bytes` as `By`, `Seconds` as `s`, `Microseconds` as `us`, and `Count` or no unit as `1`. With no facade unit, a description opening with an annotation such as `{packet}` exports that as the unit. A gauge exports as a gauge, so an up-down counter such as `system.memory.usage` does too. `Counter::absolute` exports the value set.
+Units export as the UCUM codes the semantic conventions use: `Bytes` as `By`, `Seconds` as `s`, `Microseconds` as `us`, and `Count` as `{count}`. A metric with no unit exports none, because `1` marks a ratio and Prometheus would name such a gauge `<name>_ratio`. With no facade unit, a description opening with an annotation such as `{packet}` exports that as the unit. A gauge exports as a gauge, so an up-down counter such as `system.memory.usage` does too. `Counter::absolute` exports the value set.
 
 The OTLP resource names the replica, so each pod of a service writes its own series. `service.instance.id` comes from the first of `OTEL_RESOURCE_ATTRIBUTES`, `POD_NAME`, `HOSTNAME` (the pod name in Kubernetes) and an id generated once per process. `k8s.pod.name` is added from `POD_NAME`, or from `HOSTNAME` when running in Kubernetes. `service.version` (from `SERVICE_VERSION`) and `host.*` and `os.type` are added. A key `OTEL_RESOURCE_ATTRIBUTES` sets is never overwritten, and `metrics.otel.resource_attributes` wins over all of them. Spans and the OTLP transport carry the same identity.
 

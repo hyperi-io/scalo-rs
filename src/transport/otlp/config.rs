@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compression::{Accepts, Codec, Compression};
 use crate::otel_endpoint::{
-    DEFAULT_ENDPOINT, append_signal_path, endpoint_for_protocol, strip_signal_path,
+    DEFAULT_ENDPOINT, append_signal_path, endpoint_for_protocol, split_query, strip_signal_path,
 };
 use crate::sensitive::SensitiveString;
 use crate::tls::{ClientTls, ClientTlsConfig};
@@ -185,11 +185,12 @@ impl OtlpConfig {
             ));
         }
         Ok(if is_http {
+            let (path, query) = split_query(&endpoint);
             let base = [Signal::Logs, Signal::Metrics]
                 .into_iter()
-                .find_map(|named| strip_signal_path(&endpoint, named.path()))
-                .unwrap_or(&endpoint);
-            append_signal_path(base, signal.path())
+                .find_map(|named| strip_signal_path(path, named.path()))
+                .unwrap_or(path);
+            format!("{}{query}", append_signal_path(base, signal.path()))
         } else {
             endpoint.to_string()
         })

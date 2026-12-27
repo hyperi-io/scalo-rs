@@ -797,6 +797,38 @@ mod tests {
         Option<&'a [&'a [&'a str]]>,
     );
 
+    /// The key stage makes each keyring's folder once, and the manifest says what
+    /// the Dockerfile does: the release a repo falls back to and its install
+    /// environment.
+    #[test]
+    fn a_repo_gets_its_keyring_folder_and_its_manifest_entry() {
+        let mut contract = test_contract();
+        contract.native_deps = deps_with_repo("debian:bookworm-slim");
+        let repos = &mut contract.native_deps.apt_repos;
+        repos.push(AptRepoContract {
+            keyring: "/opt/gated/gated.gpg".into(),
+            codename: "noble".into(),
+            install_env: [("ACCEPT_EULA".to_string(), "Y".to_string())].into(),
+            ..repos[0].clone()
+        });
+        repos.push(AptRepoContract {
+            keyring: "/usr/share/keyrings/third.gpg".into(),
+            ..repos[0].clone()
+        });
+
+        let dockerfile = generate_dockerfile(&contract, None).unwrap();
+        let made = "    ca-certificates curl gnupg \\\n    && mkdir -p /usr/share/keyrings /opt/gated \\\n    && curl ";
+        assert!(dockerfile.contains(made), "{dockerfile}");
+
+        let manifest = generate_container_manifest(&contract).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let listed = &manifest["runtime_packages"]["apt_repos"];
+        assert_eq!(listed[0]["codename"], "bookworm");
+        assert_eq!(listed[0].get("install_env"), None);
+        assert_eq!(listed[1]["codename"], "noble");
+        assert_eq!(listed[1]["install_env"]["ACCEPT_EULA"], "Y");
+    }
+
     /// Runs the key stage's commands. APT trusts every key a keyring holds, so a
     /// pinned repo's holds the pinned one alone.
     #[cfg(unix)]
@@ -850,7 +882,9 @@ mod tests {
         ];
         for (name, repos, trusted) in cases {
             let home = tempfile::tempdir().unwrap();
-            let keyring = |i: usize| home.path().join(format!("repo{i}.gpg"));
+            // The commands run with `/keys` under `home`.
+            let keyring = |i: usize| format!("/keys{i}/repo{i}.gpg");
+            let root = format!("{}/keys", home.path().display());
             let mut contract = test_contract();
             contract.native_deps = deps_with_repo("debian:trixie-slim");
             let list = &mut contract.native_deps.apt_repos;
@@ -861,7 +895,7 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR")
                 );
                 repo.key_fingerprint = (*pin).into();
-                repo.keyring = keyring(i).display().to_string();
+                repo.keyring = keyring(i);
             }
 
             let image = generate_runtime_stage(&contract).unwrap();
@@ -881,13 +915,15 @@ mod tests {
                     .output()
                     .unwrap()
             };
-            let run = sh(&commands.replace("/tmp/repo-key", &key_file));
+            let run = sh(&commands
+                .replace("/tmp/repo-key", &key_file)
+                .replace("/keys", &root));
             assert_eq!(run.status.success(), trusted.is_some(), "{name}: {run:?}");
             let Some(trusted) = trusted else { continue };
             for (i, want) in trusted.iter().enumerate() {
                 let shown = sh(&format!(
                     "gpg --show-keys --with-colons {}",
-                    keyring(i).display()
+                    keyring(i).replace("/keys", &root)
                 ));
                 let shown = String::from_utf8(shown.stdout).unwrap();
                 let held: Vec<&str> = shown
