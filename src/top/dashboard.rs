@@ -168,7 +168,7 @@ impl DashboardApp {
         self.sort_rows();
     }
 
-    /// Handle key events. Returns true if app should quit.
+    /// Act on a key press.
     fn handle_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
@@ -211,7 +211,7 @@ fn format_value(sample: &MetricSample) -> String {
 }
 
 /// Render the dashboard.
-fn render(frame: &mut Frame, app: &DashboardApp) {
+fn render(frame: &mut Frame, app: &mut DashboardApp) {
     let area = frame.area();
 
     // Layout: header (3 lines) + table (fill) + footer (1 line)
@@ -281,7 +281,7 @@ fn render_header(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::R
 }
 
 /// Render the metrics table.
-fn render_table(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::Rect) {
+fn render_table(frame: &mut Frame, app: &mut DashboardApp, area: ratatui::layout::Rect) {
     // Build header with sort indicator
     let header_cells: Vec<Cell> = COLUMNS
         .iter()
@@ -341,7 +341,7 @@ fn render_table(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::Re
         )
         .highlight_symbol("▶ ");
 
-    frame.render_stateful_widget(table, area, &mut app.table_state.clone());
+    frame.render_stateful_widget(table, area, &mut app.table_state);
 }
 
 /// Render the footer help bar.
@@ -383,7 +383,11 @@ fn render_footer(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::R
 /// valid regex.
 pub fn run_dashboard(config: &TopConfig) -> Result<(), TopError> {
     let mut app = DashboardApp::new(config)?;
-    let mut terminal = ratatui::init();
+    let mut terminal = ratatui::try_init().map_err(|e| {
+        // Raw mode can be on already when a later step fails.
+        let _ = ratatui::try_restore();
+        TopError::Terminal(e.to_string())
+    })?;
     let result = run_loop(&mut terminal, &mut app);
     ratatui::restore();
     result
@@ -452,6 +456,15 @@ mod tests {
         app.rebuild_rows();
         let names: Vec<&str> = app.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["loader_kafka_lag"]);
+
+        for _ in 0..5 {
+            app.handle_key(KeyCode::Down);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw");
+        assert_eq!(app.table_state.selected(), Some(0), "held to the last row");
 
         let mut terminal = Terminal::new(TestBackend::new(80, 3)).expect("terminal");
         terminal

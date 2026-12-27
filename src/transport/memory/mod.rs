@@ -119,7 +119,10 @@ impl MemoryTransport {
         config: &MemoryConfig,
         tiers: &crate::transport::filter::TransportFilterTierConfig,
     ) -> super::error::TransportResult<Self> {
-        let (sender, receiver) = mpsc::channel(config.buffer_size);
+        let (sender, receiver) = mpsc::channel(super::error::queue_capacity(
+            "buffer_size",
+            config.buffer_size,
+        )?);
         let filter_engine = super::filter::TransportFilterEngine::new(
             &config.filters_in,
             &config.filters_out,

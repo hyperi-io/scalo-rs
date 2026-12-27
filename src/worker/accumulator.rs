@@ -51,7 +51,7 @@ use tokio::sync::mpsc;
 /// Accumulator configuration.
 #[derive(Debug, Clone)]
 pub struct AccumulatorConfig {
-    /// Channel capacity (bounded -- pushers get error when full).
+    /// Channel capacity (bounded -- pushers get error when full). 0 counts as 1.
     pub channel_capacity: usize,
     /// Maximum items per batch before auto-drain.
     pub max_items: usize,
@@ -108,7 +108,7 @@ impl<T: Send + 'static> BatchAccumulator<T> {
     /// background task to receive batches.
     #[must_use]
     pub fn new(config: AccumulatorConfig) -> (Self, BatchDrainer<T>) {
-        let (tx, rx) = mpsc::channel(config.channel_capacity);
+        let (tx, rx) = mpsc::channel(config.channel_capacity.max(1));
         let drainer = BatchDrainer {
             rx,
             buffer: Vec::with_capacity(config.max_items),

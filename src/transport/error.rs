@@ -11,6 +11,23 @@ use thiserror::Error;
 /// Result type for transport operations.
 pub type TransportResult<T> = Result<T, TransportError>;
 
+/// `size` as a receive queue's capacity.
+///
+/// # Errors
+///
+/// [`TransportError::Config`] naming `field` when it is 0.
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-memory",
+    all(feature = "transport-http", feature = "http-server")
+))]
+pub(crate) fn queue_capacity(field: &str, size: usize) -> TransportResult<usize> {
+    if size == 0 {
+        return Err(TransportError::Config(format!("{field} must be above 0")));
+    }
+    Ok(size)
+}
+
 /// Errors that can occur during transport operations.
 #[derive(Debug, Clone, Error)]
 pub enum TransportError {
@@ -99,5 +116,46 @@ impl TransportError {
     #[must_use]
     pub fn is_undeliverable(&self) -> bool {
         matches!(self, Self::MessageTooLarge { .. })
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "transport-grpc",
+    feature = "transport-memory",
+    feature = "transport-http",
+    feature = "http-server"
+))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_receiver_with_no_queue_is_a_config_error() {
+        let grpc = crate::transport::GrpcTransport::new(&crate::transport::GrpcConfig {
+            listen: Some("127.0.0.1:0".into()),
+            recv_buffer_size: 0,
+            ..Default::default()
+        })
+        .await
+        .map(drop);
+        let http = crate::transport::HttpTransport::new(&crate::transport::HttpTransportConfig {
+            listen: Some("127.0.0.1:0".into()),
+            recv_buffer_size: 0,
+            ..Default::default()
+        })
+        .await
+        .map(drop);
+        let memory = crate::transport::MemoryTransport::new(&crate::transport::MemoryConfig {
+            buffer_size: 0,
+            ..Default::default()
+        })
+        .map(drop);
+        for (made, field) in [
+            (grpc, "recv_buffer_size"),
+            (http, "recv_buffer_size"),
+            (memory, "buffer_size"),
+        ] {
+            std::assert_matches!(&made, Err(TransportError::Config(why)) if why.starts_with(field), "{made:?}");
+        }
     }
 }

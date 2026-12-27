@@ -62,7 +62,7 @@ use super::error::{DrainError, SinkError};
 #[derive(Debug, Clone)]
 pub struct BackgroundSinkConfig {
     /// Maximum queued messages before overflow policy kicks in.
-    /// Default 10_000.
+    /// Default 10_000. 0 counts as 1.
     pub queue_capacity: usize,
 
     /// Coalesce up to this many messages into one drain call.
@@ -78,7 +78,7 @@ pub struct BackgroundSinkConfig {
     pub max_bytes: Option<usize>,
 
     /// Flush a partial batch after this duration even if it's not full.
-    /// Default 100 ms.
+    /// Default 100 ms. 0 counts as 1 ms.
     pub flush_interval: Duration,
 
     /// What `try_push` does when the queue is full.
@@ -289,7 +289,7 @@ impl<T: Send + 'static> BackgroundSink<T> {
         config: BackgroundSinkConfig,
         shutdown: CancellationToken,
     ) -> (Self, BackgroundSinkHandle) {
-        let (tx, rx) = mpsc::channel(config.queue_capacity);
+        let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
         let pending = Arc::new(AtomicUsize::new(0));
         let metric_prefix = config.metric_prefix;
@@ -560,7 +560,7 @@ async fn actor_loop<T, D>(
     let mut batch = Batch::with_capacity(config.batch_size);
     // First write failure since the last barrier. The next barrier reports it.
     let mut unreported: Option<DrainError> = None;
-    let mut tick = interval(config.flush_interval);
+    let mut tick = interval(config.flush_interval.max(Duration::from_millis(1)));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume the immediate first tick. Otherwise interval fires at t=0.
     tick.tick().await;
@@ -1523,6 +1523,26 @@ mod tests {
             sink.flush().await.expect("a loss is reported once");
             shutdown.cancel();
         }
+    }
+
+    /// Zeros in the config queue one message at a time and flush every 1 ms.
+    #[tokio::test]
+    async fn a_zero_queue_or_interval_still_writes() {
+        let shutdown = CancellationToken::new();
+        let drain = SizedDrain::default();
+        let batches = Arc::clone(&drain.batches);
+        let config = BackgroundSinkConfig {
+            queue_capacity: 0,
+            batch_size: 0,
+            flush_interval: Duration::ZERO,
+            ..fast_config()
+        };
+        let (sink, handle) = BackgroundSink::spawn(drain, config, shutdown.clone());
+        sink.push_blocking(7).await.expect("queued");
+        sink.flush().await.expect("written");
+        assert_eq!(*batches.lock().unwrap(), vec![vec![7]]);
+        shutdown.cancel();
+        handle.join().await.expect("a clean exit");
     }
 
     /// Takes every write, but never learns what became of them.

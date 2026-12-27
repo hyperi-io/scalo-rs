@@ -872,7 +872,10 @@ impl GrpcTransport {
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
             let listen_tls = load_listen_tls(config).await?;
 
-            let (tx, rx) = mpsc::channel(config.recv_buffer_size);
+            let (tx, rx) = mpsc::channel(super::error::queue_capacity(
+                "recv_buffer_size",
+                config.recv_buffer_size,
+            )?);
             let (sd_tx, sd_rx) = oneshot::channel();
 
             // Held bytes near the ceiling hold the same latch the governor's

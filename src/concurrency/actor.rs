@@ -41,12 +41,12 @@ use super::error::ActorError;
 #[derive(Debug, Clone)]
 pub struct ActorConfig {
     /// Maximum queued commands before `try_send` returns Full.
-    /// Default 1024.
+    /// Default 1024. 0 counts as 1.
     pub queue_capacity: usize,
 
     /// `on_idle` is called every `idle_interval` when no commands are
     /// pending. Set to `Duration::MAX` (or any very large value) to
-    /// effectively disable idle ticks. Default 1 minute.
+    /// effectively disable idle ticks. Default 1 minute. 0 counts as 1 ms.
     pub idle_interval: Duration,
 }
 
@@ -105,7 +105,7 @@ impl<Cmd: Send + 'static> ActorHandle<Cmd> {
         config: ActorConfig,
         shutdown: CancellationToken,
     ) -> (Self, ActorJoinHandle) {
-        let (tx, rx) = mpsc::channel(config.queue_capacity);
+        let (tx, rx) = mpsc::channel(config.queue_capacity.max(1));
         let join = tokio::spawn(actor_loop(actor, rx, config, shutdown));
         (Self { tx }, ActorJoinHandle { join })
     }
@@ -140,7 +140,7 @@ async fn actor_loop<A: Actor>(
     config: ActorConfig,
     shutdown: CancellationToken,
 ) {
-    let mut idle = interval(config.idle_interval);
+    let mut idle = interval(config.idle_interval.max(Duration::from_millis(1)));
     idle.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume the immediate first tick.
     idle.tick().await;

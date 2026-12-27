@@ -69,7 +69,7 @@ kubectl --context kind-greeter rollout status deployment/greeter
 kubectl --context kind-greeter port-forward service/greeter 8080:8080
 ```
 
-The same curl now answers from the pod. `kind delete cluster --name greeter` removes it all.
+The same curl now answers from the pod. `kind delete cluster --name greeter` removes the cluster, and `docker image rm greeter:local` the image.
 
 For a Helm chart, `cargo run -- generate-artefacts` writes `docs/deployment-contract.json`. Copy it to `files/contract.json` in a thin chart built on the [scalo-service chart](../../charts/scalo-service/README.md).
 

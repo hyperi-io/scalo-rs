@@ -806,6 +806,8 @@ impl HttpTransport {
                     .parse()
                     .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
                 let in_flight = Arc::new(in_flight_budget(config)?);
+                let capacity =
+                    super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
                 let split = split::BodySplit::new(&config.framing)?;
 
                 // Held bytes near the ceiling hold the same latch the governor's
@@ -818,7 +820,7 @@ impl HttpTransport {
                     )));
                 }
 
-                let (tx, rx) = tokio::sync::mpsc::channel(config.recv_buffer_size);
+                let (tx, rx) = tokio::sync::mpsc::channel(capacity);
                 let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
 
                 let app = build_receiver_router(
