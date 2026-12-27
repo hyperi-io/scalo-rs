@@ -67,12 +67,14 @@ impl<F: Fn() -> Option<f64> + Send + 'static> PeriodicTask for ComponentFeed<F> 
     }
 }
 
-/// Sets the circuit gate from `open` on each tick, and the
+/// Reports an outage of its own while `open` says so, read on each tick, so
+/// one sink's closed circuit can't clear another's. Sets the
 /// `scaling_circuit_open` gauge under `service-metrics`.
 #[cfg(feature = "tiered-sink")]
 struct CircuitFeed<F> {
     pressure: Arc<ScalingPressure>,
     open: F,
+    outage: Option<crate::scaling::SinkOutage>,
     #[cfg(feature = "service-metrics")]
     gauge: Arc<crate::metrics::ServiceMetrics>,
 }
@@ -84,8 +86,12 @@ where
     Fut: Future<Output = bool> + Send,
 {
     async fn tick(&mut self) -> Result<(), TickError> {
-        let open = (self.open)().await;
-        self.pressure.set_circuit_open(open);
+        if (self.open)().await {
+            self.outage
+                .get_or_insert_with(|| self.pressure.report_outage());
+        } else {
+            self.outage = None;
+        }
         #[cfg(feature = "service-metrics")]
         self.gauge
             .scaling_circuit_open(self.pressure.is_sink_down());
@@ -142,6 +148,7 @@ where
     let feed = CircuitFeed {
         pressure,
         open,
+        outage: None,
         #[cfg(feature = "service-metrics")]
         gauge,
     };
@@ -203,37 +210,45 @@ mod tests {
         shutdown.cancel();
     }
 
-    /// The circuit feed opens and closes the gate as the source says.
+    /// The gate is open while any circuit feed's source says so, whichever feed
+    /// ticks last.
     #[cfg(feature = "tiered-sink")]
     #[tokio::test(start_paused = true)]
-    async fn the_circuit_gate_follows_its_source() {
+    async fn the_circuit_gate_follows_every_source() {
         let pressure = pressure();
         pressure.set_component("probe", 50.0);
-        let open = Arc::new(AtomicBool::new(true));
-        let source = {
-            let open = Arc::clone(&open);
-            move || {
-                let open = Arc::clone(&open);
-                async move { open.load(Ordering::Relaxed) }
-            }
-        };
         let shutdown = CancellationToken::new();
-        let _worker = spawn_circuit_feed(
-            Arc::clone(&pressure),
-            source,
-            #[cfg(feature = "service-metrics")]
-            Arc::new(crate::metrics::ServiceMetrics::register(
-                &crate::metrics::MetricsManager::new_for_test(""),
-            )),
-            shutdown.clone(),
-        );
+        let sinks = [true, false].map(|open| Arc::new(AtomicBool::new(open)));
+        let _workers = sinks.clone().map(|open| {
+            spawn_circuit_feed(
+                Arc::clone(&pressure),
+                move || {
+                    let open = open.load(Ordering::Relaxed);
+                    async move { open }
+                },
+                #[cfg(feature = "service-metrics")]
+                Arc::new(crate::metrics::ServiceMetrics::register(
+                    &crate::metrics::MetricsManager::new_for_test(""),
+                )),
+                shutdown.clone(),
+            )
+        });
 
         settle().await;
-        assert!(pressure.calculate().abs() < 1e-9, "open gives 0");
-
-        open.store(false, Ordering::Relaxed);
-        tokio::time::sleep(FEED_INTERVAL).await;
-        assert!((pressure.calculate() - 50.0).abs() < 1e-9, "closed");
+        for (open, want) in [
+            ([true, false], 0.0),
+            ([true, true], 0.0),
+            ([false, true], 0.0),
+            ([false, false], 50.0),
+            ([true, false], 0.0),
+        ] {
+            for (sink, open) in sinks.iter().zip(open) {
+                sink.store(open, Ordering::Relaxed);
+            }
+            tokio::time::sleep(FEED_INTERVAL).await;
+            let got = pressure.calculate();
+            assert!((got - want).abs() < 1e-9, "{open:?}: {got}");
+        }
         shutdown.cancel();
     }
 }

@@ -229,7 +229,12 @@ impl DeploymentContract {
                     ),
                 ));
             }
-            let list = std::path::Path::new(&repo.keyring).file_stem();
+            let Some(list) = std::path::Path::new(&repo.keyring).file_stem() else {
+                return Err(invalid(
+                    field("keyring"),
+                    format!("{:?} names no file to write the key to", repo.keyring),
+                ));
+            };
             if let Some(first) = lists.insert(list, index) {
                 return Err(invalid(
                     field("keyring"),
@@ -925,6 +930,8 @@ mod tests {
 
         for (what, second, field) in [
             ("one keyring", repo("/k/a.gpg", pin), "keyring"),
+            ("no keyring", repo("", pin), "keyring"),
+            ("a folder as the keyring", repo("/", pin), "keyring"),
             (
                 "one name in two folders",
                 repo("/etc/a.asc", pin),

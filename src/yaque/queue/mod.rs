@@ -914,6 +914,28 @@ mod tests {
         assert!(!receiver.is_lost().unwrap(), "another lock file");
     }
 
+    /// A roll writes nothing into the mount point an unmounted volume leaves,
+    /// and goes on once the volume is back.
+    #[cfg(unix)]
+    #[test]
+    fn a_roll_waits_for_the_queues_own_directory() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(16)).unwrap();
+        send(&mut sender, b"a-record-of-twenty-b");
+        let volume = path.with_extension("volume");
+        std::fs::rename(&path, &volume).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..2 {
+            let refused = sender.roll().unwrap_err();
+            assert!(refused.to_string().contains("volume is gone"), "{refused}");
+        }
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&volume, &path).unwrap();
+        send(&mut sender, b"after");
+        assert_eq!(take(&mut receiver, 7).len(), 2);
+    }
+
     /// The committed position is saved every 250 entries however they are
     /// batched, and again on drop.
     #[test]

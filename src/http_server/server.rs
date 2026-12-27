@@ -190,15 +190,15 @@ impl HttpServer {
                 ));
             }
             (Some(tls), None) => Some(tls),
-            (None, Some(config)) => Some(
-                ServerTls::load_with(
-                    &config,
-                    ServerTlsOptions::http()
-                        .with_connection(format!("http listener {}", self.config.bind_address)),
-                )
-                .await
-                .map_err(|e| HttpServerError::TlsConfig(e.to_string()))?,
-            ),
+            (None, Some(config)) => {
+                let mut options = ServerTlsOptions::http()
+                    .with_connection(format!("http listener {}", self.config.bind_address));
+                if !self.config.enable_http2 {
+                    options.alpn_protocols = vec![b"http/1.1".to_vec()];
+                }
+                let loaded = ServerTls::load_with(&config, options).await;
+                Some(loaded.map_err(|e| HttpServerError::TlsConfig(e.to_string()))?)
+            }
             (None, None) => None,
         };
         Ok(Prepared {

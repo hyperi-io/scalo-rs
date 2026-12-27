@@ -28,7 +28,7 @@ pub(crate) struct Sender {
     /// nothing more goes in this one.
     ended: bool,
     shared: Arc<Shared>,
-    _lock: FileGuard,
+    lock: FileGuard,
 }
 
 impl Sender {
@@ -125,7 +125,7 @@ impl Sender {
             torn: false,
             ended: false,
             shared,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -213,7 +213,9 @@ impl Sender {
     /// Ends this segment with its marker and starts the next.
     ///
     /// A start that fails is tried again before the next write, because no
-    /// receiver reads past the marker.
+    /// receiver reads past the marker. It fails while the directory isn't the
+    /// queue's own: an unmounted volume leaves its mount point there, and a
+    /// segment written into that is hidden once the volume is back.
     pub(crate) fn roll(&mut self) -> io::Result<()> {
         if self.torn {
             self.cut_back()?;
@@ -224,6 +226,12 @@ impl Sender {
             self.state.position += 4;
             self.shared.add_disk(4);
             self.shared.publish(self.state.segment, self.state.position);
+        }
+        if !self.lock.in_place()? {
+            return Err(io::Error::other(format!(
+                "the spool's volume is gone from {}",
+                self.base.display()
+            )));
         }
         let next = self.state.next_segment();
         let file = Arc::new(open_segment(&self.base, next.segment)?);

@@ -221,12 +221,18 @@ fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
 ///
 /// gRPC has no per-signal path, so this applies to the HTTP protocol only.
 pub(crate) fn append_signal_path(endpoint: &str, signal_path: &str) -> String {
-    let trimmed = endpoint.trim_end_matches('/');
+    let (base, query) = split_query(endpoint);
+    let trimmed = base.trim_end_matches('/');
     if strip_signal_path(trimmed, signal_path).is_some() {
-        trimmed.to_string()
+        format!("{trimmed}{query}")
     } else {
-        format!("{trimmed}/{signal_path}")
+        format!("{trimmed}/{signal_path}{query}")
     }
+}
+
+/// `endpoint` up to its query, and the query with its `?`.
+pub(crate) fn split_query(endpoint: &str) -> (&str, &str) {
+    endpoint.split_at(endpoint.find('?').unwrap_or(endpoint.len()))
 }
 
 /// `endpoint` up to its trailing `signal_path`, or `None` when it does not end
@@ -343,6 +349,22 @@ mod tests {
             append_signal_path("http://collector:4318/v1/metrics/", "v1/metrics"),
             "http://collector:4318/v1/metrics"
         );
+    }
+
+    #[test]
+    fn the_signal_path_goes_before_a_query() {
+        for (endpoint, want) in [
+            (
+                "https://gateway.example/otlp/?tenant=a/b",
+                "https://gateway.example/otlp/v1/traces?tenant=a/b",
+            ),
+            (
+                "https://gateway.example/v1/traces?tenant=a",
+                "https://gateway.example/v1/traces?tenant=a",
+            ),
+        ] {
+            assert_eq!(append_signal_path(endpoint, "v1/traces"), want);
+        }
     }
 
     #[test]

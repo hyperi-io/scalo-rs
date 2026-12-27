@@ -384,8 +384,9 @@ fn render_footer(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::R
 pub fn run_dashboard(config: &TopConfig) -> Result<(), TopError> {
     let mut app = DashboardApp::new(config)?;
     let mut terminal = ratatui::try_init().map_err(|e| {
-        // Raw mode can be on already when a later step fails.
-        let _ = ratatui::try_restore();
+        if ratatui::crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            let _ = ratatui::try_restore();
+        }
         TopError::Terminal(e.to_string())
     })?;
     let result = run_loop(&mut terminal, &mut app);
