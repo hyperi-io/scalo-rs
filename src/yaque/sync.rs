@@ -73,13 +73,20 @@ impl FileGuard {
 pub(crate) struct Home {
     path: PathBuf,
     opened: std::fs::Metadata,
+    /// The directory's own lock, until both halves of the queue have gone.
+    _lock: Option<Arc<File>>,
 }
 
 impl Home {
-    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+    /// The directory at `path`, whose lock `lock` holds where it has one.
+    pub(crate) fn of(path: &Path, lock: Option<File>) -> io::Result<Self> {
         Ok(Self {
             path: path.to_path_buf(),
-            opened: std::fs::metadata(path)?,
+            opened: match &lock {
+                Some(dir) => dir.metadata()?,
+                None => std::fs::metadata(path)?,
+            },
+            _lock: lock.map(Arc::new),
         })
     }
 

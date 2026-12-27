@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, broadcast};
+use parking_lot::RwLock;
+use tokio::sync::broadcast;
 
 use crate::directory_config::error::{DirectoryConfigError, DirectoryConfigResult};
 use crate::directory_config::refresh::refresh_loop;
@@ -82,7 +83,7 @@ impl DirectoryConfigStore {
         tracing::info!(
             directory = %store.config.directory.display(),
             write_mode = ?store.write_mode,
-            tables = store.cache.read().await.len(),
+            tables = store.cache.read().len(),
             "DirectoryConfigStore initialised"
         );
 
@@ -139,7 +140,7 @@ impl DirectoryConfigStore {
 
     /// List all table names (YAML filenames without extension).
     pub async fn list_tables(&self) -> Vec<String> {
-        let cache = self.cache.read().await;
+        let cache = self.cache.read();
         let mut tables: Vec<String> = cache.keys().cloned().collect();
         tables.sort();
         tables
@@ -154,7 +155,7 @@ impl DirectoryConfigStore {
     pub async fn get(&self, table: &str) -> DirectoryConfigResult<serde_json::Value> {
         validate_table_name(table)?;
         let table = normalize_table_name(table);
-        let cache = self.cache.read().await;
+        let cache = self.cache.read();
         cache
             .get(table)
             .cloned()
@@ -236,7 +237,7 @@ impl DirectoryConfigStore {
         })?;
 
         {
-            let mut cache = self.cache.write().await;
+            let mut cache = self.cache.write();
             cache.insert(table.to_string(), doc);
         }
         drop(editing);
@@ -290,7 +291,7 @@ impl DirectoryConfigStore {
         })?;
 
         {
-            let mut cache = self.cache.write().await;
+            let mut cache = self.cache.write();
             cache.insert(table.to_string(), doc);
         }
         drop(editing);
@@ -534,11 +535,11 @@ pub(crate) async fn load_all_tables(
 
     // Swap cache contents
     {
-        let mut cache_w = cache.write().await;
+        let mut cache_w = cache.write();
         *cache_w = new_cache;
     }
     {
-        let mut ts_w = timestamps.write().await;
+        let mut ts_w = timestamps.write();
         *ts_w = new_timestamps;
     }
 
@@ -619,11 +620,11 @@ async fn load_tables_recursive(
                     error = %e,
                     "Can't read this table, keeping the last good one"
                 );
-                let existing = cache.read().await;
+                let existing = cache.read();
                 if let Some(existing_value) = existing.get(&table_name) {
                     new_cache.insert(table_name.clone(), existing_value.clone());
                 }
-                if let Some(ts) = timestamps.read().await.get(&table_name) {
+                if let Some(ts) = timestamps.read().get(&table_name) {
                     new_timestamps.insert(table_name, *ts);
                 }
             }

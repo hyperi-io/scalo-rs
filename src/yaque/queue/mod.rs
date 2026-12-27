@@ -13,6 +13,8 @@ pub(crate) use receiver::Taken;
 pub(crate) use sender::Sender;
 
 use std::fs::File;
+#[cfg(unix)]
+use std::fs::TryLockError;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -113,7 +115,8 @@ pub(crate) fn lock_queue(base: &Path) -> io::Result<Locks> {
     refuse_earlier_owner(base)?;
     Ok(Locks {
         // First, so a volume mounted after the locks isn't taken for the queue's.
-        home: Home::of(base)?,
+        // So a second open that finds the queue held has made no lock file.
+        home: Home::of(base, lock_dir(base)?)?,
         send: lock(base, "send.lock", "sender")?,
         recv: lock(base, "recv.lock", "receiver")?,
     })
@@ -161,32 +164,62 @@ impl std::error::Error for Held {}
 
 /// A process spawned anywhere in this one holds a copy of every open file
 /// until it execs, so a lock just released can read as held for that long.
-fn lock(base: &Path, name: &str, side: &str) -> io::Result<FileGuard> {
-    let path = base.join(name);
+fn retried<T>(mut attempt: impl FnMut() -> io::Result<Option<T>>) -> io::Result<Option<T>> {
     for wait in LOCK_RETRY_MS {
-        if let Some(guard) = FileGuard::try_lock(&path)? {
-            return Ok(guard);
+        if let Some(locked) = attempt()? {
+            return Ok(Some(locked));
         }
         std::thread::sleep(std::time::Duration::from_millis(wait));
     }
-    FileGuard::try_lock(&path)?.ok_or_else(|| {
-        let pid: Option<u32> = std::fs::read_to_string(&path).ok().and_then(|text| {
+    attempt()
+}
+
+fn lock(base: &Path, name: &str, side: &str) -> io::Result<FileGuard> {
+    let path = base.join(name);
+    retried(|| FileGuard::try_lock(&path))?.ok_or_else(|| held(base, name, side))
+}
+
+/// Locks the directory itself, so a queue whose lock files were deleted is
+/// still held. `None` where the system or the filesystem locks no directory,
+/// and the lock files alone decide.
+#[cfg(unix)]
+fn lock_dir(base: &Path) -> io::Result<Option<File>> {
+    let dir = File::open(base)?;
+    let locks = retried(|| match dir.try_lock() {
+        Ok(()) => Ok(Some(true)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(_)) => Ok(Some(false)),
+    })?
+    .ok_or_else(|| held(base, "send.lock", "sender"))?;
+    Ok(locks.then_some(dir))
+}
+
+#[cfg(not(unix))]
+#[expect(clippy::unnecessary_wraps, reason = "the signature the Unix one needs")]
+fn lock_dir(_base: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
+/// The error for a queue whose `side` another open holds, by the lock file `name`.
+fn held(base: &Path, name: &str, side: &str) -> io::Error {
+    let pid: Option<u32> = std::fs::read_to_string(base.join(name))
+        .ok()
+        .and_then(|text| {
             text.lines()
                 .find_map(|line| line.strip_prefix("pid="))
                 .and_then(|pid| pid.trim().parse().ok())
         });
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            Held {
-                pid,
-                message: format!(
-                    "queue {} {side} side is held by another open{}",
-                    base.display(),
-                    crate::spool_codec::owner_pid(pid)
-                ),
-            },
-        )
-    })
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        Held {
+            pid,
+            message: format!(
+                "queue {} {side} side is held by another open{}",
+                base.display(),
+                crate::spool_codec::owner_pid(pid)
+            ),
+        },
+    )
 }
 
 /// The segment numbers in `base`, ascending.
@@ -961,21 +994,45 @@ mod tests {
         assert!(path.join("1.q").exists());
     }
 
-    /// With both lock files deleted a second open takes the queue, and a roll of
-    /// the first writes nothing over its entries.
+    /// A queue whose lock files were deleted is still held, by either half, and
+    /// a rejected open leaves no lock file to stop the owner.
+    #[cfg(unix)]
+    #[test]
+    fn deleted_lock_files_let_no_second_open_in() {
+        for deleted in [
+            &["send.lock"][..],
+            &["recv.lock"],
+            &["send.lock", "recv.lock"],
+        ] {
+            let (_dir, path) = test_queue_dir();
+            let (mut sender, receiver) = channel(&path, options(16)).unwrap();
+            for name in deleted {
+                std::fs::remove_file(path.join(name)).unwrap();
+            }
+            let second = channel(&path, options(16)).map(|_| ()).unwrap_err();
+            assert_eq!(second.kind(), io::ErrorKind::WouldBlock, "{deleted:?}");
+            sender.roll().unwrap();
+            drop(sender);
+            assert!(
+                channel(&path, options(16)).is_err(),
+                "{deleted:?}: one half"
+            );
+            drop(receiver);
+            channel(&path, options(16)).unwrap();
+        }
+    }
+
+    /// Where no directory can be locked, a second open makes its own lock file,
+    /// and a roll of the first writes nothing over its entries.
     #[cfg(unix)]
     #[test]
     fn a_roll_stops_once_another_open_has_the_queue() {
         let (_dir, path) = test_queue_dir();
         let (mut first, _reads) = channel(&path, options(16)).unwrap();
-        for name in ["send.lock", "recv.lock"] {
-            std::fs::remove_file(path.join(name)).unwrap();
-        }
-        let (mut second, mut reads) = channel(&path, options(64)).unwrap();
-        send(&mut second, b"entry");
+        std::fs::remove_file(path.join("send.lock")).unwrap();
+        std::fs::write(path.join("send.lock"), "").unwrap();
         let refused = first.roll().unwrap_err();
         assert!(refused.to_string().contains("another open"), "{refused}");
-        assert_eq!(take(&mut reads, 7).len(), 1);
     }
 
     /// A volume mounted once the queue is locked isn't the queue's directory.
