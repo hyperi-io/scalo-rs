@@ -244,27 +244,23 @@ fn plain_key(trimmed: &str) -> Option<(&str, &str)> {
     (is_key && (value.is_empty() || value.starts_with(' '))).then_some((key, value))
 }
 
-/// Whether `lines` leave a `{`, a `[` or a quoted value open, inside which
-/// indentation says nothing.
+/// Whether `lines` may leave a `{`, a `[` or a quoted value open, inside which
+/// indentation says nothing. A quote or a comment can hold a bracket and a `\\`
+/// can hold a quote, so a line with both counts as open, and nothing closes it.
 fn is_inside_a_value(lines: &[&str]) -> bool {
-    let mut depth = 0_usize;
-    for line in lines {
-        for c in line.chars() {
-            match c {
-                '{' | '[' => depth += 1,
-                '}' | ']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
+    lines.iter().any(|line| {
+        let count = |wanted: [char; 2]| line.matches(wanted).count();
+        let (opened, closed) = (count(['{', '[']), count(['}', ']']));
+        let may_hide_one = opened > 0 && line.contains(['#', '"', '\'']);
         let value = plain_key(line.trim_start()).map_or(*line, |(_, value)| value);
         let value = value.trim_start_matches(['-', ' ']);
-        if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
-            && value.matches(quote).count() == 1
-        {
-            return true;
-        }
-    }
-    depth > 0
+        let is_quote_open = value
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''))
+            .is_some_and(|quote| value.matches(quote).count() == 1 || value.contains('\\'));
+        opened > closed || may_hide_one || is_quote_open
+    })
 }
 
 /// Whether a line `index` sits under names a secret, or has no plain key.
