@@ -3543,6 +3543,35 @@ async fn a_hung_sink_attempt_is_abandoned_when_the_retry_window_closes() {
     }
 }
 
+/// A block whose sink took it but never confirmed it is released `Errored` when
+/// the retry window closes. Under `SinkManaged` its release is the sink's.
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_block_at_shutdown_is_released_once() {
+    for (commit, released) in [
+        (CommitMode::Auto, vec![(vec![0], DeliveryStatus::Errored)]),
+        (CommitMode::SinkManaged, Vec::new()),
+    ] {
+        let source = HeldSource::new(AckKind::Push, vec![vec![0]]);
+        let shutdown = CancellationToken::new();
+        let kept = parking_lot::Mutex::new(Vec::new());
+        default_engine()
+            .pipeline(&source)
+            .commit(commit)
+            .shutdown(shutdown.clone())
+            .run_with_pieces(
+                |batch, _scope| Ok(batch),
+                |_out: &WorkBatch<_>, pieces: &BlockPieces<'_>| {
+                    kept.lock().push(pieces.piece());
+                    shutdown.cancel();
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await
+            .expect("the run ends");
+        assert_eq!(source.released(), released, "{commit:?}");
+    }
+}
+
 /// A source that ignores `close()` and waits forever cannot hold shutdown:
 /// the drain gives up once nothing has arrived for `DRAIN_IDLE_LIMIT`.
 #[tokio::test(start_paused = true)]

@@ -729,7 +729,12 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             () = self.retry.closed() => None,
         };
         let Some(status) = status else {
-            self.release_errored(block).await;
+            // Once a sink that commits has the block, its release is the sink's.
+            if self.commit == CommitMode::SinkManaged && matches!(end, SinkEnd::Sunk) {
+                block.let_go();
+            } else {
+                self.release_errored(block).await;
+            }
             return Ok(Delivery::Abandoned);
         };
         let is_ours = self.commit == CommitMode::Auto || matches!(end, SinkEnd::Unplaced);
@@ -799,6 +804,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 {
                     // The sink has the block, so its release is the sink's.
                     SinkEnd::Unplaced => Ok(SinkEnd::Sunk),
+                    SinkEnd::Abandoned if is_sink_release => Ok(SinkEnd::Sunk),
                     end => Ok(end),
                 }
             }

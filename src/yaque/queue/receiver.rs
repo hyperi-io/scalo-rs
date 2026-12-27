@@ -18,7 +18,7 @@ use crate::yaque::header::{EOF, Header};
 #[cfg(feature = "spool")]
 use crate::yaque::state::Unsaved;
 use crate::yaque::state::{Persistence, QueueState, RECV_METADATA, write_position_durable};
-use crate::yaque::sync::{FileGuard, Follower, Limit, Shared};
+use crate::yaque::sync::{FileGuard, Follower, Home, Limit, Shared};
 use crate::yaque::{MIN_READ_BUFFER, MemoryGuard, count};
 
 /// The receiver saves its committed position after this many records, an
@@ -69,6 +69,7 @@ pub(crate) struct Receiver {
     saved_at: Instant,
     shared: Arc<Shared>,
     store: &'static str,
+    home: Home,
     lock: FileGuard,
 }
 
@@ -78,6 +79,7 @@ impl Receiver {
         base: &Path,
         options: Options,
         shared: Arc<Shared>,
+        home: Home,
         lock: FileGuard,
     ) -> io::Result<Self> {
         let (persistence, saved) = Persistence::open(base)?;
@@ -122,6 +124,7 @@ impl Receiver {
             saved_at: Instant::now(),
             shared,
             store: options.store,
+            home,
             lock,
         })
     }
@@ -477,19 +480,19 @@ impl Receiver {
     }
 
     /// Whether the directory has lost the segment being read and holds a later
-    /// one. A directory that lost them all, or the lock file, is a disk that
-    /// went away, and the sender may have started a segment in its mount point.
-    /// It can come back at any time, so the lock file is looked for on both
-    /// sides of the listing.
+    /// one. A directory that lost them all, or isn't the queue's own, is a disk
+    /// that went away. It can come back at any time, so the directory is checked
+    /// on both sides of the listing. One another open has taken is that open's.
     pub(super) fn is_lost(&self) -> io::Result<bool> {
-        if !self.lock.in_place()? {
+        let is_ours = || Ok::<_, io::Error>(self.home.in_place()? && !self.lock.is_replaced()?);
+        if !is_ours()? {
             return Ok(false);
         }
         // Its `InvalidData`, for a stray `.q` file, would read as a damaged queue.
         let held = segments(&self.base).map_err(io::Error::other)?;
         let front = self.state.segment;
         let is_lost = !held.contains(&front) && held.last() > Some(&front);
-        Ok(is_lost && self.lock.in_place()?)
+        Ok(is_lost && is_ours()?)
     }
 
     /// The error for damage at the read position.

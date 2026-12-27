@@ -43,7 +43,7 @@ pub struct DirectoryConfigStore {
     edits: Arc<tokio::sync::Mutex<()>>,
     /// Held through an edit and its commit, so this store's edits are committed
     /// one at a time and in order.
-    commits: tokio::sync::Mutex<()>,
+    commits: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DirectoryConfigStore {
@@ -73,7 +73,7 @@ impl DirectoryConfigStore {
             change_tx,
             shutdown_tx: None,
             edits: Arc::default(),
-            commits: tokio::sync::Mutex::default(),
+            commits: Arc::default(),
         };
 
         // Initial load
@@ -220,7 +220,7 @@ impl DirectoryConfigStore {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let _committing = self.commits.lock().await;
+        let committing = Arc::clone(&self.commits).lock_owned().await;
         let editing = self.edits.lock().await;
         let doc = edit_table(&file_path, true, |doc| {
             // A conflict placed nothing, so nothing is written or broadcast.
@@ -242,7 +242,7 @@ impl DirectoryConfigStore {
         drop(editing);
 
         // Git commit if applicable
-        let (branch, commit) = self.maybe_git_commit(table, message).await?;
+        let (branch, commit) = self.maybe_git_commit(table, message, committing).await?;
 
         let result = WriteResult {
             table: table.to_string(),
@@ -280,7 +280,7 @@ impl DirectoryConfigStore {
             return Err(DirectoryConfigError::TableNotFound(table.to_string()));
         }
 
-        let _committing = self.commits.lock().await;
+        let committing = Arc::clone(&self.commits).lock_owned().await;
         let editing = self.edits.lock().await;
         let doc = edit_table(&file_path, false, |doc| {
             if remove_yaml_key(doc, key) {
@@ -298,7 +298,7 @@ impl DirectoryConfigStore {
         }
         drop(editing);
 
-        let (branch, commit) = self.maybe_git_commit(table, message).await?;
+        let (branch, commit) = self.maybe_git_commit(table, message, committing).await?;
 
         let result = WriteResult {
             table: table.to_string(),
@@ -353,11 +353,17 @@ impl DirectoryConfigStore {
     }
 
     /// Switch to a git branch, optionally creating it (requires `directory-config-git` feature).
+    ///
+    /// Fails while an edit is being written or committed, because the switch
+    /// would discard it. Try again once the edit has returned.
     #[cfg(feature = "directory-config-git")]
     pub fn switch_branch(&self, branch: &str, create: bool) -> DirectoryConfigResult<()> {
         if !self.is_git() {
             return Err(DirectoryConfigError::NotGitRepo);
         }
+        let _switching = self.commits.try_lock().map_err(|_| {
+            DirectoryConfigError::GitError("an edit is under way, so the branch stays".to_string())
+        })?;
         crate::directory_config::git::git_switch_branch(&self.config.directory, branch, create)
     }
 
@@ -400,6 +406,7 @@ impl DirectoryConfigStore {
         &self,
         table: &str,
         message: Option<&str>,
+        committing: tokio::sync::OwnedMutexGuard<()>,
     ) -> DirectoryConfigResult<(Option<String>, Option<String>)> {
         if self.write_mode != WriteMode::GitCommit {
             return Ok((None, None));
@@ -409,7 +416,7 @@ impl DirectoryConfigStore {
         {
             let table = normalize_table_name(table);
             let default_msg = format!("config: update {table}");
-            let msg = message.unwrap_or(&default_msg);
+            let msg = message.unwrap_or(&default_msg).to_string();
 
             // Resolve actual filename on disk (may be .yml)
             let file_path = self.table_path(table);
@@ -419,21 +426,25 @@ impl DirectoryConfigStore {
                 .to_string_lossy()
                 .to_string();
 
-            let commit_hash = crate::directory_config::git::git_add_and_commit(
-                &self.config.directory,
-                &filename,
-                msg,
-                &self.config.git_author_name,
-                &self.config.git_author_email,
-            )?;
-
-            if self.config.git_push {
-                crate::directory_config::git::git_push(&self.config.directory)?;
-            }
-
-            let branch = crate::directory_config::git::git_current_branch(&self.config.directory);
-
-            Ok((branch, Some(commit_hash)))
+            let config = self.config.clone();
+            tokio::task::spawn_blocking(move || {
+                // Held in here, so a caller that goes away lets no edit in early.
+                let _committing = committing;
+                let commit_hash = crate::directory_config::git::git_add_and_commit(
+                    &config.directory,
+                    &filename,
+                    &msg,
+                    &config.git_author_name,
+                    &config.git_author_email,
+                )?;
+                if config.git_push {
+                    crate::directory_config::git::git_push(&config.directory)?;
+                }
+                let branch = crate::directory_config::git::git_current_branch(&config.directory);
+                Ok((branch, Some(commit_hash)))
+            })
+            .await
+            .map_err(|e| DirectoryConfigError::GitError(format!("the commit stopped: {e}")))?
         }
 
         #[cfg(not(feature = "directory-config-git"))]
@@ -911,6 +922,27 @@ mod tests {
         for key in own {
             assert!(kept.get(&key).is_some(), "{key} is in the cache");
         }
+    }
+
+    /// A branch switch would discard an edit not yet committed.
+    #[cfg(feature = "directory-config-git")]
+    #[tokio::test]
+    async fn a_branch_switch_waits_for_an_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        git2::Repository::init(tmp.path()).unwrap();
+        let config = DirectoryConfigStoreConfig {
+            directory: tmp.path().to_path_buf(),
+            git_enabled: true,
+            git_push: false,
+            ..Default::default()
+        };
+        let store = DirectoryConfigStore::new(config).await.unwrap();
+        store.set("t", "k", 1.into(), None).await.unwrap();
+        let editing = store.commits.lock().await;
+        assert!(store.switch_branch("other", true).is_err());
+        drop(editing);
+        store.switch_branch("other", true).unwrap();
+        assert_eq!(store.current_branch().as_deref(), Some("other"));
     }
 
     /// Writing one key keeps the order of every other key in the file.
