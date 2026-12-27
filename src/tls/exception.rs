@@ -28,7 +28,13 @@ pub(crate) struct Widening {
 }
 
 /// What an exception adds, in OpenSSL 3.5's names.
-#[cfg_attr(not(feature = "transport-kafka-config"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "transport-kafka-config"),
+    allow(
+        dead_code,
+        reason = "used only with the `transport-kafka-config` feature"
+    )
+)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct OpenSslAdditions {
     /// Whether it enables TLS 1.2.
@@ -46,7 +52,13 @@ pub(crate) struct OpenSslAdditions {
 /// OpenSSL's name for each TLS 1.2 suite the TLS stack has, by IANA name.
 /// OpenSSL takes IANA names for groups, signatures and TLS 1.3 suites, but
 /// not in a TLS 1.2 cipher list.
-#[cfg_attr(not(feature = "transport-kafka-config"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "transport-kafka-config"),
+    allow(
+        dead_code,
+        reason = "used only with the `transport-kafka-config` feature"
+    )
+)]
 const OPENSSL_TLS12: [(&str, &str); 6] = [
     (
         "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
@@ -272,7 +284,13 @@ impl Widening {
     /// # Errors
     ///
     /// A TLS 1.2 suite with no entry in [`OPENSSL_TLS12`].
-    #[cfg_attr(not(feature = "transport-kafka-config"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "transport-kafka-config"),
+        allow(
+            dead_code,
+            reason = "used only with the `transport-kafka-config` feature"
+        )
+    )]
     pub(crate) fn openssl(&self) -> Result<OpenSslAdditions, ExceptionError> {
         let mut additions = OpenSslAdditions {
             tls12: self.added.versions.contains(&&rustls::version::TLS12),
@@ -443,8 +461,7 @@ mod tests {
     /// Per axis: an accepted entry, a rejected name, and the refusals for a
     /// TLS 1.2 suite without TLS 1.2, TLS 1.2 without a suite, an item the
     /// profile has, and a profile that takes no exception.
-    // One row per accepted name and per refusal, so the table is the length.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one row per case")]
     #[test]
     fn each_axis_accepts_known_names_and_refuses_the_rest() {
         let base = || TlsException::new("edge", "a reason");

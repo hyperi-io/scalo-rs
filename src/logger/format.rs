@@ -31,7 +31,10 @@ use tracing_subscriber::registry::LookupSpan;
 ///
 /// When `enable_ansi` is false, outputs plain text without ANSI codes.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate setting"
+)]
 pub struct ColouredFormatter {
     enable_ansi: bool,
     display_target: bool,

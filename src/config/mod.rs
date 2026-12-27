@@ -68,6 +68,7 @@
 //! let port = cfg.get_int("database.port").unwrap_or(5432);
 //! ```
 
+mod app_defaults;
 mod empty_env;
 pub mod env_compat;
 mod env_text;
@@ -85,7 +86,7 @@ mod yaml_file;
 pub(crate) use load::ignored_env;
 pub use load::{
     Loaded, load_typed, load_typed_cascade, load_typed_managed, load_typed_managed_text,
-    load_typed_strict, load_typed_with, log_deferred, warn_or_hold,
+    load_typed_strict, load_typed_strict_with, load_typed_with, log_deferred, warn_or_hold,
 };
 pub(crate) use load::{warn_env_ignored, warn_env_not_unicode};
 pub use managed::ManagedSource;
@@ -185,7 +186,7 @@ impl fmt::Debug for ConfigError {
 
 /// Configuration options.
 #[derive(Debug, Clone)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "independent on/off switches that scalo-py's get_config takes too"
 )]
@@ -716,6 +717,18 @@ impl Config {
     }
 }
 
+impl Config {
+    /// Every key a layer above scalo's own hard-coded defaults sets.
+    fn set_keys(&self) -> Result<figment::value::Dict, ConfigError> {
+        let mut keys: figment::value::Dict = self.figment.extract()?;
+        keys.retain(|key, _| {
+            (self.figment.find_metadata(key))
+                .is_none_or(|from| from.name != std::any::type_name::<HardcodedDefaults>())
+        });
+        Ok(keys)
+    }
+}
+
 /// Hard-coded default values (lowest priority in cascade).
 #[derive(Debug, serde::Serialize)]
 struct HardcodedDefaults {
@@ -1083,7 +1096,7 @@ mod tests {
         std::fs::write(&settings, "database:\n  host: file-host\n").unwrap();
 
         // (case, env_empty_as_unset, env_empty_as_set, env, database.host)
-        #[allow(clippy::type_complexity, reason = "a case table")]
+        #[expect(clippy::type_complexity, reason = "a case table")]
         let cases: [(&str, bool, &[&str], &[(&str, &str)], &str); 9] = [
             (
                 "default",

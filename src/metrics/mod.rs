@@ -176,7 +176,7 @@ impl RenderHandle {
     /// Render current metrics in Prometheus text format.
     #[must_use]
     pub fn render(&self) -> String {
-        self.0.render()
+        render(&self.0)
     }
 }
 
@@ -323,7 +323,11 @@ impl MetricsSettings {
     #[must_use]
     pub fn into_config(
         self,
-        #[cfg_attr(not(feature = "otel-metrics"), allow(unused_variables))] service_name: &str,
+        #[cfg_attr(
+            not(feature = "otel-metrics"),
+            allow(unused_variables, reason = "read only with the `otel-metrics` feature")
+        )]
+        service_name: &str,
     ) -> MetricsConfig {
         #[cfg(feature = "otel-metrics")]
         let otel = {
@@ -363,6 +367,7 @@ static OTEL_METER_PROVIDER: std::sync::OnceLock<opentelemetry_sdk::metrics::SdkM
 /// shutdown. Pending measurements are dropped instead.
 #[cfg(feature = "otel-metrics")]
 pub fn shutdown_otel_export() {
+    publish_held();
     if let Some(provider) = OTEL_METER_PROVIDER.get()
         && let Err(e) = provider.shutdown_with_timeout(std::time::Duration::from_secs(2))
     {
@@ -496,7 +501,6 @@ struct RecorderSetup {
 /// `metrics` and `otel-metrics` are on, composes both into one global
 /// recorder via `metrics-util` `FanoutBuilder`. OTLP push goes through
 /// `transport` when one is given.
-#[allow(unused_variables)]
 fn install_recorders(
     config: &MetricsConfig,
     #[cfg(feature = "transport-otlp")] transport: Option<Arc<crate::transport::OtlpTransport>>,
@@ -820,11 +824,14 @@ impl MetricsManager {
         BackgroundHold(Arc::clone(&self.background))
     }
 
-    /// Refresh the process and container gauges every `update_interval`, the
-    /// first at once, unless it already runs, there is nothing to refresh or
-    /// no Tokio runtime to run it on.
+    /// Refresh the process and container gauges, and what sources hold
+    /// unacknowledged, every `update_interval`. The first is at once. Nothing
+    /// starts when it already runs, there is nothing to refresh or no Tokio
+    /// runtime to run it on.
     fn start_gauge_refresh(&mut self) {
-        let nothing_to_refresh = self.process_metrics.is_none() && self.container_metrics.is_none();
+        let nothing_to_refresh = !cfg!(all(feature = "transport", feature = "metrics"))
+            && self.process_metrics.is_none()
+            && self.container_metrics.is_none();
         if self.background().gauge_refresh.is_some()
             || nothing_to_refresh
             || tokio::runtime::Handle::try_current().is_err()
@@ -834,7 +841,8 @@ impl MetricsManager {
         // A zero period panics the timer.
         if self.config.update_interval.is_zero() {
             tracing::warn!(
-                "metrics update_interval is 0; the process and container gauges are not refreshed"
+                "metrics update_interval is 0; the process and container gauges are not refreshed, \
+                 and an OTLP push has no held acknowledgements"
             );
             return;
         }
@@ -947,9 +955,7 @@ impl MetricsManager {
     #[cfg(feature = "metrics")]
     #[must_use]
     pub fn render(&self) -> String {
-        self.handle
-            .as_ref()
-            .map_or_else(String::new, PrometheusHandle::render)
+        self.handle.as_ref().map_or_else(String::new, render)
     }
 
     /// Cloneable render handle for route handlers. `Send + Sync + Clone` --
@@ -1043,8 +1049,10 @@ impl MetricsManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mg);
     }
 
-    /// Update process and container metrics.
+    /// Update the process and container gauges, and those of what sources hold
+    /// unacknowledged.
     pub fn update(&self) {
+        publish_held();
         if let Some(ref pm) = self.process_metrics {
             pm.update();
         }
@@ -1207,7 +1215,7 @@ impl MetricsManager {
                 "/metrics",
                 axum::routing::get(move || {
                     let h = handle.clone();
-                    async move { h.render() }
+                    async move { render(&h) }
                 }),
             )
             // /livez and /readyz are the whole probe surface. No aliases, and
@@ -1298,6 +1306,7 @@ impl MetricsManager {
     /// Call this before application exit to ensure all metrics are exported.
     #[cfg(feature = "otel-metrics")]
     pub fn shutdown_otel(&mut self) {
+        publish_held();
         let provider = self.background().otel_provider.take();
         if let Some(provider) = provider
             && let Err(e) = provider.shutdown()
@@ -1428,7 +1437,21 @@ fn spawn_upkeep(handle: PrometheusHandle) -> DropGuard {
     stop.drop_guard()
 }
 
-/// Sets the process and container gauges from the host on each tick.
+/// `handle`'s metrics as Prometheus text, with the held gauges read now.
+#[cfg(feature = "metrics")]
+fn render(handle: &PrometheusHandle) -> String {
+    publish_held();
+    handle.render()
+}
+
+/// Set the gauges of what sources hold unacknowledged.
+fn publish_held() {
+    #[cfg(all(feature = "transport", feature = "metrics"))]
+    crate::transport::ack::publish_held();
+}
+
+/// Sets the process and container gauges from the host on each tick, and those
+/// of what sources hold unacknowledged.
 struct GaugeRefresh {
     process_metrics: Option<ProcessMetrics>,
     container_metrics: Option<ContainerMetrics>,
@@ -1436,6 +1459,7 @@ struct GaugeRefresh {
 
 impl PeriodicTask for GaugeRefresh {
     async fn tick(&mut self) -> Result<(), TickError> {
+        publish_held();
         // The sysinfo refresh and cgroup reads are blocking file I/O.
         grippo::tokio::off_worker(|| {
             if let Some(pm) = &self.process_metrics {
@@ -1545,7 +1569,7 @@ async fn handle_connection(
             serde_json::to_string(&registry.manifest()).unwrap_or_default(),
         )
     } else if request_line.starts_with("GET /metrics") {
-        ("200 OK", Some("text/plain; charset=utf-8"), handle.render())
+        ("200 OK", Some("text/plain; charset=utf-8"), render(&handle))
     } else if request_line.starts_with("GET /livez") {
         (
             "200 OK",

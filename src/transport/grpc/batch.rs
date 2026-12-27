@@ -37,12 +37,14 @@
 //! no-silent-drop concern. So the mapper takes / returns records, not the whole
 //! `WorkBatch<T>` -- which also keeps the `CommitToken` generic off the wire.
 
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use super::proto;
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Record, RecordMeta};
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::encoding::{WireType, encode_key, encode_varint, encoded_len_varint, key_len};
-use std::sync::Arc;
 
 /// Map a scalo [`PayloadFormat`] onto the proto [`Format`](proto::Format).
 fn format_to_proto(format: PayloadFormat) -> proto::Format {
@@ -202,6 +204,64 @@ impl Framed {
     }
 }
 
+/// What a block is known by across its retries, however many requests carry
+/// it: its first record, because a retry can carry more after it. A record alone
+/// is another block than one it leads, because `send_batch_each` sends those of a
+/// failed block one at a time.
+#[derive(Debug)]
+pub(crate) struct BlockId {
+    first: Option<Framed>,
+    is_alone: bool,
+}
+
+impl BlockId {
+    pub(crate) fn of(records: &[Framed]) -> Self {
+        Self {
+            first: records.first().cloned(),
+            is_alone: records.len() == 1,
+        }
+    }
+
+    /// The block that `bodies` carry.
+    pub(crate) fn of_bodies(bodies: &[Body]) -> Self {
+        let first = bodies.first().map_or(&[][..], |body| &body.records);
+        let id = Self::of(first);
+        Self {
+            is_alone: id.is_alone && bodies.len() == 1,
+            ..id
+        }
+    }
+}
+
+impl Hash for BlockId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.is_alone.hash(state);
+        if let Some(first) = &self.first {
+            Sample(&first.head).hash(state);
+            Sample(&first.payload).hash(state);
+            Sample(&first.tail).hash(state);
+        }
+    }
+}
+
+/// Bytes hashed by their length and up to 1 KiB at each end, so hashing a large
+/// record doesn't hold up the runtime.
+pub(crate) struct Sample<'a>(pub(crate) &'a [u8]);
+
+impl Hash for Sample<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        const END: usize = 1024;
+        let bytes = self.0;
+        bytes.len().hash(state);
+        if bytes.len() <= 2 * END {
+            bytes.hash(state);
+        } else {
+            bytes[..END].hash(state);
+            bytes[bytes.len() - END..].hash(state);
+        }
+    }
+}
+
 /// `record` and its headers, as the receiver counts them against
 /// `max_batch_records`.
 pub(crate) fn record_entries(record: &Record) -> usize {
@@ -265,7 +325,6 @@ pub(crate) struct Body {
 
 impl Body {
     /// The body's encoded length.
-    #[cfg(test)]
     pub(crate) fn encoded_len(&self) -> usize {
         self.records.iter().map(Framed::len).sum()
     }
@@ -303,21 +362,23 @@ pub(crate) struct BodyCodec;
 pub(crate) struct BodyEncoder;
 
 impl tonic::codec::Encoder for BodyEncoder {
-    type Item = Body;
+    type Item = Arc<Body>;
     type Error = tonic::Status;
 
     fn encode(
         &mut self,
-        item: Body,
+        item: Arc<Body>,
         buf: &mut tonic::codec::EncodeBuf<'_>,
     ) -> Result<(), tonic::Status> {
+        // Grown once, where doubling holds the old copy and the new one.
+        buf.reserve(item.encoded_len());
         item.write_to(buf);
         Ok(())
     }
 }
 
 impl tonic::codec::Codec for BodyCodec {
-    type Encode = Body;
+    type Encode = Arc<Body>;
     type Decode = proto::BatchAck;
     type Encoder = BodyEncoder;
     type Decoder = tonic_prost::ProstDecoder<proto::BatchAck>;

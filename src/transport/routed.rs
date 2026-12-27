@@ -231,7 +231,8 @@ impl RoutedSender {
     /// already accepted -- at-least-once, duplicates never loss, the same
     /// contract as [`TransportSender::send_batch`]'s per-record fallback. An
     /// empty destination list is `Ok` (nothing to deliver). A destination that
-    /// answers `FilteredDlq` does not stop the others, and the result is then
+    /// answers `Reject` or `FilteredDlq` does not stop the others, and where
+    /// none after it is busy or fatal the result is the first `Reject`, or
     /// `FilteredDlq`.
     pub async fn send_fanout(
         &self,
@@ -240,14 +241,16 @@ impl RoutedSender {
         payload: bytes::Bytes,
     ) -> SendResult {
         let mut handled = BlockOutcome::default();
+        let mut refused = None;
         for destination in destinations {
             // Bytes clone is a refcount bump, not a payload copy.
-            if let Some(failed) = handled.add(self.send_to(destination, key, payload.clone()).await)
-            {
-                return failed;
+            match handled.add(self.send_to(destination, key, payload.clone()).await) {
+                None => {}
+                Some(reject @ SendResult::Reject(_)) => refused = refused.or(Some(reject)),
+                Some(failed) => return failed,
             }
         }
-        handled.finish()
+        refused.unwrap_or_else(|| handled.finish())
     }
 
     /// [`send_fanout`](Self::send_fanout) that a retry resumes instead of
@@ -316,6 +319,11 @@ impl RoutedSender {
     /// duplicates, never loss). An empty destination list or an empty block is
     /// `Ok`. A destination that answers `FilteredDlq` does not stop the others,
     /// and the result is then `FilteredDlq`.
+    ///
+    /// A `Reject` stops a block of several records, as the caller then sends
+    /// its records again by themselves. For a block of one it does not stop the
+    /// others, and where none after it is busy or fatal the result is the first
+    /// `Reject`.
     pub async fn send_batch_fanout(&self, destinations: &[&str], records: &[Record]) -> SendResult {
         if destinations.is_empty() || records.is_empty() {
             return SendResult::Ok;
@@ -325,15 +333,20 @@ impl RoutedSender {
         }
 
         let mut handled = BlockOutcome::default();
+        let mut refused = None;
         for destination in destinations {
             let Some(sender) = self.resolve(destination) else {
                 return unroutable(destination);
             };
-            if let Some(failed) = handled.add(sender.send_batch(records).await) {
-                return failed;
+            match handled.add(sender.send_batch(records).await) {
+                None => {}
+                Some(reject @ SendResult::Reject(_)) if records.len() == 1 => {
+                    refused = refused.or(Some(reject));
+                }
+                Some(failed) => return failed,
             }
         }
-        handled.finish()
+        refused.unwrap_or_else(|| handled.finish())
     }
 
     /// The sender a key routes to: its route, else the default.
@@ -540,6 +553,19 @@ fn unanswered() -> SendResult {
 impl TransportSender for RoutedSender {
     async fn send(&self, destination: &str, payload: bytes::Bytes) -> SendResult {
         self.send_to(destination, destination, payload).await
+    }
+
+    /// Hand the whole record, its headers included, to the sender its key
+    /// routes to.
+    async fn send_record(&self, record: &Record) -> SendResult {
+        if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            return SendResult::Fatal(TransportError::Closed);
+        }
+        let destination = record.key.as_deref().unwrap_or("");
+        let Some(sender) = self.resolve(destination) else {
+            return unroutable(destination);
+        };
+        sender.send_record(record).await
     }
 
     /// Send a block by destination GROUP -- one underlying `send_batch` per
@@ -1125,6 +1151,59 @@ mod tests {
         }
     }
 
+    /// A payload or a lone record that `a` rejects goes on to the rest. The answer
+    /// is that `Reject`, unless a later destination is busy or fatal: that one
+    /// stops the pass, so the caller's retry reaches it. A block of two stops at
+    /// `a`, because its caller sends the two again by themselves.
+    #[tokio::test]
+    async fn a_refusal_stops_a_block_and_not_a_lone_record() {
+        let ok = || SendResult::Ok;
+        let reject = |by: &str| SendResult::Reject(TransportError::Send(by.into()));
+        let first = || reject("a");
+        let fatal = || SendResult::Fatal(TransportError::Connection("down".into()));
+        let records = [rec(Some("k"), b"r1"), rec(Some("k"), b"r2")];
+        // (answers of a, b and c, the result, sends to b and c)
+        for (answers, want, reached) in [
+            ([first(), ok(), ok()], first(), [1, 1]),
+            ([first(), reject("b"), ok()], first(), [1, 1]),
+            ([first(), SendResult::FilteredDlq, ok()], first(), [1, 1]),
+            ([SendResult::FilteredDlq, first(), ok()], first(), [1, 1]),
+            (
+                [first(), SendResult::Backpressured, ok()],
+                SendResult::Backpressured,
+                [1, 0],
+            ),
+            ([first(), fatal(), ok()], fatal(), [1, 0]),
+        ] {
+            // Records in the block, 0 for a payload of its own.
+            for block in 0..=2 {
+                let case = format!("{answers:?}, block {block}");
+                let senders = answers.clone().map(ScriptedSender::new);
+                let [a, b, c] = &senders;
+                let routes = [("a", a), ("b", b), ("c", c)]
+                    .map(|(route, sender)| (route.to_string(), AnySender::custom(sender.clone())))
+                    .into();
+                let fanout = RoutedSender::new(routes, None);
+                let to = ["a", "b", "c"];
+                let sent = match block {
+                    0 => {
+                        let payload = bytes::Bytes::from_static(b"p");
+                        fanout.send_fanout(&to, "k", payload).await
+                    }
+                    len => fanout.send_batch_fanout(&to, &records[..len]).await,
+                };
+                let sends = [b.keys().len(), c.keys().len()];
+                if block < 2 {
+                    assert_eq!(format!("{sent:?}"), format!("{want:?}"), "{case}");
+                    assert_eq!(sends, reached, "{case}");
+                } else if answers[0].is_reject() {
+                    assert!(sent.is_reject(), "{case}: got {sent:?}");
+                    assert_eq!(sends, [0, 0], "{case}");
+                }
+            }
+        }
+    }
+
     /// A pass over `a`, `b` and `c` answers by severity and adds only the
     /// destinations that accepted to `taken`. The retry that follows sends to
     /// the rest and to none that were taken, each under its `key_for` key.
@@ -1517,7 +1596,13 @@ mod tests {
         ];
         let batch = sender.send_batch(&block).await;
         assert!(batch.is_ok(), "{batch:?}");
-        assert_eq!(server.recv(10).await.expect("recv").records.len(), 3);
+        let mut tagged = rec(Some("loader"), b"{\"c\":1}");
+        tagged.headers = vec![("tenant".into(), bytes::Bytes::from_static(b"acme"))];
+        let whole = sender.send_record(&tagged).await;
+        assert!(whole.is_ok(), "{whole:?}");
+        let got = server.recv(10).await.expect("recv").records;
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[3].headers, tagged.headers);
 
         let rendered = handle.render();
         // Counters render as whole numbers.
@@ -1532,13 +1617,13 @@ mod tests {
         };
         assert_eq!(
             total("transport_sent_total"),
-            3,
-            "three records landed, one refused:\n{rendered}"
+            4,
+            "four records landed, one refused:\n{rendered}"
         );
         assert_eq!(
             total("transport_sent_bytes_total"),
-            21,
-            "three 7-byte records landed:\n{rendered}"
+            28,
+            "four 7-byte records landed:\n{rendered}"
         );
     }
 }

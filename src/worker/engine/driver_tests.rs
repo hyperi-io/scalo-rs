@@ -1548,7 +1548,7 @@ async fn streaming_rejects_sink_managed_commit() {
     );
 }
 
-// ---- Phase 3: governed run path (default-on self-regulation) ----------
+// ---- governed run path (default-on self-regulation) -------------------
 
 /// Build a real governor over a MemoryGuard and wire its byte budget into
 /// the engine, returning (engine, governor) so the test can inspect both.
@@ -1728,7 +1728,7 @@ fn governed_gate_and_budget_share_pressure() {
     );
 }
 
-// ---- Phase 4: validation ---------------------------------------------
+// ---- validation -------------------------------------------------------
 
 /// THE send-unaffected invariant: the OUTBOUND drain (sink) is NEVER gated
 /// by pressure -- only the INBOUND recv side is. With a `UnifiedPressure`
@@ -3880,6 +3880,344 @@ async fn push_block_is_abandoned_at_its_hold_deadline() {
     run.await.expect("clean shutdown");
 }
 
+/// How the sink of an outage row fails.
+#[cfg(feature = "scaling")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fault {
+    /// Each call returns a failure that may pass.
+    Fails,
+    /// The first call fails and the next stays pending.
+    FailsThenHangs,
+    /// Each call stays pending.
+    Hangs,
+    /// Each call returns `Ok`, and the write it confirms later fails.
+    Unconfirmed,
+}
+
+/// The scaling pressure through an outage of a sink with no breaker: up until
+/// the outage is reported, 0 until it ends, and up after.
+#[cfg(feature = "scaling")]
+#[tokio::test(start_paused = true)]
+async fn an_outage_of_a_sink_with_no_breaker_zeroes_the_scaling_pressure() {
+    use Fault::{Fails, FailsThenHangs, Hangs, Unconfirmed};
+
+    use crate::scaling::{ScalingComponent, ScalingPressure, ScalingPressureConfig};
+
+    // (fault, blocks a push source holds for 1 s each or `None` for a pull
+    // source, when the sink recovers, the seconds the pressure is 0)
+    for (fault, push_blocks, recovers, zero) in [
+        (Fails, None, 20, 12_u32..20),
+        (FailsThenHangs, None, 40, 11..40),
+        (Hangs, None, 80, 61..80),
+        (Fails, Some(60), 20, 12..20),
+        (Hangs, Some(400), 80, 61..80),
+        (Unconfirmed, Some(400), 20, 12..20),
+        // The blocks run out at 15 s with the sink still down.
+        (Fails, Some(15), 1_000, 12..73),
+    ] {
+        let name = format!("{fault:?}, {push_blocks:?} push blocks, recovers at {recovers} s");
+        let pressure = Arc::new(ScalingPressure::new(
+            ScalingPressureConfig::default(),
+            vec![ScalingComponent::new("kafka_lag", 1.0, 1.0)],
+        ));
+        pressure.set_component("kafka_lag", 1.0);
+        let mut engine = default_engine();
+        engine.set_scaling_pressure(Arc::clone(&pressure));
+        let shutdown = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        let recovery = started + Duration::from_secs(recovers);
+        let calls = AtomicU64::new(0);
+        // `Ok(true)` for a block delivered, `Ok(false)` for one that fails later.
+        let attempt = || {
+            let is_first = calls.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if tokio::time::Instant::now() >= recovery {
+                    return Ok(true);
+                }
+                match fault {
+                    Unconfirmed => return Ok(false),
+                    Hangs => tokio::time::sleep_until(recovery).await,
+                    FailsThenHangs if !is_first => tokio::time::sleep_until(recovery).await,
+                    Fails | FailsThenHangs => {
+                        return Err(crate::transport::TransportError::Backpressure.into());
+                    }
+                }
+                Ok::<bool, EngineError>(true)
+            }
+        };
+
+        // (second, whether the pressure was up), twice a second.
+        let mut seen = Vec::new();
+        let sampled = async {
+            for _ in 0..(zero.end + 10) * 2 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                seen.push((started.elapsed().as_secs_f64(), pressure.calculate() > 0.0));
+            }
+            shutdown.cancel();
+        };
+        if let Some(blocks) = push_blocks {
+            let blocks = (0..blocks).map(|seq| vec![seq]).collect();
+            let source = HeldSource::new(AckKind::Push, blocks).holding_for(Duration::from_secs(1));
+            let run = engine
+                .pipeline(&source)
+                .shutdown(shutdown.clone())
+                .run_with_pieces(
+                    |batch, _scope| Ok(batch),
+                    |_out: &WorkBatch<_>, pieces: &BlockPieces<'_>| {
+                        let piece = pieces.piece();
+                        let sent = attempt();
+                        async move {
+                            if sent.await? {
+                                piece.report(DeliveryStatus::Delivered);
+                            }
+                            Ok(())
+                        }
+                    },
+                );
+            let (ended, ()) = tokio::join!(run, sampled);
+            ended.expect("clean shutdown");
+        } else {
+            let source = AckedQueueSource::holding(3);
+            let run = engine.run_workbatch(
+                &source,
+                shutdown.clone(),
+                |batch, _scope| Ok(batch),
+                |_out: &WorkBatch<_>| {
+                    let sent = attempt();
+                    async move { sent.await.map(|_| ()) }
+                },
+                CommitMode::Auto,
+                no_ticker(),
+            );
+            let (ended, ()) = tokio::join!(run, sampled);
+            ended.expect("clean shutdown");
+        }
+
+        // The slack is for the backoff and the block under way.
+        let (from, to) = (f64::from(zero.start), f64::from(zero.end));
+        for &(at, up) in &seen {
+            if at < from - 2.0 || at > to + 3.0 {
+                assert!(up, "{name}: 0 at {at} s");
+            } else if at > from + 1.0 && at < to {
+                assert!(!up, "{name}: still up at {at} s");
+            }
+        }
+    }
+}
+
+/// A pipeline of the pressure tests.
+#[cfg(all(feature = "scaling", feature = "governor", feature = "dlq"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Block {
+    /// The hold deadline cuts off all calls but one in 50.
+    MostlyCutOff,
+    /// The hold deadline cuts off every call.
+    AlwaysCutOff,
+    /// The hold deadline passes before the sink confirms each write.
+    ConfirmsLate,
+    /// The DLQ's drain has exited, and each block has a dead letter.
+    DlqClosed,
+    /// The same, and the sink's own writes fail too.
+    DlqClosedAndWritesFail,
+    /// The first of 20 sub-blocks fails once.
+    LongAfterOneFailure,
+    /// The same, for a sink that confirms each through a piece.
+    ConfirmsAfterOneFailure,
+    /// The first of 20 sub-blocks fails after the sink took 14 more.
+    OldWriteFails,
+    /// A write from before 24 taken blocks fails once the source is idle.
+    OldWriteFailsIdle,
+    /// The sink returns `Ok` and never confirms.
+    NeverConfirmed,
+}
+
+/// Only a sink that takes no block zeroes the scaling pressure.
+#[cfg(all(feature = "scaling", feature = "governor", feature = "dlq"))]
+#[tokio::test(start_paused = true)]
+async fn only_the_sink_itself_zeroes_the_scaling_pressure() {
+    use crate::governor::{ByteBudgetConfig, ByteBudgetController};
+    use crate::scaling::{ScalingPressure, ScalingPressureConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dlq_shutdown = CancellationToken::new();
+    let dlq = file_dlq(dir.path(), &dlq_shutdown);
+    dlq_shutdown.cancel();
+    dlq.shutdown().await.unwrap();
+
+    for (block, first_down) in [
+        (Block::MostlyCutOff, None),
+        (Block::AlwaysCutOff, Some(60..62)),
+        (Block::ConfirmsLate, None),
+        (Block::DlqClosed, None),
+        (Block::DlqClosedAndWritesFail, Some(10..13)),
+        (Block::LongAfterOneFailure, None),
+        (Block::ConfirmsAfterOneFailure, None),
+        (Block::OldWriteFails, None),
+        (Block::OldWriteFailsIdle, None),
+        (Block::NeverConfirmed, Some(60..62)),
+    ] {
+        let pressure = Arc::new(ScalingPressure::new(
+            ScalingPressureConfig::default(),
+            Vec::new(),
+        ));
+        let mut engine = default_engine();
+        engine.set_scaling_pressure(Arc::clone(&pressure));
+        let source = match block {
+            Block::MostlyCutOff | Block::AlwaysCutOff | Block::ConfirmsLate => {
+                let blocks = (0..400).map(|seq| vec![seq]).collect();
+                HeldSource::new(AckKind::Push, blocks).holding_for(Duration::from_millis(300))
+            }
+            Block::OldWriteFailsIdle => {
+                let blocks = (0..25).map(|seq| vec![seq]).collect();
+                HeldSource::new(AckKind::Push, blocks).holding_for(Duration::from_millis(300))
+            }
+            Block::DlqClosed | Block::DlqClosedAndWritesFail => {
+                engine = engine.with_dlq(Arc::clone(&dlq));
+                let blocks = (0..400).map(|seq| vec![seq]).collect();
+                HeldSource::new(AckKind::Push, blocks).holding_for(Duration::from_secs(30))
+            }
+            Block::LongAfterOneFailure | Block::ConfirmsAfterOneFailure | Block::OldWriteFails => {
+                let (_, gov) = governed_engine();
+                let one_record = ByteBudgetConfig {
+                    start_bytes: 1,
+                    max_bytes: 1,
+                    nominal_record_bytes: 1,
+                    ..ByteBudgetConfig::default()
+                };
+                engine.set_byte_budget(Arc::new(ByteBudgetController::new(
+                    one_record,
+                    gov.pressure(),
+                )));
+                HeldSource::new(AckKind::Push, vec![(0..20).collect()])
+                    .holding_for(Duration::from_secs(120))
+            }
+            Block::NeverConfirmed => HeldSource::new(AckKind::Pull, vec![vec![0]]),
+        };
+        let shutdown = CancellationToken::new();
+        let kept = parking_lot::Mutex::new(Vec::new());
+        let calls = AtomicU64::new(0);
+        let run = engine
+            .pipeline(&source)
+            .shutdown(shutdown.clone())
+            .run_with_pieces(
+                |batch, _scope| {
+                    Ok(
+                        if matches!(block, Block::DlqClosed | Block::DlqClosedAndWritesFail) {
+                            batch.with_dlq_entries(vec![
+                                crate::transport::filter::FilteredDlqEntry {
+                                    payload: b"poison".to_vec(),
+                                    key: None,
+                                    reason: "filter".into(),
+                                },
+                            ])
+                        } else {
+                            batch
+                        },
+                    )
+                },
+                |_out: &WorkBatch<_>, pieces: &BlockPieces<'_>| {
+                    let call = calls.fetch_add(1, Ordering::Relaxed);
+                    let fails_once = matches!(
+                        block,
+                        Block::LongAfterOneFailure | Block::ConfirmsAfterOneFailure
+                    );
+                    match block {
+                        Block::NeverConfirmed => kept.lock().push(pieces.piece()),
+                        Block::OldWriteFails | Block::OldWriteFailsIdle if call == 0 => {
+                            kept.lock().push(pieces.piece());
+                        }
+                        Block::OldWriteFails if call == 15 => kept.lock().clear(),
+                        Block::DlqClosed | Block::ConfirmsAfterOneFailure => {
+                            pieces.piece().report(DeliveryStatus::Delivered);
+                        }
+                        Block::DlqClosedAndWritesFail => {
+                            pieces.piece().report(DeliveryStatus::Errored);
+                        }
+                        Block::ConfirmsLate => {
+                            let piece = pieces.piece();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                piece.report(DeliveryStatus::Delivered);
+                            });
+                        }
+                        _ => {}
+                    }
+                    let is_quick = matches!(block, Block::ConfirmsLate | Block::OldWriteFailsIdle)
+                        || (block == Block::MostlyCutOff && call % 50 == 49);
+                    async move {
+                        if is_quick {
+                            return Ok(());
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if call == 0 && fails_once {
+                            return Err(crate::transport::TransportError::Backpressure.into());
+                        }
+                        Ok(())
+                    }
+                },
+            );
+        let sampled = async {
+            let mut down = None;
+            for second in 0..70 {
+                if second == 30 && block == Block::OldWriteFailsIdle {
+                    kept.lock().clear();
+                }
+                if down.is_none() && pressure.snapshot().circuit_open {
+                    down = Some(second);
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            kept.lock().clear();
+            shutdown.cancel();
+            down
+        };
+        let (_ended, down) = tokio::join!(run, sampled);
+        let calls = calls.load(Ordering::Relaxed);
+        assert!(calls >= 1, "{block:?}");
+        if let Some(range) = first_down {
+            assert!(
+                down.is_some_and(|at| range.contains(&at)),
+                "{block:?}: {down:?}"
+            );
+        } else {
+            assert_eq!(down, None, "{block:?}");
+            assert!(calls >= 20, "{block:?}: {calls} calls");
+        }
+    }
+}
+
+/// An outage ends with the run that reported it.
+#[cfg(feature = "scaling")]
+#[tokio::test(start_paused = true)]
+async fn a_run_dropped_in_an_outage_ends_it() {
+    use crate::scaling::{ScalingPressure, ScalingPressureConfig};
+
+    let pressure = Arc::new(ScalingPressure::new(
+        ScalingPressureConfig::default(),
+        Vec::new(),
+    ));
+    let mut engine = default_engine();
+    engine.set_scaling_pressure(Arc::clone(&pressure));
+    let source = AckedQueueSource::holding(1);
+    {
+        let run = engine.run_workbatch(
+            &source,
+            CancellationToken::new(),
+            |batch, _scope| Ok(batch),
+            |_out: &WorkBatch<_>| {
+                std::future::ready(Err(crate::transport::TransportError::Backpressure.into()))
+            },
+            CommitMode::Auto,
+            no_ticker(),
+        );
+        tokio::pin!(run);
+        run_for(run.as_mut(), Duration::from_secs(20)).await;
+        assert!(pressure.snapshot().circuit_open);
+    }
+    assert!(!pressure.snapshot().circuit_open);
+}
+
 /// How a scripted pipeline run fails its first block.
 #[derive(Debug, Clone, Copy)]
 enum Failure {
@@ -4759,7 +5097,10 @@ async fn small_ceiling_kafka_sender() -> crate::transport::kafka::KafkaTransport
 
 /// A `process` that grows the record with seq 1 past [`SMALL_CEILING`].
 #[cfg(feature = "transport-kafka")]
-#[allow(clippy::unnecessary_wraps)] // the run loops' process returns a Result
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "a process function returns a `Result`"
+)]
 fn grow_seq_one_past_the_ceiling(
     batch: WorkBatch<crate::transport::memory::MemoryToken>,
     _scope: &BatchScope<'_>,
@@ -5034,7 +5375,10 @@ async fn dlq_lines(dir: &std::path::Path) -> usize {
 
 /// A `process` that dead-letters the record with seq 1.
 #[cfg(feature = "dlq")]
-#[allow(clippy::unnecessary_wraps)] // the run loops' process returns a Result
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "a process function returns a `Result`"
+)]
 fn dead_letter_seq_one(
     batch: WorkBatch<crate::transport::memory::MemoryToken>,
     _scope: &BatchScope<'_>,
@@ -5115,8 +5459,8 @@ async fn a_refused_dlq_write_is_retried_with_the_block_held() {
 }
 
 /// An entry no DLQ backend can ever hold is dropped and counted, not retried:
-/// a Kafka-only DLQ whose ceiling the base64 entry is over, with no payload
-/// cap to bring it under.
+/// a Kafka-only DLQ whose ceiling the base64 entry is over, with a payload cap
+/// too high to bring it under.
 #[cfg(all(feature = "dlq-kafka", feature = "metrics"))]
 #[tokio::test(flavor = "current_thread")]
 async fn a_dead_letter_no_dlq_backend_can_hold_is_dropped_and_counted() {
@@ -5136,7 +5480,7 @@ async fn a_dead_letter_no_dlq_backend_can_hold_is_dropped_and_counted() {
             enabled: true,
             ..crate::dlq::KafkaDlqConfig::default()
         },
-        max_payload_bytes: None,
+        max_payload_bytes: Some(usize::MAX),
         ..crate::dlq::DlqConfig::default()
     };
     let dlq_shutdown = CancellationToken::new();
@@ -5417,6 +5761,7 @@ async fn a_record_the_sink_refuses_reaches_the_dlq_with_its_reason() {
     assert_eq!(lines.len(), 1, "{lines:?}");
     let entry: serde_json::Value = serde_json::from_str(&lines[0]).expect("a JSON line");
     assert_eq!(entry["reason"], REFUSAL, "{entry}");
+    assert_eq!(entry["service"], "svc", "the app's name");
     dlq_shutdown.cancel();
 }
 

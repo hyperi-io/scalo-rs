@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "one table of every part a signature covers"
     )]

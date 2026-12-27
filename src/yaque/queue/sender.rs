@@ -9,11 +9,11 @@ use std::io::{self, IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::{Options, scan, segment_filename, segments};
+use super::{Options, Scan, scan, segment_filename, segments};
 use crate::spool_codec::is_full;
 use crate::yaque::count;
 use crate::yaque::header::{EOF, Header, MAX_LEN};
-use crate::yaque::state::QueueState;
+use crate::yaque::state::{Persistence, QueueState};
 use crate::yaque::sync::{FileGuard, Shared};
 
 /// The sending half of a queue.
@@ -37,7 +37,8 @@ impl Sender {
     /// A torn entry at its end, left by a kill or a full disk, is cut off,
     /// and a segment already closed by its end marker is followed by a new one.
     /// From a damaged header on, the bytes go to `options.damaged_tail` first,
-    /// since no entry past it can be found.
+    /// since no entry past it can be found. Damage behind the saved read
+    /// position cuts nothing off.
     pub(crate) fn open(
         base: &Path,
         options: Options,
@@ -52,7 +53,7 @@ impl Sender {
         shared.add_disk(disk);
         let newest = numbers.last().copied().unwrap_or(0);
         let path = segment_filename(base, newest);
-        let found = match scan(&path, 0, options.whole, None, options.shortest()) {
+        let found = match scan_unread(base, newest, options) {
             Ok(found) => Some(found),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -270,14 +271,35 @@ impl Sender {
     }
 }
 
+/// Walks the newest segment from the saved read position, because a damaged
+/// header the reader is past can name a length that ends inside a later entry.
+fn scan_unread(base: &Path, newest: u64, options: Options) -> io::Result<Scan> {
+    let path = segment_filename(base, newest);
+    let scan_from = |from| scan(&path, from, options.whole, None, options.shortest());
+    let len = std::fs::metadata(&path)?.len();
+    let saved = Persistence::open(base)?.1;
+    let Some(saved) = saved.filter(|s| s.segment == newest && s.position <= len) else {
+        return scan_from(0);
+    };
+    if saved.position == len {
+        // From the end of the file an end marker before it isn't seen.
+        let found = scan_from(0)?;
+        if found.sealed {
+            return Ok(found);
+        }
+    }
+    scan_from(saved.position)
+}
+
 /// Opens segment `number` for writing, creating it, without truncating it.
-/// Not append mode, which Windows opens without the rights to cut or sync.
+/// Not append mode, which Windows opens without the rights to cut or sync. On
+/// unix the owner alone reads a new one, whatever the directory allows.
 fn open_segment(base: &Path, number: u64) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(segment_filename(base, number))
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(segment_filename(base, number))
 }
 
 #[cfg(test)]

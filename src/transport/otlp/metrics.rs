@@ -52,8 +52,20 @@ impl OtlpMetricExporter {
     ///
     /// # Errors
     ///
-    /// `TransportError::Config` when built outside a Tokio runtime.
+    /// `TransportError::Config` when built outside a Tokio runtime, or when the
+    /// transport dials one of the app's own `ServiceApp::otlp_listeners`.
     pub fn new(transport: Arc<OtlpTransport>) -> TransportResult<Self> {
+        #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+        if let Some(own) = transport
+            .dialled
+            .as_deref()
+            .and_then(crate::otel_endpoint::own_listener)
+        {
+            return Err(TransportError::Config(format!(
+                "this app receives OTLP at {own}, so it would take in its own metrics. Set \
+                 transport.otlp.endpoint, or connect_to where it is set, to a collector"
+            )));
+        }
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             TransportError::Config(
                 "OTLP: a metric exporter is built inside a Tokio runtime".to_string(),

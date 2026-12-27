@@ -8,7 +8,7 @@
 
 //! The one check a contract passes before an artefact is generated from it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::contract::{DeploymentContract, PortCondition, PortContract, WritablePath};
 use super::error::DeploymentError;
@@ -114,6 +114,7 @@ impl DeploymentContract {
         }
         self.check_security()?;
         self.check_addons()?;
+        self.check_apt_repos()?;
         if let Some((field, reason)) = self.memory.as_ref().and_then(super::MemoryProfile::fault) {
             return Err(invalid(format!("memory.{field}"), reason));
         }
@@ -204,6 +205,40 @@ impl DeploymentContract {
                     "is the app's binary or another add-on's name, and both install to \
                      /usr/local/bin"
                         .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `native_deps.apt_repos` half of [`validate`](Self::validate).
+    fn check_apt_repos(&self) -> Result<(), DeploymentError> {
+        let mut lists = BTreeMap::new();
+        for (index, repo) in self.native_deps.apt_repos.iter().enumerate() {
+            let field = |part: &str| format!("native_deps.apt_repos[{index}].{part}");
+            let pin = &repo.key_fingerprint;
+            let hex = |b: u8| b.is_ascii_digit() || matches!(b, b'A'..=b'F');
+            let whole = matches!(pin.len(), 40 | 64) && pin.bytes().all(hex);
+            if !whole && !pin.is_empty() {
+                return Err(invalid(
+                    field("key_fingerprint"),
+                    format!(
+                        "{pin:?} is not a fingerprint: write the primary key's as uppercase hex \
+                         with no spaces, or leave it empty to skip the check. It takes 40 or 64 \
+                         digits"
+                    ),
+                ));
+            }
+            let list = std::path::Path::new(&repo.keyring).file_stem();
+            if let Some(first) = lists.insert(list, index) {
+                return Err(invalid(
+                    field("keyring"),
+                    format!(
+                        "{:?} has the file name of native_deps.apt_repos[{first}]'s keyring, and \
+                         each repo's sources list is named after it. Give each repo a keyring \
+                         name of its own",
+                        repo.keyring
+                    ),
                 ));
             }
         }
@@ -868,6 +903,49 @@ mod tests {
             bad.addons = vec![tool.clone()];
             change(&mut bad);
             assert_eq!(refused_field(&bad), field, "{what}");
+        }
+    }
+
+    /// Each APT repo needs a keyring name of its own and a pin that can match.
+    #[test]
+    fn apt_repos_are_checked_and_numbered() {
+        let repo = |keyring: &str, pin: &str| crate::deployment::AptRepoContract {
+            key_url: "https://apt.vendor.example/archive.key".into(),
+            keyring: keyring.into(),
+            url: "https://apt.vendor.example/deb".into(),
+            codename: String::new(),
+            key_fingerprint: pin.into(),
+            packages: vec![],
+            install_env: BTreeMap::default(),
+        };
+        let pin = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let mut ok = contract();
+        ok.native_deps.apt_repos = vec![repo("/k/a.gpg", pin), repo("/k/b.gpg", "")];
+        ok.validate().unwrap();
+
+        for (what, second, field) in [
+            ("one keyring", repo("/k/a.gpg", pin), "keyring"),
+            (
+                "one name in two folders",
+                repo("/etc/a.asc", pin),
+                "keyring",
+            ),
+            (
+                "lowercase",
+                repo("/k/b.gpg", &pin.to_lowercase()),
+                "key_fingerprint",
+            ),
+            ("spaces", repo("/k/b.gpg", "0123 4567"), "key_fingerprint"),
+            (
+                "a short id",
+                repo("/k/b.gpg", "89ABCDEF"),
+                "key_fingerprint",
+            ),
+        ] {
+            let mut bad = contract();
+            bad.native_deps.apt_repos = vec![repo("/k/a.gpg", pin), second];
+            let want = format!("native_deps.apt_repos[1].{field}");
+            assert_eq!(refused_field(&bad), want, "{what}");
         }
     }
 }

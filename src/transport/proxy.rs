@@ -245,6 +245,22 @@ impl ProxyDialer {
         }
     }
 
+    /// Whether the connection to `url` goes through the proxy.
+    #[cfg(all(
+        feature = "transport-otlp",
+        any(feature = "otel-metrics", feature = "otel-tracing")
+    ))]
+    pub(crate) fn covers(&self, url: &reqwest::Url) -> bool {
+        let scheme = match url.scheme() {
+            "https" => Scheme::Tls,
+            _ => Scheme::Plain,
+        };
+        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+            return false;
+        };
+        self.route(scheme, host, port).is_some()
+    }
+
     fn route(&self, scheme: Scheme, host: &str, port: u16) -> Option<Route> {
         self.routes.as_ref()?.route(scheme, host, port)
     }

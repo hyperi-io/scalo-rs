@@ -94,7 +94,7 @@ pub struct GrpcConfig {
     pub max_message_size: usize,
 
     /// Records and headers one `RouteBatch` may hold, a header counting as
-    /// one. The receiver refuses a message past it with `ResourceExhausted`
+    /// one. The receiver refuses a message past it with `OutOfRange`
     /// before decoding it, and the sender splits a block to stay within it.
     /// A Vector push counts its events, log fields, map entries, list items
     /// and metric tags against it the same way.
@@ -102,7 +102,7 @@ pub struct GrpcConfig {
     /// no limit. Default 1,000,000, about 100 MiB decoded.
     pub max_batch_records: usize,
 
-    /// Payload bytes the receive queue holds before a push is refused with
+    /// Payload, key and header bytes the receive queue holds before a push is refused with
     /// `ResourceExhausted`, or `Unavailable` for a Vector push, which senders
     /// retry. A push into an empty queue is always taken. `0` turns it off.
     /// Default 64 MiB.
@@ -133,8 +133,9 @@ pub struct GrpcConfig {
     /// turns the PING off. Default 60 s.
     pub http2_keepalive_interval_ms: u64,
 
-    /// How long a PING may go unanswered before the server closes the
-    /// connection, in milliseconds. Default 20 s.
+    /// How long a PING may go unanswered, or a new connection go without its
+    /// HTTP/2 preface, before the server closes it, in milliseconds. `0` waits
+    /// for the preface for ever. Default 20 s.
     pub http2_keepalive_timeout_ms: u64,
 
     /// A deadline on each received request, in milliseconds, past which the

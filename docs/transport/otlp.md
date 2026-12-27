@@ -100,7 +100,7 @@ let provider = SdkMeterProvider::builder()
 
 ## Log rows
 
-`log_rows` turns a received `ExportLogsServiceRequest`, decoded from protobuf or OTLP/JSON, into one `LogRow` per log record. A row has the columns of the OpenTelemetry Collector's ClickHouse exporter logs table, in its order, with the values the exporter writes. `serde_json::to_writer(&mut body, &row)` gives one `JSONEachRow` line, each map column a JSON object.
+`log_rows` turns a received `ExportLogsServiceRequest`, decoded from protobuf or OTLP/JSON, into one `LogRow` per log record. A row has the columns of the OpenTelemetry Collector's ClickHouse exporter logs table, in its order, with the values the exporter writes. `serde_json::to_writer(&mut body, &row)` gives one `JSONEachRow` row, each map column a JSON object. Push a `\n` after each. `iter_log_rows` gives the same rows built one at a time, for an app that writes each and drops it. Both take `transport::otlp::ExportLogsServiceRequest`, which scalo re-exports. Its JSON decoder takes `bytesValue` as padded standard base64 and `doubleValue` as a number, so it rejects a request with the string `"NaN"` there.
 
 - `Timestamp`: `time_unix_nano`, else `observed_time_unix_nano` when it's zero, as `YYYY-MM-DD hh:mm:ss.fffffffff` in UTC. Zero in both is the epoch. A count past `i64::MAX` nanoseconds (2262-04-11) stays at the column's last instant.
 - `TraceId` and `SpanId`: lowercase hex, empty when absent, all zero or not 16 and 8 bytes. `TraceFlags` and `SeverityNumber` are the low 8 bits of `flags` and of the number.

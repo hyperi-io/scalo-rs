@@ -23,8 +23,9 @@ use crate::scaling::ScalingPressure;
 /// How often a feed reads its source.
 pub(crate) const FEED_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Copies the memory guard's reading into the pressure's memory gate, and into
-/// the `scaling_memory_pressure` gauge under `service-metrics`.
+/// Copies the memory guard's reading into the pressure's memory gate. Under
+/// `service-metrics` it sets the `scaling_memory_pressure` gauge, and
+/// `scaling_circuit_open` for an outage the batch engine reports.
 struct MemoryFeed {
     pressure: Arc<ScalingPressure>,
     guard: Arc<MemoryGuard>,
@@ -37,9 +38,13 @@ impl PeriodicTask for MemoryFeed {
         let (used, limit) = (self.guard.current_bytes(), self.guard.limit_bytes());
         self.pressure.set_memory(used, limit);
         #[cfg(feature = "service-metrics")]
-        if limit > 0 {
+        {
+            if limit > 0 {
+                self.gauge
+                    .scaling_memory_pressure(used as f64 / limit as f64);
+            }
             self.gauge
-                .scaling_memory_pressure(used as f64 / limit as f64);
+                .scaling_circuit_open(self.pressure.is_sink_down());
         }
         Ok(())
     }
@@ -82,7 +87,8 @@ where
         let open = (self.open)().await;
         self.pressure.set_circuit_open(open);
         #[cfg(feature = "service-metrics")]
-        self.gauge.scaling_circuit_open(open);
+        self.gauge
+            .scaling_circuit_open(self.pressure.is_sink_down());
         Ok(())
     }
 }

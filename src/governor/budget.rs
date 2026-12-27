@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::gate::SLICE_BYTES;
 use super::source::UnifiedPressure;
 
 /// Default [`ByteBudgetConfig::ema_alpha`], the smoothing of saturation's byte term.
@@ -220,10 +221,10 @@ impl ByteBudgetController {
         let cur = self.budget.load(Ordering::Relaxed);
         // f64 math then back to u64. Budgets are well under 2^52 so this is
         // lossless in the operating range. `floor()` then clamp.
-        #[allow(
-            clippy::cast_precision_loss,
+        #[expect(
             clippy::cast_sign_loss,
-            clippy::cast_possible_truncation
+            clippy::cast_possible_truncation,
+            reason = "the cast saturates, and neither the budget nor the factor is negative"
         )]
         let scaled = (cur as f64 * self.cfg.md_factor).floor() as u64;
         let next = scaled.max(self.cfg.min_bytes());
@@ -236,7 +237,9 @@ impl ByteBudgetController {
     /// The shrunk budget, except across the release window a hold past
     /// `max_hold` opens: from the moment the hold is due until a block brings
     /// records in, a receive gets at least `start_bytes`, so one window drains
-    /// a block rather than the few records the floor holds.
+    /// a block rather than the few records the floor holds. While a gate gives
+    /// its source a second chance, a receive gets at least `start_bytes`, or 4 MiB
+    /// when that is less.
     #[must_use]
     pub fn byte_budget(&self) -> u64 {
         let budget = self.budget.load(Ordering::Relaxed);
@@ -244,6 +247,8 @@ impl ByteBudgetController {
             || self.pressure.expired_holds() != self.windows_served.load(Ordering::Acquire);
         if window {
             budget.max(self.cfg.start_bytes)
+        } else if self.pressure.in_second_chance() {
+            budget.max(self.cfg.start_bytes.min(SLICE_BYTES))
         } else {
             budget
         }
@@ -274,10 +279,6 @@ impl ByteBudgetController {
     /// was called with. The batch engine calls it on every governed receive.
     /// An app that runs its receive loop outside the engine calls it after
     /// each receive.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "counts and budgets are far below 2^52, so the casts are exact"
-    )]
     pub fn note_receive(&self, records: usize, bytes: u64, max_records: usize, max_bytes: u64) {
         let by_records = records as f64 / max_records.max(1) as f64;
         // A receive keeps the record that crosses the budget, so bytes can pass it.
@@ -556,6 +557,23 @@ mod tests {
         assert_eq!(ctl.byte_budget(), 1_000, "the next hold, not yet due");
         now.store(60_000_000_000, Ordering::Relaxed);
         assert_eq!(ctl.byte_budget(), 10_000, "the next window");
+    }
+
+    /// A second chance gets the start budget whatever the holds before it left,
+    /// and the budget is back at the floor once it is over.
+    #[test]
+    fn a_second_chance_receives_the_start_budget() {
+        let (ctl, _gate, now) = held_at_floor();
+        ctl.pressure.start_second_chance(Duration::from_secs(2));
+        assert_eq!(ctl.byte_budget(), 10_000);
+        ctl.budget.store(20_000, Ordering::Relaxed);
+        assert_eq!(ctl.byte_budget(), 20_000, "never lowered");
+        ctl.budget.store(1_000, Ordering::Relaxed);
+        ctl.pressure.start_second_chance(Duration::from_secs(1));
+        now.store(1_500_000_000, Ordering::Relaxed);
+        assert_eq!(ctl.byte_budget(), 10_000, "a shorter one doesn't end it");
+        now.store(2_000_000_000, Ordering::Relaxed);
+        assert_eq!(ctl.byte_budget(), 1_000, "it ran out");
     }
 
     /// A driver folds a block between two receives. When the hold expires

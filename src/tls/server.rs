@@ -42,8 +42,8 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use super::TlsError;
 use super::profile::ProfileSettings;
+use super::{TlsError, check_path};
 use crate::crypto::KeyShare;
 use crate::tls_config::{ClientAuth, ServerTlsConfig};
 
@@ -475,7 +475,7 @@ impl Part {
 #[derive(Clone, Copy)]
 enum Source<'a> {
     /// One file, or several read as one PEM in order.
-    Files(&'a [PathBuf]),
+    Files(&'a [PathBuf], Part),
     Secret(&'a str, Part),
 }
 
@@ -490,7 +490,7 @@ impl<'a> Source<'a> {
                 file: part.file_field(),
                 secret: part.secret_field(),
             }),
-            (false, None) => Ok(Some(Self::Files(files))),
+            (false, None) => Ok(Some(Self::Files(files, part))),
             (true, Some(spec)) => Ok(Some(Self::Secret(spec, part))),
             (true, None) => Ok(None),
         }
@@ -511,9 +511,10 @@ impl<'a> Source<'a> {
 
     async fn read(self) -> Result<Vec<u8>, TlsError> {
         match self {
-            Self::Files(paths) => {
+            Self::Files(paths, part) => {
                 let mut pem = Vec::new();
                 for path in paths {
+                    check_path(part.file_field(), path)?;
                     let bytes = tokio::fs::read(path).await.map_err(|e| TlsError::PemRead {
                         path: path.clone(),
                         reason: e.to_string(),
@@ -577,7 +578,12 @@ impl<'a> Sources<'a> {
                 });
             }
             // With client_auth none a CA checks nothing, so it is not read.
-            (ClientAuth::None, Some(_)) => None,
+            (ClientAuth::None, Some(_)) => {
+                for path in &config.ca_files {
+                    check_path("ca_files", path)?;
+                }
+                None
+            }
             (_, ca) => ca,
         };
         Ok(Self { cert, key, ca })
@@ -620,6 +626,17 @@ impl Material {
     }
 }
 
+/// Every certificate in `pem`. The parser's error can quote the input, and the
+/// file may hold the key too, so the error says only `what` is malformed.
+fn certificates(what: &'static str, pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<_, _>>()
+        .map_err(|_| TlsError::InvalidPem {
+            what,
+            reason: "malformed PEM: each BEGIN and END line needs a line of its own".to_string(),
+        })
+}
+
 /// Parse a PEM chain and key into a certificate rustls can serve, refusing a
 /// key that does not match the leaf.
 fn certified_key(
@@ -627,12 +644,7 @@ fn certified_key(
     key_pem: &[u8],
     provider: &CryptoProvider,
 ) -> Result<CertifiedKey, TlsError> {
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
-        .collect::<Result<_, _>>()
-        .map_err(|e| TlsError::InvalidPem {
-            what: "certificate",
-            reason: e.to_string(),
-        })?;
+    let chain = certificates("certificate", cert_pem)?;
     if chain.is_empty() {
         return Err(TlsError::InvalidPem {
             what: "certificate",
@@ -642,7 +654,7 @@ fn certified_key(
     // The parser's error can quote the input, so it is not passed on.
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| TlsError::InvalidPem {
         what: "private key",
-        reason: "no PKCS#1, PKCS#8 or SEC1 private key in the PEM data".to_string(),
+        reason: super::NO_KEY.to_string(),
     })?;
     CertifiedKey::from_der(chain, key, provider)
         .map_err(|e| TlsError::Build(format!("certificate and private key: {e}")))
@@ -658,12 +670,7 @@ fn client_verifier(
         return Ok(WebPkiClientVerifier::no_client_auth());
     }
     let ca_pem = ca_pem.ok_or(TlsError::ClientCaRequired { mode })?;
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
-        .collect::<Result<_, _>>()
-        .map_err(|e| TlsError::InvalidPem {
-            what: "client CA",
-            reason: e.to_string(),
-        })?;
+    let certs = certificates("client CA", ca_pem)?;
     let mut roots = RootCertStore::empty();
     let (added, _ignored) = roots.add_parsable_certificates(certs);
     if added == 0 {
@@ -700,7 +707,13 @@ fn build_server_config(
     Ok(config)
 }
 
-#[cfg_attr(not(feature = "metrics-core"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "metrics-core"),
+    allow(
+        unused_variables,
+        reason = "`group` is read only with the `metrics-core` feature"
+    )
+)]
 fn record_handshake(
     protocol: Option<ProtocolVersion>,
     group: Option<NamedGroup>,
@@ -726,20 +739,35 @@ fn record_handshake(
     }
 }
 
+/// Shortest gap between two logged handshake failures, in ms.
+#[cfg(feature = "logger")]
+const FAILURE_LOG_INTERVAL_MS: u64 = 10_000;
+
+/// When a handshake failure was last logged. The peer is not part of it: a scan
+/// from many addresses is one line, not one a source.
+#[cfg(feature = "logger")]
+static FAILURE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count a failed handshake, and log its security event for the first in 10 s.
 fn record_handshake_failure(reason: &'static str, peer: Option<SocketAddr>, detail: &str) {
     tracing::debug!(peer = ?peer, reason, error = detail, "TLS handshake failed");
     #[cfg(feature = "metrics-core")]
     metrics::counter!("tls_handshake_failures_total", "reason" => reason).increment(1);
     #[cfg(feature = "logger")]
-    crate::logger::security::tls_event(
-        "handshake",
-        crate::logger::security::SecurityOutcome::Failure,
-        Some(detail),
-        peer.map(|p| p.ip()),
-    );
+    if crate::logger::log_debounced(&FAILURE_LOGGED, FAILURE_LOG_INTERVAL_MS) {
+        crate::logger::security::tls_event(
+            "handshake",
+            crate::logger::security::SecurityOutcome::Failure,
+            Some(detail),
+            peer.map(|p| p.ip()),
+        );
+    }
 }
 
-#[cfg_attr(not(feature = "metrics-core"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "metrics-core"),
+    allow(unused_variables, reason = "read only with the `metrics-core` feature")
+)]
 fn record_reload(result: &'static str) {
     #[cfg(feature = "metrics-core")]
     metrics::counter!("tls_certificate_reloads_total", "result" => result).increment(1);

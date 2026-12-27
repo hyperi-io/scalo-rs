@@ -172,10 +172,12 @@ impl YamlError {
 
     /// The failing line of `source`, with a caret under the column.
     ///
-    /// A value under a key whose name looks secret (`password`, `token`,
-    /// `key`, `auth` and the rest of scalo's sensitive-name list), or under a
-    /// parent key that does, is replaced with `***REDACTED***`. Only the one
-    /// line is shown. Empty when the error has no line.
+    /// The line is shown when it reads `key: value` and neither its key nor one
+    /// it sits under looks secret (`password`, `token`, `key`, `auth` and the
+    /// rest of scalo's sensitive-name list). Otherwise its value, or the whole
+    /// line, is `***REDACTED***`. That covers a quoted key, a `{..}` or `[..]`, a
+    /// list item with no key, a comment, and PEM text or a line break where a
+    /// path belongs. Only the one line is shown. Empty when the error has no line.
     ///
     /// Meant for a person at a terminal, such as `config-check`. Logs take
     /// the `Display` form, which quotes nothing.
@@ -184,6 +186,8 @@ impl YamlError {
         let Some(line_no) = self.line else {
             return String::new();
         };
+        // The parser ends a line at a lone `\r` too.
+        let source = source.replace("\r\n", "\n").replace('\r', "\n");
         let lines: Vec<&str> = source.lines().collect();
         let Some(index) = usize::try_from(line_no - 1)
             .ok()
@@ -191,11 +195,8 @@ impl YamlError {
         else {
             return String::new();
         };
-        let shown = if under_sensitive_key(&lines, index) {
-            masked(lines[index])
-        } else {
-            printable(lines[index])
-        };
+        let is_pasted = self.message.contains(crate::sensitive::PASTED);
+        let shown = shown(&lines, index, is_pasted);
 
         let gutter = line_no.to_string();
         let pad = " ".repeat(gutter.len());
@@ -212,26 +213,84 @@ impl YamlError {
     }
 }
 
-/// Whether line `index`, or any key it sits under, names a secret.
-fn under_sensitive_key(lines: &[&str], index: usize) -> bool {
-    if crate::sensitive::is_sensitive_name(key_of(lines[index].trim_start())) {
-        return true;
+/// The line at `index`, with what could be secret masked.
+///
+/// It is shown when it and every line it sits under read `key: value` with a
+/// plain key that names no secret. A quoted key, a `{..}` or a `? key` can spell
+/// a secret's name in ways that take a parser to read, so those are masked.
+fn shown(lines: &[&str], index: usize, is_pasted: bool) -> String {
+    let line = lines[index];
+    let lead = &line[..indentation(line)];
+    let is_loose = is_inside_a_value(&lines[..index]) || under_unshown_key(lines, index);
+    let Some((key, value)) = plain_key(&line[lead.len()..]).filter(|_| !is_loose) else {
+        return format!("{lead}{MASK}");
+    };
+    if is_pasted || crate::sensitive::is_sensitive_name(key) || value.contains(['{', '[', '#']) {
+        return format!("{} {MASK}", &line[..line.len() - value.len()]);
     }
+    printable(line)
+}
+
+/// The key of a `key: value` line, past any `- `, and the text after its colon.
+/// `None` unless the key is letters, digits, `_`, `-`, `.` and `/`.
+fn plain_key(trimmed: &str) -> Option<(&str, &str)> {
+    let mut item = trimmed;
+    while let Some(rest) = item.strip_prefix("- ") {
+        item = rest.trim_start();
+    }
+    let (key, value) = item.split_once(':')?;
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    let is_key = !key.is_empty() && key.chars().all(is_plain);
+    (is_key && (value.is_empty() || value.starts_with(' '))).then_some((key, value))
+}
+
+/// Whether `lines` leave a `{`, a `[` or a quoted value open, inside which
+/// indentation says nothing.
+fn is_inside_a_value(lines: &[&str]) -> bool {
+    let mut depth = 0_usize;
+    for line in lines {
+        for c in line.chars() {
+            match c {
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let value = plain_key(line.trim_start()).map_or(*line, |(_, value)| value);
+        let value = value.trim_start_matches(['-', ' ']);
+        if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\''))
+            && value.matches(quote).count() == 1
+        {
+            return true;
+        }
+    }
+    depth > 0
+}
+
+/// Whether a line `index` sits under names a secret, or has no plain key.
+fn under_unshown_key(lines: &[&str], index: usize) -> bool {
     let mut indent = indentation(lines[index]);
+    let mut is_item = lines[index].trim_start().starts_with('-');
     for line in lines[..index].iter().rev() {
         let trimmed = line.trim_start();
-        if indent == 0 {
+        if indent == 0 && !is_item {
             break;
         }
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let parent_indent = indentation(line);
-        if parent_indent < indent {
-            if crate::sensitive::is_sensitive_name(key_of(trimmed)) {
+        // A list may sit at the same indent as the key that owns it.
+        let owns_list = is_item && parent_indent == indent && !trimmed.starts_with('-');
+        if parent_indent < indent || owns_list {
+            let is_shown = trimmed == "-"
+                || plain_key(trimmed)
+                    .is_some_and(|(key, _)| !crate::sensitive::is_sensitive_name(key));
+            if !is_shown {
                 return true;
             }
             indent = parent_indent;
+            is_item = trimmed.starts_with('-');
         }
     }
     false
@@ -240,21 +299,6 @@ fn under_sensitive_key(lines: &[&str], index: usize) -> bool {
 /// Leading spaces on a line.
 fn indentation(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
-}
-
-/// The key of a `key: value` line, with any `- ` item marker removed.
-fn key_of(trimmed: &str) -> &str {
-    let item = trimmed.trim_start_matches(['-', ' ']);
-    item.split_once(':').map_or(item, |(key, _)| key)
-}
-
-/// The line with everything after its key replaced by the mask.
-fn masked(line: &str) -> String {
-    let lead = &line[..indentation(line)];
-    match line.split_once(':') {
-        Some((key, _)) => format!("{}: {MASK}", printable(key)),
-        None => format!("{lead}{MASK}"),
-    }
 }
 
 /// The line with control characters escaped, so it cannot drive a terminal.

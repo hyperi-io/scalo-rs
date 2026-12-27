@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use grippo::json::{Kind, read_keys};
+use serde_json::Value as Json;
 
 /// Stands in for a value the cap left no room for.
 pub(crate) const ELIDED: &str = "<elided>";
@@ -90,6 +91,9 @@ pub(super) struct Cut {
     /// the members left in it.
     /// `None` for a text line, which is cut at its end.
     members: Option<Vec<(Object, usize)>>,
+    /// The objects of a JSON line with a member that no longer says what the
+    /// others are.
+    unkinded: Vec<Object>,
 }
 
 /// The objects of a JSON line that hold what a caller logged.
@@ -129,6 +133,7 @@ pub(super) fn cap(line: &mut Vec<u8>, max: usize, is_json: bool) -> Option<Cut> 
     let cut = (keep < plain.len()).then(|| Cut {
         short: [&plain[..keep], &end].concat(),
         members: None,
+        unkinded: Vec::new(),
     });
     plain.truncate(window_end(&plain, keep, false));
     plain.extend_from_slice(&end);
@@ -138,7 +143,9 @@ pub(super) fn cap(line: &mut Vec<u8>, max: usize, is_json: bool) -> Option<Cut> 
 
 impl Cut {
     /// End each cut string of the scrubbed `line` where `short`, scrubbed too,
-    /// stops agreeing with it.
+    /// stops agreeing with it. Then elide the long numbers in the text beside a
+    /// lost `type`, once the scrub has read them: a token with its digits gone
+    /// matches no rule.
     pub(super) fn close(&self, line: &mut Vec<u8>) {
         let short = &self.short;
         let Some(members) = &self.members else {
@@ -172,6 +179,17 @@ impl Cut {
             }
         }
         apply(line, edits);
+
+        let mut numbers = Vec::new();
+        for &object in &self.unkinded {
+            for value in values(line, object).unwrap_or_default() {
+                let text = serde_json::from_slice::<String>(&line[value.at.clone()]).ok();
+                if let Some(safe) = text.and_then(|text| without_numbers(&text)) {
+                    numbers.push((value.at, Json::from(safe).to_string()));
+                }
+            }
+        }
+        apply(line, numbers);
     }
 }
 
@@ -326,6 +344,10 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     }
     // One can take a name the other goes by.
     while elide_unnamed(line, &mut values) | elide_unkinded(line, &mut values) {}
+    let unkinded = Object::ALL
+        .into_iter()
+        .filter(|&object| lost_kind(line, &values, object))
+        .collect();
     let without_spans = body
         - edits
             .iter()
@@ -374,6 +396,7 @@ fn cap_json(line: &mut Vec<u8>, max: usize) -> Option<Cut> {
     Some(Cut {
         short,
         members: Some(cut),
+        unkinded,
     })
 }
 
@@ -409,7 +432,7 @@ pub(crate) fn holds_json(text: &str) -> bool {
 }
 
 /// [`holds_json`] of a string as JSON writes it, quotes and all. One that can't
-/// be read counts as JSON.
+/// be read counts as JSON, and so does a value that isn't a string.
 fn string_holds_json(string: &[u8]) -> bool {
     serde_json::from_slice::<String>(string).map_or(true, |text| holds_json(&text))
 }
@@ -436,19 +459,25 @@ fn elide_unnamed(line: &[u8], values: &mut [Value]) -> bool {
     changed
 }
 
-/// Elide each member holding a long number in an object that has lost its
-/// `type`: the scrub masks a bare card number beside `"type": "debit card"`. Returns
-/// whether that changed any.
+/// Whether `object` has lost a member that says what the others are.
+fn lost_kind(line: &[u8], values: &[Value], object: Object) -> bool {
+    values.iter().any(|value| {
+        value.object == object && value.fate != Fate::Whole && gives_kind(&value.key(line))
+    })
+}
+
+/// Elide each number and JSON text that holds a long number, in an object that
+/// has lost its `type`: the scrub masks a bare card number beside
+/// `"type": "debit card"`. Returns whether that changed any.
 fn elide_unkinded(line: &[u8], values: &mut [Value]) -> bool {
     let mut changed = false;
     for object in Object::ALL {
-        let lost = values.iter().any(|value| {
-            value.object == object
-                && matches!(value.fate, Fate::Elided | Fate::Gone)
-                && gives_kind(&value.key(line))
-        });
+        if !lost_kind(line, values, object) {
+            continue;
+        }
         for value in values.iter_mut().filter(|value| value.object == object) {
-            if lost && holds_number(&line[value.at.clone()]) {
+            let text = &line[value.at.clone()];
+            if holds_number(text) && string_holds_json(text) {
                 changed |= value.elide();
             }
         }
@@ -468,7 +497,153 @@ pub(crate) fn gives_kind(key: &str) -> bool {
 
 /// Whether `text` holds the digits of a card or an account.
 pub(crate) fn holds_number(text: &[u8]) -> bool {
-    text.iter().filter(|byte| byte.is_ascii_digit()).count() >= 6
+    let text = String::from_utf8_lossy(text);
+    text.chars().filter(|c| c.is_numeric()).count() >= 6
+}
+
+/// The scrubbed `text` with [`ELIDED`] for each number that may be a card's or an
+/// account's, or `None` when it has none. An IPv4 address stays, and so does the
+/// hash in a token the scrub wrote. It is never longer than `text`.
+pub(crate) fn without_numbers(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut from, mut at) = (0, 0);
+    while at < text.len() {
+        if let Some(end) = address_end(text.as_bytes(), at).or_else(|| hash_end(text, at)) {
+            elide_runs(&text[from..at], &mut out);
+            out.push_str(&text[at..end]);
+            (from, at) = (end, end);
+        } else {
+            at = text.ceil_char_boundary(at + 1);
+        }
+    }
+    elide_runs(&text[from..], &mut out);
+    (out != text).then_some(out)
+}
+
+/// Add `text` to `out` with [`ELIDED`] for each long number.
+fn elide_runs(text: &str, out: &mut String) {
+    let (mut from, mut at) = (0, 0);
+    while let Some(next) = text[at..].find(char::is_numeric) {
+        at += next;
+        if let Some(len) = long_number(&text[at..]) {
+            out.push_str(&text[from..at]);
+            out.push_str(ELIDED);
+            at += len;
+            from = at;
+        } else {
+            at = text.ceil_char_boundary(at + 1);
+        }
+    }
+    out.push_str(&text[from..]);
+}
+
+/// Where the IPv4 address that opens at `at` ends. No digit or dotted digit is
+/// beside one.
+fn address_end(text: &[u8], at: usize) -> Option<usize> {
+    let is_digit = |at: usize| text.get(at).is_some_and(u8::is_ascii_digit);
+    let before = at.checked_sub(1);
+    if !is_digit(at)
+        || before.is_some_and(is_digit)
+        || (at > 1 && text[at - 1] == b'.' && is_digit(at - 2))
+    {
+        return None;
+    }
+    let mut end = at;
+    for octet in 0..4 {
+        if octet > 0 {
+            if text.get(end) != Some(&b'.') {
+                return None;
+            }
+            end += 1;
+        }
+        let digits = text[end..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .take(4);
+        let (len, value) = digits.fold((0, 0), |(len, n), b| {
+            (len + 1, n * 10 + u32::from(b - b'0'))
+        });
+        if !(1..=3).contains(&len) || value > 255 || (len > 2 && value < 100) {
+            return None;
+        }
+        end += len;
+    }
+    (text.get(end) != Some(&b'.') || !is_digit(end + 1)).then_some(end)
+}
+
+/// Where the hash that opens at `at` ends, as in `[EMAIL_<32 hex digits>]`. One
+/// with no letter may be an account's number.
+fn hash_end(text: &str, at: usize) -> Option<usize> {
+    let hash = text[at..].strip_prefix('_')?.as_bytes();
+    let digits = hash.get(..32)?;
+    let is_hash = hash.get(32) == Some(&b']')
+        && digits
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && !digits.iter().all(u8::is_ascii_digit);
+    if !is_hash {
+        return None;
+    }
+    // Last, because it walks back over the whole label, and only a `]` ends one.
+    let label = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    let name = text[..at].trim_end_matches(label);
+    (name.ends_with('[') && name.len() < at).then_some(at + "_".len() + 32)
+}
+
+/// The length of the long number `text` opens with: 8 digits or more, as long as
+/// [`ELIDED`], with one space or dash between two at most, or a card's 13 with up
+/// to 3 characters of spacing.
+fn long_number(text: &str) -> Option<usize> {
+    let is_blank = |c: char| (c.is_whitespace() && !c.is_control()) || is_dash(c);
+    let is_spacing = |c: char| c.is_whitespace() || matches!(c, '.' | '_') || is_dash(c);
+    let (digits, end) = digit_run(text, 3, is_spacing);
+    if digits >= 13 {
+        return Some(end);
+    }
+    let (digits, end) = digit_run(text, 1, is_blank);
+    (digits >= ELIDED.len()).then_some(end)
+}
+
+/// Whether `c` is a dash of any script.
+fn is_dash(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '\u{58A}' | '\u{5BE}' | '\u{1400}' | '\u{1806}' | '\u{2010}'
+            ..='\u{2015}'
+                | '\u{2E17}'
+                | '\u{2E1A}'
+                | '\u{2E3A}'
+                | '\u{2E3B}'
+                | '\u{2E40}'
+                | '\u{2E5D}'
+                | '\u{301C}'
+                | '\u{3030}'
+                | '\u{30A0}'
+                | '\u{FE31}'
+                | '\u{FE32}'
+                | '\u{FE58}'
+                | '\u{FE63}'
+                | '\u{FF0D}'
+                | '\u{10EAD}'
+    )
+}
+
+/// How many digits `text` opens with, `gap` characters at most between two, and
+/// where they end.
+fn digit_run(text: &str, gap: usize, is_gap: impl Fn(char) -> bool) -> (usize, usize) {
+    let (mut digits, mut skipped, mut end) = (0, 0, 0);
+    for (at, c) in text.char_indices() {
+        if c.is_numeric() {
+            digits += 1;
+            skipped = 0;
+            end = at + c.len_utf8();
+        } else if skipped < gap && is_gap(c) {
+            skipped += 1;
+        } else {
+            break;
+        }
+    }
+    (digits, end)
 }
 
 /// `key` in lower case, without the punctuation it ends in.
@@ -541,13 +716,13 @@ pub(super) fn object_span(line: &[u8], key: &str) -> Option<Range<usize>> {
 }
 
 /// Replace each range of `line` with its text. No two ranges overlap.
-fn apply(line: &mut Vec<u8>, mut edits: Vec<(Range<usize>, &'static str)>) {
+fn apply(line: &mut Vec<u8>, mut edits: Vec<(Range<usize>, impl AsRef<str>)>) {
     edits.sort_by_key(|(at, _)| at.start);
     let mut out = Vec::with_capacity(line.len());
     let mut from = 0;
     for (at, text) in edits {
         out.extend_from_slice(&line[from..at.start]);
-        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(text.as_ref().as_bytes());
         from = at.end;
     }
     out.extend_from_slice(&line[from..]);

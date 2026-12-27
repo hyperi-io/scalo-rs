@@ -127,6 +127,7 @@ The Kafka, spool, HTTP, secrets and OTel features (`transport-kafka`, `dlq-kafka
 An app that needs a third-party package adds an `AptRepoContract` to `apt_repos`. An empty `codename` takes the release resolved above, and a set one is used as written, for a repository whose suites do not follow the distro's:
 
 ```rust
+let mut deps = NativeDepsContract::for_scalo_features(&["directory-config-git"], "debian:trixie-slim");
 deps.apt_repos.push(AptRepoContract {
     key_url: "https://apt.example.com/archive.key".into(),
     keyring: "/usr/share/keyrings/example.gpg".into(),
@@ -134,39 +135,52 @@ deps.apt_repos.push(AptRepoContract {
     codename: String::new(),
     key_fingerprint: "0123456789ABCDEF0123456789ABCDEF01234567".into(),
     packages: vec!["example-runtime".into()],
+    install_env: Default::default(),
 });
 ```
 
 A repo's `install_env` sets environment for the `apt-get install` of that repo's packages only, as a prefix on that one command and never as an image `ENV`. A package that refuses to install until a licence is accepted takes `install_env: {"ACCEPT_EULA": "Y"}`, and the generator gives that repo its own install line, `&& ACCEPT_EULA='Y' apt-get install -y --no-install-recommends <packages>`.
 
-The build asserts the key's OpenPGP fingerprint before it dearmors the key into the keyring, so a compromised mirror cannot substitute its own key. A rotated key fails the build: re-derive the fingerprint rather than dropping the check. Pinning makes trust-on-first-use a one-time event. It does not prove the key was legitimate to begin with.
+The build puts the pinned key alone in the keyring, whatever else the file holds, and fails unless that keyring's one primary key is the pinned one, so a compromised mirror can't substitute or add its own. `key_fingerprint` is the primary key's, in uppercase hex with no spaces. An empty value skips the check and trusts every key in the file. A rotated key fails the build, here or when APT checks the repository's signature: re-derive the fingerprint rather than dropping the check. Pinning makes trust-on-first-use a one-time event. It doesn't prove the key was legitimate to begin with.
 
-The generated fragment, on trixie:
+The key is fetched in a stage of its own, on trixie:
 
 ```dockerfile
-# Runtime shared libraries for dynamically-linked Rust crates.
+# The APT repositories' signing keys. curl and gnupg stay in this stage.
+FROM debian:trixie-slim AS apt-keys
 # Apt versions are unpinned because Debian drops superseded ones, so the digest-pinned base is what fixes the release.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl gnupg \
     && curl -fsSL https://apt.example.com/archive.key -o /tmp/repo-key.asc \
-    && gpg --show-keys --with-colons --with-fingerprint /tmp/repo-key.asc \
-       > /tmp/repo-key.info \
-    && grep -q "^fpr:::::::::0123456789ABCDEF0123456789ABCDEF01234567:" /tmp/repo-key.info \
-    && rm -f /tmp/repo-key.info \
-    && gpg --dearmor -o /usr/share/keyrings/example.gpg /tmp/repo-key.asc \
-    && rm -f /tmp/repo-key.asc \
+    && GNUPGHOME="$(mktemp -d)" && export GNUPGHOME \
+    && gpg --batch --import /tmp/repo-key.asc \
+    && gpg --batch --output /usr/share/keyrings/example.gpg --export 0123456789ABCDEF0123456789ABCDEF01234567 \
+    && gpg --show-keys --with-colons /usr/share/keyrings/example.gpg > /tmp/repo-key.info \
+    && test "$(awk -F: '/^(pub|sub):/ { kind = $1 } /^fpr:/ && kind == "pub" { print $10 }' /tmp/repo-key.info)" = "0123456789ABCDEF0123456789ABCDEF01234567" \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+And in the runtime stage:
+
+```dockerfile
+COPY --from=apt-keys /usr/share/keyrings/example.gpg /usr/share/keyrings/example.gpg
+# Runtime shared libraries for dynamically-linked Rust crates.
+# Apt versions are unpinned because Debian drops superseded ones, so the digest-pinned base is what fixes the release.
+# hadolint ignore=DL3008
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
     && echo "deb [signed-by=/usr/share/keyrings/example.gpg] \
        https://apt.example.com/deb trixie main" \
        > /etc/apt/sources.list.d/example.list \
     && apt-get update && apt-get install -y --no-install-recommends \
        example-runtime libgit2-1.9 \
-    && apt-get purge -y --auto-remove curl gnupg \
     && rm -rf /var/lib/apt/lists/*
 ```
 
-`gnupg` is pulled in automatically whenever a custom repo is needed
-(for the fingerprint check and `gpg --dearmor`).
+Fetching a key puts neither `curl` nor `gnupg` in the runtime image. List one the app calls in `apt_packages`. A development image has `curl`.
+
+Each repo needs a `keyring` file name of its own, extension aside, because its sources list is named after it.
 
 Package versions are deliberately not pinned, and the `# hadolint ignore=DL3008`
 pragma says so to the linter. Debian's archive drops a superseded version, so a
@@ -277,7 +291,7 @@ The public native-deps items, each with its job.
 | `DEFAULT_BASE_DISTRO` | the release when nothing answers, `resolute` |
 | `AptRepoContract` | one custom APT repo, below |
 
-`NativeDepsContract` holds `apt_repos`, `apt_packages`, `distro` and `unresolved_base_image`. `AptRepoContract` holds `key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages` and `install_env`.
+`NativeDepsContract` holds `apt_repos`, `apt_packages`, `distro`, `unresolved_base_image` and `contradicted_base_image`. `AptRepoContract` holds `key_url`, `keyring`, `url`, `codename`, `key_fingerprint`, `packages` and `install_env`.
 
 ---
 

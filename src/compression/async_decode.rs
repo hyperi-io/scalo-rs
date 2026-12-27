@@ -101,7 +101,9 @@ impl<R: AsyncRead + Unpin> Read for Bridge<R> {
 impl Compression {
     /// `source` decoded from the codec's framed format, as
     /// [`decoder`](Self::decoder) reads it, on a blocking thread of the current
-    /// Tokio runtime. Output past `limit` bytes is `FileTooLarge`.
+    /// Tokio runtime. Output past `limit` bytes is `FileTooLarge`, and a zstd
+    /// window past it is refused as [`decode_limited`](Self::decode_limited)
+    /// refuses one.
     ///
     /// # Errors
     ///
@@ -120,7 +122,7 @@ impl Compression {
         runtime.spawn_blocking(move || {
             // Built here because a decoder may read its source as it starts.
             let last = self
-                .decoder(bridge)
+                .decoder_within(bridge, limit)
                 .and_then(|mut decoder| pump(&mut decoder, limit, &sender))
                 .map(|()| Vec::new());
             // A reader already dropped has no one to tell.
@@ -237,6 +239,20 @@ mod tests {
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).await?;
         Ok(out)
+    }
+
+    /// A zstd frame naming a window past the limit is refused, and one inside
+    /// it reads.
+    #[tokio::test]
+    async fn a_zstd_window_past_the_limit_is_refused() {
+        // Magic, no content size, a window of 2^27 and an empty last block.
+        let frame = [0x28, 0xB5, 0x2F, 0xFD, 0, (27 - 10) << 3, 1, 0, 0];
+        for (limit, reads) in [(1 << 20, false), (128 << 20, true), (usize::MAX, true)] {
+            let source = std::io::Cursor::new(frame);
+            let (codec, mut decoder) = sniff_decode(source, limit).await.unwrap();
+            assert_eq!(codec, Codec::Zstd);
+            assert_eq!(read_all(&mut decoder).await.is_ok(), reads, "{limit}");
+        }
     }
 
     /// The first bytes name each codec, and nothing else, whole or cut.

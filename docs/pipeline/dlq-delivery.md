@@ -6,19 +6,19 @@ What a send, a `flush()`, a `write_confirmed` and a shutdown of the [DLQ](dlq.md
 
 ## Queue-admission semantics
 
-`send` / `try_send` return as soon as the entry is on the in-memory queue -- **not** when a backend has it. `flush` is the barrier that says whether the backends took everything:
+`send` / `try_send` return as soon as the entry is on the in-memory queue -- **not** when a backend has it. `flush` is the barrier that reports what the backends rejected:
 
 ```rust
 dlq.send(entry).await?;     // queued (non-blocking)
 dlq.flush().await?;         // every entry queued before this call is
-                            // written, and no write was refused
+                            // written, and no write was rejected
 ```
 
-`flush()` returns once the drain has written every entry queued before the call. It returns `Ok` only if every batch the drain wrote since the previous `flush()` was accepted by a backend. That covers all three write triggers: a full batch (`batch_size`), the `flush_interval_ms` tick, and the batch the barrier itself writes.
+`flush()` returns once the drain has written every entry queued before the call. It returns `Ok` when no batch the drain wrote since the previous `flush()` was rejected or reported lost. That covers all three write triggers: a full batch (`batch_size`), the `flush_interval_ms` tick, and the batch the barrier itself writes. A Kafka delivery report still missing after the purge logs a warning and isn't an error, so release a source only after `write_confirmed`.
 
-If every backend refused a batch, the next `flush()` returns `Err(DlqError::File(..))`, and so does an entry the broker never acked that every backend after Kafka refused. Entries only the Kafka backend held that the broker refused or never acked, with no backend after Kafka to take them, return `Err(DlqError::Kafka(..))`, or `Err(DlqError::Refused(..))` when Kafka is the only backend and each was refused for its size ([The Kafka barrier](dlq-kafka.md#the-kafka-barrier)).
+If every backend rejected a batch, the next `flush()` returns `Err(DlqError::File(..))`, and so does an entry the broker never acked that every backend after Kafka rejected, or one an HTTP-only DLQ's endpoint found too large. Entries only the Kafka backend held that the broker rejected or never acked, with no backend after Kafka to take them, return `Err(DlqError::Kafka(..))`, or `Err(DlqError::Refused(..))` when Kafka is the only backend and each was rejected for its size ([The Kafka barrier](dlq-kafka.md#the-kafka-barrier)).
 
-The drain does not retry refused entries. They are counted in `dropped()` and in `dlq_dropped_total{reason="backends_failed"}`.
+The drain sends a rejected entry again in two cases: Kafka is the only backend and rejected it for its size in a shared batch ([dlq-kafka.md](dlq-kafka.md)), or an HTTP endpoint answered 413 to its batch. An entry it loses is counted in `dropped()` and in `dlq_dropped_total{reason="backends_failed"}`.
 
 A refusal is reported once. The first barrier the drain processes after it returns the error, and the `flush()` after that starts clean. With concurrent callers, the other barriers return `Ok`. A `flush()` dropped before its ack, such as by a timeout around it, does not consume the error. The next `flush()` returns it.
 
@@ -42,7 +42,7 @@ Only a Kafka backend has a ceiling, its producer's `message.max.bytes` less 128 
 
 ## Refusals and a source's acknowledgement
 
-A broker or topic ceiling below the producer's `message.max.bytes` is not seen by `refusal`: the broker rejects the entry after the write. Where Kafka is the only backend, `write_confirmed` then returns `Err(DlqError::Refused(refused))` when that is the only loss the barrier found ([The Kafka barrier](dlq-kafka.md#the-kafka-barrier)). `refused.contains(&entry)` names the caller's entries among them, given each as it was written, so passed through `cap`. A backend holds every other entry of the write. Keep the three ceilings in step all the same ([../transport/backends.md](../transport/backends.md)).
+A broker or topic ceiling below the producer's `message.max.bytes` is not seen by `refusal`: the broker rejects the entry after the write, as an HTTP endpoint does with a 413. Where that is the only backend, `write_confirmed` then returns `Err(DlqError::Refused(refused))` when that is the only loss the barrier found ([The Kafka barrier](dlq-kafka.md#the-kafka-barrier)). `refused.contains(&entry)` names the caller's entries among them, given each as it was written, so passed through `cap`. A backend holds every other entry of the write. Keep the three ceilings in step all the same ([../kafka-path.md](../kafka-path.md)).
 
 So a caller holding a source acknowledgement:
 
@@ -67,9 +67,11 @@ A source record is acknowledged once its entry is accepted. With `file.durable: 
 
 An entry refused at admission (`try_send` returning `QueueFull`) never reached the queue, so `flush()` does not cover it -- `dropped()` does.
 
-For at-least-once handling, `flush().await` before treating a dead letter as safe, and read `Err` as "entries written since the last flush were lost". Most callers don't need to -- DLQ delivery is best-effort by design and the drain will eventually write.
+A caller that must know its own entry is safe uses `write_confirmed` or `place_confirmed`. `flush()` is shared: `Err` means entries written since the last flush were lost, whoever wrote them, and only the first caller to flush gets it. Most callers need neither -- `send` is best-effort and the drain will eventually write.
 
 `try_send` returns `Err(DlqError::QueueFull)` immediately when the in-memory queue is full (`Overflow::Drop`). The drop counter is incremented for visibility -- the caller decides whether to log, escalate, or proceed.
+
+The queue is full at `queue_capacity` entries (10,000) or `max_queued_bytes` (64 MiB), whichever comes first. A `write_confirmed` batch counts as one entry. The bytes count until the entry's write is over, each entry rounded up to 1 KiB. `send`, `send_batch` and `write_confirmed` wait for room in turn, and one write larger than the limit goes through once the queue is empty. While one of them waits for bytes, `try_send` returns `QueueFull` as well. The drain writes at half the byte limit without waiting for `batch_size` or the tick.
 
 ---
 
@@ -83,7 +85,7 @@ The drain finishes its in-flight batch, drains the remaining queue, then exits. 
 
 `shutdown()` is idempotent, so any clone can call it.
 
-Before it exits the drain waits for the Kafka backend's acks the way a `flush()` does: up to `kafka.send_timeout_ms`, plus up to 5 s when it has to purge. Dropping the producer afterwards discards whatever it still holds, so first the drain hands every entry only Kafka held that the broker refused or never acked to the backend after Kafka in `Cascade`, and counts what no backend took in `dropped()` and `dlq_dropped_total{reason="backends_failed"}`. `shutdown()` returns `Ok` either way, so a caller that needs the loss as an `Err` calls `flush()` before it.
+Before it exits the drain waits for the Kafka backend's acks the way a `flush()` does: up to `kafka.send_timeout_ms`, plus up to 5 s when it has to purge, and up to twice that when it sends rejected entries again ([dlq-kafka.md](dlq-kafka.md)). Dropping the producer afterwards discards whatever it still holds, so first the drain hands every entry only Kafka held that the broker reported as rejected or not acked to the backend after Kafka in `Cascade`, and counts what no backend took, and what still has no delivery report, in `dropped()` and `dlq_dropped_total{reason="backends_failed"}`. `shutdown()` returns `Ok` either way. A `flush()` before it reports the losses Kafka has answered for, and `write_confirmed` alone proves delivery.
 
 The count lands only if the drain gets to finish. Await `shutdown()`, or keep the runtime up until the drain exits: a drain dropped mid-wait counts nothing.
 

@@ -20,9 +20,8 @@
 //! - the byte-budget lever feeding the streaming driver's sub-block size +
 //!   recv `max`, via [`budget`](SelfRegulationGovernor::budget).
 //!
-//! When `enabled = false` the runtime builds NOTHING -- it never calls
-//! [`SelfRegulationConfig::build`] -- so all the downstream `Option`s stay
-//! `None` and the data path is byte-identical to pre-governor behaviour.
+//! When `enabled = false`, [`SelfRegulationConfig::build`] gives `None`, so all
+//! the downstream `Option`s stay `None` and only the app's own limits apply.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -119,8 +118,7 @@ impl SelfRegulationGovernor {
 impl SelfRegulationConfig {
     /// Construct the [`SelfRegulationGovernor`] over a shared memory guard.
     ///
-    /// Returns `None` when `enabled = false` -- the caller then builds nothing
-    /// and the data path stays byte-identical to pre-governor behaviour.
+    /// Returns `None` when `enabled = false` -- the caller then builds nothing.
     ///
     /// Construction order matters: this is called BEFORE the transports + the
     /// engine driver so the produced pressure / budget can be threaded in.

@@ -37,6 +37,7 @@ pub fn generate_container_manifest(
         .map(|r| {
             serde_json::json!({
                 "key_url": r.key_url,
+                "key_fingerprint": r.key_fingerprint,
                 "keyring": r.keyring,
                 "url": r.url,
                 "codename": r.codename,

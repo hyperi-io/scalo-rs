@@ -585,7 +585,7 @@ mod tests {
     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
     struct DoubleProtected {
         #[serde(skip_serializing)]
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "the test reads some fields or none")]
         hidden_secret: String,
         visible_token: String,
         normal: String,

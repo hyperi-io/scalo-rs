@@ -35,6 +35,10 @@ use super::error::DlqError;
 pub struct FileDlqInner {
     writer: AsyncNdjsonWriter,
     service_name: String,
+    /// The size the live file rolls at.
+    max_bytes: Option<u64>,
+    /// Entries the last `send_batch` wrote before it failed.
+    written_before_failure: usize,
 }
 
 impl std::fmt::Debug for FileDlqInner {
@@ -55,23 +59,45 @@ impl FileDlqInner {
     ///
     /// Returns an error if the output directory cannot be created.
     pub fn new(config: &FileDlqConfig, service_name: &str) -> Result<Self, DlqError> {
+        Self::build(config, service_name, |_| Ok(()))
+    }
+
+    /// As [`new`](Self::new), and also an error when the live file won't open,
+    /// which `new` leaves to the first write.
+    pub(crate) fn opened(config: &FileDlqConfig, service_name: &str) -> Result<Self, DlqError> {
+        Self::build(config, service_name, NdjsonWriter::ensure_open)
+    }
+
+    fn build(
+        config: &FileDlqConfig,
+        service_name: &str,
+        check: impl FnOnce(&NdjsonWriter) -> std::io::Result<()>,
+    ) -> Result<Self, DlqError> {
         let writer_config = config.to_writer_config();
-        let writer =
-            NdjsonWriter::new(&writer_config, service_name, "dlq.ndjson", "dlq").map_err(|e| {
+        let writer = NdjsonWriter::new(&writer_config, service_name, "dlq.ndjson", "dlq")
+            .and_then(|writer| check(&writer).map(|()| writer))
+            .map_err(|e| {
                 DlqError::File(format!(
-                    "failed to create DLQ writer for {service_name}: {e}"
+                    "failed to open the DLQ file of {service_name} under {}: {e}",
+                    config.path.display()
                 ))
             })?;
 
         Ok(Self {
             writer: AsyncNdjsonWriter::new(writer),
             service_name: service_name.to_string(),
+            max_bytes: writer_config.write.max_bytes,
+            written_before_failure: 0,
         })
     }
 
     /// Send a batch of entries. Serialises each entry to NDJSON, then
     /// hands the buffer to the async writer (which moves the sync I/O
     /// to a blocking thread via `spawn_blocking`).
+    ///
+    /// The batch lands whole or not at all, unless it is over the size the file
+    /// rolls at. It then goes in several writes, and an `Err` leaves the entries
+    /// of the earlier ones in the file.
     pub async fn send_batch(&mut self, batch: &[DlqEntry]) -> Result<(), DlqError> {
         if batch.is_empty() {
             return Ok(());
@@ -80,15 +106,20 @@ impl FileDlqInner {
         let buf = DlqEntry::ndjson(batch)
             .map_err(|e| DlqError::Serialization(format!("DLQ serialise: {e}")))?;
 
-        let count = batch.len() as u64;
-        self.writer
-            .write_buf(buf, count)
-            .await
-            .map_err(|e| DlqError::File(format!("DLQ write_buf: {e}")))?;
+        self.written_before_failure = 0;
+        let max = self.max_bytes.unwrap_or(u64::MAX);
+        let mut written = 0;
+        for (part, lines) in parts(buf, max) {
+            if let Err(e) = self.writer.write_buf(part, lines as u64).await {
+                self.written_before_failure = written;
+                return Err(DlqError::File(format!("DLQ write_buf: {e}")));
+            }
+            written += lines;
+        }
 
         #[cfg(feature = "metrics")]
         {
-            metrics::counter!("dlq_entries_total").increment(count);
+            metrics::counter!("dlq_entries_total").increment(batch.len() as u64);
             metrics::gauge!("dlq_entries_written").set(self.writer.lines_written() as f64);
         }
 
@@ -99,6 +130,11 @@ impl FileDlqInner {
         );
 
         Ok(())
+    }
+
+    /// Entries the last failed `send_batch` left in the file.
+    pub(crate) fn written_before_failure(&self) -> usize {
+        self.written_before_failure
     }
 
     /// Sync the DLQ file's data to disk when `durable` is set. See
@@ -126,6 +162,27 @@ impl FileDlqInner {
     pub fn write_errors(&self) -> u64 {
         self.writer.write_errors()
     }
+}
+
+/// `lines` in runs of at most `max` bytes, each with its line count. A line over
+/// `max` is a run of its own.
+fn parts(lines: Vec<u8>, max: u64) -> Vec<(Vec<u8>, usize)> {
+    let fits = |len: usize| u64::try_from(len).is_ok_and(|len| len <= max);
+    let mut parts: Vec<(Vec<u8>, usize)> = Vec::new();
+    if fits(lines.len()) {
+        let count = lines.split_inclusive(|&byte| byte == b'\n').count();
+        return vec![(lines, count)];
+    }
+    for line in lines.split_inclusive(|&byte| byte == b'\n') {
+        match parts.last_mut() {
+            Some((part, count)) if fits(part.len() + line.len()) => {
+                part.extend_from_slice(line);
+                *count += 1;
+            }
+            _ => parts.push((line.to_vec(), 1)),
+        }
+    }
+    parts
 }
 
 #[cfg(test)]
@@ -184,6 +241,35 @@ mod tests {
         }
         let written = std::fs::read(dir.path().join("lines/dlq.ndjson")).expect("read");
         assert_eq!(written, expected);
+    }
+
+    /// A batch over the size the file rolls at goes in several writes, so no
+    /// file passes it but one that holds a single larger entry.
+    #[tokio::test]
+    async fn a_batch_over_the_file_size_rolls_between_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = |i: u8| DlqEntry::new("svc", "refused", vec![b'a' + i; 100]);
+        let line = DlqEntry::ndjson(&[small(0)]).expect("serialise").len() as u64;
+        let config = FileDlqConfig {
+            write: crate::io::FileWriteOptions {
+                max_bytes: Some(line * 3 + line / 2),
+                ..Default::default()
+            },
+            ..cfg(dir.path())
+        };
+        let mut backend = FileDlqInner::new(&config, "roll").expect("create");
+        let mut batch: Vec<DlqEntry> = (0..7).map(small).collect();
+        batch.push(DlqEntry::new("svc", "refused", vec![b'z'; 2_000]));
+        backend.send_batch(&batch).await.expect("send");
+        assert_eq!(backend.entries_written(), 8);
+
+        let mut lines_in_each: Vec<usize> = std::fs::read_dir(dir.path().join("roll"))
+            .expect("list")
+            .map(|file| std::fs::read(file.expect("file").path()).expect("read"))
+            .map(|body| body.split_inclusive(|&byte| byte == b'\n').count())
+            .collect();
+        lines_in_each.sort_unstable();
+        assert_eq!(lines_in_each, [1, 1, 3, 3]);
     }
 
     #[tokio::test]

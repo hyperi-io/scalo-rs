@@ -26,6 +26,15 @@ use tokio_rustls::client::TlsStream;
 use super::profile::ProfileSettings;
 use crate::crypto::{CryptoProfile, KeyShare};
 
+/// The line a PEM key opens with. The tests share it, because the secret scan
+/// reads two in one file as a key.
+pub(crate) const KEY_HEADER: &str = "-----BEGIN PRIVATE KEY-----";
+
+/// Key text as a user could paste it where a path belongs.
+pub(crate) fn pasted_key() -> String {
+    format!("{KEY_HEADER}c2VjcmV0")
+}
+
 /// A fresh ECDSA P-384 key, the key cnsa2 verifies.
 fn p384_key() -> KeyPair {
     KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap()

@@ -20,7 +20,7 @@ use crate::transport::grpc::pending::PendingRegistry;
 use crate::transport::grpc::{
     GrpcToken, GrpcTransport, admit, answer, note_refusal, receiver_closed, sender_deadline,
 };
-use crate::transport::queue_bytes::QueueBytes;
+use crate::transport::queue_bytes::{QueueBytes, Unqueued};
 use crate::transport::types::{Message, PayloadFormat};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -98,25 +98,17 @@ impl VectorCompatService {
     }
 
     /// Count `bytes` in, or the `Unavailable` Vector retries when the queue's
-    /// byte budget is spent.
-    fn admit_bytes(&self, bytes: usize) -> Result<(), Status> {
-        if self
-            .queue_bytes
-            .as_ref()
-            .is_none_or(|q| q.admit(bytes as u64))
-        {
-            return Ok(());
-        }
-        note_refusal(self.pending.as_deref(), "full");
-        GrpcTransport::count_backpressured();
-        Err(Status::unavailable("receiver byte budget full -- retry"))
-    }
-
-    /// Count out `bytes` that were never queued.
-    fn release_bytes(&self, bytes: usize) {
-        if let Some(queue_bytes) = &self.queue_bytes {
-            queue_bytes.release(bytes as u64);
-        }
+    /// byte budget is spent. `None` with no budget to count against.
+    fn admit_bytes(&self, bytes: usize) -> Result<Option<Unqueued<'_>>, Status> {
+        let Some(budget) = &self.queue_bytes else {
+            return Ok(None);
+        };
+        let Some(unqueued) = budget.reserve(bytes as u64) else {
+            note_refusal(self.pending.as_deref(), "full");
+            GrpcTransport::count_backpressured();
+            return Err(Status::unavailable("receiver byte budget full -- retry"));
+        };
+        Ok(Some(unqueued))
     }
 
     /// Wrap one converted event for the receive queue under sequence `seq`.
@@ -187,11 +179,10 @@ impl vector::vector_server::Vector for VectorCompatService {
             bytes as u64,
             floor,
         )?;
-        self.admit_bytes(bytes)?;
+        let mut unqueued = self.admit_bytes(bytes)?;
 
         if count > self.sender.max_capacity() {
             // Too many to reserve at once: queue as room frees up.
-            let mut unsent = bytes;
             for (index, payload) in (0_u64..).zip(payloads) {
                 let bytes = payload.len();
                 if self
@@ -203,20 +194,25 @@ impl vector::vector_server::Vector for VectorCompatService {
                     if let Some(held) = held.as_mut() {
                         held.refuse_from(index);
                     }
-                    self.release_bytes(unsent);
                     return Err(self.closed());
                 }
-                unsent -= bytes;
+                if let Some(unqueued) = unqueued.as_mut() {
+                    unqueued.queued(bytes as u64);
+                }
                 if let Some(held) = held.as_mut() {
                     held.advance();
                 }
                 GrpcTransport::count_received(1, bytes as u64);
             }
         } else {
-            let permits = self.sender.reserve_many(count).await.map_err(|_| {
-                self.release_bytes(bytes);
-                self.closed()
-            })?;
+            let permits = self
+                .sender
+                .reserve_many(count)
+                .await
+                .map_err(|_| self.closed())?;
+            if let Some(unqueued) = unqueued.as_mut() {
+                unqueued.queued(bytes as u64);
+            }
             // Room is held for every event, so queueing cannot fail part-way.
             for (permit, (payload, seq)) in permits.zip(payloads.into_iter().zip(base..)) {
                 permit.send(Self::message(payload, seq));
@@ -330,6 +326,42 @@ mod tests {
         }
 
         assert!(pushing.await.expect("push task").is_ok());
+    }
+
+    /// A push cancelled while it waits for room counts out the bytes of the
+    /// events it never queued, whether or not it fits the buffer whole.
+    #[tokio::test]
+    async fn a_cancelled_push_leaves_no_bytes_behind() {
+        // (events, messages queued ahead, events queued before the push waits)
+        for (events, ahead, landed) in [(3, 2, 0), (5, 1, 3)] {
+            let (tx, mut rx) = mpsc::channel(4);
+            for seq in 0..ahead {
+                tx.try_send(queued(seq)).expect("room ahead of the push");
+            }
+            let budget = Arc::new(QueueBytes::new(1 << 20));
+            let service = VectorCompatService::new(tx, Arc::new(AtomicU64::new(0)))
+                .with_queue_bytes(Arc::clone(&budget));
+            {
+                let mut push = std::pin::pin!(service.push_events(push_request(events)));
+                let mut once = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(
+                    push.as_mut().poll(&mut once).is_pending(),
+                    "{events} events wait"
+                );
+                assert!(budget.queued() > 0, "{events} events are counted in");
+            }
+
+            rx.close();
+            let (mut bytes, mut pushed) = (0, 0);
+            while let Some(message) = rx.recv().await {
+                if message.payload.as_ref() != b"{}" {
+                    bytes += message.payload.len() as u64;
+                    pushed += 1;
+                }
+            }
+            assert_eq!(pushed, landed, "{events} events");
+            assert_eq!(budget.queued(), bytes, "{events} events");
+        }
     }
 
     /// With the governor holding intake, a `PushEvents` is refused with

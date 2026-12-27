@@ -275,6 +275,58 @@ impl DlqEntry {
         self
     }
 
+    /// The memory the entry's bytes take while it waits, rounded up to a
+    /// [`STEP`](super::room::STEP).
+    pub(super) fn held_bytes(&self) -> usize {
+        let header = self.header.as_ref().map_or(0, |header| {
+            [
+                &header.org_id,
+                &header.source,
+                &header.timestamp_received,
+                &header.tags,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|value| value.get().len())
+            .sum()
+        });
+        let topic = self
+            .source
+            .as_ref()
+            .and_then(|source| source.topic.as_ref());
+        let bytes = self.payload.capacity()
+            + self.service.len()
+            + self.reason.len()
+            + self.destination.as_ref().map_or(0, String::len)
+            + topic.map_or(0, String::len)
+            + header;
+        bytes.next_multiple_of(super::room::STEP)
+    }
+
+    /// The entry's length as it is written, or `None` when it can't be.
+    pub(crate) fn written_bytes(&self) -> Option<usize> {
+        let mut size = ByteCount::default();
+        serde_json::to_writer(&mut size, self).ok()?;
+        Some(size.0)
+    }
+
+    /// The most Kafka is given of the entry's payload and copied header while
+    /// [`DlqConfig::max_payload_bytes`](super::DlqConfig::max_payload_bytes) is
+    /// unset. `ceiling` is the producer's, and a topic's own is often lower.
+    pub(crate) fn kafka_limit(&self, ceiling: usize) -> usize {
+        // Base64 and a header copied beside the payload grow it 2.4 times at most.
+        // A payload over the default is cut whatever the ceiling, and then goes as base64.
+        let fits = self.payload.len() <= super::DEFAULT_MAX_PAYLOAD_BYTES
+            && (self.payload.len() <= ceiling / 4
+                || self.written_bytes().is_none_or(|bytes| bytes <= ceiling));
+        // 5/8 is 5/6 of the ceiling as base64, which leaves the rest for the other fields.
+        if fits {
+            super::DEFAULT_MAX_PAYLOAD_BYTES
+        } else {
+            super::DEFAULT_MAX_PAYLOAD_BYTES.min(ceiling / 8 * 5)
+        }
+    }
+
     /// Hold the payload and its copied header values within `max_bytes`
     /// together. A longer payload keeps its start and marks the entry
     /// `truncated` with the original length. A payload within it is kept
@@ -288,16 +340,53 @@ impl DlqEntry {
         if self.header.is_none() && len.saturating_mul(2) <= max_bytes {
             return self;
         }
-        if self.header.is_none() {
-            self.header = object_text(&self.payload).and_then(|text| Header::read(&text));
+        let (header, kept) = self.within(max_bytes);
+        self.header = header;
+        if kept < len {
+            self.payload.truncate(kept);
+            self.payload.shrink_to_fit();
+            self.truncated = true;
+            self.original_bytes = Some(self.original_bytes.unwrap_or(len));
         }
+        self
+    }
+
+    /// A copy of the entry as [`truncate_to`](Self::truncate_to) leaves it, which
+    /// copies only the payload it keeps.
+    #[cfg(feature = "dlq-kafka")]
+    pub(crate) fn start(&self, max_bytes: usize) -> Self {
+        let (header, kept) = self.within(max_bytes);
+        let len = self.payload.len();
+        let is_cut = kept < len;
+        Self {
+            timestamp: self.timestamp,
+            service: self.service.clone(),
+            reason: self.reason.clone(),
+            attempts: self.attempts,
+            payload: self.payload[..kept].to_vec(),
+            truncated: self.truncated || is_cut,
+            original_bytes: self.original_bytes.or(is_cut.then_some(len)),
+            destination: self.destination.clone(),
+            source: self.source.clone(),
+            header,
+        }
+    }
+
+    /// The header the entry has within `max_bytes`, and the payload bytes it
+    /// keeps beside it.
+    fn within(&self, max_bytes: usize) -> (Option<Header>, usize) {
+        let len = self.payload.len();
+        let mut header = self
+            .header
+            .clone()
+            .or_else(|| object_text(&self.payload).and_then(|text| Header::read(&text)));
         let budget = if len <= max_bytes {
             max_bytes - len
         } else {
             max_bytes
         };
         let mut header_bytes = 0;
-        if let Some(header) = &mut self.header {
+        if let Some(header) = &mut header {
             header.keep(|value| {
                 let value_bytes = value.get().len();
                 let fits = header_bytes + value_bytes <= budget;
@@ -307,13 +396,27 @@ impl DlqEntry {
                 fits
             });
         }
-        if len > max_bytes {
-            self.payload.truncate(max_bytes - header_bytes);
-            self.payload.shrink_to_fit();
-            self.truncated = true;
-            self.original_bytes = Some(self.original_bytes.unwrap_or(len));
-        }
-        self
+        let kept = if len > max_bytes {
+            max_bytes - header_bytes
+        } else {
+            len
+        };
+        (header, kept)
+    }
+}
+
+/// Counts the bytes written to it, to size an entry without keeping its body.
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

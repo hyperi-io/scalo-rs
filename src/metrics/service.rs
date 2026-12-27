@@ -59,7 +59,7 @@ impl ServiceMetrics {
     /// **Breaking change (v1.22):** takes `&MetricsManager` so platform metrics
     /// are tightly coupled with the manifest registry.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one registration per metric")]
     pub fn register(manager: &super::MetricsManager) -> Self {
         let reg = manager.registry();
 
@@ -222,9 +222,15 @@ impl ServiceMetrics {
                 .labels(&transport),
                 Series::gauge(
                     "transport_ack_held_bytes",
-                    "Payload bytes whose source acknowledgement is held until delivery",
+                    "Record bytes whose source acknowledgement is held until delivery",
                 )
                 .unit(Unit::Bytes)
+                .labels(&transport),
+                Series::gauge(
+                    "transport_ack_oldest_held_seconds",
+                    "Age of the oldest record whose source acknowledgement is held, 0 with none",
+                )
+                .unit(Unit::Seconds)
                 .labels(&transport),
                 Series::gauge(
                     "transport_ack_withheld",
@@ -482,7 +488,7 @@ impl ServiceMetrics {
                 .labels(&["from", "to", "reason"]),
                 Series::counter(
                     "dlq_payload_truncated_total",
-                    "Dead letters whose payload was cut to max_payload_bytes",
+                    "Dead letter writes whose payload was cut to max_payload_bytes or for Kafka",
                 ),
                 // --- Security ---
                 Series::counter("auth_failures_total", "Authentication failures by reason")
@@ -766,6 +772,10 @@ mod tests {
             ),
             ("test_app_transport_ack_held", vec!["transport"]),
             ("test_app_transport_ack_held_bytes", vec!["transport"]),
+            (
+                "test_app_transport_ack_oldest_held_seconds",
+                vec!["transport"],
+            ),
             ("test_app_transport_ack_withheld", vec!["transport"]),
             (
                 "test_app_transport_ack_released_total",

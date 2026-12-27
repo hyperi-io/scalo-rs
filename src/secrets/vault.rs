@@ -41,7 +41,7 @@ pub struct OpenBaoConfig {
     pub namespace: Option<String>,
 
     /// A CA PEM file trusted beside `tls.ca_paths`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::tls_config::one_path")]
     pub ca_cert: Option<String>,
 
     /// Skip TLS verification: dev only, refused in production and beside a
@@ -399,6 +399,7 @@ impl OpenBaoProvider {
             settings.namespace((!ns.is_empty()).then(|| ns.to_owned()));
         }
 
+        self.check_tls_paths()?;
         if let Some(ref ca) = self.config.ca_cert {
             settings.ca_certs(vec![ca.clone()]);
         }
@@ -453,6 +454,27 @@ impl OpenBaoProvider {
         }
 
         Ok(client)
+    }
+
+    /// Refuse a CA or client identity path that holds PEM text, before vaultrs
+    /// reads it: vaultrs logs a path it can't open.
+    fn check_tls_paths(&self) -> SecretsResult<()> {
+        let variable = |name| (name, std::env::var_os(name));
+        let mut paths = vec![variable("VAULT_CLIENT_CERT"), variable("VAULT_CLIENT_KEY")];
+        // vaultrs reads the CA variables only with no `ca_cert`.
+        match &self.config.ca_cert {
+            Some(ca) => paths.push(("ca_cert", Some(ca.into()))),
+            None => paths.extend([variable("VAULT_CACERT"), variable("VAULT_CAPATH")]),
+        }
+        for (name, value) in paths {
+            if value.is_some_and(|v| crate::tls_config::is_pasted_text(v.as_ref())) {
+                return Err(SecretsError::ConfigError(format!(
+                    "vault TLS: {name}: {}",
+                    crate::tls_config::NOT_A_PATH
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The HTTP client for an `https://` address, on the `tls` section's
@@ -700,6 +722,40 @@ impl SecretProvider for OpenBaoProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PEM text in the CA or client identity settings is refused by its name
+    /// before vaultrs opens it as a path. A `ca_cert` pasted into the config
+    /// fails as it loads.
+    #[tokio::test]
+    async fn pasted_key_text_is_refused_by_name() {
+        const PASTED: &str = "-----BEGIN PRIVATE KEY-----c2VjcmV0";
+        const VARIABLES: [&str; 4] = [
+            "VAULT_CACERT",
+            "VAULT_CAPATH",
+            "VAULT_CLIENT_CERT",
+            "VAULT_CLIENT_KEY",
+        ];
+        let loaded = serde_json::json!({
+            "address": "https://127.0.0.1:9",
+            "auth": { "method": "token", "token": "t" },
+            "ca_cert": PASTED,
+        });
+        let error = serde_json::from_value::<OpenBaoConfig>(loaded).unwrap_err();
+        assert!(!error.to_string().contains("c2VjcmV0"), "{error}");
+        for name in VARIABLES.into_iter().chain(["ca_cert"]) {
+            let mut config = OpenBaoConfig::with_token("https://127.0.0.1:9", "token");
+            config.ca_cert = (name == "ca_cert").then(|| PASTED.to_string());
+            let variables = VARIABLES.map(|v| (v, (v == name).then_some(PASTED)));
+            let provider = OpenBaoProvider::new(&config).unwrap();
+            let error = temp_env::async_with_vars(variables, provider.create_client())
+                .await
+                .err()
+                .expect(name)
+                .to_string();
+            assert!(error.contains(name), "{error}");
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+    }
 
     /// Each OpenBao row of the shared table forgets or serves stale as scalo-py does.
     #[test]

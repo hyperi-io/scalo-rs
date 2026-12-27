@@ -72,10 +72,11 @@ enum OneOrMany {
 
 /// A CA list read from a single path or a list.
 fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<PathBuf>, D::Error> {
-    Ok(match OneOrMany::deserialize(deserializer)? {
+    let paths = match OneOrMany::deserialize(deserializer)? {
         OneOrMany::One(path) => vec![path],
         OneOrMany::Many(paths) => paths,
-    })
+    };
+    paths.into_iter().map(checked).collect()
 }
 
 #[cfg(feature = "config-schema")]
@@ -135,7 +136,8 @@ impl fmt::Display for TrustChoice {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("TLS: key pin {pin:?} is not a SHA-256 in base64 or 64 hex digits")]
 pub struct InvalidPin {
-    /// The pin as written. It hashes a public key, so it is not secret.
+    /// The pin as written, unless it holds PEM text or a line break, which can
+    /// be a private key.
     pub pin: String,
 }
 
@@ -180,7 +182,11 @@ impl std::str::FromStr for SpkiPin {
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
             .map(Self)
             .ok_or_else(|| InvalidPin {
-                pin: text.to_string(),
+                pin: if crate::sensitive::is_pasted_text(text.as_bytes()) {
+                    crate::sensitive::PASTED.to_string()
+                } else {
+                    text.to_string()
+                },
             })
     }
 }
@@ -263,9 +269,11 @@ pub struct ClientTlsConfig {
     )]
     pub ca_paths: Vec<PathBuf>,
     /// Client certificate PEM for mutual TLS, with `client_key_path`.
+    #[serde(deserialize_with = "one_path")]
     pub client_cert_path: Option<PathBuf>,
     /// Client private key PEM for mutual TLS, with `client_cert_path`. May
     /// name the same file when it holds both.
+    #[serde(deserialize_with = "one_path")]
     pub client_key_path: Option<PathBuf>,
     /// The client certificate and key as PEM bytes the app already read, in
     /// place of the two paths. Set in code only: config never reads it and a
@@ -433,6 +441,33 @@ impl ClientTlsConfig {
     }
 }
 
+pub(crate) use crate::sensitive::NOT_A_PATH;
+
+/// Whether `path` is PEM text or has a line break.
+pub(crate) fn is_pasted_text(path: &std::path::Path) -> bool {
+    crate::sensitive::is_pasted_text(path.as_os_str().as_encoded_bytes())
+}
+
+/// `path`, or an error that doesn't show it. Refused as the config loads, so no
+/// dump of a loaded config can show it either.
+fn checked<T: AsRef<std::path::Path>, E: serde::de::Error>(path: T) -> Result<T, E> {
+    if is_pasted_text(path.as_ref()) {
+        return Err(E::custom(NOT_A_PATH));
+    }
+    Ok(path)
+}
+
+/// An optional path field.
+pub(crate) fn one_path<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + AsRef<std::path::Path>,
+{
+    Option::<T>::deserialize(deserializer)?
+        .map(checked)
+        .transpose()
+}
+
 /// Whose certificate a failure is about.
 #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +491,9 @@ impl fmt::Display for Whose {
 /// Why a TLS handshake failed, worded to name the fix. `scalo::tls` reads it
 /// from a rustls error chain, and the Kafka transport from librdkafka's
 /// OpenSSL text.
+///
+/// A message holds fixed text and the profile in use, and nothing the peer
+/// sent, so it can be logged as it is.
 #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -645,10 +683,12 @@ pub struct ServerTlsConfig {
     /// with the reason, as in [`TlsException`].
     pub exception: Option<TlsException>,
     /// PEM certificate chain, leaf first.
+    #[serde(deserialize_with = "one_path")]
     pub cert_file: Option<PathBuf>,
     /// Secret spec for the PEM certificate chain.
     pub cert_secret: Option<String>,
     /// PEM private key.
+    #[serde(deserialize_with = "one_path")]
     pub key_file: Option<PathBuf>,
     /// Secret spec for the PEM private key.
     pub key_secret: Option<String>,
@@ -789,6 +829,46 @@ mod tests {
         assert_removed::<ServerTlsConfig>(&[(r#"{"ca_file": "/ca.pem"}"#, "ca_files")]);
     }
 
+    /// PEM text or a line break in a path field fails the load. The error
+    /// names the field, and neither it nor the YAML snippet shows the text. A
+    /// name with the marker inside it is a path.
+    #[cfg(all(feature = "yaml", feature = "figment"))]
+    #[test]
+    fn a_path_field_refuses_pasted_text() {
+        use crate::yaml::Profile;
+        use figment::Figment;
+        use figment::providers::Serialized;
+
+        fn check<T: serde::de::DeserializeOwned>(fields: &[&str]) {
+            for field in fields {
+                for pasted in [
+                    "-----BEGIN PRIVATE KEY-----c2VjcmV0",
+                    "c2VjcmV0\n",
+                    "a\rc2VjcmV0",
+                ] {
+                    let layer = Figment::from(Serialized::default(field, pasted));
+                    let error = layer.extract::<T>().err().expect(field).to_string();
+                    assert!(error.contains("takes a file path"), "{field}: {error}");
+                    assert!(error.contains(field), "{field}: {error}");
+                    assert!(!error.contains("c2VjcmV0"), "{field}: {error}");
+
+                    let text = format!("{field}: {pasted:?}\n");
+                    let error = crate::yaml::from_str::<T>(&text, "pasted", Profile::Config);
+                    let error = error.err().expect(field);
+                    let shown = format!("{error} {}", error.render_snippet(&text));
+                    assert!(shown.contains("takes a file path"), "{field}: {shown}");
+                    assert!(!shown.contains("c2VjcmV0"), "{field}: {shown}");
+                }
+                let path = Serialized::default(field, "/etc/old-----BEGIN -1.pem");
+                assert!(Figment::from(path).extract::<T>().is_ok(), "{field}");
+            }
+        }
+        #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
+        check::<ClientTlsConfig>(&["ca_paths", "client_cert_path", "client_key_path"]);
+        #[cfg(any(feature = "tls", feature = "http-server"))]
+        check::<ServerTlsConfig>(&["cert_file", "key_file", "ca_files"]);
+    }
+
     /// Base64 and hex of the same 32 bytes read as one pin, which prints as
     /// base64. Any other text fails to parse, from text and from config.
     #[cfg(any(feature = "tls", feature = "transport-kafka-config"))]
@@ -830,6 +910,28 @@ mod tests {
             );
             let from_config = SpkiPin::deserialize(StrDeserializer::<Error>::new(&text));
             assert!(from_config.is_err(), "{name} must not load from config");
+        }
+        assert!(crate::sensitive::NOT_A_PATH.contains(crate::sensitive::PASTED));
+    }
+
+    /// A private key pasted where a pin belongs shows in neither the error nor
+    /// the line `config-check` prints.
+    #[cfg(feature = "yaml")]
+    #[test]
+    fn a_key_pasted_into_a_pin_is_not_shown() {
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code, reason = "only its error is read")]
+        struct Tls {
+            pin_sha256: Vec<SpkiPin>,
+        }
+        for source in [
+            r#"pin_sha256: ["-----BEGIN PRIVATE KEY-----c2VjcmV0"]"#,
+            r#"pin_sha256: ["c2VjcmV0\nc2VjcmV0"]"#,
+        ] {
+            let profile = crate::yaml::Profile::Config;
+            let error = crate::yaml::from_str::<Tls>(source, "tls.yaml", profile).unwrap_err();
+            let shown = format!("{error} {error:?} {}", error.render_snippet(source));
+            assert!(!shown.contains("c2VjcmV0"), "{shown}");
         }
     }
 

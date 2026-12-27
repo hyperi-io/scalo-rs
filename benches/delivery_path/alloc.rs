@@ -10,7 +10,7 @@
 //! runtime's workers are counted too. Off, an allocation costs one relaxed
 //! load. Lives in the bench binary so the library keeps `deny(unsafe_code)`.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, reason = "an allocator is an unsafe trait")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

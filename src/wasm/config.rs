@@ -60,6 +60,15 @@ pub struct WasmConfig {
     /// uses the public-good root built into scalo, which moves with scalo
     /// releases. Loading never fetches one.
     pub trusted_root_path: Option<PathBuf>,
+
+    /// Longest `wasm::oci::pull_with` waits for a registry
+    /// connection to open, in milliseconds. `0` for no limit. Default 10,000.
+    pub pull_connect_timeout_ms: u64,
+
+    /// Longest `wasm::oci::pull_with` waits for the next bytes from a registry,
+    /// in milliseconds. The first wait takes in the connection, so this also
+    /// caps `pull_connect_timeout_ms`. `0` for no limit. Default 30,000.
+    pub pull_read_timeout_ms: u64,
 }
 
 const MIB: usize = 1024 * 1024;
@@ -79,6 +88,49 @@ impl Default for WasmConfig {
             unhealthy_after_traps: 5,
             max_module_bytes: 64 * MIB,
             trusted_root_path: None,
+            pull_connect_timeout_ms: 10_000,
+            pull_read_timeout_ms: 30_000,
         }
+    }
+}
+
+#[cfg(all(test, feature = "config"))]
+mod tests {
+    use super::*;
+    use crate::config::flat_env::{ApplyFlatEnv, Normalize};
+
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct App {
+        wasm: WasmConfig,
+    }
+
+    impl ApplyFlatEnv for App {
+        fn apply_flat_env(&mut self, _prefix: &str) {}
+    }
+
+    impl Normalize for App {}
+
+    #[test]
+    fn env_vars_set_the_pull_timeouts() {
+        let load = || {
+            crate::config::load_typed::<App>(None, "WPULL")
+                .expect("load")
+                .wasm
+        };
+        let unset = load();
+        assert_eq!(unset.pull_connect_timeout_ms, 10_000);
+        assert_eq!(unset.pull_read_timeout_ms, 30_000);
+        temp_env::with_vars(
+            [
+                ("WPULL__WASM__PULL_CONNECT_TIMEOUT_MS", Some("1500")),
+                ("WPULL__WASM__PULL_READ_TIMEOUT_MS", Some("60000")),
+            ],
+            || {
+                let set = load();
+                assert_eq!(set.pull_connect_timeout_ms, 1_500);
+                assert_eq!(set.pull_read_timeout_ms, 60_000);
+            },
+        );
     }
 }

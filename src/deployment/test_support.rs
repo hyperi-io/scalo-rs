@@ -542,14 +542,12 @@ pub fn memory_quantity_bytes(quantity: &str) -> Option<u64> {
         _ => return None,
     };
     let bytes = (number * scale).ceil();
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
+    #[expect(
         clippy::cast_precision_loss,
-        reason = "range-checked against u64 just before the cast"
+        reason = "rounds up to 2^64, the first value a `u64` can't hold"
     )]
-    let in_range = bytes.is_finite() && bytes >= 0.0 && bytes <= u64::MAX as f64;
-    #[allow(
+    let in_range = (0.0..u64::MAX as f64).contains(&bytes);
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "range-checked on the line above"
@@ -698,10 +696,6 @@ fn report_peak(
 
 /// `bytes` in MiB, to one decimal place.
 fn mib(bytes: u64) -> String {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a figure in a message; a rounding past 2^52 bytes does not matter"
-    )]
     let mib = bytes as f64 / 1_048_576.0;
     format!("{mib:.1} MiB")
 }
@@ -765,6 +759,8 @@ mod tests {
             ("1.2.3Mi", None),
             ("12MB", None),
             ("1e999", None),
+            ("15Ei", Some(15 << 60)),
+            ("16Ei", None),
         ];
         for (quantity, want) in cases {
             assert_eq!(memory_quantity_bytes(quantity), want, "{quantity:?}");

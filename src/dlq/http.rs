@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::entry::DlqEntry;
-use super::error::DlqError;
+use super::error::{DlqError, RefusedEntries, digest};
 use crate::framing::{Framing, Ndjson};
 
 /// Configuration for the HTTP DLQ backend.
@@ -55,14 +55,18 @@ impl HttpDlqConfig {
         if self.endpoint.is_empty() {
             return Err("HTTP DLQ endpoint is empty".into());
         }
-        if crate::tls::is_https(&self.endpoint) && self.tls.server_name.is_some() {
+        if !crate::tls::is_https(&self.endpoint) {
+            return Ok(());
+        }
+        if self.tls.server_name.is_some() {
             return Err(
                 "HTTP DLQ TLS: tls.server_name is not taken: the endpoint's host is the name \
                  checked"
                     .into(),
             );
         }
-        Ok(())
+        let built = self.tls.client_tls();
+        built.map(drop).map_err(|e| format!("HTTP DLQ TLS: {e}"))
     }
 }
 
@@ -71,6 +75,36 @@ impl HttpDlqConfig {
 pub struct HttpDlqInner {
     client: reqwest::Client,
     endpoint: String,
+    /// Whether a batch that fails is sent again, so its progress is kept.
+    pub(super) retried: bool,
+    /// Entries the endpoint took before the last `send_batch` failed.
+    sent_before_failure: usize,
+    /// The digest of each entry the endpoint took from the start of a batch that
+    /// then failed, so a retry of that batch goes on after them.
+    delivered: Vec<u64>,
+    /// Those of `delivered` the endpoint refused for good.
+    refused_of_delivered: RefusedEntries,
+}
+
+/// Requests taken in a row before the next one holds more entries again.
+const TAKEN_BEFORE_GROWING: u32 = 4;
+
+/// Follows a redirect that sends the body again. After any other one the client
+/// sends a GET with no body, and its answer says nothing about the entries.
+fn redirects_with_the_body() -> reqwest::redirect::Policy {
+    use reqwest::StatusCode;
+
+    reqwest::redirect::Policy::custom(|attempt| match attempt.status() {
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }
+        _ => attempt.stop(),
+    })
+}
+
+/// `entry` by the bytes it is written as.
+fn digest_of(entry: &DlqEntry) -> Option<u64> {
+    serde_json::to_vec(entry).ok().map(|json| digest(&json))
 }
 
 impl HttpDlqInner {
@@ -85,8 +119,9 @@ impl HttpDlqInner {
 
         let refused =
             |e: &dyn std::fmt::Display| DlqError::BackendError(format!("HTTP DLQ TLS: {e}"));
-        let mut builder =
-            reqwest::Client::builder().timeout(std::time::Duration::from_secs(config.timeout_secs));
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(config.timeout_secs))
+            .redirect(redirects_with_the_body());
         if crate::tls::is_https(&config.endpoint) {
             let tls = config
                 .tls
@@ -100,7 +135,7 @@ impl HttpDlqInner {
             if config.tls.exception.is_some() {
                 let origins = crate::tls::origins::Origins::parse([config.endpoint.as_str()])
                     .map_err(|e| refused(&e))?;
-                builder = builder.redirect(origins.redirects(reqwest::redirect::Policy::default()));
+                builder = builder.redirect(origins.redirects(redirects_with_the_body()));
             }
         }
         let client = builder
@@ -110,16 +145,122 @@ impl HttpDlqInner {
         Ok(Self {
             client,
             endpoint: config.endpoint.clone(),
+            retried: true,
+            sent_before_failure: 0,
+            delivered: Vec::new(),
+            refused_of_delivered: RefusedEntries::default(),
         })
     }
 
-    /// Send a batch as `application/x-ndjson`.
+    /// Send a batch as `application/x-ndjson`, in smaller requests when the
+    /// endpoint answers 413. A batch that failed part-way goes on after the
+    /// entries the endpoint took.
     pub async fn send_batch(&mut self, batch: &[DlqEntry]) -> Result<(), DlqError> {
-        if batch.is_empty() {
-            return Ok(());
-        }
+        self.send(batch, false).await.1
+    }
 
-        let body = DlqEntry::ndjson(batch).map_err(|e| DlqError::Serialization(e.to_string()))?;
+    /// [`send_batch`](Self::send_batch) where no other backend can take an entry
+    /// the endpoint answers 413 to by itself: such an entry is passed over, and
+    /// named in what comes back beside the result.
+    pub(crate) async fn send_passing_over(
+        &mut self,
+        batch: &[DlqEntry],
+    ) -> (RefusedEntries, Result<(), DlqError>) {
+        self.send(batch, true).await
+    }
+
+    async fn send(
+        &mut self,
+        batch: &[DlqEntry],
+        pass_over: bool,
+    ) -> (RefusedEntries, Result<(), DlqError>) {
+        let taken = if self.retried {
+            self.taken_before(batch)
+        } else {
+            0
+        };
+        self.sent_before_failure = taken;
+        let mut refused = if taken > 0 {
+            self.refused_of_delivered.clone()
+        } else {
+            RefusedEntries::default()
+        };
+        let sent = self
+            .send_rest(&batch[taken..], pass_over.then_some(&mut refused))
+            .await;
+        if sent.is_ok() {
+            if taken > 0 {
+                self.delivered.clear();
+                self.refused_of_delivered = RefusedEntries::default();
+            }
+        } else if self.retried && self.sent_before_failure > taken {
+            let taken = &batch[..self.sent_before_failure];
+            self.delivered = taken.iter().map_while(digest_of).collect();
+            self.refused_of_delivered = refused.clone();
+        }
+        (refused, sent)
+    }
+
+    /// How many entries at the start of `batch` an earlier call delivered.
+    fn taken_before(&self, batch: &[DlqEntry]) -> usize {
+        let taken = self.delivered.len();
+        let same = batch.get(..taken).is_some_and(|start| {
+            let delivered = self.delivered.iter().copied().map(Some);
+            start.iter().map(digest_of).eq(delivered)
+        });
+        if same { taken } else { 0 }
+    }
+
+    async fn send_rest(
+        &mut self,
+        mut rest: &[DlqEntry],
+        mut refused: Option<&mut RefusedEntries>,
+    ) -> Result<(), DlqError> {
+        let mut size = rest.len();
+        let mut in_a_row = 0;
+        while !rest.is_empty() {
+            let part = &rest[..size.min(rest.len())];
+            let status = self.post(part).await?;
+            if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+                if part.len() > 1 {
+                    size = part.len().div_ceil(2);
+                    in_a_row = 0;
+                    continue;
+                }
+                if let Some(refused) = refused.as_deref_mut()
+                    && let Some(digest) = digest_of(&part[0])
+                {
+                    refused.push_digest(digest);
+                    self.sent_before_failure += 1;
+                    rest = &rest[1..];
+                    continue;
+                }
+            }
+            if !status.is_success() {
+                return Err(DlqError::BackendError(format!(
+                    "HTTP DLQ endpoint returned {status}"
+                )));
+            }
+            #[cfg(feature = "metrics")]
+            metrics::counter!("dlq_sent_total", "backend" => "http").increment(part.len() as u64);
+            self.sent_before_failure += part.len();
+            rest = &rest[part.len()..];
+            in_a_row += 1;
+            if in_a_row == TAKEN_BEFORE_GROWING {
+                size = size.saturating_mul(2);
+                in_a_row = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Entries the endpoint took before the last `send_batch` failed.
+    pub(crate) fn sent_before_failure(&self) -> usize {
+        self.sent_before_failure
+    }
+
+    async fn post(&self, part: &[DlqEntry]) -> Result<reqwest::StatusCode, DlqError> {
+        let body = DlqEntry::ndjson(part).map_err(|e| DlqError::Serialization(e.to_string()))?;
 
         let resp = self
             .client
@@ -129,19 +270,124 @@ impl HttpDlqInner {
             .send()
             .await
             .map_err(|e| DlqError::BackendError(format!("HTTP DLQ batch send failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            return Err(DlqError::BackendError(format!(
-                "HTTP DLQ endpoint returned {}",
-                resp.status()
-            )));
-        }
-
-        #[cfg(feature = "metrics")]
-        metrics::counter!("dlq_sent_total", "backend" => "http").increment(batch.len() as u64);
-
-        Ok(())
+        Ok(resp.status())
     }
+}
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::{Arc, Mutex};
+
+/// Take one request from `listener` and answer it with `status(body)`: the
+/// request's head and body.
+#[cfg(test)]
+async fn serve_one(
+    listener: &tokio::net::TcpListener,
+    status: impl Fn(&[u8]) -> &'static str,
+) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let body_at = loop {
+        let n = socket.read(&mut chunk).await.unwrap();
+        request.extend_from_slice(&chunk[..n]);
+        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&request[..body_at]).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    while request.len() < body_at + length {
+        let n = socket.read(&mut chunk).await.unwrap();
+        request.extend_from_slice(&chunk[..n]);
+    }
+    let body = request.split_off(body_at);
+    let status = status(&body);
+    socket
+        .write_all(
+            format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    (head, body)
+}
+
+/// A server that answers one request with `status`: its endpoint, and the head and
+/// body of that request.
+#[cfg(test)]
+pub(super) async fn answering(
+    status: &'static str,
+) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let request = tokio::spawn(async move { serve_one(&listener, |_| status).await });
+    (format!("http://{address}/dlq"), request)
+}
+
+/// A server that takes bodies up to `limit` bytes, and answers 503 to `failures`
+/// of them once it has taken one: its endpoint and the bytes it took.
+#[cfg(all(test, feature = "transport"))]
+pub(super) async fn limited_and_failing(
+    limit: usize,
+    mut failures: usize,
+) -> (String, Arc<Mutex<Vec<u8>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/dlq", listener.local_addr().unwrap());
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let seen = taken.clone();
+    tokio::spawn(async move {
+        loop {
+            let fails = failures > 0 && !seen.lock().unwrap().is_empty();
+            let (_, body) = serve_one(&listener, |body| {
+                if body.len() > limit {
+                    return "413 Payload Too Large";
+                }
+                if fails {
+                    return "503 Service Unavailable";
+                }
+                seen.lock().unwrap().extend_from_slice(body);
+                "200 OK"
+            })
+            .await;
+            if fails && body.len() <= limit {
+                failures -= 1;
+            }
+        }
+    });
+    (endpoint, taken)
+}
+
+/// A server that takes bodies up to `limit` bytes: its endpoint, the bytes it
+/// took and the count of requests it answered.
+#[cfg(test)]
+pub(super) async fn limited(limit: usize) -> (String, Arc<Mutex<Vec<u8>>>, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/dlq", listener.local_addr().unwrap());
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (seen, count) = (taken.clone(), requests.clone());
+    tokio::spawn(async move {
+        loop {
+            let answer = |body: &[u8]| {
+                count.fetch_add(1, Ordering::Relaxed);
+                if body.len() > limit {
+                    return "413 Payload Too Large";
+                }
+                seen.lock().unwrap().extend_from_slice(body);
+                "200 OK"
+            };
+            serve_one(&listener, answer).await;
+        }
+    });
+    (endpoint, taken, requests)
 }
 
 #[cfg(test)]
@@ -160,18 +406,27 @@ mod tests {
             server_name: Some("other.example".to_string()),
             ..crate::tls::ClientTlsConfig::default()
         };
+        let half_identity = crate::tls::ClientTlsConfig {
+            client_cert_path: Some("/etc/tls/client.crt".into()),
+            ..crate::tls::ClientTlsConfig::default()
+        };
         let cases = [
             ("http://127.0.0.1:9/dlq", no_roots.clone(), None),
             ("https://127.0.0.1:9/dlq", no_roots, Some("no trusted root")),
             ("https://127.0.0.1:9/dlq", named, Some("server_name")),
+            ("https://127.0.0.1:9/dlq", half_identity, Some("client")),
         ];
         for (endpoint, tls, refused) in cases {
-            let built = HttpDlqInner::new(&HttpDlqConfig {
+            let config = HttpDlqConfig {
                 enabled: true,
                 endpoint: endpoint.to_string(),
                 tls,
                 ..HttpDlqConfig::default()
-            });
+            };
+            // `DlqConfig::validate` refuses what needs no file or trust store read.
+            let checked = matches!(refused, Some("server_name" | "client"));
+            assert_eq!(config.check().is_err(), checked, "{endpoint}: {refused:?}");
+            let built = HttpDlqInner::new(&config);
             match (refused, built) {
                 (None, Ok(_)) => {}
                 (Some(want), Err(DlqError::BackendError(message))) => {
@@ -185,41 +440,10 @@ mod tests {
     /// The body is each entry's JSON followed by one newline, sent as NDJSON.
     #[tokio::test]
     async fn send_batch_posts_one_json_line_per_entry() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            let body_at = loop {
-                let n = socket.read(&mut chunk).await.unwrap();
-                request.extend_from_slice(&chunk[..n]);
-                if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break at + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&request[..body_at]).to_ascii_lowercase();
-            let length: usize = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .and_then(|value| value.trim().parse().ok())
-                .unwrap();
-            while request.len() < body_at + length {
-                let n = socket.read(&mut chunk).await.unwrap();
-                request.extend_from_slice(&chunk[..n]);
-            }
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            (head, request[body_at..].to_vec())
-        });
-
+        let (endpoint, server) = answering("200 OK").await;
         let mut backend = HttpDlqInner::new(&HttpDlqConfig {
             enabled: true,
-            endpoint: format!("http://{address}/dlq"),
+            endpoint,
             timeout_secs: 5,
             ..HttpDlqConfig::default()
         })
@@ -241,6 +465,103 @@ mod tests {
             head.contains("content-type: application/x-ndjson"),
             "{head}"
         );
+    }
+
+    fn backend_at(endpoint: String) -> HttpDlqInner {
+        HttpDlqInner::new(&HttpDlqConfig {
+            enabled: true,
+            endpoint,
+            timeout_secs: 5,
+            ..HttpDlqConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn entries_of(sizes: &[usize]) -> Vec<DlqEntry> {
+        let entry = |&size| DlqEntry::new("svc", "err", vec![b'x'; size]);
+        sizes.iter().map(entry).collect()
+    }
+
+    /// An endpoint with a 700 byte limit gets a batch in requests it takes, in
+    /// order. An entry over the limit by itself stops the batch there, and a
+    /// retry of the batch sends none it took again.
+    #[tokio::test]
+    async fn a_batch_the_endpoint_finds_too_large_goes_in_smaller_requests() {
+        // (payload sizes, how many the endpoint takes, whether the batch fails)
+        let cases: [(&[usize], usize, bool); 5] = [
+            (&[10, 10], 2, false),
+            (&[200; 9], 9, false),
+            (&[200, 200, 2_000, 200], 2, true),
+            (&[2_000], 0, true),
+            (&[], 0, false),
+        ];
+        for (sizes, taken, fails) in cases {
+            let (endpoint, accepted, _) = limited(700).await;
+            let mut backend = backend_at(endpoint);
+            let entries = entries_of(sizes);
+            let expected = DlqEntry::ndjson(&entries[..taken]).unwrap();
+            // A caller retries a batch that failed.
+            for call in 0..=usize::from(fails) {
+                let sent = backend.send_batch(&entries).await;
+                assert_eq!(sent.is_err(), fails, "call {call} of {sizes:?}: {sent:?}");
+                assert_eq!(backend.sent_before_failure(), taken, "{call} of {sizes:?}");
+                assert_eq!(*accepted.lock().unwrap(), expected, "{call} of {sizes:?}");
+            }
+            // The next batch goes whole.
+            let next = entries_of(&[10]);
+            backend.send_batch(&next).await.unwrap();
+            let expected = [expected, DlqEntry::ndjson(&next).unwrap()].concat();
+            assert_eq!(*accepted.lock().unwrap(), expected, "after {sizes:?}");
+        }
+    }
+
+    /// One large entry at the front doesn't leave the rest going one at a time.
+    #[tokio::test]
+    async fn requests_grow_again_after_a_large_entry() {
+        let (endpoint, accepted, requests) = limited(5_000).await;
+        let mut backend = backend_at(endpoint);
+        let sizes = [&[3_400][..], &[10; 60]].concat();
+        let entries = entries_of(&sizes);
+        backend.send_batch(&entries).await.unwrap();
+        let expected = DlqEntry::ndjson(&entries).unwrap();
+        assert_eq!(*accepted.lock().unwrap(), expected);
+        let requests = requests.load(Ordering::Relaxed);
+        assert!(requests < 40, "{requests} requests for {}", entries.len());
+    }
+
+    /// A batch the drain gives up on, between a failed write and its retry.
+    #[tokio::test]
+    async fn a_batch_never_retried_leaves_the_progress_of_another() {
+        let (endpoint, accepted, _) = limited(1_000).await;
+        let mut backend = backend_at(endpoint);
+        let entries = entries_of(&[10, 4_000, 20, 4_000]);
+        let (confirmed, given_up) = entries.split_at(2);
+        for (retried, batch) in [(true, confirmed), (false, given_up), (true, confirmed)] {
+            backend.retried = retried;
+            backend.send_batch(batch).await.unwrap_err();
+        }
+        let expected = DlqEntry::ndjson(&[confirmed[0].clone(), given_up[0].clone()]).unwrap();
+        assert_eq!(*accepted.lock().unwrap(), expected);
+    }
+
+    /// After a 302 the client sends a GET with no body, so its answer is no
+    /// delivery.
+    #[tokio::test]
+    async fn only_a_redirect_that_keeps_the_body_delivers() {
+        for (redirect, delivered) in [
+            ("302 Found\r\nlocation: /moved", false),
+            ("303 See Other\r\nlocation: /moved", false),
+            ("307 Temporary Redirect\r\nlocation: /moved", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut backend = backend_at(format!("http://{}/dlq", listener.local_addr().unwrap()));
+            tokio::spawn(async move {
+                serve_one(&listener, |_| redirect).await;
+                serve_one(&listener, |_| "200 OK").await;
+            });
+            let sent = backend.send_batch(&entries_of(&[10])).await;
+            assert_eq!(sent.is_ok(), delivered, "{redirect}: {sent:?}");
+        }
     }
 
     #[test]

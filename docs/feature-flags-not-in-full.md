@@ -8,7 +8,7 @@ These features are left out of `full` because they are diagnostic, smoke-test or
 
 - `deployment-smoke` -- Runs `docker build` + `docker run` on the generated Dockerfile as part of tests. Needs a Docker daemon.
 - `worker-msgpack` -- MsgPack payload decoding in the `BatchEngine` parse stage (`rmpv`).
-- `top` -- The `ratatui` TUI metrics dashboard. Pulls `cli-service` and `grippo/format-prometheus`, which reads the scrape.
+- `top` -- The `ratatui` TUI metrics dashboard. Pulls `cli-service`, `grippo/format-prometheus` (reads the scrape) and `grippo/strmatch` (the filter).
 - `dangerous-diagnostics` -- `dump_effective_unredacted()`, the effective config with no redaction, for one-off operator debugging. Off in every shipping build.
 
 ## WebAssembly

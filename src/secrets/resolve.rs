@@ -140,6 +140,16 @@ enum Spec<'a> {
 
 /// Split `spec` the way [`resolve`] reads it.
 fn parse(spec: &str) -> Result<Spec<'_>, CredentialError> {
+    let pasted = PREFIXES.into_iter().find(|prefix| {
+        let rest = spec.strip_prefix(prefix).and_then(|s| s.strip_prefix(':'));
+        rest.is_some_and(|rest| crate::sensitive::is_pasted_text(rest.as_bytes()))
+    });
+    if let Some(prefix) = pasted {
+        return Err(CredentialError::BadSpec(format!(
+            "a {prefix}: spec says where the secret is, and this one holds PEM text or a line \
+             break. The value is not repeated here"
+        )));
+    }
     Ok(match spec.split_once(':') {
         Some(("vault" | "bao" | "openbao", rest)) => {
             let (path, key) = parse_vault_spec(rest)?;
@@ -516,7 +526,6 @@ async fn resolve_vault(spec: &str, path: &str, key: &str) -> Result<String, Cred
 }
 
 #[cfg(not(feature = "secrets-vault"))]
-#[allow(clippy::unused_async)] // signature must mirror the secrets-vault variant
 async fn resolve_vault(_spec: &str, _path: &str, _key: &str) -> Result<String, CredentialError> {
     Err(CredentialError::VaultUnsupported)
 }
@@ -626,7 +635,6 @@ async fn resolve_aws(
 }
 
 #[cfg(not(feature = "secrets-aws"))]
-#[allow(clippy::unused_async)] // signature must mirror the secrets-aws variant
 async fn resolve_aws(
     _spec: &str,
     _secret_id: &str,
@@ -718,7 +726,7 @@ mod tests {
         let file_spec = format!("file:{}", path.display());
 
         // (name, spec, the value it resolves to, or None when it is refused)
-        let cases: [(&str, &str, Option<&str>); 9] = [
+        let cases: [(&str, &str, Option<&str>); 11] = [
             ("a file reference", &file_spec, Some("mounted-secret")),
             ("a literal", "eyJhbGciOiJIUzI1NiJ9.pasted-token", None),
             (
@@ -732,6 +740,12 @@ mod tests {
             ("a near miss with leading space", " env:PW_12345", None),
             ("a vault spec with no key", "vault:kv/pw-12345", None),
             ("an empty file path", "file:", None),
+            (
+                "a key after file:",
+                "file:-----BEGIN KEY-----pw-12345",
+                None,
+            ),
+            ("a line break after env:", "env:PW_12345\n", None),
         ];
         for (name, spec, want) in cases {
             let got = resolve_reference(spec).await;

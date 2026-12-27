@@ -33,9 +33,9 @@
 //! The `BatchEngine` pipeline builder drives all of this for an engine-run app;
 //! see `docs/pipeline/acknowledgements.md`.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -184,62 +184,123 @@ pub trait AcknowledgingReceiver: TransportReceiver {
     fn acknowledgements(&self) -> AcknowledgementsConfig;
 }
 
-/// What one source holds unreleased, as it last published it, so the shutdown
-/// path can report what a drain leaves behind. Counted until it drops.
-#[derive(Debug)]
-pub(crate) struct HeldSlot(Arc<HeldCounts>);
+/// A source that holds acknowledgements, read when the held gauges are
+/// published and when shutdown reports what a drain leaves behind.
+pub(crate) trait HeldSource: Send + Sync {
+    /// The `transport` label.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code, reason = "a gauge's label"))]
+    fn held_label(&self) -> &'static str;
 
-#[derive(Debug, Default)]
-struct HeldCounts {
-    records: AtomicU64,
-    bytes: AtomicU64,
-}
+    /// The records, bytes and oldest age it holds unreleased, without the
+    /// deadline: a scrape reads it under the lock a release takes.
+    #[cfg_attr(
+        not(any(feature = "metrics", feature = "shutdown")),
+        allow(dead_code, reason = "read for the gauges and at shutdown")
+    )]
+    fn held_now(&self) -> HeldAcks;
 
-/// The counts of every source, a dropped one's pruned as each slot is added.
-static HELD_SLOTS: std::sync::Mutex<Vec<std::sync::Weak<HeldCounts>>> =
-    std::sync::Mutex::new(Vec::new());
+    /// Whether it holds acknowledgements at all. One that doesn't has no gauges.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code, reason = "for the gauges"))]
+    fn is_holding(&self) -> bool {
+        true
+    }
 
-impl Default for HeldSlot {
-    fn default() -> Self {
-        let counts = Arc::new(HeldCounts::default());
-        let mut slots = HELD_SLOTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slots.retain(|slot| slot.strong_count() > 0);
-        slots.push(Arc::downgrade(&counts));
-        Self(counts)
+    /// Offsets released `Errored` and still held, for a source that keeps them.
+    #[cfg_attr(not(feature = "metrics"), allow(dead_code, reason = "a gauge only"))]
+    fn withheld_now(&self) -> Option<u64> {
+        None
     }
 }
 
-impl HeldSlot {
-    /// Publish what the source labelled `transport` holds: to this slot, and
-    /// to the held gauges unless the thread is unwinding, when a recorder that
-    /// panics would abort the process.
-    pub(crate) fn publish(&self, transport: &'static str, records: u64, bytes: u64) {
-        self.0.records.store(records, Ordering::Relaxed);
-        self.0.bytes.store(bytes, Ordering::Relaxed);
-        #[cfg(feature = "metrics")]
-        if !std::thread::panicking() {
-            metrics::gauge!("transport_ack_held", "transport" => transport).set(records as f64);
-            metrics::gauge!("transport_ack_held_bytes", "transport" => transport).set(bytes as f64);
+static HELD_SOURCES: parking_lot::Mutex<Vec<Weak<dyn HeldSource>>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Labels already published, and whether with a withheld count, so the gauges
+/// of a dropped source go to 0. Held across a publish, so a slow one never
+/// writes its older reading over a later one's.
+#[cfg(feature = "metrics")]
+static PUBLISHED: parking_lot::Mutex<BTreeMap<&'static str, bool>> =
+    parking_lot::Mutex::new(BTreeMap::new());
+
+/// Count `source` in the held gauges and the shutdown report until it drops.
+pub(crate) fn register_held(source: &Arc<impl HeldSource + 'static>) {
+    let source: Weak<dyn HeldSource> = Arc::downgrade(source) as _;
+    let mut sources = HELD_SOURCES.lock();
+    sources.retain(|source| source.strong_count() > 0);
+    sources.push(source);
+}
+
+/// The live sources, collected so none is read or dropped under the lock.
+#[cfg_attr(
+    not(any(feature = "metrics", feature = "shutdown")),
+    allow(dead_code, reason = "read for the gauges and at shutdown")
+)]
+pub(crate) fn held_sources() -> Vec<Arc<dyn HeldSource>> {
+    let mut sources = HELD_SOURCES.lock();
+    sources.retain(|source| source.strong_count() > 0);
+    sources.iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Set the held gauges from every live source, summed by label.
+///
+/// Called for each scrape and gauge refresh, so a held record's age rises with
+/// no traffic, admitting one costs no recorder lookup, and a recorder installed
+/// after the source was built still gets them.
+#[cfg(feature = "metrics")]
+pub(crate) fn publish_held() {
+    #[derive(Default)]
+    struct Total {
+        count: u64,
+        bytes: u64,
+        oldest: Duration,
+        withheld: Option<u64>,
+    }
+    let mut published = PUBLISHED.lock();
+    let mut totals: BTreeMap<&'static str, Total> = BTreeMap::new();
+    for source in held_sources() {
+        let held = source.held_now();
+        if held.count == 0 && !source.is_holding() {
+            continue;
         }
-        #[cfg(not(feature = "metrics"))]
-        let _ = transport;
+        let total = totals.entry(source.held_label()).or_default();
+        total.count = total.count.saturating_add(held.count);
+        total.bytes = total.bytes.saturating_add(held.bytes);
+        total.oldest = total.oldest.max(held.oldest_age.unwrap_or_default());
+        if let Some(withheld) = source.withheld_now() {
+            *total.withheld.get_or_insert(0) += withheld;
+        }
+    }
+    for (&label, total) in &totals {
+        *published.entry(label).or_default() |= total.withheld.is_some();
+    }
+    for (&label, &has_withheld) in &*published {
+        let total = totals.entry(label).or_default();
+        if has_withheld {
+            total.withheld.get_or_insert(0);
+        }
+    }
+    for (transport, total) in totals {
+        metrics::gauge!("transport_ack_held", "transport" => transport).set(total.count as f64);
+        metrics::gauge!("transport_ack_held_bytes", "transport" => transport)
+            .set(total.bytes as f64);
+        metrics::gauge!("transport_ack_oldest_held_seconds", "transport" => transport)
+            .set(total.oldest.as_secs_f64());
+        if let Some(withheld) = total.withheld {
+            metrics::gauge!("transport_ack_withheld", "transport" => transport)
+                .set(withheld as f64);
+        }
     }
 }
 
 /// The records and bytes every live source holds unreleased.
 #[cfg(feature = "shutdown")]
 pub(crate) fn held_by_sources() -> HeldAcks {
-    let slots = HELD_SLOTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (count, bytes) = slots.iter().filter_map(std::sync::Weak::upgrade).fold(
+    let (count, bytes) = held_sources().iter().map(|source| source.held_now()).fold(
         (0_u64, 0_u64),
-        |(count, bytes), slot| {
+        |(count, bytes), held| {
             (
-                count.saturating_add(slot.records.load(Ordering::Relaxed)),
-                bytes.saturating_add(slot.bytes.load(Ordering::Relaxed)),
+                count.saturating_add(held.count),
+                bytes.saturating_add(held.bytes),
             )
         },
     );
@@ -876,6 +937,10 @@ impl HeldBytes {
         }
     }
 
+    #[cfg(any(
+        feature = "transport-grpc",
+        all(feature = "transport-http", feature = "http-server")
+    ))]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(Ordering::Acquire)
     }
@@ -902,17 +967,34 @@ struct TicketsInner {
     held_bytes: HeldBytes,
     closed: AtomicBool,
     next_id: AtomicU64,
-    /// Admission instant and deadline of every live ticket, for [`Tickets::held`].
-    live: parking_lot::Mutex<HashMap<u64, (Instant, Instant)>>,
-    held_slot: HeldSlot,
+    /// Apart from the rest, so a scrape reading it never makes
+    /// [`Tickets::with_memory_guard`] see the tickets as shared.
+    live: Arc<LiveTickets>,
 }
 
-impl TicketsInner {
-    /// Publish what is held. A ticket drops while unwinding, which the slot
-    /// allows for.
-    fn publish_held(&self, count: usize) {
-        self.held_slot
-            .publish(self.transport, count as u64, self.held_bytes.held());
+struct LiveTickets {
+    transport: &'static str,
+    /// The counter of [`HeldBytes`].
+    bytes: Arc<AtomicU64>,
+    /// Admission instant and deadline of every live ticket. Ids rise, so the
+    /// first is the oldest.
+    tickets: parking_lot::Mutex<BTreeMap<u64, (Instant, Instant)>>,
+}
+
+impl HeldSource for LiveTickets {
+    fn held_label(&self) -> &'static str {
+        self.transport
+    }
+
+    fn held_now(&self) -> HeldAcks {
+        let tickets = self.tickets.lock();
+        let oldest = tickets.values().next().map(|(admitted, _)| *admitted);
+        HeldAcks {
+            count: tickets.len() as u64,
+            bytes: self.bytes.load(Ordering::Acquire),
+            oldest_age: oldest.map(|admitted| admitted.elapsed()),
+            earliest_deadline: None,
+        }
     }
 }
 
@@ -936,14 +1018,20 @@ impl Tickets {
     /// at most `max_held_bytes` of requests at once.
     #[must_use]
     pub fn new(transport: &'static str, max_held_bytes: u64) -> Self {
+        let held_bytes = HeldBytes::new(max_held_bytes);
+        let live = Arc::new(LiveTickets {
+            transport,
+            bytes: Arc::clone(&held_bytes.held),
+            tickets: parking_lot::Mutex::new(BTreeMap::new()),
+        });
+        register_held(&live);
         Self {
             inner: Arc::new(TicketsInner {
                 transport,
-                held_bytes: HeldBytes::new(max_held_bytes),
+                held_bytes,
                 closed: AtomicBool::new(false),
                 next_id: AtomicU64::new(0),
-                live: parking_lot::Mutex::new(HashMap::new()),
-                held_slot: HeldSlot::default(),
+                live,
             }),
         }
     }
@@ -990,12 +1078,7 @@ impl Tickets {
 
         let id = inner.next_id.fetch_add(1, Ordering::Relaxed);
         let admitted = Instant::now();
-        let count = {
-            let mut live = inner.live.lock();
-            live.insert(id, (admitted, deadline));
-            live.len()
-        };
-        inner.publish_held(count);
+        inner.live.tickets.lock().insert(id, (admitted, deadline));
 
         let (finalizer, merged) = merged_channel();
         Ok(Ticket {
@@ -1018,15 +1101,11 @@ impl Tickets {
     /// What is held right now.
     #[must_use]
     pub fn held(&self) -> HeldAcks {
-        let now = Instant::now();
-        let live = self.inner.live.lock();
-        let oldest = live.values().map(|(admitted, _)| *admitted).min();
-        let earliest = live.values().map(|(_, deadline)| *deadline).min();
+        let live = &self.inner.live;
+        let earliest = live.tickets.lock().values().map(|(_, at)| *at).min();
         HeldAcks {
-            count: live.len() as u64,
-            bytes: self.inner.held_bytes.held(),
-            oldest_age: oldest.map(|t| now.saturating_duration_since(t)),
             earliest_deadline: earliest,
+            ..live.held_now()
         }
     }
 }
@@ -1113,12 +1192,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let inner = &self.inner;
         inner.held_bytes.release(self.bytes);
-        let count = {
-            let mut live = inner.live.lock();
-            live.remove(&self.id);
-            live.len()
-        };
-        inner.publish_held(count);
+        inner.live.tickets.lock().remove(&self.id);
     }
 }
 
@@ -1322,5 +1396,60 @@ mod tests {
         drop((first, second));
         tickets.close();
         assert_eq!(tickets.admit(1, deadline).err(), Some(Refused::Closed));
+    }
+
+    /// A scrape reading the tickets doesn't stop a guard attaching, and closed
+    /// tickets stay closed.
+    #[cfg(feature = "memory")]
+    #[tokio::test]
+    async fn a_guard_attaches_during_a_scrape() {
+        use crate::memory::{MemoryGuard, MemoryGuardConfig};
+
+        let tickets = Tickets::new("guard-test", 1_000);
+        tickets.close();
+        let scrape = held_sources();
+        let guard = Arc::new(MemoryGuard::new(MemoryGuardConfig::default()));
+        let tickets = tickets.with_memory_guard(guard);
+        drop(scrape);
+        assert!(tickets.inner.held_bytes.guard.is_some());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert_eq!(tickets.admit(1, deadline).err(), Some(Refused::Closed));
+    }
+
+    /// The held gauges are read when published, whenever the recorder came:
+    /// the oldest age rises with no traffic, sources with one label add up, and
+    /// a label goes to 0 once its last source drops.
+    #[cfg(feature = "metrics")]
+    #[tokio::test(start_paused = true)]
+    async fn the_held_gauges_are_read_at_each_publish() {
+        const LABEL: &str = "held-gauge-test";
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let (first, second) = (Tickets::new(LABEL, 1_000), Tickets::new(LABEL, 1_000));
+        let old = first.admit(100, deadline).unwrap();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        let new = second.admit(20, deadline).unwrap();
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        // `[records, bytes, seconds]`
+        let published = || {
+            metrics::with_local_recorder(&recorder, publish_held);
+            let text = recorder.handle().render();
+            ["held", "held_bytes", "oldest_held_seconds"].map(|name| {
+                let series = format!("transport_ack_{name}{{transport=\"{LABEL}\"}} ");
+                let line = text.lines().find_map(|line| line.strip_prefix(&series));
+                line.expect("published").parse::<f64>().expect("a number")
+            })
+        };
+        assert_eq!(published(), [2.0, 120.0, 40.0]);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(published(), [2.0, 120.0, 45.0]);
+        drop(old);
+        assert_eq!(published(), [1.0, 20.0, 5.0]);
+        drop(new);
+        assert_eq!(published(), [0.0, 0.0, 0.0]);
+        let last = second.admit(7, deadline).unwrap();
+        assert_eq!(published(), [1.0, 7.0, 0.0]);
+        drop((first, second, last));
+        assert_eq!(published(), [0.0, 0.0, 0.0]);
     }
 }

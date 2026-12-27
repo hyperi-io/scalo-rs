@@ -721,9 +721,38 @@ mod registry {
     use super::{FixtureWorld, guest, operator_key, run, sign};
     use crate::deployment::test_support::shared_service::{self, Ready, ServiceSpec, Suite};
     use crate::wasm::oci::{
-        OciAuth, PullError, SIGNATURE_MEDIA_TYPE, WASM_MEDIA_TYPE, pull_insecure_http,
+        OciAuth, PullError, SIGNATURE_MEDIA_TYPE, WASM_MEDIA_TYPE, pull_insecure_http, pull_over,
     };
     use crate::wasm::{PluginSource, TrustPolicy, WasmConfig, WasmEngine};
+
+    /// A registry that accepts the connection and never answers ends the pull at
+    /// `pull_read_timeout_ms`.
+    #[tokio::test]
+    async fn a_silent_registry_ends_the_pull_at_the_read_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let config = WasmConfig {
+            pull_read_timeout_ms: 200,
+            ..WasmConfig::default()
+        };
+        let started = std::time::Instant::now();
+        let pulled = pull_over(
+            ClientProtocol::Http,
+            &format!("{address}/plugins/fixture:1.0.0"),
+            OciAuth::Anonymous,
+            &config,
+        )
+        .await;
+        std::assert_matches!(pulled, Err(PullError::Registry(_)));
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(200) && took < Duration::from_secs(10),
+            "{took:?}"
+        );
+        drop(listener);
+    }
 
     /// renovate: datasource=docker depName=registry
     const REGISTRY_IMAGE: &str =

@@ -68,6 +68,7 @@ mod coalesce;
 pub mod config;
 pub(crate) use super::pending;
 mod incoming;
+mod passing;
 pub mod proto;
 pub mod token;
 
@@ -82,12 +83,14 @@ use super::core::{Lifecycle, Meter};
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::proxy::Refusals;
-use super::queue_bytes::QueueBytes;
-use super::tonic_channel::ChannelTls;
+use super::queue_bytes::{QueueBytes, record_bytes};
+use super::tonic_channel::{ChannelTls, Channels};
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender, send_in_turn};
 use super::types::{Message, PayloadFormat, SendResult};
 use super::work_batch::{Record, WorkBatch};
-use batch::{Body, Framed};
+use crate::backoff::Backoff;
+use batch::{BlockId, Body, Framed, Sample};
+use passing::Passing;
 use pending::{Held, Outcome, PendingRegistry};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -103,6 +106,7 @@ pub(crate) const HOLD_EXPIRED: &str = "scalo-hold-expired";
 /// How long a sender refused at the held-byte ceiling is asked to wait, sent
 /// as `grpc-retry-pushback-ms`.
 const RETRY_PUSHBACK_MS: u64 = 1_000;
+const RETRY_PUSHBACK_KEY: &str = "grpc-retry-pushback-ms";
 
 /// How long `close()` leaves held responses to be released before answering
 /// the rest `Unavailable`, inside Kubernetes' default 30 s grace period.
@@ -255,7 +259,7 @@ fn held_ceiling_full() -> Status {
     .increment(1);
     let mut status = Status::resource_exhausted("held responses at the held-byte ceiling");
     status.metadata_mut().insert(
-        "grpc-retry-pushback-ms",
+        RETRY_PUSHBACK_KEY,
         tonic::metadata::MetadataValue::from(RETRY_PUSHBACK_MS),
     );
     status
@@ -350,7 +354,7 @@ pub struct GrpcTransport {
     /// A `RouteBatch` too large for the receiver channel, waiting for `recv`.
     oversize: Arc<OversizeSlot>,
 
-    /// Payload bytes queued for `recv`, against `max_queued_bytes`.
+    /// Record bytes queued for `recv`, against `max_queued_bytes`.
     queue_bytes: Arc<QueueBytes>,
 
     /// Responses held until their records are released (None if client-only
@@ -409,22 +413,42 @@ struct Wire {
     send_timeout_ms: u64,
     /// Whether the proxy is refusing CONNECT, shared with the transport's readiness.
     refusals: Refusals,
+    /// Which failures are worth sending again after, shared with `send`.
+    passing: Passing,
     /// In-flight send count (for metrics), shared with the transport's `send`.
     #[cfg(feature = "metrics")]
     inflight: Arc<AtomicU64>,
 }
 
-/// The answer to `RouteBatch` requests: the result, and the status code of
-/// the request that failed, if one did.
+/// The answer to `RouteBatch` requests: the result, and the status code the
+/// server answered the request that failed, if it answered.
 #[derive(Debug, Clone)]
 struct Answer {
     result: SendResult,
     code: Option<tonic::Code>,
+    /// The records of the requests the server took before the one that failed.
+    taken: usize,
+    /// How long the server asked the sender to wait.
+    retry_in: Option<Duration>,
 }
+
+/// The waits before a request the receiver had no room for goes again.
+pub(in crate::transport) const RESEND: Backoff =
+    Backoff::new(Duration::from_millis(50), Duration::from_secs(1));
+
+/// How long the requests of a block the receiver took in part go again for.
+/// Short, because a caller with a deadline of its own drops the answer at it and
+/// sends the whole block again.
+pub(in crate::transport) const RESEND_FOR: Duration = Duration::from_secs(2);
 
 impl From<SendResult> for Answer {
     fn from(result: SendResult) -> Self {
-        Self { result, code: None }
+        Self {
+            result,
+            code: None,
+            taken: 0,
+            retry_in: None,
+        }
     }
 }
 
@@ -546,7 +570,7 @@ impl GrpcTransportBuilder<'_> {
     }
 
     /// Refuse a push with `ResourceExhausted` once the responses held carry
-    /// this many payload bytes. One push is always admitted while none is
+    /// this many bytes of payloads, keys and headers. One push is always admitted while none is
     /// held. Default: a quarter of the memory guard's limit, else 256 MiB.
     pub fn max_held_bytes(mut self, bytes: u64) -> Self {
         self.max_held_bytes = Some(bytes);
@@ -598,7 +622,7 @@ impl GrpcTransportBuilder<'_> {
         let guard_limit = self.memory_guard.as_ref().map(|g| g.limit_bytes());
         #[cfg(not(feature = "memory"))]
         let guard_limit: Option<u64> = None;
-        Some(Arc::new(PendingRegistry::new(pending::HoldSettings {
+        Some(PendingRegistry::new(pending::HoldSettings {
             enabled: self.acknowledgements.enabled,
             armed: self.armed,
             // A quarter of the memory guard's limit, else a fixed default.
@@ -611,7 +635,7 @@ impl GrpcTransportBuilder<'_> {
             label: "grpc",
             #[cfg(feature = "memory")]
             guard: self.memory_guard.clone(),
-        })))
+        }))
     }
 }
 
@@ -665,16 +689,6 @@ const ROUTE_BATCH: Method = Method {
     path: "/scalo.transport.v1.Transport/RouteBatch",
 };
 
-/// The channel each RPC goes out on.
-#[derive(Clone)]
-enum Channels {
-    /// One lazily dialled channel for the transport's life.
-    Kept(tonic::transport::Channel),
-    /// A channel per RPC, dialled where a caller's resolver says at the time
-    /// and closed once the RPC is dropped.
-    Fresh(Arc<dyn Fn() -> tonic::transport::Channel + Send + Sync>),
-}
-
 /// The channels RPCs go out on, with the decoding limit and compression each
 /// call uses.
 #[derive(Clone)]
@@ -699,14 +713,10 @@ impl Clients {
         C::Encode: Sync,
         C::Decode: Sync,
     {
-        let channel = match &self.channels {
-            Channels::Kept(channel) => channel.clone(),
-            Channels::Fresh(dial) => dial(),
-        };
         // No encoding limit: tonic's refusal arrives as a stream reset that
         // reads as an outage, so send and send_batch check the size instead.
-        let mut grpc =
-            tonic::client::Grpc::new(channel).max_decoding_message_size(self.max_message_size);
+        let mut grpc = tonic::client::Grpc::new(self.channels.channel())
+            .max_decoding_message_size(self.max_message_size);
         for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
             grpc = grpc.accept_compressed(accepted);
         }
@@ -744,19 +754,12 @@ fn build_client(
             config.proxy.dialer()?,
             tls,
         )),
-        // A kept channel would outlive a moved answer.
         Some(resolver) => {
             super::resolver::refuse_proxy(&config.proxy, "gRPC")?;
-            let dial = super::resolver::ResolvedDial::new(resolver, endpoint)
-                .map_err(TransportError::Config)?;
-            Channels::Fresh(Arc::new(move || {
-                super::tonic_channel::resolved_channel(
-                    ep.clone(),
-                    send_timeout_ms,
-                    dial.clone(),
-                    tls.clone(),
-                )
-            }))
+            let origin = endpoint
+                .parse()
+                .map_err(|e| TransportError::Config(format!("invalid endpoint: {e}")))?;
+            Channels::resolved(ep, &origin, send_timeout_ms, resolver, tls)
         }
     };
     let clients = Clients {
@@ -955,7 +958,8 @@ impl GrpcTransport {
             let shutdown = async move {
                 sd_rx.await.ok();
             };
-            let incoming = incoming::Incoming::new(listener, listen_tls, config.max_connections);
+            let incoming = incoming::Incoming::new(listener, listen_tls, config.max_connections)
+                .preface_timeout(config.http2_keepalive_timeout_ms);
             let handle = tokio::spawn(router.serve_with_incoming_shutdown(incoming, shutdown));
 
             receiver = Some(tokio::sync::Mutex::new(rx));
@@ -1091,14 +1095,37 @@ fn push_request(destination: &str, payload: bytes::Bytes) -> proto::PushRequest 
     }
 }
 
+/// How tonic's message starts for one over the limit once decompressed. Its
+/// code is `ResourceExhausted`, as a full receiver's is.
+const PAST_LIMIT_DECOMPRESSED: &str = "Error decompressing: size limit";
+
 /// Whether the receiver's decoder refused the message as over its
-/// `max_message_size`.
-fn refused_for_size(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::OutOfRange
+/// `max_message_size` or `max_batch_records`. An older receiver
+/// says the second with `ResourceExhausted` too. A status with a source error is
+/// the client's own connection failing.
+pub(crate) fn refused_for_size(status: &tonic::Status) -> bool {
+    if std::error::Error::source(status).is_some() {
+        return false;
+    }
+    match status.code() {
+        tonic::Code::OutOfRange => true,
+        tonic::Code::ResourceExhausted => [PAST_LIMIT_DECOMPRESSED, bounded::OVER_CAP]
+            .iter()
+            .any(|start| status.message().starts_with(start)),
+        _ => false,
+    }
 }
 
-/// The send result for one record over the message-size ceiling: dead-letter
-/// it, because the same bytes are refused on every retry.
+/// How long `status` asks the sender to wait before it sends again. `None` for
+/// a wait of 0, so the sender's own backoff applies.
+fn pushback(status: &tonic::Status) -> Option<Duration> {
+    let wait = status.metadata().get(RETRY_PUSHBACK_KEY)?;
+    let wait = wait.to_str().ok()?.parse().ok().map(Duration::from_millis);
+    wait.filter(|wait| !wait.is_zero())
+}
+
+/// The send result for one record over a size limit: dead-letter it, because
+/// the same bytes are refused on every retry. `detail` says which limit.
 fn too_large_result(
     destination: &str,
     encoded_len: usize,
@@ -1111,8 +1138,8 @@ fn too_large_result(
         encoded_len,
         limit,
         detail,
-        "gRPC: record exceeds max_message_size -- dead-lettering it; raise max_message_size \
-         on the sender and the receiver together"
+        "gRPC: a record over max_message_size or max_batch_records is dead-lettered. Raise \
+         the limit `detail` names on the sender and the receiver together"
     );
     SendResult::FilteredDlq
 }
@@ -1127,6 +1154,9 @@ fn too_large_result(
 /// hung server, and `Cancelled` the server cutting the RPC at its own deadline,
 /// as tonic's server does at the `grpc-timeout` a send carries.
 fn downstream_unavailable(status: &tonic::Status) -> bool {
+    if refused_for_size(status) {
+        return false;
+    }
     matches!(
         status.code(),
         tonic::Code::Unavailable
@@ -1151,15 +1181,20 @@ fn redelivery_reason(status: &tonic::Status) -> Option<&'static str> {
 }
 
 /// The send result for a failed RPC: backpressure while the server is down or
-/// busy or the proxy refused the tunnel, so the caller retries rather than drops,
-/// and `Fatal(Config)` when the TLS handshake failed on `settings`, which no
-/// retry fixes.
+/// busy, the proxy refused the tunnel or `passing` covers the failure, so the
+/// caller retries rather than drops, `Reject` for the codes the same bytes
+/// always get, and `Fatal(Config)` when the TLS handshake failed on `settings`
+/// or the receiver turned the caller away, which is no record's fault. Any
+/// other code is `Fatal`.
 fn failed_rpc_result(
     status: &tonic::Status,
     refusals: &Refusals,
+    passing: &Passing,
     settings: Option<&crate::tls::ProfileSettings>,
+    block: Option<&impl std::hash::Hash>,
 ) -> SendResult {
     if let Some(refused) = crate::transport::proxy::refusal(status) {
+        passing.server_down();
         return refusals.hold(refused, "grpc");
     }
     let tls = match settings {
@@ -1167,6 +1202,11 @@ fn failed_rpc_result(
         None => crate::tls::rustls_error(status).map(ToString::to_string),
     };
     if let Some(tls) = tls {
+        if passing.covers_tls() {
+            GrpcTransport::count_backpressured();
+            tracing::warn!(error = %tls, "gRPC: TLS with the server failed, sending again");
+            return SendResult::Backpressured;
+        }
         GrpcTransport::count_send_error();
         tracing::error!(error = %tls, "gRPC: TLS with the server failed");
         return SendResult::Fatal(TransportError::Config(format!(
@@ -1174,6 +1214,7 @@ fn failed_rpc_result(
         )));
     }
     if downstream_unavailable(status) {
+        passing.server_down();
         GrpcTransport::count_backpressured();
         #[cfg(feature = "metrics")]
         if let Some(reason) = redelivery_reason(status) {
@@ -1184,10 +1225,41 @@ fn failed_rpc_result(
             )
             .increment(1);
         }
+        return SendResult::Backpressured;
+    }
+    passing.answered();
+    if passing.covers_status(status, block) {
+        GrpcTransport::count_backpressured();
+        tracing::warn!(
+            code = ?status.code(),
+            error = status.message(),
+            "gRPC: the send failed, sending again"
+        );
         SendResult::Backpressured
     } else {
         GrpcTransport::count_send_error();
-        SendResult::Fatal(TransportError::Send(status.message().to_string()))
+        let message = status.message();
+        match status.code() {
+            code if code == tonic::Code::InvalidArgument || refused_for_size(status) => {
+                SendResult::Reject(TransportError::Send(message.to_string()))
+            }
+            code @ (tonic::Code::Unauthenticated
+            | tonic::Code::PermissionDenied
+            | tonic::Code::Unimplemented) => SendResult::Fatal(TransportError::Config(format!(
+                "gRPC: the receiver answered {code:?}: {message}"
+            ))),
+            _ => SendResult::Fatal(TransportError::Send(message.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+impl GrpcTransport {
+    /// Whether the sender is waiting out a TLS failure.
+    pub(crate) fn is_waiting_on_tls(&self) -> bool {
+        self.wire
+            .as_ref()
+            .is_some_and(|wire| wire.passing.is_waiting_on_tls())
     }
 }
 
@@ -1208,6 +1280,7 @@ impl TransportSender for GrpcTransport {
         let Some(Wire {
             clients,
             refusals,
+            passing,
             settings,
             ..
         }) = &self.wire
@@ -1222,6 +1295,7 @@ impl TransportSender for GrpcTransport {
 
         // Checked uncompressed, as the receiver decompresses to this limit and
         // answers a compressed over-limit record with ResourceExhausted.
+        let sent = payload.clone();
         let body = push_request(destination, payload);
         let encoded_len = prost::Message::encoded_len(&body);
         if encoded_len > self.max_message_size {
@@ -1229,7 +1303,7 @@ impl TransportSender for GrpcTransport {
                 destination,
                 encoded_len,
                 self.max_message_size,
-                "refused before sending",
+                "over the sender's max_message_size",
             );
         }
 
@@ -1247,21 +1321,34 @@ impl TransportSender for GrpcTransport {
 
         let codec = tonic_prost::ProstCodec::<proto::PushRequest, proto::PushResponse>::default();
         let rpc = clients.unary(&PUSH, request, codec);
-        let result = match within_send_timeout(self.send_timeout_ms, rpc).await {
+        let unanswered = passing.unanswered();
+        let answered = within_send_timeout(self.send_timeout_ms, rpc).await;
+        unanswered.answered();
+        let result = match answered {
             Ok(_) => {
                 refusals.clear("grpc");
+                passing.served(&(destination, Sample(&sent)));
                 Self::count_sent(1, payload_len as u64);
                 SendResult::Ok
             }
             // The receiver's limit can be below ours, and gzip can grow an
             // at-limit record past it.
-            Err(status) if refused_for_size(&status) => too_large_result(
-                destination,
-                encoded_len,
-                self.max_message_size,
-                status.message(),
+            Err(status) if refused_for_size(&status) => {
+                passing.answered();
+                too_large_result(
+                    destination,
+                    encoded_len,
+                    self.max_message_size,
+                    status.message(),
+                )
+            }
+            Err(status) => failed_rpc_result(
+                &status,
+                refusals,
+                passing,
+                settings.as_ref(),
+                Some(&(destination, Sample(&sent))),
             ),
-            Err(status) => failed_rpc_result(&status, refusals, settings.as_ref()),
         };
 
         #[cfg(feature = "metrics")]
@@ -1291,8 +1378,8 @@ impl TransportSender for GrpcTransport {
     /// the blocks queued behind it, within the same cap. The result is that
     /// call's, given once the call returns: a call that fails for now fails
     /// every block in it, and each caller sends again. When the receiver
-    /// refuses a call of several blocks for good, or answers it
-    /// `ResourceExhausted`, as one with a lower limit does, each block goes
+    /// refuses a call of several blocks for good, or answers it `Internal`,
+    /// `Unknown` or, as one with a lower limit does, `ResourceExhausted`, each block goes
     /// again on its own through the same slots and gets its own answer. A
     /// block the stage has no room for waits for room. `send_timeout_ms` from
     /// the start of `send_batch` bounds the wait for room and a slot, a
@@ -1318,9 +1405,10 @@ impl TransportSender for GrpcTransport {
     /// A block that encodes past `max_message_size`, or holds more records
     /// and headers than `max_batch_records`, goes as several `RouteBatch`
     /// RPCs, in order, each within both limits. Each is accepted
-    /// whole or not at all, but a failure after the first leaves the earlier
-    /// ones accepted, and the caller's retry of the whole block sends them
-    /// again (at-least-once). A record over either limit on its own is left out
+    /// whole or not at all. One after the first that finds the receiver full
+    /// goes again by itself for up to 2 s. Any other
+    /// failure after the first leaves the earlier ones accepted, and the
+    /// caller's retry of the whole block sends them again (at-least-once). A record over either limit on its own is left out
     /// and counted in `transport_message_too_large_total`, as
     /// [`send`](TransportSender::send) refuses it. The rest of the block is
     /// sent and the result is `FilteredDlq`, never `Ok`. The record left out is
@@ -1357,25 +1445,17 @@ impl TransportSender for GrpcTransport {
             return SendResult::FilteredDlq;
         }
         let answer = wire.answer_to(batches).await;
-        // The receiver's limit can be below ours.
-        if answer.code == Some(tonic::Code::OutOfRange) {
-            return too_large_result(
-                record.key.as_deref().unwrap_or(""),
-                batch::record_field_len(record),
-                self.max_message_size,
-                "the receiver refused it for its size",
-            );
-        }
-        answer.result
+        self.lone_result(record, answer)
     }
 
     /// Send the block as [`send_batch`](TransportSender::send_batch) does and
     /// answer each record.
     ///
     /// A record an outbound filter matches, or one over a size limit, is left
-    /// out and has its own answer. The rest share one, the first failure of the
-    /// calls they took. A block the receiver refuses for good, or can't hold once
-    /// decompressed, goes again one record at a time, those it took included.
+    /// out and has its own answer. A block sent in several calls is `Ok` for the
+    /// records of those the receiver took, and the rest share the failure of the
+    /// one that stopped it. Where the receiver refused them for good, or can't
+    /// hold them once decompressed, the rest go again one record at a time.
     async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
         let wire = match self.sending() {
             Ok(wire) => wire,
@@ -1398,10 +1478,20 @@ impl TransportSender for GrpcTransport {
         }
         let to_send = kept.iter().map(|&index| &records[index]).collect();
         let (sent, _) = self.send_kept(wire, to_send).await;
+        if sent.result.is_ok() {
+            return answers;
+        }
+        kept.drain(..sent.taken);
+        if let [only] = kept.as_slice() {
+            answers[*only] = self.lone_result(&records[*only], sent);
+            return answers;
+        }
         // A full receiver answers `ResourceExhausted` too, and then the first
         // record alone stops the rest.
-        let in_turn = matches!(sent.result, SendResult::Fatal(TransportError::Send(_)))
-            || (sent.code == Some(tonic::Code::ResourceExhausted) && kept.len() > 1);
+        let in_turn = matches!(
+            sent.result,
+            SendResult::Reject(_) | SendResult::Fatal(TransportError::Send(_))
+        ) || sent.code == Some(tonic::Code::ResourceExhausted);
         let results = if in_turn {
             send_in_turn(self, kept.iter().map(|&index| &records[index])).await
         } else {
@@ -1610,6 +1700,23 @@ fn count_left_out(left_out: u64) {
 }
 
 impl GrpcTransport {
+    /// The result for `record` sent alone. The receiver's size limit can be below
+    /// ours, and a record over it is a dead letter.
+    fn lone_result(&self, record: &Record, answer: Answer) -> SendResult {
+        if answer.code == Some(tonic::Code::OutOfRange) {
+            return too_large_result(
+                record.key.as_deref().unwrap_or(""),
+                batch::record_field_len(record),
+                self.max_message_size,
+                &match &answer.result {
+                    SendResult::Reject(refusal) => refusal.to_string(),
+                    _ => "over the receiver's limit".to_string(),
+                },
+            );
+        }
+        answer.result
+    }
+
     /// The records of `records` the outbound filters let through, and the
     /// answer for a block that sends them all: `FilteredDlq` when a `dlq`
     /// filter matched one, else `Ok`. A record matched by a `drop` or `dlq`
@@ -1675,28 +1782,71 @@ impl Wire {
             settings,
             send_timeout_ms,
             refusals: Refusals::default(),
+            passing: Passing::default(),
             #[cfg(feature = "metrics")]
             inflight: Arc::default(),
         }
     }
 
-    /// Send `bodies` in order, one `RouteBatch` RPC each, stopping at the first
-    /// that is not `Ok`, with that RPC's status code.
+    /// Send one caller's block, as [`send_bodies`](Self::send_bodies) does.
     async fn answer_to(&self, bodies: Vec<Body>) -> Answer {
+        let id = BlockId::of_bodies(&bodies);
+        let answer = self.send_bodies(bodies, Some(&id)).await;
+        if answer.taken > 0 && answer.result.is_ok() {
+            self.passing.served(&id);
+        }
+        answer
+    }
+
+    /// Send several callers' blocks as one. A failure times none of them,
+    /// because each then goes again by itself.
+    async fn answer_joined(&self, bodies: Vec<Body>) -> Answer {
+        self.send_bodies(bodies, None).await
+    }
+
+    /// Send `bodies` in order, one `RouteBatch` RPC each, stopping at the first
+    /// that is not `Ok`, with that RPC's status code and the records taken
+    /// before it.
+    ///
+    /// Once the receiver has taken a body, one it has no room for goes again for
+    /// up to [`RESEND_FOR`], because the caller's retry of the whole block would
+    /// deliver the taken ones twice.
+    async fn send_bodies(&self, bodies: Vec<Body>, id: Option<&BlockId>) -> Answer {
+        let resend_for = match self.send_timeout_ms {
+            0 => RESEND_FOR,
+            ms => RESEND_FOR.min(Duration::from_millis(ms)),
+        };
+        let mut until = None;
+        let mut taken = 0;
         for body in bodies {
-            let answer = self.route_batch(body).await;
-            if !answer.result.is_ok() {
-                return answer;
+            let body = Arc::new(body);
+            let mut failures = 0;
+            loop {
+                let answer = self.route_batch(Arc::clone(&body), id).await;
+                if answer.result.is_ok() {
+                    break;
+                }
+                let is_full = answer.code == Some(tonic::Code::ResourceExhausted);
+                failures += 1;
+                let wait = RESEND.next_delay(failures, answer.retry_in);
+                let now = tokio::time::Instant::now();
+                let until = *until.get_or_insert(now + resend_for);
+                if taken == 0 || !is_full || now + wait > until {
+                    return Answer { taken, ..answer };
+                }
+                tokio::time::sleep(wait).await;
             }
+            taken += body.records.len();
         }
         Answer {
-            result: SendResult::Ok,
-            code: None,
+            taken,
+            ..SendResult::Ok.into()
         }
     }
 
-    /// Send one `Batch` body as a `RouteBatch` RPC under `send_timeout_ms`.
-    async fn route_batch(&self, body: Body) -> Answer {
+    /// Send one `Batch` body of the block `id` as a `RouteBatch` RPC under
+    /// `send_timeout_ms`.
+    async fn route_batch(&self, body: Arc<Body>, id: Option<&BlockId>) -> Answer {
         let sent_count = body.records.len();
         #[cfg(feature = "metrics")]
         let payload_bytes = body.payload_len();
@@ -1723,7 +1873,11 @@ impl Wire {
 
         let rpc = self.clients.unary(&ROUTE_BATCH, request, batch::BodyCodec);
         let mut code = None;
-        let result = match within_send_timeout(self.send_timeout_ms, rpc).await {
+        let mut retry_in = None;
+        let unanswered = self.passing.unanswered();
+        let answered = within_send_timeout(self.send_timeout_ms, rpc).await;
+        unanswered.answered();
+        let result = match answered {
             Ok(response) => {
                 // Server is all-or-nothing, but the proto permits partial
                 // acceptance. Treating ANY Ok as full success would fire every
@@ -1732,6 +1886,7 @@ impl Wire {
                 // (at-least-once).
                 let accepted = response.into_inner().accepted;
                 if accepted < sent_count as u64 {
+                    self.passing.server_down();
                     GrpcTransport::count_backpressured();
                     tracing::warn!(
                         accepted,
@@ -1741,6 +1896,7 @@ impl Wire {
                     SendResult::Backpressured
                 } else {
                     self.refusals.clear("grpc");
+                    self.passing.delivered();
                     #[cfg(feature = "metrics")]
                     {
                         metrics::counter!(
@@ -1756,8 +1912,22 @@ impl Wire {
                 }
             }
             Err(status) => {
-                code = Some(status.code());
-                failed_rpc_result(&status, &self.refusals, self.settings.as_ref())
+                // One tonic raised for its own connection has a source.
+                if std::error::Error::source(&status).is_none() {
+                    code = Some(if refused_for_size(&status) {
+                        tonic::Code::OutOfRange
+                    } else {
+                        status.code()
+                    });
+                    retry_in = pushback(&status);
+                }
+                failed_rpc_result(
+                    &status,
+                    &self.refusals,
+                    &self.passing,
+                    self.settings.as_ref(),
+                    id,
+                )
             }
         };
 
@@ -1765,7 +1935,12 @@ impl Wire {
         drop(in_flight);
         timer.record();
 
-        Answer { result, code }
+        Answer {
+            result,
+            code,
+            taken: 0,
+            retry_in,
+        }
     }
 }
 
@@ -1903,8 +2078,8 @@ impl TransportReceiver for GrpcTransport {
             }
         }
 
-        self.queue_bytes
-            .release(messages.iter().map(|m| m.payload.len() as u64).sum());
+        let taken = |m: &Message<GrpcToken>| record_bytes(m.key.as_deref(), &m.payload, &m.headers);
+        self.queue_bytes.release(messages.iter().map(taken).sum());
 
         // Apply inbound filters via the shared partition helper. DLQ entries
         // are returned in the RecvBatch for the caller to route onward.
@@ -2046,12 +2221,14 @@ impl proto::transport_server::Transport for TransportServiceImpl {
 
         let deadline = sender_deadline(request.metadata());
         let req = request.into_inner();
+        let key: Option<Arc<str>> = req.metadata.get("topic").map(|s| Arc::from(s.as_str()));
+        let bytes = record_bytes(key.as_deref(), &req.payload, &[]);
         let (seq, held) = admit(
             self.pending.as_ref(),
             &self.sequence,
             deadline,
             1,
-            req.payload.len() as u64,
+            bytes,
             DeliveryStatus::Delivered,
         )?;
 
@@ -2064,7 +2241,6 @@ impl proto::transport_server::Transport for TransportServiceImpl {
         }
 
         let format = PayloadFormat::detect(&req.payload);
-        let key = req.metadata.get("topic").map(|s| Arc::from(s.as_str()));
 
         // Capture wire size before `req.payload` moves into the message.
         let payload_len = req.payload.len();
@@ -2080,7 +2256,7 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             headers: Vec::new(),
         };
 
-        if !self.queue_bytes.admit(payload_len as u64) {
+        if !self.queue_bytes.admit(bytes) {
             return Err(self.refused(receiver_full()));
         }
         match self.sender.try_send(msg) {
@@ -2096,11 +2272,11 @@ impl proto::transport_server::Transport for TransportServiceImpl {
                 }
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                self.queue_bytes.release(payload_len as u64);
+                self.queue_bytes.release(bytes);
                 return Err(self.refused(receiver_full()));
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.queue_bytes.release(payload_len as u64);
+                self.queue_bytes.release(bytes);
                 return Err(self.refused(receiver_closed()));
             }
         }
@@ -2152,6 +2328,10 @@ impl proto::transport_server::Transport for TransportServiceImpl {
         }
         // Sum raw wire bytes BEFORE the records move into the channel below.
         let batch_bytes: usize = records.iter().map(|r| r.payload.len()).sum();
+        let held_bytes = records
+            .iter()
+            .map(|r| record_bytes(r.key.as_deref(), &r.payload, &r.headers))
+            .sum();
         // One contiguous sequence range per request, so a held request is
         // found from any of its tokens.
         let (base, held) = admit(
@@ -2159,7 +2339,7 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             &self.sequence,
             deadline,
             accepted,
-            batch_bytes as u64,
+            held_bytes,
             DeliveryStatus::Delivered,
         )?;
         let messages = records
@@ -2167,11 +2347,11 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             .zip(base..)
             .map(|(record, seq)| Self::message(record, seq));
 
-        if !self.queue_bytes.admit(batch_bytes as u64) {
+        if !self.queue_bytes.admit(held_bytes) {
             return Err(self.refused(receiver_full()));
         }
         let refused = |status| {
-            self.queue_bytes.release(batch_bytes as u64);
+            self.queue_bytes.release(held_bytes);
             self.refused(status)
         };
         // A batch the channel can never hold at once waits whole in its own
@@ -2480,6 +2660,38 @@ mod tests {
         }
     }
 
+    /// The configured time closes a connection that sends no preface, and
+    /// counts it.
+    #[tokio::test]
+    async fn a_silent_connection_is_closed_and_counted() {
+        #[cfg(feature = "metrics")]
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        #[cfg(feature = "metrics")]
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let (server, _) = receiver(GrpcConfig {
+            http2_keepalive_timeout_ms: 200,
+            ..GrpcConfig::server("127.0.0.1:0")
+        })
+        .await;
+        let addr = server.local_addr().expect("server mode binds a listener");
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut sent = Vec::new();
+        let closed = tokio::io::AsyncReadExt::read_to_end(&mut silent, &mut sent);
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("closed")
+            .unwrap();
+        #[cfg(feature = "metrics")]
+        {
+            let rendered = recorder.handle().render();
+            let line = rendered
+                .lines()
+                .find(|line| line.contains("reason=\"no_preface\""));
+            assert!(line.is_some_and(|line| line.ends_with(" 1")), "{rendered}");
+        }
+        server.close().await.unwrap();
+    }
+
     /// The record left out counts as too large and as a dropped dead letter.
     #[cfg(feature = "metrics")]
     #[tokio::test]
@@ -2698,6 +2910,8 @@ mod tests {
     #[test]
     fn only_transient_codes_and_connection_failures_are_backpressure() {
         let refusals = Refusals::default();
+        // No time to pass, so each failure gets its own answer.
+        let passing = Passing::within(Duration::ZERO, Duration::ZERO);
         for status in [
             tonic::Status::unavailable("down"),
             tonic::Status::resource_exhausted("full"),
@@ -2709,19 +2923,46 @@ mod tests {
             ))),
         ] {
             assert!(
-                failed_rpc_result(&status, &refusals, None).is_backpressured(),
+                failed_rpc_result(&status, &refusals, &passing, None, Some(&())).is_backpressured(),
                 "{status:?} should be retried"
             );
         }
         for status in [
             tonic::Status::invalid_argument("bad record"),
-            tonic::Status::permission_denied("no"),
-            tonic::Status::unknown("server bug"),
-            tonic::Status::internal("server bug"),
+            tonic::Status::out_of_range("too long"),
+            tonic::Status::resource_exhausted(
+                "Error decompressing: size limit, of 1024 bytes, exceeded while decompressing",
+            ),
+            tonic::Status::resource_exhausted(
+                "gRPC message holds 16 repeated entries, over max_batch_records (10)",
+            ),
         ] {
             assert!(
-                failed_rpc_result(&status, &refusals, None).is_fatal(),
-                "{status:?} is the server's answer and should stay fatal"
+                failed_rpc_result(&status, &refusals, &passing, None, Some(&())).is_reject(),
+                "{status:?} is what the same record always gets"
+            );
+        }
+        // (status, whether the transport can't be used until its config is right)
+        for (status, unusable) in [
+            (tonic::Status::permission_denied("no"), true),
+            (tonic::Status::unauthenticated("no"), true),
+            (tonic::Status::unimplemented("no"), true),
+            (tonic::Status::unknown("server bug"), false),
+            (tonic::Status::internal("server bug"), false),
+            (tonic::Status::failed_precondition("no"), false),
+        ] {
+            let SendResult::Fatal(error) =
+                failed_rpc_result(&status, &refusals, &passing, None, Some(&()))
+            else {
+                panic!("{status:?} is the server's answer and should stay fatal");
+            };
+            assert_eq!(error.is_fatal(), unusable, "{status:?}: {error}");
+            let at_first =
+                failed_rpc_result(&status, &refusals, &Passing::default(), None, Some(&()));
+            assert_eq!(
+                at_first.is_backpressured(),
+                matches!(status.code(), tonic::Code::Unknown | tonic::Code::Internal),
+                "{status:?} while it may pass"
             );
         }
     }
@@ -3228,6 +3469,7 @@ mod tests {
     /// `send_batch_each` answers each record and keeps its headers: a clean
     /// block, a record over our limit, one over only the receiver's, and a
     /// block over the receiver's whose records fit. `send_record` does too.
+    /// With gzip the receiver meets its limit only once it decompresses.
     #[tokio::test]
     async fn each_record_is_answered_and_keeps_its_headers() {
         // (case, our limit, the receiver's, payload sizes, answered FilteredDlq)
@@ -3237,13 +3479,20 @@ mod tests {
             ("over the receiver's", 65_536, 1024, &[10, 2000, 30], &[1]),
             ("a block over it", 65_536, 1024, &[600, 600], &[]),
         ];
-        for joined in [true, false] {
+        for (joined, codec) in [
+            (true, Codec::None),
+            (false, Codec::None),
+            (true, Codec::Gzip),
+            (false, Codec::Gzip),
+        ] {
             for (case, ours, theirs, sizes, refused) in cases {
-                let case = format!("{case}, joined {joined}");
+                let case = format!("{case}, joined {joined}, {codec}");
                 let mut config = GrpcConfig::server("127.0.0.1:0");
                 config.max_message_size = theirs;
                 let (server, endpoint) = receiver(config).await;
-                let mut config = GrpcConfig::client(&endpoint).with_max_message_size(ours);
+                let mut config = GrpcConfig::client(&endpoint)
+                    .with_max_message_size(ours)
+                    .with_compression(Compression::new(codec));
                 config.coalesce.enabled = joined;
                 let client = GrpcTransport::new(&config).await.unwrap();
                 let sent: Vec<Record> = (0..sizes.len())
@@ -3262,6 +3511,15 @@ mod tests {
                         "{case}: record {i} got {answer:?}"
                     );
                     assert_eq!(left_out, refused.contains(&i), "{case}: record {i}");
+                }
+                if let [large] = refused {
+                    let alone = client.send("events", sent[*large].payload.clone()).await;
+                    assert!(alone.is_filtered_dlq(), "{case}: sent alone got {alone:?}");
+                    let block = client.send_batch(&sent[*large..=*large]).await;
+                    assert!(
+                        block.is_reject() || block.is_filtered_dlq(),
+                        "{case}: a block of it got {block:?}"
+                    );
                 }
                 let alone = client.send_record(&sent[0]).await;
                 assert!(alone.is_ok(), "{case}: alone got {alone:?}");
@@ -3447,6 +3705,18 @@ mod tests {
         assert_eq!(server.recv(10).await.unwrap().records.len(), 1);
         let again = client.send("events", filled(80)).await;
         assert!(again.is_ok(), "drained, so room again: {again:?}");
+        assert_eq!(server.recv(10).await.unwrap().records.len(), 1);
+
+        // A batch counts its headers, going in and coming out.
+        let mut record = json_record(b"x");
+        record.headers = vec![(Arc::from("h"), filled(40))];
+        for round in 0..2 {
+            let batch = client.send_batch(&[record.clone()]).await;
+            assert!(batch.is_ok(), "round {round}: {batch:?}");
+            let refused = client.send_batch(&[record.clone()]).await;
+            assert!(refused.is_backpressured(), "round {round}: {refused:?}");
+            assert_eq!(server.recv(10).await.unwrap().records.len(), 1);
+        }
 
         client.close().await.unwrap();
         server.close().await.unwrap();
@@ -3770,7 +4040,7 @@ mod tests {
             let code = raw.route_batch(batch).await.err().map(|s| s.code());
             assert_eq!(
                 code,
-                refused.then_some(tonic::Code::ResourceExhausted),
+                refused.then_some(tonic::Code::OutOfRange),
                 "{records} records x {headers} headers"
             );
         }

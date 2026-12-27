@@ -28,7 +28,7 @@ loop {
 }
 ```
 
-`set_front_aside()` keeps the bytes in a new `corrupt-*` subdirectory, syncs them, then saves the read position. It counts in `spool_quarantined_total` as `trigger="set_aside"`. It returns a `SetAside`: the kept file's `path`, the record's `offset`, its `stored_bytes` and `whole_segment`. It blocks its thread for the disk syncs and, where `whole_segment` is true, for a walk of the queue's record headers. What it keeps depends on the damage:
+`set_front_aside()` keeps the bytes in a new `corrupt-*` subdirectory, syncs them, then saves the read position. It counts in `spool_quarantined_total` as `trigger="set_aside"`. It returns a `SetAside`: the kept file's `path`, the record's `offset`, its `stored_bytes` and `whole_segment`. It blocks its thread for the disk syncs. It also walks the queue's record headers where `whole_segment` is true, or where it moved the last record. What it keeps depends on the damage:
 
 | The front record | Kept | Next read |
 | --- | --- | --- |

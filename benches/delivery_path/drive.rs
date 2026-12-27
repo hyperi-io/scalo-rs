@@ -182,7 +182,10 @@ pub enum Drive {
 
 /// Run every group's callers against `approach` for `duration`, then wait for
 /// their last offers. `None` when a caller task fails or the drain overruns.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call from the cell, with the settings it varies"
+)]
 pub async fn run<S: TransportSender + 'static>(
     approach: AnyApproach,
     retry: Retry,
@@ -223,10 +226,8 @@ pub async fn run<S: TransportSender + 'static>(
             let task = match drive {
                 Drive::Closed => tokio::spawn(caller.closed_loop()),
                 Drive::Open { rate } => {
-                    #[allow(clippy::cast_precision_loss)]
                     let interval =
                         Duration::from_secs_f64(records_per_round as f64 / rate.max(f64::EPSILON));
-                    #[allow(clippy::cast_precision_loss)]
                     let phase = interval.mul_f64(index_in_all as f64 / callers.max(1) as f64);
                     tokio::spawn(caller.open_loop(start + phase, interval))
                 }

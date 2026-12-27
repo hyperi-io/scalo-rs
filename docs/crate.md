@@ -56,7 +56,7 @@ The default is `config` and `logger`. Everything else is opt-in, so you pay only
 | `metrics` | Prometheus and OpenTelemetry out of the box, health probes |
 | `memory` | The cgroup-aware memory guard |
 | `cli-service` | `ServiceApp`, its CLI and the service runtime |
-| `transport-<name>` | one transport each: kafka, grpc, http, file, pipe, memory |
+| `transport-<name>` | one transport each: kafka, grpc, http, file, pipe, memory, syslog, otlp |
 | `tiered-sink`, `spool`, `dlq` | Resilient delivery, the disk spool, the dead letter queue |
 | `worker` | The adaptive worker pool and the SIMD batch engine |
 | `secrets-vault`, `secrets-aws` | One secrets backend each |

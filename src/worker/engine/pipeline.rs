@@ -21,6 +21,7 @@
 //! - A source with no acknowledgement (pipe, memory): released after the pieces,
 //!   as the other run loops commit.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -83,13 +84,58 @@ pub struct BlockPieces<'f> {
     finalizer: &'f BatchFinalizer,
     /// The refusals of the sink call in progress. Each call gets a fresh list.
     refused: &'f parking_lot::Mutex<Refusals>,
+    /// The sink call in progress.
+    call: &'f parking_lot::Mutex<SinkCall>,
+    retry: &'f RetryWindow<'f>,
+}
+
+/// One sink call, for the outage report: its own pieces are merged apart from
+/// the block's, whose status takes in the DLQ's.
+struct SinkCall {
+    began: tokio::time::Instant,
+    pieces: Option<CallPieces>,
+}
+
+struct CallPieces {
+    finalizer: BatchFinalizer,
+    /// Whether the call returned `Ok`. The pieces of one that didn't say
+    /// nothing about the sink that its end hasn't.
+    is_sunk: std::sync::Arc<AtomicBool>,
+}
+
+impl SinkCall {
+    fn new(began: tokio::time::Instant) -> Self {
+        Self {
+            began,
+            pieces: None,
+        }
+    }
 }
 
 impl BlockPieces<'_> {
     /// A piece of the block the sink is writing.
     #[must_use]
     pub fn piece(&self) -> PieceFinalizer {
-        self.finalizer.piece()
+        let mut call = self.call.lock();
+        let began = call.began;
+        call.pieces
+            .get_or_insert_with(|| {
+                let is_sunk = std::sync::Arc::new(AtomicBool::new(false));
+                let block_piece = self.finalizer.piece();
+                let write = self.retry.late_write(began);
+                let sunk = std::sync::Arc::clone(&is_sunk);
+                CallPieces {
+                    finalizer: BatchFinalizer::new(move |status| {
+                        if sunk.load(Ordering::Acquire) {
+                            write.settled(status);
+                        }
+                        block_piece.report(status);
+                    }),
+                    is_sunk,
+                }
+            })
+            .finalizer
+            .piece()
     }
 
     /// Where the sink call in progress hands back the records the downstream
@@ -102,8 +148,30 @@ impl BlockPieces<'_> {
 
     /// Start the list for a new sink call. A handle kept from an earlier call
     /// writes to the old list, which nothing reads.
-    fn start_call(&self) {
+    fn start_call(&self, began: tokio::time::Instant) {
         *self.refused.lock() = Refusals::default();
+        *self.call.lock() = SinkCall::new(began);
+    }
+
+    /// End the sink call in progress, which took its block when `is_sunk`,
+    /// unless its own pieces say otherwise.
+    fn end_call(&self, is_sunk: bool) {
+        let (began, pieces) = {
+            let mut call = self.call.lock();
+            (call.began, call.pieces.take())
+        };
+        match pieces {
+            Some(pieces) => {
+                pieces.is_sunk.store(is_sunk, Ordering::Release);
+                if is_sunk {
+                    self.retry.sink_answered(began, || pieces.finalizer.seal());
+                } else {
+                    pieces.finalizer.seal();
+                }
+            }
+            None if is_sunk => self.retry.sink_took(),
+            None => {}
+        }
     }
 
     /// Take the records the sink call handed back, as dead letters it refused.
@@ -340,7 +408,7 @@ where
             "BatchEngine (pipeline) starting"
         );
 
-        let retry = RetryWindow::new(&shutdown);
+        let retry = RetryWindow::new(&shutdown, engine);
         let run = BlockRun {
             engine,
             receiver,
@@ -379,6 +447,8 @@ where
                 }
 
                 () = ticker.wait() => ticker.fire("pipeline").await,
+
+                () = retry.failure_lapsed() => {}
 
                 recv_result = recv_capped(receiver, cap) => {
                     #[cfg(feature = "governor")]
@@ -607,9 +677,12 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
 
         let (finalizer, merged) = merged_channel();
         let refused = parking_lot::Mutex::new(Refusals::default());
+        let call = parking_lot::Mutex::new(SinkCall::new(tokio::time::Instant::now()));
         let pieces = BlockPieces {
             finalizer: &finalizer,
             refused: &refused,
+            call: &call,
+            retry: self.retry,
         };
         let inbound: Vec<DeadLetter> = std::mem::take(&mut batch.dlq_entries)
             .into_iter()
@@ -642,16 +715,20 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         }
 
         finalizer.seal();
+        // Only the sink's own pieces can still be pending.
+        let settled = self.retry.watched(
+            tokio::time::Instant::now(),
+            await_merged(merged, hold_deadline),
+        );
         let status = tokio::select! {
             biased;
-            status = await_merged(merged, hold_deadline) => Some(status),
+            status = settled => Some(status),
             () = self.retry.closed() => None,
         };
         let Some(status) = status else {
             self.release_errored(block).await;
             return Ok(Delivery::Abandoned);
         };
-
         if matches!(self.commit, CommitMode::Auto) && self.mode != AckMode::AtReceipt {
             block.release(status).await;
         } else {
@@ -703,7 +780,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         if out.records.is_empty() {
             return Ok(SinkEnd::Sunk);
         }
-        let piece = pieces.piece();
+        let piece = pieces.finalizer.piece();
         match self.sink_held(sink, &out, pieces, give_up).await {
             Ok(SinkEnd::Sunk) => {
                 piece.report(DeliveryStatus::Delivered);
@@ -723,7 +800,10 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
     }
 
     /// The block in sub-blocks of about `sub_block_bytes`, one piece each.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input"
+    )]
     async fn drive_sub_blocks<P, Sink, SinkFut>(
         &self,
         batch: WorkBatch<R::Token>,
@@ -767,7 +847,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             if out.records.is_empty() {
                 continue;
             }
-            let piece = pieces.piece();
+            let piece = pieces.finalizer.piece();
             match self.sink_held(sink, &out, pieces, give_up).await {
                 Ok(SinkEnd::Sunk) => {
                     piece.report(DeliveryStatus::Delivered);
@@ -839,7 +919,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         if dead.is_empty() {
             return Ok(SinkEnd::Sunk);
         }
-        let piece = pieces.piece();
+        let piece = pieces.finalizer.piece();
 
         #[cfg(feature = "dlq")]
         if let Some(dlq) = self.engine.dlq() {
@@ -896,8 +976,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
     ) -> (Option<DeliveryStatus>, SinkEnd) {
         use crate::dlq::{DropReason, PlacementEnd};
 
+        let service = dlq.service_or(DLQ_SERVICE);
         let entries = dead.into_iter().map(|d| {
-            let entry = crate::dlq::DlqEntry::new(DLQ_SERVICE, d.entry.reason, d.entry.payload);
+            let entry = crate::dlq::DlqEntry::new(service, d.entry.reason, d.entry.payload);
             let entry = match d.entry.key {
                 Some(key) => entry.with_destination(key.as_ref()),
                 None => entry,
@@ -948,13 +1029,19 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         loop {
             // An attempt still pending at the hold deadline or when the retry
             // window closes is dropped, so a hung sink cannot hold shutdown.
-            pieces.start_call();
+            let began = tokio::time::Instant::now();
+            pieces.start_call(began);
             let result = tokio::select! {
                 biased;
-                result = sink(batch, pieces) => result,
-                () = until(give_up) => return Ok(SinkEnd::Expired),
+                result = self.retry.watched(began, sink(batch, pieces)) => result,
+                () = until(give_up) => {
+                    pieces.end_call(false);
+                    self.retry.sink_unconfirmed(began);
+                    return Ok(SinkEnd::Expired);
+                }
                 () = self.retry.closed() => return Ok(SinkEnd::Abandoned),
             };
+            pieces.end_call(result.is_ok());
             match result {
                 Ok(()) => {
                     note_recovered("sink", failures);
@@ -963,6 +1050,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 Err(e) if e.is_transient() => {
                     failures = failures.saturating_add(1);
                     note_transient("sink", &e, failures);
+                    self.retry.sink_failed(began);
                     tokio::select! {
                         biased;
                         () = self.retry.closed() => return Ok(SinkEnd::Abandoned),

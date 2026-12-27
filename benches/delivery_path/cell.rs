@@ -138,7 +138,10 @@ async fn tier_two(args: &Args, load: Load, spec: &Spec, approach: AnyApproach) -
 }
 
 #[cfg(not(all(feature = "testcontainers", feature = "transport-grpc", unix)))]
-#[allow(clippy::unused_async)]
+#[expect(
+    clippy::unused_async,
+    reason = "stands in for the async one a tier 2 build has"
+)]
 async fn tier_two(
     _args: &Args,
     _load: Load,

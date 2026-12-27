@@ -940,7 +940,7 @@ mod tests {
     #[cfg(all(unix, feature = "tiered-sink"))]
     #[test]
     #[ignore = "caps RLIMIT_FSIZE for the whole process -- run: cargo nextest run --run-ignored all --ignore-default-filter"]
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, reason = "a libc call")]
     fn a_failed_large_append_keeps_later_entries_readable() {
         let (_dir, path) = test_queue_dir();
         let (mut sender, mut receiver) = channel(&path, options(1 << 20)).unwrap();

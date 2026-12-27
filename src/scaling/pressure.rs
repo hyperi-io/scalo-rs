@@ -15,14 +15,16 @@
 //!
 //! Two hard gates are evaluated before the weighted composite:
 //!
-//! 1. **Circuit breaker** -- if any circuit is open, returns 0.0
+//! 1. **Circuit breaker** -- if any circuit is open or a sink outage is
+//!    reported, returns 0.0
 //!    (sink is down, scaling won't help)
 //! 2. **Memory pressure** -- if `used/limit >= threshold`, returns 100.0
 //!    (scale immediately before OOM)
 //!
 //! If neither gate fires, the weighted composite is calculated.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use super::config::{ScalingComponent, ScalingPressureConfig};
 
@@ -70,7 +72,7 @@ pub struct PressureSnapshot {
     pub components: Vec<ComponentSnapshot>,
     /// Current memory usage ratio (0.0-1.0).
     pub memory_ratio: f64,
-    /// Whether the circuit breaker is signalled open.
+    /// Whether the circuit breaker is signalled open, or a sink outage reported.
     pub circuit_open: bool,
 }
 
@@ -127,6 +129,8 @@ pub struct ScalingPressure {
     memory_gate_threshold: f64,
     components: Vec<ComponentEntry>,
     circuit_open: AtomicBool,
+    /// [`SinkOutage`]s held.
+    outages: AtomicUsize,
     memory_used: AtomicU64,
     memory_limit: AtomicU64,
     /// Names [`set_component`](Self::set_component) has already warned about;
@@ -155,6 +159,7 @@ impl ScalingPressure {
             memory_gate_threshold: config.memory_gate_threshold,
             components: entries,
             circuit_open: AtomicBool::new(false),
+            outages: AtomicUsize::new(0),
             memory_used: AtomicU64::new(0),
             memory_limit: AtomicU64::new(0),
             warned_unregistered: parking_lot::Mutex::new(Vec::new()),
@@ -206,6 +211,20 @@ impl ScalingPressure {
         self.circuit_open.store(open, Ordering::Relaxed);
     }
 
+    /// Report a sink that takes nothing, for a sink with no circuit breaker.
+    ///
+    /// [`calculate`](Self::calculate) returns 0.0 until every [`SinkOutage`] is
+    /// dropped.
+    pub fn report_outage(self: &Arc<Self>) -> SinkOutage {
+        self.outages.fetch_add(1, Ordering::Relaxed);
+        SinkOutage(Arc::clone(self))
+    }
+
+    /// Whether a circuit is open or an outage is reported.
+    pub(crate) fn is_sink_down(&self) -> bool {
+        self.circuit_open.load(Ordering::Relaxed) || self.outages.load(Ordering::Relaxed) > 0
+    }
+
     /// Update memory usage for the memory gate.
     ///
     /// When `used_bytes / limit_bytes >= memory_gate_threshold`,
@@ -229,7 +248,7 @@ impl ScalingPressure {
         }
 
         // Gate 1: Circuit breaker open -- sink is down, scaling won't help
-        if self.circuit_open.load(Ordering::Relaxed) {
+        if self.is_sink_down() {
             return 0.0;
         }
 
@@ -259,7 +278,7 @@ impl ScalingPressure {
     /// Diagnostic snapshot with per-component breakdown.
     #[must_use]
     pub fn snapshot(&self) -> PressureSnapshot {
-        let circuit_open = self.circuit_open.load(Ordering::Relaxed);
+        let circuit_open = self.is_sink_down();
 
         let memory_used = self.memory_used.load(Ordering::Relaxed) as f64;
         let memory_limit = self.memory_limit.load(Ordering::Relaxed) as f64;
@@ -312,11 +331,51 @@ impl ScalingPressure {
     }
 }
 
+/// A sink outage reported to a [`ScalingPressure`], which ends when this drops.
+#[must_use = "the outage ends when this is dropped"]
+pub struct SinkOutage(Arc<ScalingPressure>);
+
+impl std::fmt::Debug for SinkOutage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkOutage").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SinkOutage {
+    fn drop(&mut self) {
+        self.0.outages.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scaling::ScalingComponent;
 
+    /// The gate stays shut until the last outage ends, and a breaker's own
+    /// signal neither ends one nor is ended by one.
+    #[test]
+    fn a_reported_outage_holds_the_gate_until_it_drops() {
+        let pressure = Arc::new(test_pressure());
+        pressure.set_component("kafka_lag", 100_000.0);
+        let busy = pressure.calculate();
+        assert!(busy > 0.0);
+
+        let first = pressure.report_outage();
+        let second = pressure.report_outage();
+        pressure.set_circuit_open(false);
+        drop(first);
+        assert!(pressure.calculate().abs() < f64::EPSILON);
+        let snapshot = pressure.snapshot();
+        assert!(snapshot.circuit_open);
+        assert_eq!(snapshot.gate_active, Some(GateType::CircuitBreaker));
+
+        pressure.set_circuit_open(true);
+        drop(second);
+        assert!(pressure.calculate().abs() < f64::EPSILON);
+        pressure.set_circuit_open(false);
+        assert!((pressure.calculate() - busy).abs() < f64::EPSILON);
+    }
     fn test_components() -> Vec<ScalingComponent> {
         vec![
             ScalingComponent::new("kafka_lag", 0.35, 100_000.0),

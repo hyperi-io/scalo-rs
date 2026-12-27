@@ -51,8 +51,10 @@
 //! <name>` and copy the produced binary into the docker build context.
 //! See a receiver's adaptation for the canonical example.
 
-#![allow(clippy::unwrap_used)]
-#![allow(clippy::expect_used)]
+#![allow(
+    clippy::expect_used,
+    reason = "a consumer that denies the lint copies this file"
+)]
 
 use std::io::Write;
 use std::path::Path;
@@ -334,18 +336,7 @@ fn tier_a_dockerfile_with_native_deps_builds() {
         ],
         scalo::deployment::DEFAULT_BASE_DISTRO,
     );
-    contract
-        .native_deps
-        .apt_repos
-        .push(scalo::deployment::AptRepoContract {
-            key_url: "https://packages.confluent.io/clients/deb/archive.key".into(),
-            keyring: "/usr/share/keyrings/confluent-clients.gpg".into(),
-            url: "https://packages.confluent.io/clients/deb".into(),
-            codename: "bookworm".into(),
-            key_fingerprint: "CBBB821E8FAF364F79835C438B1DA6120C2BF624".into(),
-            packages: vec!["librdkafka1".into()],
-            install_env: std::collections::BTreeMap::default(),
-        });
+    contract.native_deps.apt_repos.push(confluent_repo());
     // A failure here means a generated package name does not resolve on this
     // release -- the assertion inside `build` prints the apt output.
     let image = BuiltImage::build(&contract, None, "deps");
@@ -384,6 +375,19 @@ fn tier_a_dockerfile_with_native_deps_builds() {
 // Tier A -- Dockerfile lint: hadolint
 // ============================================================================
 
+/// A public APT repository, with its key pinned.
+fn confluent_repo() -> scalo::deployment::AptRepoContract {
+    scalo::deployment::AptRepoContract {
+        key_url: "https://packages.confluent.io/clients/deb/archive.key".into(),
+        keyring: "/usr/share/keyrings/confluent-clients.gpg".into(),
+        url: "https://packages.confluent.io/clients/deb".into(),
+        codename: "bookworm".into(),
+        key_fingerprint: "CBBB821E8FAF364F79835C438B1DA6120C2BF624".into(),
+        packages: vec!["librdkafka1".into()],
+        install_env: std::collections::BTreeMap::default(),
+    }
+}
+
 /// hadolint gates the build under the container standard, so the generated
 /// Dockerfile and runtime fragment must lint clean with no config relaxing it.
 /// The contract carries native deps so the apt block, the one with a pragma,
@@ -405,6 +409,7 @@ fn tier_a_generated_dockerfiles_lint_clean() {
         &["directory-config-git"],
         scalo::deployment::DEFAULT_BASE_DISTRO,
     );
+    contract.native_deps.apt_repos.push(confluent_repo());
 
     // Run from an empty directory so no .hadolint.yaml in the checkout applies.
     let dir = tempfile::tempdir().expect("tempdir");

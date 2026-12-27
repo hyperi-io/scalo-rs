@@ -20,9 +20,10 @@
 //!
 //! Run with `cargo bench --bench concurrency_patterns --features concurrency`.
 
-// Bench crates do not inherit lib.rs lint attrs. Trait contracts stay async fn.
-#![allow(unknown_lints)]
-#![allow(clippy::unused_async_trait_impl)]
+#![expect(
+    clippy::unused_async_trait_impl,
+    reason = "the benched tasks have nothing to await"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

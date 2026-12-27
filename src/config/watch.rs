@@ -83,6 +83,49 @@ impl WatchSource {
             extensions: extensions.iter().map(|e| (*e).to_string()).collect(),
         }
     }
+
+    /// Whether `file` is one this source polls, going by its path alone.
+    fn names(&self, file: &Path) -> bool {
+        match self {
+            Self::File(path) => path == file,
+            Self::Dir { path, extensions } => {
+                let extension = file.extension().and_then(|e| e.to_str());
+                file.parent() == Some(path)
+                    && (extensions.is_empty()
+                        || extension.is_some_and(|ext| {
+                            extensions.iter().any(|want| want.eq_ignore_ascii_case(ext))
+                        }))
+            }
+        }
+    }
+}
+
+/// Files as they stood before an app read them, so an edit made after that and
+/// before the watch starts is reloaded.
+///
+/// Take the note, read the files, then give it to [`ConfigWatch::with_note`] or
+/// `ConfigReloader::with_note`.
+#[derive(Debug, Clone)]
+pub struct WatchNote {
+    sources: Vec<WatchSource>,
+    files: Files,
+}
+
+impl WatchNote {
+    /// Note the files `sources` name now. It lists directories and reads each
+    /// file's metadata, on the calling thread.
+    #[must_use]
+    pub fn take(sources: impl IntoIterator<Item = WatchSource>) -> Self {
+        let sources: Vec<_> = sources.into_iter().collect();
+        let files = files_of(&sources);
+        Self { sources, files }
+    }
+
+    /// Whether it names no file or directory.
+    #[cfg(feature = "config-reload")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sources.is_empty()
+    }
 }
 
 /// Trigger source for config changes: file mtime polling, a periodic tick and
@@ -96,6 +139,7 @@ impl WatchSource {
 pub struct ConfigWatch {
     path: Option<PathBuf>,
     sources: Vec<WatchSource>,
+    notes: Vec<WatchNote>,
     /// The files as last applied.
     last: Option<Snapshot>,
     /// A change handed out and not yet applied, and when to hand it out again.
@@ -121,6 +165,7 @@ impl ConfigWatch {
         Self {
             path,
             sources: Vec::new(),
+            notes: Vec::new(),
             last: None,
             pending: None,
             retry_delay: poll_interval * 2,
@@ -135,16 +180,35 @@ impl ConfigWatch {
     /// Also poll `sources`, under the same interval as the main path.
     #[must_use]
     pub fn with_sources(mut self, sources: impl IntoIterator<Item = WatchSource>) -> Self {
-        self.set_sources(sources);
+        self.sources.extend(sources);
+        self.arm_poll();
         self
     }
 
-    /// Replace the sources, for a reload that moved them. Call
-    /// [`prime`](Self::prime) after, or the move itself fires as a change.
+    /// Also poll what `note` names, beside any other sources. With
+    /// [`prime_from_load`](Self::prime_from_load), an edit made since the note
+    /// was taken is the first trigger. A file two notes name goes by the one
+    /// given first.
+    #[must_use]
+    pub fn with_note(mut self, note: WatchNote) -> Self {
+        self.sources.extend(note.sources.iter().cloned());
+        self.notes.push(note);
+        self.arm_poll();
+        self
+    }
+
+    /// Replace the sources, for a reload that moved them, and drop any notes.
+    /// Call [`prime`](Self::prime) after, or the move itself fires as a change.
     pub fn set_sources(&mut self, sources: impl IntoIterator<Item = WatchSource>) {
         self.sources = sources.into_iter().collect();
-        if self.poll_timer.is_none() {
-            self.poll_timer = poll_timer(!self.sources.is_empty(), self.poll_interval);
+        self.notes.clear();
+        self.arm_poll();
+    }
+
+    fn arm_poll(&mut self) {
+        let is_watching = self.path.is_some() || !self.sources.is_empty();
+        if self.poll_timer.is_some() != is_watching {
+            self.poll_timer = poll_timer(is_watching, self.poll_interval);
         }
     }
 
@@ -157,7 +221,8 @@ impl ConfigWatch {
     }
 
     /// [`prime`](Self::prime), with the main file as it stood when `run_app` or
-    /// `load_typed` read it, so an edit made since then is the first trigger.
+    /// `load_typed` read it and noted files as [`WatchNote`] found them, so an
+    /// edit made since then is the first trigger.
     ///
     /// Call it once, before the first [`next_trigger`](Self::next_trigger), on
     /// the path the load got. A path neither of them read is primed as it is
@@ -169,8 +234,16 @@ impl ConfigWatch {
             let loads = LOADED.lock().unwrap_or_else(PoisonError::into_inner);
             loads.get(path).cloned()
         });
-        if let (Some(loaded), Some(last)) = (loaded, self.last.as_mut()) {
-            last.main = Some(loaded);
+        let Some(last) = self.last.as_mut() else {
+            return;
+        };
+        if loaded.is_some() {
+            last.main = loaded;
+        }
+        for note in self.notes.iter().rev() {
+            last.sources
+                .retain(|file, _| !note.sources.iter().any(|source| source.names(file)));
+            last.sources.extend(note.files.clone());
         }
     }
 
@@ -299,31 +372,19 @@ impl ConfigWatch {
     /// The watched files now. A main path that cannot be read keeps its last
     /// fingerprint, so the last good config stays.
     async fn snapshot(&self) -> Snapshot {
-        let main = match &self.path {
-            Some(path) => match fingerprint(path).await {
-                Some(found) => Some(found),
-                None => self.last.as_ref().and_then(|last| last.main.clone()),
-            },
-            None => None,
+        let (path, sources) = (self.path.clone(), self.sources.clone());
+        let read = move || Snapshot {
+            main: path.as_deref().and_then(fingerprint),
+            sources: files_of(&sources),
         };
-        let mut sources = BTreeMap::new();
-        for source in &self.sources {
-            match source {
-                WatchSource::File(path) => {
-                    if let Some(found) = fingerprint(path).await {
-                        sources.insert(path.clone(), found);
-                    }
-                }
-                WatchSource::Dir { path, extensions } => {
-                    for file in list_dir(path, extensions).await {
-                        if let Some(found) = fingerprint(&file).await {
-                            sources.insert(file, found);
-                        }
-                    }
-                }
-            }
+        // It fails only as the runtime stops, where nothing has changed.
+        let Ok(mut found) = tokio::task::spawn_blocking(read).await else {
+            return self.last.clone().unwrap_or_default();
+        };
+        if found.main.is_none() {
+            found.main = self.last.as_ref().and_then(|last| last.main.clone());
         }
-        Snapshot { main, sources }
+        found
     }
 }
 
@@ -333,32 +394,36 @@ fn poll_timer(watched: bool, interval: Duration) -> Option<tokio::time::Interval
     (watched && interval > Duration::ZERO).then(|| tokio::time::interval(interval))
 }
 
-/// The entries of `dir` whose extension is in `extensions`, or every entry
-/// when it is empty.
-async fn list_dir(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return files;
+/// The files `sources` name now, each with its fingerprint.
+fn files_of(sources: &[WatchSource]) -> Files {
+    let mut files = Files::new();
+    let mut add = |path: PathBuf| {
+        if let Some(found) = fingerprint(&path) {
+            files.insert(path, found);
+        }
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        let wanted = extensions.is_empty()
-            || path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| extensions.iter().any(|want| want.eq_ignore_ascii_case(ext)));
-        if wanted {
-            files.push(path);
+    for source in sources {
+        match source {
+            WatchSource::File(path) => add(path.clone()),
+            WatchSource::Dir { path, .. } => std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|file| source.names(file))
+                .for_each(&mut add),
         }
     }
     files
 }
 
+type Files = BTreeMap<PathBuf, Fingerprint>;
+
 /// Every watched file's fingerprint at one poll.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Snapshot {
     main: Option<Fingerprint>,
-    sources: BTreeMap<PathBuf, Fingerprint>,
+    sources: Files,
 }
 
 /// Await one tick of an optional timer. `None` parks forever.
@@ -383,12 +448,10 @@ struct Fingerprint {
     inode: (u64, u64),
 }
 
-/// The file's fingerprint, or `None` when it cannot be read. Async so a poll
-/// never blocks the runtime thread.
-async fn fingerprint(path: &Path) -> Option<Fingerprint> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
-    let target = tokio::fs::canonicalize(path).await.ok();
-    Some(Fingerprint::of(&meta, target))
+/// The file's fingerprint, or `None` when it is a directory or cannot be read.
+fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| !meta.is_dir())?;
+    Some(Fingerprint::of(&meta, std::fs::canonicalize(path).ok()))
 }
 
 /// Each config file as it stood before anything read it.
@@ -398,10 +461,9 @@ static LOADED: LazyLock<Mutex<HashMap<PathBuf, Fingerprint>>> = LazyLock::new(Mu
 /// [`ConfigWatch::prime_from_load`]. The first note is kept: one that is too
 /// old costs a reload of the same content, one too new hides an edit.
 pub(crate) fn note_load(path: &Path) {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Some(found) = fingerprint(path) else {
         return;
     };
-    let found = Fingerprint::of(&meta, std::fs::canonicalize(path).ok());
     LOADED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -518,14 +580,14 @@ mod tests {
         assert_eq!(trigger, ConfigTrigger::FileChanged);
     }
 
-    #[tokio::test]
-    async fn fingerprint_reads_existing_and_missing_paths() {
+    #[test]
+    fn fingerprint_reads_existing_and_missing_paths() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("test.txt");
         std::fs::write(&path, "content").expect("write");
 
-        assert!(fingerprint(&path).await.is_some());
-        assert!(fingerprint(&dir.path().join("absent.txt")).await.is_none());
+        assert!(fingerprint(&path).is_some());
+        assert!(fingerprint(&dir.path().join("absent.txt")).is_none());
     }
 
     /// Whether no trigger comes within 150 ms.
@@ -590,6 +652,48 @@ mod tests {
         }
     }
 
+    /// An edit made between the note and the start fires once, and with none
+    /// the watch is quiet. A source given beside the note is taken as it is, and
+    /// a later note of the same files doesn't hide the edit.
+    #[tokio::test]
+    async fn an_edit_made_since_the_note_fires() {
+        type Edit = fn(&Path) -> std::io::Result<()>;
+        let edits: [(&str, bool, Edit); 6] = [
+            ("none", false, |_| Ok(())),
+            ("edited", true, |dir| {
+                std::fs::write(dir.join("a.yaml"), "a: 2, longer")
+            }),
+            ("added", true, |dir| std::fs::write(dir.join("b.yaml"), "")),
+            ("removed", true, |dir| {
+                std::fs::remove_file(dir.join("a.yaml"))
+            }),
+            ("a directory named like a source", false, |dir| {
+                std::fs::create_dir(dir.join("d.yaml"))
+            }),
+            ("another source", false, |dir| {
+                std::fs::write(dir.join("other.txt"), "longer")
+            }),
+        ];
+        for (name, is_seen, edit) in edits {
+            let dir = TempDir::new().expect("tempdir");
+            std::fs::write(dir.path().join("a.yaml"), "a: 1").expect("write");
+            std::fs::write(dir.path().join("other.txt"), "x").expect("write");
+            let rules = || WatchNote::take([WatchSource::dir(dir.path(), &["yaml"])]);
+            let note = rules();
+            edit(dir.path()).expect(name);
+            let mut watch = ConfigWatch::new(None, Duration::from_millis(10))
+                .with_note(note)
+                .with_note(rules())
+                .with_sources([WatchSource::File(dir.path().join("other.txt"))]);
+            watch.prime_from_load().await;
+            if is_seen {
+                assert!(fires(&mut watch).await, "{name}");
+                watch.applied();
+            }
+            assert!(quiet(&mut watch).await, "{name}");
+        }
+    }
+
     /// Moving the sources and priming takes the new files as applied.
     #[tokio::test]
     async fn set_sources_then_prime_is_quiet() {
@@ -607,6 +711,8 @@ mod tests {
                 .await
                 .is_err()
         );
+        watch.set_sources([]);
+        assert!(!watch.is_armed(), "nothing left to poll");
     }
 
     /// A service with a loader of its own, whose file is edited to `edit` as soon

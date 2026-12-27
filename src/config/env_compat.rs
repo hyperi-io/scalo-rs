@@ -32,9 +32,10 @@
 //!     .build();
 //! ```
 
-// Allow must_use_candidate for the env var factory functions - they return
-// builders that are always meant to be used with .get() or similar methods.
-#![allow(clippy::must_use_candidate)]
+#![allow(
+    clippy::must_use_candidate,
+    reason = "most of these return a builder that ends in a `get`"
+)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

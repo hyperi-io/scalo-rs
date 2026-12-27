@@ -343,6 +343,7 @@ fn build_otlp_exporter(
     match resolved.protocol {
         OtelProtocol::Grpc => {
             let failed = |e: &dyn std::fmt::Display| {
+                let e = crate::otel_endpoint::without_path(&e.to_string(), &resolved.endpoint);
                 MetricsError::BuildError(format!("OTel gRPC exporter: {e}"))
             };
             if !resolved.headers.is_empty() {
@@ -362,6 +363,7 @@ fn build_otlp_exporter(
         }
         OtelProtocol::Http => {
             let failed = |e: &dyn std::fmt::Display| {
+                let e = crate::otel_endpoint::without_path(&e.to_string(), &resolved.endpoint);
                 MetricsError::BuildError(format!("OTel HTTP exporter: {e}"))
             };
             // The builder POSTs to the endpoint verbatim, so the base URL needs the signal path.
@@ -457,7 +459,7 @@ pub(crate) fn build_otel_recorder(
 
     let exporter = build_otlp_exporter(&resolved, config.tls.as_ref())?;
     tracing::info!(
-        endpoint = %resolved.endpoint,
+        endpoint = %crate::otel_endpoint::shown(&resolved.endpoint),
         protocol = ?resolved.protocol,
         export_interval_secs = interval.as_secs(),
         export_timeout_secs = resolved.export_timeout.as_secs(),

@@ -100,6 +100,36 @@ mod tests {
     use super::*;
     use crate::crypto::{CryptoProfile, KeyShare, TlsException};
 
+    /// No message repeats what the peer sent, so an app can log it as it is.
+    #[test]
+    fn a_failure_never_repeats_what_the_peer_sent() {
+        use rustls::{CertificateError as C, Error as E};
+
+        const SENT: &str = "peer-said-this";
+        let settings = ProfileSettings::new(CryptoProfile::Cnsa2, KeyShare::Profile);
+        let wrong_name = C::NotValidForNameContext {
+            expected: rustls::pki_types::ServerName::try_from("ours.example").unwrap(),
+            presented: vec![SENT.to_string()],
+        };
+        let bad_signature = C::UnsupportedSignatureAlgorithmContext {
+            signature_algorithm_id: SENT.as_bytes().to_vec(),
+            supported_algorithms: Vec::new(),
+        };
+        let other = C::Other(rustls::OtherError(Arc::new(std::io::Error::other(SENT))));
+        let found = [wrong_name, bad_signature, other]
+            .map(|error| TlsFailure::of(&E::InvalidCertificate(error), &settings).unwrap());
+        let kafka = TlsFailure::from_openssl(
+            &format!("{SENT}: tlsv1 alert protocol version"),
+            CryptoProfile::Cnsa2,
+        )
+        .expect("a protocol alert");
+        for failure in found.into_iter().chain([kafka]) {
+            for text in [failure.to_string(), format!("{failure:?}")] {
+                assert!(!text.contains(SENT), "{text}");
+            }
+        }
+    }
+
     /// Each rustls error and alert maps to its reason, found bare and inside
     /// an `io::Error`, and each message names the exception axis that would
     /// let the handshake through.

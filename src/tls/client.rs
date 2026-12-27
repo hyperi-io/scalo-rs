@@ -26,9 +26,9 @@ use rustls::{
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
 
-use super::TlsError;
 use super::pin;
 use super::profile::ProfileSettings;
+use super::{TlsError, check_path};
 use crate::crypto::{CryptoProfile, KeyShare, TlsException};
 use crate::tls_config::{
     ClientIdentityPem, ClientIdentitySource, ClientTlsConfig, SpkiPin, TrustChoice,
@@ -258,16 +258,23 @@ impl ClientTlsConfig {
     }
 }
 
+/// Stands in for a connection name that may hold a password.
+const NOT_SHOWN: &str = "<not shown>";
+
 /// `name`, or its host and port when it is a URL, without credentials or path.
 fn connection_name(name: &str) -> String {
-    let Some((_, rest)) = name.split_once("://") else {
-        return name.to_string();
+    let Some((_, url)) = name.split_once("://") else {
+        return if name.contains('@') { NOT_SHOWN } else { name }.to_string();
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host)
-        .to_string()
+    let (authority, rest) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
+    // A password with an unescaped `/`, `?` or `#` puts an `@` behind the authority.
+    if rest.contains('@') || authority.is_empty() {
+        return NOT_SHOWN.to_string();
+    }
+    match authority.rsplit_once('@') {
+        Some((_, host)) => host.to_string(),
+        None => authority.to_string(),
+    }
 }
 
 /// Build a rustls [`ClientConfig`] for `tls`.
@@ -455,6 +462,7 @@ fn root_store(tls: &ClientTls, roots: Roots) -> Result<RootCertStore, TlsError> 
         add_native_roots(&mut store);
     }
     for path in &tls.ca_paths {
+        check_path("ca_paths", path)?;
         let (added, _ignored) = store.add_parsable_certificates(read_certs(path)?);
         if added == 0 {
             return Err(TlsError::NoCertsFound { path: path.clone() });
@@ -472,9 +480,24 @@ fn add_native_roots(store: &mut RootCertStore) {
     let result = rustls_native_certs::load_native_certs();
     let (added, ignored) = store.add_parsable_certificates(result.certs);
     for err in result.errors {
-        tracing::warn!(error = %err, "TLS: error loading a native root (continuing)");
+        let error = native_root_error(&err);
+        tracing::warn!(error, "TLS: error loading a native root (continuing)");
     }
     tracing::debug!(added, ignored, "TLS: OS root store read");
+}
+
+/// `err` without the text of a file `SSL_CERT_FILE` names, or of a key pasted
+/// into that variable.
+fn native_root_error(err: &rustls_native_certs::Error) -> String {
+    use rustls_native_certs::ErrorKind;
+
+    match &err.kind {
+        ErrorKind::Pem(_) => "a root certificate file holds malformed PEM".to_string(),
+        ErrorKind::Io { inner, path } if crate::tls_config::is_pasted_text(path) => {
+            format!("{inner}: {}", crate::tls_config::NOT_A_PATH)
+        }
+        _ => err.to_string(),
+    }
 }
 
 /// The OS verifier, trusting the CA files at `paths` beside the OS store.
@@ -484,6 +507,7 @@ fn platform_verifier(
 ) -> Result<Arc<rustls_platform_verifier::Verifier>, TlsError> {
     let mut cas = Vec::new();
     for path in paths {
+        check_path("ca_paths", path)?;
         cas.extend(read_certs(path)?);
     }
     let build = |e: rustls::Error| TlsError::Build(format!("OS certificate verifier: {e}"));
@@ -531,11 +555,11 @@ pub(super) fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, Tl
     })?;
     let mut certs = Vec::new();
     for block in CertificateDer::pem_slice_iter(&bytes) {
-        match block {
-            Ok(cert) => certs.push(cert.into_owned()),
-            Err(e) => {
-                tracing::trace!(path = %path.display(), error = %e, "TLS: PEM block skipped");
-            }
+        if let Ok(cert) = block {
+            certs.push(cert.into_owned());
+        } else {
+            // The parser's error can quote the input, and a bundle may hold a key.
+            tracing::trace!(path = %path.display(), "TLS: PEM block skipped");
         }
     }
     if certs.is_empty() {
@@ -558,9 +582,10 @@ fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
         path: path.to_path_buf(),
         reason: e.to_string(),
     })?;
-    let key = PrivateKeyDer::from_pem_slice(&bytes).map_err(|e| TlsError::InvalidPem {
+    // The parser's error can quote the input, so it is not passed on.
+    let key = PrivateKeyDer::from_pem_slice(&bytes).map_err(|_| TlsError::InvalidPem {
         what: "client key",
-        reason: format!("{}: {e}", path.display()),
+        reason: format!("{}: {}", path.display(), super::NO_KEY),
     })?;
     tracing::debug!(path = %path.display(), "TLS: client key read");
     Ok(key)
@@ -570,6 +595,8 @@ fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, TlsError> {
 fn read_identity(
     identity: &ClientIdentity,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
+    check_path("client_cert_path", &identity.cert_path)?;
+    check_path("client_key_path", &identity.key_path)?;
     let chain = read_certs(&identity.cert_path)?;
     let key = read_key(&identity.key_path)?;
     Ok((chain, key))
@@ -589,9 +616,9 @@ fn parse_identity_pem(
             reason: "client_identity_pem holds no certificate".to_string(),
         });
     }
-    let key = PrivateKeyDer::from_pem_slice(pem.key_pem()).map_err(|e| TlsError::InvalidPem {
+    let key = PrivateKeyDer::from_pem_slice(pem.key_pem()).map_err(|_| TlsError::InvalidPem {
         what: "client key",
-        reason: format!("client_identity_pem: {e}"),
+        reason: format!("client_identity_pem: {}", super::NO_KEY),
     })?;
     Ok((chain, key))
 }

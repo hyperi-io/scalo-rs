@@ -4,6 +4,8 @@ This walks through wiring `scalo` into a new data-plane service from
 empty `Cargo.toml` to running binary. The goal is a self-contained recipe,
 and the details for each line live in the subsystem docs.
 
+For a small one to copy, [examples/greeter](../examples/greeter/README.md) is a whole HTTP service with a generated Dockerfile and a Kubernetes manifest.
+
 If you know what a `ServiceApp` is and just want the trait signature,
 jump to [cli/app.rs](../src/cli/app.rs).
 
@@ -30,6 +32,7 @@ features = [
     "service-metrics",      # data-plane metric groups
     "transport-kafka",      # Kafka producer + consumer
     "transport-grpc",       # gRPC server + client
+    "transport-trace",      # traceparent on each send made in a span
     "tiered-sink",          # Resilient delivery with disk spillover
     "dlq-kafka",            # DLQ to a Kafka topic
     "spool",                # Disk-backed FIFO
@@ -78,6 +81,8 @@ pub struct LoaderConfig {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct KafkaConfig {
+    // Without the default a file that leaves it out fails before the env var is read.
+    #[serde(default)]
     pub brokers: Vec<String>,
     pub topic: String,
     #[serde(default)]
@@ -246,7 +251,7 @@ config/
 ```
 
 The cascade searches `./`, `./config/`, `/config/`,
-`~/.config/my-loader/` for each file in turn. See
+`~/.config/my-loader/` for each file in turn, the last when `APP_NAME=my-loader` is set. See
 [core-pillars/config.md](core-pillars/config.md#cascade-order-highest-priority-first) for the full
 priority order.
 
@@ -256,7 +261,7 @@ priority order.
 
 ```bash
 # Validate config without running
-my-loader config-check --config config/settings.yaml
+my-loader --config config/settings.yaml config-check
 
 # Print the metric catalogue
 my-loader metrics-manifest > metrics-manifest.json
@@ -265,7 +270,7 @@ my-loader metrics-manifest > metrics-manifest.json
 my-loader generate-artefacts --output-dir ci/
 
 # Run it
-my-loader run --config config/settings.yaml
+my-loader --config config/settings.yaml run
 ```
 
 `config-check` walks the cascade and prints what got loaded, with each
@@ -295,8 +300,8 @@ What you skipped:
 | --- | --- |
 | `tracing-subscriber` setup, JSON/text autodetect | `logger::setup_default` |
 | `figment` cascade, env nesting, `.env`, sensitive masking | `config::load_typed` |
-| Prometheus exporter, OTLP push, `/metrics`, process metrics | `MetricsManager::new` |
-| axum server, probe routes and `/metrics` | the `MetricsManager` server |
+| Prometheus exporter, OTLP push, process metrics | `MetricsManager` |
+| HTTP server for the probes and `/metrics` | the `MetricsManager` server |
 | OTel SDK setup, OTLP exporter, traceparent propagation | `otel-tracing` + `transport-trace` |
 | `HealthRegistry`, `/livez` / `/readyz` | `health` + the metrics server |
 | SIGTERM/SIGINT, K8s pre-stop delay, cancellation propagation | `shutdown` |

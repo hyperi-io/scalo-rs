@@ -17,7 +17,7 @@ use tokio_rustls::TlsConnector;
 
 use super::{ClientAuth, HandshakeError, Reloaded, ServerTls, ServerTlsConfig};
 use crate::tls::TlsError;
-use crate::tls::test_pki::{Leaf, TestCa, connect, connector, write};
+use crate::tls::test_pki::{KEY_HEADER, Leaf, TestCa, connect, connector, pasted_key, write};
 
 /// A directory holding `cert.pem`, `key.pem` and `ca.pem`.
 struct Files {
@@ -104,6 +104,7 @@ fn kind(e: &TlsError) -> String {
         TlsError::ClientCaRequired { mode } => format!("no CA for {mode}"),
         TlsError::InvalidPem { what, .. } => format!("invalid {what}"),
         TlsError::SecretsUnsupported { field } => format!("unsupported {field}"),
+        TlsError::SecretRead { field, .. } => format!("not read {field}"),
         TlsError::PemRead { .. } => "unreadable".to_string(),
         TlsError::Build(_) => "build".to_string(),
         other => format!("unexpected: {other}"),
@@ -128,6 +129,22 @@ async fn load_refuses_a_config_it_cannot_serve() {
 
     let cases: Vec<(&str, ServerTlsConfig, Result<(), &str>)> = vec![
         ("files, no client auth", base.clone(), Ok(())),
+        (
+            "key text in the path field",
+            ServerTlsConfig {
+                key_file: Some(pasted_key().into()),
+                ..base.clone()
+            },
+            Err("not read key_file"),
+        ),
+        (
+            "key text in the CA field, with no client auth",
+            ServerTlsConfig {
+                ca_files: vec![pasted_key().into()],
+                ..base.clone()
+            },
+            Err("not read ca_files"),
+        ),
         (
             "client auth required with a CA",
             ServerTlsConfig {
@@ -246,6 +263,28 @@ async fn load_refuses_a_config_it_cannot_serve() {
             .map(drop)
             .map_err(|e| kind(&e));
         assert_eq!(result, expected.map_err(str::to_string), "{name}");
+    }
+}
+
+/// A certificate file that also holds the key, on one line, is refused with
+/// none of the key in the error.
+#[tokio::test]
+async fn a_key_beside_the_certificate_never_reaches_an_error() {
+    let ca = TestCa::new("one line ca");
+    let leaf = ca.server("one line");
+    let files = Files::new(&leaf, &ca.pem());
+    let one_line = leaf.key_pem.replace(['\r', '\n'], "");
+    let both = temp_file(&format!("{}\n{one_line}\n", leaf.cert_pem));
+    let config = ServerTlsConfig {
+        cert_file: Some(both.path().to_path_buf()),
+        ..files.config()
+    };
+    let error = ServerTls::load(&config).await.map(drop).unwrap_err();
+    let body = &one_line.as_bytes()[KEY_HEADER.len()..][..8];
+    let numbers = format!("{body:?}");
+    for text in [error.to_string(), format!("{error:?}")] {
+        assert!(text.contains("certificate"), "{text}");
+        assert!(!text.contains(numbers.trim_matches(['[', ']'])), "{text}");
     }
 }
 
@@ -463,7 +502,7 @@ async fn a_silent_client_times_out() {
 #[test]
 fn config_debug_hides_secret_specs() {
     let config = ServerTlsConfig {
-        key_secret: Some("-----BEGIN PRIVATE KEY-----".to_string()),
+        key_secret: Some(KEY_HEADER.to_string()),
         ..ServerTlsConfig::default()
     };
     let shown = format!("{config:?}");
@@ -486,4 +525,31 @@ fn client_auth_reads_its_spellings() {
         let parsed: Option<ClientAuth> = serde_json::from_value(serde_json::json!(text)).ok();
         assert_eq!(parsed, mode, "{text}");
     }
+}
+
+/// A flood of failed handshakes is one security event, and counted in full.
+#[cfg(all(feature = "logger", feature = "metrics"))]
+#[test]
+fn a_flood_of_failed_handshakes_logs_one_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("log");
+    let log = std::fs::File::create(&path).expect("a log file");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(log))
+        .finish();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let peer = Some("192.0.2.1:4433".parse().expect("an address"));
+    tracing::subscriber::with_default(subscriber, || {
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..3 {
+                super::record_handshake_failure("error", peer, "not TLS");
+            }
+        });
+    });
+    let log = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(log.matches("tls.event").count(), 1, "{log}");
+    let counted = recorder.handle().render();
+    let want = "tls_handshake_failures_total{reason=\"error\"} 3";
+    assert!(counted.contains(want), "{counted}");
 }

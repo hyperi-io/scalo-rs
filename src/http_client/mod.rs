@@ -460,7 +460,10 @@ impl HttpClient {
     }
 
     /// Emit the retry counter (no-op without the `metrics` feature).
-    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        allow(unused_variables, reason = "read only with the `metrics` feature")
+    )]
     fn record_retry(method: &'static str) {
         #[cfg(feature = "metrics")]
         metrics::counter!("http_client_retries_total", "method" => method).increment(1);
@@ -470,7 +473,6 @@ impl HttpClient {
     ///
     /// A response counts as a success only when its status is 2xx, so a 5xx
     /// handed back once the retries are spent is recorded as the error it is.
-    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     fn record(
         method: &'static str,
         result: &Result<Response, HttpError>,
@@ -480,7 +482,10 @@ impl HttpClient {
     }
 
     /// [`record`](Self::record), counting a status the caller ignores as a success.
-    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        allow(unused_variables, reason = "read only with the `metrics` feature")
+    )]
     fn record_ignoring(
         method: &'static str,
         result: &Result<Response, HttpError>,

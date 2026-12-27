@@ -113,7 +113,6 @@ pub mod kafka;
 #[cfg(all(feature = "transport-kafka-config", not(feature = "transport-kafka")))]
 pub mod kafka {
     mod types;
-    #[allow(deprecated)]
     pub use types::*;
 }
 

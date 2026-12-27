@@ -29,6 +29,11 @@
 //! sender.send("events.land", payload).await;
 //! ```
 
+#![allow(
+    unreachable_patterns,
+    reason = "a wildcard arm has no variant left to match in some feature sets"
+)]
+
 use std::sync::Arc;
 
 use super::ack::{AckControl, DeadLetterReason, SinkConfirmation};
@@ -375,7 +380,6 @@ impl AnySender {
             }
 
             // Built-in types whose feature is off.
-            #[allow(unreachable_patterns)]
             other => Err(TransportError::Config(format!(
                 "transport type '{other}' is not available (feature not enabled or not yet implemented)"
             ))),
@@ -446,7 +450,6 @@ impl std::fmt::Display for AnyToken {
             Self::Http(t) => std::fmt::Display::fmt(t, f),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => std::fmt::Display::fmt(t, f),
-            #[allow(unreachable_patterns)]
             _ => write!(f, "none"),
         }
     }
@@ -510,7 +513,6 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.close().await,
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.close().await,
-            #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -533,7 +535,6 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.is_healthy(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.is_healthy(),
-            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -554,7 +555,6 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.name(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.name(),
-            #[allow(unreachable_patterns)]
             _ => "none",
         }
     }
@@ -575,7 +575,6 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.delivery_guarantee(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.delivery_guarantee(),
-            #[allow(unreachable_patterns)]
             _ => DeliveryGuarantee::Acknowledged,
         }
     }
@@ -596,7 +595,6 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.healthcheck().await,
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.healthcheck().await,
-            #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -638,7 +636,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog"
         )),
-        allow(unused_variables)
+        allow(unused_variables, reason = "read only when a transport feature is on")
     )]
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<AnyToken>> {
         match self {
@@ -677,7 +675,6 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::Syslog))
             }
-            #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -699,7 +696,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog"
         )),
-        allow(unused_variables)
+        allow(unused_variables, reason = "read only when a transport feature is on")
     )]
     async fn recv_limited(
         &self,
@@ -741,7 +738,6 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::Syslog))
             }
-            #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -758,7 +754,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog"
         )),
-        allow(unused_variables)
+        allow(unused_variables, reason = "read only when a transport feature is on")
     )]
     async fn commit(&self, tokens: &[AnyToken]) -> TransportResult<()> {
         // `match tok { Variant(x) => Some(x), _ => None }` not `if let`: with a
@@ -772,7 +768,6 @@ impl TransportReceiver for AnyReceiver {
             Self::Kafka(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Kafka(k) => Some(k.clone()),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
@@ -781,7 +776,6 @@ impl TransportReceiver for AnyReceiver {
             Self::Grpc(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Grpc(g) => Some(g.clone()),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
@@ -790,7 +784,6 @@ impl TransportReceiver for AnyReceiver {
             Self::Memory(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Memory(m) => Some(*m),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
@@ -799,7 +792,6 @@ impl TransportReceiver for AnyReceiver {
             Self::Pipe(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Pipe(p) => Some(*p),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
@@ -808,7 +800,6 @@ impl TransportReceiver for AnyReceiver {
             Self::File(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::File(f) => Some(*f),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
@@ -817,7 +808,6 @@ impl TransportReceiver for AnyReceiver {
             Self::Http(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Http(h) => Some(h.clone()),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
@@ -826,12 +816,10 @@ impl TransportReceiver for AnyReceiver {
             Self::Syslog(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Syslog(s) => Some(*s),
-                    #[allow(unreachable_patterns)]
                     _ => None,
                 }))
                 .await
             }
-            #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -854,7 +842,6 @@ impl TransportReceiver for AnyReceiver {
             Self::Http(t) => t.ack_control(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.ack_control(),
-            #[allow(unreachable_patterns)]
             _ => None,
         }
     }
@@ -869,7 +856,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog"
         )),
-        allow(unused_variables)
+        allow(unused_variables, reason = "read only when a transport feature is on")
     )]
     async fn release(&self, tokens: &[AnyToken], outcome: DeliveryStatus) -> TransportResult<()> {
         match self {
@@ -878,7 +865,6 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::Kafka(k) => Some(k.clone()),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
@@ -890,7 +876,6 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::Grpc(g) => Some(g.clone()),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
@@ -902,7 +887,6 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::Memory(m) => Some(*m),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
@@ -914,7 +898,6 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::Pipe(p) => Some(*p),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
@@ -926,7 +909,6 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::File(f) => Some(*f),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
@@ -938,7 +920,6 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::Http(h) => Some(h.clone()),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
@@ -950,14 +931,12 @@ impl TransportReceiver for AnyReceiver {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
                         AnyToken::Syslog(s) => Some(*s),
-                        #[allow(unreachable_patterns)]
                         _ => None,
                     }),
                     outcome,
                 )
                 .await
             }
-            #[allow(unreachable_patterns)]
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -974,53 +953,45 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog"
         )),
-        allow(unused_variables)
+        allow(unused_variables, reason = "read only when a transport feature is on")
     )]
     fn hold_deadline(&self, tokens: &[AnyToken]) -> Option<tokio::time::Instant> {
         match self {
             #[cfg(feature = "transport-kafka")]
             Self::Kafka(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Kafka(k) => Some(k.clone()),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
             #[cfg(feature = "transport-grpc")]
             Self::Grpc(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Grpc(g) => Some(g.clone()),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
             #[cfg(feature = "transport-memory")]
             Self::Memory(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Memory(m) => Some(*m),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
             #[cfg(feature = "transport-pipe")]
             Self::Pipe(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Pipe(p) => Some(*p),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
             #[cfg(feature = "transport-file")]
             Self::File(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::File(f) => Some(*f),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
             #[cfg(feature = "transport-http")]
             Self::Http(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Http(h) => Some(h.clone()),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Syslog(s) => Some(*s),
-                #[allow(unreachable_patterns)]
                 _ => None,
             })),
-            #[allow(unreachable_patterns)]
             _ => None,
         }
     }
@@ -1045,7 +1016,13 @@ fn read_transport_config(key: &str) -> TransportResult<super::TransportConfig> {
 ///
 /// A section present but not parseable.
 #[cfg(feature = "config")]
-#[cfg_attr(not(feature = "transport-kafka"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "transport-kafka"),
+    allow(
+        dead_code,
+        reason = "unused in a build with no transport that takes the section"
+    )
+)]
 pub(crate) fn acknowledgements_section(
     key: &str,
     backend: &str,
@@ -1403,7 +1380,6 @@ impl AnyReceiver {
         match self {
             #[cfg(feature = "transport-kafka")]
             Self::Kafka(t) => Some(t.total_position_lag()),
-            #[allow(unreachable_patterns)]
             _ => None,
         }
     }
@@ -1431,9 +1407,8 @@ impl AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog"
         )),
-        allow(unused_variables)
+        allow(unused_variables, reason = "read only when a transport feature is on")
     )]
-    // Only the Kafka, gRPC, HTTP and file arms can fail.
     #[cfg_attr(
         not(any(
             feature = "transport-kafka",
@@ -1441,7 +1416,10 @@ impl AnyReceiver {
             feature = "transport-http",
             feature = "transport-file"
         )),
-        allow(clippy::unnecessary_wraps)
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "only the Kafka, gRPC, HTTP and file arms can fail"
+        )
     )]
     fn apply_acknowledgements(self, key: &str) -> TransportResult<Self> {
         match self {
@@ -1562,7 +1540,6 @@ impl AnyReceiver {
             )),
 
             // Built-in types whose feature is off.
-            #[allow(unreachable_patterns)]
             other => Err(TransportError::Config(format!(
                 "transport type '{other}' is not available (feature not enabled or not yet implemented)"
             ))),
@@ -1667,12 +1644,12 @@ impl AnyReceiver {
                 feature = "transport-http",
                 feature = "transport-syslog"
             )),
-            allow(unused_variables)
+            allow(unused_variables, reason = "no transport that reads it is built")
         )]
         governor: &crate::SelfRegulationGovernor,
         #[cfg_attr(
             not(any(feature = "transport-grpc", feature = "transport-http")),
-            allow(unused_variables)
+            allow(unused_variables, reason = "no transport that reads it is built")
         )]
         options: &ReceiverOptions,
     ) -> TransportResult<Self> {
@@ -1737,7 +1714,6 @@ impl AnyReceiver {
 
             // No brakeable backend enabled at all: defer entirely to the
             // non-governor path (handles the "feature not enabled" error too).
-            #[allow(unreachable_patterns)]
             _ => Self::from_transport_config(config).await,
         }
     }
@@ -1803,7 +1779,10 @@ mod tests {
         let tokens: Vec<AnyToken> = batch.commit_tokens;
         // Irrefutable when transport-memory is the only variant compiled in,
         // refutable when other transports are enabled -- allow either.
-        #[allow(irrefutable_let_patterns)]
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "one transport feature on its own leaves one variant"
+        )]
         let seq_before = if let AnyReceiver::Memory(ref t) = receiver {
             t.committed_sequence()
         } else {
@@ -1813,7 +1792,10 @@ mod tests {
         receiver.commit(&tokens).await.expect("commit must succeed");
 
         // The memory transport tracks the max committed seq. It must have advanced.
-        #[allow(irrefutable_let_patterns)]
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "one transport feature on its own leaves one variant"
+        )]
         if let AnyReceiver::Memory(ref t) = receiver {
             let seq_after = t.committed_sequence();
             assert!(
@@ -1854,7 +1836,10 @@ mod tests {
     async fn position_lag_is_some_for_kafka_and_none_for_the_rest() {
         let memory = MemoryTransport::new(&MemoryConfig::default())
             .expect("memory transport must construct with default config");
-        #[cfg_attr(not(feature = "transport-kafka"), allow(unused_mut))]
+        #[cfg_attr(
+            not(feature = "transport-kafka"),
+            allow(unused_mut, reason = "changed only with the `transport-kafka` feature")
+        )]
         let mut cases: Vec<(&str, AnyReceiver, Option<i64>)> =
             vec![("a memory receiver", AnyReceiver::Memory(memory), None)];
         #[cfg(feature = "transport-kafka")]
@@ -1973,13 +1958,13 @@ mod governor_tests {
                 feature = "transport-memory",
                 feature = "transport-pipe",
                 feature = "transport-file",
-                feature = "transport-http"
+                feature = "transport-http",
+                feature = "transport-syslog"
             ))]
             _ => panic!("expected Kafka variant"),
         }
 
-        // The non-governor constructor must NOT attach a gate (byte-identical
-        // to pre-Phase-6 behaviour).
+        // The constructor with no governor must NOT attach a gate.
         let plain = AnyReceiver::from_transport_config(&cfg)
             .await
             .expect("plain kafka receiver must construct broker-free");
@@ -1993,7 +1978,8 @@ mod governor_tests {
                 feature = "transport-memory",
                 feature = "transport-pipe",
                 feature = "transport-file",
-                feature = "transport-http"
+                feature = "transport-http",
+                feature = "transport-syslog"
             ))]
             _ => panic!("expected Kafka variant"),
         }
@@ -2023,8 +2009,10 @@ mod governor_tests {
         let server = AnyReceiver::from_transport_config_with_governor(&cfg, &gov)
             .await
             .expect("governed grpc receiver must construct");
-        // Irrefutable when transport-grpc is the only variant compiled in.
-        #[allow(irrefutable_let_patterns)]
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "one transport feature on its own leaves one variant"
+        )]
         let addr = if let AnyReceiver::Grpc(ref grpc) = server {
             grpc.local_addr().expect("receiver bound")
         } else {
@@ -2086,8 +2074,10 @@ mod governor_tests {
                 server.ack_control().expect("grpc holds acks").is_armed(),
                 armed
             );
-            // Irrefutable when transport-grpc is the only variant compiled in.
-            #[allow(irrefutable_let_patterns)]
+            #[allow(
+                irrefutable_let_patterns,
+                reason = "one transport feature on its own leaves one variant"
+            )]
             let addr = if let AnyReceiver::Grpc(ref grpc) = server {
                 grpc.local_addr().expect("receiver bound")
             } else {
@@ -2191,8 +2181,10 @@ mod governor_tests {
         let receiver = AnyReceiver::from_transport_config_with_governor(&cfg, &gov)
             .await
             .expect("governed http receiver must construct");
-        // Irrefutable when transport-http is the only variant compiled in.
-        #[allow(irrefutable_let_patterns)]
+        #[allow(
+            irrefutable_let_patterns,
+            reason = "one transport feature on its own leaves one variant"
+        )]
         let addr = if let AnyReceiver::Http(ref http) = receiver {
             http.local_addr().expect("receiver bound")
         } else {
@@ -2258,8 +2250,10 @@ mod governor_tests {
             let control = receiver.ack_control().expect("http holds acks");
             assert_eq!(control.is_armed(), armed, "{name}");
             assert_eq!(control.enabled(), acks.unwrap_or(false), "{name}");
-            // Irrefutable when transport-http is the only variant compiled in.
-            #[allow(irrefutable_let_patterns)]
+            #[allow(
+                irrefutable_let_patterns,
+                reason = "one transport feature on its own leaves one variant"
+            )]
             let AnyReceiver::Http(ref http) = receiver else {
                 panic!("must be Http variant");
             };
@@ -2314,8 +2308,10 @@ mod governor_tests {
             let receiver = AnyReceiver::from_transport_config_with_governor(&cfg, &gov)
                 .await
                 .expect("governed syslog receiver must construct");
-            // Irrefutable when transport-syslog is the only variant compiled in.
-            #[allow(irrefutable_let_patterns)]
+            #[allow(
+                irrefutable_let_patterns,
+                reason = "one transport feature on its own leaves one variant"
+            )]
             let addr = if let AnyReceiver::Syslog(ref syslog) = receiver {
                 syslog.udp_addr().expect("receiver bound")
             } else {

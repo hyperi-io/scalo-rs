@@ -344,8 +344,9 @@ pub struct HttpTransportConfig {
     pub body_timeout_ms: u64,
 
     /// Longest a client may take to send a request's headers, in ms (receive
-    /// side), the next request's on a kept-alive connection included. Past it
-    /// the connection closes. Default 30000. `0` sets none.
+    /// side), the next request's on a kept-alive connection included, and an
+    /// HTTP/2 connection may have no request open. Past it the connection
+    /// closes. Default 30000. `0` sets none.
     #[serde(default = "default_header_read_timeout_ms")]
     pub header_read_timeout_ms: u64,
 
@@ -489,6 +490,7 @@ impl std::fmt::Debug for HttpTransportConfig {
             .field("recv_key_param", &self.recv_key_param)
             .field("recv_buffer_size", &self.recv_buffer_size)
             .field("recv_timeout_ms", &self.recv_timeout_ms)
+            .field("tcp_recv_buffer_bytes", &self.tcp_recv_buffer_bytes)
             .field("filters_in", &self.filters_in)
             .field("filters_out", &self.filters_out)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
@@ -962,7 +964,7 @@ fn hold_registry(
             "max_hold_ms is 0, which answers every held request 503".into(),
         ));
     }
-    Ok(Arc::new(PendingRegistry::new(HoldSettings {
+    Ok(PendingRegistry::new(HoldSettings {
         enabled: acknowledgements.enabled,
         armed,
         max_held_bytes: config.max_held_bytes,
@@ -970,7 +972,7 @@ fn hold_registry(
         label: "http",
         #[cfg(feature = "memory")]
         guard: None,
-    })))
+    }))
 }
 
 /// The receive side's body-byte budget, refusing a `max_in_flight_bytes` that

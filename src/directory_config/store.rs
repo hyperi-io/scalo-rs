@@ -386,7 +386,13 @@ impl DirectoryConfigStore {
         yaml_path
     }
 
-    #[allow(unused_variables)]
+    #[cfg_attr(
+        not(feature = "directory-config-git"),
+        allow(
+            unused_variables,
+            reason = "read only with the `directory-config-git` feature"
+        )
+    )]
     async fn maybe_git_commit(
         &self,
         table: &str,

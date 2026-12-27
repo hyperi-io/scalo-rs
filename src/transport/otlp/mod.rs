@@ -41,15 +41,18 @@ mod tests;
 
 pub use crate::transport::TIME_UNIX_NANO_HEADER;
 pub use config::{OTLP_ACCEPTS, OtlpConfig, OtlpProtocol};
-pub use log_table::{LogRow, log_rows};
+pub use log_table::{LogRow, iter_log_rows, log_rows};
 pub use metrics::OtlpMetricExporter;
+/// The request [`log_rows`] reads. It decodes from protobuf with `prost` and
+/// from OTLP/JSON with `serde_json`.
+pub use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 pub use record::SEVERITY_HEADER;
 
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
 use opentelemetry_proto::tonic::collector::logs::v1::{
-    ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+    ExportLogsPartialSuccess, ExportLogsServiceResponse,
 };
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
@@ -88,8 +91,12 @@ pub struct OtlpTransport {
     resource: OtlpResource,
     timeout: Duration,
     max_retry_delay: Duration,
-    /// The endpoint with any user name and password left out, for logs.
+    /// The endpoint's scheme, host and port, for logs.
     endpoint: String,
+    /// The URL it dials, which `connect_to` can point away from the endpoint.
+    /// `None` through a proxy, which looks the endpoint's name up itself.
+    #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+    dialled: Option<String>,
     /// Closed, or `refusals` refused: either fails readiness.
     lifecycle: Lifecycle,
     /// Whether the proxy is refusing CONNECT, which lasts until an export goes through.
@@ -270,6 +277,12 @@ impl OtlpTransport {
             Lifecycle::new::<Self>(move || !refusals.is_refused())
         };
 
+        #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+        let dialled = match connect_to {
+            Some(to) => Some(to.dial_url(&parsed).map_err(config_error)?),
+            None if config.proxy.dialer()?.covers(&parsed) => None,
+            None => Some(parsed.to_string()),
+        };
         let endpoint = loggable(&parsed);
         tracing::info!(
             endpoint = %endpoint,
@@ -292,6 +305,8 @@ impl OtlpTransport {
             timeout: Duration::from_millis(config.timeout_ms),
             max_retry_delay: Duration::from_millis(config.max_retry_delay_ms),
             endpoint,
+            #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+            dialled,
             lifecycle,
             refusals,
             filter_engine,
@@ -917,12 +932,13 @@ fn gzip_body(body: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// `url` with any user name and password left out.
+/// The scheme, host and port of `url`, because a user name, a password or a
+/// path can be a key.
 fn loggable(url: &reqwest::Url) -> String {
     let host = url.host_str().unwrap_or_default();
-    match url.port() {
-        Some(port) => format!("{}://{host}:{port}{}", url.scheme(), url.path()),
-        None => format!("{}://{host}{}", url.scheme(), url.path()),
+    match url.port_or_known_default() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
     }
 }
 

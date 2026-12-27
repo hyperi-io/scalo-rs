@@ -636,6 +636,34 @@ async fn a_failed_last_record_left_by_a_full_disk_is_set_aside_once() {
     assert_eq!(copies(&path), [aside.path]);
 }
 
+/// Damage in a record already read leaves the unread ones, even where it names
+/// a length that ends inside one of them.
+#[tokio::test]
+async fn damage_before_the_saved_position_cuts_nothing_at_open() {
+    let named = |len| crate::yaque::Header::for_len(len).unwrap().encode();
+    let sound = named(ENTRY - 4);
+    for (what, header) in [
+        (
+            "a parity bit",
+            [sound[0] ^ 0x04, sound[1], sound[2], sound[3]],
+        ),
+        ("a length inside the next record", named(ENTRY + 10)),
+        ("a length one byte short of the end", named(2 * ENTRY - 5)),
+    ] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("read");
+        let mut spool = filled(&path, 2).await;
+        assert_reads(&mut spool, [0], what).await;
+        drop(spool);
+        overwrite(&path.join("0.q"), 0, &header);
+
+        let mut spool = Spool::open(holding(&path)).await.unwrap();
+        assert_reads(&mut spool, [1], what).await;
+        assert_drained(&mut spool, what).await;
+        assert!(copies(&path).is_empty(), "{what}");
+    }
+}
+
 /// Releases before 2.14.87 could end a segment more than once.
 #[tokio::test]
 async fn a_segment_with_more_end_markers_is_sound() {
@@ -900,6 +928,72 @@ async fn a_pop_takes_the_record_a_peek_returned() {
         }
         assert_eq!(spool.peek().await.unwrap(), None, "{policy:?}");
     }
+}
+
+/// `pop` checks a record again when the last `peek` failed on it, or was of the
+/// record before. Record 3 starts a segment, so it isn't read ahead of its damage.
+#[tokio::test]
+async fn a_pop_keeps_a_record_damaged_since_a_peek() {
+    for (front, segment) in [(0, "0.q"), (3, "1.q")] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("damaged-since");
+        let mut spool = filled(&path, 4).await;
+        assert_eq!(spool.peek().await.unwrap(), Some(record(0)));
+        for i in 0..front {
+            assert_eq!(spool.peek().await.unwrap(), Some(record(i)));
+            spool.pop().await.unwrap();
+        }
+        flip(&path.join(segment), ENTRY - 1, 1);
+        if front == 0 {
+            std::assert_matches!(spool.peek().await, Err(SpoolError::Corrupted(_)));
+        }
+        std::assert_matches!(
+            spool.pop().await,
+            Err(SpoolError::Corrupted(_)),
+            "record {front}"
+        );
+        assert_eq!(spool.len(), 4 - front, "record {front} stays");
+    }
+}
+
+/// Bytes in the segment files at `path`.
+#[cfg(feature = "metrics")]
+fn on_disk(path: &Path) -> u64 {
+    ["0.q", "1.q", "2.q"]
+        .iter()
+        .filter_map(|name| std::fs::metadata(path.join(name)).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// The disk gauge drops with each segment a pop deletes, and to 0 when a
+/// quarantine takes the rest.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn the_disk_gauge_follows_the_segments() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let gauge = || {
+        let text = handle.render();
+        let line = text.lines().find(|l| l.starts_with("spool_disk_bytes"));
+        line.unwrap().rsplit(' ').next().unwrap().to_string()
+    };
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("gauge");
+    let config = holding(&path).on_corruption(CorruptionPolicy::Quarantine);
+    let mut spool = Spool::open(config).await.unwrap();
+    for i in 0..6 {
+        spool.push(&record(i)).await.unwrap();
+    }
+    for i in 0..3 {
+        spool.pop().await.unwrap();
+        assert_eq!(gauge(), on_disk(&path).to_string(), "after {i}");
+    }
+    // A parity bit of record 3's header.
+    flip(&path.join("1.q"), 0, 0x04);
+    assert_eq!(spool.pop_front().await.unwrap(), None);
+    assert_eq!(gauge(), "0");
 }
 
 /// A host out of memory or file handles is no damage: nothing is set aside or

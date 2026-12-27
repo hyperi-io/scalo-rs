@@ -1018,8 +1018,7 @@ mod tests {
     /// An exception reads from a list or a comma-separated string, through
     /// the builder, and one with no name, a bad or reserved name, no reason or no axis
     /// fails at load, naming what is wrong.
-    // One row per accepted and refused config, so the table is the length.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one row per case")]
     #[cfg(feature = "serde_json")]
     #[test]
     fn an_exception_reads_through_the_builder_and_fails_when_incomplete() {

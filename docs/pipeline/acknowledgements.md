@@ -65,7 +65,7 @@ What each source holds, and what the key does under it.
 | Pipe, memory | No | No effect, one WARN |
 | Syslog | No | No effect, one WARN |
 
-An HTTP source holds the answer to a POST: 200 once every record of its body is released, 503 otherwise ([backends-http.md](../transport/backends-http.md#acknowledgement-and-shutdown)). A file source holds the saved read position, moved only past lines delivered, in file order, and following a rotation on Unix ([backends-file.md](../transport/backends-file.md#behaviour)). With no section the highest position released is saved. A pipe or memory source has no acknowledgement to hold, and no syslog protocol it listens on answers the sender.
+An HTTP source holds the answer to a POST: 200 once every record of its body is released, 503 otherwise ([backends-http.md](../transport/backends-http.md#acknowledgement-and-shutdown)). A file source holds the saved read position, moved only past released lines but an `Errored` one, in file order, and following a rotation on Unix ([backends-file.md](../transport/backends-file.md#behaviour)). With no section the highest position released is saved. A pipe or memory source has no acknowledgement to hold, and no syslog protocol it listens on answers the sender.
 
 A pipeline over a file source with no section reports `best_effort` / `source_cannot_ack`. An app's own HTTP listener that must answer only once its records are delivered uses `Tickets` ([below](#a-hand-rolled-loop)).
 

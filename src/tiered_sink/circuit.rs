@@ -107,7 +107,12 @@ struct Inner {
     last_failure: Option<Instant>,
     /// HalfOpen only: when the outstanding probe was admitted.
     probe_admitted: Option<Instant>,
+    /// When the sink asked to be sent records again.
+    named_until: Option<Instant>,
 }
+
+/// The longest a sink that names a wait holds the drain.
+const MAX_NAMED_WAIT: Duration = Duration::from_secs(30);
 
 /// Circuit breaker for protecting against unhealthy sinks.
 ///
@@ -156,12 +161,28 @@ impl CircuitBreaker {
                 consecutive_failures: 0,
                 last_failure: None,
                 probe_admitted: None,
+                named_until: None,
             }),
             failure_threshold,
             reset_timeout,
             health_state,
             failure_count: AtomicU32::new(0),
         }
+    }
+
+    /// Note the wait a sink answered `RetryAfter` with. It holds the drain, not
+    /// the sends [`admit`](Self::admit) lets through.
+    pub(crate) fn note_named_wait(&self, wait: Duration) {
+        let until = Instant::now() + wait.min(MAX_NAMED_WAIT);
+        let mut inner = self.lock();
+        inner.named_until = inner.named_until.max(Some(until));
+    }
+
+    /// What is left of the wait the sink named.
+    pub(crate) fn named_wait_left(&self) -> Duration {
+        self.lock().named_until.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
     }
 
     /// Lock the inner cell, tolerating poison (breaker state is just counters;
@@ -256,14 +277,17 @@ impl CircuitBreaker {
         self.state().await == CircuitState::Open
     }
 
-    /// Record a successful request: clears failures and closes the circuit.
+    /// Record a successful request: clears failures and a named wait, and closes
+    /// the circuit.
     pub async fn record_success(&self) {
         if self.health_state.load(Ordering::Acquire) == CircuitState::Closed.code()
             && self.failure_count.load(Ordering::Acquire) == 0
         {
+            // A named wait counts as a failure too, so there is none to clear.
             return;
         }
         let mut inner = self.lock();
+        inner.named_until = None;
         inner.consecutive_failures = 0;
         self.failure_count.store(0, Ordering::Release);
         self.set_state(&mut inner, CircuitState::Closed);
@@ -296,6 +320,7 @@ impl CircuitBreaker {
         inner.consecutive_failures = 0;
         self.failure_count.store(0, Ordering::Release);
         inner.last_failure = None;
+        inner.named_until = None;
         self.set_state(&mut inner, CircuitState::Closed);
     }
 }
@@ -313,6 +338,36 @@ impl std::fmt::Debug for CircuitBreaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without the cap, a sink that names an hour would hold the spool for one.
+    #[tokio::test(start_paused = true)]
+    async fn a_named_wait_is_capped_and_never_shortened() {
+        let circuit = CircuitBreaker::new(5, Duration::from_secs(1));
+        assert_eq!(circuit.named_wait_left(), Duration::ZERO);
+        circuit.note_named_wait(Duration::from_secs(3600));
+        assert_eq!(circuit.named_wait_left(), MAX_NAMED_WAIT);
+        circuit.note_named_wait(Duration::from_secs(1));
+        assert_eq!(circuit.named_wait_left(), MAX_NAMED_WAIT);
+        tokio::time::advance(MAX_NAMED_WAIT).await;
+        assert_eq!(circuit.named_wait_left(), Duration::ZERO);
+    }
+
+    /// One busy replica behind a load balancer would hold the drain for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_success_or_a_reset_ends_a_named_wait() {
+        let circuit = CircuitBreaker::new(5, Duration::from_secs(1));
+        for is_reset in [false, true] {
+            circuit.note_named_wait(Duration::from_secs(20));
+            circuit.record_failure().await;
+            assert_eq!(circuit.named_wait_left(), Duration::from_secs(20));
+            if is_reset {
+                circuit.reset().await;
+            } else {
+                circuit.record_success().await;
+            }
+            assert_eq!(circuit.named_wait_left(), Duration::ZERO, "{is_reset}");
+        }
+    }
 
     #[tokio::test]
     async fn test_initial_state_is_closed() {

@@ -19,8 +19,8 @@
 //! my-service top --interval 5                     # 5-second refresh
 //! my-service top --once                           # Single scrape, table to stdout
 //! my-service top --json                           # Single scrape, JSON to stdout
-//! my-service top --once --filter kafka            # Filter by name substring
-//! my-service top --json --filter "buffer.*rows"   # Filter with wildcard pattern
+//! my-service top --once --filter kafka            # Filter by name
+//! my-service top --json --filter "buffer.*rows"   # Filter by regex
 //! ```
 //!
 //! ## Keybindings (TUI mode)

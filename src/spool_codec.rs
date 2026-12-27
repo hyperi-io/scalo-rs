@@ -1257,7 +1257,12 @@ pub(crate) fn create_quarantine_dir(path: &Path) -> io::Result<PathBuf> {
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
     for n in 0..100u32 {
         let dest = path.join(format!("{QUARANTINE_PREFIX}{stamp}-{n}"));
-        match std::fs::create_dir(&dest) {
+        #[cfg_attr(not(unix), allow(unused_mut, reason = "only Unix sets a mode"))]
+        let mut builder = std::fs::DirBuilder::new();
+        // The spool path may be a mount every user can enter.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&dest) {
             Ok(()) => return Ok(dest),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
             Err(e) => return Err(e),
@@ -1717,8 +1722,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fresh").join("spool");
         drop(open_queue(&path, CorruptionPolicy::Fail, options()).unwrap());
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "{mode:o}");
+        let mode = |at: &Path| std::fs::metadata(at).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o700, "{:o}", mode(&path));
+
+        // A directory that was there keeps its mode, so what goes in it is private.
+        let path = dir.path().join("shared");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(open_queue(&path, CorruptionPolicy::Fail, options()).unwrap());
+        assert_eq!(mode(&path.join("0.q")), 0o600);
+        quarantine(&path, QuarantineTrigger::OpenFailed, "test").unwrap();
+        let kept = std::fs::read_dir(&path)
+            .unwrap()
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("corrupt-"))
+            .unwrap();
+        assert_eq!(mode(&kept.path()), 0o700, "{:?}", kept.path());
+        assert_eq!(mode(&path), 0o755);
     }
 
     /// A full-disk wait refuses writes until its backoff runs out, and a write

@@ -4,6 +4,7 @@ default-filter = '''
 not (
     binary(dlq_kafka_durable)
     | binary(kafka_consumer_outage)
+    | binary(kafka_pause_gate)
     | binary(kafka_recv_runtime)
     | binary(kafka_send_batch)
     | binary(kafka_tls)
@@ -26,6 +27,7 @@ docker-build = { max-threads = 1 }
 filter = '''
 binary(kafka_consumer_outage)
 | binary(kafka_tls)
+| binary(kafka_tls_floor)
 | (binary(dlq_kafka_durable) & test(/^(a_flush_returns_only_after_the_broker_acks|a_flush_with_the_broker_down_fails_within_its_bound_and_counts_the_loss|the_runtime_keeps_running_while_a_flush_waits_on_kafka|shutdown_without_a_flush_counts_what_a_stopped_broker_never_acked|the_configured_send_timeout_bounds_the_flush)$/))
 | (binary(e2e_tests) & test(/^e2e::kafka::broker_down_at_start::/))
 '''

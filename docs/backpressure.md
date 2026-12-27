@@ -39,6 +39,8 @@ paused the gate stays paused until pressure drops well below the pause
 threshold, not the instant it dips under it, or until the hold reaches
 `self_regulation.max_hold_secs` (default 30), unless a [source that doesn't expire](self-regulation.md#a-source-that-doesnt-expire) keeps it. Then every gate on the latch resumes once and stays open until a receive returns records, or 2 s pass, since a resumed Kafka consumer has to fetch before it returns anything. It pauses again after that if pressure is still at `pause_above` -- see [self-regulation.md](self-regulation.md).
 
+A Kafka source gets a short second chance before a pause that follows a resume, and its receives start small ([backends-kafka-receiving.md](transport/backends-kafka-receiving.md#after-a-resume)).
+
 A Kafka rebalance follows the gate. A partition assigned while the gate holds is paused as it arrives, and one assigned after the gate opens fetches. librdkafka keeps a pause on a partition across a revoke and a later assign, so without this a partition lost during a hold and given back afterwards would never fetch again.
 
 ### The lossless caveat for the receiver
@@ -58,7 +60,7 @@ limit, not a bug.
 
 An armed gRPC receive server answers a push only once its records are released, so a sender told `OK` is never relying on a copy that lives only in this process. What the server holds meanwhile has two brakes, and both are this gate:
 
-- The held-byte ceiling rejects a push with `ResourceExhausted` and a retry pushback once held responses carry `max_held_bytes` of payload. One push is always admitted while nothing is held.
+- The held-byte ceiling rejects a push that would take held responses over `max_held_bytes` of payloads, keys and headers, with `ResourceExhausted` and a retry pushback. One push is always admitted while nothing is held.
 - An `AckHeldSource` reports held bytes, as a fraction of that ceiling, into the same `UnifiedPressure` latch as memory, as a HARD source. Near the ceiling the latch holds: Kafka partitions pause and pushes are refused `Unavailable`.
 
 With the gRPC builder's `memory_guard` option set, held bytes are leased on the memory guard from admission to answer, so the memory source sees records waiting in the receive queue, not only those the engine has taken. Detail: [transport/backends-grpc-holds.md](transport/backends-grpc-holds.md#hold-budget-and-limits).

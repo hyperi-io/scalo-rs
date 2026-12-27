@@ -8,7 +8,7 @@ The file backend reads and writes newline-delimited JSON, with rotation, a `.pos
 
 NDJSON file I/O. Each record sent is one newline-delimited line, and a `send_batch` block goes to the file in one write through `io::NdjsonWriter`. A write lands whole: a failed one is cut back off the file. When the first send opens a file whose last line has no newline, as a crash mid-write leaves it, that line is cut off before the next record, logged at warn with `cut_bytes`, and counted in `file_writer_cut_bytes_total{writer}`. So a half-written record never joins the next one.
 
-Read side tracks a byte offset and persists it to a `.pos` sidecar file so reads survive restarts. `FileToken` has the byte offset, and `commit()` writes the highest committed offset with `io::write_durable`: a temporary file, synced and renamed over the sidecar, then the directory synced on Unix. `write_durable(path, bytes)` is public for any small file that must survive a crash whole. Only a line ending in `\n` becomes a record, so a reader racing an appender holds a half-written line until it is finished. A line over `max_line_bytes` (16 MiB, newline included) is read past without being held: `recv` returns it as a dead letter carrying its first `max_line_bytes`, counts it in `transport_message_too_large_total`, and its offset commits with the block.
+Read side tracks a byte offset and persists it to a `.pos` sidecar file so reads survive restarts. `FileToken` has the byte offset, and `commit()` writes the highest committed offset with `io::write_durable`: a temporary file, synced and renamed over the sidecar, then the directory synced on Unix. `write_durable(path, bytes)` is public for any small file that must survive a crash whole. Only a line ending in `\n` becomes a record, so a reader racing an appender holds a half-written line until it is finished. A line over `max_line_bytes` (16 MiB, not counting its newline) is read past without being held: `recv` returns it as a dead letter carrying its first `max_line_bytes`, counts it in `transport_message_too_large_total`, and its offset commits with the block.
 
 ```yaml
 transport:
@@ -30,7 +30,7 @@ transport:
       file_mode: "0600"         # files created, before the umask. Unix only
       dir_mode: "0700"          # folders created, before the umask. Unix only
       acknowledgements:         # as a source: absent, the highest offset released is saved
-        enabled: true           # save only past lines delivered, in order, and follow rotation
+        enabled: true           # save only past released lines, in order, and follow rotation
 ```
 
 ---
@@ -59,7 +59,10 @@ Missing folders are created with `dir_mode`, and a new file with `file_mode`, bo
 - Line bytes: passed through as read, so a line need not be UTF-8.
 - `is_healthy()`: `!closed` atomic flag.
 - Delivery guarantee: `Written`, so a factory-built sender needs `delivery: flush` ([custom.md](custom.md#delivery-guarantee)).
-- Acknowledgements: off without a `<key>.file.acknowledgements` section, and the highest offset released is saved. On, the position moves only past lines released delivered, in file order, so an `Errored` block holds it. On Unix the sidecar adds `<dev>:<ino>` and the reader follows a rotation once the renamed file's last line is released. A restart finds a rotated file by inode, or WARNs that its tail is lost.
+- Acknowledgements: off without a `<key>.file.acknowledgements` section, and the highest offset released is saved. On, the position moves past each released line in file order, whatever its status but `Errored`, which holds it. On Unix the sidecar adds `<dev>:<ino>` and the last rotation's time, and the reader follows a rotation once the renamed file's last line is released. It then reads every file rotated since, oldest first, decompressing it if need be, before the one at the path. A restart finds a rotated file by inode or by the time in its name, and by the time where another file has the inode by then. A file compressed before the reader saw it renamed is read again from its start after a restart, unless the file rotated before it is still there. A sidecar an older release wrote has no rotation time and can't find such a file, so the reader goes to the oldest uncompressed one. One with an offset alone opens the live file at that offset.
+- Rotated files that are gone: when `max_files` or `max_age_days` has deleted the file being read, a file after it may be gone too. The reader WARNs, counts it in `file_reader_rotated_missing_total` and goes on with the oldest one left, so keep more files than a slow reader falls behind by.
+- Damaged rotated files: when a compressed one stops decoding, `recv` returns the lines before the fault and then an error each time, until the file is repaired or removed.
+- Rotated files with other names: a file renamed by another tool to `<path>.<anything>` is finished, then the reader goes to the one at the path. `stamped` and `numbered` names from any tool are read in order, but not a compressed `<path>.<n>.gz`. Stamped names are in local time, so in the hour a clock goes back the order can be wrong and the reader can pass a file by.
 
 ---
 

@@ -84,7 +84,10 @@ pub(crate) const TLS_LIST_KEYS: [(&str, ExceptionAxis); 3] = [
 
 /// One Kafka client's three TLS lists: the profile's, then its exception's
 /// additions.
-#[cfg_attr(not(feature = "transport-kafka"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "transport-kafka"),
+    allow(dead_code, reason = "unused in some builds with no Kafka transport")
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct KafkaLists {
     cipher_suites: String,
@@ -171,7 +174,10 @@ impl KafkaLists {
 
     /// Without the `tls` feature no exception resolves.
     #[cfg(not(feature = "tls"))]
-    #[allow(clippy::unused_self)]
+    #[allow(
+        clippy::unused_self,
+        reason = "the same signature as with the `tls` feature on"
+    )]
     fn widen(&mut self, _: CryptoProfile, exception: &TlsException) -> Result<(), String> {
         Err(format!(
             "TLS exception `{}`: a Kafka connection takes an exception only in a build with \

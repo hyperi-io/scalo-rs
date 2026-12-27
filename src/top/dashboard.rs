@@ -20,6 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
+use grippo::strmatch::StrMatcher;
+
 use super::TopError;
 use super::config::TopConfig;
 use super::metrics::{self, MetricSample, MetricType, ScrapeResult};
@@ -29,6 +31,9 @@ const COLUMNS: &[(&str, usize)] = &[("Metric", 0), ("Type", 1), ("Value", 2), ("
 
 /// Dashboard application state.
 pub struct DashboardApp {
+    /// Metrics to show by name, all of them when `None`.
+    filter: Option<StrMatcher>,
+
     /// Current scrape result.
     scrape: ScrapeResult,
 
@@ -75,8 +80,13 @@ struct DisplayRow {
 
 impl DashboardApp {
     /// Create a new dashboard app.
-    pub fn new(config: &TopConfig) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns `TopError::Runtime` if the filter isn't a valid regex.
+    pub fn new(config: &TopConfig) -> Result<Self, TopError> {
+        Ok(Self {
+            filter: config.matcher()?,
             scrape: ScrapeResult::default(),
             rows: Vec::new(),
             table_state: TableState::default(),
@@ -90,7 +100,7 @@ impl DashboardApp {
             last_error: None,
             fetch_count: 0,
             should_quit: false,
-        }
+        })
     }
 
     /// Fetch and update metrics.
@@ -115,6 +125,7 @@ impl DashboardApp {
             .scrape
             .samples
             .iter()
+            .filter(|s| self.filter.as_ref().is_none_or(|f| f.is_match_str(&s.name)))
             .map(|s| DisplayRow {
                 name: s.name.clone(),
                 metric_type: s.metric_type.as_str().to_string(),
@@ -136,10 +147,7 @@ impl DashboardApp {
             let cmp = match col {
                 0 => a.name.cmp(&b.name),
                 1 => a.metric_type.cmp(&b.metric_type),
-                2 => a
-                    .raw_value
-                    .partial_cmp(&b.raw_value)
-                    .unwrap_or(std::cmp::Ordering::Equal),
+                2 => a.raw_value.total_cmp(&b.raw_value),
                 3 => a.labels.cmp(&b.labels),
                 _ => std::cmp::Ordering::Equal,
             };
@@ -189,7 +197,10 @@ fn format_value(sample: &MetricSample) -> String {
     }
     // Large integers: no decimal
     if v.fract() == 0.0 && v.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the value is whole and below 1e15"
+        )]
         return format!("{}", v as i64);
     }
     // Small values: more precision
@@ -223,19 +234,13 @@ fn render(frame: &mut Frame, app: &DashboardApp) {
 
 /// Render the header summary panel.
 fn render_header(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::Rect) {
-    let total = app.scrape.samples.len();
-    let counters = app
-        .scrape
-        .samples
-        .iter()
-        .filter(|s| s.metric_type == MetricType::Counter)
-        .count();
-    let gauges = app
-        .scrape
-        .samples
-        .iter()
-        .filter(|s| s.metric_type == MetricType::Gauge)
-        .count();
+    let total = app.rows.len();
+    let shown = |kind: MetricType| {
+        let rows = app.rows.iter();
+        rows.filter(|r| r.metric_type == kind.as_str()).count()
+    };
+    let counters = shown(MetricType::Counter);
+    let gauges = shown(MetricType::Gauge);
 
     let status = if let Some(ref err) = app.last_error {
         Span::styled(format!(" error: {err}"), Style::default().fg(Color::Red))
@@ -374,18 +379,18 @@ fn render_footer(frame: &mut Frame, app: &DashboardApp, area: ratatui::layout::R
 ///
 /// # Errors
 ///
-/// Returns `TopError` on terminal or fetch failures.
+/// Returns `TopError` on terminal or fetch failures, or if the filter isn't a
+/// valid regex.
 pub fn run_dashboard(config: &TopConfig) -> Result<(), TopError> {
+    let mut app = DashboardApp::new(config)?;
     let mut terminal = ratatui::init();
-    let result = run_loop(&mut terminal, config);
+    let result = run_loop(&mut terminal, &mut app);
     ratatui::restore();
     result
 }
 
 /// Inner event loop.
-fn run_loop(terminal: &mut DefaultTerminal, config: &TopConfig) -> Result<(), TopError> {
-    let mut app = DashboardApp::new(config);
-
+fn run_loop(terminal: &mut DefaultTerminal, app: &mut DashboardApp) -> Result<(), TopError> {
     // Initial fetch
     app.refresh();
 
@@ -402,7 +407,7 @@ fn run_loop(terminal: &mut DefaultTerminal, config: &TopConfig) -> Result<(), To
 
         // Render
         terminal
-            .draw(|frame| render(frame, &app))
+            .draw(|frame| render(frame, app))
             .map_err(|e| TopError::Terminal(e.to_string()))?;
 
         // Handle events (100ms poll timeout for responsive input + timer checks)
@@ -424,7 +429,40 @@ fn run_loop(terminal: &mut DefaultTerminal, config: &TopConfig) -> Result<(), To
 mod tests {
     use std::collections::HashMap;
 
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
     use super::*;
+
+    #[test]
+    fn the_dashboard_shows_what_the_filter_matches() {
+        let config = TopConfig {
+            filter: Some("lag$".to_owned()),
+            ..TopConfig::default()
+        };
+        let mut app = DashboardApp::new(&config).expect("valid filter");
+        app.scrape.samples = ["loader_kafka_lag", "loader_buffer_rows"]
+            .map(|name| MetricSample {
+                name: name.into(),
+                labels: HashMap::default(),
+                value: 1.0,
+                metric_type: MetricType::Gauge,
+            })
+            .into();
+        app.rebuild_rows();
+        let names: Vec<&str> = app.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["loader_kafka_lag"]);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).expect("terminal");
+        terminal
+            .draw(|frame| render_header(frame, &app, frame.area()))
+            .expect("draw");
+        let header = terminal.backend().to_string();
+        assert!(
+            header.contains("1 metrics (0 counters, 1 gauges)"),
+            "{header}"
+        );
+    }
 
     #[test]
     fn test_format_value_integer() {
@@ -438,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::approx_constant)]
+    #[expect(clippy::approx_constant, reason = "a sample value, not pi")]
     fn test_format_value_float() {
         let sample = MetricSample {
             name: "test".into(),
@@ -474,7 +512,7 @@ mod tests {
     #[test]
     fn test_dashboard_app_cycle_sort() {
         let config = TopConfig::default();
-        let mut app = DashboardApp::new(&config);
+        let mut app = DashboardApp::new(&config).expect("no filter");
         assert_eq!(app.sort_column, 0);
         app.cycle_sort();
         assert_eq!(app.sort_column, 1);
@@ -489,7 +527,7 @@ mod tests {
     #[test]
     fn test_dashboard_app_toggle_sort() {
         let config = TopConfig::default();
-        let mut app = DashboardApp::new(&config);
+        let mut app = DashboardApp::new(&config).expect("no filter");
         assert!(app.sort_ascending);
         app.toggle_sort_direction();
         assert!(!app.sort_ascending);
@@ -500,7 +538,7 @@ mod tests {
     #[test]
     fn test_handle_key_quit() {
         let config = TopConfig::default();
-        let mut app = DashboardApp::new(&config);
+        let mut app = DashboardApp::new(&config).expect("no filter");
         app.handle_key(KeyCode::Char('q'));
         assert!(app.should_quit);
     }
@@ -508,7 +546,7 @@ mod tests {
     #[test]
     fn test_handle_key_esc() {
         let config = TopConfig::default();
-        let mut app = DashboardApp::new(&config);
+        let mut app = DashboardApp::new(&config).expect("no filter");
         app.handle_key(KeyCode::Esc);
         assert!(app.should_quit);
     }

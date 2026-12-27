@@ -26,17 +26,27 @@ Armed, a `PushEvents` is held like a native push, over the same registry, ceilin
 
 `VectorCompatClient` (the sending side) connects in plaintext through `connect_lazy` and `connect_lazy_within`, which refuse an `https` endpoint when built. `connect_lazy_tls(endpoint, send_timeout_ms, &ClientTlsConfig)` connects over TLS instead, with the `tls` section every transport reads ([../api/tls.md](../api/tls.md#client-trust)): profile, trust, CA files, `server_name`, client certificate and pins. The endpoint must be `https://`, and each file is read when the client is built, so a missing file, a file that is not PEM, no trusted root or a certificate without its key fails the call and not the first RPC. The channel runs scalo's rustls client over each stream, as `GrpcTransport` does.
 
+`with_resolver(Arc::new(routes))` dials the endpoint where a `ConnectResolver` says, under the port rule in [http.md](http.md#connect-resolver). TLS and `:authority` keep the endpoint's host. Each send then goes out on a connection of its own, so a changed answer takes the next send.
+
 A dial whose DNS lookup or TCP connect is unfinished at nine tenths of the gRPC transport's default `send_timeout_ms` (30 s) is abandoned, so the call that started it returns an error and the next call dials afresh. `health_check`, a short probe, gives up at the full 30 s. `send_events` has no limit once connected: a Vector source with acknowledgements on holds `PushEvents` open until its own sink has delivered, and cutting that off to retry would push the same events twice.
 
-The client sends an HTTP/2 PING once a connection has read nothing for 30 s and closes the connection when the PING goes unanswered for 30 s more, so a send to a peer that stays connected but stops answering returns an error, and the next call dials afresh. A peer that holds the RPC and still answers the PING is waited on. `VectorCompatClient::connect_lazy_within(endpoint, send_timeout_ms)` sets that limit instead of 30 s, for the dial, the health check and the PING alike (0 = none, with the PING at 30 s).
+The client sends an HTTP/2 PING once a connection has read nothing for 30 s and closes the connection when the PING goes unanswered for 30 s more, so a send to a peer that stays connected but stops answering returns an error, and the next call dials afresh. A peer that holds the RPC and still answers the PING is waited on. `VectorCompatClient::connect_lazy_within(endpoint, send_timeout_ms)` sets that limit instead of 30 s, for the dial, the health check and the PING alike (0 = none, with the PING, and a resolver's dial, at 30 s).
 
-`send_records(&[Record])` sends records as events: a JSON object as it is, any other payload as `{"message": <the payload as text>}`. A payload nested past `MAX_PARSE_DEPTH` is not parsed or sent, and comes back in the returned vector.
+`send_records(&[Record])` sends records as events: a JSON object as it is, any other payload as `{"message": <the payload as text>}`. A payload nested past `MAX_PARSE_DEPTH`, or too deeply for a source to decode as an event, isn't sent and comes back in the returned vector, with any record the source refuses for good. A protobuf decoder follows 100 levels, which is 32 nested objects or 48 nested arrays, fewer of each where they mix.
+
+A block goes in requests of at most 4 MB of encoded events, in order, and `with_max_request_bytes(bytes)` changes that. Keep it 1% under the source's message limit, because gzip can add a little. An event over it goes alone. A failure that can clear stops the requests after it, and the source holds the events of those before it, so a resend of the block can duplicate them. Before it fails, a source that took the start of a block and then answers `Unavailable` or `ResourceExhausted` is tried again for up to 2 s.
+
+A permanent refusal of one request is returned once the rest were sent.
+
+A request the source finds too large goes again in halves until it fits, gzipped or not. An event too large by itself is a permanent refusal.
 
 A transform that holds its own source's answer sets it below that hold, so a stalled dial fails while the source can still answer its sender.
 
 ---
 
 ## Permanent refusals
+
+`send_events_rejected` returns the places in the block each rejected request held, with its status, so a caller dead-letters those events and no others. A request rejected for anything but its size can hold events the source would take. It fails with the gRPC status of a failure that can clear.
 
 `send_events` fails with `TransportError::Send`, which does not say whether a resend can succeed. `send_events_status` fails with the gRPC status instead, and `VectorCompatClient::is_permanent_rejection(&status)` names the refusals no resend clears:
 
@@ -45,7 +55,8 @@ A transform that holds its own source's answer sets it below that hold, so a sta
 | `DataLoss` | yes | Vector's `vector` source answers it when a sink it feeds rejected the events |
 | `InvalidArgument` | yes | the source cannot use the request |
 | `OutOfRange` | yes | the request is over the source's message-size limit |
-| `Unavailable`, `ResourceExhausted` | no | the source is down, busy or shutting down |
+| `ResourceExhausted` for size | yes | the event is over the source's limit once decompressed, or holds too many entries. `is_permanent_rejection` reads the message, because the code is shared |
+| `Unavailable`, any other `ResourceExhausted` | no | the source is down, busy or shutting down |
 | `DeadlineExceeded`, `Cancelled` | no | the send ran out of time, and the source may still take it |
 | any other, `Unimplemented`, `PermissionDenied`, `Unauthenticated` included | no | a configuration fault, not these events: dropping them would lose them |
 

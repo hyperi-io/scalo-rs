@@ -16,7 +16,7 @@ The background drain (`drainer::drain_loop`) pulls from the spool and re-tries t
 
 `Adaptive` accelerates based on its success rate and caps at `max_rate` (10 000 msg/s). `Greedy` risks overwhelming a recovering sink.
 
-A pass that takes records starts the next after the strategy's pause for that many records, so the strategy sets the rate. `drain_interval_ms` (100 ms) is added after a pass that found the spool empty or the sink down. Shutdown cuts either wait short.
+A pass that takes records starts the next after the strategy's pause for that many records, so the strategy sets the rate. `drain_interval_ms` (100 ms) is added after a pass that found the spool empty or the sink down. A sink that answers `RetryAfter(wait)`, to the drain or to a direct send, is sent nothing from the spool for `wait`, up to 30 s. A direct send it answers `Ok`, `Reject` or `FilteredDlq` ends that wait. Shutdown cuts either wait short.
 
 The drain task is spawned at construction. It and the disk poller both stop when the sink's shutdown `CancellationToken` is cancelled, by `shutdown()` or by drop. With the `shutdown` feature the drain task stops on the global token.
 
@@ -42,7 +42,7 @@ A refused reservation ends the pass's read early, after its first entry and neve
 
 The drain has no caller to hand a record back to. A spooled record the sender names, answers `FilteredDlq` for, or refuses with `Fatal` or `Reject` when sent on its own goes to the DLQ set with `TieredSink::with_dlq(Arc<Dlq>)`, with the cause as its reason, and its spool entry is committed only once the DLQ confirms it. A DLQ that does not confirm within `send_timeout_ms` leaves the batch spooled for the next pass.
 
-A dead letter a Kafka-only DLQ's broker refuses for its size (`DlqError::Refused`) is dropped and counted as `dropped`, and the rest of the batch is committed, while `when_full: dlq` blocks on such a record instead. With no DLQ such a record is dropped, logged at ERROR and counted in `tiered_sink_dead_letters_total{outcome="dropped"}`.
+A dead letter the only DLQ backend, Kafka or HTTP, refuses for its size (`DlqError::Refused`) is dropped and counted as `dropped`, and the rest of the batch is committed, while `when_full: dlq` blocks on such a record instead. With no DLQ such a record is dropped, logged at ERROR and counted in `tiered_sink_dead_letters_total{outcome="dropped"}`.
 
 A `Fatal` of `TransportError::Config` or `Closed` describes the sink and not the record (a Kafka sink whose credentials are refused, say), so the record stays spooled and the circuit counts a failure until the sink is fixed.
 

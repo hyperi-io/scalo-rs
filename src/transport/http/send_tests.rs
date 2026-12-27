@@ -737,26 +737,30 @@ async fn failover_tries_each_endpoint_in_order() {
 }
 
 /// A redirect is held, never followed, unless `follow_redirects` is set, and
-/// then only within the endpoint's origin.
+/// then only within the endpoint's origin and with the body sent again.
 #[tokio::test]
 async fn redirects_are_refused_unless_followed_within_the_origin() {
     let elsewhere = Server::status(200).await;
     let away = format!("{}/moved", elsewhere.url());
-    // (follow, Location is on the same server, wanted)
+    // (follow, Location is on the same server, status, wanted)
     let rows = [
-        (false, true, Got::Hold),
-        (true, true, Got::Ok),
-        (true, false, Got::Hold),
+        (false, true, 307, Got::Hold),
+        (true, true, 307, Got::Ok),
+        (true, true, 308, Got::Ok),
+        (true, true, 301, Got::Hold),
+        (true, true, 302, Got::Hold),
+        (true, true, 303, Got::Hold),
+        (true, false, 307, Got::Hold),
     ];
-    for (follow, same_origin, want) in rows {
+    for (follow, same_origin, status, want) in rows {
         let away = away.clone();
         let server = Server::start(move |seen| {
             if seen.path() == "/moved" {
                 reply(200, &[])
             } else if same_origin {
-                reply(307, &[("location", "/moved")])
+                reply(status, &[("location", "/moved")])
             } else {
-                reply(307, &[("location", &away)])
+                reply(status, &[("location", &away)])
             }
         })
         .await;
@@ -768,13 +772,13 @@ async fn redirects_are_refused_unless_followed_within_the_origin() {
             ..HttpTransportConfig::sender(&server.url())
         };
         let result = sender(&config).await.send("ingest", "{}".into()).await;
-        let name = format!("follow={follow} same_origin={same_origin}");
+        let name = format!("follow={follow} same_origin={same_origin} {status}");
         assert_eq!(got(&result), want, "{name}: {result:?}");
         let seen = server.seen();
         if want == Got::Ok {
             assert_eq!(seen.len(), 2, "{name}");
             assert_eq!(seen[1].path(), "/moved", "{name}");
-            assert_eq!(seen[1].body, b"{}", "{name}: a 307 keeps the body");
+            assert_eq!(seen[1].body, b"{}", "{name}: the body is sent again");
         } else {
             assert_eq!(seen.len(), 1, "{name}");
         }
@@ -1118,6 +1122,56 @@ async fn secrets_never_reach_debug_errors_or_logs() {
     for (i, leaked) in secrets.iter().enumerate() {
         assert!(!error.contains(leaked), "the error leaked secret {i}");
         assert!(!logged.contains(leaked), "the logs leaked secret {i}");
+    }
+}
+
+/// A caller dead-letters a lone `Fatal` record, so a host with no memory to
+/// compress it answers with a retry.
+#[test]
+fn a_body_with_no_memory_to_compress_is_sent_again() {
+    use std::io::ErrorKind;
+    for (kind, retried) in [(ErrorKind::OutOfMemory, true), (ErrorKind::Other, false)] {
+        let answer = super::send::uncompressed(&kind.into(), "no body".into());
+        assert_eq!(answer.is_backpressured(), retried, "{kind:?}: {answer:?}");
+        assert_eq!(answer.is_fatal(), !retried, "{kind:?}: {answer:?}");
+    }
+}
+
+/// A key goes below the endpoint's path whatever is in it, and the endpoint's
+/// query stays where it was.
+#[test]
+fn a_key_cannot_leave_the_endpoints_path() {
+    let cases = [
+        ("http://h/in", "", "http://h/in"),
+        ("http://h/in/", "", "http://h/in/"),
+        ("http://h", "events", "http://h/events"),
+        ("http://h/in/", "/events", "http://h/in/events"),
+        ("http://h/in//", "events", "http://h/in/events"),
+        ("http://h/a%2Fb/", "events", "http://h/a%2Fb/events"),
+        ("http://h/in", "eu/west", "http://h/in/eu/west"),
+        ("http://h/in?t=1", "events", "http://h/in/events?t=1"),
+        (
+            "http://h/in",
+            "../admin?a=1#b",
+            "http://h/in/admin%3Fa=1%23b",
+        ),
+        ("http://h/in", "a/../../b/.", "http://h/in/a/b"),
+        (
+            "http://h/in",
+            "%2e%2e/admin",
+            "http://h/in/%252e%252e/admin",
+        ),
+        ("http://h/in", ".\t./admin", "http://h/in/admin"),
+        ("http://h/in", "..\\admin", "http://h/in/..%5Cadmin"),
+        ("http://h/in", "//other/x", "http://h/in/other/x"),
+    ];
+    for (endpoint, key, want) in cases {
+        let endpoint = reqwest::Url::parse(endpoint).unwrap();
+        assert_eq!(
+            super::send::join(&endpoint, key).as_str(),
+            want,
+            "{endpoint} {key:?}"
+        );
     }
 }
 

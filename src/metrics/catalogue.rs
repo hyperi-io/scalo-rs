@@ -358,6 +358,11 @@ fn file_writer(registry: &MetricRegistry) {
                 "File rotations, by writer and the trigger that fired",
             )
             .labels(&["writer", "trigger"]),
+            #[cfg(feature = "transport-file")]
+            Series::counter(
+                "file_reader_rotated_missing_total",
+                "Times a file source's rotated file was gone, so files after it may be too",
+            ),
         ],
     );
 }
@@ -695,6 +700,7 @@ fn wasm(registry: &MetricRegistry) {
     feature = "service-metrics",
     feature = "worker",
     feature = "transport",
+    feature = "transport-file",
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-proxy",
@@ -702,6 +708,7 @@ fn wasm(registry: &MetricRegistry) {
     feature = "dlq-http",
     feature = "io",
     feature = "http",
+    feature = "http-server",
     feature = "governor",
     feature = "memory",
     feature = "secrets",

@@ -63,7 +63,7 @@ struct Tracking;
 
 // SAFETY: every call forwards its own layout and pointer to the system
 // allocator, and the counters never allocate, so they can't re-enter.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "an allocator is an unsafe trait")]
 unsafe impl GlobalAlloc for Tracking {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if armed() {

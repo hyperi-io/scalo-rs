@@ -6,7 +6,10 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-#![allow(clippy::format_push_string)]
+#![expect(
+    clippy::format_push_string,
+    reason = "a manifest is written once, so the extra allocations don't matter"
+)]
 
 use crate::deployment::DeploymentError;
 use crate::deployment::contract::DeploymentContract;

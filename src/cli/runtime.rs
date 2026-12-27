@@ -103,8 +103,9 @@ pub struct ServiceRuntime {
     scaling_feed: bool,
 
     /// Self-regulation governor (`governor` feature). Default-ON, opt-out via
-    /// `self_regulation.enabled = false`. `None` when disabled -- nothing is
-    /// constructed and the data path is byte-identical to pre-governor.
+    /// `self_regulation.enabled = false`. `None` when disabled, and then
+    /// nothing is constructed and a receive is capped by `max_chunk_size` and
+    /// the transport's own limits alone.
     ///
     /// Thread [`pressure`](crate::SelfRegulationGovernor::pressure) into your
     /// receive transports' inbound gate / `with_pressure` hooks. The
@@ -173,8 +174,7 @@ impl ServiceRuntime {
         // transports the app builds in run_service() -- so the shared pressure
         // and byte budget can be threaded into all of them. When
         // `self_regulation.enabled = false`, `build` returns None and nothing
-        // is constructed: every downstream Option stays None and the data path
-        // is byte-identical to pre-governor behaviour.
+        // is constructed and every downstream Option stays None.
         #[cfg(feature = "governor")]
         let governor =
             crate::SelfRegulationConfig::from_cascade()?.build(Arc::clone(&memory_guard));
@@ -240,6 +240,10 @@ impl ServiceRuntime {
                 #[cfg(feature = "governor")]
                 if let Some(ref gov) = governor {
                     engine.set_byte_budget(gov.budget());
+                }
+                #[cfg(feature = "scaling")]
+                if let (true, Some(pressure)) = (scaling_feed, &scaling) {
+                    engine.set_scaling_pressure(Arc::clone(pressure));
                 }
                 Some(Arc::new(engine))
             } else {
@@ -432,8 +436,7 @@ impl ServiceRuntime {
     ///
     /// When the governor is disabled (`self_regulation.enabled = false`,
     /// [`governor`](Self::governor) is `None`) this falls back to the plain
-    /// [`AnyReceiver::from_config`](crate::transport::factory::AnyReceiver::from_config)
-    /// -- data path stays byte-identical to pre-governor.
+    /// [`AnyReceiver::from_config`](crate::transport::factory::AnyReceiver::from_config).
     ///
     /// # Errors
     ///
@@ -536,11 +539,18 @@ impl crate::concurrency::PeriodicTask for ScalingPressureGauge {
 /// runtime set whether or not the app describes anything of its own. The
 /// process, container, HTTP client and memory guard gauges are served but not
 /// described here, so they are not in the manifest (scalo-rs#137).
+#[cfg_attr(
+    not(feature = "service-metrics"),
+    allow(
+        unused_variables,
+        reason = "`version` and `commit` are read only with the `service-metrics` feature"
+    )
+)]
 #[must_use]
 pub(crate) fn register_runtime_metrics(
     manager: &MetricsManager,
-    #[cfg_attr(not(feature = "service-metrics"), allow(unused_variables))] version: &str,
-    #[cfg_attr(not(feature = "service-metrics"), allow(unused_variables))] commit: &str,
+    version: &str,
+    commit: &str,
 ) -> crate::metrics::ServiceMetrics {
     let service = crate::metrics::ServiceMetrics::register(manager);
 
@@ -1035,6 +1045,8 @@ mod tests {
         let runtime = probe_runtime_at("feed-on-probe", &addr).await;
 
         assert_eq!(served_pressure(&addr, "100.00").await, "100.00");
+        #[cfg(feature = "worker-batch")]
+        assert!(format!("{:?}", runtime.batch_engine).contains("scaling: true"));
         #[cfg(feature = "service-metrics")]
         {
             let gauge = runtime.metrics.render().lines().find_map(|line| {
@@ -1057,6 +1069,8 @@ mod tests {
         let runtime = probe_runtime_at("feed-off-probe", &addr).await;
 
         assert!(!runtime.feed_component("probe", || Some(90.0)));
+        #[cfg(feature = "worker-batch")]
+        assert!(format!("{:?}", runtime.batch_engine).contains("scaling: false"));
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
         let (_, body) = get(&addr, "/scaling/pressure").await;
         assert_eq!(body, "0.00");

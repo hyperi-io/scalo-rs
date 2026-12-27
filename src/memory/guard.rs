@@ -189,7 +189,11 @@ fn sane_fraction(v: f64, default: f64, name: &str) -> f64 {
 /// the `memory.max` OOM-kill), so admitting past it courts a latency cliff.
 /// Pure, so the cap logic is unit-testable without touching the real cgroup
 /// files.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a byte count times a fraction from 0 to 1"
+)]
 fn effective_auto_limit(detected: u64, headroom: f64, high: Option<u64>) -> u64 {
     let headroom_limit = (detected as f64 * headroom) as u64;
     match high {
@@ -385,7 +389,6 @@ impl MemoryGuard {
 
     /// Create a memory guard around a usage reader already built, so a test
     /// can choose how long the reader reuses each reading.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn with_usage_reader(config: MemoryGuardConfig, usage: UsageReader) -> Self {
         // Defensive: a non-finite / out-of-range threshold or headroom would
         // produce a zero/NaN limit and a divide-by-zero pressure ratio. Clamp

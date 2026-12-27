@@ -53,7 +53,7 @@ struct Counting;
 // pointer it was given, so the contract is the system allocator's own. The
 // counter is an atomic and a const-initialised thread-local, and neither
 // allocates, so it cannot re-enter.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "an allocator is an unsafe trait")]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if armed() {

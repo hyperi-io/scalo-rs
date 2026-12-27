@@ -15,7 +15,10 @@ use crate::tls_config::Removed;
 
 /// HTTP server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate setting"
+)]
 pub struct HttpServerConfig {
     /// Address to bind to (e.g., "0.0.0.0:8080").
     pub bind_address: String,
@@ -43,8 +46,9 @@ pub struct HttpServerConfig {
     pub max_open_connections: usize,
 
     /// How long a client has to send a request's headers, in ms, the next
-    /// request's on a kept-alive connection included. Default 30 s. Past it
-    /// the connection closes. Applies to HTTP/1. `0` sets none.
+    /// request's on a kept-alive connection included, and how long an HTTP/2
+    /// connection may have no request open. Default 30 s. Past it the
+    /// connection closes. `0` sets none.
     #[serde(default = "default_header_read_timeout_ms")]
     pub header_read_timeout_ms: u64,
 
@@ -130,7 +134,7 @@ fn default_true() -> bool {
     true
 }
 
-#[allow(deprecated)]
+#[allow(deprecated, reason = "a deprecated name is still accepted")]
 impl Default for HttpServerConfig {
     fn default() -> Self {
         Self {
@@ -171,7 +175,6 @@ impl HttpServerConfig {
 
     /// Get keep-alive timeout as Duration.
     #[deprecated(note = "has no effect; removed at GA")]
-    #[allow(deprecated)]
     #[must_use]
     pub fn keep_alive_timeout(&self) -> Duration {
         Duration::from_millis(self.keep_alive_timeout_ms)
@@ -218,7 +221,7 @@ impl HttpServerConfig {
 mod tests {
     use super::*;
 
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     #[test]
     fn test_default_config() {
         let config = HttpServerConfig::default();
@@ -315,7 +318,7 @@ mod tests {
         );
     }
 
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     #[test]
     fn test_duration_conversions() {
         let config = HttpServerConfig::default();
@@ -325,7 +328,7 @@ mod tests {
     }
 
     /// The two deprecated keys still parse from YAML, so existing files keep loading.
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     #[cfg(feature = "yaml")]
     #[test]
     fn the_deprecated_keys_still_parse() {

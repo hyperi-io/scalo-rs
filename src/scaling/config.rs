@@ -39,11 +39,13 @@ pub struct ScalingPressureConfig {
     /// Let `ServiceRuntime` feed the pressure from the process: the memory
     /// guard's reading into the memory gate and the `scaling_memory_pressure`
     /// gauge once a second, and whatever the app hands to
-    /// `feed_component`, `feed_kafka_lag` and `feed_sink_circuit`.
+    /// `feed_component`, `feed_kafka_lag` and `feed_sink_circuit`. The batch
+    /// engine also reports a sink that has failed for 10 s.
     ///
     /// Off by default, because it changes what KEDA scales on. With it on,
     /// memory at `memory_gate_threshold` of the limit serves 100.0, and an open
-    /// sink circuit serves 0.0, which a service that never fed either did not.
+    /// sink circuit or a failing sink serves 0.0, which a service that fed
+    /// neither did not.
     pub runtime_feed: bool,
 }
 

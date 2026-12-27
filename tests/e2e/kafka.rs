@@ -229,7 +229,7 @@ fn test_kafka_config_with_client_cert() {
 }
 
 #[test]
-#[allow(deprecated)]
+#[expect(deprecated, reason = "`with_producer_defaults` is under test")]
 fn test_kafka_config_with_producer_defaults() {
     let config = KafkaConfig::default().with_producer_defaults();
     let built = config.build_librdkafka_config();
@@ -291,7 +291,7 @@ fn test_kafka_devtest_profile_settings() {
 }
 
 #[test]
-#[allow(deprecated)]
+#[expect(deprecated, reason = "`with_low_latency` is under test")]
 fn test_kafka_config_with_low_latency() {
     let config = KafkaConfig::default().with_low_latency();
     let built = config.build_librdkafka_config();

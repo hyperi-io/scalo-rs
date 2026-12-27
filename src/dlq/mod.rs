@@ -60,6 +60,7 @@ mod entry;
 mod error;
 mod file;
 mod orchestrator;
+mod room;
 
 #[cfg(feature = "dlq-kafka")]
 mod kafka;
@@ -69,7 +70,10 @@ mod http;
 
 // Core types (always available with `dlq` feature)
 pub use backend::DlqBackend;
-pub use config::{DEFAULT_MAX_PAYLOAD_BYTES, DlqConfig, DlqMode, FileDlqConfig, RotationPeriod};
+pub use config::{
+    DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_QUEUED_BYTES, DlqConfig, DlqMode, FileDlqConfig,
+    RotationPeriod,
+};
 pub use entry::{DlqEntry, DlqSource};
 pub use error::{DlqError, RefusedEntries};
 pub use orchestrator::Dlq;

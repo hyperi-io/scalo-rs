@@ -115,7 +115,7 @@ Delivery stays at-least-once:
 
 - A caller is answered when the call carrying its records returns.
 - A call that fails transiently fails every caller in it, and each caller sends its records again. Copies, never loss.
-- A call of several blocks that's refused for good, or answered `ResourceExhausted`, sends each block again alone, and each caller gets its block's answer.
+- A call of several blocks that's rejected for good, or answered `ResourceExhausted`, `Internal` or `Unknown`, sends each block again alone, and each caller gets its block's answer.
 - Queued payload is capped at 4 x `max_batch_bytes` per destination, and a caller waits for room. A block still untaken at `send_timeout_ms` is withdrawn and answered `Backpressured`. A `send_timeout_ms` of 0 turns that deadline off.
 - Dead letters come out of each block before it joins, so `FilteredDlq` only goes to a caller whose block had a dead letter or a record too large to send.
 

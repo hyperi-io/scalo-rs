@@ -194,7 +194,7 @@ impl<A: RequestSigner, B: RequestSigner, C: RequestSigner, D: RequestSigner> Req
         feature = "geoip-download",
         feature = "transport-http"
     )),
-    allow(dead_code)
+    allow(dead_code, reason = "no feature that sends basic auth is on")
 )]
 pub(crate) fn basic_auth_value(
     username: &str,

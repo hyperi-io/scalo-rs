@@ -6261,6 +6261,7 @@ dependencies = [
  "snap",
  "socket2",
  "sonic-rs",
+ "strsim",
  "sysinfo",
  "system-configuration",
  "tar",
