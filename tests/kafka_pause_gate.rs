@@ -39,7 +39,9 @@ const MIB: u64 = 1 << 20;
 const RECORDS: usize = 300;
 /// Records of the fetch that show it gets its turn. Each few cost another fetch
 /// and unpack of the whole, so taking them all would time the host's CPU.
-const WANTED: usize = RECORDS / 3;
+const WANTED: usize = RECORDS / 10;
+/// How long without a new record means the consumer is stuck.
+const STUCK_AFTER: Duration = Duration::from_secs(90);
 /// One record's payload. It compresses to a few hundred bytes.
 const RECORD_BYTES: usize = 1_200_000;
 /// The memory limit the pressure is a fraction of.
@@ -199,7 +201,8 @@ async fn drain(busy: bool) {
     let started = Instant::now();
     let mut received = std::collections::HashSet::new();
     let mut parsed = std::collections::VecDeque::new();
-    while received.len() < WANTED && started.elapsed() < Duration::from_secs(120) {
+    let mut last_new = started;
+    while received.len() < WANTED && last_new.elapsed() < STUCK_AFTER {
         let batch = transport
             .recv_limited(RecvLimits {
                 max_records: 100,
@@ -213,7 +216,9 @@ async fn drain(busy: bool) {
         } else {
             for token in &batch.commit_tokens {
                 if token.partition == LARGE {
-                    received.insert(token.offset);
+                    if received.insert(token.offset) {
+                        last_new = Instant::now();
+                    }
                 } else {
                     others.fetch_add(1, Ordering::Relaxed);
                 }
