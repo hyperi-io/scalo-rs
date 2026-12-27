@@ -939,26 +939,35 @@ mod git_tests {
     }
 
     /// Edits made at once each get a commit that holds that edit and no other.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_sets_each_commit_their_own_edit() {
-        const EDITS: usize = 24;
+    #[test]
+    fn concurrent_sets_each_commit_their_own_edit() {
+        const THREADS: usize = 4;
+        const EDITS: usize = 200;
+        // One runtime a thread, so an edit that waits wakes on its own thread.
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
         let tmp = tempfile::tempdir().unwrap();
         let repo = init_git_repo(tmp.path());
-        let store = DirectoryConfigStore::new(git_config(tmp.path()))
-            .await
+        let store = runtime()
+            .block_on(DirectoryConfigStore::new(git_config(tmp.path())))
             .unwrap();
-        let store = std::sync::Arc::new(store);
-        let mut sets = tokio::task::JoinSet::new();
-        for n in 0..EDITS {
-            let store = std::sync::Arc::clone(&store);
-            sets.spawn(async move {
-                let (table, key) = (format!("t{}", n % 2), format!("k{n}"));
-                store.set(&table, &key, n.into(), Some(&key)).await
-            });
-        }
-        while let Some(set) = sets.join_next().await {
-            set.unwrap().unwrap();
-        }
+        std::thread::scope(|threads| {
+            for first in 0..THREADS {
+                let store = &store;
+                threads.spawn(move || {
+                    runtime().block_on(async {
+                        for n in (first..EDITS).step_by(THREADS) {
+                            let (table, key) = (format!("t{}", first % 2), format!("k{n}"));
+                            store.set(&table, &key, n.into(), Some(&key)).await.unwrap();
+                        }
+                    });
+                });
+            }
+        });
 
         let mut commit = repo.head().unwrap().peel_to_commit().unwrap();
         for _ in 0..EDITS {

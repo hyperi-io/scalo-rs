@@ -225,7 +225,10 @@ fn shown(lines: &[&str], index: usize, is_pasted: bool) -> String {
     let Some((key, value)) = plain_key(&line[lead.len()..]).filter(|_| !is_loose) else {
         return format!("{lead}{MASK}");
     };
-    let is_unclear = value.contains(['{', '[', '#']) || has_key(value);
+    let quoted = value.trim_start_matches(BLANK);
+    let is_unclear = value.contains(['{', '[', '#'])
+        || has_key(value)
+        || (quoted.starts_with(['"', '\'']) && !past_quoted(quoted).is_some_and(ends));
     if is_pasted || is_unclear || crate::sensitive::is_sensitive_name(key) {
         return format!("{} {MASK}", &line[..line.len() - value.len()]);
     }

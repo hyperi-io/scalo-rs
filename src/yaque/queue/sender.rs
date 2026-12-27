@@ -220,6 +220,8 @@ impl Sender {
     /// queue's own: an unmounted volume leaves its mount point there, and a
     /// segment written into that is hidden once the volume is back.
     pub(crate) fn roll(&mut self) -> io::Result<()> {
+        // First, so the marker can't go over another owner's entry.
+        self.check_home()?;
         if self.torn {
             self.cut_back()?;
         }
@@ -230,7 +232,6 @@ impl Sender {
             self.shared.add_disk(4);
             self.shared.publish(self.state.segment, self.state.position);
         }
-        self.check_home()?;
         let next = self.state.next_segment();
         let file = Arc::new(open_segment(&self.base, next.segment)?);
         // The volume can go between the check and the open.

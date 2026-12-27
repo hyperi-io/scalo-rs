@@ -41,8 +41,8 @@ pub struct DirectoryConfigStore {
     /// Held from a read of the files to the cache's update, by an edit and by a
     /// refresh, so neither puts an older table over the other's.
     edits: Arc<tokio::sync::Mutex<()>>,
-    /// Held through an edit and its commit, so each commit holds its own edit and
-    /// a slow push delays no refresh.
+    /// Held through an edit and its commit, so this store's edits are committed
+    /// one at a time and in order.
     commits: tokio::sync::Mutex<()>,
 }
 

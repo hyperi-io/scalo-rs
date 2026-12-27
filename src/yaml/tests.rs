@@ -346,6 +346,7 @@ fn render_snippet_masks_a_value_with_a_colon_of_its_own() {
         "db:\n  \"pass\\u0077ord\": s3cr3t\n",
         "db:\n  db:password: s3cr3t\n",
         "db: password: s3cr3t\n",
+        "db: \"password\":s3cr3t\n",
         "db: url: password:\ts3cr3t\n",
         "port: 1\ndb: {url: h:\"x, password: \"abc}\n  s3cr3t: 1\", port: notanumber}\n",
         "args: [a:\"b, \"]\n  user: s3cr3t\" x]\n",

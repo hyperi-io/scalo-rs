@@ -940,6 +940,7 @@ mod tests {
     }
 
     /// A cleanup job that takes the lock file stops no writes.
+    #[cfg(unix)]
     #[test]
     fn a_roll_goes_on_without_the_lock_file() {
         let (_dir, path) = test_queue_dir();
@@ -949,8 +950,9 @@ mod tests {
         assert!(path.join("1.q").exists());
     }
 
-    /// With both lock files deleted a second open takes the queue, and the first
-    /// must not write the same segments.
+    /// With both lock files deleted a second open takes the queue, and a roll of
+    /// the first writes nothing over its entries.
+    #[cfg(unix)]
     #[test]
     fn a_roll_stops_once_another_open_has_the_queue() {
         let (_dir, path) = test_queue_dir();
@@ -958,13 +960,15 @@ mod tests {
         for name in ["send.lock", "recv.lock"] {
             std::fs::remove_file(path.join(name)).unwrap();
         }
-        let (mut second, _reads) = channel(&path, options(16)).unwrap();
+        let (mut second, mut reads) = channel(&path, options(64)).unwrap();
+        send(&mut second, b"entry");
         let refused = first.roll().unwrap_err();
         assert!(refused.to_string().contains("another open"), "{refused}");
-        second.roll().unwrap();
+        assert_eq!(take(&mut reads, 7).len(), 1);
     }
 
     /// A volume mounted once the queue is locked isn't the queue's directory.
+    #[cfg(unix)]
     #[test]
     fn a_directory_swapped_in_during_the_open_is_not_the_queues() {
         let (_dir, path) = test_queue_dir();
