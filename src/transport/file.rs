@@ -72,6 +72,7 @@ use crate::io::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -221,11 +222,14 @@ impl FileTransportConfig {
     }
 }
 
-/// The device and inode of a file, which a rename keeps.
+/// The device, inode and creation time of a file, which a rename keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileId {
     dev: u64,
     ino: u64,
+    /// Nanoseconds since the Unix epoch, `None` where the filesystem keeps no
+    /// creation time.
+    born: Option<u64>,
 }
 
 impl FileId {
@@ -238,6 +242,11 @@ impl FileId {
             Some(Self {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                born: meta
+                    .created()
+                    .ok()
+                    .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .and_then(|since| u64::try_from(since.as_nanos()).ok()),
             })
         }
         #[cfg(not(unix))]
@@ -254,6 +263,15 @@ impl FileId {
             dev: u64::MAX,
             ..self
         }
+    }
+
+    /// Whether a saved id is this file's. An inode is used again once its file
+    /// is deleted, and the creation time tells the two apart where both have one.
+    fn is_saved_as(self, saved: Option<Self>) -> bool {
+        saved.is_some_and(|saved| {
+            (self.dev, self.ino) == (saved.dev, saved.ino)
+                && (self.born.is_none() || saved.born.is_none() || self.born == saved.born)
+        })
     }
 
     /// The id of the file at `path`, `None` when it is missing or off Unix.
@@ -273,8 +291,9 @@ enum Rotation {
 }
 
 /// A position saved in the `.pos` sidecar: `<offset>`, or
-/// `<offset> <dev>:<ino> [>]<stamp>` once acknowledgements name the file it is
-/// in, where `>` is [`Rotation::After`].
+/// `<offset> <dev>:<ino> [>]<stamp> @<born>` once acknowledgements name the
+/// file it is in, where `>` is [`Rotation::After`]. An older release ignores
+/// the last word.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SavedPosition {
     offset: u64,
@@ -288,17 +307,27 @@ impl SavedPosition {
     fn parse(content: &str) -> Self {
         let mut words = content.split_whitespace();
         let offset = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-        let file = words.next().and_then(|w| {
+        let mut file = words.next().and_then(|w| {
             let (dev, ino) = w.split_once(':')?;
             Some(FileId {
                 dev: dev.parse().ok()?,
                 ino: ino.parse().ok()?,
+                born: None,
             })
         });
-        let rotation = words.next().and_then(|w| match w.strip_prefix('>') {
-            Some(newest) => Stamp::parse(newest).map(Rotation::After),
-            None => Stamp::parse(w).map(Rotation::At),
-        });
+        let mut rotation = None;
+        for word in words {
+            if let Some(born) = word.strip_prefix('@') {
+                if let Some(file) = &mut file {
+                    file.born = born.parse().ok();
+                }
+            } else {
+                rotation = match word.strip_prefix('>') {
+                    Some(newest) => Stamp::parse(newest).map(Rotation::After),
+                    None => Stamp::parse(word).map(Rotation::At),
+                };
+            }
+        }
         Self {
             offset,
             file,
@@ -308,16 +337,20 @@ impl SavedPosition {
 
     fn render(&self) -> String {
         let offset = self.offset;
-        match (self.file, &self.rotation) {
-            (None, _) => offset.to_string(),
-            (Some(FileId { dev, ino }), None) => format!("{offset} {dev}:{ino}"),
-            (Some(FileId { dev, ino }), Some(Rotation::At(stamp))) => {
-                format!("{offset} {dev}:{ino} {stamp}")
-            }
-            (Some(FileId { dev, ino }), Some(Rotation::After(stamp))) => {
-                format!("{offset} {dev}:{ino} >{stamp}")
-            }
+        let Some(FileId { dev, ino, born }) = self.file else {
+            return offset.to_string();
+        };
+        let mut text = format!("{offset} {dev}:{ino}");
+        // Writing to a `String` can't fail.
+        let _ = match &self.rotation {
+            None => Ok(()),
+            Some(Rotation::At(stamp)) => write!(text, " {stamp}"),
+            Some(Rotation::After(stamp)) => write!(text, " >{stamp}"),
+        };
+        if let Some(born) = born {
+            let _ = write!(text, " @{born}");
         }
+        text
     }
 }
 
@@ -379,9 +412,9 @@ enum Place {
 }
 
 /// Whether the file with the saved id can be the one saved, `own` its stamp and
-/// `None` for the live file. An id is used again once its file is deleted, and
-/// the stamps show it: a rotated file keeps its own, and the live file saved is
-/// the first one rotated after `known`.
+/// `None` for the live file. Where the filesystem keeps no creation time, the
+/// stamps show an inode used again: a rotated file keeps its own, and the live
+/// file saved is the first one rotated after `known`.
 fn is_same(saved: &SavedPosition, own: Option<&Stamp>, stamped: &[Listed]) -> bool {
     match &saved.rotation {
         None => true,
@@ -401,7 +434,7 @@ fn find_place(
     saved: &SavedPosition,
     written: Option<SystemTime>,
 ) -> std::io::Result<Place> {
-    let has_id = |f: &Listed| f.id.is_some() && f.id == saved.file;
+    let has_id = |f: &Listed| f.id.is_some_and(|id| id.is_saved_as(saved.file));
     let mut stamped = list_rotated(live, RotatedNaming::Stamped)?;
     let is_it = |f: &Listed| has_id(f) && is_same(saved, f.rotated.stamp.as_ref(), &stamped);
     if let Some(at) = stamped.iter().position(is_it) {
@@ -466,7 +499,7 @@ fn find_place(
 /// The sibling of `live` named `<live>.<suffix>` whose id is `want`, for a
 /// rotation with names of its own.
 fn find_by_id(live: &Path, want: Option<FileId>) -> std::io::Result<Option<Listed>> {
-    let (Some(want), Some(name)) = (want, live.file_name()) else {
+    let Some(name) = live.file_name().filter(|_| want.is_some()) else {
         return Ok(None);
     };
     let mut prefix = name.to_owned();
@@ -482,7 +515,8 @@ fn find_by_id(live: &Path, want: Option<FileId>) -> std::io::Result<Option<Liste
             .as_encoded_bytes()
             .starts_with(prefix.as_encoded_bytes())
             && let Ok(meta) = entry.metadata()
-            && FileId::of(&meta) == Some(want)
+            && let Some(id) = FileId::of(&meta)
+            && id.is_saved_as(want)
         {
             return Ok(Some(Listed {
                 rotated: RotatedFile {
@@ -490,7 +524,7 @@ fn find_by_id(live: &Path, want: Option<FileId>) -> std::io::Result<Option<Liste
                     stamp: None,
                     codec: Codec::None,
                 },
-                id: Some(want),
+                id: Some(id),
                 modified: meta.modified().ok(),
             }));
         }
@@ -1038,7 +1072,9 @@ impl FileTransport {
                     .await
                     .map_err(|e| failed(&path, start, e))?;
                 // An offset is good only in the file it was saved for.
-                let is_wanted = resume.is_gone || saved.file.is_none() || opened.id == saved.file;
+                let is_wanted = resume.is_gone
+                    || saved.file.is_none()
+                    || opened.id.is_some_and(|id| id.is_saved_as(saved.file));
                 is_wanted.then_some(opened)
             };
             let Some(opened) = opened else {
@@ -1119,7 +1155,9 @@ impl FileTransport {
         if saved.file.is_none() {
             return Ok(resume(None, saved.offset, false));
         }
-        let has_id = FileId::at(path).await == saved.file;
+        let has_id = FileId::at(path)
+            .await
+            .is_some_and(|id| id.is_saved_as(saved.file));
         let (live, sought) = (path.to_path_buf(), saved.clone());
         let place = blocking(move || {
             if has_id && is_same(&sought, None, &list_rotated(&live, RotatedNaming::Stamped)?) {
@@ -1719,17 +1757,23 @@ mod tests {
     #[test]
     fn a_saved_position_reads_back_with_or_without_its_file() {
         let stamp = Stamp::parse("20260302T140000.3").unwrap();
-        for (rotation, text) in [
-            (None, "42 7:9"),
-            (
-                Some(Rotation::At(stamp.clone())),
-                "42 7:9 20260302T140000.3",
-            ),
-            (Some(Rotation::After(stamp)), "42 7:9 >20260302T140000.3"),
+        let at = Some(Rotation::At(stamp.clone()));
+        let after = Some(Rotation::After(stamp));
+        for (rotation, born, text) in [
+            (None, None, "42 7:9"),
+            (None, Some(5), "42 7:9 @5"),
+            (at.clone(), None, "42 7:9 20260302T140000.3"),
+            (at, Some(5), "42 7:9 20260302T140000.3 @5"),
+            (after.clone(), None, "42 7:9 >20260302T140000.3"),
+            (after, Some(5), "42 7:9 >20260302T140000.3 @5"),
         ] {
             let named = SavedPosition {
                 offset: 42,
-                file: Some(FileId { dev: 7, ino: 9 }),
+                file: Some(FileId {
+                    dev: 7,
+                    ino: 9,
+                    born,
+                }),
                 rotation,
             };
             assert_eq!(named.render(), text);
@@ -1987,7 +2031,7 @@ mod tests {
             ] {
                 std::fs::write(dir.path().join(name), text).unwrap();
             }
-            let FileId { dev, ino } = FileId::at(&dir.path().join(has_id)).await.unwrap();
+            let FileId { dev, ino, .. } = FileId::at(&dir.path().join(has_id)).await.unwrap();
             let sidecar = format!("3 {dev}:{ino}{rotation}");
             std::fs::write(dir.path().join("in.ndjson.pos"), sidecar).unwrap();
 
@@ -2195,6 +2239,102 @@ mod tests {
             }
             assert_eq!(got, want, "kept {keep}, released {released}");
         }
+    }
+
+    /// Another file can have the saved inode once the saved one is deleted. By
+    /// its creation time it is another file, so the reader starts at the oldest
+    /// file left. A sidecar with no creation time still goes by the inode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reused_inode_is_not_the_file_the_position_was_saved_in() {
+        let rows: [(RotatedNaming, &str, Reused, &[&str]); 6] = [
+            (
+                RotatedNaming::Numbered,
+                "1",
+                Reused::Live,
+                &["a", "b", "c", "d"],
+            ),
+            (
+                RotatedNaming::Numbered,
+                "1",
+                Reused::Rotated,
+                &["a", "b", "c", "d"],
+            ),
+            (RotatedNaming::Numbered, "1", Reused::NoTime, &["d"]),
+            (
+                RotatedNaming::Stamped,
+                "20260101T000000",
+                Reused::Live,
+                &["a", "b", "c", "d"],
+            ),
+            (
+                RotatedNaming::Stamped,
+                "20260101T000000",
+                Reused::Rotated,
+                &["a", "b", "c", "d"],
+            ),
+            (
+                RotatedNaming::Stamped,
+                "20260101T000000",
+                Reused::NoTime,
+                &["d"],
+            ),
+        ];
+        for (naming, suffix, reused, want) in rows {
+            let dir = TempDir::new().unwrap();
+            let live = dir.path().join("in.ndjson");
+            let rotated = dir.path().join(format!("in.ndjson.{suffix}"));
+            std::fs::write(&rotated, "a\nb\n").unwrap();
+            std::fs::write(&live, "c\nd\n").unwrap();
+            let named = if reused == Reused::Rotated {
+                &rotated
+            } else {
+                &live
+            };
+            let mut id = FileId::at(named).await.unwrap();
+            let Some(born) = id.born else {
+                eprintln!("skipped: this filesystem keeps no creation time");
+                return;
+            };
+            id.born = (reused != Reused::NoTime).then_some(born - 1);
+            let sidecar = SavedPosition {
+                offset: 2,
+                file: Some(id),
+                rotation: None,
+            };
+            std::fs::write(dir.path().join("in.ndjson.pos"), sidecar.render()).unwrap();
+
+            let reader = FileTransport::new(&FileTransportConfig {
+                path: live.to_str().unwrap().to_string(),
+                write: FileWriteOptions {
+                    naming,
+                    ..FileWriteOptions::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .with_acknowledgements(AcknowledgementsConfig::new(true));
+            let mut got = Vec::new();
+            for _ in 0..4 {
+                let batch = reader.recv(10).await.unwrap();
+                got.extend(texts(&batch));
+                reader
+                    .release(&batch.commit_tokens, DeliveryStatus::Delivered)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(got, want, "{naming:?}, {reused:?}");
+        }
+    }
+
+    /// Which file has the saved inode, and whether the sidecar has a creation time.
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Reused {
+        Live,
+        Rotated,
+        NoTime,
     }
 
     /// A closed and dropped transport leaves the health registry, so a
