@@ -20,7 +20,7 @@ Both profiles on Kafka need librdkafka built on OpenSSL 3.5 or later, because th
 
 ## The floor file
 
-librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through the OpenSSL config file `OPENSSL_CONF` names. OpenSSL reads it once, when anything in the process first starts OpenSSL (a SASL client's HMAC, or libgit2 loading config), and skips a file missing then for good. `config::setup` writes it before loading config and `set_openssl_conf()` when it sets the variable, so calling one of them first in `main` is how the floor is sure to take effect. Otherwise the first Kafka client writes it, which takes effect only if nothing in the process started OpenSSL before that client.
+librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through the OpenSSL config file `OPENSSL_CONF` names. OpenSSL reads it once, when anything in the process first starts OpenSSL (a SASL client's HMAC, or another library the app links), and skips a file missing then for good. `config::setup` writes it before loading config and `set_openssl_conf()` when it sets the variable, so calling one of them first in `main` is how the floor is sure to take effect. Otherwise the first Kafka client writes it, which takes effect only if nothing in the process started OpenSSL before that client.
 
 scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, and the default profile's `Groups` and `SignatureAlgorithms`, when the file is missing or one scalo wrote. Each client's own lists replace the file's groups and signatures. `tests/fixtures/crypto_profiles_parity.json` holds the file byte for byte.
 

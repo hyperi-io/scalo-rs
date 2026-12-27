@@ -8,9 +8,9 @@
 
 //! Runtime native dependency contracts for Dockerfile generation.
 //!
-//! Maps scalo Cargo features to the system packages needed at runtime
-//! in the container image. The Dockerfile generator uses this to emit APT repo
-//! setup and `apt-get install` commands automatically.
+//! Holds the system packages an app needs in its container image and the
+//! distro release they are for. The Dockerfile generator uses this to emit
+//! APT repo setup and `apt-get install` commands.
 
 use std::collections::BTreeMap;
 
@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 ///
 /// Populated via [`NativeDepsContract::for_features`] (explicit distro) or
 /// [`NativeDepsContract::for_scalo_features`] (distro resolved from the
-/// cascade or the base image) -- pass the list of scalo features your app
-/// enables, get back the runtime packages and any custom APT repos needed.
+/// cascade or the base image). A release build links the C libraries scalo
+/// uses into the binary, so both return no package. The app pushes its own
+/// onto [`apt_packages`](Self::apt_packages) and [`apt_repos`](Self::apt_repos).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 // Adding a field must not break downstream literal construction -- consumers
@@ -251,22 +252,6 @@ impl BaseDistro {
             _ => None,
         }
     }
-
-    /// The libgit2 runtime package (`directory-config-git`).
-    ///
-    /// The library version is baked into the package name and there is no
-    /// virtual provider, so this has to track each release: resolute 1.9,
-    /// trixie 1.9, bookworm 1.5, noble 1.7, jammy 1.1, focal 0.28.
-    #[must_use]
-    pub const fn libgit2_package(self) -> &'static str {
-        match self {
-            Self::Resolute | Self::Trixie => "libgit2-1.9",
-            Self::Bookworm => "libgit2-1.5",
-            Self::Noble => "libgit2-1.7",
-            Self::Jammy => "libgit2-1.1",
-            Self::Focal => "libgit2-28",
-        }
-    }
 }
 
 impl std::fmt::Display for BaseDistro {
@@ -278,29 +263,9 @@ impl std::fmt::Display for BaseDistro {
 impl NativeDepsContract {
     /// The scalo features this build compiled that need a runtime package.
     ///
-    /// Cargo unifies features across the build, so the list is what the linked
-    /// binary has, whichever crate in the graph turned a feature on. Pass it to
-    /// [`for_features`](Self::for_features) or
-    /// [`for_scalo_features`](Self::for_scalo_features) from the app's own
-    /// code, such as `generate-artefacts`, in place of a hand-kept list. A
-    /// build tool that runs outside the app reads its `Cargo.toml` through
-    /// [`from_cargo_toml`](Self::from_cargo_toml) instead.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use scalo::deployment::{BaseDistro, NativeDepsContract};
-    ///
-    /// let deps = NativeDepsContract::for_features(
-    ///     NativeDepsContract::COMPILED_FEATURES,
-    ///     BaseDistro::Trixie,
-    /// );
-    /// assert_eq!(deps.apt_packages.len(), NativeDepsContract::COMPILED_FEATURES.len());
-    /// ```
-    pub const COMPILED_FEATURES: &'static [&'static str] = &[
-        #[cfg(feature = "directory-config-git")]
-        "directory-config-git",
-    ];
+    /// It is empty: a release build links every C library scalo uses into the
+    /// binary.
+    pub const COMPILED_FEATURES: &'static [&'static str] = &[];
 
     /// Build runtime native deps from a list of scalo feature names, for an
     /// explicitly stated distro release.
@@ -321,12 +286,15 @@ impl NativeDepsContract {
     ///     &["transport-kafka", "spool", "directory-config-git"],
     ///     BaseDistro::Trixie,
     /// );
-    /// assert_eq!(deps.apt_packages.len(), 1);
-    /// assert!(deps.apt_repos.is_empty());
+    /// assert!(deps.is_empty());
+    /// assert_eq!(deps.distro, Some(BaseDistro::Trixie));
     /// ```
     #[must_use]
-    pub fn for_features(features: &[&str], distro: BaseDistro) -> Self {
-        Self::packages_for(features, distro)
+    pub fn for_features(_features: &[&str], distro: BaseDistro) -> Self {
+        Self {
+            distro: Some(distro),
+            ..Self::default()
+        }
     }
 
     /// Build runtime native deps from a list of scalo feature names, resolving
@@ -355,8 +323,7 @@ impl NativeDepsContract {
     ///     &["transport-kafka", "spool", "directory-config-git"],
     ///     "debian:trixie-slim",
     /// );
-    /// assert_eq!(deps.apt_packages.len(), 1);
-    /// assert!(deps.apt_repos.is_empty());
+    /// assert!(deps.is_empty());
     /// assert!(deps.unresolved_base_image.is_none());
     /// ```
     #[must_use]
@@ -376,33 +343,6 @@ impl NativeDepsContract {
                 Self::for_features(features, crate::deployment::registry::DEFAULT_BASE_DISTRO);
             deps.unresolved_base_image = Some(base_image.to_string());
             deps
-        }
-    }
-
-    /// The actual feature-to-package mapping, for one stated release.
-    ///
-    /// Both constructors land here. It knows nothing about where the release
-    /// came from -- resolution and the "we assumed" / "these disagree" flags are
-    /// the callers' business, which is what keeps this a pure mapping.
-    ///
-    /// The release build links librdkafka, OpenSSL, zlib and zstd statically
-    /// (docs/deployment/native-deps.md), and no other feature links OpenSSL,
-    /// so only libgit2 is installed.
-    fn packages_for(features: &[&str], distro: BaseDistro) -> Self {
-        let mut packages: Vec<String> = Vec::new();
-
-        // directory-config-git needs libgit2 (soname pkg differs per release).
-        // A feature mapped here also goes in `COMPILED_FEATURES`.
-        if features.contains(&"directory-config-git") {
-            packages.push(distro.libgit2_package().into());
-        }
-
-        Self {
-            apt_repos: Vec::new(),
-            apt_packages: packages,
-            distro: Some(distro),
-            unresolved_base_image: None,
-            contradicted_base_image: None,
         }
     }
 
@@ -523,49 +463,13 @@ mod tests {
             (&["dlq-kafka"][..], "ubuntu:24.04"),
             (&["spool", "tiered-sink"][..], "ubuntu:24.04"),
             (&["http", "secrets", "otel"][..], "debian:trixie-slim"),
+            (&["directory-config-git"][..], "debian:trixie-slim"),
             (receiver, "debian:trixie-slim"),
         ] {
             let deps = NativeDepsContract::for_scalo_features(features, base);
             assert!(deps.is_empty(), "{features:?} on {base}: {deps:?}");
         }
-    }
-
-    #[test]
-    fn test_trixie_git2_soname() {
-        let _env = crate::deployment::env_test_lock::guard();
-        let deps =
-            NativeDepsContract::for_scalo_features(&["directory-config-git"], "debian:trixie-slim");
-        assert_eq!(deps.apt_packages, ["libgit2-1.9"]);
-        assert!(deps.apt_repos.is_empty());
-    }
-
-    /// The compiled list drives the same mapping a hand-kept one does.
-    #[test]
-    fn compiled_features_name_what_this_build_links() {
-        let _env = crate::deployment::env_test_lock::guard();
-        let git = cfg!(feature = "directory-config-git");
-        assert_eq!(
-            NativeDepsContract::COMPILED_FEATURES.contains(&"directory-config-git"),
-            git
-        );
-        let deps = NativeDepsContract::for_scalo_features(
-            NativeDepsContract::COMPILED_FEATURES,
-            "debian:trixie-slim",
-        );
-        let named: &[&str] = if git { &["directory-config-git"] } else { &[] };
-        let by_hand = NativeDepsContract::for_scalo_features(named, "debian:trixie-slim");
-        assert_eq!(deps.apt_packages, by_hand.apt_packages);
-        assert_eq!(deps.apt_packages.len(), usize::from(git));
-    }
-
-    #[test]
-    fn test_git2_feature() {
-        let _env = crate::deployment::env_test_lock::guard();
-        let deps = NativeDepsContract::for_scalo_features(
-            &["directory-config-git", "transport-kafka"],
-            "ubuntu:24.04",
-        );
-        assert_eq!(deps.apt_packages, ["libgit2-1.7"]);
+        assert_eq!(NativeDepsContract::COMPILED_FEATURES, [""; 0]);
     }
 
     // ------------------------------------------------------------------
@@ -698,8 +602,6 @@ mod tests {
             Some("debian@sha256:abc123")
         );
         assert_eq!(deps.distro, Some(crate::deployment::DEFAULT_BASE_DISTRO));
-        // Trixie names, not the Ubuntu ones.
-        assert_eq!(deps.apt_packages, ["libgit2-1.9"]);
     }
 
     #[test]
@@ -749,7 +651,6 @@ mod tests {
         );
         assert_eq!(deps.distro, Some(BaseDistro::Bookworm));
         assert!(deps.unresolved_base_image.is_none());
-        assert_eq!(deps.apt_packages, ["libgit2-1.5"]);
     }
 
     #[test]
@@ -758,17 +659,5 @@ mod tests {
         assert_eq!(BaseDistro::parse("  Trixie "), Some(BaseDistro::Trixie));
         assert_eq!(BaseDistro::parse("ubuntu24.04"), Some(BaseDistro::Noble));
         assert_eq!(BaseDistro::parse("plucky"), None);
-    }
-
-    #[test]
-    fn distro_package_names_are_release_specific() {
-        // Soname-versioned packages do not alias, so a wrong release is a hard
-        // build failure rather than a silent downgrade.
-        assert_eq!(BaseDistro::Resolute.libgit2_package(), "libgit2-1.9");
-        assert_eq!(BaseDistro::Trixie.libgit2_package(), "libgit2-1.9");
-        assert_eq!(BaseDistro::Bookworm.libgit2_package(), "libgit2-1.5");
-        assert_eq!(BaseDistro::Noble.libgit2_package(), "libgit2-1.7");
-        assert_eq!(BaseDistro::Jammy.libgit2_package(), "libgit2-1.1");
-        assert_eq!(BaseDistro::Focal.libgit2_package(), "libgit2-28");
     }
 }

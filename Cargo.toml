@@ -24,7 +24,7 @@ categories = ["asynchronous", "config", "network-programming", "concurrency", "d
 exclude = [".claude/", ".github/", "ci/", "ai/", "docs/", "examples/", "benches/", "scripts/", "charts/", "fuzz/"]
 
 [package.metadata.docs.rs]
-# docs.rs has no librdkafka, libgit2, cmake or Docker, so list the features that build without them.
+# docs.rs has no librdkafka, cmake or Docker, so list the features that build without them.
 features = [
     "config", "config-reload", "logger", "yaml",
     "metrics-core", "metrics-process", "metrics", "service-metrics",
@@ -290,7 +290,8 @@ serde_json = { version = ">=1.0.157, <2", optional = true }
 # `preserve_order` keeps schema properties in declaration order, so `config.schema.*` is byte-deterministic.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"], optional = true }
 
-git2 = { version = ">=0.21.0, <0.22", optional = true }
+# Compiled in, so no image needs a libgit2 package and no build host's copy is linked.
+git2 = { version = ">=0.22.0, <0.23", features = ["vendored-libgit2"], optional = true }
 
 clap = { version = ">=4.6.10, <5", features = ["derive", "env"], optional = true }
 
@@ -504,7 +505,7 @@ temp-env = { version = ">=0.3.6, <0.4", features = ["async_closure"] }
 async-trait = ">=0.1.92, <0.2"
 # Reads the `log` facade's max level in the logger tests. Already in the graph through tracing-log.
 log = ">=0.4.35, <0.5"
-git2 = ">=0.21.0, <0.22"
+git2 = ">=0.22.0, <0.23"
 # `aws_lc_rs` generates the ML-DSA-87 keys of the cnsa2-strict test PKI. aws-lc-rs is already in the graph through rustls.
 rcgen = { version = ">=0.14.12, <0.15", features = ["aws_lc_rs"] }
 # Builds msgpack test fixtures. The library decodes with rmpv.

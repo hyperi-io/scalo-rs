@@ -199,10 +199,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dockerfile = dir.path().join("Dockerfile");
         let mut contract = test_contract();
-        contract.native_deps = super::super::NativeDepsContract::for_scalo_features(
-            &["directory-config-git"],
-            &contract.base_image,
-        );
+        contract.native_deps =
+            super::super::NativeDepsContract::for_scalo_features(&[], &contract.base_image);
+        contract.native_deps.apt_packages.push("app-runtime".into());
         std::fs::write(
             &dockerfile,
             super::super::generate_dockerfile(&contract, None).unwrap(),

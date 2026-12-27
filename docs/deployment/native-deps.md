@@ -1,6 +1,6 @@
 # Native Deps
 
-A release build links every C library the Kafka transport and the spool use -- librdkafka, OpenSSL, zlib, zstd -- statically, so the image installs none of them. libgit2 (`directory-config-git`) is the one runtime package left.
+A release build links every C library scalo uses -- librdkafka, OpenSSL, zlib, zstd, libgit2 -- into the binary, so the image installs none of them. The runtime packages left are the app's own.
 
 `NativeDepsContract` is the bookkeeping. The Dockerfile generator reads
 it and emits the right `apt-get` block, with no per-app hand-coding.
@@ -26,27 +26,25 @@ librdkafka, OpenSSL, `rdkafka` and `rdkafka-sys` take each release with no 7-day
 
 ---
 
-## Auto-detection from features
+## The distro release
 
-The usual path is `for_scalo_features()`. Pass the same feature flags
-the app enables on scalo, get back the runtime packages and
-any custom APT repos:
+The usual path is `for_scalo_features()`. It resolves the distro release and returns no package, because no scalo feature needs one. The app adds its own:
 
 ```rust
 use scalo::deployment::NativeDepsContract;
 
-let deps = NativeDepsContract::for_scalo_features(
-    &["transport-kafka", "spool", "secrets", "directory-config-git"],
+let mut deps = NativeDepsContract::for_scalo_features(
+    &["transport-kafka", "spool", "secrets"],
     "debian:trixie-slim",
 );
-// deps.apt_repos    = []
-// deps.apt_packages = ["libgit2-1.9"]
+// deps.distro = Some(BaseDistro::Trixie)
+deps.apt_packages.push("libyaml-0-2".into());
 ```
 
-`NativeDepsContract::COMPILED_FEATURES` is the list of compiled scalo features that need a runtime package, read from the crate's own `cfg!(feature = ...)`. Pass it instead of a hand-kept list: `for_scalo_features(NativeDepsContract::COMPILED_FEATURES, base)`. Cargo unifies features, so it names what the linked binary has. Run from the app's own code (`generate-artefacts` is one). A build tool outside the app reads `Cargo.toml` with `from_cargo_toml()`.
+`NativeDepsContract::COMPILED_FEATURES` lists the compiled scalo features that need a runtime package, and is empty.
 
-Runtime package names are release-specific, so the mapping needs to know
-which distro release the base image is. `for_features()` takes that release
+Runtime package names and APT suites are release-specific, so the contract
+records which distro release the base image is. `for_features()` takes that release
 as a `BaseDistro` directly, and `for_scalo_features()` resolves it, in order:
 
 1. `deployment.base_distro` in the config cascade, if set and recognised.
@@ -93,32 +91,9 @@ deployment:
 DEPLOYMENT__BASE_DISTRO=trixie <app> generate-artefacts --output-dir ci-artefacts
 ```
 
-What the release decides:
+The release decides the suite of an APT repo with no `codename`. Only librdkafka brings OpenSSL: `cargo tree --all-features -i openssl-sys` finds no other path.
 
-| Release | libgit2 |
-| --- | --- |
-| `resolute` (default) | `libgit2-1.9` |
-| `trixie` | `libgit2-1.9` |
-| `bookworm` | `libgit2-1.5` |
-| `noble` | `libgit2-1.7` |
-| `jammy` | `libgit2-1.1` |
-| `focal` | `libgit2-28` |
-
----
-
-## Feature -> package map
-
-The runtime packages each feature needs in the image:
-
-| Feature | Runtime packages |
-| --- | --- |
-| `directory-config-git` | libgit2, from the release table above |
-| Kafka, spool, HTTP, secrets and OTel features | - |
-| pure-Rust features | - |
-
-The Kafka, spool, HTTP, secrets and OTel features (`transport-kafka`, `dlq-kafka*`, `spool`, `tiered-sink`, `http`, `secrets*`, `otel*`) link their C libraries statically or use none, and pure-Rust ones such as `cli`, `logger`, `deployment` and `metrics` need nothing. Only librdkafka brings OpenSSL: `cargo tree --all-features -i openssl-sys` finds no other path.
-
-`NativeDepsContract::default()` is empty too. A contract that doesn't populate `native_deps` gives a production Dockerfile with `ca-certificates` alone.
+A contract with no packages and no repos gives a production Dockerfile with `ca-certificates` alone.
 
 ---
 
@@ -127,7 +102,8 @@ The Kafka, spool, HTTP, secrets and OTel features (`transport-kafka`, `dlq-kafka
 An app that needs a third-party package adds an `AptRepoContract` to `apt_repos`. An empty `codename` takes the release resolved above, and a set one is used as written, for a repository whose suites do not follow the distro's:
 
 ```rust
-let mut deps = NativeDepsContract::for_scalo_features(&["directory-config-git"], "debian:trixie-slim");
+let mut deps = NativeDepsContract::for_scalo_features(&["transport-kafka"], "debian:trixie-slim");
+deps.apt_packages.push("libyaml-0-2".into());
 deps.apt_repos.push(AptRepoContract {
     key_url: "https://apt.example.com/archive.key".into(),
     keyring: "/usr/share/keyrings/example.gpg".into(),
@@ -175,7 +151,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
        https://apt.example.com/deb trixie main" \
        > /etc/apt/sources.list.d/example.list \
     && apt-get update && apt-get install -y --no-install-recommends \
-       example-runtime libgit2-1.9 \
+       example-runtime libyaml-0-2 \
     && rm -rf /var/lib/apt/lists/*
 ```
 
@@ -201,11 +177,11 @@ What each host needs installed:
 
 | Where | Needs |
 | --- | --- |
-| release build, a CI runner | the static prefix, plus `libgit2-dev` |
-| local dev build | `librdkafka-dev` and `libgit2-dev` |
-| runtime host, the image | libgit2 for the release, nothing else |
+| release build, a CI runner | the static prefix |
+| local dev build | `librdkafka-dev` |
+| runtime host, the image | the app's own packages, nothing for scalo |
 
-`libgit2-dev` and the runtime libgit2 are for `directory-config-git` only, and on the default `resolute` the runtime package is `libgit2-1.9`.
+`directory-config-git` compiles libgit2 from source, so the build host needs a C compiler. It ignores an installed `libgit2-dev` unless `LIBGIT2_NO_VENDOR=1` is set.
 
 `NativeDepsContract` describes the **runtime** side only -- what ships
 in the image. hyperi-ci handles build-host packages separately by
@@ -218,13 +194,7 @@ scalo links glibc dynamically, so the rule is **glibc(runtime image)
 >= glibc(build host)**. A binary built against a newer glibc fails at
 startup on an older one (`version 'GLIBC_x.yz' not found`). The default `base_image` is [`DEFAULT_BASE_IMAGE`](../../src/deployment/registry.rs), pinned by digest, and its glibc is newer than the Debian trixie CI builders', so a binary built there runs on the default.
 
-That mapping is not taken on trust. `tier_a_dockerfile_with_native_deps_builds`
-(`tests/e2e/contract_artefacts.rs`) generates a Dockerfile for the default base
-with the kafka, spool, secrets and git features plus a signed third-party repo,
-BUILDS it, and then asserts inside the image that the repo's package and
-`libgit2.so` are present. A package search would not prove this either way -
-Debian's package pages do not surface `Provides:`, so a package that resolves
-perfectly well can look absent. Only a build settles it.
+`tier_a_dockerfile_with_native_deps_builds` (`tests/e2e/contract_artefacts.rs`) builds a generated Dockerfile for the default base with a distro package and a signed third-party repo, then checks both libraries are in the image.
 
 If you OVERRIDE `deployment.base_image`, keep its glibc >= the build
 host's (Debian trixie, glibc 2.41):
@@ -249,8 +219,7 @@ musl images (alpine) are **not supported**: the native deps above
 ## Reading from `Cargo.toml`
 
 `from_cargo_toml()` parses the `scalo` features array from the
-app's `Cargo.toml` and runs the same mapping -- for tooling that won't
-hard-code the feature list:
+app's `Cargo.toml` and passes it to `for_scalo_features()`:
 
 ```rust
 let deps = NativeDepsContract::from_cargo_toml(
@@ -283,8 +252,8 @@ The public native-deps items, each with its job.
 | --- | --- |
 | `NativeDepsContract` | the contract, below |
 | `NativeDepsContract::for_features(&[..], BaseDistro)` | Build for a stated release, nothing inferred |
-| `NativeDepsContract::for_scalo_features(&[..], base)` | Build from feature names, resolving the release |
-| `NativeDepsContract::COMPILED_FEATURES` | The compiled scalo features that need a runtime package |
+| `NativeDepsContract::for_scalo_features(&[..], base)` | Build for the release resolved from config or the base image |
+| `NativeDepsContract::COMPILED_FEATURES` | Compiled scalo features that need a runtime package: none |
 | `NativeDepsContract::from_cargo_toml(path, base)` | Parse features out of `Cargo.toml` |
 | `NativeDepsContract::is_empty()` | True if no packages to install |
 | `BaseDistro` | The distro release the package names target |

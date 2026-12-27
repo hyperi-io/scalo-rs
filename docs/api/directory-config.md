@@ -78,9 +78,9 @@ store.delete_key("routing_rules", "kafka.events.low", None).await?;
 
 A write rewrites the whole file and keeps the order of its keys. Comments in
 the file are not kept. A key path through a value that is not a mapping is
-refused with `KeyPathConflict`, and the file is left as it was.
+rejected with `KeyPathConflict`, and the file is left as it was.
 
-File-level locking uses `std::fs::File::{lock,unlock}`, with no third-party lock crate. A write holds an exclusive advisory lock while it writes the file. `set` and `delete_key` read and modify the table before they take the lock. Two concurrent updates of one table can then overwrite each other. Serialise updates outside the store.
+File-level locking uses `std::fs::File::{lock,unlock}`, with no third-party lock crate. `set` and `delete_key` hold an exclusive advisory lock from reading the table to writing it, so two updates of one table, from two processes too, both land.
 
 `ReadOnly` rejects writes at the API.
 
@@ -92,6 +92,8 @@ With the `directory-config-git` feature and a directory that is a git
 repository, each `set` / `delete_key` commits the file through `libgit2`, and
 pushes when `git_push` is set. The optional `message` argument is the commit
 message, `config: update <table>` by default.
+
+A push reaches a `file://`, `http://` or `git://` remote. For `https://`, the app adds `git2` to its own dependencies with the `https` feature, which links OpenSSL outside scalo's TLS profiles. `ssh://` isn't supported.
 
 `is_git()`, `current_branch()`, `list_branches()` and `switch_branch()` expose
 the backing repository.

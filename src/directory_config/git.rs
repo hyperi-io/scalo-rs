@@ -116,7 +116,7 @@ pub fn git_list_branches(dir: &Path) -> DirectoryConfigResult<Vec<String>> {
     for branch_result in branches {
         let (branch, _) = branch_result
             .map_err(|e| DirectoryConfigError::GitError(format!("branch iteration: {e}")))?;
-        if let Some(name) = branch.name().ok().flatten() {
+        if let Ok(name) = branch.name() {
             names.push(name.to_string());
         }
     }

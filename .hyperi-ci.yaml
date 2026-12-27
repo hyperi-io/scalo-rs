@@ -75,6 +75,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.89"
       reason: "WasmConfig gains pull_connect_timeout_ms and pull_read_timeout_ms, DlqConfig max_queued_bytes, AutoDownloadConfig download_timeout_secs, GeoIpDownloadError TimedOut and BackpressureMetrics a private field. Consumers move in lockstep per docs/migrations/2.14.89.md."
+    - tool: cargo-semver-checks
+      id: "2.14.91"
+      reason: "BaseDistro::libgit2_package is gone, because libgit2 is compiled in. Consumers move in lockstep per docs/migrations/2.14.91.md."
 test:
   enabled: true
   coverage: false

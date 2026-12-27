@@ -42,8 +42,8 @@ mod tests {
     /// A distro package plus a signed vendor repo with no codename of its own,
     /// which takes the apt block through every step.
     fn deps_with_repo(base_image: &str) -> NativeDepsContract {
-        let mut deps =
-            NativeDepsContract::for_scalo_features(&["directory-config-git"], base_image);
+        let mut deps = NativeDepsContract::for_scalo_features(&[], base_image);
+        deps.apt_packages.push("app-runtime".into());
         deps.apt_repos.push(AptRepoContract {
             key_url: "https://apt.vendor.example/archive.key".into(),
             keyring: "/usr/share/keyrings/vendor.gpg".into(),
@@ -302,7 +302,7 @@ mod tests {
         assert!(dockerfile.contains("https://apt.vendor.example/deb"));
         assert!(dockerfile.contains("signed-by=/usr/share/keyrings/vendor.gpg"));
         assert!(dockerfile.contains("vendor-runtime"));
-        assert!(dockerfile.contains("libgit2-1.7"));
+        assert!(dockerfile.contains("app-runtime"));
         let keyring = "/usr/share/keyrings/vendor.gpg";
         let copy = format!("\nCOPY --from=apt-keys {keyring} {keyring}\n");
         assert!(dockerfile.contains(&copy), "{dockerfile}");
@@ -387,7 +387,7 @@ mod tests {
         // Dev tools present alongside native deps
         assert!(dockerfile.contains("strace"));
         assert!(dockerfile.contains("vendor-runtime"));
-        assert!(dockerfile.contains("libgit2-1.7"));
+        assert!(dockerfile.contains("app-runtime"));
         assert!(dockerfile.contains("LABEL io.scalo.profile=\"development\""));
     }
 
@@ -761,10 +761,7 @@ mod tests {
         // assumption. Say so in the artefact rather than let it ship quietly.
         let mut contract = test_contract();
         contract.base_image = "debian@sha256:abc123".into();
-        contract.native_deps = super::super::NativeDepsContract::for_scalo_features(
-            &["directory-config-git"],
-            &contract.base_image,
-        );
+        contract.native_deps = deps_with_repo(&contract.base_image);
 
         let dockerfile = generate_dockerfile(&contract, None).unwrap();
         assert!(dockerfile.contains("# WARNING: could not derive the distro release"));
@@ -1094,7 +1091,7 @@ mod tests {
     #[test]
     fn install_env_scopes_to_its_repos_packages() {
         let install = "    && apt-get update && apt-get install -y --no-install-recommends \\\n       \
-                       vendor-runtime libgit2-1.9 \\\n";
+                       vendor-runtime app-runtime \\\n";
         let mut plain = test_contract();
         plain.native_deps = deps_with_repo("debian:trixie-slim");
         let text = generate_dockerfile(&plain, None).unwrap();
@@ -1110,7 +1107,7 @@ mod tests {
             .insert("NOTE".into(), "it's".into());
         let text = generate_dockerfile(&gated, None).unwrap();
         let expected = "    && apt-get update && apt-get install -y --no-install-recommends \\\n       \
-                        libgit2-1.9 \\\n    \
+                        app-runtime \\\n    \
                         && ACCEPT_EULA='Y' NOTE='it'\\''s' apt-get install -y --no-install-recommends \\\n       \
                         vendor-runtime \\\n";
         assert!(text.contains(expected), "{text}");
@@ -1204,10 +1201,7 @@ mod tests {
         // pass this test no matter what the warning logic did.
         let mut contract = test_contract();
         contract.base_image = "debian:trixie-slim".into();
-        contract.native_deps = super::super::NativeDepsContract::for_scalo_features(
-            &["directory-config-git"],
-            &contract.base_image,
-        );
+        contract.native_deps = deps_with_repo(&contract.base_image);
 
         let dockerfile = generate_dockerfile(&contract, None).unwrap();
         assert!(

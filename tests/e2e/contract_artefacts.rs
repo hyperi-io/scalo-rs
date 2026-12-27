@@ -309,9 +309,9 @@ fn tier_a_dockerfile_builds_and_image_runs() {
 /// The apt block is the part that can be wrong in a way only a build catches.
 ///
 /// The fixture above deliberately carries no native deps, so it never installs
-/// anything. This one uses the real default base, the release-specific
-/// `libgit2-1.9` and a real signed vendor repo (Confluent's clients repo, which
-/// has no trixie suite), so the build checks the key fingerprint, the
+/// anything. This one uses the real default base, a package of that release
+/// and a real signed vendor repo (Confluent's clients repo, which has no trixie
+/// suite), so the build checks the key fingerprint, the
 /// `signed-by` line and every package name. A package search is not proof a
 /// package exists (it does not surface `Provides:`). A build is.
 #[test]
@@ -336,9 +336,8 @@ fn tier_a_dockerfile_with_native_deps_builds() {
         ],
         scalo::deployment::DEFAULT_BASE_DISTRO,
     );
+    contract.native_deps.apt_packages.push("libyaml-0-2".into());
     contract.native_deps.apt_repos.push(confluent_repo());
-    // A failure here means a generated package name does not resolve on this
-    // release -- the assertion inside `build` prints the apt output.
     let image = BuiltImage::build(&contract, None, "deps");
 
     // The .so files have to be present, not just the packages installed.
@@ -351,7 +350,7 @@ fn tier_a_dockerfile_with_native_deps_builds() {
             "/bin/sh",
             &image.tag,
             "-c",
-            "ldconfig -p | grep -E 'librdkafka|libgit2'",
+            "ldconfig -p | grep -E 'librdkafka|libyaml'",
         ])
         .output()
         .expect("docker run invocation");
@@ -361,7 +360,7 @@ fn tier_a_dockerfile_with_native_deps_builds() {
         "could not list shared objects in the image: stderr={}",
         String::from_utf8_lossy(&run.stderr),
     );
-    for so in ["librdkafka.so", "libgit2.so"] {
+    for so in ["librdkafka.so", "libyaml-0.so"] {
         assert!(
             listed.contains(so),
             "{so} missing from the runtime image -- the package installed but the \
@@ -406,9 +405,10 @@ fn tier_a_generated_dockerfiles_lint_clean() {
     let mut contract = test_contract();
     contract.base_image = scalo::deployment::DEFAULT_BASE_IMAGE.to_string();
     contract.native_deps = scalo::deployment::NativeDepsContract::for_features(
-        &["directory-config-git"],
+        &[],
         scalo::deployment::DEFAULT_BASE_DISTRO,
     );
+    contract.native_deps.apt_packages.push("libyaml-0-2".into());
     contract.native_deps.apt_repos.push(confluent_repo());
 
     // Run from an empty directory so no .hadolint.yaml in the checkout applies.

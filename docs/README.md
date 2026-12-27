@@ -129,7 +129,7 @@ Deployment:
 - [deployment/ports.md](deployment/ports.md): ports and their conditions, dials, hot paths.
 - [deployment/resources.md](deployment/resources.md): writable paths, resources, security, the memory profile.
 - [deployment/artefacts.md](deployment/artefacts.md): generated Dockerfile, container manifest, contract JSON.
-- [deployment/native-deps.md](deployment/native-deps.md): `NativeDepsContract`, feature -> APT package map.
+- [deployment/native-deps.md](deployment/native-deps.md): `NativeDepsContract`, the image's APT packages and repos.
 - [deployment/keda.md](deployment/keda.md): `KedaContract`, scaler triggers, fallback HPA.
 - [deployment/conformance.md](deployment/conformance.md): the at-least-once delivery conformance harness.
 

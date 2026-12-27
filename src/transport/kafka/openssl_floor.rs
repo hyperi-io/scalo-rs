@@ -10,7 +10,8 @@
 //! floor and TLS 1.3 suites reach its OpenSSL through the config file
 //! `OPENSSL_CONF` names. OpenSSL reads that file once, when the process first
 //! initialises it, and skips a file missing then for good. A SASL client's
-//! HMAC or libgit2 can initialise it before any Kafka TLS client.
+//! HMAC, or another library in the app, can initialise it before any Kafka
+//! TLS client.
 //!
 //! So scalo writes the file at start: [`config::setup`](crate::config::setup)
 //! writes it before loading config, and [`set_openssl_conf`] when it sets the

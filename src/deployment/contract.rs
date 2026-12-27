@@ -145,9 +145,8 @@ pub struct DeploymentContract {
 
     /// Runtime native dependencies for the container image.
     ///
-    /// Use [`NativeDepsContract::for_scalo_features`] to auto-populate from
-    /// scalo feature flags. The Dockerfile generator emits the correct
-    /// APT repo setup and package installation commands.
+    /// [`NativeDepsContract::for_scalo_features`] resolves the distro release,
+    /// and the app adds its own packages and APT repos.
     #[serde(default)]
     pub native_deps: NativeDepsContract,
 
