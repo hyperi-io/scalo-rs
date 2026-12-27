@@ -65,10 +65,14 @@ const HELD_BATCHES: usize = 2;
 /// record each, parsed, and the process itself.
 const HEADROOM: u64 = 192 * MIB;
 
-/// Makes glibc return each large block to the kernel as it's freed. It can
-/// keep a discarded fetch otherwise, which holds the consumer for `max_hold`
-/// and then hands it one receive of the caller's whole limit.
+/// Makes glibc return each large block to the kernel as it's freed. This is the
+/// threshold glibc starts at, and setting it stops glibc raising it. Raised, it
+/// can keep a discarded fetch, which holds the consumer for `max_hold` and then
+/// hands it one receive of the caller's whole limit.
 const FREED_GOES_BACK: (&str, &str) = ("MALLOC_MMAP_THRESHOLD_", "131072");
+
+/// The broker's address, set in the process a test starts to drain in.
+const BROKER: &str = "PAUSE_GATE_BROKER";
 
 /// Resident bytes of this process.
 fn resident() -> u64 {
@@ -155,38 +159,41 @@ async fn keep_busy(bootstrap: String, topic: String, taken: Arc<AtomicU64>) {
 
 #[test]
 fn a_fetch_larger_than_the_pause_mark_is_received() {
-    drain_in_own_process("a_fetch_larger_than_the_pause_mark_is_received", false);
+    drain_in_own_process(scalo::test_name!(), false);
 }
 
 #[test]
 fn a_busy_partition_leaves_a_large_fetch_its_turn() {
-    drain_in_own_process("a_busy_partition_leaves_a_large_fetch_its_turn", true);
+    drain_in_own_process(scalo::test_name!(), true);
 }
 
 /// Runs `test` again with [`FREED_GOES_BACK`] set, which glibc reads only as a
 /// process starts, and drains there.
+///
+/// The broker is started here, because the run's shared broker is removed when
+/// the parent of the process that started it exits.
 fn drain_in_own_process(test: &str, busy: bool) {
-    let (name, value) = FREED_GOES_BACK;
-    if std::env::var(name).is_ok_and(|set| set == value) {
-        tokio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(drain(busy));
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    if let Ok(bootstrap) = std::env::var(BROKER) {
+        runtime.block_on(drain(bootstrap, busy));
         return;
     }
+    if !require_docker() {
+        return;
+    }
+    let bootstrap = runtime.block_on(shared_bootstrap());
+    let (name, value) = FREED_GOES_BACK;
     let status = Command::new(std::env::current_exe().expect("this test's binary"))
         .args([test, "--exact", "--include-ignored", "--nocapture"])
         .env(name, value)
+        .env(BROKER, bootstrap)
         .status()
         .expect("start the test's own process");
     assert!(status.success(), "{test}: {status}");
 }
 
 /// Reads [`WANTED`] records of the large fetch through a gated consumer.
-async fn drain(busy: bool) {
-    if !require_docker() {
-        return;
-    }
-    let bootstrap = shared_bootstrap().await;
+async fn drain(bootstrap: String, busy: bool) {
     let topic = format!("pause-gate-{busy}-{}", std::process::id());
     KafkaAdmin::new(&KafkaConfig {
         brokers: vec![bootstrap.clone()],
