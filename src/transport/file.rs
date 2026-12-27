@@ -675,6 +675,8 @@ impl AsyncRead for Source {
 
 impl Source {
     /// Another handle on a plain file, whose last write a rename leaves alone.
+    /// `None` off Unix.
+    #[cfg_attr(not(unix), allow(clippy::unused_self, reason = "`None` off Unix"))]
     fn plain(&self) -> Option<std::fs::File> {
         #[cfg(unix)]
         if let Self::Plain(file) = self {
