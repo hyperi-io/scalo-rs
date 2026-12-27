@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.91](https://github.com/hyperi-io/scalo-rs/compare/v2.14.90...v2.14.91) (2026-12-27)
+
+### Bug Fixes
+
+* let an app hand a TLS listener its client CAs ([977805f](https://github.com/hyperi-io/scalo-rs/commit/977805f204303f4148130fbc3d65b4db53d357a1))
+
 ## [2.14.90](https://github.com/hyperi-io/scalo-rs/compare/v2.14.89...v2.14.90) (2026-12-27)
 
 ### Bug Fixes
