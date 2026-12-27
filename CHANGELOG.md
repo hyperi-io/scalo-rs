@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.90](https://github.com/hyperi-io/scalo-rs/compare/v2.14.89...v2.14.90) (2026-12-27)
+
+### Bug Fixes
+
+* report certificate expiry and correct spill delivery status ([cc63b48](https://github.com/hyperi-io/scalo-rs/commit/cc63b48439d59d8d551efc2fa7052eef92178db8))
+
 ## [2.14.89](https://github.com/hyperi-io/scalo-rs/compare/v2.14.88...v2.14.89) (2026-12-27)
 
 ### Bug Fixes
