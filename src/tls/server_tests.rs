@@ -593,6 +593,41 @@ async fn a_load_takes_the_client_ca_from_the_app() {
     }
 }
 
+/// The app takes the CA over while a reload waits on the config's, here a pipe.
+/// What the pipe then holds can't stop the certificate's renewal.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_set_during_a_reload_keeps_the_renewal() {
+    let ca = TestCa::new("server ca");
+    let files = Files::new(&ca.server("server"), &ca.pem());
+    let config = ServerTlsConfig {
+        client_auth: ClientAuth::Required,
+        ca_files: vec![files.ca()],
+        ..files.config()
+    };
+    let tls = ServerTls::load(&config).await.unwrap();
+    files.serve(&ca.server("renewed"));
+    tokio::fs::remove_file(files.ca()).await.unwrap();
+    let mut mkfifo = tokio::process::Command::new("mkfifo");
+    assert!(mkfifo.arg(files.ca()).status().await.unwrap().success());
+
+    let reloading = tokio::spawn({
+        let tls = tls.clone();
+        async move { tls.reload().await }
+    });
+    // Opens once the reload has the other end open.
+    let mut pipe = tokio::fs::File::create(files.ca()).await.unwrap();
+    let cas = certificates("client CA", ca.pem().as_bytes()).unwrap();
+    tls.set_client_ca(ClientAuth::Required, cas).unwrap();
+    let junk = b"-----BEGIN CERTIFICATE-----junk";
+    tokio::io::AsyncWriteExt::write_all(&mut pipe, junk)
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::flush(&mut pipe).await.unwrap();
+    drop(pipe);
+    assert!(reloading.await.unwrap().unwrap().certificate);
+}
+
 #[tokio::test]
 async fn a_silent_client_times_out() {
     let ca = TestCa::new("timeout ca");
@@ -772,6 +807,11 @@ async fn a_renewal_moves_the_expiry_gauge() {
     files.serve(&ca.server_until("new", 2090));
     tls.reload().await.unwrap();
     assert_eq!(expiry("server"), Some(3_786_912_000.0), "2090");
+
+    // A CA that checks nobody has no expiry to report.
+    let cas = certificates("client CA", ca.pem().as_bytes()).unwrap();
+    tls.set_client_ca(ClientAuth::None, cas).unwrap();
+    assert!(expiry("client_ca").is_some_and(f64::is_nan));
 
     let log = tokio::fs::read_to_string(log.path()).await.expect("read");
     let warned: Vec<&str> = log.lines().filter(|l| l.contains("has expired")).collect();

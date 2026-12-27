@@ -266,7 +266,7 @@ impl ServerTls {
         let (cas, client_ca) = match app_cas {
             Some(cas) => {
                 let set = ClientCa::app(config.client_auth, &cas);
-                (Some(cas).filter(|cas| !cas.is_empty()), set)
+                (in_use(config.client_auth, cas), set)
             }
             None => (
                 material.client_cas()?,
@@ -417,7 +417,12 @@ impl ServerTls {
     /// Any read, parse or build error. The certificate and CA in service stay.
     pub async fn reload(&self) -> Result<Reloaded, TlsError> {
         let mut state = self.inner.state.lock().await;
-        let result = self.inner.try_reload(&mut state).await;
+        let before = *self.inner.client_ca();
+        let mut result = self.inner.try_reload(&mut state).await;
+        // An error can come from a CA the app has replaced since it was read.
+        if result.is_err() && *self.inner.client_ca() != before {
+            result = self.inner.try_reload(&mut state).await;
+        }
         match &result {
             Ok(reloaded) => {
                 if state.failure.take().is_some() {
@@ -486,7 +491,7 @@ impl ServerTls {
         if *client_ca == new {
             return Ok(());
         }
-        let cas = Some(cas).filter(|cas| !cas.is_empty());
+        let cas = in_use(mode, cas);
         let verifier = client_verifier(mode, cas.as_deref(), &inner.provider)?;
         let config = inner.build(verifier)?;
         let cas = cas.unwrap_or_default();
@@ -840,6 +845,14 @@ fn certified_key(
     })?;
     CertifiedKey::from_der(chain, key, provider)
         .map_err(|e| TlsError::Build(format!("certificate and private key: {e}")))
+}
+
+/// The CAs `mode` checks clients against, `None` when it has none to check.
+fn in_use(
+    mode: ClientAuth,
+    cas: Vec<CertificateDer<'static>>,
+) -> Option<Vec<CertificateDer<'static>>> {
+    (mode != ClientAuth::None && !cas.is_empty()).then_some(cas)
 }
 
 /// The client-certificate check for `mode`, against `cas`.
