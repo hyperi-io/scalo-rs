@@ -82,7 +82,9 @@ fn otlp_unit(
         );
     }
     let ucum = match unit {
-        None | Some(Unit::Count) => "1",
+        // `1` marks a ratio, and Prometheus ends such a gauge's name in `_ratio`.
+        None => "",
+        Some(Unit::Count) => "{count}",
         Some(Unit::Percent) => "%",
         Some(Unit::Seconds) => "s",
         Some(Unit::Milliseconds) => "ms",
@@ -647,9 +649,9 @@ mod tests {
                 "described after first use",
                 &[],
                 Some((Unit::Seconds, "late")),
-                ("1", ""),
+                ("", ""),
             ),
-            ("never described", &[], None, ("1", "")),
+            ("never described", &[], None, ("", "")),
         ];
         for (name, before, after, (unit, description)) in cases {
             let (provider, exporter, bare, units) = otel();
@@ -891,9 +893,9 @@ mod tests {
                 MetricKind::Counter,
                 Some(Unit::Count),
                 Some("Events"),
-                ("1", "Events"),
+                ("{count}", "Events"),
             ),
-            ("undescribed", MetricKind::Counter, None, None, ("1", "")),
+            ("undescribed", MetricKind::Counter, None, None, ("", "")),
             (
                 "wait",
                 MetricKind::Histogram,
@@ -927,7 +929,7 @@ mod tests {
                 MetricKind::Gauge,
                 None,
                 Some("No unit"),
-                ("1", "No unit"),
+                ("", "No unit"),
             ),
         ];
         for (name, kind, unit, text, _) in cases {
@@ -974,8 +976,8 @@ mod tests {
         // (process gauge, unit). Open descriptors are read on Linux, handles on Windows.
         let process_units = [
             ("process_cpu_seconds_total", "s"),
-            ("process_open_fds", "1"),
-            ("process_open_handles", "1"),
+            ("process_open_fds", "{count}"),
+            ("process_open_handles", "{count}"),
             ("process_resident_memory_bytes", "By"),
             ("process_start_time_seconds", "s"),
             ("process_virtual_memory_bytes", "By"),

@@ -10,7 +10,7 @@
 
 use crate::spool_codec::{Decoders, QueueCell, StoreMetrics, Unreadable, written_ms};
 use crate::tiered_sink::acks::Acks;
-use crate::tiered_sink::tiered::Spill;
+use crate::tiered_sink::tiered::{Spill, Writer};
 use crate::tiered_sink::{CircuitBreaker, DrainStrategy};
 use crate::transport::{DeliveryStatus, Record, SendResult, TransportSender};
 use crate::yaque::{self, QueueState, Receiver, Taken};
@@ -513,6 +513,8 @@ pub(crate) struct DrainQueue {
     pub(crate) memory: Arc<std::sync::OnceLock<Arc<crate::memory::MemoryGuard>>>,
     /// Pieces waiting on spilled entries: a commit reports those it passes.
     pub(crate) acks: Arc<Acks>,
+    /// Holds the spills waiting for the queue, and its counters.
+    pub(crate) writer: Arc<Writer>,
     /// The most an entry of the format before may decode to.
     pub(crate) previous_cap: usize,
 }
@@ -645,13 +647,14 @@ impl DrainQueue {
 
     /// Moves a spill whose header is damaged aside and opens a fresh one in
     /// its place. Every record from the damaged header on is set aside with it.
-    async fn quarantine(&self, reason: String, counters: &Counters) {
+    async fn quarantine(&self, reason: String) {
         let spill = Arc::clone(&self.spill);
         let receiver = Arc::clone(&self.receiver);
         let cell = Arc::clone(&self.cell);
         let path = self.path.clone();
         let options = self.options;
         let acks = Arc::clone(&self.acks);
+        let writer = Arc::clone(&self.writer);
         let reopened = tokio::task::spawn_blocking(move || {
             let mut spill = spill.blocking_lock();
             let mut receiver = receiver.lock();
@@ -662,6 +665,7 @@ impl DrainQueue {
             let quarantined = crate::spool_codec::quarantine_damaged(&path, &reason, options);
             // Their entries went aside with the queue, so their sources deliver again.
             acks.fail_all();
+            writer.spool_set_aside();
             let (sender, fresh) = quarantined.map_err(|e| e.to_string())?;
             *cell.lock() = Some(sender.shared());
             spill.sender = Some(sender);
@@ -671,10 +675,6 @@ impl DrainQueue {
         .await
         .map_err(|e| e.to_string())
         .and_then(|reopened| reopened);
-        counters.count.store(0, AtomicOrdering::Relaxed);
-        counters.bytes.store(0, AtomicOrdering::Relaxed);
-        counters.oldest_ms.store(0, AtomicOrdering::Release);
-        refresh_gauges(&counters.count, &counters.bytes);
         if let Err(e) = reopened {
             #[cfg(feature = "tracing")]
             tracing::error!(error = %e, "cannot reopen the spill after quarantining it; spills fail until a restart");
@@ -1068,7 +1068,7 @@ pub async fn drain_loop<S: TransportSender + 'static>(
                     circuit.note_named_wait(*wait);
                 }
                 DrainResult::Damaged(reason) => {
-                    queue.quarantine(reason.clone(), &counters).await;
+                    queue.quarantine(reason.clone()).await;
                     isolate = 0;
                     cursor = Cursor::default();
                     progressed = true;

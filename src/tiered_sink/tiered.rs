@@ -208,6 +208,26 @@ impl Writer {
         );
     }
 
+    /// Takes the records in the spool off its counters, for a queue set aside.
+    /// What the waiting spills reserved stays, because they go to the next
+    /// queue. The caller holds the spill lock, so no round runs.
+    pub(crate) fn spool_set_aside(&self) {
+        let waiting = self.waiting.lock();
+        let unwritten = waiting.iter().flat_map(|w| &w.records[w.written..]);
+        let (records, bytes) = unwritten.fold((0, 0), |(records, bytes), encoded| {
+            (records + 1, bytes + reserved(encoded))
+        });
+        let count = self.count.load(AtomicOrdering::Acquire);
+        let total = self.bytes.load(AtomicOrdering::Acquire);
+        drainer::release_many(
+            &self.count,
+            &self.bytes,
+            count.saturating_sub(records),
+            total.saturating_sub(bytes),
+        );
+        self.oldest_ms.store(0, AtomicOrdering::Release);
+    }
+
     /// The encoded bytes the next round would write, for where to run it.
     fn next_bytes(&self) -> usize {
         let mut bytes = 0;
@@ -582,6 +602,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
                 #[cfg(feature = "memory")]
                 memory: Arc::clone(&memory),
                 acks: Arc::clone(&acks),
+                writer: Arc::clone(&writer),
                 previous_cap: usize::try_from(config.drain_batch_max_bytes)
                     .unwrap_or(usize::MAX)
                     .max(spool_codec::PREVIOUS_DECODE_CAP),
@@ -1973,6 +1994,41 @@ mod tests {
 
         assert!(tiered.writer.waiting.lock().is_empty());
         assert_eq!(tiered.spool_len().await, 1);
+        tiered.shutdown().await;
+    }
+
+    /// A spill waiting while the queue is set aside goes to the fresh one, so
+    /// its room stays counted.
+    #[tokio::test]
+    async fn a_quarantine_keeps_the_room_of_a_waiting_spill() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q");
+        let sink = TestSink::new();
+        sink.set_available(false);
+        let mut config = spilling_config(&path);
+        config.circuit_reset_timeout_ms = 3_600_000;
+        let tiered = TieredSink::new(sink, config).await.unwrap();
+        tiered.send(&rec(b"one")).await.unwrap();
+        tiered.send(&rec(b"two")).await.unwrap();
+        let segment = path.join("0.q");
+        let mut bytes = std::fs::read(&segment).unwrap();
+        bytes[0] ^= 0x04;
+        std::fs::write(&segment, &bytes).unwrap();
+
+        let waiting = rec(b"waiting").encode();
+        let room = reserved(&waiting);
+        tiered.spool_count.fetch_add(1, AtomicOrdering::AcqRel);
+        tiered.spool_bytes.fetch_add(room, AtomicOrdering::AcqRel);
+        let (_, _written) = tiered.writer.enqueue(vec![waiting], None);
+        tiered.reset_circuit().await;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tiered.spool_len().await == 3 {
+            assert!(std::time::Instant::now() < deadline, "never set aside");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(entries_with_prefix(&path, "corrupt-").len(), 1);
+        assert_eq!((tiered.spool_len().await, tiered.spool_bytes()), (1, room));
         tiered.shutdown().await;
     }
 

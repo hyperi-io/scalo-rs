@@ -1826,7 +1826,11 @@ impl Wire {
                 if answer.result.is_ok() {
                     break;
                 }
-                let is_full = answer.code == Some(tonic::Code::ResourceExhausted);
+                // A receiver under memory pressure answers `Unavailable`.
+                let is_full = matches!(
+                    answer.code,
+                    Some(tonic::Code::ResourceExhausted | tonic::Code::Unavailable)
+                );
                 failures += 1;
                 let wait = RESEND.next_delay(failures, answer.retry_in);
                 let now = tokio::time::Instant::now();

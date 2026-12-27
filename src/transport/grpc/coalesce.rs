@@ -780,7 +780,7 @@ mod tests {
     /// before it are `Ok`.
     #[tokio::test]
     async fn a_full_receiver_gets_only_the_rejected_call_of_a_split_block_again() {
-        use tonic::Code::{ResourceExhausted, Unavailable};
+        use tonic::Code::{Cancelled, ResourceExhausted, Unavailable};
 
         // Two records to a call.
         const LIMIT: usize = 128;
@@ -792,7 +792,8 @@ mod tests {
             for (times, code, is_taken) in [
                 (2, ResourceExhausted, true),
                 (usize::MAX - 3, ResourceExhausted, false),
-                (1, Unavailable, false),
+                (2, Unavailable, true),
+                (1, Cancelled, false),
             ] {
                 let name = format!("joined {enabled}, {code:?} {times} times");
                 let (calls, uri) = recording(1_000).await;
@@ -827,7 +828,7 @@ mod tests {
                             .all(|record| pairs[2].contains(&&**record)),
                         "{name}: {again:?}"
                     );
-                    assert_eq!(again.is_empty(), code == Unavailable, "{name}");
+                    assert_eq!(again.is_empty(), code == Cancelled, "{name}");
                 }
             }
         }
