@@ -76,6 +76,8 @@ static ALLOCATOR: LiveBytes = LiveBytes;
 
 /// Record [`SAMPLES`] samples and wait for the heap to drop back.
 async fn assert_samples_are_freed(case: &str) {
+    // The first upkeep runs at once, and would drain samples as they're recorded.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let histogram = metrics::histogram!("upkeep_probe_seconds");
     let baseline = LIVE.load(Ordering::Relaxed);
     for i in 0..SAMPLES {

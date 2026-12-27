@@ -5609,6 +5609,48 @@ async fn what_process_reports_through_its_scope_is_counted_and_routed() {
     }
 }
 
+/// A sink that commits never sees a block whose dead letters a DLQ that has
+/// shut down didn't take, so their source is read again.
+#[cfg(feature = "dlq")]
+#[tokio::test]
+async fn a_closed_dlq_keeps_the_block_from_a_sink_that_commits() {
+    for keeps_a_record in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dlq_shutdown = CancellationToken::new();
+        let dlq = file_dlq(dir.path(), &dlq_shutdown);
+        dlq.shutdown().await.expect("the DLQ stops");
+        let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1]]);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(30),
+            default_engine()
+                .with_dlq(dlq)
+                .pipeline(&source)
+                .commit(CommitMode::SinkManaged)
+                .shutdown(CancellationToken::new())
+                .run(
+                    |mut batch, scope: &BatchScope<'_>| {
+                        batch.records.truncate(usize::from(keeps_a_record));
+                        scope.dead_letter(crate::transport::filter::FilteredDlqEntry {
+                            payload: b"{}".to_vec(),
+                            key: None,
+                            reason: "poison".into(),
+                        });
+                        Ok(batch)
+                    },
+                    |_out: &WorkBatch<_>| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        std::future::ready(Ok(()))
+                    },
+                ),
+        )
+        .await
+        .expect("the run ends");
+        assert!(ended.is_err(), "keeps a record {keeps_a_record}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{keeps_a_record}");
+    }
+}
+
 #[cfg(feature = "dlq")]
 #[tokio::test]
 async fn dlq_routed_record_releases_after_the_dlq_confirms() {

@@ -14,7 +14,7 @@ use crate::spool_codec::is_full;
 use crate::yaque::count;
 use crate::yaque::header::{EOF, Header, MAX_LEN};
 use crate::yaque::state::{Persistence, QueueState};
-use crate::yaque::sync::{FileGuard, Shared};
+use crate::yaque::sync::{FileGuard, Home, Shared};
 
 /// The sending half of a queue.
 pub(crate) struct Sender {
@@ -28,7 +28,8 @@ pub(crate) struct Sender {
     /// nothing more goes in this one.
     ended: bool,
     shared: Arc<Shared>,
-    lock: FileGuard,
+    home: Home,
+    _lock: FileGuard,
 }
 
 impl Sender {
@@ -125,7 +126,8 @@ impl Sender {
             torn: false,
             ended: false,
             shared,
-            lock,
+            home: Home::of(base)?,
+            _lock: lock,
         })
     }
 
@@ -227,14 +229,11 @@ impl Sender {
             self.shared.add_disk(4);
             self.shared.publish(self.state.segment, self.state.position);
         }
-        if !self.lock.in_place()? {
-            return Err(io::Error::other(format!(
-                "the spool's volume is gone from {}",
-                self.base.display()
-            )));
-        }
+        self.check_home()?;
         let next = self.state.next_segment();
         let file = Arc::new(open_segment(&self.base, next.segment)?);
+        // The volume can go between the check and the open.
+        self.check_home()?;
         self.shared.set_open(next.segment, Arc::clone(&file));
         self.file = file;
         self.state = next;
@@ -242,6 +241,17 @@ impl Sender {
         self.shared.rolled();
         self.shared.publish(next.segment, 0);
         Ok(())
+    }
+
+    /// An error unless the queue's own directory is at its path.
+    fn check_home(&self) -> io::Result<()> {
+        if self.home.in_place()? {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "the spool's directory was replaced or its volume is gone: {}",
+            self.base.display()
+        )))
     }
 
     /// Writes `slices` in full at the end of the segment, or cuts the segment

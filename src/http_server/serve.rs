@@ -400,8 +400,8 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    /// The HTTP/2 preface is answered with a SETTINGS frame, or with HTTP/2 off
-    /// refused as a bad HTTP/1 request.
+    /// The HTTP/2 preface is answered with a SETTINGS frame. With HTTP/2 off it
+    /// is a bad HTTP/1 request, and the connection closes.
     #[tokio::test]
     async fn http2_is_served_only_when_it_is_on() {
         for http2 in [true, false] {
@@ -416,11 +416,11 @@ mod tests {
                 .await
                 .expect("write");
             let mut head = [0_u8; 12];
-            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut head));
-            let len = read.await.expect("an answer within 5 s").expect("read");
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut head));
+            let read = read.await.expect("an answer or a close within 5 s");
             // Byte 3 of a frame is its type, 4 for SETTINGS.
-            let is_settings = len >= 9 && head[3] == 4 && !head.starts_with(b"HTTP");
-            assert_eq!(is_settings, http2, "http2 {http2}: {:?}", &head[..len]);
+            let is_settings = read.is_ok() && head[3] == 4 && !head.starts_with(b"HTTP");
+            assert_eq!(is_settings, http2, "http2 {http2}: {head:?}");
 
             let mut stream = TcpStream::connect(addr).await.expect("connect");
             stream

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{broadcast, oneshot};
@@ -23,6 +24,7 @@ use crate::directory_config::types::{ChangeEvent, ChangeOperation};
 pub(crate) async fn refresh_loop(
     cache: TableCache,
     timestamps: TimestampCache,
+    edits: Arc<tokio::sync::Mutex<()>>,
     directory: PathBuf,
     interval: Duration,
     change_tx: broadcast::Sender<ChangeEvent>,
@@ -41,7 +43,10 @@ pub(crate) async fn refresh_loop(
                 };
 
                 // Reload everything from disk
-                if let Err(e) = load_all_tables(&directory, &cache, &timestamps).await {
+                let editing = edits.lock().await;
+                let loaded = load_all_tables(&directory, &cache, &timestamps).await;
+                drop(editing);
+                if let Err(e) = loaded {
                     tracing::warn!(error = %e, "Background refresh failed");
                     continue;
                 }

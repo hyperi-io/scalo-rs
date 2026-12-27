@@ -113,11 +113,31 @@ impl ExpiryWatch {
                 "Can't read when a TLS certificate expires"
             );
         }
+        if expiries.is_empty() {
+            // No date, rather than the one of the certificate before.
+            self.publish(role, f64::NAN);
+        }
         expiries.sort_by_key(|e| e.at);
         self.held.lock().unwrap_or_else(PoisonError::into_inner)[role as usize] = Held {
             expiries,
             warned: None,
         };
+    }
+
+    #[cfg_attr(
+        not(feature = "metrics-core"),
+        expect(clippy::unused_self, reason = "the listener labels the gauge")
+    )]
+    fn publish(&self, role: Role, at: f64) {
+        #[cfg(feature = "metrics-core")]
+        metrics::gauge!(
+            "tls_certificate_expiry_timestamp_seconds",
+            "listener" => self.listener.clone(),
+            "certificate" => role.label()
+        )
+        .set(at);
+        #[cfg(not(feature = "metrics-core"))]
+        let _ = (role, at);
     }
 
     /// Sets the gauge, and warns once a day about a certificate within 30 days
@@ -129,14 +149,8 @@ impl ExpiryWatch {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         for role in Role::ALL {
             let held = &mut held[role as usize];
-            #[cfg(feature = "metrics-core")]
             if let Some(first) = held.expiries.first() {
-                metrics::gauge!(
-                    "tls_certificate_expiry_timestamp_seconds",
-                    "listener" => self.listener.clone(),
-                    "certificate" => role.label()
-                )
-                .set(first.at as f64);
+                self.publish(role, first.at as f64);
             }
             if let Some((first, count)) = held.warning(now) {
                 let days_left = first.at.saturating_sub(now).div_euclid(DAY);

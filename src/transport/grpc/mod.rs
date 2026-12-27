@@ -1923,6 +1923,10 @@ impl Wire {
                 if std::error::Error::source(&status).is_none() {
                     code = Some(if refused_for_size(&status) {
                         tonic::Code::OutOfRange
+                    } else if status.metadata().get(HOLD_EXPIRED).is_some() {
+                        // It may still be delivered, so it doesn't go again as
+                        // one a full receiver turned away does.
+                        tonic::Code::DeadlineExceeded
                     } else {
                         status.code()
                     });

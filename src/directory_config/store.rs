@@ -38,8 +38,9 @@ pub struct DirectoryConfigStore {
     write_mode: WriteMode,
     change_tx: broadcast::Sender<ChangeEvent>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Held through an edit, so the cache and git see edits in file order.
-    edits: tokio::sync::Mutex<()>,
+    /// Held from a read of the files to the cache's update, by an edit and by a
+    /// refresh, so neither puts an older table over the other's.
+    edits: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DirectoryConfigStore {
@@ -68,7 +69,7 @@ impl DirectoryConfigStore {
             write_mode,
             change_tx,
             shutdown_tx: None,
-            edits: tokio::sync::Mutex::new(()),
+            edits: Arc::default(),
         };
 
         // Initial load
@@ -95,6 +96,7 @@ impl DirectoryConfigStore {
 
         let cache = self.cache.clone();
         let timestamps = self.timestamps.clone();
+        let edits = Arc::clone(&self.edits);
         let directory = self.config.directory.clone();
         let interval = self.config.refresh_interval;
         let change_tx = self.change_tx.clone();
@@ -103,6 +105,7 @@ impl DirectoryConfigStore {
             refresh_loop(
                 cache,
                 timestamps,
+                edits,
                 directory,
                 interval,
                 change_tx,
@@ -213,7 +216,7 @@ impl DirectoryConfigStore {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let _editing = self.edits.lock().await;
+        let editing = self.edits.lock().await;
         let doc = edit_table(&file_path, true, |doc| {
             // A conflict placed nothing, so nothing is written or broadcast.
             set_yaml_key(doc, key, value).map_err(|prefix| DirectoryConfigError::KeyPathConflict {
@@ -231,6 +234,7 @@ impl DirectoryConfigStore {
             let mut cache = self.cache.write().await;
             cache.insert(table.to_string(), doc);
         }
+        drop(editing);
 
         // Git commit if applicable
         let (branch, commit) = self.maybe_git_commit(table, message).await?;
@@ -271,7 +275,7 @@ impl DirectoryConfigStore {
             return Err(DirectoryConfigError::TableNotFound(table.to_string()));
         }
 
-        let _editing = self.edits.lock().await;
+        let editing = self.edits.lock().await;
         let doc = edit_table(&file_path, false, |doc| {
             if remove_yaml_key(doc, key) {
                 return Ok(());
@@ -286,6 +290,7 @@ impl DirectoryConfigStore {
             let mut cache = self.cache.write().await;
             cache.insert(table.to_string(), doc);
         }
+        drop(editing);
 
         let (branch, commit) = self.maybe_git_commit(table, message).await?;
 
@@ -684,10 +689,19 @@ fn edit_table(
     let yaml = crate::yaml::to_string(&doc)
         .map_err(|e| DirectoryConfigError::SerializationError(e.message().to_string()))?;
 
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(yaml.as_bytes())?;
-    file.set_len(yaml.len() as u64)?;
-    file.sync_data()?;
+    let mut put = |text: &str| {
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)?;
+        file.sync_data()
+    };
+    if let Err(e) = put(&yaml) {
+        // A full disk can cut the new text short. The old one still has its room.
+        if let Err(undo) = put(&text) {
+            tracing::error!(file = %path.display(), error = %undo, "Can't put the table back");
+        }
+        return Err(e.into());
+    }
     Ok(doc)
 }
 

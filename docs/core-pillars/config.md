@@ -75,7 +75,7 @@ Every YAML file the cascade reads, every file `load_typed` reads, and every tabl
 
 ### Limits, lints and env typing
 
-A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line to a person at a terminal. It masks the value, or the whole line, unless the line is a plain `key: value` with no secret-looking key on it or above it.
+A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line to a person at a terminal. It masks the value, or the whole line, unless the line is a plain `key: value` with no secret-looking key on it or above it, and no bracket or quote is left open above it.
 
 `scalo::yaml::from_str_reporting` returns the keys the target type did not take and lints: indentation that is not a multiple of two, and plain leading-zero or `_`-separated numbers.
 

@@ -936,6 +936,16 @@ mod tests {
         assert_eq!(take(&mut receiver, 7).len(), 2);
     }
 
+    /// A cleanup job that takes the lock file stops no writes.
+    #[test]
+    fn a_roll_goes_on_without_the_lock_file() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, _receiver) = channel(&path, options(16)).unwrap();
+        std::fs::remove_file(path.join("send.lock")).unwrap();
+        sender.roll().unwrap();
+        assert!(path.join("1.q").exists());
+    }
+
     /// The committed position is saved every 250 entries however they are
     /// batched, and again on drop.
     #[test]

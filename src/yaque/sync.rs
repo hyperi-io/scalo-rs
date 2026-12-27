@@ -68,6 +68,31 @@ impl FileGuard {
     }
 }
 
+/// A queue's directory, as it was when the queue opened.
+pub(crate) struct Home {
+    path: PathBuf,
+    opened: std::fs::Metadata,
+}
+
+impl Home {
+    pub(crate) fn of(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            opened: std::fs::metadata(path)?,
+        })
+    }
+
+    /// Whether the directory at the path is still that one. It isn't while its
+    /// volume is unmounted, which leaves the bare mount point there.
+    pub(crate) fn in_place(&self) -> io::Result<bool> {
+        match std::fs::metadata(&self.path) {
+            Ok(there) => Ok(same_file(&there, &self.opened)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// Where the receiver may read up to in one segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Limit {

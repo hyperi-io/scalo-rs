@@ -297,7 +297,8 @@ impl InboundGate {
     pub fn evaluate(&self) -> Admit {
         let hold = self.pressure.should_hold();
         let expired = self.pressure.expired_holds();
-        if self.expired_seen.swap(expired, Ordering::AcqRel) != expired {
+        let is_new = self.expired_seen.swap(expired, Ordering::AcqRel) != expired;
+        if is_new && !self.pressure.is_kept() {
             self.open_window(false);
         } else if !hold {
             // The level released the latch, so a later hold must not inherit

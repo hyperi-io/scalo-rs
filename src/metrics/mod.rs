@@ -1508,10 +1508,12 @@ const UPKEEP_FLUSHES: usize = 16;
 #[cfg(feature = "metrics")]
 impl PeriodicTask for Upkeep {
     async fn tick(&mut self) -> Result<(), TickError> {
-        self.0.run_upkeep();
-        for _ in 0..UPKEEP_FLUSHES {
-            crossbeam_epoch::pin().flush();
-        }
+        grippo::tokio::off_worker(|| {
+            self.0.run_upkeep();
+            for _ in 0..UPKEEP_FLUSHES {
+                crossbeam_epoch::pin().flush();
+            }
+        });
         Ok(())
     }
 }

@@ -105,15 +105,20 @@ pub(crate) fn own_listener(endpoint: &str) -> Option<String> {
 }
 
 /// `text` with `endpoint`, where an exporter's error quotes it, cut to what
-/// [`shown`] gives. The exporter quotes it with no slash at its end, as
-/// [`append_signal_path`] builds it.
+/// [`shown`] gives. The exporter quotes it as [`append_signal_path`] builds it,
+/// with the signal path before a query, or with no slash at its end.
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 pub(crate) fn without_path(text: &str, endpoint: &str) -> String {
     let quoted = endpoint.trim_end_matches('/');
     if quoted.is_empty() {
         return text.to_owned();
     }
-    text.replace(quoted, &shown(endpoint))
+    let shown = shown(endpoint);
+    ["v1/traces", "v1/metrics"]
+        .iter()
+        .map(|signal| append_signal_path(endpoint, signal))
+        .chain([quoted.to_owned()])
+        .fold(text.to_owned(), |text, url| text.replace(&url, &shown))
 }
 
 /// `endpoint` as a log line shows it: its host and port, because a path can
@@ -349,6 +354,20 @@ mod tests {
             append_signal_path("http://collector:4318/v1/metrics/", "v1/metrics"),
             "http://collector:4318/v1/metrics"
         );
+    }
+
+    /// The exporter quotes the URL it was given, a key in its query included.
+    #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+    #[test]
+    fn a_quoted_signal_url_is_cut_to_its_host() {
+        let endpoint = "https://gateway.example/otlp?token=s3cr3t";
+        for signal in ["v1/traces", "v1/metrics"] {
+            let quoted = format!("invalid '{}': no", append_signal_path(endpoint, signal));
+            assert_eq!(
+                without_path(&quoted, endpoint),
+                "invalid 'gateway.example:443': no"
+            );
+        }
     }
 
     #[test]

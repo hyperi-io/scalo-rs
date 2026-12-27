@@ -245,22 +245,89 @@ fn plain_key(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether `lines` may leave a `{`, a `[` or a quoted value open, inside which
-/// indentation says nothing. A quote or a comment can hold a bracket and a `\\`
-/// can hold a quote, so a line with both counts as open, and nothing closes it.
+/// indentation says nothing. One left open is taken to stay so, and a line this
+/// can't read counts as leaving one.
 fn is_inside_a_value(lines: &[&str]) -> bool {
-    lines.iter().any(|line| {
-        let count = |wanted: [char; 2]| line.matches(wanted).count();
-        let (opened, closed) = (count(['{', '[']), count(['}', ']']));
-        let may_hide_one = opened > 0 && line.contains(['#', '"', '\'']);
-        let value = plain_key(line.trim_start()).map_or(*line, |(_, value)| value);
-        let value = value.trim_start_matches(['-', ' ']);
-        let is_quote_open = value
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\''))
-            .is_some_and(|quote| value.matches(quote).count() == 1 || value.contains('\\'));
-        opened > closed || may_hide_one || is_quote_open
-    })
+    !lines.iter().all(|line| is_whole(line))
+}
+
+/// Whether what `line` opens, it closes.
+fn is_whole(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    let key = plain_key(trimmed);
+    let mut value = key.map_or(trimmed, |(_, value)| value.trim_start());
+    while let Some(item) = value.strip_prefix("- ") {
+        value = item.trim_start();
+    }
+    let brackets = |of: [char; 2]| value.matches(of).count();
+    match value.chars().next() {
+        Some('"' | '\'') => past_quoted(value).is_some_and(ends),
+        Some('{' | '[') => past_flow(value).is_some_and(ends),
+        // A quote or a bracket inside plain text is only text.
+        Some(first) if key.is_some() && !"!&*?%@`".contains(first) => {
+            brackets(['{', '[']) <= brackets(['}', ']'])
+        }
+        _ => !value.contains(['{', '[', '}', ']', '"', '\'']),
+    }
+}
+
+/// Whether only a comment can follow a value.
+fn ends(rest: &str) -> bool {
+    rest.trim_start().is_empty() || (rest.starts_with(' ') && rest.trim_start().starts_with('#'))
+}
+
+/// What follows the quoted text `text` starts with, `None` when it stays open.
+fn past_quoted(text: &str) -> Option<&str> {
+    let mut chars = text.char_indices();
+    let (_, quote) = chars.next()?;
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' && quote == '"' {
+            chars.next();
+        } else if c == quote {
+            let rest = &text[at + 1..];
+            // `''` is a quote inside single-quoted text.
+            if quote != '\'' || !rest.starts_with('\'') {
+                return Some(rest);
+            }
+            chars.next();
+        }
+    }
+    None
+}
+
+/// What follows the `{..}` or `[..]` that `text` starts with, `None` when it
+/// stays open or holds a quote or a `#` where it could be read two ways.
+fn past_flow(text: &str) -> Option<&str> {
+    let (mut rest, mut depth, mut before) = (text, 0_usize, ' ');
+    while let Some(c) = rest.chars().next() {
+        if matches!(c, '"' | '\'') {
+            if !matches!(before, '{' | '[' | ',' | ':') {
+                return None;
+            }
+            rest = past_quoted(rest)?;
+            before = c;
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '#' => return None,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(rest);
+                }
+            }
+            _ => {}
+        }
+        if c != ' ' {
+            before = c;
+        }
+    }
+    None
 }
 
 /// Whether a line `index` sits under names a secret, or has no plain key.
@@ -308,4 +375,43 @@ fn printable(line: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line is whole when nothing it opens is left open.
+    #[test]
+    fn a_line_is_whole_when_it_closes_what_it_opens() {
+        for whole in [
+            "",
+            "# don't {",
+            "port: 1 # don't",
+            "note: it's fine",
+            "path: ${ROOT}/x",
+            "hosts: [\"a\", 'b']",
+            "hosts: [\"a]\", {k: 'it''s'}] # both",
+            "name: \"a \\\" b\"",
+            "- 'it''s'",
+            "- - plain",
+            "text: |",
+        ] {
+            assert!(is_whole(whole), "{whole}");
+        }
+        for open in [
+            "db: {password:",
+            "db}: {password:",
+            "db: { # }",
+            "password: 'it''s",
+            "password: \"a\\\"",
+            "\"password\": \"abc",
+            "db: !!str \"abc",
+            "hosts: [\"a]\"",
+            "hosts: [it's]",
+            "a: x{y",
+        ] {
+            assert!(!is_whole(open), "{open}");
+        }
+    }
 }

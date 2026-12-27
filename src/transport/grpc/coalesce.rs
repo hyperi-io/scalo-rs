@@ -523,7 +523,7 @@ mod tests {
 
     use super::super::batch::{record_to_proto, records_to_proto};
     use super::super::proto;
-    use super::super::{CoalesceConfig, GrpcConfig, GrpcTransport, as_field};
+    use super::super::{CoalesceConfig, GrpcConfig, GrpcTransport, HOLD_EXPIRED, as_field};
     use crate::compression::{Codec, Compression};
     use crate::transport::error::TransportError;
     use crate::transport::filter::{FilterAction, FilterRule};
@@ -545,7 +545,7 @@ mod tests {
         /// Answer such a request `Internal`.
         FailMarked,
         /// Accept, except for this many calls from the third with this code.
-        FailThird(usize, tonic::Code),
+        FailThird(usize, tonic::Code, bool),
     }
 
     /// The calls a recording receive server took, and the gate its answers
@@ -645,8 +645,13 @@ mod tests {
             calls.in_flight.fetch_sub(1, Ordering::SeqCst);
             let reply = *calls.reply.lock();
             match reply {
-                Reply::FailThird(times, code) if (3..3 + times).contains(&number) => {
-                    Err(Status::new(code, "not this one"))
+                Reply::FailThird(times, code, held) if (3..3 + times).contains(&number) => {
+                    let mut status = Status::new(code, "not this one");
+                    if held {
+                        let expired = tonic::metadata::MetadataValue::from_static("1");
+                        status.metadata_mut().insert(HOLD_EXPIRED, expired);
+                    }
+                    Err(status)
                 }
                 Reply::Accept | Reply::FailThird(..) => {
                     Ok(Response::new(proto::BatchAck { accepted }))
@@ -789,15 +794,18 @@ mod tests {
         let records = block(&names);
         let pairs: Vec<Vec<&str>> = names.chunks(2).map(<[_]>::to_vec).collect();
         for enabled in [true, false] {
-            for (times, code, is_taken) in [
-                (2, ResourceExhausted, true),
-                (usize::MAX - 3, ResourceExhausted, false),
-                (2, Unavailable, true),
-                (1, Cancelled, false),
+            // The last receiver held the call past its budget, so it may yet
+            // deliver it.
+            for (times, code, held, is_taken) in [
+                (2, ResourceExhausted, false, true),
+                (usize::MAX - 3, ResourceExhausted, false, false),
+                (2, Unavailable, false, true),
+                (1, Cancelled, false, false),
+                (1, Unavailable, true, false),
             ] {
-                let name = format!("joined {enabled}, {code:?} {times} times");
+                let name = format!("joined {enabled}, {code:?} {times} times, held {held}");
                 let (calls, uri) = recording(1_000).await;
-                *calls.reply.lock() = Reply::FailThird(times, code);
+                *calls.reply.lock() = Reply::FailThird(times, code, held);
                 let stage = CoalesceConfig {
                     enabled,
                     ..joining(1 << 16, 1)
@@ -828,7 +836,7 @@ mod tests {
                             .all(|record| pairs[2].contains(&&**record)),
                         "{name}: {again:?}"
                     );
-                    assert_eq!(again.is_empty(), code == Cancelled, "{name}");
+                    assert_eq!(again.is_empty(), code == Cancelled || held, "{name}");
                 }
             }
         }

@@ -49,7 +49,7 @@ use super::{TlsError, check_path};
 use crate::crypto::KeyShare;
 use crate::tls_config::{ClientAuth, ServerTlsConfig, TlsFailure};
 
-/// How often the expiries are looked at when `reload_interval_secs` is 0.
+/// How often the expiries are looked at, however long a reload is away.
 const EXPIRY_INTERVAL: Duration = Duration::from_hours(1);
 
 /// Code-side choices for a [`ServerTls`], as opposed to deployment config.
@@ -413,24 +413,37 @@ impl ServerTls {
     /// Poll the sources every `reload_interval_secs` and report the expiries
     /// while a clone is alive.
     fn spawn_upkeep(&self) {
-        let reloads = self.inner.config.reload_interval_secs > 0;
-        let period = if reloads {
-            Duration::from_secs(self.inner.config.reload_interval_secs)
-        } else {
-            EXPIRY_INTERVAL
-        };
-        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
+        let every = |period| {
             let mut ticker = tokio::time::interval(period);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await;
+            ticker
+        };
+        let period = Duration::from_secs(self.inner.config.reload_interval_secs);
+        let mut reload = (!period.is_zero()).then(|| every(period));
+        let mut expiry = every(EXPIRY_INTERVAL);
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            // The first tick of each is at once, and the load has just run.
+            expiry.tick().await;
+            if let Some(reload) = &mut reload {
+                reload.tick().await;
+            }
             loop {
-                ticker.tick().await;
+                let next_reload = async {
+                    match &mut reload {
+                        Some(reload) => reload.tick().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let is_reload = tokio::select! {
+                    _ = next_reload => true,
+                    _ = expiry.tick() => false,
+                };
                 let Some(inner) = weak.upgrade() else {
                     break;
                 };
                 let tls = ServerTls { inner };
-                if reloads {
+                if is_reload {
                     // reload logs and counts its own outcome.
                     let _ = tls.reload().await;
                 }

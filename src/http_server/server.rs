@@ -191,12 +191,7 @@ impl HttpServer {
             }
             (Some(tls), None) => Some(tls),
             (None, Some(config)) => {
-                let mut options = ServerTlsOptions::http()
-                    .with_connection(format!("http listener {}", self.config.bind_address));
-                if !self.config.enable_http2 {
-                    options.alpn_protocols = vec![b"http/1.1".to_vec()];
-                }
-                let loaded = ServerTls::load_with(&config, options).await;
+                let loaded = ServerTls::load_with(&config, tls_options(&self.config)).await;
                 Some(loaded.map_err(|e| HttpServerError::TlsConfig(e.to_string()))?)
             }
             (None, None) => None,
@@ -325,6 +320,18 @@ impl Prepared {
         )
         .await
     }
+}
+
+/// The options for the config's own `tls` section: `h2` is offered only when it
+/// is served.
+#[cfg(feature = "tls")]
+fn tls_options(config: &HttpServerConfig) -> ServerTlsOptions {
+    let mut options =
+        ServerTlsOptions::http().with_connection(format!("http listener {}", config.bind_address));
+    if !config.enable_http2 {
+        options.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
+    options
 }
 
 /// Serve until `shutdown`, then drain for at most `shutdown_timeout`.
@@ -527,6 +534,21 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_offers_h2_only_when_it_is_served() {
+        for (enable_http2, want) in [
+            (true, vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+            (false, vec![b"http/1.1".to_vec()]),
+        ] {
+            let config = HttpServerConfig {
+                enable_http2,
+                ..HttpServerConfig::default()
+            };
+            assert_eq!(tls_options(&config).alpn_protocols, want, "{enable_http2}");
+        }
+    }
 
     /// A route that records whether it ran, behind a server with this body cap.
     fn capped_ingest(max_body_bytes: usize) -> (Router, Arc<AtomicBool>) {

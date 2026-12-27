@@ -2023,12 +2023,12 @@ mod tests {
         tiered.reset_circuit().await;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while tiered.spool_len().await == 3 {
+        // The count drops before the bytes do.
+        while (tiered.spool_len().await, tiered.spool_bytes()) != (1, room) {
             assert!(std::time::Instant::now() < deadline, "never set aside");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(entries_with_prefix(&path, "corrupt-").len(), 1);
-        assert_eq!((tiered.spool_len().await, tiered.spool_bytes()), (1, room));
         tiered.shutdown().await;
     }
 

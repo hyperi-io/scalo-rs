@@ -154,8 +154,9 @@ impl BlockPieces<'_> {
     }
 
     /// End the sink call in progress, which took its block when `is_sunk`,
-    /// unless its own pieces say otherwise.
-    fn end_call(&self, is_sunk: bool) {
+    /// unless its own pieces say otherwise. A block with no records says nothing
+    /// about the downstream.
+    fn end_call(&self, is_sunk: bool, is_empty: bool) {
         let (began, pieces) = {
             let mut call = self.call.lock();
             (call.began, call.pieces.take())
@@ -169,7 +170,7 @@ impl BlockPieces<'_> {
                     pieces.finalizer.seal();
                 }
             }
-            None if is_sunk => self.retry.sink_took(),
+            None if is_sunk && !is_empty => self.retry.sink_took(),
             None => {}
         }
     }
@@ -544,6 +545,8 @@ enum SinkEnd {
     Expired,
     /// The sink still refused it when the retry window after shutdown closed.
     Abandoned,
+    /// The DLQ closed before it held the dead letters.
+    Unplaced,
 }
 
 /// Sleep until `at`, or forever when there is none.
@@ -775,6 +778,9 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         self.screen_out(&mut out.records, &mut dead);
         match self.dead_letter(dead, pieces, give_up).await? {
             SinkEnd::Sunk => {}
+            // A sink that commits would release dead letters no DLQ holds.
+            SinkEnd::Unplaced
+                if self.commit != CommitMode::SinkManaged || self.mode == AckMode::AtReceipt => {}
             end => return Ok(end),
         }
         if !self.commit.wants_sink(&out) {
@@ -791,7 +797,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 piece.report(DeliveryStatus::Errored);
                 Ok(SinkEnd::Expired)
             }
-            Ok(SinkEnd::Abandoned) => Ok(SinkEnd::Abandoned),
+            Ok(end) => Ok(end),
             Err(e) => {
                 tracing::error!(error = %e, "Sink failed (pipeline) -- terminal, stopping the run loop");
                 Err(e)
@@ -821,7 +827,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
     {
         let WorkBatch { records, .. } = batch;
         match self.dead_letter(dead, pieces, give_up).await? {
-            SinkEnd::Sunk => {}
+            SinkEnd::Sunk | SinkEnd::Unplaced => {}
             end => return Ok(end),
         }
         let mut sub_blocks = SubBlockDrain::new(records, sub_block_bytes);
@@ -841,7 +847,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 .collect();
             self.screen_out(&mut out.records, &mut dead);
             match self.dead_letter(dead, pieces, give_up).await? {
-                SinkEnd::Sunk => {}
+                SinkEnd::Sunk | SinkEnd::Unplaced => {}
                 end => return Ok(end),
             }
             if out.records.is_empty() {
@@ -855,7 +861,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                         .dead_letter(pieces.take_refused(), pieces, give_up)
                         .await?
                     {
-                        SinkEnd::Sunk => {}
+                        SinkEnd::Sunk | SinkEnd::Unplaced => {}
                         end => return Ok(end),
                     }
                 }
@@ -863,7 +869,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                     piece.report(DeliveryStatus::Errored);
                     return Ok(SinkEnd::Expired);
                 }
-                Ok(SinkEnd::Abandoned) => return Ok(SinkEnd::Abandoned),
+                Ok(end) => return Ok(end),
                 Err(e) => {
                     tracing::error!(error = %e, "Sink failed (pipeline streaming) -- terminal, stopping the run loop");
                     return Err(e);
@@ -995,7 +1001,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             });
         }
         match placement.end {
-            PlacementEnd::Closed => (Some(DeliveryStatus::Errored), SinkEnd::Sunk),
+            PlacementEnd::Closed => (Some(DeliveryStatus::Errored), SinkEnd::Unplaced),
             PlacementEnd::GaveUp => (Some(DeliveryStatus::Errored), SinkEnd::Expired),
             PlacementEnd::Abandoned => (None, SinkEnd::Abandoned),
             PlacementEnd::Settled => {
@@ -1026,6 +1032,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
         SinkFut: std::future::Future<Output = Result<(), EngineError>>,
     {
         let mut failures = 0_u32;
+        let is_empty = batch.records.is_empty();
         loop {
             // An attempt still pending at the hold deadline or when the retry
             // window closes is dropped, so a hung sink cannot hold shutdown.
@@ -1035,13 +1042,13 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
                 biased;
                 result = self.retry.watched(began, sink(batch, pieces)) => result,
                 () = until(give_up) => {
-                    pieces.end_call(false);
+                    pieces.end_call(false, is_empty);
                     self.retry.sink_unconfirmed(began);
                     return Ok(SinkEnd::Expired);
                 }
                 () = self.retry.closed() => return Ok(SinkEnd::Abandoned),
             };
-            pieces.end_call(result.is_ok());
+            pieces.end_call(result.is_ok(), is_empty);
             match result {
                 Ok(()) => {
                     note_recovered("sink", failures);
