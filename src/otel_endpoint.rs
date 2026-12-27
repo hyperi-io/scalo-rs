@@ -227,13 +227,12 @@ fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
 ///
 /// gRPC has no per-signal path, so this applies to the HTTP protocol only.
 pub(crate) fn append_signal_path(endpoint: &str, signal_path: &str) -> String {
-    if strip_signal_path(endpoint, signal_path).is_some() {
-        return endpoint.trim_end_matches('/').to_owned();
-    }
     let (base, query) = split_query(endpoint);
     let trimmed = base.trim_end_matches('/');
     if strip_signal_path(trimmed, signal_path).is_some() {
         format!("{trimmed}{query}")
+    } else if strip_signal_path(query, signal_path).is_some() {
+        endpoint.to_owned()
     } else {
         format!("{trimmed}/{signal_path}{query}")
     }
@@ -388,6 +387,10 @@ mod tests {
             (
                 "https://gateway.example/forward?url=http://collector:4318/v1/traces",
                 "https://gateway.example/forward?url=http://collector:4318/v1/traces",
+            ),
+            (
+                "https://gateway.example/v1/traces/?url=http://collector:4318/v1/traces/",
+                "https://gateway.example/v1/traces?url=http://collector:4318/v1/traces/",
             ),
         ] {
             assert_eq!(append_signal_path(endpoint, "v1/traces"), want);

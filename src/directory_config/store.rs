@@ -241,23 +241,20 @@ impl DirectoryConfigStore {
         }
         drop(editing);
 
-        // Git commit if applicable
-        let (branch, commit) = self.maybe_git_commit(table, message, committing).await?;
-
-        let result = WriteResult {
-            table: table.to_string(),
-            operation: ChangeOperation::Updated,
-            branch,
-            commit,
-        };
-
-        // Broadcast change
+        // Before the commit, so a caller that goes away during it, or a commit that
+        // fails, leaves no change in service that nobody was told of.
         let _ = self.change_tx.send(ChangeEvent {
             table: table.to_string(),
             operation: ChangeOperation::Updated,
         });
 
-        Ok(result)
+        let (branch, commit) = self.maybe_git_commit(table, message, committing).await?;
+        Ok(WriteResult {
+            table: table.to_string(),
+            operation: ChangeOperation::Updated,
+            branch,
+            commit,
+        })
     }
 
     /// Delete a key from a table.
@@ -298,21 +295,18 @@ impl DirectoryConfigStore {
         }
         drop(editing);
 
-        let (branch, commit) = self.maybe_git_commit(table, message, committing).await?;
-
-        let result = WriteResult {
-            table: table.to_string(),
-            operation: ChangeOperation::Deleted,
-            branch,
-            commit,
-        };
-
         let _ = self.change_tx.send(ChangeEvent {
             table: table.to_string(),
             operation: ChangeOperation::Deleted,
         });
 
-        Ok(result)
+        let (branch, commit) = self.maybe_git_commit(table, message, committing).await?;
+        Ok(WriteResult {
+            table: table.to_string(),
+            operation: ChangeOperation::Deleted,
+            branch,
+            commit,
+        })
     }
 
     /// Subscribe to change events for a specific table (or all tables).

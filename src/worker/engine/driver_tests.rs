@@ -3572,6 +3572,65 @@ async fn an_unconfirmed_block_at_shutdown_is_released_once() {
     }
 }
 
+/// Under `SinkManaged` a block the sink took is never released here, when
+/// routing its refusals fails or the run future is dropped too. One it kept
+/// refusing until the hold ended is, so the sender is answered.
+#[tokio::test(start_paused = true)]
+async fn only_a_block_the_sink_did_not_take_is_released_here() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        RouteFails,
+        RunDropped,
+        SinkRefuses,
+    }
+    for case in [Case::RouteFails, Case::RunDropped, Case::SinkRefuses] {
+        let source =
+            HeldSource::new(AckKind::Push, vec![vec![0]]).holding_for(Duration::from_secs(2));
+        let shutdown = CancellationToken::new();
+        let kept = parking_lot::Mutex::new(Vec::new());
+        let engine =
+            default_engine().with_filter_dlq_policy(FilterDlqPolicy::Route(Arc::new(|_entries| {
+                Err(EngineError::DlqRouteFailed("down".into()))
+            })));
+        let run = engine
+            .pipeline(&source)
+            .commit(CommitMode::SinkManaged)
+            .shutdown(shutdown.clone())
+            .run_with_pieces(
+                |batch, _scope| Ok(batch),
+                |out: &WorkBatch<_>, pieces: &BlockPieces<'_>| {
+                    std::future::ready(match case {
+                        Case::RouteFails => {
+                            pieces.refusals().dead_letter(&out.records[0], "poison");
+                            Ok(())
+                        }
+                        Case::RunDropped => {
+                            kept.lock().push(pieces.piece());
+                            Ok(())
+                        }
+                        Case::SinkRefuses => {
+                            Err(crate::transport::TransportError::Backpressure.into())
+                        }
+                    })
+                },
+            );
+        // Shorter than the hold in the case that drops the run.
+        let limit = Duration::from_secs(if case == Case::RunDropped { 1 } else { 5 });
+        let ended = tokio::time::timeout(limit, run).await;
+        assert_eq!(
+            matches!(ended, Ok(Err(_))),
+            case == Case::RouteFails,
+            "{case:?}"
+        );
+        let released = if case == Case::SinkRefuses {
+            vec![(vec![0], DeliveryStatus::Errored)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(source.released(), released, "{case:?}");
+    }
+}
+
 /// A source that ignores `close()` and waits forever cannot hold shutdown:
 /// the drain gives up once nothing has arrived for `DRAIN_IDLE_LIMIT`.
 #[tokio::test(start_paused = true)]

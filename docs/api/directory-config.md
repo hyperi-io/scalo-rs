@@ -91,7 +91,9 @@ File-level locking uses `std::fs::File::{lock,unlock}`, with no third-party lock
 With the `directory-config-git` feature and a directory that is a git
 repository, each `set` / `delete_key` commits the file through `libgit2`, and
 pushes when `git_push` is set. The optional `message` argument is the commit
-message, `config: update <table>` by default.
+message, `config: update <table>` by default. The commit holds that table alone, so anything else staged stays staged.
+
+Give a repository one store. A second store or process that switches its branch can discard an edit before it is committed.
 
 A push reaches a `file://`, `http://` or `git://` remote. For `https://`, the app adds `git2` to its own dependencies with the `https` feature, which links OpenSSL outside scalo's TLS profiles. `ssh://` isn't supported.
 

@@ -190,13 +190,15 @@ impl OtlpConfig {
                     .into_iter()
                     .find_map(|named| strip_signal_path(url, named.path()))
             };
-            // The signal path may end a query parameter, for a gateway that forwards to it.
-            if let Some(base) = strip(endpoint.as_ref()) {
-                return Ok(format!("{base}{}", signal.path()));
-            }
             let (path, query) = split_query(&endpoint);
-            let base = strip(path).unwrap_or(path);
-            format!("{}{query}", append_signal_path(base, signal.path()))
+            match (strip(path), strip(query)) {
+                // A gateway that forwards to the URL its query ends in.
+                (None, Some(forward)) => format!("{path}{forward}{}", signal.path()),
+                (base, _) => format!(
+                    "{}{query}",
+                    append_signal_path(base.unwrap_or(path), signal.path())
+                ),
+            }
         } else {
             endpoint.to_string()
         })
@@ -385,6 +387,7 @@ mod tests {
 
     /// The logs and metrics URLs and client TLS each endpoint and section
     /// give, and the settings refused before anything is dialled.
+    #[expect(clippy::too_many_lines, reason = "one row per case")]
     #[test]
     fn the_endpoint_and_tls_section_give_the_url_and_trust() {
         type Want = Result<(&'static str, &'static str, Option<ClientTls>), &'static str>;
@@ -438,6 +441,24 @@ mod tests {
                 Ok((
                     "http://gateway:80/f?url=http://collector:4318/v1/logs",
                     "http://gateway:80/f?url=http://collector:4318/v1/metrics",
+                    None,
+                )),
+            ),
+            (
+                "an http url naming a signal path before its query too",
+                OtlpConfig::http("http://gateway:80/v1/logs?url=http://collector:4318/v1/logs"),
+                Ok((
+                    "http://gateway:80/v1/logs?url=http://collector:4318/v1/logs",
+                    "http://gateway:80/v1/metrics?url=http://collector:4318/v1/logs",
+                    None,
+                )),
+            ),
+            (
+                "an http url with a double slash before the signal path",
+                OtlpConfig::http("http://collector:4318//v1/logs"),
+                Ok((
+                    "http://collector:4318/v1/logs",
+                    "http://collector:4318/v1/metrics",
                     None,
                 )),
             ),

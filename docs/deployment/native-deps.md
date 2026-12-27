@@ -181,7 +181,7 @@ What each host needs installed:
 | local dev build | `librdkafka-dev` |
 | runtime host, the image | the app's own packages, nothing for scalo |
 
-`directory-config-git` compiles libgit2 from source, so the build host needs a C compiler. It ignores an installed `libgit2-dev` unless `LIBGIT2_NO_VENDOR=1` is set.
+`directory-config-git` compiles libgit2 from source, so the build host needs a C compiler. It ignores an installed `libgit2-dev`. `LIBGIT2_NO_VENDOR=1` links the system's libgit2 2.0 instead, and fails the build without one.
 
 `NativeDepsContract` describes the **runtime** side only -- what ships
 in the image. hyperi-ci handles build-host packages separately by
