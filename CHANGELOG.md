@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.89](https://github.com/hyperi-io/scalo-rs/compare/v2.14.88...v2.14.89) (2026-12-27)
+
+### Bug Fixes
+
+* pin the APT signing key and private spool files ([a623c49](https://github.com/hyperi-io/scalo-rs/commit/a623c4929c4711ed36054210145a798b2e7f075f))
+* publish the pinned APT signing key ([1b85075](https://github.com/hyperi-io/scalo-rs/commit/1b85075bf44adcbbf8e9773a66753a67ecc9ba93))
+* publish the pinned APT signing key ([17ee88b](https://github.com/hyperi-io/scalo-rs/commit/17ee88bba0f87a095d6b0ac085a32a467280681c))
+
 ## [2.14.88](https://github.com/hyperi-io/scalo-rs/compare/v2.14.87...v2.14.88) (2026-12-27)
 
 ### Bug Fixes
