@@ -777,7 +777,7 @@ impl<R: TransportReceiver> BlockRun<'_, R> {
             SinkEnd::Sunk => {}
             end => return Ok(end),
         }
-        if out.records.is_empty() {
+        if !self.commit.wants_sink(&out) {
             return Ok(SinkEnd::Sunk);
         }
         let piece = pieces.finalizer.piece();

@@ -268,7 +268,8 @@ impl InboundGate {
     /// every gate on the latch, whichever caller the latch itself admitted.
     /// The window resumes the source once and returns [`Admit::Yes`] until
     /// [`note_received`](Self::note_received) reports a receive that returned
-    /// a record, or 2 s pass. A resumed source has to fetch before it returns
+    /// a record, 2 s pass, or a source whose hold doesn't expire reads above
+    /// `resume_below`. A resumed source has to fetch before it returns
     /// anything, so the first receive after the resume is often empty. Once
     /// the window closes, the next evaluation pauses again if the latch
     /// re-armed.
@@ -305,8 +306,9 @@ impl InboundGate {
                 self.chance_spent.store(false, Ordering::Release);
             }
             self.close_window();
-        } else if self.in_second_chance() {
-            if self.slice_is_out_at_the_limit() || self.pressure.is_kept() {
+        } else if self.release_window.load(Ordering::Acquire) != 0 {
+            let is_spent = self.in_second_chance() && self.slice_is_out_at_the_limit();
+            if is_spent || self.pressure.is_kept() {
                 self.close_window();
             }
         } else if self.earns_second_chance() {
@@ -931,7 +933,8 @@ mod tests {
     }
 
     /// A source whose hold doesn't expire gets its pause at once, and ends a
-    /// second chance that another source's hold opened.
+    /// second chance or an expired hold's window that another source's hold
+    /// opened.
     #[test]
     fn a_hold_that_does_not_expire_gives_no_second_chance() {
         use crate::governor::AckHeldSource;
@@ -939,13 +942,15 @@ mod tests {
         let mem = Arc::new(MockSource::new(0.10, true));
         let held = Arc::new(AtomicU64::new(0));
         let uploads = AckHeldSource::new(Arc::clone(&held), 100).without_expiry();
-        let pressure = Arc::new(UnifiedPressure::new(
+        let now = Arc::new(AtomicU64::new(0));
+        let pressure = UnifiedPressure::new(
             vec![
                 Arc::clone(&mem) as Arc<dyn PressureSource>,
                 Arc::new(uploads),
             ],
             Hysteresis::new(0.80, 0.65).expect("valid band"),
-        ));
+        );
+        let pressure = Arc::new(pressure.with_manual_clock(Arc::clone(&now)));
         let (gate, counter) = counting_gate(&pressure);
         assert_eq!(gate.evaluate(), Admit::Yes);
         gate.note_received(0);
@@ -960,6 +965,15 @@ mod tests {
         held.store(100, Ordering::Relaxed);
         assert_eq!(gate.evaluate(), Admit::Hold, "ended");
         assert_eq!(counter.pauses(), 2);
+
+        held.store(0, Ordering::Relaxed);
+        now.store(30 * SECOND, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Yes, "expired");
+        gate.note_received(0);
+        assert_eq!(gate.evaluate(), Admit::Yes, "its window is open");
+        held.store(100, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Hold, "ended");
+        assert_eq!(counter.pauses(), 3);
     }
 
     /// A busy partition returns records before a large fetch of another lands,

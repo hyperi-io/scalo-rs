@@ -225,49 +225,78 @@ async fn auto_commits_after_sink_ok() {
     assert_eq!(transport.committed_sequence(), 2);
 }
 
-/// `CommitMode::SinkManaged` leaves the commit to the sink -- the engine
-/// does not commit.
+/// `CommitMode::SinkManaged` leaves the commit to the sink, so the sink is
+/// handed the tokens of a block with every record filtered out. Under `Auto`
+/// the engine commits that block and the sink never sees it.
 #[tokio::test]
-async fn sink_managed_does_not_commit_in_engine() {
-    let transport = mem_transport(50);
-    transport
-        .inject(None, br#"{"a":1}"#.to_vec())
-        .await
-        .unwrap(); // seq 0
-    transport
-        .inject(None, br#"{"b":2}"#.to_vec())
-        .await
-        .unwrap(); // seq 1
-    // Drain seq 0 so the block carries seq 1 -- a commit would push the
-    // sequence past its initial 0.
-    let _ = transport.recv(1).await.unwrap();
+async fn sink_managed_hands_the_sink_every_block_and_commits_none() {
+    type Batch = WorkBatch<crate::transport::memory::MemoryToken>;
 
-    let engine = default_engine();
-    let shutdown = CancellationToken::new();
-    cancel_after(shutdown.clone(), 200);
-
-    engine
-        .run_workbatch(
-            &transport,
-            shutdown,
-            |batch, _scope| Ok(batch),
-            // Sink does NOT commit here -- it could, but we prove the engine
-            // does not commit on its behalf.
-            |_out: &WorkBatch<_>| async { Ok(()) },
+    for (commit, is_pipeline, seen_by_sink, committed) in [
+        (
             CommitMode::SinkManaged,
-            None::<(
-                Duration,
-                fn() -> std::future::Ready<Result<(), EngineError>>,
-            )>,
-        )
-        .await
-        .unwrap();
+            false,
+            vec![(0, vec![0, 1]), (1, vec![2])],
+            vec![],
+        ),
+        (
+            CommitMode::SinkManaged,
+            true,
+            vec![(0, vec![0, 1]), (1, vec![2])],
+            vec![],
+        ),
+        (CommitMode::Auto, false, vec![(1, vec![2])], vec![0, 1, 2]),
+        (CommitMode::Auto, true, vec![(1, vec![2])], vec![0, 1, 2]),
+    ] {
+        let case = format!("{commit:?}, pipeline {is_pipeline}");
+        let source = HeldSource::new(AckKind::Pull, vec![vec![0, 1], vec![2]]);
+        let engine = default_engine();
+        let shutdown = CancellationToken::new();
+        let seen = parking_lot::Mutex::new(Vec::new());
+        let process = |mut batch: Batch, _scope: &BatchScope<'_>| {
+            if batch.commit_tokens.len() == 2 {
+                batch.records.clear();
+            }
+            Ok(batch)
+        };
+        let sink = |out: &Batch| {
+            let seqs: Vec<u64> = out.commit_tokens.iter().map(|t| t.seq).collect();
+            if seqs == [2] {
+                shutdown.cancel();
+            }
+            seen.lock().push((out.records.len(), seqs));
+            std::future::ready(Ok(()))
+        };
 
-    assert_eq!(
-        transport.committed_sequence(),
-        0,
-        "SinkManaged: engine must not commit -- sequence stays at initial 0"
-    );
+        let run = async {
+            if is_pipeline {
+                engine
+                    .pipeline(&source)
+                    .commit(commit)
+                    .shutdown(shutdown.clone())
+                    .run(process, sink)
+                    .await
+            } else {
+                engine
+                    .run_workbatch(
+                        &source,
+                        shutdown.clone(),
+                        process,
+                        sink,
+                        commit,
+                        no_ticker(),
+                    )
+                    .await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the last block never reached the sink"))
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+
+        assert_eq!(*seen.lock(), seen_by_sink, "{case}: blocks the sink saw");
+        assert_eq!(*source.commits.lock(), committed, "{case}: engine commits");
+    }
 }
 
 /// The ticker fires on its interval. Shutdown stops the loop cleanly.

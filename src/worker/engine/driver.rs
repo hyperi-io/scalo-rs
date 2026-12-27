@@ -67,7 +67,7 @@ use crate::backoff::Backoff;
 use crate::transport::codec::{self, ParsedPayload};
 use crate::transport::filter::FilteredDlqEntry;
 use crate::transport::{
-    Record, RecvLimits, TransportError, TransportReceiver, TransportResult, WorkBatch,
+    CommitToken, Record, RecvLimits, TransportError, TransportReceiver, TransportResult, WorkBatch,
 };
 
 /// When the driver commits the input source acks.
@@ -86,7 +86,18 @@ pub enum CommitMode {
     /// handed the block (which carries `commit_tokens`) and decides when to
     /// acknowledge (e.g. after a downstream flush). The deferred-commit shape of
     /// the former async run loop, lifted onto the block.
+    ///
+    /// A block whose records were all filtered or dead-lettered still reaches
+    /// the sink, with no records, because its tokens are the sink's to commit.
     SinkManaged,
+}
+
+impl CommitMode {
+    /// Whether `out` goes to the sink: it has records, or tokens only the sink
+    /// can commit.
+    pub(super) fn wants_sink<T: CommitToken>(self, out: &WorkBatch<T>) -> bool {
+        !out.records.is_empty() || (self == Self::SinkManaged && !out.commit_tokens.is_empty())
+    }
 }
 
 /// Per-batch context the driver lends the process closure for one call.
@@ -1627,12 +1638,10 @@ impl BatchEngine {
         // sink failure therefore holds THIS block and re-sinks it with backoff.
         // Any other sink failure stops the run loop with the block uncommitted.
         // Skip the sink when there is nothing to send (e.g. every record in the
-        // block was filtered out): the sink has no work, but the block's
-        // commit_tokens -- which include the filtered records' acks -- must still
-        // be committed below so the source advances past them. (The streaming
-        // path gets this for free: a zero-record block runs zero sub-blocks and
-        // still commits once at the end.)
-        if !out_batch.records.is_empty() {
+        // block was filtered out). The block's commit_tokens, which include the
+        // filtered records' acks, are still committed below, or by the sink
+        // under SinkManaged, so the source advances past them.
+        if commit.wants_sink(&out_batch) {
             match sink_until_delivered(sink, &out_batch, retry).await {
                 Ok(Delivery::Sunk) => {}
                 // Uncommitted, so the source re-delivers it.

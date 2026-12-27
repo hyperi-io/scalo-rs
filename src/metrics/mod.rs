@@ -641,8 +641,8 @@ fn install_recorders(
 /// How long [`MetricsManager::stop_server`] waits for open connections.
 pub const SERVER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// What stops when its last holder drops it: the listener, the gauge refresh
-/// and OTLP push.
+/// What stops when its last holder drops it: the listener, the histogram
+/// upkeep, the gauge refresh and OTLP push.
 #[derive(Default)]
 struct Background {
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -653,6 +653,9 @@ struct Background {
     /// Stops the process and container gauge refresh when dropped. It runs
     /// while OTLP push or the server does, whichever started it.
     gauge_refresh: Option<DropGuard>,
+    /// Stops the histogram [`Upkeep`] when dropped.
+    #[cfg(feature = "metrics")]
+    upkeep: Option<DropGuard>,
 }
 
 /// Keeps a manager's listener, gauge refresh and OTLP push running after the
@@ -799,7 +802,21 @@ impl MetricsManager {
         if manager.exporting() {
             manager.start_gauge_refresh();
         }
+        #[cfg(feature = "metrics")]
+        if let Some(handle) = &manager.handle {
+            manager.start_upkeep(handle.clone());
+        }
         manager
+    }
+
+    /// Run the histogram [`Upkeep`] on the current Tokio runtime, in place of
+    /// one started earlier, whose runtime may be gone. With no runtime none
+    /// starts until a listener does.
+    #[cfg(feature = "metrics")]
+    fn start_upkeep(&self, handle: PrometheusHandle) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.background().upkeep = Some(spawn_upkeep(handle));
+        }
     }
 
     /// Whether this manager's OTLP push is running.
@@ -1109,6 +1126,7 @@ impl MetricsManager {
             })?
             .clone();
         self.start_gauge_refresh();
+        self.start_upkeep(handle.clone());
         let readiness_fn = self.readiness_fn.clone();
         #[cfg(feature = "scaling")]
         let scaling_pressure = self.scaling_pressure.clone();
@@ -1180,11 +1198,12 @@ impl MetricsManager {
             })?
             .clone();
         self.start_gauge_refresh();
+        self.start_upkeep(handle.clone());
 
-        let app = self.build_router(handle.clone(), extra_routes);
+        let app = self.build_router(handle, extra_routes);
 
         let task = tokio::spawn(async move {
-            run_axum_server(listener, app, handle, shutdown_rx).await;
+            run_axum_server(listener, app, shutdown_rx).await;
         });
         self.background().server_task = Some(task);
 
@@ -1376,7 +1395,6 @@ async fn run_server(
     readiness_fn: ReadinessSlot,
     #[cfg(feature = "scaling")] scaling_pressure: ScalingPressureSlot,
 ) {
-    let _upkeep = spawn_upkeep(handle.clone());
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     // Owned, so connections still open at shutdown are aborted with the loop.
     let mut tasks = tokio::task::JoinSet::new();
@@ -1422,9 +1440,9 @@ async fn run_server(
     }
 }
 
-/// How often the listener drains recorded histogram samples into their
-/// buckets. A recorder built with `build_recorder` keeps every sample until a
-/// render or an upkeep runs, so an unscraped service would hold them all.
+/// How often a manager drains recorded histogram samples into their buckets. A
+/// recorder built with `build_recorder` keeps every sample until a render or
+/// an upkeep runs, so an unscraped service would hold them all.
 #[cfg(feature = "metrics")]
 const PROMETHEUS_UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -1697,11 +1715,8 @@ fn memory_pressure_response(slot: &MemoryGuardSlot) -> axum::response::Response 
 async fn run_axum_server(
     listener: TcpListener,
     app: axum::Router,
-    handle: PrometheusHandle,
     shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let _upkeep = spawn_upkeep(handle);
-
     let limits = crate::http_server::serve::Limits {
         max_open_connections: MAX_CONNECTIONS,
         header_read_timeout: Some(REQUEST_READ_TIMEOUT),

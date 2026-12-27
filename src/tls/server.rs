@@ -32,20 +32,21 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use rustls::crypto::CryptoProvider;
 use rustls::server::danger::ClientCertVerifier;
-use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::server::{Acceptor, ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
-use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor};
 
 use super::profile::ProfileSettings;
+use super::refusal::{Offer, Refusal, RefusalLog};
 use super::{TlsError, check_path};
 use crate::crypto::KeyShare;
-use crate::tls_config::{ClientAuth, ServerTlsConfig};
+use crate::tls_config::{ClientAuth, ServerTlsConfig, TlsFailure};
 
 /// Code-side choices for a [`ServerTls`], as opposed to deployment config.
 #[derive(Debug, Clone, Default)]
@@ -149,6 +150,7 @@ struct Inner {
     resolver: Arc<CertResolver>,
     server_config: ArcSwap<ServerConfig>,
     state: Mutex<ReloadState>,
+    refusals: RefusalLog,
 }
 
 /// What the last successful load read, and the reload failure being reported.
@@ -239,6 +241,7 @@ impl ServerTls {
                     client_ca: material.client_ca(),
                     failure: None,
                 }),
+                refusals: RefusalLog::default(),
             }),
         };
         tls.spawn_reload();
@@ -284,7 +287,8 @@ impl ServerTls {
     /// success, `exception` holding the exception's name or `none`, and
     /// `tls_handshake_failures_total{reason}` on failure. A TLS 1.2 handshake
     /// is warned and counted on `tls_tls12_handshakes_total` as well. `peer`
-    /// goes into the failure's log and security event.
+    /// goes into the failure's log and security event. What a client offered is
+    /// logged when the listener accepts none of it, once an hour an address.
     ///
     /// # Errors
     ///
@@ -299,7 +303,13 @@ impl ServerTls {
         IO: AsyncRead + AsyncWrite + Unpin,
     {
         let limit = self.handshake_timeout();
-        match tokio::time::timeout(limit, self.acceptor().accept(io)).await {
+        let mut offer = None;
+        let handshake = async {
+            let start = LazyConfigAcceptor::new(Acceptor::default(), io).await?;
+            offer = Some(Offer::of(&start.client_hello()));
+            start.into_stream(self.server_config()).await
+        };
+        match tokio::time::timeout(limit, handshake).await {
             Ok(Ok(stream)) => {
                 let (_, connection) = stream.get_ref();
                 record_handshake(
@@ -310,11 +320,21 @@ impl ServerTls {
                 Ok(stream)
             }
             Ok(Err(e)) => {
-                record_handshake_failure("error", peer, &e.to_string());
+                let refusal = Refusal::of(&e);
+                self.inner.refusals.record(refusal, peer, &e.to_string());
+                if refusal == Refusal::Offer
+                    && let (Some(offer), Some(peer)) = (&offer, peer)
+                {
+                    let why = TlsFailure::find(&e, &self.inner.settings)
+                        .map_or_else(|| e.to_string(), |failure| failure.to_string());
+                    let connection = self.inner.options.connection.as_deref().unwrap_or("");
+                    self.inner.refusals.log_offer(connection, peer, offer, &why);
+                }
                 Err(HandshakeError::Failed(e))
             }
             Err(_) => {
-                record_handshake_failure("timeout", peer, "handshake_timeout");
+                let refusals = &self.inner.refusals;
+                refusals.record(Refusal::Timeout, peer, "handshake_timeout");
                 Err(HandshakeError::Timeout(limit))
             }
         }
@@ -736,31 +756,6 @@ fn record_handshake(
             "exception" => settings.exception_name().unwrap_or(crate::crypto::NO_EXCEPTION).to_string()
         )
         .increment(1);
-    }
-}
-
-/// Shortest gap between two logged handshake failures, in ms.
-#[cfg(feature = "logger")]
-const FAILURE_LOG_INTERVAL_MS: u64 = 10_000;
-
-/// When a handshake failure was last logged. The peer is not part of it: a scan
-/// from many addresses is one line, not one a source.
-#[cfg(feature = "logger")]
-static FAILURE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Count a failed handshake, and log its security event for the first in 10 s.
-fn record_handshake_failure(reason: &'static str, peer: Option<SocketAddr>, detail: &str) {
-    tracing::debug!(peer = ?peer, reason, error = detail, "TLS handshake failed");
-    #[cfg(feature = "metrics-core")]
-    metrics::counter!("tls_handshake_failures_total", "reason" => reason).increment(1);
-    #[cfg(feature = "logger")]
-    if crate::logger::log_debounced(&FAILURE_LOGGED, FAILURE_LOG_INTERVAL_MS) {
-        crate::logger::security::tls_event(
-            "handshake",
-            crate::logger::security::SecurityOutcome::Failure,
-            Some(detail),
-            peer.map(|p| p.ip()),
-        );
     }
 }
 

@@ -102,7 +102,7 @@ The table lists each path the server answers and what it returns.
 `/metrics/manifest` is matched before `/metrics` in the prefix-match handler --
 don't reorder.
 
-The listener drains recorded histogram samples into their series every 5 s, scrape or no scrape, and frees the drained blocks, so a service nobody scrapes does not hold every sample it ever recorded.
+A `MetricsManager` drains recorded histogram samples into their series every 5 s and frees the drained blocks, with or without a listener. A service that only pushes OTLP doesn't hold every sample it ever recorded. The drain needs a Tokio runtime, so a manager built outside one starts it with its listener.
 
 `start_server` serves at most 64 connections at once and closes one past that unanswered, counted in `metrics_server_connections_refused_total`. Each gets 5 s to send a request line of at most 8 KiB, and the server gives itself 10 s to write the response, so a client that stops reading releases its socket and the rendered body.
 

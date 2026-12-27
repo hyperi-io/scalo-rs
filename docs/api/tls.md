@@ -168,7 +168,9 @@ The label values:
 - `role` is `client` or `server`.
 - `kafka_tls_floor` is 1 on the `state` of the OpenSSL floor file Kafka clients run on (`written`, `operator`, `unset` or `failed`), see [tls-kafka.md](../tls-kafka.md#admission-and-self-test).
 
-A failed handshake logs at debug. At most one in 10 s, across every listener, also emits a `tls.event` security event with that peer's address, and `tls_handshake_failures_total` counts them all. The event needs the `logger` feature and the counter `metrics-core`. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
+A failed handshake logs at debug. For each listener, at most one of each kind in 10 s also emits a `tls.event` security event with that peer's address. The kinds are a timeout, an offer with nothing in common, a refused client certificate and anything else. `tls_handshake_failures_total` counts them all. The event needs the `logger` feature and the counter `metrics-core`. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
+
+A client that offers nothing the listener accepts logs at warn, with its address, the reason and the cipher suites, groups and signature schemes it offered (the first 32 of each). Each address logs once an hour, and at most 256 addresses an hour for each listener.
 
 For axum, `scalo::http_server::TlsListener` wraps a `TcpListener` and a `ServerTls`, runs each handshake in its own task, and hands axum the finished streams. `HttpServer` uses it, see [http-server.md](http-server.md#tls).
 

@@ -527,29 +527,98 @@ fn client_auth_reads_its_spellings() {
     }
 }
 
-/// A flood of failed handshakes is one security event, and counted in full.
-#[cfg(all(feature = "logger", feature = "metrics"))]
-#[test]
-fn a_flood_of_failed_handshakes_logs_one_event() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("log");
-    let log = std::fs::File::create(&path).expect("a log file");
+/// A log file and a subscriber that writes to it.
+#[cfg(feature = "logger")]
+fn log_file() -> (NamedTempFile, impl tracing::Subscriber + Send + Sync) {
+    let file = NamedTempFile::new().expect("a log file");
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_writer(Arc::new(log))
+        .with_writer(Arc::new(file.reopen().expect("a log file")))
         .finish();
+    (file, subscriber)
+}
+
+/// A flood of failed handshakes is one security event for each kind of
+/// failure, and counted in full.
+#[cfg(all(feature = "logger", feature = "metrics"))]
+#[test]
+fn a_flood_of_failed_handshakes_logs_one_event_a_kind() {
+    use crate::tls::refusal::{Refusal, RefusalLog};
+
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let peer = Some("192.0.2.1:4433".parse().expect("an address"));
+    let refusals = RefusalLog::default();
+    let (log, subscriber) = log_file();
     tracing::subscriber::with_default(subscriber, || {
         metrics::with_local_recorder(&recorder, || {
             for _ in 0..3 {
-                super::record_handshake_failure("error", peer, "not TLS");
+                refusals.record(Refusal::Other, peer, "not TLS");
+                refusals.record(Refusal::ClientCertificate, peer, "unknown issuer");
             }
         });
     });
-    let log = std::fs::read_to_string(&path).expect("read");
-    assert_eq!(log.matches("tls.event").count(), 1, "{log}");
+    let log = std::fs::read_to_string(log.path()).expect("read");
+    for detail in ["not TLS", "unknown issuer"] {
+        assert_eq!(log.matches(detail).count(), 1, "{detail}: {log}");
+    }
     let counted = recorder.handle().render();
-    let want = "tls_handshake_failures_total{reason=\"error\"} 3";
+    let want = "tls_handshake_failures_total{reason=\"error\"} 6";
     assert!(counted.contains(want), "{counted}");
+}
+
+/// A client with nothing in common has its lists logged with the reason, once
+/// for its address.
+#[cfg(feature = "logger")]
+#[tokio::test]
+async fn a_refused_offer_is_logged_once_an_address() {
+    use rustls::crypto::CryptoProvider;
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    use rustls::version::{TLS12, TLS13};
+
+    let ca = TestCa::new("offer ca");
+    let files = Files::new(&ca.server("offer"), &ca.pem());
+    let x25519 = CryptoProvider {
+        kx_groups: vec![kx_group::X25519],
+        ..default_provider()
+    };
+    let rows = [
+        (
+            "TLS 1.2 alone",
+            default_provider(),
+            &TLS12,
+            ["has no TLS 1.3", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"],
+        ),
+        (
+            "X25519 alone",
+            x25519,
+            &TLS13,
+            ["key-exchange group", "groups=\"X25519\""],
+        ),
+    ];
+    for (name, provider, version, logged) in rows {
+        let options = super::ServerTlsOptions::default().with_connection("the listener");
+        let tls = ServerTls::load_with(&files.config(), options)
+            .await
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let client = TlsConnector::from(Arc::new(client));
+        let (log, subscriber) = log_file();
+        let guard = tracing::subscriber::set_default(subscriber);
+        for _ in 0..2 {
+            let server = handshake(&tls, &client).await.server;
+            assert!(server.is_err(), "{name}");
+        }
+        drop(guard);
+        let log = std::fs::read_to_string(log.path()).expect("read");
+        let mut lines = log.lines().filter(|l| l.contains("offers nothing"));
+        let line = lines.next().unwrap_or_default();
+        assert_eq!(lines.count(), 0, "{name}, twice: {log}");
+        for want in logged.iter().chain(&["the listener", "peer=127.0.0.1"]) {
+            assert!(line.contains(want), "{name}, {want}: {log}");
+        }
+    }
 }
