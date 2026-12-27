@@ -173,6 +173,15 @@ enum ClientCa {
     App(u64),
 }
 
+impl ClientCa {
+    fn app(mode: ClientAuth, cas: &[CertificateDer<'_>]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        std::mem::discriminant(&mode).hash(&mut hasher);
+        cas.hash(&mut hasher);
+        Self::App(hasher.finish())
+    }
+}
+
 impl fmt::Debug for ServerTls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerTls")
@@ -209,7 +218,31 @@ impl ServerTls {
         config: &ServerTlsConfig,
         options: ServerTlsOptions,
     ) -> Result<Self, TlsError> {
-        let sources = Sources::of(config)?;
+        Self::load_from(config, options, None).await
+    }
+
+    /// [`load_with`](Self::load_with), checking clients against `cas` in place
+    /// of the config's CA, which isn't read. For an app that picks its CAs
+    /// itself and passes later ones to [`set_client_ca`](Self::set_client_ca).
+    ///
+    /// # Errors
+    ///
+    /// As `load_with`, and [`TlsError::ClientCaRequired`] when `client_auth`
+    /// asks for a certificate and `cas` is empty.
+    pub async fn load_with_client_ca(
+        config: &ServerTlsConfig,
+        options: ServerTlsOptions,
+        cas: Vec<CertificateDer<'static>>,
+    ) -> Result<Self, TlsError> {
+        Self::load_from(config, options, Some(cas)).await
+    }
+
+    async fn load_from(
+        config: &ServerTlsConfig,
+        options: ServerTlsOptions,
+        app_cas: Option<Vec<CertificateDer<'static>>>,
+    ) -> Result<Self, TlsError> {
+        let sources = Sources::of(config, app_cas.is_none())?;
         if config.client_auth == ClientAuth::None
             && (!config.ca_files.is_empty() || config.ca_secret.is_some())
         {
@@ -230,7 +263,16 @@ impl ServerTls {
 
         let key = certified_key(&material.cert, &material.key, &provider)?;
         let resolver = Arc::new(CertResolver::new(key));
-        let cas = material.client_cas()?;
+        let (cas, client_ca) = match app_cas {
+            Some(cas) => {
+                let set = ClientCa::app(config.client_auth, &cas);
+                (Some(cas).filter(|cas| !cas.is_empty()), set)
+            }
+            None => (
+                material.client_cas()?,
+                ClientCa::Sources(material.client_ca()),
+            ),
+        };
         let verifier = client_verifier(config.client_auth, cas.as_deref(), &provider)?;
         let server_config =
             build_server_config(&options, &settings, &provider, verifier, &resolver)?;
@@ -262,7 +304,7 @@ impl ServerTls {
                     identity: material.identity(),
                     failure: None,
                 }),
-                client_ca: SyncMutex::new(ClientCa::Sources(material.client_ca())),
+                client_ca: SyncMutex::new(client_ca),
                 refusals: RefusalLog::default(),
                 expiry,
             }),
@@ -424,9 +466,9 @@ impl ServerTls {
     ///
     /// From the first call `client_auth`, `ca_files` and `ca_secret` are no
     /// longer read, and a reload replaces the server certificate alone. The same
-    /// `mode` and `cas` again change nothing. A listener that starts with
-    /// `client_auth: none` admits every client until the first call, so make it
-    /// before the listener accepts.
+    /// `mode` and `cas` again change nothing. Pass the first CAs to
+    /// [`load_with_client_ca`](Self::load_with_client_ca), so no client is
+    /// admitted before they are in service.
     ///
     /// # Errors
     ///
@@ -439,11 +481,7 @@ impl ServerTls {
         cas: Vec<CertificateDer<'static>>,
     ) -> Result<(), TlsError> {
         let inner = &self.inner;
-        let mut hasher = DefaultHasher::new();
-        std::mem::discriminant(&mode).hash(&mut hasher);
-        cas.hash(&mut hasher);
-        let new = ClientCa::App(hasher.finish());
-
+        let new = ClientCa::app(mode, &cas);
         let mut client_ca = inner.client_ca();
         if *client_ca == new {
             return Ok(());
@@ -528,12 +566,9 @@ impl Inner {
     }
 
     async fn try_reload(&self, state: &mut ReloadState) -> Result<Reloaded, TlsError> {
-        let mut sources = Sources::of(&self.config)?;
         let in_service = *self.client_ca();
         let is_apps = matches!(in_service, ClientCa::App(_));
-        if is_apps {
-            sources.ca = None;
-        }
+        let sources = Sources::of(&self.config, !is_apps)?;
         let material = sources.read().await?;
         let identity = material.identity();
         let client_ca = ClientCa::Sources(material.client_ca());
@@ -691,7 +726,8 @@ struct Sources<'a> {
 }
 
 impl<'a> Sources<'a> {
-    fn of(config: &'a ServerTlsConfig) -> Result<Self, TlsError> {
+    /// The sources in `config`, without its CA unless `reads_ca`.
+    fn of(config: &'a ServerTlsConfig, reads_ca: bool) -> Result<Self, TlsError> {
         let cert = Source::required(
             config.cert_file.as_ref(),
             config.cert_secret.as_ref(),
@@ -702,6 +738,13 @@ impl<'a> Sources<'a> {
             config.key_secret.as_ref(),
             Part::Key,
         )?;
+        if !reads_ca {
+            return Ok(Self {
+                cert,
+                key,
+                ca: None,
+            });
+        }
         let ca = Source::of(&config.ca_files, config.ca_secret.as_ref(), Part::Ca)?;
         let ca = match (config.client_auth, ca) {
             (ClientAuth::Optional | ClientAuth::Required, None) => {

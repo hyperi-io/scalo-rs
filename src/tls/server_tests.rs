@@ -556,6 +556,43 @@ async fn an_app_sets_the_client_ca() {
     }
 }
 
+/// CAs given at the load are in service from the first handshake. A mode that
+/// needs one and gets none fails the load, whatever the config names.
+#[tokio::test]
+async fn a_load_takes_the_client_ca_from_the_app() {
+    let server_ca = TestCa::new("server ca");
+    let app_ca = TestCa::new("app ca");
+    let files = Files::new(&server_ca.server("server"), &server_ca.pem());
+    let from_app = connector(&server_ca.pem(), Some(&app_ca.client("app")), &[]);
+    let anyone = connector(&server_ca.pem(), None, &[]);
+    let cas = certificates("client CA", app_ca.pem().as_bytes()).unwrap();
+
+    for ca_files in [Vec::new(), vec![files.dir.path().join("missing.pem")]] {
+        files.serve(&server_ca.server("server"));
+        let config = ServerTlsConfig {
+            client_auth: ClientAuth::Required,
+            ca_files,
+            ..files.config()
+        };
+        let load =
+            |cas| ServerTls::load_with_client_ca(&config, super::ServerTlsOptions::default(), cas);
+        let refused = load(Vec::new()).await.unwrap_err();
+        assert_eq!(kind(&refused), "no CA for required");
+
+        let tls = load(cas.clone()).await.unwrap();
+        assert!(handshake(&tls, &from_app).await.server.is_ok());
+        assert!(handshake(&tls, &anyone).await.server.is_err());
+
+        let in_service = tls.server_config();
+        tls.set_client_ca(ClientAuth::Required, cas.clone())
+            .unwrap();
+        assert!(Arc::ptr_eq(&in_service, &tls.server_config()));
+        files.serve(&server_ca.server("renewed"));
+        assert!(tls.reload().await.unwrap().certificate);
+        assert!(handshake(&tls, &anyone).await.server.is_err());
+    }
+}
+
 #[tokio::test]
 async fn a_silent_client_times_out() {
     let ca = TestCa::new("timeout ca");

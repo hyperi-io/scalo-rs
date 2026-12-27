@@ -132,7 +132,7 @@ A certificate written before its key fails the key match for one poll and lands 
 
 `ServerTls::reload()` runs the same reload on demand, for a caller with its own trigger such as a secrets rotation event. It returns `Reloaded { certificate, client_ca }`.
 
-An app that picks its client CAs itself passes them with `ServerTls::set_client_ca(mode, cas)`. The next handshake checks clients against them. From then on the config's CA isn't read, so a CA file that goes missing holds up no certificate renewal. An empty list with `optional` or `required` is an error and changes nothing. A listener set up with `client_auth: none` admits every client until the first call, so make it before the listener accepts.
+An app that picks its client CAs itself loads with `ServerTls::load_with_client_ca(config, options, cas)` and passes later ones to `set_client_ca(mode, cas)`, which the next handshake checks clients against. The config's CA isn't read, so a CA file that goes missing holds up no certificate renewal. An empty list with `optional` or `required` is an error: the load fails, and a later set changes nothing.
 
 ### Expiry
 
