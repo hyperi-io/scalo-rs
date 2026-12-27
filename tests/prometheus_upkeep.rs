@@ -23,14 +23,15 @@ use std::time::{Duration, Instant};
 
 use scalo::metrics::{MetricsConfig, MetricsManager};
 
-/// Samples recorded: about 8 MB of `f64` in the recorder's buckets.
-const SAMPLES: usize = 1_000_000;
+/// Samples recorded: about 4 MB in the recorder's buckets. An upkeep takes about
+/// a quarter second to drain them in a debug build, and more on a busy host.
+const SAMPLES: usize = 250_000;
 
 /// One upkeep interval, plus margin for a loaded runner.
 const UPKEEP_WAIT: Duration = Duration::from_secs(7);
 
 /// Bytes the heap may sit above its baseline once the samples are drained.
-const TOLERANCE: isize = 2 * 1024 * 1024;
+const TOLERANCE: isize = 1024 * 1024;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 
@@ -93,7 +94,7 @@ async fn assert_samples_are_freed(case: &str) {
         }
     }
     assert!(
-        recorded > 4 * 1024 * 1024,
+        recorded > 2 * TOLERANCE,
         "{case}: the samples were held at all: {recorded} bytes over baseline"
     );
 
