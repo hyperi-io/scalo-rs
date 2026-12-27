@@ -32,8 +32,27 @@ use std::time::Duration;
 
 use super::source::UnifiedPressure;
 
-/// Longest a gate stays open for an expired hold when no receive returns a record.
+/// Longest a release window stays open when no receive returns a record.
 const RELEASE_WINDOW: Duration = Duration::from_secs(2);
+
+/// A hold that arms this soon after a resume is taken to come from the source's own fetch.
+const SOON_AFTER_RESUME: Duration = Duration::from_secs(10);
+
+/// Payload bytes one receive takes in a second chance, and the first after a
+/// start or a resume.
+pub(super) const SLICE_BYTES: u64 = 4 << 20;
+
+/// Where the cap on a receive that doubles from [`SLICE_BYTES`] ends.
+#[cfg(feature = "transport-kafka")]
+const RAMP_END_BYTES: u64 = 1 << 30;
+
+/// Payload bytes a second chance admits in all.
+#[cfg(feature = "transport-kafka")]
+const SECOND_CHANCE_BYTES: u64 = 16 << 20;
+
+/// Bytes a record counts for beyond its payload, so empty ones end a second chance too.
+#[cfg(feature = "transport-kafka")]
+const RECORD_OVERHEAD_BYTES: u64 = 256;
 
 /// Shortest wait between the evaluations of [`InboundGate::wait_admit`].
 const MIN_WAIT_POLL: Duration = Duration::from_millis(1);
@@ -189,6 +208,23 @@ pub struct InboundGate {
     /// `0` while no release window is open. While one is, the latch clock
     /// reading it opened at, plus one.
     release_window: AtomicU64,
+    /// Whether the open release window is a second chance.
+    second_chance: AtomicBool,
+    /// Whether the second chance of the current resume is spent.
+    chance_spent: AtomicBool,
+    /// Bytes the open second chance has handed out.
+    chance_bytes: AtomicU64,
+    /// Bytes handed out since the source last resumed.
+    resume_bytes: AtomicU64,
+    /// The most bytes the next receive takes outside a release window.
+    ramp: AtomicU64,
+    /// Whether the caller reports its receives, which a second chance needs.
+    reports: AtomicBool,
+    /// Whether a receive has returned a record since the source last resumed.
+    delivered: AtomicBool,
+    /// `0` before the first resume, then the latch clock reading at the last
+    /// one, plus one.
+    resumed_at: AtomicU64,
 }
 
 impl InboundGate {
@@ -205,6 +241,14 @@ impl InboundGate {
             paused_edge: AtomicBool::new(false),
             expired_seen,
             release_window: AtomicU64::new(0),
+            second_chance: AtomicBool::new(false),
+            chance_spent: AtomicBool::new(false),
+            chance_bytes: AtomicU64::new(0),
+            resume_bytes: AtomicU64::new(0),
+            ramp: AtomicU64::new(SLICE_BYTES),
+            reports: AtomicBool::new(false),
+            delivered: AtomicBool::new(false),
+            resumed_at: AtomicU64::new(0),
         }
     }
 
@@ -229,6 +273,13 @@ impl InboundGate {
     /// the window closes, the next evaluation pauses again if the latch
     /// re-armed.
     ///
+    /// A pause can discard what the source has fetched, so a fetch that raises
+    /// the pressure by itself would be discarded and fetched again for ever.
+    /// A hold that arms within 10 s of a resume, or before the source has
+    /// returned a record since, therefore gives it a second chance: one release
+    /// window, 2 s from the hold, before the pause. Only a caller that reports
+    /// with [`note_received`](Self::note_received) gets one.
+    ///
     /// Returns [`Admit::Hold`] when held, [`Admit::Yes`] otherwise. Never
     /// touches the outbound side.
     ///
@@ -246,11 +297,20 @@ impl InboundGate {
         let hold = self.pressure.should_hold();
         let expired = self.pressure.expired_holds();
         if self.expired_seen.swap(expired, Ordering::AcqRel) != expired {
-            let opened = self.pressure.now_nanos().saturating_add(1);
-            self.release_window.store(opened, Ordering::Release);
+            self.open_window(false);
         } else if !hold {
-            // The level released the latch, so a later hold must not inherit the window.
-            self.release_window.store(0, Ordering::Release);
+            // The level released the latch, so a later hold must not inherit
+            // the window, and gets its own when this one returned no record.
+            if !self.delivered.load(Ordering::Acquire) {
+                self.chance_spent.store(false, Ordering::Release);
+            }
+            self.close_window();
+        } else if self.in_second_chance() {
+            if self.slice_is_out_at_the_limit() || self.pressure.is_kept() {
+                self.close_window();
+            }
+        } else if self.earns_second_chance() {
+            self.open_window(true);
         }
         if hold && !self.release_window_open() {
             // Rising edge: flip false -> true exactly once.
@@ -269,6 +329,14 @@ impl InboundGate {
                 .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                self.delivered.store(false, Ordering::Release);
+                self.resume_bytes.store(0, Ordering::Release);
+                self.ramp.store(SLICE_BYTES, Ordering::Release);
+                let now = self.pressure.now_nanos().saturating_add(1);
+                self.resumed_at.store(now, Ordering::Release);
+                // An expired hold's window is this resume's only one.
+                let expired = self.release_window.load(Ordering::Acquire) != 0;
+                self.chance_spent.store(expired, Ordering::Release);
                 self.actuator.resume();
             }
             Admit::Yes
@@ -296,14 +364,109 @@ impl InboundGate {
     /// Report how many records the receive after the last
     /// [`evaluate`](Self::evaluate) returned.
     ///
-    /// A receive that returned a record closes the release window an expired
-    /// hold opened, so the next evaluation pauses again if the latch still
-    /// holds. Call it from the task that calls `evaluate()`, once per receive;
-    /// a caller that never reports keeps each window open for 2 s.
+    /// A receive that returned a record closes the release window, so the next
+    /// evaluation pauses again if the latch still holds. Call it from the task
+    /// that calls `evaluate()`, once per receive, an empty one included. A
+    /// caller that never reports keeps an expired hold's window open for 2 s.
     pub fn note_received(&self, records: usize) {
         if records > 0 {
-            self.release_window.store(0, Ordering::Release);
+            // Their size is unknown, so they count as a whole slice.
+            self.resume_bytes.fetch_max(SLICE_BYTES, Ordering::AcqRel);
         }
+        self.received(records);
+    }
+
+    fn received(&self, records: usize) {
+        self.reports.store(true, Ordering::Release);
+        if records > 0 {
+            self.delivered.store(true, Ordering::Release);
+            self.close_window();
+        }
+    }
+
+    /// [`note_received`](Self::note_received) for a source that keeps to
+    /// [`receive_cap`](Self::receive_cap). Its second chance stays open until
+    /// the slices reach their total.
+    #[cfg(feature = "transport-kafka")]
+    pub(crate) fn note_received_bytes(&self, records: usize, bytes: u64) {
+        let taken = bytes.saturating_add(records as u64 * RECORD_OVERHEAD_BYTES);
+        self.resume_bytes.fetch_add(taken, Ordering::AcqRel);
+        if records == 0 || !self.in_second_chance() {
+            let ramp = self.ramp.load(Ordering::Acquire);
+            // Only a receive the cap bounded shows the next can take more.
+            if records > 0 && bytes >= ramp && self.release_window.load(Ordering::Acquire) == 0 {
+                self.ramp.store(ramp.saturating_mul(2), Ordering::Release);
+            }
+            self.received(records);
+            return;
+        }
+        self.delivered.store(true, Ordering::Release);
+        let before = self.chance_bytes.fetch_add(taken, Ordering::AcqRel);
+        if before.saturating_add(taken) >= SECOND_CHANCE_BYTES {
+            self.close_window();
+        }
+    }
+
+    /// The most payload bytes the receive after the last
+    /// [`evaluate`](Self::evaluate) may take, `None` for the caller's own limit.
+    ///
+    /// Records can take many times their size once parsed, and a fetch can
+    /// land during the receive, before any evaluation sees it. So receives
+    /// start small after a start or a resume and double while they come back
+    /// full. An expired hold's one receive keeps the caller's limit.
+    #[cfg(feature = "transport-kafka")]
+    pub(crate) fn receive_cap(&self) -> Option<u64> {
+        if self.release_window.load(Ordering::Acquire) != 0 {
+            return self.in_second_chance().then_some(SLICE_BYTES);
+        }
+        Some(self.ramp.load(Ordering::Acquire)).filter(|ramp| *ramp < RAMP_END_BYTES)
+    }
+
+    fn in_second_chance(&self) -> bool {
+        self.release_window.load(Ordering::Acquire) != 0
+            && self.second_chance.load(Ordering::Acquire)
+    }
+
+    /// Whether this resume has handed out a slice and the level is at its
+    /// limit, where another could take the process past it.
+    fn slice_is_out_at_the_limit(&self) -> bool {
+        self.resume_bytes.load(Ordering::Acquire) >= SLICE_BYTES && self.pressure.level() >= 1.0
+    }
+
+    /// Whether a hold on a running source comes too soon after its resume to
+    /// pause it without a second chance.
+    fn earns_second_chance(&self) -> bool {
+        if self.is_held()
+            || !self.reports.load(Ordering::Acquire)
+            || self.chance_spent.load(Ordering::Acquire)
+            || self.release_window.load(Ordering::Acquire) != 0
+            || self.pressure.is_kept()
+        {
+            return false;
+        }
+        if !self.delivered.load(Ordering::Acquire) {
+            return true;
+        }
+        let resumed = self.resumed_at.load(Ordering::Acquire);
+        resumed != 0
+            && !self.slice_is_out_at_the_limit()
+            && Duration::from_nanos(self.pressure.now_nanos().saturating_sub(resumed - 1))
+                < SOON_AFTER_RESUME
+    }
+
+    fn open_window(&self, second_chance: bool) {
+        let opened = self.pressure.now_nanos().saturating_add(1);
+        self.second_chance.store(second_chance, Ordering::Release);
+        self.chance_bytes.store(0, Ordering::Release);
+        if second_chance {
+            self.chance_spent.store(true, Ordering::Release);
+            self.pressure.start_second_chance(RELEASE_WINDOW);
+        }
+        self.release_window.store(opened, Ordering::Release);
+    }
+
+    fn close_window(&self) {
+        self.release_window.store(0, Ordering::Release);
     }
 
     /// Whether a release window is open, closing one that has run its 2 s.
@@ -316,7 +479,7 @@ impl InboundGate {
         if Duration::from_nanos(open_for) < RELEASE_WINDOW {
             return true;
         }
-        self.release_window.store(0, Ordering::Release);
+        self.close_window();
         false
     }
 
@@ -680,6 +843,251 @@ mod tests {
         assert_eq!(gate.evaluate(), Admit::Hold, "a new hold, no window");
         assert_eq!(counter.pauses(), 2);
         assert_eq!(counter.resumes(), 1);
+    }
+
+    /// An expired hold's window that closes with nothing received leaves the
+    /// next hold its second chance, and one that returned a record doesn't.
+    #[test]
+    fn a_window_that_returned_nothing_leaves_the_second_chance() {
+        for (records, want) in [(0, Admit::Yes), (1, Admit::Hold)] {
+            let (mem, now, pressure) = timed_governor(0.85);
+            let (gate, _counter) = counting_gate(&pressure);
+            assert_eq!(gate.evaluate(), Admit::Hold);
+            mem.set(0.70);
+            now.store(30 * SECOND, Ordering::Relaxed);
+            assert_eq!(gate.evaluate(), Admit::Yes, "expired");
+            gate.note_received(records);
+            assert_eq!(gate.evaluate(), Admit::Yes, "under pause_above");
+            gate.note_received(0);
+            mem.set(0.90);
+            assert_eq!(gate.evaluate(), want, "{records} records from the window");
+        }
+    }
+
+    /// Records reported without their size may be a whole slice, so at the
+    /// limit they end the second chance.
+    #[test]
+    fn records_of_unknown_size_count_as_a_slice() {
+        for (level, want) in [(0.99, Admit::Yes), (1.0, Admit::Hold)] {
+            let (mem, _now, pressure) = timed_governor(0.90);
+            let (gate, _counter) = counting_gate(&pressure);
+            assert_eq!(gate.evaluate(), Admit::Hold);
+            mem.set(0.50);
+            assert_eq!(gate.evaluate(), Admit::Yes, "resumed");
+            gate.note_received(1);
+            mem.set(level);
+            assert_eq!(gate.evaluate(), want, "level {level}");
+        }
+    }
+
+    /// A source whose fetch raises the pressure by itself, and whose pause
+    /// discards the fetch, still hands a batch over in each cycle.
+    #[test]
+    fn a_fetch_that_raises_the_pressure_by_itself_is_received() {
+        let (mem, _now, pressure) = timed_governor(0.50);
+        let (gate, counter) = counting_gate(&pressure);
+        let mut admitted = 0;
+        for _ in 0..5 {
+            // The fetch is in flight, then it lands and arms the latch.
+            assert_eq!(gate.evaluate(), Admit::Yes);
+            gate.note_received(0);
+            mem.set(0.90);
+            if gate.evaluate() == Admit::Yes {
+                admitted += 1;
+                gate.note_received(10);
+            }
+            assert_eq!(gate.evaluate(), Admit::Hold, "one receive, then the pause");
+            gate.note_received(0);
+            mem.set(0.50);
+        }
+        assert_eq!(admitted, 5);
+        assert_eq!(counter.pauses(), 5);
+    }
+
+    /// A source with nothing returned since its resume gets 2 s from the hold,
+    /// once.
+    #[test]
+    fn a_second_chance_lasts_2_s_from_the_hold() {
+        let (mem, now, pressure) = timed_governor(0.50);
+        let (gate, counter) = counting_gate(&pressure);
+        assert_eq!(gate.evaluate(), Admit::Yes);
+        gate.note_received(5);
+        mem.set(0.90);
+        assert_eq!(gate.evaluate(), Admit::Hold, "delivering, never resumed");
+
+        mem.set(0.50);
+        assert_eq!(gate.evaluate(), Admit::Yes, "resumed");
+        now.store(20 * SECOND, Ordering::Relaxed);
+        mem.set(0.90);
+        assert_eq!(gate.evaluate(), Admit::Yes, "counted from the hold");
+        gate.note_received(0);
+        now.store(21 * SECOND, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Yes);
+        now.store(22 * SECOND, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Hold, "2 s bound");
+        assert_eq!(gate.evaluate(), Admit::Hold);
+        assert_eq!(counter.pauses(), 2);
+        assert_eq!(counter.resumes(), 1);
+    }
+
+    /// A source whose hold doesn't expire gets its pause at once, and ends a
+    /// second chance that another source's hold opened.
+    #[test]
+    fn a_hold_that_does_not_expire_gives_no_second_chance() {
+        use crate::governor::AckHeldSource;
+
+        let mem = Arc::new(MockSource::new(0.10, true));
+        let held = Arc::new(AtomicU64::new(0));
+        let uploads = AckHeldSource::new(Arc::clone(&held), 100).without_expiry();
+        let pressure = Arc::new(UnifiedPressure::new(
+            vec![
+                Arc::clone(&mem) as Arc<dyn PressureSource>,
+                Arc::new(uploads),
+            ],
+            Hysteresis::new(0.80, 0.65).expect("valid band"),
+        ));
+        let (gate, counter) = counting_gate(&pressure);
+        assert_eq!(gate.evaluate(), Admit::Yes);
+        gate.note_received(0);
+        held.store(100, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Hold, "no second chance");
+
+        held.store(0, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Yes, "resumed");
+        gate.note_received(0);
+        mem.set(0.90);
+        assert_eq!(gate.evaluate(), Admit::Yes, "a second chance");
+        held.store(100, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Hold, "ended");
+        assert_eq!(counter.pauses(), 2);
+    }
+
+    /// A busy partition returns records before a large fetch of another lands,
+    /// so a hold soon after the resume gets a second chance all the same.
+    #[test]
+    fn a_hold_soon_after_a_resume_gets_a_second_chance_after_records() {
+        for (since_resume, want) in [(1, Admit::Yes), (9, Admit::Yes), (10, Admit::Hold)] {
+            let (mem, now, pressure) = timed_governor(0.90);
+            let (gate, _counter) = counting_gate(&pressure);
+            assert_eq!(gate.evaluate(), Admit::Hold);
+            gate.note_received(0);
+            mem.set(0.50);
+            assert_eq!(gate.evaluate(), Admit::Yes, "resumed");
+            gate.note_received(3);
+            now.store(since_resume * SECOND, Ordering::Relaxed);
+            mem.set(0.90);
+            assert_eq!(gate.evaluate(), want, "{since_resume} s after the resume");
+            gate.note_received(3);
+            assert_eq!(gate.evaluate(), Admit::Hold, "one chance a resume");
+        }
+    }
+
+    /// A second chance hands out slices until they reach its total, whatever
+    /// the records hold, and an expired hold keeps the caller's own limit.
+    #[cfg(feature = "transport-kafka")]
+    #[test]
+    fn a_second_chance_is_handed_out_in_slices_up_to_its_total() {
+        for (records, bytes, receives) in [
+            (3, SLICE_BYTES, 4),
+            (1, 40 << 20, 1),
+            // No payload: 16 MiB at 256 bytes a record.
+            (16_384, 0, 4),
+        ] {
+            let (mem, _now, pressure) = timed_governor(0.90);
+            let (gate, _counter) = counting_gate(&pressure);
+            assert_eq!(gate.evaluate(), Admit::Hold);
+            gate.note_received_bytes(0, 0);
+            for _ in 0..2 {
+                mem.set(0.50);
+                assert_eq!(gate.evaluate(), Admit::Yes, "resumed");
+                mem.set(0.90);
+                let mut admitted = 0;
+                while gate.evaluate() == Admit::Yes {
+                    assert_eq!(gate.receive_cap(), Some(SLICE_BYTES));
+                    assert!(pressure.in_second_chance());
+                    gate.note_received_bytes(0, 0);
+                    gate.note_received_bytes(records, bytes);
+                    admitted += 1;
+                }
+                assert_eq!(admitted, receives, "{records} records of {bytes} bytes");
+            }
+        }
+
+        let (_mem, now, pressure) = timed_governor(0.85);
+        let (gate, _counter) = counting_gate(&pressure);
+        assert_eq!(gate.evaluate(), Admit::Hold);
+        now.store(30 * SECOND, Ordering::Relaxed);
+        assert_eq!(gate.evaluate(), Admit::Yes, "expired");
+        assert_eq!(gate.receive_cap(), None);
+        gate.note_received_bytes(1, 1);
+        assert_eq!(
+            gate.evaluate(),
+            Admit::Hold,
+            "one receive, no second chance"
+        );
+    }
+
+    /// Receives start small and double while they come back full, so a small
+    /// one leaves the cap for the large fetch that may follow it.
+    #[cfg(feature = "transport-kafka")]
+    #[test]
+    fn receives_start_small_after_a_start_and_a_resume() {
+        let (mem, _now, pressure) = timed_governor(0.50);
+        let (gate, _counter) = counting_gate(&pressure);
+        for _ in 0..2 {
+            assert_eq!(gate.evaluate(), Admit::Yes);
+            assert_eq!(gate.receive_cap(), Some(SLICE_BYTES));
+            gate.note_received_bytes(0, 0);
+            gate.note_received_bytes(5, 1_000);
+            assert_eq!(
+                gate.receive_cap(),
+                Some(SLICE_BYTES),
+                "not bounded by the cap"
+            );
+            let mut full = 0;
+            while let Some(cap) = gate.receive_cap() {
+                gate.note_received_bytes(5, cap);
+                full += 1;
+            }
+            assert_eq!(full, 8, "4 MiB doubled to 1 GiB");
+
+            mem.set(0.90);
+            while gate.evaluate() == Admit::Yes {
+                gate.note_received_bytes(1, SLICE_BYTES);
+            }
+            mem.set(0.50);
+        }
+    }
+
+    /// At the limit a resume hands out one slice. A smaller receive, from a
+    /// busy partition say, leaves it for the fetch that raised the level.
+    #[cfg(feature = "transport-kafka")]
+    #[test]
+    fn one_slice_goes_out_when_the_level_is_at_its_limit() {
+        for (level, before_hold, slices) in [
+            (0.99, 0, 4),
+            (1.0, 0, 1),
+            (1.0, 1_000, 1),
+            (1.0, SLICE_BYTES, 0),
+        ] {
+            let (mem, _now, pressure) = timed_governor(0.90);
+            let (gate, _counter) = counting_gate(&pressure);
+            assert_eq!(gate.evaluate(), Admit::Hold);
+            gate.note_received_bytes(0, 0);
+            mem.set(0.50);
+            assert_eq!(gate.evaluate(), Admit::Yes, "resumed");
+            gate.note_received_bytes(usize::from(before_hold > 0), before_hold);
+            mem.set(level);
+            let mut handed_out = 0;
+            while gate.evaluate() == Admit::Yes {
+                gate.note_received_bytes(1, SLICE_BYTES);
+                handed_out += 1;
+            }
+            assert_eq!(
+                handed_out, slices,
+                "level {level}, {before_hold} bytes before"
+            );
+        }
     }
 
     #[test]

@@ -35,9 +35,9 @@
 //! number, changes the row before it serialises it.
 //!
 //! ```rust,ignore
-//! use scalo::transport::otlp::log_rows;
+//! use scalo::transport::otlp::iter_log_rows;
 //!
-//! for row in log_rows(&request) {
+//! for row in iter_log_rows(&request) {
 //!     serde_json::to_writer(&mut insert_body, &row)?;
 //!     insert_body.push(b'\n');
 //! }
@@ -53,6 +53,7 @@ use base64::engine::general_purpose::STANDARD;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use serde::Serialize;
 use serde::ser::{SerializeMap as _, Serializer};
 
@@ -107,62 +108,94 @@ pub struct LogRow {
 ///
 /// The rows of a resource share its text and attribute list, and the rows of a
 /// scope share theirs. Each row still writes them in full when serialised.
+/// [`iter_log_rows`] builds one row at a time instead.
 #[must_use]
 pub fn log_rows(request: &ExportLogsServiceRequest) -> Vec<LogRow> {
-    let count: usize = request
-        .resource_logs
-        .iter()
-        .flat_map(|resource_logs| &resource_logs.scope_logs)
-        .map(|scope_logs| scope_logs.log_records.len())
-        .sum();
-    let mut rows: Vec<LogRow> = Vec::with_capacity(count);
-    for resource_logs in &request.resource_logs {
-        let resource: &[KeyValue] = resource_logs
-            .resource
-            .as_ref()
-            .map_or(&[][..], |resource| resource.attributes.as_slice());
-        let resource_schema_url: Arc<str> = resource_logs.schema_url.as_str().into();
-        let resource_attributes = attribute_pairs(resource);
-        let service_name: Arc<str> = resource_attributes
+    let scopes = request.resource_logs.iter().flat_map(|r| &r.scope_logs);
+    let mut rows = Vec::with_capacity(scopes.map(|s| s.log_records.len()).sum());
+    rows.extend(iter_log_rows(request));
+    rows
+}
+
+/// [`log_rows`], each row built when the iterator reaches its record, so an app
+/// that writes a row and drops it holds one at a time.
+pub fn iter_log_rows(request: &ExportLogsServiceRequest) -> impl Iterator<Item = LogRow> {
+    request.resource_logs.iter().flat_map(|resource_logs| {
+        let resource = ResourceColumns::of(resource_logs);
+        resource_logs.scope_logs.iter().flat_map(move |scope_logs| {
+            let (resource, scope) = (resource.clone(), ScopeColumns::of(scope_logs));
+            let records = scope_logs.log_records.iter();
+            records.map(move |record| row_of(record, &resource, &scope))
+        })
+    })
+}
+
+/// What the rows of one resource share.
+#[derive(Clone)]
+struct ResourceColumns {
+    service_name: Arc<str>,
+    schema_url: Arc<str>,
+    attributes: Arc<[(String, String)]>,
+}
+
+impl ResourceColumns {
+    fn of(logs: &ResourceLogs) -> Self {
+        let resource = logs.resource.as_ref();
+        let attributes = attribute_pairs(resource.map_or(&[][..], |r| r.attributes.as_slice()));
+        let service_name = attributes
             .iter()
             .find(|(key, _)| key == SERVICE_NAME)
             .map_or("", |(_, value)| value.as_str())
             .into();
-        for scope_logs in &resource_logs.scope_logs {
-            let scope = scope_logs.scope.as_ref();
-            let scope_schema_url: Arc<str> = scope_logs.schema_url.as_str().into();
-            let scope_name: Arc<str> = scope.map_or("", |scope| scope.name.as_str()).into();
-            let scope_version: Arc<str> = scope.map_or("", |scope| scope.version.as_str()).into();
-            let scope_attributes =
-                attribute_pairs(scope.map_or(&[][..], |scope| scope.attributes.as_slice()));
-            for record in &scope_logs.log_records {
-                let [trace_flags, ..] = record.flags.to_le_bytes();
-                let [severity_number, ..] = record.severity_number.to_le_bytes();
-                rows.push(LogRow {
-                    timestamp: timestamp_text(
-                        record.time_unix_nano,
-                        record.observed_time_unix_nano,
-                    ),
-                    trace_id: id_hex(&record.trace_id, TRACE_ID_BYTES),
-                    span_id: id_hex(&record.span_id, SPAN_ID_BYTES),
-                    trace_flags,
-                    severity_text: record.severity_text.clone(),
-                    severity_number,
-                    service_name: Arc::clone(&service_name),
-                    body: as_string(record.body.as_ref()),
-                    resource_schema_url: Arc::clone(&resource_schema_url),
-                    resource_attributes: Arc::clone(&resource_attributes),
-                    scope_schema_url: Arc::clone(&scope_schema_url),
-                    scope_name: Arc::clone(&scope_name),
-                    scope_version: Arc::clone(&scope_version),
-                    scope_attributes: Arc::clone(&scope_attributes),
-                    log_attributes: attribute_pairs(&record.attributes),
-                    event_name: record.event_name.clone(),
-                });
-            }
+        Self {
+            service_name,
+            schema_url: logs.schema_url.as_str().into(),
+            attributes,
         }
     }
-    rows
+}
+
+/// What the rows of one scope share.
+struct ScopeColumns {
+    schema_url: Arc<str>,
+    name: Arc<str>,
+    version: Arc<str>,
+    attributes: Arc<[(String, String)]>,
+}
+
+impl ScopeColumns {
+    fn of(logs: &ScopeLogs) -> Self {
+        let scope = logs.scope.as_ref();
+        Self {
+            schema_url: logs.schema_url.as_str().into(),
+            name: scope.map_or("", |s| s.name.as_str()).into(),
+            version: scope.map_or("", |s| s.version.as_str()).into(),
+            attributes: attribute_pairs(scope.map_or(&[][..], |s| s.attributes.as_slice())),
+        }
+    }
+}
+
+fn row_of(record: &LogRecord, resource: &ResourceColumns, scope: &ScopeColumns) -> LogRow {
+    let [trace_flags, ..] = record.flags.to_le_bytes();
+    let [severity_number, ..] = record.severity_number.to_le_bytes();
+    LogRow {
+        timestamp: timestamp_text(record.time_unix_nano, record.observed_time_unix_nano),
+        trace_id: id_hex(&record.trace_id, TRACE_ID_BYTES),
+        span_id: id_hex(&record.span_id, SPAN_ID_BYTES),
+        trace_flags,
+        severity_text: record.severity_text.clone(),
+        severity_number,
+        service_name: Arc::clone(&resource.service_name),
+        body: as_string(record.body.as_ref()),
+        resource_schema_url: Arc::clone(&resource.schema_url),
+        resource_attributes: Arc::clone(&resource.attributes),
+        scope_schema_url: Arc::clone(&scope.schema_url),
+        scope_name: Arc::clone(&scope.name),
+        scope_version: Arc::clone(&scope.version),
+        scope_attributes: Arc::clone(&scope.attributes),
+        log_attributes: attribute_pairs(&record.attributes),
+        event_name: record.event_name.clone(),
+    }
 }
 
 /// The record's time, else its observed time, as `DateTime64(9)` text.
@@ -756,6 +789,14 @@ mod tests {
             { "scopeLogs": [{ "logRecords": [record("d")] }] },
         ]}));
         let rows = log_rows(&request);
+        let mut one_by_one = iter_log_rows(&request);
+        let first = one_by_one.next().expect("a row");
+        // The iterator's copy and the row's: "b" isn't built yet.
+        assert_eq!(Arc::strong_count(&first.scope_name), 2);
+        assert_eq!(
+            (first, one_by_one.collect::<Vec<_>>()),
+            (rows[0].clone(), rows[1..].to_vec())
+        );
         let seen: Vec<(&str, &str, &str)> = rows
             .iter()
             .map(|row| (row.body.as_str(), &*row.service_name, &*row.scope_name))

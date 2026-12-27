@@ -20,9 +20,6 @@
 //! Requirements:
 //! - `curl` and `tar` (for auto-downloading Vector), or `vector` on PATH
 
-#![allow(clippy::unwrap_used)]
-#![allow(clippy::expect_used)]
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -129,6 +126,7 @@ async fn run_vector_async(
         .env("VECTOR_LOG", "warn")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("Failed to spawn vector binary");
 
@@ -603,6 +601,7 @@ sinks:
         .env("VECTOR_LOG", "warn")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("Failed to spawn vector binary");
 

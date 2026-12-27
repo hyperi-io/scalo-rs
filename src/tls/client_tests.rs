@@ -19,7 +19,7 @@ use super::{ClientTls, TrustChoice, build_client_tls, read_certs};
 use crate::crypto::{CryptoProfile, KeyShare};
 use crate::tls::TlsError;
 use crate::tls::profile::ProfileSettings;
-use crate::tls::test_pki::{Leaf, TestCa, pump};
+use crate::tls::test_pki::{KEY_HEADER, Leaf, TestCa, pasted_key, pump};
 
 /// The default profile with no exception.
 fn default_profile() -> ProfileSettings {
@@ -498,6 +498,25 @@ fn a_bundle_file_yields_its_certificates_and_skips_the_rest() {
     assert_eq!(certs.len(), 2, "the CA and the leaf, not the key");
 }
 
+/// The warning for a native root shows nothing a root file holds, nor a key
+/// pasted where its path belongs, and names any other path.
+#[test]
+fn a_native_root_warning_shows_no_key_text() {
+    let pki = Pki::new();
+    let key = pki.write("key.pem", &pasted_key());
+    let pasted = std::path::PathBuf::from(pasted_key());
+    for (path, want) in [
+        (key.as_path(), "malformed PEM"),
+        (pasted.as_path(), "takes a file path"),
+        (std::path::Path::new("/no/such/ca.pem"), "/no/such/ca.pem"),
+    ] {
+        let found = rustls_native_certs::load_certs_from_paths(Some(path), None);
+        let shown = super::native_root_error(found.errors.first().expect(want));
+        assert!(shown.contains(want), "{shown}");
+        assert!(!shown.contains("c2VjcmV0"), "{shown}");
+    }
+}
+
 /// With the OS root store empty, `native` with no CA file fails the build,
 /// and the HTTP client's mode builds a config whose handshakes all fail as
 /// untrusted. `SSL_CERT_FILE` replaces the OS store on every OS.
@@ -513,7 +532,13 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
         ],
         || {
             let tls = ClientTls::new(TrustChoice::Native);
-            std::assert_matches!(build_client_tls(&tls), Err(TlsError::EmptyTrustStore));
+            let error = build_client_tls(&tls).unwrap_err();
+            std::assert_matches!(error, TlsError::EmptyTrustStore);
+            assert!(error.to_string().contains("SSL_CERT_FILE"), "{error}");
+            let unset = temp_env::with_var("SSL_CERT_FILE", Some(""), || {
+                build_client_tls(&tls).unwrap_err().to_string()
+            });
+            assert!(unset.contains("SSL_CERT_FILE is set"), "{unset}");
             let config = super::build_client_tls_with(&tls, super::NoRoots::RefuseEveryServer)
                 .expect("built with no roots");
             let mut client =
@@ -527,6 +552,73 @@ fn an_empty_os_store_fails_the_build_or_refuses_every_server() {
             );
         },
     );
+}
+
+/// PEM text pasted into a path field is refused by the field's name, and no
+/// part of it reaches the error.
+#[test]
+fn pasted_key_text_never_reaches_an_error() {
+    const PASTED: &str = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----";
+    let pki = Pki::new();
+    let good = pki.path("ca_a.pem");
+    let bundle = || ClientTls::new(TrustChoice::Bundle).with_ca(&good);
+    for (field, tls) in [
+        (
+            "ca_paths",
+            ClientTls::new(TrustChoice::Bundle).with_ca(PASTED),
+        ),
+        (
+            "ca_paths",
+            ClientTls::new(TrustChoice::Native).with_ca("two\nlines"),
+        ),
+        (
+            "ca_paths",
+            ClientTls::new(TrustChoice::Platform).with_ca("two\rlines"),
+        ),
+        ("client_cert_path", bundle().with_identity(PASTED, &good)),
+        ("client_key_path", bundle().with_identity(&good, PASTED)),
+        (
+            "client_key_path",
+            bundle().with_identity(&good, PASTED.replace('\n', "")),
+        ),
+    ] {
+        let error = build_client_tls(&tls).unwrap_err();
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains(field), "{text}");
+            assert!(
+                !text.contains("c2VjcmV0") && !text.contains("lines"),
+                "{text}"
+            );
+        }
+    }
+}
+
+/// A key whose line breaks were stripped is refused with none of its bytes in
+/// the error, as text or as numbers.
+#[test]
+fn a_key_on_one_line_never_reaches_an_error() {
+    let pki = Pki::new();
+    let good = pki.path("ca_a.pem");
+    let one_line = pki.server_a.key_pem.replace(['\r', '\n'], "");
+    pki.write("one_line.pem", &one_line);
+    let bundle = || ClientTls::new(TrustChoice::Bundle).with_ca(&good);
+    let from_bytes = ClientTls {
+        identity_pem: Some(pem(&pki.server_a.cert_pem, &one_line)),
+        ..bundle()
+    };
+    let from_file = bundle().with_identity(&good, pki.path("one_line.pem"));
+    // The key's first bytes, as text and as `Debug` prints a byte list.
+    let body = &one_line.as_bytes()[KEY_HEADER.len()..][..8];
+    let numbers = format!("{body:?}");
+    let numbers = numbers.trim_matches(['[', ']']);
+    for tls in [from_bytes, from_file] {
+        let error = build_client_tls(&tls).unwrap_err();
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains("client key"), "{text}");
+            assert!(!text.contains(numbers), "{text}");
+            assert!(!text.contains(str::from_utf8(body).unwrap()), "{text}");
+        }
+    }
 }
 
 /// Roots in memory add to the OS store and never replace it.
@@ -564,6 +656,11 @@ fn a_connection_name_drops_credentials_and_path() {
         ("https://gateway.example#frag", "gateway.example"),
         ("https://[::1]:443/", "[::1]:443"),
         ("grpc listener 0.0.0.0:6000", "grpc listener 0.0.0.0:6000"),
+        ("https://svc:ab/cd@collector:4317/v1", "<not shown>"),
+        ("https://svc:ab#cd@collector:4317/v1", "<not shown>"),
+        ("https://svc:a@b/cd@collector:4317/v1", "<not shown>"),
+        ("https:///collector/v1?token=x", "<not shown>"),
+        ("user:secret@collector:4317", "<not shown>"),
     ];
     for (name, want) in cases {
         let tls = ClientTls::default().with_connection(name);

@@ -26,7 +26,7 @@ use flate2::read::GzDecoder;
 use reqwest::header::AUTHORIZATION;
 use tracing::info;
 
-use super::{DOWNLOAD_TIMEOUT_SECS, GeoIpDownloadError};
+use super::GeoIpDownloadError;
 use crate::http_client::signer::basic_auth_value;
 use crate::http_client::{HttpClient, HttpClientConfig, HttpError, RequestSigner, SignError};
 use crate::sensitive::SensitiveString;
@@ -46,6 +46,9 @@ const STALL_SECS: u64 = 30;
 const STALL_SECS: u64 = 2;
 
 const STALL: Duration = Duration::from_secs(STALL_SECS);
+
+/// A request timeout longer than any transfer, about 136 years.
+const NO_REQUEST_LIMIT_SECS: u64 = u32::MAX as u64;
 
 /// How the downloaded bytes are packaged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,13 +125,22 @@ pub(super) struct Transfer {
     pub(super) credential: Credential,
 }
 
+/// What one transfer may cost.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bounds {
+    /// Largest body, and largest database made from it.
+    pub(super) max_bytes: u64,
+    /// Longest the transfer may take, retries and the body included. `0` for no limit.
+    pub(super) timeout_secs: u64,
+}
+
 impl Transfer {
     /// Fetch, materialise, check and atomically move the database into place,
-    /// refusing a body or a database over `max_bytes`.
+    /// refusing a body or a database over `bounds.max_bytes`.
     ///
     /// Returns the destination path on success. On failure the destination is
     /// left as it was.
-    pub(super) async fn run(self, max_bytes: u64) -> Result<PathBuf, GeoIpDownloadError> {
+    pub(super) async fn run(self, bounds: Bounds) -> Result<PathBuf, GeoIpDownloadError> {
         if let Some(parent) = self.dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -143,7 +155,14 @@ impl Transfer {
 
         // A failed transfer must not leave a partial file that a later run
         // mistakes for a complete one.
-        let bytes = match self.stream_to(&part, max_bytes).await {
+        let streaming = self.stream_to(&part, bounds.max_bytes);
+        let streamed = match bounds.timeout_secs {
+            0 => streaming.await,
+            secs => tokio::time::timeout(Duration::from_secs(secs), streaming)
+                .await
+                .unwrap_or_else(|_elapsed| Err(self.timed_out(secs))),
+        };
+        let bytes = match streamed {
             Ok(bytes) => bytes,
             Err(e) => {
                 let _ = fs::remove_file(&part);
@@ -155,7 +174,7 @@ impl Transfer {
         let archive = self.archive;
         let staged = with_extension(&dest, STAGE_EXT);
         let final_size = tokio::task::spawn_blocking(move || {
-            let result = materialise(&part, &staged, &dest, archive, max_bytes);
+            let result = materialise(&part, &staged, &dest, archive, bounds.max_bytes);
             let _ = fs::remove_file(&part);
             if result.is_err() {
                 let _ = fs::remove_file(&staged);
@@ -180,17 +199,17 @@ impl Transfer {
         // fresh constructs no client at all.
         let mut config =
             HttpClientConfig::from_cascade().map_err(crate::http_client::HttpClientError::from)?;
-        // The cascade timeout is sized for API calls. An MMDB transfer needs
-        // minutes, so this one is not operator-tunable.
-        config.timeout_secs = DOWNLOAD_TIMEOUT_SECS;
+        // The cascade's timeouts are sized for API calls. `run` bounds the
+        // transfer and `STALL` each read.
+        config.timeout_secs = NO_REQUEST_LIMIT_SECS;
+        config.read_timeout_secs = None;
         // A transfer that fails is tried again on the next refresh, so the client
         // retries a transient failure once at most.
         config.max_retries = config.max_retries.min(1);
         config.user_agent = Some(format!("scalo/{}", crate::VERSION));
         let client = HttpClient::new(config)?;
 
-        // HttpClientConfig has no read timeout, so the headers get the stall
-        // window around the whole call, retries and redirects included.
+        // The headers get one stall window, retries and redirects included.
         let mut response =
             tokio::time::timeout(STALL, client.get_signed(&self.url, &self.credential))
                 .await
@@ -223,6 +242,13 @@ impl Transfer {
         }
         io::Write::flush(&mut file)?;
         Ok(written)
+    }
+
+    fn timed_out(&self, secs: u64) -> GeoIpDownloadError {
+        GeoIpDownloadError::TimedOut {
+            url: self.url.clone(),
+            secs,
+        }
     }
 
     fn stalled(&self) -> GeoIpDownloadError {
@@ -417,6 +443,11 @@ mod tests {
     /// A cap no test database comes near.
     const ROOM: u64 = 1 << 20;
 
+    const BOUNDS: Bounds = Bounds {
+        max_bytes: ROOM,
+        timeout_secs: 600,
+    };
+
     const MEMBER: &str = "GeoLite2-City.mmdb";
 
     fn gzip(payload: &[u8], path: &Path) {
@@ -581,7 +612,10 @@ mod tests {
         let dest = dir.path().join("db.mmdb");
 
         let err = transfer(url, dest.clone(), Archive::Raw)
-            .run(1024)
+            .run(Bounds {
+                max_bytes: 1024,
+                ..BOUNDS
+            })
             .await
             .unwrap_err();
         std::assert_matches!(
@@ -610,14 +644,14 @@ mod tests {
         let url = serve(fs::read(&part).unwrap()).await;
         let dest = dir.path().join("db.mmdb");
         let landed = transfer(url, dest.clone(), Archive::Gzip)
-            .run(ROOM)
+            .run(BOUNDS)
             .await
             .unwrap();
         assert_eq!(fs::read(&landed).unwrap(), database);
 
         let url = serve(b"<html>quota exceeded</html>".to_vec()).await;
         let err = transfer(url, dest.clone(), Archive::Raw)
-            .run(ROOM)
+            .run(BOUNDS)
             .await
             .unwrap_err();
         std::assert_matches!(err, GeoIpDownloadError::NotMmdb { .. }, "{err:?}");
@@ -666,7 +700,7 @@ mod tests {
                 value: "token-wxyz".into(),
             },
         }
-        .run(ROOM)
+        .run(BOUNDS)
         .await
         .unwrap_err();
         let elapsed = started.elapsed();
@@ -703,7 +737,8 @@ mod tests {
     }
 
     /// The stall window restarts on every chunk: a body that takes longer than
-    /// the window in total still lands while bytes keep arriving inside it.
+    /// the window in total still lands while bytes keep arriving inside it, and
+    /// a timeout of 0 sets no other limit.
     #[tokio::test]
     async fn a_slow_download_that_keeps_sending_lands() {
         let database = crate::mmdb::sample();
@@ -721,8 +756,39 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("db.mmdb");
-        let landed = transfer(url, dest, Archive::Raw).run(ROOM).await.unwrap();
+        let bounds = Bounds {
+            timeout_secs: 0,
+            ..BOUNDS
+        };
+        let landed = transfer(url, dest, Archive::Raw).run(bounds).await.unwrap();
         assert_eq!(fs::read(&landed).unwrap(), database);
+    }
+
+    /// A body that never stalls still ends at `timeout_secs`.
+    #[tokio::test]
+    async fn a_download_past_its_timeout_is_given_up_on() {
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 1048576\r\n\r\n".to_string();
+        let gap = Duration::from_millis(200);
+        let url = drip(head, vec![b"abc".to_vec(); 50], gap).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("db.mmdb");
+        let bounds = Bounds {
+            timeout_secs: 1,
+            ..BOUNDS
+        };
+        let started = std::time::Instant::now();
+        let err = transfer(url, dest.clone(), Archive::Raw)
+            .run(bounds)
+            .await
+            .unwrap_err();
+        std::assert_matches!(err, GeoIpDownloadError::TimedOut { secs: 1, .. }, "{err:?}");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(1) && took < gap * 40,
+            "{took:?}"
+        );
+        assert!(!dest.exists() && !with_extension(&dest, PART_EXT).exists());
     }
 
     #[test]

@@ -24,6 +24,10 @@
 //! ```
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
+
+use grippo::strmatch::StrMatcher;
 
 use super::TopError;
 use super::config::{TopConfig, TopOutputMode};
@@ -33,108 +37,43 @@ use super::metrics::{self, MetricSample, MetricType};
 ///
 /// # Errors
 ///
-/// Returns `TopError::Fetch` if the metrics endpoint is unreachable.
+/// Returns `TopError::Fetch` if the metrics endpoint is unreachable and
+/// `TopError::Runtime` if the filter isn't a valid regex.
 pub fn run_oneshot(config: &TopConfig) -> Result<(), TopError> {
+    let filter = config.matcher()?;
     let body = metrics::fetch_metrics_http(&config.metrics_url)?;
     let scrape = metrics::parse_prometheus(&body);
 
-    let samples = filter_samples(&scrape.samples, config.filter.as_deref());
+    let samples = filter_samples(&scrape.samples, filter.as_ref());
 
     match config.output_mode {
         TopOutputMode::Once => print_table(&samples, &config.metrics_url),
-        TopOutputMode::Json => print_json(&samples),
+        TopOutputMode::Json => write_stdout(&json_of(&samples)),
         TopOutputMode::Tui => unreachable!("oneshot called with TUI mode"),
     }
-
-    Ok(())
 }
 
-/// Filter samples by metric-name pattern (substring or `.*` wildcard).
-fn filter_samples<'a>(samples: &'a [MetricSample], filter: Option<&str>) -> Vec<&'a MetricSample> {
-    match filter {
-        Some(pattern) => samples
-            .iter()
-            .filter(|s| match_filter(&s.name, pattern))
-            .collect(),
-        None => samples.iter().collect(),
-    }
+/// The samples `filter` matches by name, or all of them without one.
+fn filter_samples<'a>(
+    samples: &'a [MetricSample],
+    filter: Option<&StrMatcher>,
+) -> Vec<&'a MetricSample> {
+    samples
+        .iter()
+        .filter(|s| filter.is_none_or(|f| f.is_match_str(&s.name)))
+        .collect()
 }
 
-/// Plain strings match by `contains`. Patterns with metacharacters go
-/// through the lightweight `.*`/anchor matcher (not the `regex` crate).
-fn match_filter(name: &str, pattern: &str) -> bool {
-    // If pattern has no regex metacharacters, do simple contains match
-    if !has_regex_chars(pattern) {
-        return name.contains(pattern);
+/// Writes `text` to stdout. A reader that has closed the pipe, such as `head`,
+/// has what it wants.
+fn write_stdout(text: &str) -> Result<(), TopError> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(TopError::Terminal(e.to_string()))
+        }
+        _ => Ok(()),
     }
-    regex_match(name, pattern)
-}
-
-/// Check if a string contains regex metacharacters.
-fn has_regex_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '^' | '$' | '\\'
-        )
-    })
-}
-
-/// Lightweight wildcard match for metric name filtering.
-/// Supports `.*` as a wildcard for any sequence of characters.
-/// Filters are unanchored (substring match) unless `^` or `$` are used.
-fn regex_match(name: &str, pattern: &str) -> bool {
-    let anchored_start = pattern.starts_with('^');
-    let anchored_end = pattern.ends_with('$');
-    let pattern = pattern
-        .strip_prefix('^')
-        .unwrap_or(pattern)
-        .strip_suffix('$')
-        .unwrap_or(pattern);
-
-    // Split on .* wildcard
-    let parts: Vec<&str> = pattern.split(".*").collect();
-
-    if parts.len() == 1 {
-        // No wildcards -- substring match (respecting anchors)
-        if anchored_start && anchored_end {
-            return name == pattern;
-        }
-        if anchored_start {
-            return name.starts_with(pattern);
-        }
-        if anchored_end {
-            return name.ends_with(pattern);
-        }
-        return name.contains(pattern);
-    }
-
-    // Check that all parts appear in order within the name
-    let mut remaining = name;
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        match remaining.find(part) {
-            Some(pos) => {
-                if i == 0 && anchored_start && pos != 0 {
-                    return false;
-                }
-                remaining = &remaining[pos + part.len()..];
-            }
-            None => return false,
-        }
-    }
-
-    // If anchored at end, the last non-empty part must reach the end
-    if anchored_end
-        && !remaining.is_empty()
-        && let Some(last) = parts.iter().rev().find(|p| !p.is_empty())
-    {
-        return name.ends_with(last);
-    }
-
-    true
 }
 
 /// Print metrics as tab-separated values (TSV).
@@ -143,7 +82,7 @@ fn regex_match(name: &str, pattern: &str) -> bool {
 ///
 /// Designed for piping through `grep`, `awk -F'\t'`, `cut -f`, `sort -t$'\t'`.
 /// Summary line goes to stderr so stdout is clean for piping.
-fn print_table(samples: &[&MetricSample], url: &str) {
+fn print_table(samples: &[&MetricSample], url: &str) -> Result<(), TopError> {
     // Summary to stderr (doesn't pollute piped stdout)
     let counters = samples
         .iter()
@@ -162,36 +101,52 @@ fn print_table(samples: &[&MetricSample], url: &str) {
         samples.len()
     );
 
-    // TSV header
-    println!("NAME\tTYPE\tVALUE\tLABELS");
+    write_stdout(&table_of(samples))
+}
 
-    // TSV data rows
+fn table_of(samples: &[&MetricSample]) -> String {
+    let mut out = String::from("NAME\tTYPE\tVALUE\tLABELS\n");
     for sample in samples {
-        let labels = format_labels_tsv(&sample.labels);
-        println!(
+        let _ = writeln!(
+            out,
             "{}\t{}\t{}\t{}",
-            sample.name,
+            in_column(&sample.name),
             sample.metric_type.as_str(),
             format_value(sample),
-            labels
+            format_labels_tsv(&sample.labels)
         );
     }
+    out
 }
 
 /// Format labels as comma-separated `key=value` pairs for TSV output.
-/// No braces, no quotes -- clean for awk/grep.
+/// No braces, no quotes -- clean for awk/grep. A tab or line break in a value
+/// is written escaped, so a row keeps its columns.
 fn format_labels_tsv(labels: &HashMap<String, String>) -> String {
     if labels.is_empty() {
         return String::new();
     }
     let mut pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
     pairs.sort();
-    pairs.join(",")
+    in_column(&pairs.join(","))
 }
 
-/// Print metrics as JSON array.
-fn print_json(samples: &[&MetricSample]) {
-    println!("[");
+/// `text` with its backslashes, tabs and line breaks escaped, so a row keeps
+/// its columns.
+fn in_column(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+/// `text` as a JSON string.
+fn quoted(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+fn json_of(samples: &[&MetricSample]) -> String {
+    let mut out = String::from("[\n");
     for (i, sample) in samples.iter().enumerate() {
         let comma = if i + 1 < samples.len() { "," } else { "" };
 
@@ -202,21 +157,23 @@ fn print_json(samples: &[&MetricSample]) {
             let pairs: Vec<String> = sample
                 .labels
                 .iter()
-                .map(|(k, v)| format!("    \"{k}\": \"{v}\""))
+                .map(|(k, v)| format!("    {}: {}", quoted(k), quoted(v)))
                 .collect();
             format!("{{\n{}\n  }}", pairs.join(",\n"))
         };
 
         let value_str = format_value_json(sample.value);
 
-        println!("  {{");
-        println!("    \"name\": \"{}\",", sample.name);
-        println!("    \"type\": \"{}\",", sample.metric_type.as_str());
-        println!("    \"value\": {value_str},");
-        println!("    \"labels\": {labels_json}");
-        println!("  }}{comma}");
+        let _ = write!(
+            out,
+            "  {{\n    \"name\": {},\n    \"type\": \"{}\",\n    \"value\": {value_str},\n    \
+             \"labels\": {labels_json}\n  }}{comma}\n",
+            quoted(&sample.name),
+            sample.metric_type.as_str(),
+        );
     }
-    println!("]");
+    out.push_str("]\n");
+    out
 }
 
 /// Format a metric value for table display.
@@ -229,7 +186,10 @@ fn format_value(sample: &MetricSample) -> String {
         return if v.is_sign_positive() { "+Inf" } else { "-Inf" }.to_string();
     }
     if v.fract() == 0.0 && v.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the value is whole and below 1e15"
+        )]
         return format!("{}", v as i64);
     }
     if v.abs() < 1.0 {
@@ -252,7 +212,10 @@ fn format_value_json(v: f64) -> String {
         .to_string();
     }
     if v.fract() == 0.0 && v.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the value is whole and below 1e15"
+        )]
         return format!("{}", v as i64);
     }
     format!("{v}")
@@ -291,45 +254,74 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_no_pattern() {
-        let samples = vec![
-            make_sample("cpu_total", 1.0, MetricType::Counter),
-            make_sample("mem_bytes", 2.0, MetricType::Gauge),
-        ];
-        let filtered = filter_samples(&samples, None);
-        assert_eq!(filtered.len(), 2);
-    }
-
-    #[test]
-    fn test_filter_plain_substring() {
-        let samples = vec![
+    fn a_filter_is_a_regex_over_the_name() {
+        let samples = [
             make_sample("loader_kafka_lag", 10.0, MetricType::Gauge),
             make_sample("loader_buffer_rows", 20.0, MetricType::Gauge),
-            make_sample("loader_kafka_offsets", 30.0, MetricType::Counter),
         ];
-        let filtered = filter_samples(&samples, Some("kafka"));
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0].name, "loader_kafka_lag");
-        assert_eq!(filtered[1].name, "loader_kafka_offsets");
+        let (lag, rows) = ("loader_kafka_lag", "loader_buffer_rows");
+        for (filter, matched) in [
+            (None, vec![lag, rows]),
+            (Some(""), vec![lag, rows]),
+            (Some("kafka"), vec![lag]),
+            (Some("absent"), vec![]),
+            (Some("^loader"), vec![lag, rows]),
+            (Some("^kafka"), vec![]),
+            (Some("lag$"), vec![lag]),
+            (Some("kafka$"), vec![]),
+            (Some("kafka.*$"), vec![lag]),
+            (Some("^loader.*lag$"), vec![lag]),
+            (Some("^kafka.*lag"), vec![]),
+            (Some("buffer.*rows"), vec![rows]),
+            (Some("lag|rows"), vec![lag, rows]),
+            (Some("_(kafka|spool)_"), vec![lag]),
+        ] {
+            let config = TopConfig {
+                filter: filter.map(str::to_owned),
+                ..TopConfig::default()
+            };
+            let matcher = config.matcher().expect("valid filter");
+            let names: Vec<&str> = filter_samples(&samples, matcher.as_ref())
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect();
+            assert_eq!(names, matched, "{filter:?}");
+        }
+    }
+
+    /// The filter is read before the scrape, so this URL is never fetched.
+    #[test]
+    fn a_filter_that_is_no_regex_is_refused() {
+        let config = TopConfig {
+            filter: Some("kafka(".to_owned()),
+            metrics_url: "http://127.0.0.1:1/metrics".to_owned(),
+            output_mode: TopOutputMode::Once,
+            ..TopConfig::default()
+        };
+        let refused = run_oneshot(&config).expect_err("an open group");
+        assert!(matches!(&refused, TopError::Runtime(e) if e.starts_with("--filter")));
     }
 
     #[test]
-    fn test_filter_wildcard_pattern() {
-        let samples = vec![
-            make_sample("loader_buffer_rows", 10.0, MetricType::Gauge),
-            make_sample("loader_buffer_bytes", 20.0, MetricType::Gauge),
-            make_sample("loader_insert_total", 30.0, MetricType::Counter),
-        ];
-        let filtered = filter_samples(&samples, Some("buffer.*rows"));
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].name, "loader_buffer_rows");
+    fn a_table_row_keeps_its_columns() {
+        let sample =
+            make_sample_with_labels("u\np", 1.0, MetricType::Gauge, vec![("path", "a\tb\nc\rd")]);
+        assert_eq!(
+            table_of(&[&sample]),
+            "NAME\tTYPE\tVALUE\tLABELS\nu\\np\tgauge\t1\tpath=a\\tb\\nc\\rd\n"
+        );
+        assert_ne!(in_column("C:\\temp"), in_column("C:\temp"));
     }
 
+    /// A label value with a quote, a backslash or a line break is valid JSON.
     #[test]
-    fn test_filter_no_match() {
-        let samples = vec![make_sample("cpu_total", 1.0, MetricType::Counter)];
-        let filtered = filter_samples(&samples, Some("nonexistent"));
-        assert!(filtered.is_empty());
+    fn json_escapes_a_label() {
+        let value = "C:\\logs \"a\"\nb";
+        let sample = make_sample_with_labels("up", 1.0, MetricType::Gauge, vec![("path", value)]);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_of(&[&sample, &sample])).expect("valid JSON");
+        assert_eq!(parsed[1]["name"], "up");
+        assert_eq!(parsed[1]["labels"]["path"], value);
     }
 
     #[test]
@@ -339,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::approx_constant)]
+    #[expect(clippy::approx_constant, reason = "a sample value, not pi")]
     fn test_format_value_float() {
         let sample = make_sample("test", 3.14, MetricType::Gauge);
         assert_eq!(format_value(&sample), "3.14");
@@ -368,44 +360,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::approx_constant)]
+    #[expect(clippy::approx_constant, reason = "a sample value, not pi")]
     fn test_format_value_json_float() {
         assert_eq!(format_value_json(3.14), "3.14");
-    }
-
-    #[test]
-    fn test_has_regex_chars() {
-        assert!(!has_regex_chars("kafka_lag"));
-        assert!(has_regex_chars("kafka.*lag"));
-        assert!(has_regex_chars("^kafka"));
-        assert!(has_regex_chars("lag$"));
-        assert!(has_regex_chars("kafka.lag"));
-    }
-
-    #[test]
-    fn test_match_filter_simple_contains() {
-        assert!(match_filter("loader_kafka_lag", "kafka"));
-        assert!(!match_filter("loader_buffer_rows", "kafka"));
-    }
-
-    #[test]
-    fn test_match_filter_wildcard() {
-        assert!(match_filter("loader_kafka_lag", "loader.*lag"));
-        assert!(!match_filter("loader_kafka_lag", "buffer.*lag"));
-    }
-
-    #[test]
-    fn test_print_table_with_labels() {
-        // Verify it doesn't panic with labelled samples
-        let sample = make_sample_with_labels(
-            "kafka_lag",
-            42.0,
-            MetricType::Gauge,
-            vec![("topic", "events"), ("partition", "0")],
-        );
-        let samples = vec![&sample];
-        // Just verify it doesn't panic -- TSV output goes to stdout
-        print_table(&samples, "http://localhost:9090/metrics");
     }
 
     #[test]

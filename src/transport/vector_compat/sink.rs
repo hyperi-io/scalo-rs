@@ -11,16 +11,20 @@
 //! Sends events to a Vector source via the `vector.Vector/PushEvents` RPC.
 //! Use this to push events to a downstream Vector pipeline.
 
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::convert::json_to_event_wrapper;
-use super::proto::vector;
+use super::convert::{DEPTH_THAT_DECODES, decodes, json_to_event_wrapper};
+use super::proto::vector::vector_client::VectorClient;
+use super::proto::{event, vector};
 use crate::compression::{Accepts, Codec, Compression};
 use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
 use crate::tls::ClientTlsConfig;
+use crate::transport::ConnectResolver;
 use crate::transport::error::{TransportError, TransportResult};
-use crate::transport::grpc::GrpcConfig;
-use crate::transport::tonic_channel::{self, lazy_channel};
+use crate::transport::grpc::{GrpcConfig, RESEND, RESEND_FOR, refused_for_size};
+use crate::transport::tonic_channel::{self, Channels, lazy_channel};
 use crate::transport::work_batch::Record;
 
 /// The field a payload that is not a JSON object is wrapped under: where
@@ -33,6 +37,11 @@ pub const VECTOR_ACCEPTS: Accepts =
     Accepts::new("vector_compat.compression", tonic_channel::TONIC_CODECS)
         .without_level()
         .external();
+
+/// The default most a `PushEvents` request takes, encoded. A gRPC server takes
+/// 4 MiB unless it is told otherwise, and gzip can add a little to a request it
+/// can't shrink.
+const MAX_REQUEST_BYTES: usize = 4_000_000;
 
 /// Client that sends events to a Vector source via gRPC.
 ///
@@ -56,10 +65,18 @@ pub const VECTOR_ACCEPTS: Accepts =
 /// gzipped, which Vector's source reads, unless
 /// [`with_compression`](Self::with_compression) says otherwise.
 pub struct VectorCompatClient {
-    client: vector::vector_client::VectorClient<tonic::transport::Channel>,
+    channels: Channels,
+
+    /// What `channels` was built from, for a resolver given later.
+    endpoint: tonic::transport::Endpoint,
+    origin: http::Uri,
+    tls: Option<tonic_channel::ChannelTls>,
 
     /// Codec each push is sent with.
     compression: Compression,
+
+    /// The most encoded bytes of events in one push.
+    max_request_bytes: usize,
 
     /// Dial and health-check limit (milliseconds, 0 = none).
     send_timeout_ms: u64,
@@ -121,32 +138,55 @@ impl VectorCompatClient {
         send_timeout_ms: u64,
         tls: Option<tonic_channel::ChannelTls>,
     ) -> TransportResult<Self> {
-        // Bound the response decode size. `usize::MAX` contradicts the never-OOM
-        // doctrine -- even a (trusted) Vector server response should not be able
-        // to drive an unbounded allocation. 64 MiB is far above any real ack
-        // response and matches the generous end of the transport size envelope.
-        const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
-
-        let ep = tonic_channel::endpoint(endpoint, None, tls.is_some())
-            .map_err(|e| TransportError::Config(format!("Vector endpoint: {e}")))?;
+        let invalid = |e: String| TransportError::Config(format!("Vector endpoint: {e}"));
+        let origin = endpoint
+            .parse()
+            .map_err(|e| invalid(format!("invalid endpoint: {e}")))?;
+        let endpoint = tonic_channel::endpoint(endpoint, None, tls.is_some()).map_err(invalid)?;
         let channel = lazy_channel(
-            ep,
+            endpoint.clone(),
             send_timeout_ms,
             crate::transport::ProxyDialer::direct(),
-            tls,
+            tls.clone(),
         );
 
-        let mut client = vector::vector_client::VectorClient::new(channel)
-            .max_decoding_message_size(MAX_DECODE_BYTES);
+        Ok(Self {
+            channels: Channels::Kept(channel),
+            endpoint,
+            origin,
+            tls,
+            compression: Compression::new(Codec::Gzip),
+            max_request_bytes: MAX_REQUEST_BYTES,
+            send_timeout_ms,
+        })
+    }
+
+    /// Dial the endpoint where `resolver` says. Each send then goes out on a
+    /// connection of its own, so a moved answer takes the next one. TLS and
+    /// `:authority` keep the endpoint's host. See [`ConnectResolver`].
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn ConnectResolver>) -> Self {
+        self.channels = Channels::resolved(
+            self.endpoint.clone(),
+            &self.origin,
+            self.send_timeout_ms,
+            resolver,
+            self.tls.clone(),
+        );
+        self
+    }
+
+    /// The generated client for one send.
+    fn client(&self) -> VectorClient<tonic::transport::Channel> {
+        // Bounds what one answer can allocate, far above any real one.
+        const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
+        let mut client =
+            VectorClient::new(self.channels.channel()).max_decoding_message_size(MAX_DECODE_BYTES);
         for &accepted in tonic_channel::ACCEPTED_ENCODINGS {
             client = client.accept_compressed(accepted);
         }
-
-        Ok(Self {
-            client,
-            compression: Compression::new(Codec::Gzip),
-            send_timeout_ms,
-        })
+        client
     }
 
     /// Send each push with `compression`: `none`, `gzip` (the default) or
@@ -162,22 +202,35 @@ impl VectorCompatClient {
         Ok(self)
     }
 
+    /// Send at most `bytes` of events in one request, measured encoded and
+    /// uncompressed, where the default is 4 MB. Keep it 1% under the source's own
+    /// limit, for what gzip can add. An event over it goes alone.
+    #[must_use]
+    pub fn with_max_request_bytes(mut self, bytes: usize) -> Self {
+        self.max_request_bytes = bytes;
+        self
+    }
+
     /// Send JSON values as Vector log events.
     ///
     /// Each JSON value is wrapped as a Vector `Log` event inside an `EventWrapper`.
+    /// Events over [`with_max_request_bytes`](Self::with_max_request_bytes)
+    /// together go as several requests, in order, and a request over the
+    /// source's own limit goes again in halves.
     /// Waits as long as the source holds the RPC and still answers HTTP/2
     /// PINGs. Only the dial is limited.
     ///
     /// # Errors
     ///
-    /// Returns error if the gRPC call fails, including a dial abandoned at the
-    /// dial limit and a connection closed for an unanswered PING. The error
-    /// does not say whether a resend can succeed: a caller that needs to know
-    /// uses [`send_events_status`](Self::send_events_status).
+    /// Returns error if a gRPC call fails, including a dial abandoned at the
+    /// dial limit and a connection closed for an unanswered PING. Some of the
+    /// events may have landed. The error does not say whether a resend can
+    /// succeed: a caller that needs to know uses
+    /// [`send_events_status`](Self::send_events_status).
     pub async fn send_events(&self, values: &[serde_json::Value]) -> TransportResult<()> {
         self.send_events_status(values)
             .await
-            .map_err(|e| TransportError::Send(format!("Vector PushEvents failed: {e}")))
+            .map_err(|status| push_failed(&status))
     }
 
     /// [`send_events`](Self::send_events), failing with the gRPC status, so a
@@ -186,44 +239,158 @@ impl VectorCompatClient {
     ///
     /// # Errors
     ///
-    /// The status the source answered with, or the client's own failure (a
-    /// dial abandoned at the dial limit, a connection closed for an unanswered
-    /// PING) as a status carrying its source error.
+    /// As [`send_events_rejected`](Self::send_events_rejected), and the first
+    /// refusal once the rest were sent. It names no event, so a caller that
+    /// drops or dead-letters what was refused uses `send_events_rejected`.
     pub async fn send_events_status(
         &self,
         values: &[serde_json::Value],
     ) -> Result<(), tonic::Status> {
-        let events: Vec<_> = values.iter().map(json_to_event_wrapper).collect();
-        let mut client = self.client.clone();
+        match self.send_events_rejected(values).await?.into_iter().next() {
+            Some((_, status)) => Err(status),
+            None => Ok(()),
+        }
+    }
+
+    /// [`send_events`](Self::send_events), returning what the source refused for
+    /// good: the places in `values` each refused request held, in order, with
+    /// its status. The source took every other event. A request refused for
+    /// anything but its size isn't halved, so its range can hold events the
+    /// source would take. An event nested too deeply for the source to decode is
+    /// never sent, and is refused alone as `InvalidArgument`.
+    ///
+    /// # Errors
+    ///
+    /// The status of a failure that can clear: the source's answer, or the
+    /// client's own failure (a dial abandoned at the dial limit, a connection
+    /// closed for an unanswered PING) carrying its source error. It stops the
+    /// requests after it, and the source holds the events of those before it,
+    /// so a resend can duplicate them. A source that took a request and is then
+    /// too busy for the next is tried again for up to 2 s first. The source's
+    /// refusal of an empty `values` is an error too.
+    pub async fn send_events_rejected(
+        &self,
+        values: &[serde_json::Value],
+    ) -> Result<Vec<(Range<usize>, tonic::Status)>, tonic::Status> {
+        let mut refused: Vec<(Range<usize>, tonic::Status)> = values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| !decodes(value))
+            .map(|(at, _)| {
+                let status = tonic::Status::invalid_argument("nested too deeply to decode");
+                (at..at + 1, status)
+            })
+            .collect();
+        // The places of the events to send, empty when that is all of them.
+        let mut kept = Vec::new();
+        if !refused.is_empty() {
+            let mut deep = refused.iter().map(|(held, _)| held.start).peekable();
+            kept.extend((0..values.len()).filter(|at| deep.next_if_eq(at).is_none()));
+            if kept.is_empty() {
+                return Ok(refused);
+            }
+        }
+        let place = |index: usize| kept.get(index).copied().unwrap_or(index);
+        let events = |held: &Range<usize>| -> Vec<_> {
+            held.clone()
+                .map(|index| json_to_event_wrapper(&values[place(index)]))
+                .collect()
+        };
+        let mut client = self.client();
         if let Some(encoding) = tonic_channel::encoding(self.compression.codec) {
             client = client.send_compressed(encoding);
         }
-        client
-            .push_events(vector::PushEventsRequest { events })
-            .await?;
-        Ok(())
+        // The requests still to send, each with the events it holds, last first.
+        let mut pending = Vec::new();
+        let mut end = values.len() - refused.len();
+        for request in requests_within(events(&(0..end)), self.max_request_bytes)
+            .into_iter()
+            .rev()
+        {
+            let start = end - request.events.len();
+            pending.push((start..end, request));
+            end = start;
+        }
+        let resend_for = match self.send_timeout_ms {
+            0 => RESEND_FOR,
+            ms => RESEND_FOR.min(Duration::from_millis(ms)),
+        };
+        let mut is_part_taken = false;
+        let mut failures = 0;
+        let mut until = None;
+        while let Some((held, request)) = pending.pop() {
+            let Err(status) = client.push_events(request).await else {
+                is_part_taken = true;
+                failures = 0;
+                continue;
+            };
+            if held.len() > 1 && refused_for_size(&status) {
+                let middle = held.start + held.len() / 2;
+                for half in [middle..held.end, held.start..middle] {
+                    let events = events(&half);
+                    pending.push((half, vector::PushEventsRequest { events }));
+                }
+            } else if !held.is_empty() && Self::is_permanent_rejection(&status) {
+                let places: Vec<usize> = held.map(place).collect();
+                for run in places.chunk_by(|a, b| a + 1 == *b) {
+                    refused.push((run[0]..run[0] + run.len(), status.clone()));
+                }
+            } else {
+                failures += 1;
+                let wait = RESEND.next_delay(failures, None);
+                let now = tokio::time::Instant::now();
+                let until = *until.get_or_insert(now + resend_for);
+                if !is_part_taken || !is_busy(&status) || now + wait > until {
+                    return Err(status);
+                }
+                tokio::time::sleep(wait).await;
+                let events = events(&held);
+                pending.push((held, vector::PushEventsRequest { events }));
+            }
+        }
+        refused.sort_unstable_by_key(|(held, _)| held.start);
+        Ok(refused)
     }
 
-    /// Send records as Vector log events, and hand back the ones that nest too
-    /// deeply to send.
+    /// Send records as Vector log events, and hand back the ones no resend can
+    /// deliver: nested too deeply to send, or refused by the source for good.
     ///
     /// A payload that parses as a JSON object is sent as it is. Any other
     /// payload (an array, a scalar, text that is not JSON) is sent as an event
     /// with one field, `message`, holding the payload as text. A payload nested
-    /// deeper than [`MAX_PARSE_DEPTH`] is never parsed: it comes back in the
-    /// returned vector, the rest are sent, and the caller decides what the
-    /// deep ones cost. Nothing is sent for an empty or entirely deep slice.
+    /// deeper than [`MAX_PARSE_DEPTH`], or an object nested deeper than a source can
+    /// decode (32 objects or 48 arrays, fewer where they mix), is never sent: it comes back in the
+    /// returned vector, the rest are sent, and the caller drops or
+    /// dead-letters what came back. A request refused for anything but its size
+    /// comes back whole, so it can hold records the source would take. Nothing
+    /// is sent for an empty or entirely deep slice.
     ///
     /// # Errors
     ///
-    /// As [`send_events`](Self::send_events). When it fails nothing is known
-    /// to have landed, so the caller holds every record it passed.
+    /// A failure that can clear, as
+    /// [`send_events_rejected`](Self::send_events_rejected). The start of the
+    /// block may have landed, and the caller holds every record it passed.
     pub async fn send_records(&self, records: &[Record]) -> TransportResult<Vec<Record>> {
-        let (events, too_deep) = split_records(records);
+        let (events, mut undelivered) = split_records(records);
         if !events.is_empty() {
-            self.send_events(&events).await?;
+            let refused = self
+                .send_events_rejected(&events)
+                .await
+                .map_err(|status| push_failed(&status))?;
+            if !refused.is_empty() {
+                let sent: Vec<usize> = (0..records.len())
+                    .filter(|at| undelivered.binary_search(at).is_err())
+                    .collect();
+                for (held, _) in refused {
+                    undelivered.extend_from_slice(&sent[held]);
+                }
+                undelivered.sort_unstable();
+            }
         }
-        Ok(too_deep)
+        Ok(undelivered
+            .into_iter()
+            .map(|at| records[at].clone())
+            .collect())
     }
 
     /// Whether a failed push is a refusal that no resend of the same events
@@ -235,9 +402,11 @@ impl VectorCompatClient {
     ///   rejected the events.
     /// - `InvalidArgument`: the source cannot use the request.
     /// - `OutOfRange`: the request is over the source's message-size limit.
+    /// - `ResourceExhausted` that says so: the request is over it once
+    ///   decompressed, or over a scalo source's `max_batch_records`.
     ///
     /// Every other code can clear, so the caller holds the events and sends
-    /// them again: `Unavailable` and `ResourceExhausted` (the source is down,
+    /// them again: `Unavailable` and any other `ResourceExhausted` (the source is down,
     /// busy or shutting down), `DeadlineExceeded` and `Cancelled` (the send
     /// ran out of time, and the source may still take it), and the codes that
     /// name a configuration fault rather than these events (`Unimplemented`,
@@ -246,11 +415,12 @@ impl VectorCompatClient {
     /// connection failing, never a refusal.
     #[must_use]
     pub fn is_permanent_rejection(status: &tonic::Status) -> bool {
-        std::error::Error::source(status).is_none()
-            && matches!(
-                status.code(),
-                tonic::Code::DataLoss | tonic::Code::InvalidArgument | tonic::Code::OutOfRange
-            )
+        refused_for_size(status)
+            || std::error::Error::source(status).is_none()
+                && matches!(
+                    status.code(),
+                    tonic::Code::DataLoss | tonic::Code::InvalidArgument
+                )
     }
 
     /// Check if the remote Vector source is healthy.
@@ -268,7 +438,7 @@ impl VectorCompatClient {
         if self.send_timeout_ms > 0 {
             request.set_timeout(Duration::from_millis(self.send_timeout_ms));
         }
-        let mut client = self.client.clone();
+        let mut client = self.client();
         let probe = client.health_check(request);
 
         let answered = if self.send_timeout_ms == 0 {
@@ -290,15 +460,63 @@ impl VectorCompatClient {
     }
 }
 
-/// The events to send for `records`, and the records too deep to parse.
-fn split_records(records: &[Record]) -> (Vec<serde_json::Value>, Vec<Record>) {
+fn push_failed(status: &tonic::Status) -> TransportError {
+    TransportError::Send(format!("Vector PushEvents failed: {status}"))
+}
+
+/// Whether the source answered that it has no room yet.
+fn is_busy(status: &tonic::Status) -> bool {
+    std::error::Error::source(status).is_none()
+        && matches!(
+            status.code(),
+            tonic::Code::Unavailable | tonic::Code::ResourceExhausted
+        )
+}
+
+/// `events` in requests of at most `max_bytes` encoded, in order, with an event
+/// over it alone. No events are one empty request.
+fn requests_within(
+    events: Vec<event::EventWrapper>,
+    max_bytes: usize,
+) -> Vec<vector::PushEventsRequest> {
+    let len = |event: &event::EventWrapper| prost::encoding::message::encoded_len(1, event);
+    if events.iter().map(len).sum::<usize>() <= max_bytes {
+        return vec![vector::PushEventsRequest { events }];
+    }
+    let mut requests = Vec::new();
+    let mut current = Vec::new();
+    let mut bytes = 0;
+    for event in events {
+        let len = len(&event);
+        if bytes + len > max_bytes && !current.is_empty() {
+            requests.push(vector::PushEventsRequest {
+                events: std::mem::take(&mut current),
+            });
+            bytes = 0;
+        }
+        bytes += len;
+        current.push(event);
+    }
+    requests.push(vector::PushEventsRequest { events: current });
+    requests
+}
+
+/// The events to send for `records`, and the places of the records too deep to
+/// parse or for a source to decode.
+fn split_records(records: &[Record]) -> (Vec<serde_json::Value>, Vec<usize>) {
     let mut events = Vec::with_capacity(records.len());
     let mut too_deep = Vec::new();
-    for record in records {
-        if json_depth_within(&record.payload, MAX_PARSE_DEPTH) {
+    for (at, record) in records.iter().enumerate() {
+        if json_depth_within(&record.payload, DEPTH_THAT_DECODES) {
             events.push(event_of(&record.payload));
-        } else {
-            too_deep.push(record.clone());
+            continue;
+        }
+        let event = json_depth_within(&record.payload, MAX_PARSE_DEPTH)
+            .then(|| event_of(&record.payload))
+            .filter(decodes);
+        match event {
+            Some(event) => events.push(event),
+            None => too_deep.push(at),
         }
     }
     (events, too_deep)
@@ -315,7 +533,7 @@ fn event_of(payload: &[u8]) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::transport::vector_compat::convert::event_wrapper_to_json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The client takes none, gzip, or zstd with `compression`, with no level,
@@ -545,8 +763,361 @@ mod tests {
         let _ = server.close().await;
     }
 
-    /// A Vector source that answers every push with a status of this code.
-    struct Refusing(tonic::Code);
+    /// Events go in requests within the limit, in order, one over it alone.
+    #[test]
+    fn events_are_split_to_the_request_limit() {
+        use prost::Message as _;
+
+        let events = |sizes: &[usize]| -> Vec<event::EventWrapper> {
+            sizes
+                .iter()
+                .map(|&size| json_to_event_wrapper(&serde_json::json!({ "m": "x".repeat(size) })))
+                .collect()
+        };
+        let one = vector::PushEventsRequest {
+            events: events(&[100]),
+        }
+        .encoded_len();
+        // (case, event sizes, events in each request at a limit of two)
+        for (name, sizes, want) in [
+            ("none", vec![], vec![0]),
+            ("at the limit", vec![100, 100], vec![2]),
+            ("one byte over", vec![100, 101], vec![1, 1]),
+            ("one over it alone", vec![100, 900, 100, 100], vec![1, 1, 2]),
+            ("one over it first", vec![900, 100], vec![1, 1]),
+        ] {
+            let requests = requests_within(events(&sizes), one * 2);
+            let got: Vec<usize> = requests.iter().map(|r| r.events.len()).collect();
+            assert_eq!(got, want, "{name}");
+            let sent: Vec<_> = requests.into_iter().flat_map(|r| r.events).collect();
+            assert_eq!(sent, events(&sizes), "{name}");
+        }
+    }
+
+    /// A block over a source's message limit, made of records under it, arrives
+    /// whole and in order.
+    #[tokio::test]
+    async fn a_block_over_the_sources_limit_arrives_whole() {
+        use crate::transport::TransportBase;
+        use crate::transport::grpc::GrpcTransport;
+
+        const LIMIT: usize = 64 * 1024;
+        let config = GrpcConfig::server("127.0.0.1:0")
+            .with_vector_compat()
+            .with_max_message_size(LIMIT);
+        let server = GrpcTransport::new(&config).await.expect("server");
+        let addr = server.local_addr().expect("server bound");
+        let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+            .expect("client")
+            .with_max_request_bytes(LIMIT);
+        let records: Vec<Record> = (0..20)
+            .map(|seq| {
+                let payload = serde_json::json!({ "seq": seq, "text": "x".repeat(10_000) });
+                record(&serde_json::to_vec(&payload).expect("serialise"))
+            })
+            .collect();
+
+        let deep = client
+            .send_records(&records)
+            .await
+            .expect("every request fits");
+        assert_eq!(deep.len(), 0);
+        assert_eq!(
+            received(&server, records.len()).await,
+            (0..20).collect::<Vec<u64>>()
+        );
+        let _ = server.close().await;
+    }
+
+    /// A push over the source's own limit goes again in halves, gzipped or not,
+    /// so one event too large by itself is refused and the rest arrive once.
+    #[tokio::test]
+    async fn a_push_over_the_sources_own_limit_is_halved() {
+        use crate::transport::TransportBase;
+        use crate::transport::grpc::GrpcTransport;
+
+        for codec in [Codec::Gzip, Codec::None] {
+            let config = GrpcConfig::server("127.0.0.1:0")
+                .with_vector_compat()
+                .with_max_message_size(4 * 1024);
+            let server = GrpcTransport::new(&config).await.expect("server");
+            let addr = server.local_addr().expect("server bound");
+            let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+                .expect("client")
+                .with_compression(Compression::new(codec))
+                .expect("a codec the client takes");
+            let sizes = [500, 500, 6_000, 500, 500, 500, 500, 500, 500, 500];
+            let events: Vec<_> = sizes
+                .iter()
+                .enumerate()
+                .map(|(seq, &size)| serde_json::json!({ "seq": seq, "text": "x".repeat(size) }))
+                .collect();
+
+            let refused = client
+                .send_events_rejected(&events)
+                .await
+                .expect("no failure that can clear");
+            let [(held, status)] = refused.as_slice() else {
+                panic!("{codec:?}: {refused:?}");
+            };
+            assert_eq!(*held, 2..3, "{codec:?}");
+            assert!(
+                VectorCompatClient::is_permanent_rejection(status),
+                "{codec:?}: a resend can't clear {status:?}"
+            );
+            let want: Vec<u64> = (0..10).filter(|&seq| seq != 2).collect();
+            assert_eq!(received(&server, want.len()).await, want, "{codec:?}");
+            let _ = server.close().await;
+        }
+    }
+
+    /// The `seq` of the next `count` events `server` receives, all within 5 s.
+    async fn received(server: &crate::transport::grpc::GrpcTransport, count: usize) -> Vec<u64> {
+        use crate::transport::TransportReceiver;
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.len() < count {
+                let batch = server.recv(100).await.expect("recv");
+                for record in &batch.records {
+                    let event: serde_json::Value =
+                        serde_json::from_slice(&record.payload).expect("an event");
+                    seen.push(event["seq"].as_u64().expect("a number"));
+                }
+            }
+        })
+        .await
+        .expect("the events arrive");
+        seen
+    }
+
+    /// Each event a source takes arrives once and in order, and the refusals name
+    /// the rest, whether or not the block was split before it was halved.
+    #[tokio::test]
+    async fn a_halved_push_names_what_was_refused() {
+        // (the most events a push may hold, the event refused for good, the pushes
+        // taken before the source is busy, the client's request limit, the events
+        // nested too deeply)
+        const NEVER: usize = usize::MAX;
+        const ALL: usize = MAX_REQUEST_BYTES;
+        type Case<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            &'a [usize],
+            &'a [usize],
+            Result<&'a [(usize, usize)], tonic::Code>,
+        );
+        let singles: Vec<(usize, usize)> = (0..10).map(|seq| (seq, seq + 1)).collect();
+        let whole: Vec<usize> = (0..10).collect();
+        let cases: [Case; 9] = [
+            (3, NEVER, NEVER, ALL, &[], &whole, Ok(&[])),
+            (3, NEVER, NEVER, 150, &[], &whole, Ok(&[])),
+            (3, 4, NEVER, ALL, &[], &[0, 1, 5, 6, 7, 8, 9], Ok(&[(2, 5)])),
+            (0, NEVER, NEVER, ALL, &[], &[], Ok(&singles)),
+            (
+                3,
+                NEVER,
+                2,
+                ALL,
+                &[],
+                &[0, 1, 2, 3, 4],
+                Err(tonic::Code::Unavailable),
+            ),
+            (10, NEVER, NEVER, ALL, &whole, &[], Ok(&singles)),
+            (10, NEVER, NEVER, ALL, &[0, 4, 9], &[1, 2, 3, 5, 6, 7, 8], {
+                Ok(&[(0, 1), (4, 5), (9, 10)])
+            }),
+            (3, 4, NEVER, ALL, &[3], &[0, 1, 5, 6, 7, 8, 9], {
+                Ok(&[(2, 3), (3, 4), (4, 5)])
+            }),
+            (
+                3,
+                8,
+                NEVER,
+                ALL,
+                &[1, 5],
+                &[0, 2, 3, 4, 6, 7],
+                Ok(&[(1, 2), (5, 6), (8, 10)]),
+            ),
+        ];
+        for (most, bad, busy_after, max_bytes, deep, taken, want) in cases {
+            let source = Picky {
+                most,
+                bad,
+                busy_after,
+                busy_for: NEVER,
+                refusals: AtomicUsize::new(0),
+                pushes: Arc::default(),
+            };
+            let pushes = Arc::clone(&source.pushes);
+            let addr = serve(source).await;
+            let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+                .expect("client")
+                .with_max_request_bytes(max_bytes);
+            let events: Vec<_> = (0..10)
+                .map(|seq| {
+                    let nesting = if deep.contains(&seq) { 40 } else { 0 };
+                    let mut nested = serde_json::json!(0);
+                    for _ in 0..nesting {
+                        nested = serde_json::json!({ "a": nested });
+                    }
+                    serde_json::json!({ "seq": seq, "nested": nested })
+                })
+                .collect();
+            let got: Result<Vec<_>, _> = client
+                .send_events_rejected(&events)
+                .await
+                .map(|refused| {
+                    let places = refused.into_iter().map(|(at, _)| (at.start, at.end));
+                    places.collect()
+                })
+                .map_err(|status| status.code());
+            let case =
+                format!("most {most}, bad {bad}, busy after {busy_after}, {max_bytes}, {deep:?}");
+            assert_eq!(got.as_deref(), want.as_ref().copied(), "{case}");
+            assert_eq!(pushes.lock().concat(), taken, "{case}");
+            if most == 10 {
+                let count = pushes.lock().len();
+                assert!(count <= 1, "{case}: {count} pushes");
+            }
+        }
+    }
+
+    /// A source that takes the start of a block and has no room for the next
+    /// request gets that request again, and each event once.
+    #[tokio::test]
+    async fn a_source_busy_part_way_gets_the_rest_and_no_event_twice() {
+        let source = Picky {
+            most: 10,
+            bad: usize::MAX,
+            busy_after: 2,
+            busy_for: 2,
+            refusals: AtomicUsize::new(0),
+            pushes: Arc::default(),
+        };
+        let pushes = Arc::clone(&source.pushes);
+        let addr = serve(source).await;
+        let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+            .expect("client")
+            .with_max_request_bytes(1);
+        let events = [0, 1, 2, 3].map(|seq| serde_json::json!({ "seq": seq }));
+
+        let refused = client.send_events_rejected(&events).await.expect("sent");
+
+        assert_eq!(refused.len(), 0);
+        assert_eq!(*pushes.lock(), [[0], [1], [2], [3]]);
+    }
+
+    /// A record the source refuses for good comes back with the deep one, in the
+    /// block's order, and the rest are taken once.
+    #[tokio::test]
+    async fn send_records_returns_what_the_source_refused() {
+        let source = Picky {
+            most: 1,
+            bad: 3,
+            busy_after: usize::MAX,
+            busy_for: 0,
+            refusals: AtomicUsize::new(0),
+            pushes: Arc::default(),
+        };
+        let pushes = Arc::clone(&source.pushes);
+        let addr = serve(source).await;
+        let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+            .expect("client");
+        let numbered = |seq: usize| record(format!(r#"{{"seq":{seq}}}"#).as_bytes());
+        let deep = record(&nested(MAX_PARSE_DEPTH + 1));
+        let records = [
+            numbered(0),
+            deep.clone(),
+            numbered(2),
+            numbered(3),
+            numbered(4),
+        ];
+
+        let returned = client.send_records(&records).await.expect("sent");
+
+        assert_eq!(returned, [deep, numbered(3)]);
+        assert_eq!(*pushes.lock(), [[0], [2], [4]]);
+    }
+
+    /// A Vector source that refuses a push of more than `most` events for its
+    /// size and one holding `bad` for good, and is busy after `busy_after` pushes.
+    struct Picky {
+        most: usize,
+        bad: usize,
+        busy_after: usize,
+        /// The pushes it refuses as busy before it has room again.
+        busy_for: usize,
+        refusals: AtomicUsize,
+        /// The `seq` of each event of each push taken.
+        pushes: Arc<parking_lot::Mutex<Vec<Vec<usize>>>>,
+    }
+
+    #[tonic::async_trait]
+    impl vector::vector_server::Vector for Picky {
+        async fn push_events(
+            &self,
+            request: tonic::Request<vector::PushEventsRequest>,
+        ) -> Result<tonic::Response<vector::PushEventsResponse>, tonic::Status> {
+            let held: Vec<usize> = request
+                .into_inner()
+                .events
+                .iter()
+                .map(|event| {
+                    let event = event_wrapper_to_json(event).expect("a log event");
+                    serde_json::from_value(event["seq"].clone()).expect("a number")
+                })
+                .collect();
+            if held.len() > self.most {
+                return Err(tonic::Status::out_of_range("too large"));
+            }
+            if held.contains(&self.bad) {
+                return Err(tonic::Status::invalid_argument("refused"));
+            }
+            let mut pushes = self.pushes.lock();
+            if pushes.len() == self.busy_after
+                && self.refusals.fetch_add(1, Ordering::SeqCst) < self.busy_for
+            {
+                return Err(tonic::Status::unavailable("busy"));
+            }
+            pushes.push(held);
+            Ok(tonic::Response::new(vector::PushEventsResponse {}))
+        }
+
+        async fn health_check(
+            &self,
+            _request: tonic::Request<vector::HealthCheckRequest>,
+        ) -> Result<tonic::Response<vector::HealthCheckResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not asked"))
+        }
+    }
+
+    /// A failure that can clear stops the requests after it. A refusal doesn't,
+    /// and is the answer once the rest were sent.
+    #[tokio::test]
+    async fn a_refused_request_leaves_the_rest_sent() {
+        for (code, pushes) in [
+            (tonic::Code::InvalidArgument, 3),
+            (tonic::Code::Unavailable, 1),
+        ] {
+            let (addr, seen) = refusing_source(code).await;
+            let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
+                .expect("client")
+                .with_max_request_bytes(1);
+            let events = [1, 2, 3].map(|seq| serde_json::json!({ "seq": seq }));
+            let status = client.send_events_status(&events).await;
+            assert_eq!(status.expect_err("every push is refused").code(), code);
+            assert_eq!(seen.load(Ordering::SeqCst), pushes, "{code:?}");
+            let none = client.send_events_status(&[]).await;
+            assert_eq!(none.expect_err("an empty push too").code(), code);
+        }
+    }
+
+    /// A Vector source that answers every push with a status of this code, and
+    /// counts them.
+    struct Refusing(tonic::Code, Arc<AtomicUsize>);
 
     #[tonic::async_trait]
     impl vector::vector_server::Vector for Refusing {
@@ -554,6 +1125,7 @@ mod tests {
             &self,
             _request: tonic::Request<vector::PushEventsRequest>,
         ) -> Result<tonic::Response<vector::PushEventsResponse>, tonic::Status> {
+            self.1.fetch_add(1, Ordering::SeqCst);
             Err(tonic::Status::new(self.0, "refused"))
         }
 
@@ -567,14 +1139,20 @@ mod tests {
         }
     }
 
-    /// Serve [`Refusing`] with `code` on a loopback port.
-    async fn refusing_source(code: tonic::Code) -> std::net::SocketAddr {
+    /// Serve [`Refusing`] with `code` on a loopback port, with its count.
+    async fn refusing_source(code: tonic::Code) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let seen = Arc::new(AtomicUsize::new(0));
+        (serve(Refusing(code, Arc::clone(&seen))).await, seen)
+    }
+
+    /// Serve `source` on a loopback port.
+    async fn serve(source: impl vector::vector_server::Vector) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
         // The client sends gzip, as Vector's source accepts it.
-        let service = vector::vector_server::VectorServer::new(Refusing(code))
+        let service = vector::vector_server::VectorServer::new(source)
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
         tokio::spawn(
             tonic::transport::Server::builder()
@@ -597,7 +1175,7 @@ mod tests {
             (tonic::Code::ResourceExhausted, false),
             (tonic::Code::Unimplemented, false),
         ] {
-            let addr = refusing_source(code).await;
+            let (addr, _) = refusing_source(code).await;
             let client = VectorCompatClient::connect_lazy_within(&format!("http://{addr}"), 5_000)
                 .expect("client");
             let status = client
@@ -729,7 +1307,10 @@ mod tests {
     #[test]
     fn a_record_becomes_an_event_or_comes_back_as_too_deep() {
         let deep = nested(MAX_PARSE_DEPTH + 1);
+        // Parses, and no source decodes it as an event.
+        let undecodable = [br#"{"a":"#.as_slice(), &nested(50), b"}"].concat();
         let records = [
+            record(&undecodable),
             record(br#"{"id":"e1","n":1}"#),
             record(b"[1,2,3]"),
             record(b"42"),
@@ -760,9 +1341,9 @@ mod tests {
             "the deepest payload within the bound is sent"
         );
         assert_eq!(
-            too_deep,
-            [record(&deep)],
-            "the deep payload comes back whole"
+            too_deep.iter().map(|&at| &records[at]).collect::<Vec<_>>(),
+            [&record(&undecodable), &record(&deep)],
+            "the deep payloads are named"
         );
     }
 

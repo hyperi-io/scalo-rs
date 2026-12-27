@@ -74,7 +74,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use super::shared::SharedConfig;
-use super::watch::{ConfigTrigger, ConfigWatch, WatchSource};
+use super::watch::{ConfigTrigger, ConfigWatch, WatchNote, WatchSource};
 
 /// Boxed error type for reload/validate callbacks.
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -136,7 +136,7 @@ pub struct ConfigReloader<T: Clone + Send + Sync + 'static> {
     validate_fn: Arc<dyn Fn(&T) -> Result<(), BoxError> + Send + Sync>,
     post_reload_hooks: Vec<PostReloadHook<T>>,
     change_hooks: Vec<ChangeHook<T>>,
-    sources: Vec<WatchSource>,
+    notes: Vec<WatchNote>,
 }
 
 /// The top-level sections whose serialised value differs between `old` and
@@ -184,16 +184,27 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
             validate_fn: Arc::new(validate_fn),
             post_reload_hooks: Vec::new(),
             change_hooks: Vec::new(),
-            sources: Vec::new(),
+            notes: Vec::new(),
         }
     }
 
     /// Also reload when a file in `sources` is added, edited or removed, such
     /// as a directory of rules the config points at. Polled every
     /// `poll_interval`, and fixed for the life of the reloader.
+    ///
+    /// The files are noted here, so an edit made before [`start`](Self::start)
+    /// is reloaded. An app that reads them before it builds the reloader takes
+    /// a [`WatchNote`] first and gives it to [`with_note`](Self::with_note).
     #[must_use]
-    pub fn with_sources(mut self, sources: impl IntoIterator<Item = WatchSource>) -> Self {
-        self.sources.extend(sources);
+    pub fn with_sources(self, sources: impl IntoIterator<Item = WatchSource>) -> Self {
+        self.with_note(WatchNote::take(sources))
+    }
+
+    /// [`with_sources`](Self::with_sources), with the files as `note` found
+    /// them.
+    #[must_use]
+    pub fn with_note(mut self, note: WatchNote) -> Self {
+        self.notes.push(note);
         self
     }
 
@@ -259,7 +270,8 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
     /// Returns a `JoinHandle` that can be used to abort the reloader.
     /// The task runs until cancelled or the process exits.
     pub fn start(self) -> JoinHandle<()> {
-        let has_file = self.config.config_path.is_some() || !self.sources.is_empty();
+        let has_file =
+            self.config.config_path.is_some() || self.notes.iter().any(|note| !note.is_empty());
         let has_periodic = self.config.periodic_interval > Duration::ZERO;
         let has_sighup = self.config.enable_sighup;
 
@@ -282,9 +294,11 @@ impl<T: Clone + Send + Sync + 'static> ConfigReloader<T> {
 
         let mut watch =
             ConfigWatch::new(self.config.config_path.clone(), self.config.poll_interval)
-                .with_sources(self.sources.clone())
                 .with_periodic(self.config.periodic_interval)
                 .with_sighup(self.config.enable_sighup);
+        for note in &self.notes {
+            watch = watch.with_note(note.clone());
+        }
         watch.prime_from_load().await;
 
         let mut last_reload = Instant::now();
@@ -474,6 +488,42 @@ mod tests {
         assert!(shared.version() >= 1);
         assert!(call_count.load(Ordering::Relaxed) >= 1);
 
+        handle.abort();
+    }
+
+    /// A rule file edited after `with_sources` and before `start` is reloaded.
+    #[tokio::test]
+    async fn a_source_edited_before_the_start_is_applied() {
+        let dir = TempDir::new().unwrap();
+        let rule = dir.path().join("a.yaml");
+        fs::write(&rule, "first").unwrap();
+        let shared = SharedConfig::new(TestConfig {
+            value: "first".into(),
+        });
+        let mut rx = shared.subscribe();
+        let read = rule.clone();
+        let reloader = ConfigReloader::new(
+            ReloaderConfig {
+                poll_interval: Duration::from_millis(20),
+                debounce: Duration::from_millis(10),
+                enable_sighup: false,
+                ..Default::default()
+            },
+            shared.clone(),
+            move || {
+                Ok(TestConfig {
+                    value: fs::read_to_string(&read)?,
+                })
+            },
+            |_| Ok(()),
+        )
+        .with_sources([WatchSource::dir(dir.path(), &["yaml"])]);
+        fs::write(&rule, "second one").unwrap();
+
+        let handle = reloader.start();
+        let changed = tokio::time::timeout(Duration::from_secs(5), rx.changed()).await;
+        assert!(changed.is_ok(), "the edit is reloaded");
+        assert_eq!(shared.read().value, "second one");
         handle.abort();
     }
 

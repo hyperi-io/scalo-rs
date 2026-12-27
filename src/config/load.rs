@@ -10,11 +10,13 @@
 //! with or from the cascade, with environment overrides applied.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use figment::Figment;
 use figment::providers::{Env, Serialized};
+use figment::value::Dict;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -23,7 +25,7 @@ use super::env_text::EnvText;
 use super::flat_env::{ApplyFlatEnv, Normalize};
 use super::managed::{self, ManagedLayer, ManagedSource};
 use super::yaml_file::YamlFile;
-use super::{CONFIG, Config, ConfigError, ConfigOptions};
+use super::{CONFIG, Config, ConfigError, ConfigOptions, app_defaults};
 use crate::yaml::{self, Profile};
 
 /// Load an app's config struct.
@@ -36,7 +38,8 @@ use crate::yaml::{self, Profile};
 /// which `logger::setup` does. With no `path`, `T` is read from the 7-layer
 /// cascade.
 ///
-/// Then, in order:
+/// The file or the cascade is laid over [`Normalize::defaults`], when the app
+/// gives any. Then, in order:
 ///
 /// 1. `{env_prefix}_` variables nest with `__`, after either separator:
 ///    `APP__KAFKA__BROKERS` and `APP_KAFKA__BROKERS` both set
@@ -111,31 +114,53 @@ where
     })
 }
 
-/// [`load_typed`] on the file at `path`, refusing a nested key no field of `T`
-/// takes, such as a misspelt one, instead of logging it and loading the rest.
-/// A top-level key no field takes is still logged, as a runtime section may
-/// read it.
+/// [`load_typed`] on the file at `path`, refusing a key no field of `T` takes,
+/// such as a misspelt one, instead of logging it and loading the rest. A
+/// top-level key in [`cascade::runtime_keys`](crate::cascade::runtime_keys) is
+/// logged, since a scalo module may read it. A type with a top-level
+/// `#[serde(flatten)]` takes every top-level key, so only a nested one fails.
+///
+/// An app that reads a section of its own later, through
+/// [`Config::unmarshal_key`], names it in [`load_typed_strict_with`].
 ///
 /// # Errors
 ///
 /// As [`load_typed`], plus [`ConfigError::InvalidValue`] naming the first
-/// unknown nested key and the file.
+/// unknown key, the file and, for a top-level key, the nearest known one.
 pub fn load_typed_strict<T>(path: &str, env_prefix: &str) -> Result<T, ConfigError>
 where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
+    load_typed_strict_with(path, env_prefix, &[])
+}
+
+/// [`load_typed_strict`], allowing the top-level sections `read_later` names:
+/// those the app reads after this call.
+///
+/// # Errors
+///
+/// As [`load_typed_strict`].
+pub fn load_typed_strict_with<T>(
+    path: &str,
+    env_prefix: &str,
+    read_later: &[&str],
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
+{
+    let unknown = Unknown::Refuse { read_later };
     with_file(Some(path), |file| {
-        load(file, env_prefix, None, Unknown::Refuse, EmptyEnv::ambient())
+        load(file, env_prefix, None, unknown, EmptyEnv::ambient())
     })
 }
 
-/// What a read does with a nested key no field takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unknown {
+/// What a read does with a key no field takes.
+#[derive(Clone, Copy)]
+enum Unknown<'a> {
     /// Log it and load the rest.
     Note,
-    /// Fail the read.
-    Refuse,
+    /// Fail the read, unless scalo or the app reads the top-level section.
+    Refuse { read_later: &'a [&'a str] },
 }
 
 /// [`load_typed`], with the store `managed` names merged after the file and
@@ -267,7 +292,7 @@ fn load<T>(
     file: Option<File<'_>>,
     env_prefix: &str,
     source: Option<&ManagedSource>,
-    unknown: Unknown,
+    unknown: Unknown<'_>,
     empty: &EmptyEnv,
 ) -> Result<T, ConfigError>
 where
@@ -287,11 +312,11 @@ fn read_typed<T>(
     file: Option<File<'_>>,
     env_prefix: &str,
     source: Option<&ManagedSource>,
-    unknown: Unknown,
+    unknown: Unknown<'_>,
     empty: &EmptyEnv,
 ) -> Result<(Config, Result<T, ConfigError>), ConfigError>
 where
-    T: DeserializeOwned + Serialize,
+    T: DeserializeOwned + Serialize + Normalize,
 {
     let options = ConfigOptions {
         env_prefix: env_prefix.to_string(),
@@ -309,8 +334,14 @@ where
     let layer = managed::read(source)?;
     let cascade = Config::build_with(options, layer.as_ref(), settings.as_ref())?;
     let read = match from_file {
-        Some(config) => overlay(config, layer.as_ref()),
-        None => cascade.unmarshal(),
+        Some(config) => {
+            let source = settings.as_ref().map_or_default(Figment::from);
+            over_defaults(config, || Ok(source.extract()?))
+                .and_then(|config| overlay(config, layer.as_ref()))
+        }
+        None => cascade
+            .unmarshal()
+            .and_then(|config| over_defaults(config, || cascade.set_keys())),
     };
     Ok((cascade, read))
 }
@@ -330,6 +361,20 @@ where
     Ok(config)
 }
 
+/// `config`, read from `source`, with [`Normalize::defaults`] under it.
+fn over_defaults<T>(
+    config: T,
+    source: impl FnOnce() -> Result<Dict, ConfigError>,
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize + Normalize,
+{
+    let Some(defaults) = T::defaults() else {
+        return Ok(config);
+    };
+    Ok(app_defaults::over(&defaults, &source()?, &config)?)
+}
+
 /// Merge the managed layer onto `config`, read from its file.
 fn overlay<T>(config: T, layer: Option<&ManagedLayer>) -> Result<T, ConfigError>
 where
@@ -347,18 +392,44 @@ where
     Ok(merged)
 }
 
+/// The error for the first of `keys`, which no field of `T` took, that neither
+/// scalo nor the app reads.
+fn refused<T: DeserializeOwned>(
+    keys: &[String],
+    read_later: &[&str],
+    file: &str,
+) -> Option<ConfigError> {
+    let sections = [crate::cascade::runtime_keys(), read_later].concat();
+    let key = keys.iter().find(|key| !sections.contains(&key.as_str()))?;
+    let mut reason = format!("no config field takes this key in {file}; check its spelling");
+    if !key.contains('.') {
+        let near = (app_defaults::field_names::<T>().iter().copied())
+            .chain(sections)
+            .map(|name| (strsim::jaro(key, name), name))
+            .filter(|(likeness, _)| *likeness > 0.7)
+            .max_by(|(a, _), (b, _)| a.total_cmp(b));
+        if let Some((_, name)) = near {
+            let _ = write!(reason, ". Did you mean `{name}`?");
+        }
+    }
+    Some(ConfigError::InvalidValue {
+        key: key.clone(),
+        reason,
+    })
+}
+
 /// Parse the named file's text into `T`, logging the keys it skipped and the
-/// lints, or refusing an unknown nested key under [`Unknown::Refuse`].
-fn read_text<T: DeserializeOwned>(source: File<'_>, unknown: Unknown) -> Result<T, ConfigError> {
+/// lints, or refusing an unknown key under [`Unknown::Refuse`].
+fn read_text<T: DeserializeOwned + Serialize>(
+    source: File<'_>,
+    unknown: Unknown<'_>,
+) -> Result<T, ConfigError> {
     let loaded = yaml::from_str_reporting::<T>(source.text, source.label, Profile::Config)?;
     let file = source.label.to_string();
-    if unknown == Unknown::Refuse
-        && let Some(key) = loaded.unknown_keys.iter().find(|key| key.contains('.'))
+    if let Unknown::Refuse { read_later } = unknown
+        && let Some(error) = refused::<T>(&loaded.unknown_keys, read_later, &file)
     {
-        return Err(ConfigError::InvalidValue {
-            key: key.clone(),
-            reason: format!("no config field takes this key in {file}; check its spelling"),
-        });
+        return Err(error);
     }
     for key in loaded.unknown_keys {
         let path = file.clone();
@@ -1101,19 +1172,74 @@ mod tests {
         (subscriber, buf)
     }
 
-    /// A strict load refuses a misspelt nested key, naming it and the file,
-    /// and takes a top-level key no field takes. The default load takes both.
+    /// A strict load refuses a key nothing reads, naming the file and, at the
+    /// top level, the nearest name. A section scalo or the app reads loads.
     #[test]
-    fn a_strict_load_refuses_a_misspelt_nested_key() {
-        let (_dir, misspelt) = file("name: a\nkafka:\n  brokerz: [b]\n");
-        let error = load_typed_strict::<App>(&misspelt, "LOADTEST").unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("kafka.brokerz"), "{text}");
-        assert!(text.contains(&misspelt), "{text}");
-        assert!(load_typed::<App>(Some(&misspelt), "LOADTEST").is_ok());
+    fn a_strict_load_refuses_a_key_nothing_reads() {
+        // (file, sections the app reads later, what the error holds)
+        let rows: [(&str, &[&str], &[&str]); 6] = [
+            (
+                "kafka:\n  brokerz: [a]\n",
+                &[],
+                &["kafka.brokerz", "spelling"],
+            ),
+            ("kafak:\n  brokers: [a]\n", &[], &["kafak", "`kafka`"]),
+            ("otel_tracin: {}\n", &[], &["otel_tracin", "`otel_tracing`"]),
+            ("routs: {}\n", &["routes"], &["routs", "`routes`"]),
+            ("logger: {}\nname: a\n", &[], &[]),
+            ("routes: {}\n", &["routes"], &[]),
+        ];
+        for (text, read_later, want) in rows {
+            let (_dir, path) = file(text);
+            let loaded = load_typed_strict_with::<App>(&path, "LOADTEST", read_later);
+            let Err(error) = loaded else {
+                assert!(want.is_empty(), "{text} loaded");
+                continue;
+            };
+            let error = error.to_string();
+            assert!(!want.is_empty(), "{text}: {error}");
+            for part in want.iter().chain([&path.as_str()]) {
+                assert!(error.contains(part), "{text}: {error}");
+            }
+        }
+        let (_dir, path) = file("xyzzy: 1\n");
+        let error = load_typed_strict::<App>(&path, "LOADTEST").unwrap_err();
+        assert!(!error.to_string().contains("Did you mean"), "{error}");
+    }
 
-        let (_dir, runtime) = file("name: a\nmetrics:\n  port: 9090\n");
-        assert!(load_typed_strict::<App>(&runtime, "LOADTEST").is_ok());
+    /// The app's defaults sit under the file, under the cascade, and under env.
+    #[test]
+    fn the_apps_defaults_are_the_lowest_layer() {
+        #[derive(Debug, Default, Deserialize, Serialize)]
+        #[serde(default)]
+        struct Own {
+            kafka: Kafka,
+            log_level: String,
+        }
+        impl ApplyFlatEnv for Own {
+            fn apply_flat_env(&mut self, _: &str) {}
+        }
+        impl Normalize for Own {
+            fn defaults() -> Option<Self> {
+                let kafka = Kafka {
+                    brokers: vec!["own".into()],
+                    username: "own-user".into(),
+                    password: "own-pw".into(),
+                };
+                let log_level = "warn".into();
+                Some(Self { kafka, log_level })
+            }
+        }
+        let (_dir, path) = file("kafka:\n  brokers: [file]\n");
+        temp_env::with_var("OWNTEST__KAFKA__USERNAME", Some("env-user"), || {
+            for (path, brokers) in [(Some(path.as_str()), "file"), (None, "own")] {
+                let own: Own = load_typed(path, "OWNTEST").unwrap();
+                assert_eq!(own.kafka.brokers, [brokers]);
+                assert_eq!(own.kafka.username, "env-user");
+                assert_eq!(own.kafka.password.expose(), "own-pw");
+                assert_eq!(own.log_level, "warn");
+            }
+        });
     }
 
     /// With no subscriber the note is held, and `log_deferred` logs it once a

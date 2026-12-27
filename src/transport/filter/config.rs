@@ -96,7 +96,10 @@ impl std::fmt::Display for FilterDirection {
 /// separate `ProfileConfig`, which restricts CEL functions app-wide rather
 /// than gating transport filter tiers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)] // 4 independent boolean tier gates (in/out x cel/complex)
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate setting"
+)]
 pub struct TransportFilterTierConfig {
     /// Enable Tier 2 (CEL engine) for inbound transport filters.
     #[serde(default)]

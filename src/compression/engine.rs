@@ -287,19 +287,24 @@ impl Compression {
     ///
     /// `FileTooLarge` for output past `limit`, and an error for bytes that are
     /// not whole frames of this codec, `UnexpectedEof` where the stream is cut
-    /// short. Empty `src` decodes to nothing.
+    /// short. Empty `src` decodes to nothing. A zstd frame is an error too when
+    /// its window is past 8 MiB and past `limit` rounded up to a power of two,
+    /// however little it decodes to.
     pub fn decode_limited(self, src: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         if src.is_empty() {
             return Ok(Vec::new());
         }
         let mut dst = Vec::new();
-        read_limited(self.decoder(src)?, &mut dst, limit)?;
+        read_limited(self.decoder_within(src, limit)?, &mut dst, limit)?;
         Ok(dst)
     }
 
     /// A stream that reads `inner` decompressed, from the codec's framed
     /// format, through every appended frame to the end. Wrap it in
-    /// [`Read::take`] to bound what untrusted input inflates to.
+    /// [`Read::take`] to bound what untrusted input inflates to. That doesn't
+    /// bound the up to 128 MiB a zstd frame can ask for as its window, which
+    /// [`decode_limited`](Self::decode_limited) and
+    /// [`decode_async`](Self::decode_async) do.
     ///
     /// # Errors
     ///
@@ -315,6 +320,16 @@ impl Compression {
             #[cfg(not(feature = "compression-snappy"))]
             Codec::Snappy => return Err(io::Error::other(not_compiled(Codec::Snappy))),
         }))
+    }
+
+    /// [`decoder`](Self::decoder), refusing a zstd window that `limit` bytes of
+    /// output don't need, as [`decode_limited`](Self::decode_limited) does.
+    pub(super) fn decoder_within<R: Read>(self, inner: R, limit: usize) -> io::Result<Decoder<R>> {
+        if self.codec != Codec::Zstd {
+            return self.decoder(inner);
+        }
+        let inner = zstd_codec::decoder(io::BufReader::new(inner), limit)?;
+        Ok(Decoder(DecoderKind::Zstd(inner)))
     }
 }
 
@@ -745,6 +760,38 @@ mod tests {
                     "{codec} frame without a checksum"
                 );
             }
+        }
+    }
+
+    /// 9 bytes of zstd can name any window, which is allocated whole. One past
+    /// both the limit and 8 MiB is refused, by the block and the stream reader.
+    #[test]
+    fn a_zstd_window_past_the_limit_is_refused() {
+        // Magic, no content size, a window of 2^(10 + log) and an empty last block.
+        let frame = |log: u8| [0x28, 0xB5, 0x2F, 0xFD, 0, (log - 10) << 3, 1, 0, 0];
+        let zstd = Compression::new(Codec::Zstd);
+        for (log, limit, reads) in [
+            (23, 1 << 20, true),
+            (24, 1 << 20, false),
+            (27, 1 << 20, false),
+            (24, (8 << 20) + 1, true),
+            (27, 128 << 20, true),
+            (27, usize::MAX, true),
+        ] {
+            let frame = frame(log);
+            let mut out = Vec::new();
+            let block = Compressor::new(zstd)
+                .unwrap()
+                .decompress_into(&frame, &mut out, limit);
+            assert_eq!(block.is_ok(), reads, "2^{log} under {limit}: {block:?}");
+            let stream = zstd.decode_limited(&frame, limit);
+            assert_eq!(stream.is_ok(), reads, "2^{log} under {limit}: {stream:?}");
+        }
+        for level in [19, 20, 22] {
+            let mut stream = zstd.with_level(level).encoder(Vec::new()).unwrap();
+            stream.write_all(b"small").unwrap();
+            let read = zstd.decode_limited(&stream.finish().unwrap(), 5);
+            assert_eq!(read.unwrap(), b"small", "level {level}");
         }
     }
 

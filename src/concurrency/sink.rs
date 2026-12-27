@@ -215,13 +215,51 @@ pub trait SinkDrain<T: Send>: Send + 'static {
 
 /// Cloneable handle for pushing messages. Hot-path consumers clone
 /// freely and push from many tasks concurrently.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BackgroundSink<T: Send + 'static> {
     tx: mpsc::Sender<SinkMsg<T>>,
     dropped: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
     overflow: Overflow,
     metric_prefix: Option<&'static str>,
+}
+
+// Written out because a derive would ask for `T: Clone`.
+impl<T: Send + 'static> Clone for BackgroundSink<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            dropped: Arc::clone(&self.dropped),
+            pending: Arc::clone(&self.pending),
+            overflow: self.overflow,
+            metric_prefix: self.metric_prefix,
+        }
+    }
+}
+
+/// Messages counted as pending before their send, taken off again unless it
+/// went through: a caller can drop the send while it waits for a place.
+struct Counted<'a> {
+    pending: &'a AtomicUsize,
+    count: usize,
+}
+
+impl<'a> Counted<'a> {
+    fn new(pending: &'a AtomicUsize, count: usize) -> Self {
+        pending.fetch_add(count, Ordering::Relaxed);
+        Self { pending, count }
+    }
+
+    /// The actor has them, and counts them off once they are written.
+    fn sent(mut self) {
+        self.count = 0;
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.count, Ordering::Relaxed);
+    }
 }
 
 /// Single-owner handle for awaiting actor shutdown.
@@ -353,11 +391,10 @@ impl<T: Send + 'static> BackgroundSink<T> {
         // Increment before send, same race avoidance as `try_push`. The
         // .await yield point makes the race window wider than the sync
         // case. The same fix applies.
-        self.pending.fetch_add(1, Ordering::Relaxed);
-        if self.tx.send(SinkMsg::Data(msg)).await.is_err() {
-            self.pending.fetch_sub(1, Ordering::Relaxed);
-            return Err(SinkError::Closed);
-        }
+        let counted = Counted::new(&self.pending, 1);
+        let sent = self.tx.send(SinkMsg::Data(msg)).await;
+        sent.map_err(|_| SinkError::Closed)?;
+        counted.sent();
         if let Some(p) = self.metric_prefix {
             metrics::counter!(format!("{p}_pushed_total")).increment(1);
         }
@@ -416,16 +453,10 @@ impl<T: Send + 'static> BackgroundSink<T> {
         let count = items.len();
         let (ack_tx, ack_rx) = oneshot::channel();
         // Counted before the send, for the reason `try_push` gives.
-        self.pending.fetch_add(count, Ordering::Relaxed);
-        if self
-            .tx
-            .send(SinkMsg::Confirmed(items, ack_tx))
-            .await
-            .is_err()
-        {
-            self.pending.fetch_sub(count, Ordering::Relaxed);
-            return Err(SinkError::Closed);
-        }
+        let counted = Counted::new(&self.pending, count);
+        let sent = self.tx.send(SinkMsg::Confirmed(items, ack_tx)).await;
+        sent.map_err(|_| SinkError::Closed)?;
+        counted.sent();
         if let Some(p) = self.metric_prefix {
             metrics::counter!(format!("{p}_pushed_total")).increment(count as u64);
         }
@@ -551,7 +582,8 @@ async fn actor_loop<T, D>(
                     ).await;
                     hold_first_failure(&mut unreported, result);
                 }
-                while let Ok(msg) = rx.try_recv() {
+                // Waits for a send that has its slot and not yet its message in.
+                while let Some(msg) = rx.recv().await {
                     match msg {
                         SinkMsg::Data(t) => {
                             admit(
@@ -797,6 +829,31 @@ mod tests {
             overflow: Overflow::Drop,
             metric_prefix: None,
         }
+    }
+
+    /// A send dropped while it waits for a place no longer counts as pending.
+    #[tokio::test]
+    async fn a_cancelled_send_is_not_pending() {
+        let (sink, _handle) = BackgroundSink::spawn(
+            CountingDrain {
+                count: Arc::default(),
+            },
+            BackgroundSinkConfig {
+                queue_capacity: 1,
+                ..fast_config()
+            },
+            CancellationToken::new(),
+        );
+        sink.try_push(0).expect("the one place");
+        // `biased` polls each send once, and the actor hasn't run yet.
+        tokio::select! {
+            biased;
+            _ = sink.push_blocking(1) => panic!("the queue is full"),
+            _ = sink.write_confirmed(vec![2, 3]) => panic!("the queue is full"),
+            () = std::future::ready(()) => {}
+        }
+        sink.flush().await.expect("flush");
+        assert_eq!(sink.pending(), 0);
     }
 
     #[tokio::test]

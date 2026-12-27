@@ -39,7 +39,7 @@ flowchart LR
 
 | Gate | Trigger | Output |
 | --- | --- | --- |
-| Circuit breaker | `set_circuit_open(true)` | `0.0` |
+| Circuit breaker | `set_circuit_open(true)`, or a `SinkOutage` held | `0.0` |
 | Memory pressure | `memory_used / memory_limit >= memory_gate_threshold` | `100.0` |
 
 The circuit gate fires when the downstream sink is unavailable. Adding replicas can't help -- they'd fail -- so don't scale. The memory gate fires when OOM is imminent (`memory_gate_threshold` defaults to 0.8), and bypasses the composite to call for max scale immediately.
@@ -150,6 +150,7 @@ The `scaling_pressure(value)` / `scaling_circuit_open(...)` / `scaling_memory_pr
 - The memory guard's reading goes to `set_memory`, so memory at `memory_gate_threshold` of the limit serves `100.0`. With `service-metrics` the `scaling_memory_pressure` gauge carries the same ratio.
 - `feed_component(name, source)` sets a component from a closure. `feed_kafka_lag(receiver)` does it for `kafka_lag` from `AnyReceiver::position_lag`.
 - `feed_sink_circuit(sink)` sets the circuit gate from a `TieredSink`, open giving `0.0`. The `scaling_circuit_open` gauge follows.
+- The batch engine reports an outage once its sink has failed for 10 s with no block delivered, or it has been tried for 60 s with none delivered. So a pipeline with no breaker serves `0.0` too. The outage ends at the first block delivered, or 60 s after the last attempt when there is nothing to send. A DLQ that fails isn't a sink outage. With `service-metrics` the `scaling_circuit_open` gauge reads 1 meanwhile.
 
 The `feed_*` methods return `false` and start nothing while the key is off.
 
@@ -183,6 +184,7 @@ The methods and types of the scaling module, with the longer notes after the tab
 | `ScalingPressure::new(config, components)` | Build the calculator |
 | `set_component(name, value)` | Update a component (lock-free) |
 | `set_circuit_open(bool)` | Toggle the circuit-breaker gate |
+| `Arc::clone(&pressure).report_outage() -> SinkOutage` | Hold the same gate shut until the value drops, for a sink with no breaker |
 | `set_memory(used_bytes, limit_bytes)` | Update the memory gate inputs |
 | `calculate() -> f64` | Apply gates + composite, return `0.0..=100.0` |
 | `snapshot() -> PressureSnapshot` | Diagnostic view of the last inputs |

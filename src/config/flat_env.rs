@@ -191,6 +191,27 @@ pub trait ApplyFlatEnv {
 /// Called after: YAML -> figment env -> flat env overrides.
 /// Called before: `validate()`.
 pub trait Normalize {
+    /// The app's own defaults, where they differ from what a missing key reads
+    /// as. The typed loaders lay the config file, or the cascade, over them key
+    /// by key, so a file with half a `dlq` section keeps the app's values for
+    /// the other half. Env overrides apply after that.
+    ///
+    /// The file must still load into the type by itself. A list, an enum with
+    /// fields, or a section inside a `#[serde(flatten)]` field replaces the
+    /// app's. A map adds to the app's map.
+    ///
+    /// - A `#[serde(skip_serializing)]` field reads as if the app gave no
+    ///   default, because the values are laid over each other as serialised.
+    /// - `load_config` here and scalo's own `from_cascade` readers don't see
+    ///   these defaults.
+    #[must_use]
+    fn defaults() -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Normalise config: infer implied settings, set defaults based on other fields.
     fn normalize(&mut self) {}
 }

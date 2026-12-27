@@ -47,7 +47,7 @@ const SCHEMA_DIR: &str = "charts/scalo-service/schema";
 /// Sample app configuration.
 #[derive(schemars::JsonSchema)]
 #[schemars(crate = "scalo::schemars")]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only its schema is used")]
 struct ParityConfig {
     /// HTTP intake.
     http: HttpSection,
@@ -57,7 +57,7 @@ struct ParityConfig {
 
 #[derive(schemars::JsonSchema)]
 #[schemars(crate = "scalo::schemars")]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only its schema is used")]
 struct HttpSection {
     /// Listen address.
     bind_address: String,
@@ -65,7 +65,7 @@ struct HttpSection {
 
 #[derive(schemars::JsonSchema)]
 #[schemars(crate = "scalo::schemars")]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only its schema is used")]
 struct SourceSection {
     /// `kafka` or `direct`.
     transport: String,

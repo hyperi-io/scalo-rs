@@ -52,15 +52,15 @@ pub enum Outcome {
 #[derive(Debug)]
 pub struct AdaptiveLimiter {
     sem: Arc<Semaphore>,
-    /// Current concurrency limit (read lock-free -- written only under `resize`).
+    /// Current concurrency limit (read lock-free -- written only under `debt`'s lock).
     limit: AtomicUsize,
     /// Permits whose capacity must be destroyed on return to complete a shrink
     /// the in-flight permits had not yet allowed (drain-don't-revoke).
-    debt: AtomicUsize,
+    /// Every limit change and every return holds the lock, so neither misses
+    /// the other.
+    debt: Mutex<usize>,
     /// Operations currently holding a permit.
     in_flight: AtomicUsize,
-    /// Serialises limit transitions so concurrent outcomes can't double-apply.
-    resize: Mutex<()>,
     min_limit: usize,
     max_limit: usize,
     increase_by: usize,
@@ -89,9 +89,8 @@ impl AdaptiveLimiter {
         Arc::new(Self {
             sem: Arc::new(Semaphore::new(initial)),
             limit: AtomicUsize::new(initial),
-            debt: AtomicUsize::new(0),
+            debt: Mutex::new(0),
             in_flight: AtomicUsize::new(0),
-            resize: Mutex::new(()),
             min_limit: min,
             max_limit: max,
             increase_by: increase_by.max(1),
@@ -145,15 +144,16 @@ impl AdaptiveLimiter {
 
     /// Feed an outcome to the AIMD controller, adjusting the limit.
     pub fn record(&self, outcome: Outcome) {
-        let _guard = self
-            .resize
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut debt = self.debt();
         let current = self.limit.load(Ordering::Acquire);
         let new = match outcome {
             Outcome::Overload => {
                 // Multiplicative decrease, floored at min.
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the limit times a factor below 1"
+                )]
                 let shrunk = (current as f64 * self.decrease_factor) as usize;
                 shrunk.max(self.min_limit)
             }
@@ -168,36 +168,30 @@ impl AdaptiveLimiter {
             }
         };
         if new != current {
-            self.apply_limit(current, new);
+            self.apply_limit(&mut debt, current, new);
         }
     }
 
-    /// Apply a new limit (caller holds `resize`). Grows via add_permits (cancel
-    /// any pending debt first). Shrinks by forgetting available permits now and
-    /// deferring the in-flight remainder to `debt`.
-    fn apply_limit(&self, current: usize, new: usize) {
+    /// Apply a new limit, given the `debt` that [`record`](Self::record) holds.
+    /// A growth cancels debt before it adds slots. A shrink takes the slots free
+    /// now and leaves the rest as debt.
+    fn apply_limit(&self, debt: &mut usize, current: usize, new: usize) {
         if new > current {
-            let mut grow = new - current;
-            // Cancel outstanding debt before adding fresh permits.
-            let debt = self.debt.load(Ordering::Acquire);
-            let cancel = grow.min(debt);
-            if cancel > 0 {
-                self.debt.fetch_sub(cancel, Ordering::AcqRel);
-                grow -= cancel;
-            }
-            if grow > 0 {
-                self.sem.add_permits(grow);
-            }
+            let cancelled = (new - current).min(*debt);
+            *debt -= cancelled;
+            self.sem.add_permits(new - current - cancelled);
         } else {
             let shrink = current - new;
-            // Remove what's available immediately. Defer the rest to debt, to be
-            // absorbed as in-flight permits are returned (no over-admit).
-            let forgot = self.sem.forget_permits(shrink);
-            if shrink > forgot {
-                self.debt.fetch_add(shrink - forgot, Ordering::AcqRel);
-            }
+            *debt += shrink - self.sem.forget_permits(shrink);
         }
         self.limit.store(new, Ordering::Release);
+    }
+
+    /// Slots still to take back as held ones are returned.
+    fn debt(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.debt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -212,29 +206,18 @@ pub struct Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.limiter.in_flight.fetch_sub(1, Ordering::AcqRel);
-        let permit = self.inner.take().expect("permit held until drop");
-        // Absorb a pending shrink: under debt, destroy this permit's capacity
-        // (forget) instead of returning it to the pool. Otherwise return it
-        // normally, which wakes the next waiter.
-        let took_debt = self.debt_take().is_some();
-        if took_debt {
+        let Some(permit) = self.inner.take() else {
+            return;
+        };
+        // Held until the slot is back, so a shrink sees the slot or this sees
+        // the debt.
+        let mut debt = self.limiter.debt();
+        if *debt > 0 {
+            *debt -= 1;
             permit.forget();
         } else {
             drop(permit);
         }
-    }
-}
-
-impl Permit {
-    /// Atomically claim one unit of debt if any remains.
-    fn debt_take(&self) -> Option<()> {
-        self.limiter
-            .debt
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-                if d > 0 { Some(d - 1) } else { None }
-            })
-            .ok()
-            .map(|_| ())
     }
 }
 
@@ -249,6 +232,34 @@ mod tests {
         let _p2 = lim.try_acquire().expect("2nd");
         assert!(lim.try_acquire().is_none(), "3rd blocked at limit 2");
         assert_eq!(lim.in_flight(), 2);
+    }
+
+    /// Slots returned while the limit shrinks and grows leave as many as the limit.
+    #[test]
+    fn slots_match_the_limit_after_a_race() {
+        let lim = AdaptiveLimiter::new(64, 1, 64, 8, 0.5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..5_000 {
+                        let held: Vec<_> = (0..16).filter_map(|_| lim.try_acquire()).collect();
+                        drop(held);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for i in 0..5_000 {
+                    lim.record(if i % 3 == 0 {
+                        Outcome::Overload
+                    } else {
+                        Outcome::Success
+                    });
+                }
+            });
+        });
+        assert_eq!(lim.in_flight(), 0);
+        assert_eq!(*lim.debt(), 0);
+        assert_eq!(lim.sem.available_permits(), lim.limit());
     }
 
     #[tokio::test]
@@ -316,7 +327,7 @@ mod tests {
         tokio::task::yield_now().await;
 
         // Growing the limit adds a permit -> wakes the waiter.
-        lim.apply_limit(1, 2);
+        lim.apply_limit(&mut lim.debt(), 1, 2);
         let _woken = tokio::time::timeout(Duration::from_secs(1), waiter)
             .await
             .expect("waiter must wake promptly, not spin")

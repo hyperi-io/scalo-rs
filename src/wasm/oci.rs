@@ -23,6 +23,7 @@ use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, ParseError, Reference};
 use sha2::{Digest, Sha256};
 
+use super::config::WasmConfig;
 use super::engine::hex;
 use super::trust::parse_sha256;
 use crate::sensitive::SensitiveString;
@@ -35,12 +36,6 @@ pub const BUNDLE_MEDIA_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+js
 
 /// The layer holding a key signature, base64 text, the bytes of a `name.wasm.sig` file.
 pub const SIGNATURE_MEDIA_TYPE: &str = "application/vnd.scalo.wasm.signature.v1";
-
-/// A connection that takes longer than this to open fails.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A read that stalls for this long fails.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Credentials for the registry.
 #[derive(Debug, Clone)]
@@ -147,7 +142,24 @@ pub enum PullError {
 /// manifest without exactly one `application/wasm` layer, a layer over
 /// `max_bytes`, or a layer whose bytes do not match its digest.
 pub async fn pull(reference: &str, auth: OciAuth, max_bytes: usize) -> Result<Pulled, PullError> {
-    pull_with(reference, auth, max_bytes, ClientProtocol::Https).await
+    let config = WasmConfig {
+        max_module_bytes: max_bytes,
+        ..WasmConfig::default()
+    };
+    pull_with(reference, auth, &config).await
+}
+
+/// [`pull`] with the timeouts and the `max_module_bytes` cap of `config`.
+///
+/// # Errors
+///
+/// The same as [`pull`].
+pub async fn pull_with(
+    reference: &str,
+    auth: OciAuth,
+    config: &WasmConfig,
+) -> Result<Pulled, PullError> {
+    pull_over(ClientProtocol::Https, reference, auth, config).await
 }
 
 /// [`pull`] over plain HTTP, for a local registry or a test. Logs a warning on every call.
@@ -161,15 +173,20 @@ pub async fn pull_insecure_http(
     max_bytes: usize,
 ) -> Result<Pulled, PullError> {
     tracing::warn!(reference = %reference, "wasm: pulling a plugin over plain HTTP");
-    pull_with(reference, auth, max_bytes, ClientProtocol::Http).await
+    let config = WasmConfig {
+        max_module_bytes: max_bytes,
+        ..WasmConfig::default()
+    };
+    pull_over(ClientProtocol::Http, reference, auth, &config).await
 }
 
-async fn pull_with(
+pub(super) async fn pull_over(
+    protocol: ClientProtocol,
     reference: &str,
     auth: OciAuth,
-    max_bytes: usize,
-    protocol: ClientProtocol,
+    config: &WasmConfig,
 ) -> Result<Pulled, PullError> {
+    let max_bytes = config.max_module_bytes;
     let parsed: Reference = reference.parse().map_err(|source| PullError::Reference {
         reference: reference.to_string(),
         source,
@@ -180,12 +197,13 @@ async fn pull_with(
             RegistryAuth::Basic(username, password.expose().to_string())
         }
     };
+    let timeout = |ms| (ms > 0).then(|| Duration::from_millis(ms));
     // One client per pull: a client keeps the first credentials it sees for a
     // registry, so a shared one would send this caller's to the next.
     let client = Client::new(ClientConfig {
         protocol,
-        connect_timeout: Some(CONNECT_TIMEOUT),
-        read_timeout: Some(READ_TIMEOUT),
+        connect_timeout: timeout(config.pull_connect_timeout_ms),
+        read_timeout: timeout(config.pull_read_timeout_ms),
         ..ClientConfig::default()
     });
     let (manifest, _digest) = client

@@ -56,6 +56,7 @@ use super::config::{DlqConfig, DlqMode};
 use super::entry::DlqEntry;
 use super::error::DlqError;
 use super::file::FileDlqInner;
+use super::room::{Queued, Room};
 
 /// Unified DLQ. Caller queues entries from any task. The orchestrator
 /// drains them off-runtime via the configured backends.
@@ -65,7 +66,9 @@ use super::file::FileDlqInner;
 /// is `Clone`.
 #[derive(Clone)]
 pub struct Dlq {
-    sink: Option<BackgroundSink<DlqEntry>>,
+    sink: Option<BackgroundSink<Queued>>,
+    /// The bytes the queue has room for, `None` for no limit.
+    room: Option<Room>,
     join: Arc<AsyncMutex<Option<BackgroundSinkHandle>>>,
     enabled: bool,
     /// Enabled by config, but no backend started: a confirmed write fails, so
@@ -85,32 +88,18 @@ pub struct Dlq {
     lost: Arc<AtomicU64>,
     /// Debounce clock (epoch ms) for the dead-letter-drop ERROR log.
     lost_log_ms: Arc<AtomicU64>,
+    /// The app's name, empty when it gave none.
+    #[cfg(any(feature = "tiered-sink", feature = "worker-batch"))]
+    service_name: Arc<str>,
     /// The largest serialised entry any backend can hold, when every backend
     /// has a ceiling.
-    #[cfg_attr(
-        not(feature = "transport"),
-        allow(dead_code, reason = "read by `refusal` only")
-    )]
     ceiling: Option<usize>,
+    /// Kafka's ceiling when it's given only the start of a large entry and
+    /// another backend the whole.
+    #[cfg(feature = "tiered-sink")]
+    cut_ceiling: Option<usize>,
     /// Bytes an entry's payload and copied header keep, see [`DlqConfig::max_payload_bytes`].
     max_payload_bytes: Option<usize>,
-}
-
-/// Counts the bytes written to it, to size an entry without keeping its body.
-#[cfg(feature = "transport")]
-#[derive(Default)]
-struct ByteCount(usize);
-
-#[cfg(feature = "transport")]
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 /// Dead letters split by [`Dlq::screen`], each with the tag it came in with.
@@ -160,7 +149,7 @@ pub enum PlacementEnd {
 #[non_exhaustive]
 pub enum DropReason {
     /// Over what every backend takes: judged by [`Dlq::refusal`] before the
-    /// write, or refused by the broker for its size after it.
+    /// write, or refused by the only backend for its size after it.
     TooLarge,
     /// The DLQ is disabled. It counted the entry in [`Dlq::dropped`].
     Disabled,
@@ -239,6 +228,7 @@ impl Dlq {
     pub fn disabled() -> Self {
         Self {
             sink: None,
+            room: None,
             join: Arc::new(AsyncMutex::new(None)),
             enabled: false,
             unavailable: false,
@@ -246,7 +236,11 @@ impl Dlq {
             cancel: CancellationToken::new(),
             lost: Arc::new(AtomicU64::new(0)),
             lost_log_ms: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(feature = "tiered-sink", feature = "worker-batch"))]
+            service_name: Arc::from(""),
             ceiling: None,
+            #[cfg(feature = "tiered-sink")]
+            cut_ceiling: None,
             max_payload_bytes: None,
         }
     }
@@ -264,10 +258,15 @@ impl Dlq {
     /// write, so the source keeps its records. [`DlqConfig::validate`] catches a
     /// config that can't start one.
     ///
+    /// `service_name` names the file backend's directory, the default Kafka
+    /// topic, and the `service` of each entry the batch pipeline and the tiered
+    /// sink write.
+    ///
     /// # Errors
     ///
-    /// None: the `Result` keeps room for a refusal that is not a
-    /// backend's.
+    /// [`DlqError::File`] when files are the only backend of the config and the
+    /// file can't be opened. Fail the start on it: an app that runs without a
+    /// DLQ instead drops the records it would have held.
     pub fn spawn(
         config: &DlqConfig,
         service_name: &str,
@@ -279,12 +278,19 @@ impl Dlq {
             return Ok(Self::disabled());
         }
 
-        let backends = build_backends(
-            config,
-            service_name,
-            #[cfg(feature = "dlq-kafka")]
-            kafka_config,
-        );
+        let backends = if config.uses_files_alone() {
+            vec![DlqBackend::File(FileDlqInner::opened(
+                &config.file,
+                service_name,
+            )?)]
+        } else {
+            build_backends(
+                config,
+                service_name,
+                #[cfg(feature = "dlq-kafka")]
+                kafka_config,
+            )
+        };
 
         if backends.is_empty() {
             let reason = config.validate().err().map(|e| e.to_string());
@@ -297,6 +303,8 @@ impl Dlq {
                 enabled: true,
                 unavailable: true,
                 mode: config.mode,
+                #[cfg(any(feature = "tiered-sink", feature = "worker-batch"))]
+                service_name: service_name.into(),
                 ..Self::disabled()
             });
         }
@@ -309,6 +317,11 @@ impl Dlq {
             .map(DlqBackend::entry_ceiling)
             .collect::<Option<Vec<usize>>>()
             .and_then(|ceilings| ceilings.into_iter().max());
+
+        #[cfg(feature = "tiered-sink")]
+        let cut_ceiling = (config.max_payload_bytes.is_none() && backends.len() > 1)
+            .then(|| backends.iter().find_map(DlqBackend::entry_ceiling))
+            .flatten();
 
         let lost = Arc::new(AtomicU64::new(0));
         let lost_log_ms = Arc::new(AtomicU64::new(0));
@@ -323,7 +336,8 @@ impl Dlq {
         let sink_config = BackgroundSinkConfig {
             queue_capacity: config.queue_capacity,
             batch_size: config.batch_size,
-            max_bytes: None,
+            // At half the room, so entries never fill it and wait for the tick.
+            max_bytes: (config.max_queued_bytes > 0).then_some(config.max_queued_bytes / 2),
             flush_interval: std::time::Duration::from_millis(config.flush_interval_ms),
             overflow: Overflow::Drop,
             metric_prefix: Some("dlq"),
@@ -338,6 +352,7 @@ impl Dlq {
 
         Ok(Self {
             sink: Some(sink),
+            room: Room::new(config.max_queued_bytes),
             join: Arc::new(AsyncMutex::new(Some(handle))),
             enabled: true,
             unavailable: false,
@@ -345,7 +360,11 @@ impl Dlq {
             cancel,
             lost,
             lost_log_ms,
+            #[cfg(any(feature = "tiered-sink", feature = "worker-batch"))]
+            service_name: service_name.into(),
             ceiling,
+            #[cfg(feature = "tiered-sink")]
+            cut_ceiling,
             max_payload_bytes: config.max_payload_bytes,
         })
     }
@@ -385,7 +404,8 @@ impl Dlq {
     }
 
     /// Total entries dropped since spawn: queue overflow, sends into a
-    /// disabled DLQ, batches every backend refused, and entries only Kafka
+    /// disabled DLQ, batches every backend refused, entries over an HTTP-only
+    /// DLQ's endpoint limit, and entries only Kafka
     /// held that a flush or the shutdown found lost or never acked. Entries a
     /// [`write_confirmed`](Self::write_confirmed) call reports lost are not
     /// counted: that caller still holds them.
@@ -402,14 +422,37 @@ impl Dlq {
     ///
     /// # Errors
     ///
-    /// `QueueFull` if the in-memory queue is full. `Closed` if the
-    /// drain has exited.
+    /// `QueueFull` if the in-memory queue is full, by entries or by
+    /// [`DlqConfig::max_queued_bytes`], and while another send waits for bytes.
+    /// `Closed` if the drain has exited.
     pub fn try_send(&self, entry: DlqEntry) -> Result<(), DlqError> {
         let Some(sink) = self.sink.as_ref() else {
             self.note_dropped(1);
             return Ok(());
         };
-        sink.try_push(self.cap(entry)).map_err(map_sink_err)
+        let entry = self.cap(entry);
+        let room = match &self.room {
+            None => None,
+            Some(room) => match room.try_take(entry.held_bytes()) {
+                None => {
+                    self.lost.fetch_add(1, Ordering::Relaxed);
+                    ::metrics::counter!("dlq_dropped_total", "reason" => "overflow").increment(1);
+                    return Err(DlqError::QueueFull);
+                }
+                room => room,
+            },
+        };
+        sink.try_push(Queued { entry, room }).map_err(map_sink_err)
+    }
+
+    /// `entry` as it's written, once the queue has room for its bytes.
+    async fn queued(&self, entry: DlqEntry) -> Queued {
+        let entry = self.cap(entry);
+        let room = match &self.room {
+            Some(room) => room.take(entry.held_bytes()).await,
+            None => None,
+        };
+        Queued { entry, room }
     }
 
     /// Async submission that awaits queue space.
@@ -425,7 +468,7 @@ impl Dlq {
             self.note_dropped(1);
             return Ok(());
         };
-        sink.push_blocking(self.cap(entry))
+        sink.push_blocking(self.queued(entry).await)
             .await
             .map_err(map_sink_err)
     }
@@ -442,7 +485,7 @@ impl Dlq {
             return Ok(());
         };
         for entry in entries {
-            sink.push_blocking(self.cap(entry))
+            sink.push_blocking(self.queued(entry).await)
                 .await
                 .map_err(map_sink_err)?;
         }
@@ -457,7 +500,9 @@ impl Dlq {
     /// the broker: the flush waits up to `kafka.send_timeout_ms` for that,
     /// off the runtime. In cascade mode an entry the broker refused or never
     /// acked goes on to the backend after Kafka and counts as accepted once
-    /// that backend takes it. Otherwise it counts as refused. A refused batch
+    /// that backend takes it. Otherwise it counts as refused. An entry whose
+    /// report is still missing after the purge is logged and is no error, so
+    /// release a source on a confirmed write instead. A refused batch
     /// is reported by the first flush after it and not again. It is also
     /// counted in [`Dlq::dropped`]. What "accepted" means per backend is in
     /// `docs/pipeline/dlq.md`.
@@ -466,7 +511,8 @@ impl Dlq {
     ///
     /// `File` if every backend refused a batch written since the previous
     /// flush, whether the write was size-, tick- or barrier-triggered, or
-    /// refused the entries Kafka handed on. `Kafka` if the Kafka backend lost
+    /// refused the entries Kafka handed on, or an HTTP-only DLQ's endpoint
+    /// answered 413 to one. `Kafka` if the Kafka backend lost
     /// entries no other backend holds and none after it could take.
     /// `Refused` instead when Kafka is the only backend and each of those
     /// entries is one the broker refused for its size.
@@ -496,7 +542,8 @@ impl Dlq {
     /// after them found a loss, or the Kafka backend purged entries it has
     /// not yet heard back about. `Refused` when the only loss the durable
     /// flush found is entries the broker of a Kafka-only DLQ refused for their
-    /// size: [`RefusedEntries::contains`](super::RefusedEntries::contains)
+    /// size, or the only loss is entries the endpoint of an HTTP-only DLQ
+    /// answered 413 to: [`RefusedEntries::contains`](super::RefusedEntries::contains)
     /// names which of these entries they are, and a backend holds the rest.
     /// `AllBackendsFailed` when the DLQ is enabled but no backend started.
     /// `Closed` if the drain has exited.
@@ -510,18 +557,30 @@ impl Dlq {
             self.note_dropped(entries.len() as u64);
             return Ok(());
         };
-        let entries = entries.into_iter().map(|entry| self.cap(entry)).collect();
-        sink.write_confirmed(entries).await.map_err(map_sink_err)
+        let mut queued: Vec<Queued> = entries
+            .into_iter()
+            .map(|entry| Queued {
+                entry: self.cap(entry),
+                room: None,
+            })
+            .collect();
+        // Taken as one, because two callers that each held half would wait for ever.
+        let bytes = queued.iter().map(|q| q.entry.held_bytes()).sum();
+        if let (Some(room), Some(first)) = (&self.room, queued.first_mut()) {
+            first.room = room.take(bytes).await;
+        }
+        sink.write_confirmed(queued).await.map_err(map_sink_err)
     }
 
     /// `entry` as this DLQ writes it: its payload and copied header held
     /// within [`DlqConfig::max_payload_bytes`] by
     /// [`DlqEntry::truncate_to`], and `dlq_payload_truncated_total` counted
-    /// for a cut payload. Every send applies it. Apply it before `refusal`
+    /// for a cut payload. With that unset it's cut only when Kafka is the one
+    /// backend. Every send applies it. Apply it before `refusal`
     /// (`transport` feature), which judges the entry it is given.
     #[must_use]
     pub fn cap(&self, entry: DlqEntry) -> DlqEntry {
-        let Some(max) = self.max_payload_bytes else {
+        let Some(max) = self.payload_limit(&entry) else {
             return entry;
         };
         if entry.payload.len() > max {
@@ -537,6 +596,12 @@ impl Dlq {
         entry.truncate_to(max)
     }
 
+    /// The payload bytes [`cap`](Self::cap) keeps of `entry`.
+    fn payload_limit(&self, entry: &DlqEntry) -> Option<usize> {
+        self.max_payload_bytes
+            .or_else(|| Some(entry.kafka_limit(self.ceiling?)))
+    }
+
     /// Why no backend of this DLQ can ever hold `entry`, or `None` when one
     /// can, or the DLQ is disabled.
     ///
@@ -546,22 +611,50 @@ impl Dlq {
     /// entry only when every backend does. A caller holding a source
     /// acknowledgement leaves such an entry out of
     /// [`write_confirmed`](Self::write_confirmed) and releases it `Dropped`:
-    /// no retry can land it. A broker or topic ceiling below the producer's is
-    /// not seen here: `write_confirmed` answers `DlqError::Refused` for an
-    /// entry the broker refuses for it, which that caller releases `Dropped`
-    /// the same way. Every other `write_confirmed` error can clear, so that
+    /// no retry can land it. A broker or topic ceiling below the producer's, or
+    /// an HTTP endpoint's body limit, is not seen here: `write_confirmed` answers
+    /// `DlqError::Refused` for an entry the only backend refuses for it, which
+    /// that caller releases `Dropped` the same way. Every other `write_confirmed` error can clear, so that
     /// caller holds the block and writes again. Pass the entry through
     /// [`cap`](Self::cap) first.
     #[cfg(feature = "transport")]
     #[must_use]
     pub fn refusal(&self, entry: &DlqEntry) -> Option<crate::transport::DeadLetterReason> {
         let limit = self.ceiling?;
-        let mut size = ByteCount::default();
-        serde_json::to_writer(&mut size, entry).ok()?;
-        (size.0 > limit).then_some(crate::transport::DeadLetterReason::TooLarge {
-            bytes: size.0,
-            limit,
-        })
+        let bytes = entry.written_bytes()?;
+        (bytes > limit).then_some(crate::transport::DeadLetterReason::TooLarge { bytes, limit })
+    }
+
+    /// The `service` of an entry scalo writes for the app: the name the DLQ was
+    /// spawned with, or `writer` when that is blank.
+    #[cfg(any(feature = "tiered-sink", feature = "worker-batch"))]
+    pub(crate) fn service_or<'a>(&'a self, writer: &'a str) -> &'a str {
+        if self.service_name.trim().is_empty() {
+            writer
+        } else {
+            &self.service_name
+        }
+    }
+
+    /// Whether the DLQ keeps every byte of an `entry` not yet passed through
+    /// [`cap`](Self::cap), whichever of its backends takes it.
+    #[cfg(feature = "tiered-sink")]
+    pub(crate) fn keeps_whole(&self, entry: DlqEntry) -> bool {
+        let limit = self.payload_limit(&entry);
+        let kafka = self.cut_ceiling.map(|ceiling| entry.kafka_limit(ceiling));
+        let is_cut = [limit, kafka]
+            .into_iter()
+            .flatten()
+            .any(|max| entry.payload.len() > max);
+        if entry.truncated || is_cut {
+            return false;
+        }
+        // The cap leaves out a header copy that doesn't fit beside the payload.
+        let written = match limit {
+            Some(max) => entry.truncate_to(max),
+            None => entry,
+        };
+        self.refusal(&written).is_none()
     }
 
     /// Each entry passed through [`cap`](Self::cap) and then
@@ -595,7 +688,7 @@ impl Dlq {
     /// `pipeline_retries_total{stage="dlq"}`, until it lands, `give_up` comes
     /// (`None` is never), or `abandon` resolves (pass
     /// `std::future::pending()` for never). A write whose only loss is entries
-    /// the broker refuses for their size drops those and places the rest. A
+    /// the only backend refuses for their size drops those and places the rest. A
     /// disabled DLQ drops every entry. The caller releases each placed entry
     /// as rejected (dead-lettered) and each dropped one as dropped.
     ///
@@ -674,7 +767,7 @@ impl Dlq {
                     if !gone.is_empty() {
                         warn!(
                             dropped = gone.len(),
-                            "The DLQ's broker refused a dead letter for its size; it is dropped"
+                            "The only DLQ backend refused a dead letter for its size; it is dropped"
                         );
                     }
                     dropped.extend(gone.into_iter().map(|(entry, tag)| Dropped {
@@ -704,9 +797,9 @@ impl Dlq {
     /// caller has not separately cancelled the token passed to `spawn`.
     ///
     /// Before it exits the drain waits for the Kafka backend's acks, up to
-    /// `kafka.send_timeout_ms` plus 5 s when it has to purge. In cascade mode
-    /// the entries only Kafka held that were never acked go on to the backend
-    /// after Kafka. What no backend takes is counted in [`Dlq::dropped`]. A
+    /// `kafka.send_timeout_ms` plus 5 s when it has to purge, twice that when
+    /// it sends entries again. In cascade mode the entries only Kafka held that
+    /// were never acked go on to the backend after Kafka. What no backend takes is counted in [`Dlq::dropped`]. A
     /// caller that needs that loss as an `Err` calls [`Self::flush`] first.
     ///
     /// Idempotent across clones: the join happens once. Later calls see
@@ -854,6 +947,14 @@ fn build_backends(
         kafka.hand_on_unacked();
     }
 
+    #[cfg(feature = "dlq-kafka")]
+    if config.max_payload_bytes.is_none()
+        && backends.len() > 1
+        && let Some(DlqBackend::Kafka(kafka)) = backends.first_mut()
+    {
+        kafka.cut_oversize();
+    }
+
     // With no backend beside it, nothing takes what the broker refuses for its size.
     #[cfg(feature = "dlq-kafka")]
     if let [DlqBackend::Kafka(kafka)] = backends.as_mut_slice() {
@@ -965,11 +1066,44 @@ impl DlqDrain {
         (rest.len(), last_err)
     }
 
+    /// Offer `over`, of which the first backend takes only the start, whole to
+    /// the backends after it, then give the first one its share. Returns how many
+    /// no backend took, and the last refusal.
+    async fn write_over(&mut self, over: &[DlqEntry]) -> (usize, Option<DlqError>) {
+        let (left, _) = self.cascade(1, over, None).await;
+        let (held, rest) = over.split_at(over.len() - left);
+        let Some(first) = self.backends.first_mut() else {
+            return (left, None);
+        };
+        first.send_copies(held);
+        if rest.is_empty() {
+            return (0, None);
+        }
+        warn!(
+            backend = first.name(),
+            count = left,
+            "no other DLQ backend took these dead letters whole; this one keeps the start of each"
+        );
+        match first.send_batch(rest).await {
+            Ok(()) => (0, None),
+            Err(e) => (left.saturating_sub(first.queued_before_failure()), Some(e)),
+        }
+    }
+
     /// Each entry goes to the first backend that takes it. What the broker
     /// refused or never acked since the last write then goes on to the
     /// backends after Kafka.
-    async fn write_cascade(&mut self, batch: &[DlqEntry]) -> Result<(), DrainError> {
-        let (lost, last_err) = self.cascade(0, batch, None).await;
+    async fn write_cascade(&mut self, batch: Vec<DlqEntry>) -> Result<(), DrainError> {
+        let first = self.backends.first();
+        let (over, fit): (Vec<DlqEntry>, Vec<DlqEntry>) = batch
+            .into_iter()
+            .partition(|entry| first.is_some_and(|first| first.cuts(entry)));
+        let (mut lost, mut last_err) = self.cascade(0, &fit, None).await;
+        if !over.is_empty() {
+            let (left, err) = self.write_over(&over).await;
+            lost += left;
+            last_err = last_err.or(err);
+        }
         let mut handed = Ok(());
         for from in 0..self.backends.len() {
             if let Err(e) = self.hand_on_returned(from).await {
@@ -1011,14 +1145,53 @@ impl DlqDrain {
         first_err.map_or(Ok(()), Err)
     }
 
-    /// Every backend gets the whole batch. An entry is safe while any holds it.
+    /// HTTP is the only backend, so what the endpoint finds too large by itself is
+    /// lost, and `unsent` entries too where it failed. A confirmed caller is told
+    /// which were `refused`.
+    #[cfg(feature = "dlq-http")]
+    fn settle_http_alone(
+        &self,
+        refused: super::RefusedEntries,
+        sent: Result<(), DlqError>,
+        unsent: usize,
+    ) -> Result<(), DrainError> {
+        let failure = match sent {
+            Ok(()) if refused.is_empty() => return Ok(()),
+            Ok(()) => {
+                self.note_lost(refused.len() as u64);
+                if self.confirming {
+                    DlqError::Refused(refused)
+                } else {
+                    DlqError::AllBackendsFailed(DlqError::Refused(refused).to_string())
+                }
+            }
+            Err(e) => {
+                self.note_lost((refused.len() + unsent) as u64);
+                DlqError::AllBackendsFailed(e.to_string())
+            }
+        };
+        Err(DrainError::Backend(Box::new(failure)))
+    }
+
+    /// Every backend gets the whole batch. An entry is safe while any holds it, so
+    /// Kafka goes last: what another backend took by then is a copy there.
     async fn write_fan_out(&mut self, batch: &[DlqEntry]) -> Result<(), DrainError> {
-        // Per backend: entries it holds, and whether it took the whole batch.
-        let mut outcomes: Vec<(usize, bool)> = Vec::with_capacity(self.backends.len());
+        let mut is_held = false;
+        // Entries at the start of the batch some backend took before it failed.
+        let mut kept = 0;
         let mut errs: Vec<String> = Vec::new();
-        for backend in &mut self.backends {
-            match backend.send_batch(batch).await {
-                Ok(()) => outcomes.push((batch.len(), true)),
+        for backend in self.backends.iter_mut().rev() {
+            if is_held && backend.send_copies(batch) {
+                continue;
+            }
+            let (held, rest) = batch.split_at(kept);
+            let alone = if kept > 0 && backend.send_copies(held) {
+                rest
+            } else {
+                batch
+            };
+            match backend.send_batch(alone).await {
+                Ok(()) => is_held = true,
                 Err(e) => {
                     warn!(
                         backend = backend.name(),
@@ -1027,24 +1200,14 @@ impl DlqDrain {
                         "DLQ backend failed in fan-out"
                     );
                     errs.push(format!("{}:{}", backend.name(), e));
-                    outcomes.push((backend.queued_before_failure(), false));
+                    let before = batch.len() - alone.len();
+                    kept = kept.max(before + backend.queued_before_failure());
                 }
             }
         }
-        let whole = outcomes
-            .iter()
-            .filter(|(_, took_whole)| *took_whole)
-            .count();
-        if whole > 0 {
-            for (backend, &(held, took_whole)) in self.backends.iter_mut().zip(&outcomes) {
-                if whole > usize::from(took_whole) {
-                    backend.share_custody(held);
-                }
-            }
+        if is_held {
             return Ok(());
         }
-        // Entries a backend queued before failing stay in its custody.
-        let kept = outcomes.iter().map(|(held, _)| *held).max().unwrap_or(0);
         // The actor discards the batch on Err -- count the loss.
         self.note_lost(batch.len().saturating_sub(kept) as u64);
         Err(DrainError::Backend(Box::new(DlqError::AllBackendsFailed(
@@ -1053,14 +1216,34 @@ impl DlqDrain {
     }
 }
 
-impl SinkDrain<DlqEntry> for DlqDrain {
-    async fn write_batch(&mut self, batch: Vec<DlqEntry>) -> Result<(), DrainError> {
+impl SinkDrain<Queued> for DlqDrain {
+    fn byte_size(&self, item: &Queued) -> usize {
+        item.bytes()
+    }
+
+    async fn write_batch(&mut self, batch: Vec<Queued>) -> Result<(), DrainError> {
         if batch.is_empty() {
             return Ok(());
         }
+        // The room comes back once the write is over.
+        let (batch, _room): (Vec<DlqEntry>, Vec<_>) =
+            batch.into_iter().map(|q| (q.entry, q.room)).unzip();
+        // The actor discards an unconfirmed batch that fails.
+        #[cfg(feature = "dlq-http")]
+        for backend in &mut self.backends {
+            if let DlqBackend::Http(http) = backend {
+                http.retried = self.confirming;
+            }
+        }
+        #[cfg(feature = "dlq-http")]
+        if let [DlqBackend::Http(http)] = self.backends.as_mut_slice() {
+            let (refused, sent) = http.send_passing_over(&batch).await;
+            let unsent = batch.len().saturating_sub(http.sent_before_failure());
+            return self.settle_http_alone(refused, sent, unsent);
+        }
         match self.mode {
             DlqMode::Cascade | DlqMode::FileOnly | DlqMode::KafkaOnly => {
-                self.write_cascade(&batch).await
+                self.write_cascade(batch).await
             }
             DlqMode::FanOut => self.write_fan_out(&batch).await,
         }
@@ -1124,6 +1307,7 @@ mod tests {
     use super::*;
     use crate::dlq::config::{FileDlqConfig, RotationPeriod};
     use crate::dlq::entry::DlqSource;
+    use std::pin::Pin;
 
     fn tmp_config(dir: &std::path::Path) -> DlqConfig {
         DlqConfig {
@@ -1142,6 +1326,8 @@ mod tests {
             ..DlqConfig::default()
         }
     }
+
+    type Sending<'a> = Pin<Box<dyn Future<Output = Result<(), DlqError>> + 'a>>;
 
     fn test_entry(reason: &str) -> DlqEntry {
         DlqEntry::new("test", reason, b"payload".to_vec())
@@ -1192,17 +1378,121 @@ mod tests {
             .collect()
     }
 
+    #[cfg(all(feature = "dlq-http", feature = "transport"))]
+    fn http_alone(mode: DlqMode, endpoint: String) -> DlqConfig {
+        let mut config = DlqConfig {
+            mode,
+            ..DlqConfig::default()
+        };
+        config.file.enabled = false;
+        #[cfg(feature = "dlq-kafka")]
+        {
+            config.kafka.enabled = false;
+        }
+        config.http.enabled = true;
+        config.http.endpoint = endpoint;
+        config
+    }
+
+    #[cfg(all(feature = "dlq-http", feature = "transport"))]
+    fn sized(tag: usize, len: usize) -> DlqEntry {
+        DlqEntry::new("svc", tag.to_string(), vec![b'x'; len])
+    }
+
+    /// The entry the endpoint finds too large and the one after its failure are
+    /// both lost, and the one before them isn't.
+    #[cfg(all(feature = "dlq-http", feature = "transport"))]
+    #[tokio::test]
+    async fn http_alone_counts_a_refusal_and_a_failure_once_each() {
+        for mode in [DlqMode::Cascade, DlqMode::FanOut] {
+            let (endpoint, taken) = crate::dlq::http::limited_and_failing(1_000, 1).await;
+            let dlq = spawn_dlq(&http_alone(mode, endpoint), &CancellationToken::new());
+
+            dlq.send_batch(vec![sized(0, 10), sized(1, 4_000), sized(2, 10)])
+                .await
+                .expect("queued");
+
+            std::assert_matches!(dlq.flush().await, Err(DlqError::File(_)), "{mode:?}");
+            assert_eq!(dlq.dropped(), 2, "{mode:?}");
+            let lines = String::from_utf8_lossy(&taken.lock().unwrap())
+                .lines()
+                .count();
+            assert_eq!(lines, 1, "{mode:?}");
+        }
+    }
+
+    /// With HTTP alone, an entry over the endpoint's limit is dropped and the rest
+    /// are placed once each, also where the endpoint fails between them.
+    #[cfg(all(feature = "dlq-http", feature = "transport"))]
+    #[tokio::test]
+    async fn http_alone_drops_what_the_endpoint_finds_too_large() {
+        for failures in [0, 1] {
+            let (endpoint, taken) = crate::dlq::http::limited_and_failing(1_000, failures).await;
+            let config = http_alone(DlqMode::Cascade, endpoint);
+            let dlq = spawn_dlq(&config, &CancellationToken::new());
+            let entry = |tag, len| (sized(tag, len), tag);
+            let entries = [
+                entry(0, 10),
+                entry(1, 4_000),
+                entry(2, 10),
+                entry(3, 4_000),
+                entry(4, 10),
+            ];
+
+            let placement = dlq
+                .place_confirmed(entries, None, std::future::pending())
+                .await;
+
+            assert_eq!(placement.end, PlacementEnd::Settled, "{failures}");
+            let placed: Vec<usize> = placement.placed.iter().map(|(_, tag)| *tag).collect();
+            assert_eq!(placed, [0, 2, 4], "{failures}");
+            let dropped: Vec<_> = placement
+                .dropped
+                .iter()
+                .map(|d| (d.tag, d.reason))
+                .collect();
+            assert_eq!(
+                dropped,
+                [(1, DropReason::TooLarge), (3, DropReason::TooLarge)],
+                "{failures}"
+            );
+            let reasons: Vec<String> = taken
+                .lock()
+                .unwrap()
+                .split(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<DlqEntry>(line).unwrap().reason)
+                .collect();
+            assert_eq!(reasons, ["0", "2", "4"], "{failures}: each went once");
+            assert_eq!(dlq.dropped(), 0, "a confirmed caller counts its own");
+
+            // Not confirmed, the drain counts the loss with no flush.
+            dlq.send_batch(vec![sized(5, 4_000), sized(6, 10)])
+                .await
+                .expect("queued");
+            wait_until("the loss is counted", || dlq.dropped() == 1).await;
+            std::assert_matches!(dlq.flush().await, Err(DlqError::File(_)), "{failures}");
+            std::assert_matches!(dlq.flush().await, Ok(()), "{failures}");
+            assert_eq!(dlq.dropped(), 1, "{failures}");
+            let lines = String::from_utf8_lossy(&taken.lock().unwrap())
+                .lines()
+                .count();
+            assert_eq!(lines, 4, "{failures}: the entry after it went");
+        }
+    }
+
     /// Every way into the DLQ cuts a payload over `max_payload_bytes` to it,
     /// and the entry that lands says how long the payload was. One within the
     /// cap, and every payload under `None`, lands whole.
     #[tokio::test]
     async fn every_send_lands_an_oversize_payload_truncated() {
         const VIA: [&str; 4] = ["send", "try_send", "send_batch", "write_confirmed"];
+        const OVER: usize = crate::dlq::DEFAULT_MAX_PAYLOAD_BYTES + 1;
         // (case, cap, payload length, kept, original_bytes)
         let cases = [
             ("one byte over", Some(8), 9, 8, Some(9)),
             ("at the cap", Some(8), 8, 8, None),
-            ("no cap", None, 64, 64, None),
+            ("no cap", None, OVER, OVER, None),
         ];
         for (name, cap, len, kept, original) in cases {
             for via in VIA {
@@ -1234,25 +1524,41 @@ mod tests {
         }
     }
 
+    /// What Kafka is given of an entry is at most 512 KiB of payload and under
+    /// the producer's ceiling, however low that is.
     #[test]
-    fn the_default_cap_lands_under_a_default_kafka_ceiling() {
-        use base64::Engine;
-        let cap = DlqConfig::default()
-            .max_payload_bytes
-            .expect("a default cap");
-        assert_eq!(cap, crate::dlq::DEFAULT_MAX_PAYLOAD_BYTES);
-        let entry = DlqEntry::new("svc", "too_large", vec![0xff; cap + 1])
-            .with_destination("a.destination")
-            .truncate_to(cap);
-        let written = serde_json::to_vec(&entry).expect("serialise").len();
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .encode(&entry.payload)
-                .len(),
-            699_052
-        );
-        // librdkafka's own default `message.max.bytes`, the lower of the two.
-        assert!(written < 1_000_000, "{written} bytes");
+    fn an_entry_is_cut_to_what_kafka_takes() {
+        let tags = |len: usize| format!(r#"{{"_tags":"{}"}}"#, "x".repeat(len)).into_bytes();
+        let padded = |tags: usize, rest: usize| {
+            let (tags, rest) = ("x".repeat(tags), "y".repeat(rest));
+            format!(r#"{{"_tags":"{tags}","message":"{rest}"}}"#).into_bytes()
+        };
+        // (case, ceiling, payload, payload bytes kept)
+        let cases = [
+            ("binary", 999_872, vec![0xff; 800_000], 524_288),
+            ("raised ceiling", 16_777_088, vec![0xff; 800_000], 524_288),
+            ("header copied beside it", 999_872, tags(520_000), 520_012),
+            ("low ceiling", 1_872, vec![0xff; 4_000], 1_170),
+            ("fits until cut", 649_872, vec![b'x'; 600_000], 406_170),
+            (
+                "whole with a large header",
+                600_000,
+                padded(100_000, 299_975),
+                400_000,
+            ),
+            ("at the limit", 999_872, vec![b'x'; 524_288], 524_288),
+            ("small", 999_872, tags(100), 112),
+        ];
+        for (name, ceiling, payload, want) in cases {
+            let entry = DlqEntry::new("svc", "too_large", payload)
+                .with_destination("a.destination")
+                .with_source(DlqSource::kafka("events", 1, 42));
+            let max = entry.kafka_limit(ceiling);
+            let written = entry.truncate_to(max);
+            assert_eq!(written.payload.len(), want, "{name}");
+            let bytes = written.written_bytes().expect("serialise");
+            assert!(bytes <= ceiling, "{name}: {bytes}");
+        }
     }
 
     /// A write that rotates the file moves what it held aside. The readers
@@ -1316,15 +1622,53 @@ mod tests {
         assert_eq!(dlq.clone().dropped(), 5);
     }
 
-    /// With no backend that starts (its directory is a file, as on a read-only
-    /// root filesystem), the service still starts. A confirmed write is refused,
-    /// so a caller holding a source acknowledgement keeps it, and a
-    /// fire-and-forget send is counted as dropped.
+    /// On files alone, a path that can't be written fails the start: its
+    /// directory is a file here, or its file a directory.
     #[tokio::test]
-    async fn a_dlq_whose_only_backend_cannot_start_holds_confirmed_writes() {
+    async fn a_dlq_on_files_alone_does_not_start_on_a_path_it_cannot_write() {
+        for (case, plant) in [
+            ("the directory is a file", "svc"),
+            ("the file is a directory", "svc/dlq.ndjson/x"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let planted = dir.path().join(plant);
+            std::fs::create_dir_all(planted.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(&planted, b"in the way").expect("plant file");
+            let started = Dlq::spawn(
+                &tmp_config(dir.path()),
+                "svc",
+                None,
+                CancellationToken::new(),
+            );
+            std::assert_matches!(started.err(), Some(DlqError::File(_)), "{case}");
+        }
+    }
+
+    /// The app's name is the `service` of an entry scalo writes for it.
+    #[cfg(any(feature = "tiered-sink", feature = "worker-batch"))]
+    #[tokio::test]
+    async fn an_entry_has_the_apps_name_or_its_writers() {
+        for (name, want) in [("loader", "loader"), ("", "pipeline"), (" ", "pipeline")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = tmp_config(dir.path());
+            let dlq = Dlq::spawn(&config, name, None, CancellationToken::new()).expect("spawn");
+            assert_eq!(dlq.service_or("pipeline"), want, "{name:?}");
+        }
+    }
+
+    /// With no backend that starts (no Kafka config, and a directory that is a
+    /// file), the service still starts. A confirmed write is refused, so a
+    /// caller holding a source acknowledgement keeps it, and a fire-and-forget
+    /// send is counted as dropped.
+    #[cfg(feature = "dlq-kafka")]
+    #[tokio::test]
+    async fn a_dlq_no_backend_of_which_starts_holds_confirmed_writes() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("svc"), b"not a directory").expect("plant file");
-        let dlq = spawn_dlq(&tmp_config(dir.path()), &CancellationToken::new());
+        let mut config = tmp_config(dir.path());
+        config.mode = DlqMode::Cascade;
+        config.kafka.enabled = true;
+        let dlq = spawn_dlq(&config, &CancellationToken::new());
         assert!(dlq.is_enabled(), "the config enables it");
 
         let written = dlq.write_confirmed(vec![test_entry("held")]).await;
@@ -1612,6 +1956,162 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// The queue takes entries up to its byte limit, and one larger than the
+    /// limit when it's empty. 0 is no limit.
+    #[tokio::test]
+    async fn the_queue_is_full_at_its_byte_limit() {
+        for (max_queued_bytes, payload, taken) in [
+            (4096, 1500, 2),
+            (4096, 100, 4),
+            (2047, 100, 1),
+            (1024, 10_000, 1),
+            (0, 10_000, 20),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cfg = DlqConfig {
+                max_queued_bytes,
+                batch_size: 1024,
+                flush_interval_ms: 60_000,
+                ..tmp_config(dir.path())
+            };
+            let shutdown = CancellationToken::new();
+            let dlq = spawn_dlq(&cfg, &shutdown);
+            // The drain's first tick writes at once, and would free the room.
+            dlq.flush().await.expect("flush");
+            let entry = || DlqEntry::new("test", "err", vec![b'x'; payload]);
+            let sent = (0..20).filter(|_| dlq.try_send(entry()).is_ok()).count();
+            assert_eq!(sent, taken, "{max_queued_bytes} for {payload} bytes each");
+            assert_eq!(dlq.dropped(), 20 - taken as u64);
+            dlq.flush().await.expect("flush");
+            assert!(
+                dlq.try_send(entry()).is_ok(),
+                "the write gave the room back"
+            );
+            dlq.shutdown().await.expect("clean shutdown");
+        }
+    }
+
+    /// Each way in holds room for its entries, a confirmed write as much as
+    /// the same entries sent one by one.
+    #[tokio::test]
+    async fn every_send_takes_room_and_waits_for_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = DlqConfig {
+            max_queued_bytes: 4096,
+            flush_interval_ms: 60_000,
+            ..tmp_config(dir.path())
+        };
+        let shutdown = CancellationToken::new();
+        let dlq = spawn_dlq(&cfg, &shutdown);
+        let entries = |count| vec![DlqEntry::new("test", "err", vec![b'x'; 100]); count];
+        let topic = entries(1).remove(0).with_source(DlqSource {
+            topic: Some("t".repeat(4000)),
+            partition: None,
+            offset: None,
+        });
+        let sends: [(&str, Sending<'_>); 4] = [
+            ("send_batch", Box::pin(dlq.send_batch(entries(4)))),
+            ("write_confirmed", Box::pin(dlq.write_confirmed(entries(4)))),
+            ("a long topic", Box::pin(dlq.send(topic.clone()))),
+            ("another", Box::pin(dlq.send(topic))),
+        ];
+        for (what, mut send) in sends {
+            // One poll queues the entries, and the drain hasn't run yet.
+            let first = std::future::poll_fn(|cx| std::task::Poll::Ready(send.as_mut().poll(cx)));
+            let first = first.await;
+            assert!(
+                matches!(dlq.try_send(entries(1).remove(0)), Err(DlqError::QueueFull)),
+                "{what} takes all the room"
+            );
+            let mut waiting = std::pin::pin!(dlq.send(entries(1).remove(0)));
+            let waits = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(waiting.as_mut().poll(cx).is_pending())
+            });
+            assert!(waits.await, "{what}: the next send waits");
+            if first.is_pending() {
+                send.await.expect(what);
+            }
+            waiting.await.expect("room again");
+            dlq.flush().await.expect("flush");
+        }
+        dlq.shutdown().await.expect("clean shutdown");
+    }
+
+    /// The room of an entry comes back once its write is over, not once the
+    /// drain has taken it.
+    #[test]
+    fn an_entry_keeps_its_room_while_it_is_written() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cfg = DlqConfig {
+                max_queued_bytes: 4096,
+                ..tmp_config(dir.path())
+            };
+            let shutdown = CancellationToken::new();
+            let dlq = spawn_dlq(&cfg, &shutdown);
+            let entry = || DlqEntry::new("test", "err", vec![b'x'; 4000]);
+            dlq.write_confirmed(vec![entry()]).await.expect("opened");
+            // File writes run on the one blocking thread, which this holds.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocked = tokio::task::spawn_blocking(move || held.recv());
+            dlq.try_send(entry()).expect("room for one");
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(dlq.try_send(entry()).is_err(), "still being written");
+            release.send(()).expect("the writer waits");
+            blocked.await.expect("join").expect("released");
+            dlq.flush().await.expect("flush");
+            assert!(dlq.try_send(entry()).is_ok(), "written");
+            dlq.shutdown().await.expect("clean shutdown");
+        });
+    }
+
+    /// Every way in that waits gets its room, whatever the others hold and
+    /// however large the write, without waiting for the tick.
+    #[tokio::test]
+    async fn waiting_sends_get_through_a_small_byte_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = DlqConfig {
+            max_queued_bytes: 4096,
+            flush_interval_ms: 60_000,
+            ..tmp_config(dir.path())
+        };
+        let shutdown = CancellationToken::new();
+        let dlq = spawn_dlq(&cfg, &shutdown);
+        let entries = |count| vec![DlqEntry::new("test", "err", vec![b'x'; 1500]); count];
+        let sends = async {
+            for entry in entries(5) {
+                dlq.send(entry).await.expect("send");
+            }
+        };
+        let all = async {
+            tokio::join!(
+                sends,
+                dlq.send_batch(entries(5)),
+                dlq.write_confirmed(entries(9)),
+                dlq.write_confirmed(entries(9)),
+            )
+        };
+        let ((), batch, first, second) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), all)
+                .await
+                .expect("no send waits for ever");
+        batch.expect("batch");
+        first.expect("confirmed");
+        second.expect("confirmed");
+        dlq.flush().await.expect("flush");
+        let room = dlq.room.as_ref().expect("a limit");
+        assert!(room.try_take(4096).is_some(), "all the room is back");
+        assert_eq!(dlq.dropped(), 0);
+        dlq.shutdown().await.expect("clean shutdown");
+    }
+
     /// Keeps every counter written on the thread it is the local recorder of.
     #[derive(Default)]
     struct Counters(std::sync::Mutex<Vec<(::metrics::Key, Arc<AtomicU64>)>>);
@@ -1738,32 +2238,6 @@ mod tests {
         shutdown.cancel();
     }
 
-    /// `file-rotate` drops a write to a file it could not open and reports
-    /// `Ok`; the loss must still reach `flush()` and `dropped()`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_write_to_a_dlq_file_it_cannot_open_is_counted_lost() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("svc/dlq.ndjson");
-        std::fs::create_dir(dir.path().join("svc")).expect("create dir");
-        std::fs::write(&file, b"").expect("create file");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).expect("chmod");
-        if std::fs::OpenOptions::new().append(true).open(&file).is_ok() {
-            eprintln!("skipping: this process writes files regardless of their mode");
-            return;
-        }
-        let shutdown = CancellationToken::new();
-        let dlq = spawn_dlq(&tmp_config(dir.path()), &shutdown);
-
-        dlq.send(test_entry("err")).await.expect("queued");
-        let flush = dlq.flush().await;
-        assert!(flush.is_err(), "the write reached no file: {flush:?}");
-        assert_eq!(dlq.dropped(), 1);
-        assert_eq!(dlq_lines(dir.path()), 0);
-        shutdown.cancel();
-    }
-
     /// The Kafka backend against a broker that never acks an entry.
     #[cfg(feature = "dlq-kafka")]
     mod no_broker {
@@ -1774,6 +2248,7 @@ mod tests {
         /// Kafka alone, with only the barrier and shutdown writing.
         fn kafka_only(send_timeout_ms: u64) -> DlqConfig {
             DlqConfig {
+                max_payload_bytes: Some(crate::dlq::DEFAULT_MAX_PAYLOAD_BYTES),
                 mode: DlqMode::KafkaOnly,
                 queue_capacity: 1024,
                 batch_size: 1024,
@@ -1815,6 +2290,111 @@ mod tests {
             }
             dlq.shutdown().await.expect("shutdown");
             assert_eq!(dlq.dropped(), 3, "every unacked entry counted");
+        }
+
+        /// With no cap set the file beside Kafka gets a large entry whole, once,
+        /// and Kafka its start. Alone, Kafka is given the start.
+        #[tokio::test]
+        async fn an_entry_too_large_for_kafka_is_kept_whole_by_the_file() {
+            let mut kafka = unreachable_broker();
+            kafka.sizing.producer.message_max_bytes = Some(2_000);
+            let entry = |len| DlqEntry::new("svc", "err", vec![b'x'; len]);
+            for mode in [DlqMode::Cascade, DlqMode::FanOut] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let config = DlqConfig {
+                    mode,
+                    max_payload_bytes: None,
+                    file: tmp_config(dir.path()).file,
+                    ..kafka_only(300)
+                };
+                let dlq = Dlq::spawn(&config, "svc", Some(&kafka), CancellationToken::new())
+                    .expect("spawn");
+                dlq.write_confirmed(vec![entry(100), entry(4_000)])
+                    .await
+                    .expect("the file holds what the broker never acks");
+                let mut kept: Vec<(usize, Option<usize>)> =
+                    crate::dlq::test_files::written_lines(dir.path(), "svc")
+                        .iter()
+                        .map(|line| {
+                            let entry: DlqEntry = serde_json::from_str(line).expect("an entry");
+                            (entry.payload.len(), entry.original_bytes)
+                        })
+                        .collect();
+                kept.sort_unstable();
+                // The broker acks neither, and the start it lost is not handed on.
+                assert_eq!(kept, [(100, None), (4_000, None)], "{mode:?}");
+                assert_eq!(dlq.dropped(), 0, "{mode:?}");
+            }
+
+            let config = DlqConfig {
+                max_payload_bytes: None,
+                ..kafka_only(300)
+            };
+            let alone =
+                Dlq::spawn(&config, "svc", Some(&kafka), CancellationToken::new()).expect("spawn");
+            for (len, kept) in [(100, 100), (4_000, 1_170)] {
+                let entry = alone.cap(entry(len));
+                assert_eq!(entry.payload.len(), kept);
+                assert_eq!(alone.refusal(&entry), None);
+            }
+        }
+
+        /// What the HTTP backend took before it refused the rest is no loss when
+        /// the broker acks none of it.
+        #[cfg(feature = "dlq-http")]
+        #[tokio::test]
+        async fn a_fan_out_loses_only_what_http_did_not_take() {
+            let (endpoint, _, _) = crate::dlq::http::limited(1_000).await;
+            let mut config = DlqConfig {
+                mode: DlqMode::FanOut,
+                ..kafka_only(300)
+            };
+            config.http.enabled = true;
+            config.http.endpoint = endpoint;
+            let dlq = Dlq::spawn(
+                &config,
+                "svc",
+                Some(&unreachable_broker()),
+                CancellationToken::new(),
+            )
+            .expect("spawn");
+            let entry = |len| DlqEntry::new("svc", "err", vec![b'x'; len]);
+            dlq.send_batch(vec![entry(100), entry(100), entry(4_000)])
+                .await
+                .expect("queued");
+            dlq.shutdown().await.expect("shutdown");
+            assert_eq!(dlq.dropped(), 1, "the entry over the endpoint's limit");
+        }
+
+        /// A large entry the HTTP backend holds whole is no loss when the broker
+        /// never acks its start, and one that backend refuses is.
+        #[cfg(feature = "dlq-http")]
+        #[tokio::test]
+        async fn an_entry_only_http_holds_whole_is_not_lost() {
+            for (status, held) in [("200 OK", true), ("503 Service Unavailable", false)] {
+                let (endpoint, request) = crate::dlq::http::answering(status).await;
+                let config = DlqConfig {
+                    max_payload_bytes: None,
+                    http: crate::dlq::HttpDlqConfig {
+                        enabled: true,
+                        endpoint,
+                        ..crate::dlq::HttpDlqConfig::default()
+                    },
+                    ..kafka_only(300)
+                };
+                let dlq = Dlq::spawn(
+                    &config,
+                    "svc",
+                    Some(&unreachable_broker()),
+                    CancellationToken::new(),
+                )
+                .expect("spawn");
+                let large = DlqEntry::new("svc", "err", vec![b'x'; 600_000]);
+                let written = dlq.write_confirmed(vec![large]).await;
+                assert_eq!(written.is_ok(), held, "{status}: {written:?}");
+                let (_, body) = request.await.expect("one request");
+                assert!(body.len() > 600_000, "{status}: {} bytes", body.len());
+            }
         }
 
         /// Only an entry every backend would refuse is refused: Kafka alone
@@ -1870,6 +2450,11 @@ mod tests {
                 alone.refusal(&heavy).is_some(),
                 "the copied header doubles it"
             );
+            #[cfg(feature = "tiered-sink")]
+            {
+                assert!(alone.keeps_whole(heavy.clone()), "every payload byte fits");
+                assert!(!alone.keeps_whole(DlqEntry::new("svc", "err", vec![b'x'; 600_000])));
+            }
             let capped = alone.cap(heavy);
             assert_eq!(
                 alone.refusal(&capped),

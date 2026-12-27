@@ -36,7 +36,7 @@ pub(super) mod tls_settings;
 #[path = "token.rs"]
 pub(super) mod token;
 
-#[allow(deprecated)]
+#[allow(deprecated, reason = "a deprecated name is still accepted")]
 pub use config::{
     CLASSIC_ONLY_CONSUMER_KEYS, ConsumerKnobs, ConsumerProtocol, DEVTEST_PROFILE,
     HIGH_THROUGHPUT_CONSUMER_DEFAULTS, KafkaConfig, KafkaProfile, KafkaSizingConfig,

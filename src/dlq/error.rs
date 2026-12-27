@@ -69,7 +69,7 @@ pub enum DlqError {
     /// Every entry lost since the last barrier was refused for its size by
     /// the only backend, so no retry can land it. Every other entry that
     /// write covered is held.
-    #[error("{} DLQ entries refused for good: the broker will not take them at their size", .0.len())]
+    #[error("{} DLQ entries refused for good: the only backend will not take them at their size", .0.len())]
     Refused(RefusedEntries),
 }
 
@@ -105,10 +105,16 @@ impl RefusedEntries {
     pub(crate) fn push(&mut self, written: &[u8]) {
         self.digests.push(digest(written));
     }
+
+    /// Add the entry whose serialised bytes have this [`digest`].
+    #[cfg(feature = "dlq-http")]
+    pub(crate) fn push_digest(&mut self, digest: u64) {
+        self.digests.push(digest);
+    }
 }
 
-/// One digest per serialised entry, the same for both halves of [`RefusedEntries`].
-fn digest(written: &[u8]) -> u64 {
+/// One digest per serialised entry.
+pub(super) fn digest(written: &[u8]) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     hasher.write(written);
     hasher.finish()

@@ -13,14 +13,14 @@
 //! - `vector` module: PushEvents service, PushEventsRequest/Response.
 
 /// Event types from Vector's `event.proto` (package `event`).
-#[allow(clippy::all, clippy::pedantic, deprecated)]
+#[allow(clippy::all, clippy::pedantic, deprecated, reason = "generated code")]
 pub mod event {
     include!(concat!(env!("OUT_DIR"), "/event.rs"));
 }
 
 /// Vector gRPC service from `vector.proto` (package `vector`).
 /// References event types via extern_path mapping in build.rs.
-#[allow(clippy::all, clippy::pedantic)]
+#[allow(clippy::all, clippy::pedantic, reason = "generated code")]
 pub mod vector {
     include!(concat!(env!("OUT_DIR"), "/vector.rs"));
 }

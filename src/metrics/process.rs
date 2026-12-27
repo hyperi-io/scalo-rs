@@ -145,7 +145,7 @@ impl ProcessMetrics {
 
 /// Handles this process holds open (Windows only).
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a Windows API call")]
 fn open_handles() -> Option<u32> {
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 

@@ -76,10 +76,11 @@ pub use openssl_floor::set_openssl_conf;
 pub(crate) use openssl_floor::write_at_start as write_openssl_floor_at_start;
 #[cfg(feature = "cli-service")]
 pub(crate) use openssl_floor::write_if_possible as write_openssl_floor_if_possible;
+#[cfg(feature = "dlq-kafka")]
+pub(crate) use producer::UndeliveredMessage;
 pub use producer::{KafkaProducer, ProducerMetrics, ProducerProfile};
 pub use topic_resolver::{TopicFilters, TopicRefreshHandle, TopicResolver};
 use types::config;
-#[allow(deprecated)]
 pub use types::*;
 
 use config::{librdkafka_alias, raw_layer};
@@ -453,7 +454,7 @@ pub struct KafkaTransport {
     /// fetching.
     asked_ends: AskedEnds,
     /// Source acknowledgement config, arming and held offsets.
-    acks: acks::KafkaAcks,
+    acks: Arc<acks::KafkaAcks>,
     /// The producer's `message.max.bytes`, for screening records before a send.
     message_max_bytes: usize,
     /// What a send's `Ok` proves under the producer's `acks`.
@@ -952,6 +953,18 @@ pub(super) fn finish_tls(
              the profile with tls.exception `{axis}` instead"
         )));
     }
+    // Before the check, so it covers the path `SSL_CERT_FILE` gives.
+    set_default_ca(client_config);
+    let pasted = client_config
+        .config_map()
+        .into_iter()
+        .find(|(key, value)| config::is_pasted_location(key, value));
+    if let Some((key, _)) = pasted {
+        return Err(TransportError::Config(format!(
+            "kafka: {key}: {}",
+            crate::tls_config::NOT_A_PATH
+        )));
+    }
     if client_config.get("security.protocol").is_some_and(runs_tls) {
         let tls = &config.tls;
         let lists = KafkaLists::resolve(tls.profile, tls.exception.as_ref())
@@ -971,7 +984,6 @@ pub(super) fn finish_tls(
             }
         }
     }
-    set_default_ca(client_config);
     Ok(())
 }
 
@@ -1580,8 +1592,8 @@ impl KafkaTransport {
     /// Explicit `topics` need no broker here: librdkafka connects later. Topic
     /// auto-discovery lists the broker's topics on tokio's blocking pool,
     /// waiting up to 10 s. When that fails and `topic_refresh_secs` is above
-    /// 0, the transport is built subscribed to nothing, and the first refresh
-    /// that lists the matching topics subscribes the next receive.
+    /// 0, the transport is built subscribed to `topic_pins` alone, and the first
+    /// refresh that lists the matching topics subscribes the next receive.
     ///
     /// # Errors
     ///
@@ -1596,9 +1608,10 @@ impl KafkaTransport {
         Self::build(config, Role::Receive).await
     }
 
-    // Large but linear constructor (config -> client -> subscribe -> assemble),
-    // over the 150-line soft cap with the config building already factored out.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one step per part of the client, in order"
+    )]
     async fn build(config: &KafkaConfig, role: Role) -> TransportResult<Self> {
         let owned = checked_config(config)?;
         let config = &owned;
@@ -1664,10 +1677,10 @@ impl KafkaTransport {
                     tracing::warn!(
                         error = %e,
                         refresh_secs = config.topic_refresh_secs,
-                        "Auto-discovery could not list the broker's topics -- consuming nothing \
-                         until a refresh does"
+                        "Auto-discovery could not list the broker's topics -- consuming only \
+                         `topic_pins` until a refresh does"
                     );
-                    Vec::new()
+                    topic_resolver::pins_alone(&config.topic_pins)
                 }
                 Err(e) => return Err(e),
             };
@@ -1732,6 +1745,8 @@ impl KafkaTransport {
             consumer: consumer_auth,
         };
         let watch_stop = shutdown_token.child_token();
+        // Stops both watches if the rest of the build fails.
+        let refusal_guard = watch_stop.clone().drop_guard();
         let grace = Duration::from_secs(config.auth_refusal_grace_secs);
         if let (Some(role), Some(slot)) = (&auth.producer, &producer) {
             tokio::spawn(refusal_watch(
@@ -1813,7 +1828,7 @@ impl KafkaTransport {
             rebuild_latch: classify::DegradedLatch::default(),
             fenced_latch: classify::DegradedLatch::default(),
             producer,
-            _refusal_watch: watch_stop.drop_guard(),
+            _refusal_watch: refusal_guard,
             topic_cache: Arc::new(parking_lot::RwLock::new(topic_cache)),
             in_flight: tokio::sync::Mutex::new(None),
             closed: AtomicBool::new(false),
@@ -1838,7 +1853,7 @@ impl KafkaTransport {
             #[cfg(all(feature = "governor", feature = "health"))]
             partition_limited_flag,
             asked_ends: AskedEnds::new(consumer_config.as_ref()),
-            acks: acks::KafkaAcks::default(),
+            acks: acks::KafkaAcks::shared(),
             message_max_bytes,
             delivery,
             poll_cap: config.sizing.effective_poll_cap(),
@@ -1851,7 +1866,7 @@ impl KafkaTransport {
     /// `acknowledgements` section here. `AnyReceiver::from_config` reads it
     /// from `<key>.kafka.acknowledgements`.
     #[must_use]
-    pub fn with_acknowledgements(mut self, config: AcknowledgementsConfig) -> Self {
+    pub fn with_acknowledgements(self, config: AcknowledgementsConfig) -> Self {
         self.acks.set_config(config);
         self
     }
@@ -1859,8 +1874,7 @@ impl KafkaTransport {
     /// Attach an [`InboundGate`](crate::governor::InboundGate) to this
     /// transport (`governor` feature).
     ///
-    /// ADDITIVE + opt-in: the default is no gate, so a transport built without
-    /// this call behaves byte-identically to before. When attached, every
+    /// Opt-in: a transport built without this call has no gate. When attached, every
     /// [`recv`](TransportReceiver::recv) calls [`evaluate`](crate::governor::InboundGate::evaluate)
     /// which drives a `KafkaGateActuator` on pause/resume edges. Build the
     /// gate with [`KafkaTransport::gate_actuator`] so it pauses the consumer's
@@ -2898,8 +2912,7 @@ impl TransportReceiver for KafkaTransport {
     /// another consumer) is not rebuilt: the call returns
     /// [`TransportError::Recv`] and readiness fails.
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
-        // Record-bounded poll only -- byte-identical to before. The byte-aware
-        // governed path goes through `recv_limited`.
+        // `recv_limited` is the poll with a byte limit.
         self.recv_inner(max, None).await
     }
 
@@ -2961,7 +2974,7 @@ impl TransportReceiver for KafkaTransport {
     }
 
     fn ack_control(&self) -> Option<&dyn AckControl> {
-        Some(&self.acks)
+        Some(&*self.acks)
     }
 
     /// Commit per partition up to the lowest offset not yet released, once
@@ -3046,6 +3059,30 @@ impl KafkaTransport {
         }
     }
 
+    /// Evaluate the inbound gate, which pauses or resumes the assigned
+    /// partitions on its edges, and return the bytes this receive may take.
+    ///
+    /// The caller polls whatever the gate answers: a paused partition returns
+    /// no records, and the poll keeps the group heartbeat alive while pressure
+    /// drains.
+    #[cfg(feature = "governor")]
+    fn evaluate_gate(&self, consumer: &ConsumerClient) -> Option<u64> {
+        let gate = self.inbound_gate.as_ref()?;
+        let _ = gate.evaluate();
+        // Level-triggered: a client rebuilt since the edge has its first
+        // assignment paused by `StatsContext::post_rebalance`.
+        if gate.is_held() {
+            consumer.context().set_paused(true);
+            if let Ok(tpl) = consumer.assignment()
+                && tpl.count() > 0
+                && let Err(e) = consumer.pause(&tpl)
+            {
+                tracing::debug!(error = %e, "kafka gate: re-pause under hold failed");
+            }
+        }
+        gate.receive_cap()
+    }
+
     /// Shared poll + recv-arena body for [`recv`](TransportReceiver::recv) and
     /// [`recv_limited`](TransportReceiver::recv_limited).
     ///
@@ -3053,8 +3090,7 @@ impl KafkaTransport {
     /// `Some`, ADDITIONALLY stops the drain once the recv-arena has accumulated
     /// at least that many payload bytes -- with a FLOOR of one record so an
     /// oversized record is still returned (the loop never stalls). `None`
-    /// (the bare `recv` path) is byte-identical to the pre-Phase-2 behaviour:
-    /// no byte cap, record-bounded only.
+    /// (the bare `recv` path) has no byte cap.
     ///
     /// The recv-arena lifetime guarantee is UNCHANGED: every borrowed
     /// librdkafka payload is copied OUT into the growable `arena` inside its
@@ -3087,27 +3123,10 @@ impl KafkaTransport {
             return Err(TransportError::Recv(err.to_string()));
         }
 
-        // Inbound gate (governor feature, opt-in). Evaluate the gate so it
-        // drives the actuator on pause/resume EDGES (pausing/resuming the
-        // assigned partitions). We do NOT branch on the result: the poll below
-        // ALWAYS runs. Paused partitions simply return no records, which keeps
-        // the consumer-group heartbeat alive (no rebalance) while pressure
-        // drains. Default `None` -> no call -> byte-identical to before.
         #[cfg(feature = "governor")]
-        if let Some(ref gate) = self.inbound_gate {
-            let _ = gate.evaluate();
-            // Level-triggered: a client rebuilt since the edge has its first
-            // assignment paused by `StatsContext::post_rebalance`.
-            if gate.is_held() {
-                consumer.context().set_paused(true);
-                if let Ok(tpl) = consumer.assignment()
-                    && tpl.count() > 0
-                    && let Err(e) = consumer.pause(&tpl)
-                {
-                    tracing::debug!(error = %e, "kafka gate: re-pause under hold failed");
-                }
-            }
-        }
+        let gate_cap = self.evaluate_gate(&consumer);
+        #[cfg(not(feature = "governor"))]
+        let gate_cap = None;
         self.asked_ends.refresh(&consumer);
 
         // Check for topic changes from the background refresh loop
@@ -3136,7 +3155,7 @@ impl KafkaTransport {
             current,
             serial,
         } = self
-            .poll_off_runtime(&consumer, max_msgs, max_bytes)
+            .poll_off_runtime(&consumer, max_msgs, max_bytes, gate_cap)
             .await?;
         // A partition to consume ends the wait for a missing topic.
         if rebalanced
@@ -3150,6 +3169,10 @@ impl KafkaTransport {
         let revoked_at = self.acks.rebalanced(rebalanced);
         let (arena, mut spans) = match polled {
             Polled::Empty => {
+                #[cfg(feature = "governor")]
+                if let Some(ref gate) = self.inbound_gate {
+                    gate.note_received(0);
+                }
                 #[cfg(feature = "metrics")]
                 ::metrics::histogram!("kafka_poll_duration_seconds")
                     .record(poll_start.elapsed().as_secs_f64());
@@ -3165,10 +3188,6 @@ impl KafkaTransport {
                 spans,
                 stopped_by,
             } => {
-                #[cfg(feature = "governor")]
-                if let Some(ref gate) = self.inbound_gate {
-                    gate.note_received(spans.len());
-                }
                 self.recv_state.record_success();
                 consumer.context().prove();
                 self.rebuilds.store(0, Ordering::Relaxed);
@@ -3196,6 +3215,12 @@ impl KafkaTransport {
         };
         let dropped = drop_read_before_revoke(&mut spans, &revoked_at);
         count_revoke_discarded(REVOKE_STAGE_RECEIVE, dropped as u64);
+        #[cfg(feature = "governor")]
+        if let Some(ref gate) = self.inbound_gate {
+            // The arena still holds the payloads of the records just dropped.
+            let bytes = spans.iter().map(|span| span.range.len() as u64).sum();
+            gate.note_received_bytes(spans.len(), bytes);
+        }
         let armed = self.acks.is_armed();
         if armed {
             let tokens = spans.iter_mut().map(|span| &mut span.token);
@@ -3270,6 +3295,7 @@ impl KafkaTransport {
         consumer: &Arc<ConsumerClient>,
         max_msgs: usize,
         max_bytes: Option<u64>,
+        gate_cap: Option<u64>,
     ) -> TransportResult<PollTaken<'_>> {
         let mut in_flight = self.in_flight.lock().await;
         let running = in_flight.get_or_insert_with(|| {
@@ -3277,7 +3303,11 @@ impl KafkaTransport {
                 consumer: Arc::clone(consumer),
                 topic_cache: Arc::clone(&self.topic_cache),
                 max_msgs,
-                max_bytes,
+                max_bytes: match (max_bytes, gate_cap) {
+                    (Some(asked), Some(cap)) => Some(asked.min(cap)),
+                    (asked, cap) => asked.or(cap),
+                },
+                arena_bytes: arena_hint(max_bytes, gate_cap, max_msgs),
                 received_before: self.recv_state.has_received(),
                 #[cfg(feature = "transport-trace")]
                 span: tracing::Span::current(),
@@ -3423,7 +3453,7 @@ fn build_commit_tpl(tokens: &[KafkaToken]) -> TransportResult<TopicPartitionList
 /// recv-arena has reached its byte budget:
 ///
 /// - `max_bytes == None` -> never stop on bytes (the bare `recv` path is
-///   record-bounded only, byte-identical to before);
+///   record-bounded only);
 /// - `span_count == 0` -> never stop (FLOOR one record: the arena must hold at
 ///   least one record before a byte cap can close the poll, so an oversized
 ///   record is still returned and the loop never stalls);
@@ -3449,14 +3479,21 @@ const ARENA_HINT_CEILING: u64 = 1 << 30;
 /// (plus a one-record cushion), so the governed arena is right-sized. With no
 /// cap, or one above the ceiling, it is about 256 bytes per record (a typical
 /// JSON event). The arena grows as needed either way, and one up-front alloc
-/// beats many small ones.
-fn arena_hint(max_bytes: Option<u64>, span_cap: usize) -> usize {
-    match max_bytes {
-        Some(cap) if cap <= ARENA_HINT_CEILING => usize::try_from(cap)
+/// beats many small ones. A gate's cap can lower the estimate and never raises
+/// it, because records kept downstream keep the whole arena.
+fn arena_hint(max_bytes: Option<u64>, gate_cap: Option<u64>, max_msgs: usize) -> usize {
+    let capped = |cap: u64| {
+        usize::try_from(cap)
             .unwrap_or(usize::MAX)
-            .saturating_add(256),
-        _ => span_cap.saturating_mul(256),
-    }
+            .saturating_add(256)
+    };
+    let asked = match max_bytes {
+        Some(cap) if cap <= ARENA_HINT_CEILING => capped(cap),
+        _ => max_msgs
+            .min(tuning::INITIAL_BATCH_CAPACITY)
+            .saturating_mul(256),
+    };
+    gate_cap.map_or(asked, |cap| asked.min(capped(cap)))
 }
 
 /// One record's worth of OWNED metadata collected during a poll, plus the
@@ -3598,6 +3635,8 @@ struct PollJob {
     topic_cache: Arc<parking_lot::RwLock<HashMap<String, Arc<str>>>>,
     max_msgs: usize,
     max_bytes: Option<u64>,
+    /// Bytes to reserve for the recv-arena.
+    arena_bytes: usize,
     /// Whether a record reached this consumer before the job started, which
     /// proves its credentials.
     received_before: bool,
@@ -3647,7 +3686,7 @@ impl PollJob {
         }
 
         let mut spans: Vec<Span> = Vec::with_capacity(span_cap);
-        let mut arena: Vec<u8> = Vec::with_capacity(arena_hint(self.max_bytes, span_cap));
+        let mut arena: Vec<u8> = Vec::with_capacity(self.arena_bytes);
 
         let topic: Arc<str> = get_or_insert_topic(&self.topic_cache, msg.topic());
         // SAFETY (lifetime, not unsafe): `msg.payload()` borrows librdkafka's
@@ -4048,10 +4087,8 @@ impl Default for PartitionLimitedDiagnostic {
         Self {
             last_warn: parking_lot::Mutex::new(None),
             // 5 minutes: long enough to avoid spam, short enough to re-surface
-            // a persistent condition in logs/alerts. (from_secs over the
-            // unstable from_mins. Allow the readability lint.)
-            #[allow(clippy::duration_suboptimal_units)]
-            cooldown: Duration::from_secs(300),
+            // a persistent condition in logs/alerts.
+            cooldown: Duration::from_mins(5),
         }
     }
 }
@@ -4537,6 +4574,22 @@ mod tests {
                 .ends_with("need librdkafka built on OpenSSL 3.5 or later"),
             "{error}"
         );
+    }
+
+    /// Pinned topics are subscribed to even when the first listing fails, sorted
+    /// as a listing is, so one that adds none is no change.
+    #[tokio::test]
+    async fn auto_discovery_keeps_its_pins_when_no_broker_answers() {
+        let config = KafkaConfig {
+            brokers: vec!["127.0.0.1:1".to_string()],
+            group: "pins".to_string(),
+            auto_discover: true,
+            topic_refresh_secs: 60,
+            topic_pins: ["orders", "audit", "orders"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let transport = KafkaTransport::receiver(&config).await.expect("receiver");
+        assert_eq!(*transport.subscribed_topics.read(), ["audit", "orders"]);
     }
 
     /// With no refresh loop to recover, auto-discovery that cannot reach the
@@ -5447,8 +5500,6 @@ mod tests {
     /// profile's, under a floor scalo wrote. The effective `security.protocol`
     /// decides whether the lists are set. A layer that sets a list, and TLS 1.2
     /// under a floor scalo wrote, refuse the client.
-    // One row per case with each client's outcome, so the table is the length.
-    #[allow(clippy::too_many_lines)]
     #[test]
     fn a_kafka_exception_widens_every_clients_lists() {
         use crate::crypto::TlsException;
@@ -5702,12 +5753,40 @@ mod tests {
         }
     }
 
+    /// PEM text in a location property is refused by the property's name, from
+    /// the `tls` section of a config nobody validated, a raw override and
+    /// `SSL_CERT_FILE`.
+    #[test]
+    fn pasted_key_text_never_reaches_librdkafka_as_a_path() {
+        const PASTED: &str = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0";
+        let mut typed = KafkaConfig {
+            security_protocol: "ssl".to_string(),
+            ..KafkaConfig::default()
+        };
+        let (mut raw, plain) = (typed.clone(), typed.clone());
+        typed.tls.ca_paths = vec![PASTED.into()];
+        typed.tls.trust = crate::tls_config::TrustChoice::Bundle;
+        raw.librdkafka_overrides
+            .insert("ssl.key.location".to_string(), PASTED.to_string());
+        for (config, key, cert_file) in [
+            (typed, "ssl.ca.location", None),
+            (raw, "ssl.key.location", None),
+            (plain, "ssl.ca.location", Some(PASTED)),
+        ] {
+            let built = temp_env::with_var("SSL_CERT_FILE", cert_file, || {
+                client_gate::with_floor(|| producer_client_config(&config, &[]).map(drop))
+            });
+            let error = built.unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+    }
+
     /// The `tls` section maps onto librdkafka's properties on every client:
     /// CA files to `ssl.ca.location` or `ssl.ca.pem`, the identity to its
     /// files, and the profile to OpenSSL's lists once the protocol runs TLS.
     /// Keys librdkafka cannot honour fail validation.
-    // One row per trust choice and refusal, so the table is the length.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one row per case")]
     #[test]
     fn the_tls_section_maps_onto_librdkafka() {
         use crate::crypto::{CryptoProfile, KeyShare};
@@ -7066,20 +7145,41 @@ mod tests {
     }
 
     /// The arena is sized to a byte cap up to the ceiling, and to the record
-    /// estimate with no cap or one above it. `u64::MAX` means no limit, and
-    /// once asked for `usize::MAX` bytes and panicked the poll task.
+    /// estimate with no cap or one above it. `u64::MAX` means no limit, so it
+    /// must not size the arena. A gate's cap only makes it smaller.
     #[test]
     fn the_arena_hint_follows_the_cap_and_saturates_above_the_ceiling() {
-        let cases: [(&str, Option<u64>, usize); 6] = [
-            ("no cap", None, 2_560),
-            ("a small cap", Some(1024), 1_280),
-            ("the governed maximum", Some(128 << 20), (128 << 20) + 256),
-            ("the ceiling", Some(ARENA_HINT_CEILING), (1 << 30) + 256),
-            ("above the ceiling", Some(ARENA_HINT_CEILING + 1), 2_560),
-            ("u64::MAX", Some(u64::MAX), 2_560),
+        const SLICE: u64 = 4 << 20;
+        const SLICE_ARENA: usize = (4 << 20) + 256;
+        let cases: [(&str, Option<u64>, Option<u64>, usize); 10] = [
+            ("no cap", None, None, 2_560),
+            ("a small cap", Some(1024), None, 1_280),
+            (
+                "the governed maximum",
+                Some(128 << 20),
+                None,
+                (128 << 20) + 256,
+            ),
+            (
+                "the ceiling",
+                Some(ARENA_HINT_CEILING),
+                None,
+                (1 << 30) + 256,
+            ),
+            ("above it", Some(ARENA_HINT_CEILING + 1), None, 2_560),
+            ("u64::MAX", Some(u64::MAX), None, 2_560),
+            ("a gate and no cap", None, Some(512 << 20), 2_560),
+            (
+                "a gate under the cap",
+                Some(16 << 20),
+                Some(SLICE),
+                SLICE_ARENA,
+            ),
+            ("a gate over the cap", Some(1024), Some(SLICE), 1_280),
+            ("a gate, no limit", Some(u64::MAX), Some(SLICE), 2_560),
         ];
-        for (name, cap, want) in cases {
-            assert_eq!(arena_hint(cap, 10), want, "{name}");
+        for (name, cap, gate, want) in cases {
+            assert_eq!(arena_hint(cap, gate, 10), want, "{name}");
         }
     }
 
@@ -7202,8 +7302,7 @@ mod tests {
 
         let diag = PartitionLimitedDiagnostic {
             last_warn: parking_lot::Mutex::new(None),
-            #[allow(clippy::duration_suboptimal_units)]
-            cooldown: Duration::from_secs(300),
+            cooldown: Duration::from_mins(5),
         };
         let t0 = Instant::now();
 

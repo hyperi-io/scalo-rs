@@ -51,6 +51,7 @@ impl Block {
         }
         let mut crc = flate2::Crc::new();
         crc.update(src);
+        dst.try_reserve(8)?;
         dst.extend_from_slice(&crc.sum().to_le_bytes());
         dst.extend_from_slice(&crc.amount().to_le_bytes());
         Ok(())

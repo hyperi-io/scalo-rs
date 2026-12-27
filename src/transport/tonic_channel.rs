@@ -69,20 +69,51 @@ pub(crate) fn lazy_channel(
     bounded_channel(ep, send_timeout_ms, dial, tls)
 }
 
-/// [`lazy_channel`] dialling where `resolved` says, with no proxy.
+/// The channel a send goes out on.
 #[cfg(feature = "transport-grpc")]
-pub(crate) fn resolved_channel(
-    ep: tonic::transport::Endpoint,
-    send_timeout_ms: u64,
-    resolved: crate::transport::resolver::ResolvedDial,
-    tls: Option<ChannelTls>,
-) -> tonic::transport::Channel {
-    let dial = crate::transport::proxy::Connector::new(
-        crate::transport::ProxyDialer::direct(),
-        plain_tcp(),
-    )
-    .resolved_by(resolved);
-    bounded_channel(ep, send_timeout_ms, dial, tls)
+#[derive(Clone)]
+pub(crate) enum Channels {
+    /// One lazily dialled channel for the client's life.
+    Kept(tonic::transport::Channel),
+    /// A channel per send, dialled where a caller's resolver says at the time
+    /// and closed once the send is dropped. A kept one would outlive a moved
+    /// answer.
+    Fresh(std::sync::Arc<dyn Fn() -> tonic::transport::Channel + Send + Sync>),
+}
+
+#[cfg(feature = "transport-grpc")]
+impl Channels {
+    /// A [`lazy_channel`] per send, dialled where `resolver` says for
+    /// `origin`, with no proxy. With no `send_timeout_ms` the dial still ends
+    /// at [`DEFAULT_SEND_TIMEOUT_MS`], or each cancelled send to a peer that
+    /// never answers the handshake would keep its socket.
+    pub(crate) fn resolved(
+        ep: tonic::transport::Endpoint,
+        origin: &http::Uri,
+        send_timeout_ms: u64,
+        resolver: std::sync::Arc<dyn crate::transport::ConnectResolver>,
+        tls: Option<ChannelTls>,
+    ) -> Self {
+        let ep = ep.connect_timeout(Duration::from_millis(DEFAULT_SEND_TIMEOUT_MS));
+        let dial = crate::transport::proxy::Connector::new(
+            crate::transport::ProxyDialer::direct(),
+            plain_tcp(),
+        )
+        .resolved_by(crate::transport::resolver::ResolvedDial::new(
+            resolver, origin,
+        ));
+        Self::Fresh(std::sync::Arc::new(move || {
+            bounded_channel(ep.clone(), send_timeout_ms, dial.clone(), tls.clone())
+        }))
+    }
+
+    /// The channel for one send.
+    pub(crate) fn channel(&self) -> tonic::transport::Channel {
+        match self {
+            Self::Kept(channel) => channel.clone(),
+            Self::Fresh(dial) => dial(),
+        }
+    }
 }
 
 fn bounded_channel(

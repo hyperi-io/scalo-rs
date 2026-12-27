@@ -26,7 +26,7 @@ A spill reserves its item slot and bytes before it writes, and gives them back i
 | `drop_newest` | `Ok`. The record is dropped and counted |
 | `dlq` | `Ok` once the DLQ confirms the record |
 
-`block` waits up to `when_full_wait_ms` (1000 ms) for the drain to free room, then returns `Err(TieredSinkError::SpoolFull)`. `drop_newest` counts the record in `tiered_sink_dropped_total{policy="drop_newest"}`. `dlq` needs the DLQ set with `with_dlq` and counts in `tiered_sink_overflow_total{policy="dlq"}`. With no DLQ, or no confirmation within `send_timeout_ms`, it behaves as `block`.
+`block` waits up to `when_full_wait_ms` (1000 ms) for the drain to free room, then returns `Err(TieredSinkError::SpoolFull)`. `drop_newest` counts the record in `tiered_sink_dropped_total{policy="drop_newest"}`. `dlq` needs the DLQ set with `with_dlq` and counts in `tiered_sink_overflow_total{policy="dlq"}`. With no DLQ, no confirmation within `send_timeout_ms`, or a record a DLQ backend would cut or every one would refuse, it behaves as `block`.
 
 A blocked `send` waits outside the `StrictFifo` gate and retries the whole send each time a drain pass delivers, dead-letters or drops records, so the caller is held to the drain's pace. `when_full_wait_ms: 0` returns `SpoolFull` at once.
 

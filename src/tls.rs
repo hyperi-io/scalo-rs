@@ -127,9 +127,7 @@ pub enum TlsError {
     },
 
     /// The resulting trust store has no roots (would trust nothing).
-    #[error(
-        "TLS: no trusted root: `trust: bundle` needs a CA file or a root in memory, or the OS root store is empty"
-    )]
+    #[error("TLS: no trusted root: {}", no_root_hint())]
     EmptyTrustStore,
 
     /// rustls rejected the assembled configuration, or a certificate does not
@@ -171,11 +169,11 @@ pub enum TlsError {
         mode: ClientAuth,
     },
 
-    /// A secret spec did not resolve.
+    /// A secret spec did not resolve, or a path field holds PEM text.
     #[error("TLS: cannot read `{field}`: {reason}")]
     SecretRead {
-        /// The config field holding the spec. The spec itself is never shown,
-        /// because a literal spec is the secret.
+        /// The config field. Its value is never shown, because a literal spec
+        /// or pasted PEM is the secret.
         field: &'static str,
         /// Why the lookup failed.
         reason: String,
@@ -200,6 +198,38 @@ pub enum TlsError {
     /// A key pin is not a SHA-256 in base64 or hex.
     #[error(transparent)]
     InvalidPin(#[from] InvalidPin),
+}
+
+/// Why a key's PEM is refused.
+const NO_KEY: &str = "no PKCS#1, PKCS#8 or SEC1 private key in the PEM data, where each BEGIN and \
+                      END line needs a line of its own";
+
+/// Why no root is trusted, naming the variable that replaces the OS store.
+fn no_root_hint() -> String {
+    let set = ["SSL_CERT_FILE", "SSL_CERT_DIR"]
+        .into_iter()
+        .find(|name| std::env::var_os(name).is_some());
+    match set {
+        Some(name) => format!(
+            "with `trust: native`, {name} is set and replaces the OS root store, and gives no \
+             certificate. With `trust: bundle`, there is no CA file and no root in memory"
+        ),
+        None => {
+            "`trust: bundle` needs a CA file or a root in memory, or the OS root store is empty"
+                .to_string()
+        }
+    }
+}
+
+/// Refuse a path `field` that holds PEM text, before an error can quote it.
+fn check_path(field: &'static str, path: &std::path::Path) -> Result<(), TlsError> {
+    if crate::tls_config::is_pasted_text(path) {
+        return Err(TlsError::SecretRead {
+            field,
+            reason: crate::tls_config::NOT_A_PATH.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Install aws-lc-rs as the process-default rustls [`CryptoProvider`], and

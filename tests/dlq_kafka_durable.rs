@@ -60,9 +60,9 @@ fn long_ack_wait(mut config: DlqConfig) -> DlqConfig {
 /// Record ceiling of the topics the broker refuses oversize records on.
 const SMALL_TOPIC_MAX_BYTES: &str = "262144";
 
-/// Raw payload bytes past [`SMALL_TOPIC_MAX_BYTES`] once base64'd, and
-/// under the producer's own 16 MiB ceiling.
-const OVER_BROKER_LIMIT: usize = 600_000;
+/// Raw payload bytes past [`SMALL_TOPIC_MAX_BYTES`] once base64'd, under the
+/// producer's own 16 MiB ceiling, and under the 512 KiB Kafka is given whole.
+const OVER_BROKER_LIMIT: usize = 300_000;
 
 /// Entries sent per phase.
 const ENTRIES: usize = 5;
@@ -597,53 +597,64 @@ async fn fan_out_counts_a_kafka_loss_only_where_no_other_backend_holds_the_entry
 }
 
 /// Kafka-only: a confirmed write the broker refuses part of for its size is
-/// `Refused`, naming only its own refused entries, and the rest lands once.
-/// The queued entry before it is the DLQ's own loss: counted in `dropped` and
-/// named to the next barrier.
+/// `Refused`, naming only its own refused entries, and the rest lands once,
+/// though it shared a batch with them. The queued entry before it is the DLQ's
+/// own loss: counted in `dropped` and named to the next barrier.
 #[tokio::test]
 async fn a_confirmed_write_names_the_entries_the_broker_refused_for_good() {
     if !require_docker() {
         return;
     }
-    let topic = common::unique("dlq.refused.confirmed");
-    let topic = topic.as_str();
     let bootstrap = shared_broker().await;
-    create_small_topic(&bootstrap, topic).await;
-    // A first produce to the new topic can outlast the default ack wait, and a timeout is no refusal.
-    let dlq = spawn_dlq(
-        &long_ack_wait(dlq_config(DlqMode::KafkaOnly, topic, None)),
-        &kafka_config(&bootstrap),
-    );
+    for (case, batch_size) in [("alone", None), ("shared", Some(1_000_000))] {
+        let topic = common::unique(&format!("dlq.refused.{case}"));
+        let topic = topic.as_str();
+        create_small_topic(&bootstrap, topic).await;
+        let mut kafka = kafka_config(&bootstrap);
+        kafka.sizing.producer.batch_size_bytes = batch_size;
+        // Long enough for one write to fill one batch.
+        kafka.sizing.producer.linger_ms = batch_size.map(|_| 200);
+        // A first produce to the new topic can outlast the default ack wait, and a timeout is no refusal.
+        let dlq = spawn_dlq(
+            &long_ack_wait(dlq_config(DlqMode::KafkaOnly, topic, None)),
+            &kafka,
+        );
 
-    // Capped as the pipeline caps them, so they name what the DLQ wrote.
-    let queued = dlq.cap(oversize_entry("queued"));
-    let refused = dlq.cap(oversize_entry("refused"));
-    let held = dlq.cap(entry("held"));
-    dlq.send(queued.clone()).await.expect("queued");
-    let result = dlq
-        .write_confirmed(vec![held.clone(), refused.clone()])
-        .await;
+        // Capped as the pipeline caps them, so they name what the DLQ wrote.
+        let queued = dlq.cap(oversize_entry("queued"));
+        let refused = dlq.cap(oversize_entry("refused"));
+        let held = dlq.cap(entry("held"));
+        // More than one at a time could land within a barrier's wait.
+        let mut entries = vec![held.clone(); 200];
+        entries.push(refused.clone());
+        dlq.send(queued.clone()).await.expect("queued");
+        let result = dlq.write_confirmed(entries).await;
 
-    let Err(DlqError::Refused(named)) = &result else {
-        panic!("the only backend refused them for their size, got {result:?}");
-    };
-    assert_eq!(named.len(), 1, "{named:?}");
-    assert!(named.contains(&refused), "{named:?}");
-    assert!(
-        !named.contains(&held),
-        "the entry the broker took is not named"
-    );
-    assert_eq!(
-        dlq.dropped(),
-        1,
-        "the queued entry, not the confirmed write's"
-    );
-    let next = dlq.flush().await;
-    let Err(DlqError::Refused(earlier)) = &next else {
-        panic!("the next barrier carries the queued entry's refusal, got {next:?}");
-    };
-    assert!(earlier.contains(&queued), "{earlier:?}");
-    assert_eq!(read_reasons_async(&bootstrap, topic).await, ["held"]);
+        let Err(DlqError::Refused(named)) = &result else {
+            panic!("{case}: the only backend refused them for their size, got {result:?}");
+        };
+        assert_eq!(named.len(), 1, "{case}: {named:?}");
+        assert!(named.contains(&refused), "{case}: {named:?}");
+        assert!(
+            !named.contains(&held),
+            "{case}: the entry the broker took is not named"
+        );
+        assert_eq!(
+            dlq.dropped(),
+            1,
+            "{case}: the queued entry, not the confirmed write's"
+        );
+        let next = dlq.flush().await;
+        let Err(DlqError::Refused(earlier)) = &next else {
+            panic!("{case}: the next barrier carries the queued entry's refusal, got {next:?}");
+        };
+        assert!(earlier.contains(&queued), "{case}: {earlier:?}");
+        assert_eq!(
+            read_reasons_async(&bootstrap, topic).await,
+            vec!["held"; 200],
+            "{case}"
+        );
+    }
 }
 
 /// Cascade: what the broker refuses for its size goes on to the file backend,
@@ -686,9 +697,18 @@ async fn committed(bootstrap: &str, group: &str, topic: &str) -> Option<i64> {
             .expect("offset client");
         let mut partitions = TopicPartitionList::new();
         partitions.add_partition(&topic, 0);
-        let found = client
-            .committed_offsets(partitions, Duration::from_secs(10))
-            .expect("committed offsets");
+        // A new broker answers with an error until its group coordinator is ready.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let found = loop {
+            match client.committed_offsets(partitions.clone(), Duration::from_secs(10)) {
+                Ok(found) => break found,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    eprintln!("committed offsets: {e}, asking again");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => panic!("committed offsets: {e}"),
+            }
+        };
         match found.find_partition(&topic, 0)?.offset() {
             Offset::Offset(offset) => Some(offset),
             _ => None,
@@ -847,37 +867,57 @@ async fn a_pipeline_releases_a_block_whose_dead_letter_the_broker_refuses() {
 }
 
 /// Cascade: when Kafka queues part of a batch and refuses the rest, the next
-/// backend takes only the rest, so no entry is held twice or counted twice.
+/// backend takes only the rest, so no entry is held twice or counted twice. With
+/// no payload cap Kafka is given the start of the oversize entry, and the next
+/// backend the whole of it.
 #[tokio::test]
 async fn cascade_hands_the_next_backend_only_what_kafka_refused() {
     if !require_docker() {
         return;
     }
-    let topic = common::unique("dlq.cascade");
-    let topic = topic.as_str();
     let bootstrap = shared_broker().await;
-    create_topic(&bootstrap, topic).await;
-    let dir = tempfile::tempdir().expect("tempdir");
     let mut kafka = kafka_config(&bootstrap);
     // Refuse the oversize entry locally, before anything reaches the broker.
     kafka.sizing.producer.message_max_bytes = Some(262_144);
-    let dlq = spawn_dlq(
-        &dlq_config(DlqMode::Cascade, topic, Some(dir.path())),
-        &kafka,
-    );
+    let cases: [(&str, Option<usize>, &[&str], &[&str]); 2] = [
+        (
+            "dlq.cascade.refused",
+            Some(usize::MAX),
+            &["oversize", "fourth"],
+            &["first", "second"],
+        ),
+        (
+            "dlq.cascade.cut",
+            None,
+            &["oversize"],
+            &["first", "fourth", "oversize", "second"],
+        ),
+    ];
+    for (name, max_payload_bytes, in_file, in_kafka) in cases {
+        let topic = common::unique(name);
+        let topic = topic.as_str();
+        create_topic(&bootstrap, topic).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dlq = spawn_dlq(
+            &DlqConfig {
+                max_payload_bytes,
+                ..dlq_config(DlqMode::Cascade, topic, Some(dir.path()))
+            },
+            &kafka,
+        );
 
-    dlq.send(entry("first")).await.expect("queued");
-    dlq.send(entry("second")).await.expect("queued");
-    dlq.send(oversize_entry("oversize")).await.expect("queued");
-    dlq.send(entry("fourth")).await.expect("queued");
-    dlq.flush().await.expect("every entry has a home");
+        dlq.send(entry("first")).await.expect("queued");
+        dlq.send(entry("second")).await.expect("queued");
+        dlq.send(oversize_entry("oversize")).await.expect("queued");
+        dlq.send(entry("fourth")).await.expect("queued");
+        dlq.flush().await.expect("every entry has a home");
 
-    assert_eq!(dlq.dropped(), 0);
-    assert_eq!(file_reasons(dir.path()), ["oversize", "fourth"]);
-    assert_eq!(
-        read_reasons_async(&bootstrap, topic).await,
-        ["first", "second"]
-    );
+        assert_eq!(dlq.dropped(), 0);
+        assert_eq!(file_reasons(dir.path()), in_file, "{name}");
+        let mut landed = read_reasons_async(&bootstrap, topic).await;
+        landed.sort_unstable();
+        assert_eq!(landed, in_kafka, "{name}");
+    }
 }
 
 /// Shutdown with no flush delivers what the producer still held. `linger.ms`

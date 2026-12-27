@@ -9,7 +9,7 @@ The general rules are hyperi-ai's testing standard (`standards/universal/testing
 | core | locally, every push and PR | `cargo nextest run --all-features` |
 | full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `cargo nextest run --all-features --run-ignored all --ignore-default-filter` |
 
-Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real broker, OpenBao or a docker build out of it, bar one main-cases test per service. Full adds those and the `#[ignore]` tests. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
+Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real broker, OpenBao or a docker build out of it, bar one main-cases test per service and `kafka_tls_floor`. Full adds those and the `#[ignore]` tests. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
 
 The test profile in `Cargo.toml` sets `debug = "line-tables-only"`: panic backtraces keep file and line, and debugger variables are not available in test binaries.
 
@@ -19,9 +19,9 @@ Core holds:
 - `e2e::kafka::test_kafka_send_receive_batch`: records sent through `KafkaTransport`, received back and committed, on the shared broker
 - `secrets_vault_resolve`: a `vault:` spec resolving a real secret, a missing path and a refused token, on the shared OpenBao
 
-Those four are core's only container-backed tests, on two containers per run.
+Those four share two containers per run. `kafka_tls_floor` is in core too and starts a TLS broker of its own.
 
-Full adds the rest of the real-broker tests (`kafka_send_batch`, `kafka_recv_runtime`, `kafka_consumer_outage`, `dlq_kafka_durable`, `kafka_tls`, the `e2e::kafka` modules), the OpenBao rotation tests in `secrets_refresh`, the `e2e::contract_artefacts` docker builds, and the ignored OTLP collector, Prometheus and operational tests.
+Full adds the rest of the real-broker tests (`kafka_send_batch`, `kafka_recv_runtime`, `kafka_pause_gate`, `kafka_consumer_outage`, `dlq_kafka_durable`, `kafka_tls`, the `e2e::kafka` modules), the OpenBao rotation tests in `secrets_refresh`, the `e2e::contract_artefacts` docker builds, and the ignored OTLP collector, Prometheus and operational tests.
 
 ## Services, one instance each per run
 

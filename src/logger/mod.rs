@@ -129,7 +129,7 @@ fn flush_on_exit() {
 /// Register [`finish`] with the C runtime, which runs it when `main` returns
 /// and on `std::process::exit`.
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a libc call")]
 fn flush_at_exit() {
     extern "C" fn at_exit() {
         finish();
@@ -1047,15 +1047,10 @@ pub fn setup_default() -> Result<(), LoggerError> {
     let throttle_enabled = std::env::var("LOG_THROTTLE_ENABLED")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    let throttle_burst = std::env::var("LOG_THROTTLE_BURST")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50.0);
-
-    let throttle_rate = std::env::var("LOG_THROTTLE_RATE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1.0);
+    let defaults = ThrottleConfig::default();
+    let (burst, burst_warning) =
+        throttle_value("LOG_THROTTLE_BURST", defaults.burst, is_usable_burst);
+    let (rate, rate_warning) = throttle_value("LOG_THROTTLE_RATE", defaults.rate, is_usable_rate);
 
     let service_name = std::env::var("SERVICE_NAME").ok();
     let service_version = std::env::var("SERVICE_VERSION").ok();
@@ -1065,14 +1060,48 @@ pub fn setup_default() -> Result<(), LoggerError> {
         format,
         throttle: ThrottleConfig {
             enabled: throttle_enabled,
-            burst: throttle_burst,
-            rate: throttle_rate,
-            ..Default::default()
+            burst,
+            rate,
+            ..defaults
         },
         service_name,
         service_version,
         ..Default::default()
-    })
+    })?;
+    for warning in [burst_warning, rate_warning].into_iter().flatten() {
+        tracing::warn!("{warning}");
+    }
+    Ok(())
+}
+
+/// A line takes a whole token, so a bucket that never holds one passes none.
+fn is_usable_burst(burst: f64) -> bool {
+    burst.is_finite() && burst >= 1.0
+}
+
+fn is_usable_rate(rate: f64) -> bool {
+    rate.is_finite() && rate > 0.0
+}
+
+/// The number in the env var `name`, or `default` with a warning when it holds
+/// one the throttle can't use.
+fn throttle_value(
+    name: &str,
+    default: f64,
+    is_usable: impl Fn(f64) -> bool,
+) -> (f64, Option<String>) {
+    let Some(text) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) else {
+        return (default, None);
+    };
+    match text.trim().parse().ok().filter(|v| is_usable(*v)) {
+        Some(value) => (value, None),
+        None => (
+            default,
+            Some(format!(
+                "{name} is {text:?}, which the log throttle can't use, so it takes {default}"
+            )),
+        ),
+    }
 }
 
 /// The level `setup_default` starts at: `LOG_LEVEL`, then a bare level in
@@ -1102,8 +1131,19 @@ fn build_throttle_filter(config: &ThrottleConfig) -> Option<TracingRateLimitLaye
         return None;
     }
 
-    let policy = Policy::token_bucket(config.burst, config.rate)
-        .unwrap_or_else(|_| Policy::token_bucket(50.0, 1.0).expect("default policy is valid"));
+    let default = ThrottleConfig::default();
+    let usable = |value: f64, is_usable: fn(f64) -> bool, default: f64| {
+        if is_usable(value) { value } else { default }
+    };
+    let burst = usable(config.burst, is_usable_burst, default.burst);
+    let rate = usable(config.rate, is_usable_rate, default.rate);
+    let policy = match Policy::token_bucket(burst, rate) {
+        Ok(policy) => policy,
+        Err(e) => {
+            eprintln!("Failed to build the log throttle, so no line is held back: {e}");
+            return None;
+        }
+    };
 
     let mut builder = TracingRateLimitLayer::builder()
         .with_policy(policy)
@@ -1663,14 +1703,41 @@ mod tests {
         }
     }
 
+    /// A burst or rate the throttle can't use takes the default, with a warning
+    /// that names the variable.
+    #[test]
+    fn a_throttle_value_that_passes_no_line_is_not_used() {
+        const NAME: &str = "LOG_THROTTLE_BURST";
+        for (text, want, warned) in [
+            (None, 50.0, false),
+            (Some(" "), 50.0, false),
+            (Some("1"), 1.0, false),
+            (Some("0.5"), 50.0, true),
+            (Some("-3"), 50.0, true),
+            (Some("NaN"), 50.0, true),
+            (Some("inf"), 50.0, true),
+            (Some("many"), 50.0, true),
+        ] {
+            let (value, warning) =
+                temp_env::with_var(NAME, text, || throttle_value(NAME, 50.0, is_usable_burst));
+            assert_eq!(value.to_bits(), f64::to_bits(want), "{text:?}");
+            assert_eq!(
+                warning.is_some_and(|w| w.contains(NAME) && w.contains(text.unwrap())),
+                warned,
+                "{text:?}"
+            );
+        }
+    }
+
     /// The throttle holds back repeats on the printed layer only, with or
     /// without an extra layer.
     #[test]
     fn the_throttle_holds_back_printed_repeats_only() {
-        for with_extra in [false, true] {
+        // A burst under 1 passes no line, so the default of 50 is used.
+        for (with_extra, burst, want) in [(false, 1.0, 1), (true, 1.0, 1), (false, 0.5, 5)] {
             let throttle = build_throttle_filter(&ThrottleConfig {
                 enabled: true,
-                burst: 1.0,
+                burst,
                 rate: 1.0,
                 ..ThrottleConfig::default()
             });
@@ -1695,7 +1762,11 @@ mod tests {
                 }
             });
             let repeats = |captured: &Captured| captured.text().matches("repeated line").count();
-            assert_eq!(repeats(&printed), 1, "printed, extra layer {with_extra}");
+            assert_eq!(
+                repeats(&printed),
+                want,
+                "printed, extra layer {with_extra}, burst {burst}"
+            );
             assert_eq!(repeats(&extra), if with_extra { 5 } else { 0 });
         }
     }

@@ -7,19 +7,27 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Serving an axum router on a listener. A client has a bounded time to send
-//! each request's headers, and at most a capped number of connections stay
-//! open at once, so slow or idle clients can't hold sockets without limit.
+//! each request's headers, a connection with no request open is closed after
+//! the same time, and at most a capped number stay open at once, so slow or
+//! idle clients can't hold sockets without limit.
 
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ConnectInfo;
-use hyper::body::Incoming;
+use hyper::body::{Body as _, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
-use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
+use tokio::time::Instant;
 use tower::ServiceExt as _;
 
 use crate::accept::ConnectionCap;
@@ -29,7 +37,8 @@ use crate::accept::ConnectionCap;
 pub(crate) struct Limits {
     /// Most connections open at once, 0 for no limit.
     pub(crate) max_open_connections: usize,
-    /// The time a client has to send a request's headers, `None` for no limit.
+    /// The time a client has to send a request's headers, and the longest a
+    /// connection stays open with no request, `None` for no limit.
     pub(crate) header_read_timeout: Option<Duration>,
     /// Serve HTTP/2 beside HTTP/1.
     pub(crate) http2: bool,
@@ -49,8 +58,8 @@ pub(crate) async fn serve<L>(
     L::Addr: Clone + Send + Sync + 'static,
 {
     let cap = ConnectionCap::new(limits.max_open_connections);
-    let graceful = GracefulShutdown::new();
     let builder = builder(limits);
+    let (stop, stopping) = watch::channel(());
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let (io, addr) = tokio::select! {
@@ -69,27 +78,226 @@ pub(crate) async fn serve<L>(
             continue;
         };
         let router = router.clone();
+        let activity = Arc::new(Activity::new());
+        let requests = Arc::clone(&activity);
         let service = TowerToHyperService::new(tower::service_fn(
             move |request: hyper::Request<Incoming>| {
                 let mut request = request.map(axum::body::Body::new);
                 request.extensions_mut().insert(ConnectInfo(addr.clone()));
-                router.clone().oneshot(request)
+                let open = OpenRequest::new(&requests);
+                let tunnel = request.method() == hyper::Method::CONNECT;
+                let answer = router.clone().oneshot(request);
+                async move { answer.await.map(|response| open.follow(tunnel, response)) }
             },
         ));
+        let io = Watched {
+            io,
+            activity: Arc::clone(&activity),
+        };
         let connection = builder
             .serve_connection_with_upgrades(TokioIo::new(io), service)
             .into_owned();
-        let connection = graceful.watch(connection);
+        let limit = limits.header_read_timeout.unwrap_or_default();
+        let mut stopping = stopping.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(e) = connection.await {
+            let mut connection = std::pin::pin!(connection);
+            let ended = tokio::select! {
+                ended = connection.as_mut() => Some(ended),
+                _ = stopping.changed() => {
+                    connection.as_mut().graceful_shutdown();
+                    Some(connection.as_mut().await)
+                }
+                () = activity.idle_for(limit, limit), if limits.header_read_timeout.is_some() => {
+                    // Tells an HTTP/2 client to send nothing more here. One
+                    // already on its way is served, and gets the whole limit.
+                    connection.as_mut().graceful_shutdown();
+                    tokio::select! {
+                        ended = connection.as_mut() => Some(ended),
+                        () = activity.idle_for(GOAWAY_GRACE, limit) => None,
+                    }
+                }
+            };
+            if let Some(Err(e)) = ended {
                 tracing::debug!(server, error = %e, "HTTP connection ended with an error");
             }
         });
     }
     // Closes the socket, so no client waits in the backlog through the drain.
     drop(listener);
-    graceful.shutdown().await;
+    drop(stopping);
+    let _ = stop.send(());
+    stop.closed().await;
+}
+
+/// How long an idle connection told to finish has before it's cut.
+const GOAWAY_GRACE: Duration = Duration::from_secs(1);
+
+/// The bytes written between two looks at a connection that show a response on
+/// its way. Fewer are answers to PINGs.
+const PROGRESS_BYTES: u64 = 1024;
+
+/// What keeps a connection from being idle: a request open, or a response the
+/// client is still reading. A request ends once its response is buffered, long
+/// before a slow client has it.
+struct Activity {
+    accepted: Instant,
+    open: AtomicUsize,
+    /// Nanoseconds from `accepted` to the end of the last request.
+    last_end: AtomicU64,
+    /// Bytes written to the client.
+    written: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            accepted: Instant::now(),
+            open: AtomicUsize::new(0),
+            last_end: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    /// Ends once the connection has been idle for `limit`, first looking after
+    /// `first`.
+    ///
+    /// It wakes once a `limit` at most from there, so a request sets no timer.
+    async fn idle_for(&self, first: Duration, limit: Duration) {
+        let mut written = self.written.load(Ordering::Acquire);
+        let mut check_at = Instant::now() + first;
+        loop {
+            tokio::time::sleep_until(check_at).await;
+            let now = Instant::now();
+            let before = std::mem::replace(&mut written, self.written.load(Ordering::Acquire));
+            let sending = written.saturating_sub(before) >= PROGRESS_BYTES;
+            let idle_from = if sending || self.open.load(Ordering::Acquire) > 0 {
+                now
+            } else {
+                self.accepted + Duration::from_nanos(self.last_end.load(Ordering::Acquire))
+            };
+            check_at = idle_from + limit;
+            if check_at <= now {
+                return;
+            }
+        }
+    }
+}
+
+/// A request in progress, until its response's last byte is taken.
+struct OpenRequest(Arc<Activity>);
+
+impl OpenRequest {
+    fn new(activity: &Arc<Activity>) -> Self {
+        activity.open.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(activity))
+    }
+
+    /// `response`, holding this request open while it has a body to send. An
+    /// accepted `CONNECT` stream outlives its response, so its connection
+    /// never counts as idle again.
+    fn follow(self, tunnel: bool, response: axum::response::Response) -> axum::response::Response {
+        if tunnel && response.status().is_success() {
+            self.0.open.fetch_add(1, Ordering::AcqRel);
+            return response;
+        }
+        if response.body().is_end_stream() {
+            return response;
+        }
+        response.map(|body| axum::body::Body::new(Followed { body, _open: self }))
+    }
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        let since = u64::try_from(self.0.accepted.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.last_end.fetch_max(since, Ordering::AcqRel);
+        self.0.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A connection's socket, counting what is written to it.
+struct Watched<I> {
+    io: I,
+    activity: Arc<Activity>,
+}
+
+impl<I> Watched<I> {
+    fn count(&self, written: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(bytes)) = written {
+            let written = &self.activity.written;
+            written.fetch_add(bytes as u64, Ordering::AcqRel);
+        }
+        written
+    }
+}
+
+impl<I: AsyncRead + Unpin> AsyncRead for Watched<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncWrite + Unpin> AsyncWrite for Watched<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.count(written)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.count(written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// A response body whose request stays open until it's dropped.
+struct Followed {
+    body: axum::body::Body,
+    _open: OpenRequest,
+}
+
+impl hyper::body::Body for Followed {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 fn builder(limits: Limits) -> Builder<TokioExecutor> {
@@ -120,13 +328,24 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
+    const LARGE: usize = 4 << 20;
+
     async fn server(limits: Limits) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
-        let router = Router::new().route(
-            "/peer",
-            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
-        );
+        let router = Router::new()
+            .route(
+                "/peer",
+                get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+            )
+            .route("/large", get(|| async { vec![b'x'; LARGE] }))
+            .route(
+                "/late",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    vec![b'x'; 10]
+                }),
+            );
         let (stop, stopped) = tokio::sync::oneshot::channel();
         tokio::spawn(serve(listener, router, limits, "test", async {
             let _ = stopped.await;
@@ -174,6 +393,129 @@ mod tests {
         let started = tokio::time::Instant::now();
         until_closed(&mut stream).await;
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// An HTTP/2 client that sends its preface and settings, then no request,
+    /// is closed, and so is one that sends no byte at all.
+    #[tokio::test]
+    async fn a_connection_with_no_request_is_closed() {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        for sent in [PREFACE, b""] {
+            let (addr, _stop) = server(limits(1, Duration::from_millis(200))).await;
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(sent).await.expect("write");
+            let started = Instant::now();
+            until_closed(&mut stream).await;
+            assert!(started.elapsed() < Duration::from_secs(4), "{sent:?}");
+        }
+    }
+
+    /// A handler slower than the idle limit and a response read slower than it
+    /// both reach an HTTP/2 client whole, and the connection closes after.
+    #[tokio::test]
+    async fn a_slow_answer_and_a_slow_reader_get_the_whole_response() {
+        for (path, length) in [("/late", 10), ("/large", LARGE)] {
+            let (addr, _stop) = server(limits(1, Duration::from_millis(300))).await;
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (mut send, connection) =
+                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .initial_stream_window_size(65_535)
+                    .initial_connection_window_size(65_535)
+                    .handshake(TokioIo::new(stream))
+                    .await
+                    .expect("handshake");
+            let connection = tokio::spawn(connection);
+            let request = hyper::Request::get(format!("http://{addr}{path}"))
+                .body(axum::body::Body::empty())
+                .expect("request");
+            let mut body = send
+                .send_request(request)
+                .await
+                .expect("answer")
+                .into_body();
+            let mut read = 0;
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+            {
+                let frame = frame.unwrap_or_else(|e| panic!("{path} cut at {read}: {e:?}"));
+                read += frame.data_ref().map_or(0, |data| data.len());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(read, length, "{path}");
+            let closed = tokio::time::timeout(Duration::from_secs(5), connection).await;
+            assert!(closed.is_ok(), "{path}: idle again, so closed");
+        }
+    }
+
+    /// Bytes on their way to the client keep a connection open with no request
+    /// left, and answers to PINGs don't.
+    #[tokio::test(start_paused = true)]
+    async fn a_response_still_being_read_is_not_idle() {
+        const LIMIT: Duration = Duration::from_secs(30);
+        for (bytes, held) in [(PROGRESS_BYTES, true), (170, false)] {
+            let activity = Arc::new(Activity::new());
+            // Idle since before the first look, as after a GOAWAY.
+            tokio::time::sleep(LIMIT).await;
+            let idle = activity.idle_for(GOAWAY_GRACE, LIMIT);
+            let writes = async {
+                for _ in 0..200 {
+                    tokio::time::sleep(GOAWAY_GRACE / 2).await;
+                    activity.written.fetch_add(bytes, Ordering::AcqRel);
+                }
+            };
+            tokio::select! {
+                () = idle => assert!(!held, "{bytes} bytes at a time"),
+                () = writes => assert!(held, "{bytes} bytes at a time"),
+            }
+        }
+    }
+
+    /// The idle time runs from the end of the last request, however many came
+    /// before it, and never while one is open.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_idle_a_limit_after_its_last_request() {
+        const LIMIT: Duration = Duration::from_secs(30);
+        let activity = Arc::new(Activity::new());
+        let waiting = tokio::spawn({
+            let activity = Arc::clone(&activity);
+            async move { activity.idle_for(LIMIT, LIMIT).await }
+        });
+        for _ in 0..3 {
+            tokio::time::sleep(LIMIT * 2 / 3).await;
+            drop(OpenRequest::new(&activity));
+        }
+        let long = OpenRequest::new(&activity);
+        tokio::time::sleep(LIMIT * 4).await;
+        assert!(!waiting.is_finished(), "a request is open");
+        drop(long);
+        let ended = Instant::now();
+        waiting.await.expect("idle in the end");
+        let idle = ended.elapsed();
+        assert!(idle >= LIMIT && idle < LIMIT * 2, "{idle:?}");
+    }
+
+    /// A response holds its request open until its body is dropped, and an
+    /// accepted `CONNECT` holds it for good.
+    #[tokio::test]
+    async fn a_response_holds_its_request_open_while_it_has_a_body() {
+        let open = |activity: &Arc<Activity>| activity.open.load(Ordering::Acquire);
+        for (tunnel, status, body, held, after) in [
+            (false, 200, "", 0, 0),
+            (false, 200, "x", 1, 0),
+            (true, 200, "", 1, 1),
+            (true, 404, "", 0, 0),
+        ] {
+            let activity = Arc::new(Activity::new());
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(axum::body::Body::from(body))
+                .expect("response");
+            let response = OpenRequest::new(&activity).follow(tunnel, response);
+            assert_eq!(open(&activity), held, "{tunnel} {status} {body:?}");
+            let sent = axum::body::to_bytes(response.into_body(), 10).await;
+            assert_eq!(sent.expect("body"), body);
+            assert_eq!(open(&activity), after, "{tunnel} {status} {body:?}");
+        }
     }
 
     #[tokio::test]

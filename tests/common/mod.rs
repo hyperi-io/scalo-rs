@@ -6,7 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses part of this file")]
 
 //! Shared test fixtures and utilities.
 
@@ -107,7 +107,6 @@ pub fn dlq_file_lines(path: &Path, service: &str) -> Vec<String> {
 }
 
 /// Create a temporary directory with config files for testing.
-#[allow(dead_code)]
 pub fn create_test_config_dir() -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("failed to create temp dir");
     let path = dir.path().to_path_buf();

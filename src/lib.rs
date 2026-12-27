@@ -69,8 +69,7 @@
 // sync `Mutex`/`RwLock` guard across `.await` is the canonical way to
 // deadlock a tokio runtime under contention. The lint catches this at
 // compile time. Integration tests that legitimately serialise via a
-// sync mutex opt out file-locally with `#![allow(...)]` and a comment
-// explaining the safety reasoning.
+// sync mutex opt out for the file with `#![expect(.., reason = "..")]`.
 #![deny(clippy::await_holding_lock)]
 // These warn levels outrank a command-line `-D rustdoc::<lint>`, so `-D warnings` gates them.
 #![warn(rustdoc::broken_intra_doc_links)]
@@ -78,21 +77,48 @@
 #![warn(rustdoc::invalid_codeblock_attributes)]
 #![warn(rustdoc::invalid_rust_codeblocks)]
 #![warn(rustdoc::bare_urls)]
-#![allow(clippy::module_name_repetitions)]
-#![allow(clippy::doc_markdown)] // Allow brand names without backticks
-#![allow(clippy::cast_precision_loss)] // Metrics values are fine with f64 precision
-#![allow(clippy::missing_panics_doc)] // MVP does not require exhaustive docs
-#![allow(clippy::missing_errors_doc)] // MVP does not require exhaustive docs
-#![allow(clippy::double_must_use)] // Return types already marked must_use
-#![allow(clippy::unused_async)] // Async for future compatibility
-#![allow(clippy::unused_async_trait_impl)] // trait contracts stay async fn
-#![allow(clippy::redundant_closure_for_method_calls)] // Clearer with explicit closure
-#![allow(clippy::result_large_err)] // figment::Error is large by design
-#![allow(clippy::needless_pass_by_value)]
-// API cleaner with owned values
-// Test code allowances - unwrap is acceptable in tests for cleaner assertions
-#![cfg_attr(test, allow(clippy::unwrap_used))]
-#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
+#![allow(
+    clippy::module_name_repetitions,
+    reason = "a type is often imported without its module"
+)]
+#![allow(clippy::doc_markdown, reason = "product names take no backticks")]
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "a metric or a ratio needs no digits past the 52 bits an f64 keeps"
+)]
+#![allow(
+    clippy::missing_panics_doc,
+    reason = "a panic here is a bug in scalo, not part of the contract"
+)]
+#![allow(clippy::missing_errors_doc, reason = "the error type lists the cases")]
+#![allow(
+    clippy::double_must_use,
+    reason = "the attribute stays when the return type gains one"
+)]
+#![allow(
+    clippy::unused_async,
+    reason = "some await only with a feature on, and some are async for their callers"
+)]
+#![allow(
+    clippy::unused_async_trait_impl,
+    reason = "the trait's method is async or returns a future"
+)]
+#![allow(
+    clippy::redundant_closure_for_method_calls,
+    reason = "a closure names what it is given"
+)]
+#![allow(clippy::result_large_err, reason = "`figment::Error` is large")]
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "callers hand configs over by value"
+)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::field_reassign_with_default,
+        reason = "a test names only the fields it sets"
+    )
+)]
 
 // Core modules (always available)
 pub mod cpu_floor;
@@ -496,7 +522,7 @@ pub use memory::{
 #[cfg_attr(docsrs, doc(cfg(feature = "scaling")))]
 pub use scaling::{
     ComponentSnapshot, GateType, PressureSnapshot, RateWindow, ScalingComponent, ScalingPressure,
-    ScalingPressureConfig,
+    ScalingPressureConfig, SinkOutage,
 };
 
 #[cfg(feature = "governor")]

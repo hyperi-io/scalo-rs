@@ -55,14 +55,10 @@ use tracing::{debug, warn};
 
 use crate::http_client::{HttpClientError, HttpError};
 use crate::sensitive::SensitiveString;
-use fetch::{Archive, Credential, Transfer};
+use fetch::{Archive, Bounds, Credential, Transfer};
 
 /// Seconds in a day, for the staleness comparison.
 const SECS_PER_DAY: u64 = 86_400;
-
-/// Timeout for a single database download. MMDB files run to hundreds of MB
-/// on a slow link, so the shared 30s default is far too tight.
-const DOWNLOAD_TIMEOUT_SECS: u64 = 600;
 
 /// Errors raised while provisioning a database.
 ///
@@ -86,6 +82,10 @@ pub enum GeoIpDownloadError {
     /// No bytes arrived for `secs` seconds, before the headers or mid-body.
     #[error("download of {url} stalled: no bytes for {secs}s")]
     Stalled { url: String, secs: u64 },
+
+    /// The transfer ran past `download_timeout_secs`.
+    #[error("download of {url} was still running after {secs}s")]
+    TimedOut { url: String, secs: u64 },
 
     /// A filesystem operation failed.
     #[error("IO error: {0}")]
@@ -297,7 +297,10 @@ fn is_fresh(path: &Path, max_age_secs: u64) -> bool {
 /// Build and run the transfer for one database.
 async fn download(kind: Kind, config: &GeoIpConfig) -> Result<PathBuf, GeoIpDownloadError> {
     plan(kind, config)?
-        .run(config.auto_download.max_database_bytes)
+        .run(Bounds {
+            max_bytes: config.auto_download.max_database_bytes,
+            timeout_secs: config.auto_download.download_timeout_secs,
+        })
         .await
 }
 

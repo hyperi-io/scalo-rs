@@ -53,7 +53,7 @@ fn only_true_and_false_are_booleans() {
 #[test]
 fn null_into_string_is_a_located_error() {
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Two {
         a: u8,
         s: String,
@@ -183,7 +183,7 @@ fn empty_and_comment_only_documents_read_as_default() {
 fn null_into_a_collection_is_a_located_error() {
     #[derive(Debug, Default, Deserialize)]
     #[serde(default)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Collections {
         a: u8,
         list: Vec<u8>,
@@ -254,7 +254,7 @@ fn trusted_profile_has_no_byte_limit() {
 #[test]
 fn errors_carry_origin_line_and_column_and_no_neighbour_value() {
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Db {
         password: String,
         port: u16,
@@ -276,7 +276,7 @@ fn errors_carry_origin_line_and_column_and_no_neighbour_value() {
 #[test]
 fn render_snippet_shows_one_line_and_masks_secrets() {
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Db {
         password: u16,
         port: u16,
@@ -301,12 +301,12 @@ fn render_snippet_shows_one_line_and_masks_secrets() {
 #[test]
 fn render_snippet_masks_under_a_secret_parent() {
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Outer {
         credentials: Inner,
     }
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Inner {
         user: String,
         value: u16,
@@ -317,6 +317,68 @@ fn render_snippet_masks_under_a_secret_parent() {
     let snippet = err.render_snippet(source);
     assert!(!snippet.contains("s3cr3t"), "{snippet}");
     assert!(snippet.contains("***REDACTED***"), "{snippet}");
+}
+
+/// A key's place in the line decides what is masked, whatever other colon the
+/// line holds.
+#[test]
+fn render_snippet_masks_a_value_with_a_colon_of_its_own() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
+    struct Outer {
+        db: Inner,
+    }
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
+    struct Inner {
+        password: u16,
+    }
+    for source in [
+        "db:\n  password:s3cr3t # rotate: monthly\n",
+        "db:\n  password: s3cr3t # rotate: monthly\n",
+        "db:\n  {password: s3cr3t, port: 1}\n",
+        "db:\n  {port: 1, password: s3cr3t}\n",
+        "port: 1\ndb: {port: 1, \"password\": s3cr3t}\n",
+        "db:\n  ? password\n  : s3cr3t\n",
+        "port: 1\ndb:\n  ? password\n  :\n    s3cr3t: 1\n",
+        "port: 1\ndb: {password:\n  s3cr3t: 1}\n",
+        "port: 1\ndb: {password:\ns3cr3t: 1}\n",
+        "db:\n  \"pass\\u0077ord\": s3cr3t\n",
+        "db:\n  db:password: s3cr3t\n",
+        "db: 1 # token: s3cr3t\n",
+        "db:\r  password: s3cr3t\r",
+        "{\n  \"db\":\n  {\n    \"password\": \"s3cr3t\"\n  }\n}\n",
+    ] {
+        let err = from_str::<Outer>(source, "c.yaml", Profile::Config).unwrap_err();
+        let snippet = err.render_snippet(source);
+        assert!(!snippet.contains("s3cr3t"), "{source}: {snippet}");
+        assert!(snippet.contains("***REDACTED***"), "{source}: {snippet}");
+    }
+}
+
+/// A list item has no key, whatever colon its value holds.
+#[test]
+fn render_snippet_masks_a_whole_list_item_under_a_secret() {
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
+    struct Outer {
+        passwords: Vec<u16>,
+    }
+    for item in [
+        "  - s3cr3t:tail",
+        "  - \"s3cr3t: tail\"",
+        "  - https://s3cr3t:t@h",
+        "  - s3cr3t: tail",
+        "  - s3cr3t # note: rotate",
+        "  - !!str \"s3cr3t: tail\"",
+        "- s3cr3t",
+    ] {
+        let source = format!("passwords:\n{item}\n");
+        let err = from_str::<Outer>(&source, "c.yaml", Profile::Config).unwrap_err();
+        let snippet = err.render_snippet(&source);
+        assert!(!snippet.contains("s3cr3t"), "{item}: {snippet}");
+        assert!(snippet.contains("***REDACTED***"), "{item}: {snippet}");
+    }
 }
 
 #[test]
@@ -341,13 +403,13 @@ fn from_path_names_the_file() {
 #[test]
 fn reporting_lists_unknown_keys_and_lints() {
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct App {
         name: String,
         nested: Nested,
     }
     #[derive(Debug, Deserialize)]
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "the test reads some fields or none")]
     struct Nested {
         enabled: bool,
     }

@@ -75,7 +75,7 @@ Every YAML file the cascade reads, every file `load_typed` reads, and every tabl
 
 ### Limits, lints and env typing
 
-A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line with a secret-looking value masked, for a person at a terminal.
+A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error names the file, line and column and quotes nothing, so it is safe to log. `YamlError::render_snippet` shows the failing line to a person at a terminal. It masks the value, or the whole line, unless the line is a plain `key: value` with no secret-looking key on it or above it.
 
 `scalo::yaml::from_str_reporting` returns the keys the target type did not take and lints: indentation that is not a multiple of two, and plain leading-zero or `_`-separated numbers.
 
@@ -116,6 +116,10 @@ fn load_config(&self, path: Option<&str>) -> Result<LoaderConfig, CliError> {
     scalo::config::load_typed(path, self.env_prefix()).map_err(CliError::from)
 }
 ```
+
+`config::load_typed_strict(path, prefix)` takes the path as `&str`, so an app calls it when it was given a file. It fails on a key nothing reads instead of logging it. At the top level that is one no field takes and `cascade::runtime_keys()` doesn't list. A type with a top-level `#[serde(flatten)]` field takes every top-level key, so only a nested one fails. The error names the nearest section where one is close. An app that reads a section of its own later names it in `load_typed_strict_with`.
+
+An app whose own defaults differ from its types' returns them from `Normalize::defaults()`. The file or the cascade is laid over them key by key, then env. A list in the file replaces the app's, and so does an enum with fields or a section inside a `#[serde(flatten)]` field. A map adds to it. A `#[serde(skip_serializing)]` field gets no default this way. A file must still load into the type by itself, so a required field it leaves out fails whatever `defaults()` holds.
 
 `config::load_typed_cascade(path, prefix, managed)` does the same and returns `Loaded<T>`, with the `config` and the `cascade` by value, instead of setting up the global one. `load_typed` and `load_typed_managed` build their cascade the same way.
 
@@ -233,6 +237,7 @@ The table lists the public calls of the config module, grouped by use.
 | `Config::unmarshal_key::<T>(key)` | Deserialise one section |
 | `Config::unmarshal_key_registered::<T>(key)` | Same, plus registers the section |
 | `config::load_typed(path, prefix)` | An app's config struct, loaded in one call |
+| `config::load_typed_strict(path, prefix)` | The same for a named file, failing on a key nothing reads |
 | `config::load_typed_cascade(path, prefix, managed)` | The same, returning `Loaded<T>` |
 | `config::log_deferred()` | Log what `load_typed` noted early |
 | `config::warn_or_hold(message)` | A WARN from `load_config`, held until logging starts |
@@ -255,7 +260,7 @@ The table lists the public calls of the config module, grouped by use.
 - `Config::get_*` covers `String`, `i64`, `f64`, `bool`, `Duration` and `Vec<String>`.
 - `load_typed` reads the named file or the cascade, then nested env, flat env and `Normalize`. `load_typed_cascade` returns the struct and its cascade as `Loaded<T>` without setting up the global, and `flat_env::load_config` also finishes with flat env and `Normalize`.
 - `log_deferred` logs what `load_typed` noted before a subscriber existed, and `logger::setup` calls it.
-- `ConfigReloader::with_sources`, `ConfigWatch::with_sources` and `set_sources` poll more files or directories (`WatchSource`) beside the config file.
+- `ConfigReloader::with_sources`, `ConfigWatch::with_sources` and `set_sources` poll more files or directories (`WatchSource`) beside the config file. `with_note` on either takes them as a `WatchNote` found them.
 - `SharedConfig` reads sit behind a `parking_lot` read lock, and `snapshot()` takes the version and the clone under one lock, so the pair never straddles a reload.
 
 ---

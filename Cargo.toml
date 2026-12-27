@@ -56,7 +56,7 @@ default = ["config", "logger"]
 health = []
 shutdown = ["tokio", "tokio-util", "tracing"]
 runtime = ["dirs"]
-config = ["figment", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
+config = ["figment", "dep:strsim", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
 
 yaml = ["dep:serde-saphyr", "dep:serde_ignored", "serde_json", "grippo/scrub"]
 logger = ["tracing", "tracing-subscriber", "owo-colors", "serde_json", "tracing-throttle", "libc", "dep:getrandom", "memchr", "grippo/tracing", "grippo/scrub-json", "grippo/json", "grippo/record"]
@@ -145,7 +145,7 @@ auth = [
     "reqwest/query",
     "reqwest/form",
 ]
-http-server = ["axum", "tower", "tower-http", "tokio", "tracing", "base64", "dep:aws-lc-rs", "dep:hyper", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/server-graceful", "hyper-util/service"]
+http-server = ["axum", "tower", "tower-http", "tokio", "tracing", "base64", "dep:aws-lc-rs", "dep:hyper", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/service"]
 
 # The zstd, LZ4 and gzip engines behind scalo::compression, and tonic's gzip and zstd: docs/compression.md
 compression = ["zstd", "lz4_flex", "dep:flate2", "tonic?/gzip", "tonic?/zstd"]
@@ -178,7 +178,7 @@ cli-service = ["cli", "health", "metrics", "memory", "scaling", "shutdown", "gov
 
 # Folded into cli-service: docs/core-pillars/lifecycle.md
 lifecycle = ["config", "tokio", "tracing"]
-top = ["cli-service", "ratatui", "dep:http", "grippo/format-prometheus"]
+top = ["cli-service", "ratatui", "serde_json", "dep:http", "grippo/format-prometheus", "grippo/strmatch"]
 # `bench-memory` and `ServiceApp::bench_pipeline`: docs/deployment/contract.md#memory
 bench-memory = ["cli-service", "deployment", "transport-memory"]
 
@@ -276,6 +276,8 @@ uuid = { version = ">=1.29.3, <2", features = ["v4", "v5"], optional = true }
 
 # figment's `yaml` feature is off: it parses through unsafe-libyaml, so YAML reaches the cascade through src/config/yaml_file.rs.
 figment = { version = ">=0.10.19, <0.11", features = ["toml", "json", "env"], optional = true }
+# The nearest name for a misspelt config section. clap brings it in too.
+strsim = { version = ">=0.11.1, <0.12", optional = true }
 dotenvy = { version = ">=0.15.7, <0.16", optional = true }
 
 # Never below 2.1: it rejects a null list, map or struct, as the `scalo::yaml` docs say.
@@ -307,7 +309,7 @@ opentelemetry-otlp = { version = ">=0.33.1, <0.34", features = ["grpc-tonic", "h
 opentelemetry-http = { version = ">=0.33.1, <0.34", default-features = false, features = ["hyper"], optional = true }
 # The OTLP messages, the LogsService and MetricsService clients, and the SDK-to-OTLP metric
 # conversion transport-otlp sends with, already pulled by opentelemetry-otlp.
-opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false, features = ["gen-tonic", "logs", "metrics"], optional = true }
+opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false, features = ["gen-tonic", "logs", "metrics", "with-serde"], optional = true }
 # host.name, host.id and host.arch on every OTLP resource.
 opentelemetry-resource-detectors = { version = ">=0.13.1, <0.14", optional = true }
 tracing-opentelemetry = { version = ">=0.34.0, <0.35", optional = true }
@@ -487,8 +489,8 @@ prost-types = { version = ">=0.14.6, <0.15", optional = true }
 [dev-dependencies]
 # `testing` carries InMemoryMetricExporter, which proves what the OTel recorder exports.
 opentelemetry_sdk = { version = ">=0.33.1, <0.34", features = ["testing"] }
-# `with-serde` decodes the OTLP/JSON log fixtures the transport-otlp row mapper is tested with.
-opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false, features = ["with-serde"] }
+# tests/otel_metrics_transport.rs serves OTLP with no `transport-otlp` feature.
+opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false }
 tokio = { version = ">=1.54.2, <2", features = ["full", "test-util"] }
 tempfile = ">=3.27.0, <4"
 criterion = { version = ">=0.8.2, <0.9", features = ["html_reports"] }
@@ -666,6 +668,13 @@ required-features = ["config", "logger"]
 [[example]]
 name = "full_demo"
 required-features = ["config", "logger", "metrics", "runtime"]
+
+# A project of its own on the published crate. Built here too, so an API change
+# that breaks it fails CI.
+[[example]]
+name = "greeter"
+path = "examples/greeter/src/main.rs"
+required-features = ["cli-service", "deployment", "http-server", "logger"]
 
 # Breaking-change gate over two JSON Schema files, driven by
 # scripts/schema-breaking-check.sh against the last release tag.

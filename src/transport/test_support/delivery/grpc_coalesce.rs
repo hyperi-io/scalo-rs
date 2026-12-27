@@ -22,8 +22,8 @@
 //! they are queued. Records the sender would dead-letter are taken out by the
 //! caller first and answered dead-lettered, so a refusal answers its own caller
 //! only. A send that fails answers every caller in it with that failure, so each
-//! sends again: copies, never loss. A `FilteredDlq` answer names no record, so
-//! the records are sent one by one after the call's in-flight slot is given back.
+//! sends again: copies, never loss. A `FilteredDlq` or `Reject` answer names no
+//! record, so the records are sent one by one after the call's in-flight slot is given back.
 //!
 //! Waiting payload is bounded by [`ROOM_TARGETS`] targets. A caller that finds
 //! no room waits for it, and nothing is dropped. The bytes are the callers' own,
@@ -359,7 +359,7 @@ async fn send_taken<S: TransportSender>(
     }
     let result = sender.send_batch(&merged).await;
     drop(slot);
-    if matches!(result, SendResult::FilteredDlq) {
+    if matches!(result, SendResult::FilteredDlq | SendResult::Reject(_)) {
         // The answer names no record, so each is sent again on its own.
         let mut outcomes = Vec::with_capacity(total);
         for record in &merged {

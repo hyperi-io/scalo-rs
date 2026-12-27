@@ -269,7 +269,7 @@ fn file_options(_mode: Option<FileMode>) -> OpenOptions {
 
 /// Creates `dir` and any missing parents, each with `mode` on Unix, or
 /// `0777` before the umask when it is unset.
-#[cfg_attr(not(unix), allow(unused_variables))]
+#[cfg_attr(not(unix), allow(unused_variables, reason = "only Unix sets a mode"))]
 pub(super) fn create_dir(dir: &Path, mode: Option<FileMode>) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -289,7 +289,7 @@ pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
 
 /// Windows has no directory handle to sync. NTFS journals the rename itself.
 #[cfg(not(unix))]
-#[allow(clippy::unnecessary_wraps)]
+#[allow(clippy::unnecessary_wraps, reason = "the same signature as on Unix")]
 pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -365,6 +365,92 @@ fn rotated_files(live: &Path) -> io::Result<Vec<Rotated>> {
     }
     found.sort_by(|a, b| (&b.stamp, b.number).cmp(&(&a.stamp, a.number)));
     Ok(found)
+}
+
+/// When a stamped file was rotated and its number within that second, which its
+/// name keeps through later rotations and compression.
+#[cfg(feature = "transport-file")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Stamp {
+    at: String,
+    number: u32,
+}
+
+#[cfg(feature = "transport-file")]
+impl Stamp {
+    /// Before every rotation.
+    pub(crate) fn earliest() -> Self {
+        Self {
+            at: "00000000T000000".to_owned(),
+            number: 0,
+        }
+    }
+
+    /// Read back what `Display` wrote.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (at, number, _) = parse_rotated(OsStr::new(""), OsStr::new(&format!(".{text}")))?;
+        Some(Self { at, number })
+    }
+}
+
+#[cfg(feature = "transport-file")]
+impl std::fmt::Display for Stamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.at, self.number)
+    }
+}
+
+/// A rotated file, for a reader that follows the rotation.
+#[cfg(feature = "transport-file")]
+#[derive(Debug, Clone)]
+pub(crate) struct RotatedFile {
+    pub(crate) path: PathBuf,
+    /// `None` under `numbered`, where each rotation changes the name.
+    pub(crate) stamp: Option<Stamp>,
+    pub(crate) codec: Codec,
+}
+
+/// The rotated files of `live` under `naming`, oldest first.
+#[cfg(feature = "transport-file")]
+pub(crate) fn rotated_oldest_first(
+    live: &Path,
+    naming: RotatedNaming,
+) -> io::Result<Vec<RotatedFile>> {
+    if naming == RotatedNaming::Numbered {
+        let files = numbered_files(live)?.into_iter().rev();
+        return Ok(files
+            .map(|(_, path)| RotatedFile {
+                path,
+                stamp: None,
+                codec: Codec::None,
+            })
+            .collect());
+    }
+    let mut files = rotated_files(live)?;
+    files.sort_by(|a, b| {
+        (&a.stamp, a.number, a.compressed).cmp(&(&b.stamp, b.number, b.compressed))
+    });
+    // A file beside its compressed copy is still being compressed.
+    files.dedup_by(|b, a| (&a.stamp, a.number) == (&b.stamp, b.number));
+    Ok(files
+        .into_iter()
+        .map(|file| RotatedFile {
+            codec: Codec::ALL
+                .into_iter()
+                .find(|codec| file.compressed && codec.extension() == extension(&file.path))
+                .unwrap_or(Codec::None),
+            stamp: Some(Stamp {
+                at: file.stamp,
+                number: file.number,
+            }),
+            path: file.path,
+        })
+        .collect())
+}
+
+#[cfg(feature = "transport-file")]
+fn extension(path: &Path) -> Option<&str> {
+    path.extension()?.to_str()
 }
 
 /// The [`STAMP_FORMAT`] suffix for `at`, in its zone.
@@ -579,6 +665,14 @@ fn write_compressed(source: &Path, packed: &Path, config: &FileWriterConfig) -> 
     let mut encoder = config.compress_rotated.encoder(dest)?;
     io::copy(&mut source, &mut encoder)?;
     let dest = encoder.finish()?;
+    // A file source finds the copy of the file it is on by this time.
+    if let Err(e) = source
+        .metadata()?
+        .modified()
+        .and_then(|at| dest.set_modified(at))
+    {
+        warn!(path = %packed.display(), error = %e, "could not keep a rotated file's modified time");
+    }
     if config.write.durable {
         dest.sync_all()?;
     }

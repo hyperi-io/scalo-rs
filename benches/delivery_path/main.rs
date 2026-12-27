@@ -51,7 +51,10 @@
 //! criterion is not used: it times one closure, so it cannot report per-caller
 //! latency percentiles across concurrent callers or interleave approaches.
 
-#![allow(clippy::cast_precision_loss)]
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "counts and times here are far below 2^52"
+)]
 
 mod alloc;
 mod args;
@@ -338,7 +341,10 @@ async fn tier_two(args: &mut Args) -> Option<Collected> {
 }
 
 #[cfg(not(all(feature = "testcontainers", feature = "transport-grpc", unix)))]
-#[allow(clippy::unused_async)]
+#[expect(
+    clippy::unused_async,
+    reason = "stands in for the async one a tier 2 build has"
+)]
 async fn tier_two(_args: &mut Args) -> Option<Collected> {
     eprintln!(
         "delivery_path: tier 2 needs --features transport-test-support,testcontainers,transport-grpc on Unix"

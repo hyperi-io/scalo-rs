@@ -8,7 +8,8 @@
 
 //! [`ConnectResolver`]: the address a transport dials for an endpoint's host,
 //! asked at every connect in place of DNS. The HTTP, gRPC and syslog
-//! transports take one through their builders.
+//! transports take one through their builders, and the Vector client through
+//! `with_resolver`.
 
 use std::net::SocketAddr;
 
@@ -17,12 +18,12 @@ use std::net::SocketAddr;
 ///
 /// The endpoint URL's host stays the name TLS sends and checks the
 /// certificate against, and the `Host` or `:authority` a request names. An
-/// endpoint that names its port is dialled at that port. One that doesn't is
-/// dialled at the answer's port, or at the scheme's default when the answer's
-/// port is 0. An endpoint whose host is an IP address is dialled as written,
-/// without asking.
+/// endpoint that names a port other than its scheme's default is dialled at
+/// that port. Any other is dialled at the answer's port, or at the scheme's
+/// default when the answer's port is 0. An endpoint whose host is an IP address
+/// is dialled as written, without asking.
 ///
-/// The HTTP and gRPC transports keep no connection between sends when given a
+/// The HTTP, gRPC and Vector clients keep no connection between sends when given a
 /// resolver, so a changed answer takes effect at the next send rather than
 /// whenever a kept connection drops. Each send pays a TCP and TLS handshake
 /// for that. The syslog sender asks before every batch instead, and keeps its
@@ -130,22 +131,12 @@ pub(crate) struct ResolvedDial {
 #[cfg(feature = "transport-grpc")]
 impl ResolvedDial {
     /// Dials for `endpoint`, the URL calls name.
-    ///
-    /// # Errors
-    ///
-    /// When `endpoint` is not a URI.
-    pub(crate) fn new(
-        resolver: std::sync::Arc<dyn ConnectResolver>,
-        endpoint: &str,
-    ) -> Result<Self, String> {
-        let uri: http::Uri = endpoint
-            .parse()
-            .map_err(|e| format!("invalid endpoint: {e}"))?;
-        let default = default_port(&uri);
-        Ok(Self {
+    pub(crate) fn new(resolver: std::sync::Arc<dyn ConnectResolver>, endpoint: &http::Uri) -> Self {
+        let default = default_port(endpoint);
+        Self {
             resolver,
-            named_port: uri.port_u16().filter(|port| *port != default),
-        })
+            named_port: endpoint.port_u16().filter(|port| *port != default),
+        }
     }
 
     /// The address a dial to `uri` goes to: an IP host as written, a name
@@ -482,10 +473,22 @@ mod tests {
         let unanswered = client.send_batch(&block).await;
         std::assert_matches!(unanswered, SendResult::Backpressured, "{unanswered:?}");
 
+        // A sender that has delivered waits a certificate fault out.
         slot.point(Some(wrong.addr));
-        let refused = client.send_batch(&block).await;
+        let held = client.send_batch(&block).await;
+        std::assert_matches!(held, SendResult::Backpressured, "{held:?}");
+        assert!(client.is_waiting_on_tls(), "held by the certificate");
+        let fresh = GrpcTransport::builder(&config)
+            .resolver(Arc::clone(&resolver))
+            .start()
+            .await
+            .unwrap();
+        let refused = fresh.send_batch(&block).await;
         std::assert_matches!(&refused, SendResult::Fatal(e) if e.to_string().contains("TLS"),
             "the certificate is checked against named.example: {refused:?}");
+        slot.point(Some(a.addr));
+        assert!(client.send_batch(&block).await.is_ok(), "once it is right");
+        assert!(!client.is_waiting_on_tls());
 
         config.proxy = ProxyConfig::System;
         let error = GrpcTransport::builder(&config)
@@ -500,5 +503,79 @@ mod tests {
                 .is_some_and(|e| e.contains("proxy system") && e.contains("proxy: none")),
             "{error:?}"
         );
+    }
+
+    /// As the gRPC test, for the Vector client, in plain text and over TLS. The
+    /// source sees `named.example` in `:authority`.
+    #[cfg(feature = "transport-grpc-vector-compat")]
+    #[tokio::test]
+    async fn vector_dials_where_the_resolver_says_and_keeps_the_name() {
+        use crate::transport::vector_compat::VectorCompatClient;
+
+        let ca = TestCa::new("resolver test CA");
+        let trusted = ca_file(&ca);
+        let (source, names) = named_source().await;
+        let alpn: &[&[u8]] = &[b"h2"];
+        let a = Front::start(&ca, "named.example", source, alpn).await;
+        let b = Front::start(&ca, "named.example", source, alpn).await;
+        let slot = Slot::new("named.example", source);
+        let events = [serde_json::json!({ "seq": 1 })];
+
+        let plain = VectorCompatClient::connect_lazy("http://named.example")
+            .unwrap()
+            .with_resolver(slot.clone());
+        plain.send_events(&events).await.unwrap();
+        assert!(plain.health_check().await.unwrap());
+
+        slot.point(Some(a.addr));
+        let client =
+            VectorCompatClient::connect_lazy_tls("https://named.example", 5_000, &tls(&trusted))
+                .unwrap()
+                .with_resolver(slot.clone());
+        client.send_events(&events).await.unwrap();
+        client.send_events(&events).await.unwrap();
+        assert_eq!(a.taken(), 2, "a connection per send, none kept");
+        slot.point(Some(b.addr));
+        client.send_events(&events).await.unwrap();
+        assert_eq!(b.taken(), 1, "the moved answer takes the next send");
+        assert!(all_closed(&[&a, &b]).await, "each send's connection closes");
+        assert_eq!(*names.lock().unwrap(), ["named.example"; 5]);
+
+        slot.point(None);
+        let status = client.send_events_status(&events).await.unwrap_err();
+        assert!(
+            !VectorCompatClient::is_permanent_rejection(&status),
+            "a name with no answer is retried: {status:?}"
+        );
+    }
+
+    /// A Vector source, its address, and the `:authority` of each call it got.
+    #[cfg(feature = "transport-grpc-vector-compat")]
+    async fn named_source() -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::transport::vector_compat::proto::vector::vector_server::VectorServer;
+        use crate::transport::vector_compat::source::VectorCompatService;
+
+        let (sender, mut events) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        let names = Arc::<std::sync::Mutex<Vec<String>>>::default();
+        let seen = Arc::clone(&names);
+        let note = move |call: http::Request<tonic::body::Body>| {
+            let name = call.uri().authority().map(ToString::to_string);
+            seen.lock().unwrap().push(name.unwrap_or_default());
+            call
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service = VectorCompatService::new(sender, Arc::default());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .layer(tower::util::MapRequestLayer::new(note))
+                .add_service(
+                    VectorServer::new(service)
+                        .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        (addr, names)
     }
 }

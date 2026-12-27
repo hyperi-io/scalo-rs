@@ -101,8 +101,35 @@ pub(crate) fn set_own_listeners(listeners: Vec<SocketAddr>) {
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 pub(crate) fn own_listener(endpoint: &str) -> Option<String> {
     let listeners = OWN_LISTENERS.get()?;
-    let (host, port) = host_and_port(endpoint)?;
-    reaches(endpoint, listeners).then(|| format!("{host}:{port}"))
+    reaches(endpoint, listeners).then(|| shown(endpoint))
+}
+
+/// `text` with `endpoint`, where an exporter's error quotes it, cut to what
+/// [`shown`] gives. The exporter quotes it with no slash at its end, as
+/// [`append_signal_path`] builds it.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+pub(crate) fn without_path(text: &str, endpoint: &str) -> String {
+    let quoted = endpoint.trim_end_matches('/');
+    if quoted.is_empty() {
+        return text.to_owned();
+    }
+    text.replace(quoted, &shown(endpoint))
+}
+
+/// `endpoint` as a log line shows it: its host and port, because a path can
+/// hold a key.
+#[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+pub(crate) fn shown(endpoint: &str) -> String {
+    host_and_port(endpoint).map_or_else(
+        || "an endpoint with no host".to_owned(),
+        |(host, port)| {
+            if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        },
+    )
 }
 
 /// Resolves the host only when a listener has the endpoint's port.
@@ -159,7 +186,8 @@ fn is_this_host(ip: IpAddr) -> bool {
 
 #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
 fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
-    let (scheme, rest) = endpoint.split_once("://")?;
+    // The gRPC exporters take a bare `host:port`, which `http://` is put before.
+    let (scheme, rest) = endpoint.split_once("://").unwrap_or(("http", endpoint));
     let authority = rest.split(['/', '?', '#']).next()?;
     let authority = authority
         .rsplit_once('@')
@@ -180,7 +208,8 @@ fn host_and_port(endpoint: &str) -> Option<(&str, u16)> {
             None => (authority, None),
         },
     };
-    Some((host, port.map_or(Some(default), |port| port.parse().ok())?))
+    let port = port.map_or(Some(default), |port| port.parse().ok())?;
+    (!host.is_empty()).then_some((host, port))
 }
 
 /// Append an OTLP signal path to a base endpoint, for the HTTP protocol.
@@ -328,6 +357,30 @@ mod tests {
         );
     }
 
+    /// A log line and an exporter's quoted error show the host and port alone.
+    #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
+    #[test]
+    fn a_shown_endpoint_leaves_out_the_path_and_credentials() {
+        for (endpoint, want) in [
+            (
+                "https://user:pw@collector.example/v1/key",
+                "collector.example:443",
+            ),
+            ("http://[::1]:4318/key", "[::1]:4318"),
+            ("collector:4317/key", "collector:4317"),
+            ("https:///key", "an endpoint with no host"),
+        ] {
+            assert_eq!(shown(endpoint), want);
+            assert_eq!(
+                without_path(&format!("invalid endpoint '{endpoint}': no"), endpoint),
+                format!("invalid endpoint '{want}': no")
+            );
+        }
+        let endpoint = "http://collector:4318/key/v1/metrics/";
+        let quoted = append_signal_path(endpoint, "v1/metrics");
+        assert_eq!(without_path(&quoted, endpoint), "collector:4318");
+    }
+
     /// Loopback, and an address of this host, reach a listener on every
     /// address. Another host, port or bound address doesn't.
     #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
@@ -351,6 +404,7 @@ mod tests {
             ("http://192.0.2.1:4317", every, false),
             ("http://no-such-host.invalid:4317", every, false),
             ("not a url", every, false),
+            ("localhost:4317", every, true),
         ];
         for (endpoint, listener, want) in cases {
             let listener: SocketAddr = listener.parse().unwrap();

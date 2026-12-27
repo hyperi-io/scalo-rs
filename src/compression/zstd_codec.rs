@@ -56,8 +56,7 @@ impl Block {
         }
         let Some(size) = size.filter(|&size| size <= src.len().saturating_mul(RESERVE_PER_BYTE))
         else {
-            let decoder = ::zstd::stream::read::Decoder::with_buffer(src)?;
-            return read_limited(decoder, dst, limit);
+            return read_limited(decoder(src, limit)?, dst, limit);
         };
         let decompressor = match &mut self.decompressor {
             Some(decompressor) => decompressor,
@@ -71,6 +70,23 @@ impl Block {
     }
 }
 
+/// The window RFC 8878 asks every decoder to support, and the largest zstd
+/// takes unless told otherwise.
+const WINDOWS: std::ops::RangeInclusive<usize> = 8 << 20..=128 << 20;
+
+/// A stream reader of `src` that refuses a window past both `limit` and
+/// 8 MiB. zstd allocates the window a frame names in one piece, and 9 bytes
+/// of input can name 128 MiB.
+pub(super) fn decoder<R: io::BufRead>(
+    src: R,
+    limit: usize,
+) -> io::Result<::zstd::stream::read::Decoder<'static, R>> {
+    let mut decoder = ::zstd::stream::read::Decoder::with_buffer(src)?;
+    let window = limit.clamp(*WINDOWS.start(), *WINDOWS.end());
+    decoder.window_log_max(window.next_power_of_two().ilog2())?;
+    Ok(decoder)
+}
+
 /// A zstd stream writer at `level` whose frames end with a content checksum.
 pub(super) fn encoder<W: Write>(
     inner: W,
@@ -78,5 +94,9 @@ pub(super) fn encoder<W: Write>(
 ) -> io::Result<::zstd::stream::write::Encoder<'static, W>> {
     let mut encoder = ::zstd::stream::write::Encoder::new(inner, level)?;
     encoder.include_checksum(true)?;
+    // Above 19 a level's own window is past what `decoder` takes under any limit.
+    if level > 19 {
+        encoder.window_log(WINDOWS.start().ilog2())?;
+    }
     Ok(encoder)
 }

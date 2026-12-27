@@ -29,7 +29,10 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
-    #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        allow(unused_variables, reason = "read only with the `metrics` feature")
+    )]
     pub(crate) fn new(set: &str, ids: &[&str]) -> Self {
         let zeros = |n: usize| (0..n).map(|_| AtomicU64::new(0)).collect();
         Self {

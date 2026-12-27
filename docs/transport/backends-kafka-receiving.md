@@ -28,6 +28,14 @@ Unarmed, `commit` commits the highest offset per partition. See [../pipeline/ack
 
 ---
 
+## After a resume
+
+This applies to a receiver with an inbound gate ([backpressure.md](../backpressure.md)). A pause makes librdkafka discard what it has fetched. So a hold within 10 s of a resume, or before the source has returned a record, waits up to 2 s while Kafka hands out 16 MiB in 4 MiB slices, or one slice when the pressure is at its limit. Each resume gets one such wait. A resume from an expired hold gets no other until the pressure falls to `resume_below`, and at the limit there is none once a slice has gone out. There is none while a [source that doesn't expire](../self-regulation.md#a-source-that-doesnt-expire) keeps the hold.
+
+The first receive after a start or a resume stops at the record that reaches 4 MiB, and the cap doubles each time a receive fills it. The one receive an expired hold lets through keeps the caller's own limit.
+
+Leave room above `pause_above` for one unpacked fetch from each broker that leads an assigned partition. librdkafka unpacks a compressed fetch whole, so a backlog of well-compressed records can take several times `fetch.max.bytes` before the gate sees any of it. A smaller `kafka.sizing.consumer.fetch_max_bytes` lowers that peak. librdkafka rejects a value under its `message.max.bytes` (1,000,000 by default), and Kafka returns a first batch over the setting whole.
+
 ## Revokes and partition leases
 
 A partition a rebalance revokes is its next owner's, armed or not, and the next owner reads it again from the committed offset. `recv` never hands out a record read before a revoke of its partition in the same poll, and counts each one in `transport_revoke_discarded_total{transport="kafka",stage="receive"}`. A caller that holds records before writing them, a buffer that fills for seconds, takes each record's lease when `recv` returns it and before the next `recv`: `lease(topic, partition)`, one call per partition per batch. Right before the write, `holds(topic, partition, lease)` says whether the lease still stands.

@@ -126,30 +126,39 @@ impl fmt::Debug for HttpEndpoint {
     }
 }
 
-/// `url` as it may be logged, without a user name or password.
-fn shown(url: &reqwest::Url) -> String {
+/// `url` as it may be logged, without a user name, password or query.
+fn shown(url: &reqwest::Url) -> reqwest::Url {
     let mut url = url.clone();
     // Only a URL that cannot have userinfo refuses these, and it has none to remove.
     let _ = url.set_username("");
     let _ = url.set_password(None);
-    url.to_string()
+    url.set_query(None);
+    url
 }
 
 /// [`shown`] for text that may not parse, which is then not shown at all.
 pub(super) fn shown_text(url: &str) -> String {
-    reqwest::Url::parse(url).map_or_else(|_| "<not a URL>".to_string(), |u| shown(&u))
+    reqwest::Url::parse(url).map_or_else(|_| "<not a URL>".to_string(), |u| shown(&u).to_string())
 }
 
-/// `url` with `destination` appended as a path segment, when there is one.
-fn join(url: &str, destination: &str) -> String {
-    if destination.is_empty() {
-        return url.to_string();
+/// `url` with `destination` below its path, split at each `/`.
+///
+/// A record's key is the destination, and a sender may have chosen it. So its
+/// segments are escaped, and `.` and `..` left out, which keeps every request
+/// under the configured URL with the credential that belongs there.
+pub(super) fn join(url: &reqwest::Url, destination: &str) -> reqwest::Url {
+    let mut url = url.clone();
+    // A URL parser drops these, so `.` tab `.` would read as `..`.
+    let destination = destination.replace(['\t', '\n', '\r'], "");
+    let destination = destination.trim_start_matches('/');
+    if !destination.is_empty() {
+        let base = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&base);
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop_if_empty().extend(destination.split('/'));
+        }
     }
-    format!(
-        "{}/{}",
-        url.trim_end_matches('/'),
-        destination.trim_start_matches('/')
-    )
+    url
 }
 
 fn header_name(name: &str) -> TransportResult<HeaderName> {
@@ -170,8 +179,9 @@ fn header_map(headers: &BTreeMap<String, SensitiveString>) -> TransportResult<He
     Ok(map)
 }
 
-/// No redirect, or same-origin ones only, so a credential never follows a
-/// request to a host the configuration did not name.
+/// No redirect, or same-origin ones that send the body again. A credential
+/// never follows a request to a host the configuration did not name, and a
+/// 301, 302 or 303 would turn the POST into an empty GET.
 fn redirect_policy(follow: bool) -> reqwest::redirect::Policy {
     if !follow {
         return reqwest::redirect::Policy::none();
@@ -181,7 +191,11 @@ fn redirect_policy(follow: bool) -> reqwest::redirect::Policy {
             .previous()
             .first()
             .is_some_and(|first| first.origin() == attempt.url().origin());
-        if same_origin && attempt.previous().len() <= MAX_REDIRECTS {
+        let sends_body = matches!(
+            attempt.status(),
+            reqwest::StatusCode::TEMPORARY_REDIRECT | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+        if same_origin && sends_body && attempt.previous().len() <= MAX_REDIRECTS {
             attempt.follow()
         } else {
             attempt.stop()
@@ -245,8 +259,8 @@ pub(super) fn retry_after(headers: &HeaderMap, max: Duration) -> Option<Duration
 
 /// One endpoint, its URL checked and its credential built.
 struct Target {
-    url: String,
-    shown: String,
+    url: reqwest::Url,
+    shown: reqwest::Url,
     auth: Option<(HeaderName, HeaderValue)>,
     scheme: Scheme,
     host: String,
@@ -276,12 +290,12 @@ impl Target {
             Scheme::Plain
         };
         Ok(Self {
-            url: url.to_string(),
             shown,
             auth: auth.header()?,
             scheme,
             host: parsed.host_str().unwrap_or_default().to_string(),
             port: parsed.port_or_known_default().unwrap_or(80),
+            url: parsed,
         })
     }
 }
@@ -441,23 +455,17 @@ impl Sender {
             return Ok(bytes::Bytes::from(framed));
         };
         let len = framed.len();
+        let codec = pool.compression().codec;
         let packed = tokio::task::spawn_blocking(move || {
             let mut body = Vec::new();
-            pool.compress_into(&framed, &mut body)
-                .map(|()| body)
-                .map_err(|e| {
-                    format!(
-                        "HTTP {} of a {len}-byte body: {e}",
-                        pool.compression().codec
-                    )
-                })
+            pool.compress_into(&framed, &mut body).map(|()| body)
         })
         .await
-        .map_err(|e| format!("HTTP compression task failed: {e}"))
-        .and_then(|packed| packed);
-        packed
-            .map(bytes::Bytes::from)
-            .map_err(|e| SendResult::Fatal(TransportError::Internal(e)))
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        packed.map(bytes::Bytes::from).map_err(|e| {
+            let detail = format!("HTTP {codec} of a {len}-byte body: {e}");
+            uncompressed(&e, detail)
+        })
     }
 
     /// Post one body to each endpoint in turn until one stores or rejects it.
@@ -472,7 +480,7 @@ impl Sender {
         let framed_len = framed.len();
         let body = match self.body(framed).await {
             Ok(body) => body,
-            Err(fatal) => return fatal,
+            Err(failed) => return failed,
         };
 
         let mut retry = false;
@@ -486,7 +494,7 @@ impl Sender {
             let shown = join(&target.shown, destination);
             let mut request = self
                 .client
-                .post(&url)
+                .post(url)
                 .timeout(budget)
                 .header(CONTENT_TYPE, self.framing.content_type())
                 .body(body.clone());
@@ -606,6 +614,17 @@ impl Sender {
             "HTTP: no endpoint takes the batch: {reason}"
         )))
     }
+}
+
+/// The answer for a body that wouldn't compress. A host out of memory is asked
+/// again, because a caller dead-letters a record that is `Fatal`.
+pub(super) fn uncompressed(error: &std::io::Error, detail: String) -> SendResult {
+    if error.kind() == std::io::ErrorKind::OutOfMemory {
+        tracing::warn!("{detail}");
+        HttpTransport::count_backpressured();
+        return SendResult::Backpressured;
+    }
+    SendResult::Fatal(TransportError::Internal(detail))
 }
 
 impl Sender {

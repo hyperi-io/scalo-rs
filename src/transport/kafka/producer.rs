@@ -158,6 +158,12 @@ pub struct KafkaProducer {
     errors: AtomicU64,
 }
 
+/// Marks a message whose failed delivery is kept to be handed back.
+const OWN: usize = 0;
+/// Marks a message whose payload is held elsewhere, so nothing hands it back.
+#[cfg(feature = "dlq-kafka")]
+const COPY: usize = 1;
+
 /// Producer context for delivery callbacks and metrics.
 #[derive(Clone, Default)]
 pub struct ProducerContext {
@@ -178,21 +184,26 @@ impl rdkafka::ClientContext for ProducerContext {
 }
 
 impl rdkafka::producer::ProducerContext for ProducerContext {
-    type DeliveryOpaque = ();
+    /// [`OWN`] or [`COPY`].
+    type DeliveryOpaque = usize;
 
     fn delivery(
         &self,
         result: &rdkafka::producer::DeliveryResult<'_>,
-        _opaque: Self::DeliveryOpaque,
+        opaque: Self::DeliveryOpaque,
     ) {
         self.state.record(result);
         if result.is_ok() {
             self.auth.mark_proven();
         }
         #[cfg(feature = "dlq-kafka")]
-        if let (Some(kept), Err((err, msg))) = (&self.undelivered, result) {
+        if opaque == OWN
+            && let (Some(kept), Err((err, msg))) = (&self.undelivered, result)
+        {
             kept.keep(err, msg);
         }
+        #[cfg(not(feature = "dlq-kafka"))]
+        let _ = opaque;
     }
 }
 
@@ -206,6 +217,7 @@ pub(crate) struct Undelivered(std::sync::Mutex<Vec<UndeliveredMessage>>);
 #[cfg(feature = "dlq-kafka")]
 #[derive(Debug)]
 pub(crate) struct UndeliveredMessage {
+    pub(crate) topic: String,
     /// The payload as it was sent.
     pub(crate) payload: Vec<u8>,
     /// No ack came in time: the message expired or was purged, rather than refused.
@@ -228,6 +240,7 @@ impl Undelivered {
             )
         );
         let message = UndeliveredMessage {
+            topic: msg.topic().to_owned(),
             payload: msg.payload().unwrap_or_default().to_vec(),
             timed_out,
             too_large: classify_send_failure(err) == SendFailure::TooLarge,
@@ -386,7 +399,24 @@ impl KafkaProducer {
     /// Returns the classified produce failure above. The caller decides
     /// between retry, dead-letter and abort.
     pub fn send(&self, topic: &str, key: Option<&[u8]>, payload: &[u8]) -> TransportResult<()> {
-        let mut record = BaseRecord::to(topic).payload(payload);
+        self.enqueue(topic, key, payload, OWN)
+    }
+
+    /// [`send`](Self::send) a payload held elsewhere, which
+    /// [`take_undelivered`](Self::take_undelivered) never hands back.
+    #[cfg(feature = "dlq-kafka")]
+    pub(crate) fn send_copy(&self, topic: &str, payload: &[u8]) -> TransportResult<()> {
+        self.enqueue(topic, None, payload, COPY)
+    }
+
+    fn enqueue(
+        &self,
+        topic: &str,
+        key: Option<&[u8]>,
+        payload: &[u8],
+        opaque: usize,
+    ) -> TransportResult<()> {
+        let mut record = BaseRecord::with_opaque_to(topic, opaque).payload(payload);
         if let Some(k) = key {
             record = record.key(k);
         }
@@ -448,7 +478,7 @@ impl KafkaProducer {
     pub fn send_batch(&self, topic: &str, messages: &[(Option<&[u8]>, &[u8])]) -> usize {
         let mut sent = 0;
         for (key, payload) in messages {
-            let mut record = BaseRecord::to(topic).payload(*payload);
+            let mut record = BaseRecord::with_opaque_to(topic, OWN).payload(*payload);
             if let Some(k) = key {
                 record = record.key(*k);
             }
@@ -517,7 +547,7 @@ impl KafkaProducer {
     /// Not a message count -- it can be non-zero with every message
     /// delivered. [`Self::flush`] returns the messages with no delivery
     /// report yet.
-    #[allow(clippy::cast_sign_loss)]
+    #[expect(clippy::cast_sign_loss, reason = "clamped to 0 first")]
     pub fn in_flight_count(&self) -> usize {
         self.producer.in_flight_count().max(0) as usize
     }
@@ -532,7 +562,7 @@ impl KafkaProducer {
     }
 
     /// Get producer metrics.
-    #[allow(clippy::cast_sign_loss)]
+    #[expect(clippy::cast_sign_loss, reason = "clamped to 0 first")]
     pub fn metrics(&self) -> ProducerMetrics {
         ProducerMetrics {
             messages_sent: self.messages_sent.load(Ordering::Relaxed),

@@ -1104,6 +1104,46 @@ mod tests {
         start_service(&app, None).await.expect("the service starts");
         assert!(!OtelMetricsConfig::default().is_active());
         assert!(!OtelTracingConfig::default().is_active());
+        #[cfg(feature = "transport-otlp")]
+        for (endpoint, connect_to, proxy, pushes) in [
+            ("http://127.0.0.1:4317/key", None, None, false),
+            (
+                "http://127.0.0.1:4317/key",
+                None,
+                Some("http://192.0.2.1:3128"),
+                true,
+            ),
+            ("http://192.0.2.1:4317/key", None, None, true),
+            (
+                "http://collector.example:4317/key",
+                Some("127.0.0.1"),
+                None,
+                false,
+            ),
+            ("http://localhost:4317/key", Some("192.0.2.1"), None, true),
+        ] {
+            let transport = crate::transport::OtlpTransport::new(&crate::transport::OtlpConfig {
+                endpoint: endpoint.into(),
+                connect_to: connect_to.map(Into::into),
+                proxy: proxy.map_or_default(|url| {
+                    crate::transport::ProxyConfig::Url(crate::SensitiveString::new(url))
+                }),
+                ..Default::default()
+            });
+            let built = crate::metrics::otel::build_otel_recorder(
+                "",
+                &OtelMetricsConfig {
+                    via_transport: true,
+                    ..OtelMetricsConfig::default()
+                },
+                Some(Arc::new(transport.expect("a transport"))),
+            );
+            assert_eq!(built.is_ok(), pushes, "{endpoint} {connect_to:?} {proxy:?}");
+            if let Err(e) = built {
+                assert!(e.to_string().contains("127.0.0.1:4317"), "{e}");
+                assert!(!e.to_string().contains("key"), "{e}");
+            }
+        }
 
         let endpoint = "http://192.0.2.1:4317".to_string();
         let metrics = OtelMetricsConfig {
@@ -1803,10 +1843,7 @@ mod tests {
         fn load_config(&self, _path: Option<&str>) -> Result<(), CliError> {
             Ok(())
         }
-        #[allow(
-            clippy::manual_async_fn,
-            reason = "an async fn holds the whole runtime, and this future must not"
-        )]
+        // An async fn would hold the whole runtime, and this future must not.
         fn run_service(
             &self,
             _config: (),

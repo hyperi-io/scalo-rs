@@ -54,8 +54,8 @@ pub enum DlqMode {
     #[default]
     Cascade,
 
-    /// Write every batch to all enabled backends. The write succeeds when at
-    /// least one backend takes the whole batch, and fails only when none does.
+    /// Write every batch to all enabled backends. The write succeeds once each
+    /// entry of the batch is in at least one of them.
     FanOut,
 
     /// File backend only (no Kafka dependency).
@@ -65,10 +65,13 @@ pub enum DlqMode {
     KafkaOnly,
 }
 
-/// The default [`DlqConfig::max_payload_bytes`], 512 KiB. Base64 grows it to
-/// 699,052 bytes, under Kafka's and librdkafka's default `message.max.bytes`
+/// The most Kafka is given of a payload while
+/// [`DlqConfig::max_payload_bytes`] is unset, 512 KiB. Base64 grows it to 699,052 bytes, under Kafka's and librdkafka's default `message.max.bytes`
 /// (1,048,588 and 1,000,000) with room for the envelope.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 512 * 1024;
+
+/// The default [`DlqConfig::max_queued_bytes`], 64 MiB.
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Top-level DLQ configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +89,12 @@ pub struct DlqConfig {
     /// Default 10_000.
     pub queue_capacity: usize,
 
+    /// Bytes of entries that wait in the queue or in a write, each rounded up
+    /// to 1 KiB. Past it the queue is full, as at `queue_capacity`. An entry
+    /// larger than the limit waits for an empty queue. 0 is no limit. Default
+    /// [`DEFAULT_MAX_QUEUED_BYTES`].
+    pub max_queued_bytes: usize,
+
     /// Drain coalesces up to this many entries into one backend write.
     /// Default 256.
     pub batch_size: usize,
@@ -94,11 +103,17 @@ pub struct DlqConfig {
     /// Default 100 ms.
     pub flush_interval_ms: u64,
 
-    /// Bytes an entry's payload and copied header values keep together: a
-    /// longer payload is cut and the entry marked `truncated` with its
-    /// original length, so it lands where the whole record could not, and a
-    /// header value that does not fit is left out. `None` keeps every
-    /// payload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].
+    /// Bytes an entry's payload and copied header values keep together, on
+    /// every backend: a longer payload is cut and the entry marked `truncated`
+    /// with its original length, and a header value that does not fit is left
+    /// out. Unset, the default, cuts only what Kafka is given, to
+    /// [`DEFAULT_MAX_PAYLOAD_BYTES`] or to fit a lower `message.max.bytes`, and
+    /// a file or HTTP backend gets the whole entry. `null` in a config file
+    /// cuts nothing, as `Some(usize::MAX)` does.
+    #[serde(
+        deserialize_with = "null_is_no_cap",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_payload_bytes: Option<usize>,
 
     /// File backend configuration.
@@ -113,15 +128,24 @@ pub struct DlqConfig {
     pub http: super::http::HttpDlqConfig,
 }
 
+fn null_is_no_cap<'de, D>(from: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let max: Option<usize> = Option::deserialize(from)?;
+    Ok(Some(max.unwrap_or(usize::MAX)))
+}
+
 impl Default for DlqConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             mode: DlqMode::default(),
             queue_capacity: 10_000,
+            max_queued_bytes: DEFAULT_MAX_QUEUED_BYTES,
             batch_size: 256,
             flush_interval_ms: 100,
-            max_payload_bytes: Some(DEFAULT_MAX_PAYLOAD_BYTES),
+            max_payload_bytes: None,
             file: FileDlqConfig::default(),
             #[cfg(feature = "dlq-kafka")]
             kafka: KafkaDlqConfig::default(),
@@ -176,6 +200,19 @@ impl DlqConfig {
         Err(DlqError::NoBackend { mode, reason })
     }
 
+    /// Whether files are the only backend this config can start.
+    pub(super) fn uses_files_alone(&self) -> bool {
+        #[cfg(feature = "dlq-kafka")]
+        if self.uses_kafka() {
+            return false;
+        }
+        #[cfg(feature = "dlq-http")]
+        if self.http.enabled {
+            return false;
+        }
+        self.uses_file()
+    }
+
     /// Whether the mode uses the Kafka backend and it is switched on.
     #[cfg(feature = "dlq-kafka")]
     pub(super) fn uses_kafka(&self) -> bool {
@@ -211,6 +248,13 @@ const FLAT_ENV: &[FlatVar<DlqConfig>] = &[
     FlatVar::new("QUEUE_CAPACITY", &[], "queue_capacity", "usize", |c, v| {
         put(&mut c.queue_capacity, v.parse().ok())
     }),
+    FlatVar::new(
+        "MAX_QUEUED_BYTES",
+        &[],
+        "max_queued_bytes",
+        "usize",
+        |c, v| put(&mut c.max_queued_bytes, v.parse().ok()),
+    ),
     FlatVar::new("BATCH_SIZE", &[], "batch_size", "usize", |c, v| {
         put(&mut c.batch_size, v.parse().ok())
     }),
@@ -415,7 +459,8 @@ pub struct KafkaDlqConfig {
     /// entries queued to Kafka, in milliseconds. Entries still unacked then
     /// are purged and counted as dropped. The purge adds a wait of up to 5 s
     /// for the purged entries' delivery reports, so `0` skips the ack wait
-    /// but not that one. Default 5000.
+    /// but not that one. Entries rejected in a shared batch are sent again
+    /// with a second wait as long. Default 5000.
     pub send_timeout_ms: u64,
 }
 
@@ -695,6 +740,21 @@ mod tests {
         assert_eq!(mode, DlqMode::FanOut);
     }
 
+    /// An unset `max_payload_bytes` stays unset through a round trip, and `null`
+    /// is no cap.
+    #[test]
+    fn a_null_payload_cap_is_no_cap() {
+        let unset = serde_json::to_string(&DlqConfig::default()).expect("serialise");
+        for (json, want) in [
+            (unset.as_str(), None),
+            (r#"{"max_payload_bytes":null}"#, Some(usize::MAX)),
+            (r#"{"max_payload_bytes":9}"#, Some(9)),
+        ] {
+            let config: DlqConfig = serde_json::from_str(json).expect("a config");
+            assert_eq!(config.max_payload_bytes, want, "{json}");
+        }
+    }
+
     /// Each flat env var sets its field, in the order `env_var_docs` lists them.
     #[cfg(feature = "config")]
     #[test]
@@ -705,6 +765,7 @@ mod tests {
             ("ENABLED", "false", |c| !c.enabled),
             ("MODE", "fan_out", |c| c.mode == DlqMode::FanOut),
             ("QUEUE_CAPACITY", "7", |c| c.queue_capacity == 7),
+            ("MAX_QUEUED_BYTES", "0", |c| c.max_queued_bytes == 0),
             ("BATCH_SIZE", "8", |c| c.batch_size == 8),
             ("FLUSH_INTERVAL_MS", "9", |c| c.flush_interval_ms == 9),
             ("MAX_PAYLOAD_BYTES", "1024", |c| {
@@ -784,7 +845,7 @@ mod tests {
             enabled: false,
             mode: DlqMode::FileOnly,
             queue_capacity: 11,
-            max_payload_bytes: None,
+            max_payload_bytes: Some(7),
             file: FileDlqConfig {
                 path: "/from/cascade".into(),
                 max_age_days: Some(5),
@@ -800,6 +861,7 @@ mod tests {
             "FLATDLQ_ENABLED",
             "FLATDLQ_MODE",
             "FLATDLQ_QUEUE_CAPACITY",
+            "FLATDLQ_MAX_QUEUED_BYTES",
             "FLATDLQ_MAX_PAYLOAD_BYTES",
             "FLATDLQ_FILE_ROTATION",
             "FLATDLQ_FILE_MAX_AGE_DAYS",

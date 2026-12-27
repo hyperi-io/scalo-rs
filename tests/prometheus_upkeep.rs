@@ -40,7 +40,7 @@ struct LiveBytes;
 // SAFETY: every call forwards to the system allocator with the layout and
 // pointer it was given, so the contract is the system allocator's own. The
 // counter is an atomic and allocates nothing, so it cannot re-enter.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "an allocator is an unsafe trait")]
 unsafe impl GlobalAlloc for LiveBytes {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
@@ -87,7 +87,10 @@ async fn recorded_samples_are_freed_within_one_upkeep_interval() {
 
     let baseline = LIVE.load(Ordering::Relaxed);
     for i in 0..SAMPLES {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a sample count is far below 2^52"
+        )]
         histogram.record(i as f64);
     }
     let recorded = LIVE.load(Ordering::Relaxed);

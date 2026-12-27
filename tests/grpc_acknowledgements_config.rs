@@ -21,14 +21,18 @@ use scalo::transport::{
 };
 
 /// A client pushing one record to `receiver`, in a task of its own.
-// A `let ... else` is irrefutable, and warned about, when gRPC is the only
-// transport compiled in. With one other, clippy reads the wildcard as it.
-#[allow(clippy::manual_let_else, clippy::match_wildcard_for_single_variants)]
+#[allow(
+    clippy::manual_let_else,
+    clippy::match_wildcard_for_single_variants,
+    reason = "the other variants depend on the transports compiled in"
+)]
 async fn push(receiver: &AnyReceiver) -> tokio::task::JoinHandle<SendResult> {
     let server = match receiver {
         AnyReceiver::Grpc(server) => server,
-        // Reachable only when another transport feature is compiled in.
-        #[allow(unreachable_patterns)]
+        #[allow(
+            unreachable_patterns,
+            reason = "reached only with another transport compiled in"
+        )]
         _ => panic!("the factory built a gRPC receiver"),
     };
     let uri = format!("http://{}", server.local_addr().expect("bound"));

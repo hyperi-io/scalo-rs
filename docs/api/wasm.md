@@ -130,10 +130,11 @@ A manifest with no wasm layer, or with two, is refused. Layers of other media ty
 
 - Each layer is capped at `max_bytes` while it streams in, and its bytes must hash to the digest its manifest gives.
 - A tag can move to other bytes. Pull by digest, or rely on a signer.
+- `pull_with` takes a `&WasmConfig` in place of `max_bytes`: its `max_module_bytes`, `pull_connect_timeout_ms` (10,000, to open a connection) and `pull_read_timeout_ms` (30,000, to the next bytes, the connection included). 0 on either timeout is no limit, but the read timeout also caps the connect. `pull` uses those two defaults.
 - `pull_insecure_http` speaks plain HTTP for a local registry or a test, and logs a warning on every call.
 - `OciAuth::Basic` holds its password in `SensitiveString`, which `Debug` and logs redact.
 - Each pull builds its own client, so one caller's credentials never reach the next.
-- A connect that takes over 10 s fails, and so does a read that stalls for 30 s.
+- A pull has no limit on its total time.
 
 ## Metrics
 

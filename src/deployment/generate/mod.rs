@@ -18,6 +18,8 @@ mod compose;
 mod dockerfile;
 mod manifest;
 
+pub(super) use dockerfile::json_quoted;
+
 pub use compose::generate_compose_fragment;
 pub use dockerfile::{generate_dockerfile, generate_runtime_stage};
 pub use manifest::generate_container_manifest;
@@ -127,7 +129,7 @@ mod tests {
         assert!(dockerfile.contains("COPY event-loader /usr/local/bin/event-loader"));
         assert!(dockerfile.contains("EXPOSE 9090"));
         assert!(dockerfile.contains("/dev/tcp/localhost/9090"));
-        assert!(dockerfile.contains("GET /livez HTTP/1.0"));
+        assert!(dockerfile.contains(r#""health", "/livez"]"#));
         assert!(dockerfile.contains("ENTRYPOINT [\"event-loader\"]"));
         assert!(dockerfile.contains("CMD [\"--config\", \"/etc/event-loader/loader.yaml\"]"));
     }
@@ -154,7 +156,74 @@ mod tests {
             )),
             "{compose}"
         );
-        assert!(compose.contains("\\\"$$code\\\""), "{compose}");
+        assert!(compose.contains("$$code = [23]??"), "{compose}");
+    }
+
+    /// The check as Docker runs it: the JSON array in the image's `HEALTHCHECK`,
+    /// against a server that answers 404 unless the request line and the `Host`
+    /// header arrive as the contract has them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_healthcheck_asks_for_the_path_as_written() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let odd = r#"/a%20b?c=%s&d='$(id)'"\"#;
+        for path in ["/livez", odd] {
+            for (status, healthy) in [
+                (Some(200), true),
+                (Some(204), true),
+                (Some(302), true),
+                (Some(400), false),
+                (Some(503), false),
+                (None, false),
+            ] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let mut contract = test_contract();
+                contract.metrics_port = listener.local_addr().expect("address").port();
+                contract.health.liveness_path = path.to_string();
+                let dockerfile = generate_dockerfile(&contract, None).unwrap();
+                let compose = generate_compose_fragment(&contract).unwrap();
+                let line = |text: &str, before: &str| -> Vec<String> {
+                    let array = text
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix(before))
+                        .unwrap_or_else(|| panic!("no {before} in:\n{text}"));
+                    serde_json::from_str(array).expect("a JSON array")
+                };
+                let argv = line(&dockerfile, "CMD ");
+                let composed = line(&compose.replace("$$", "$"), "test: ");
+                assert_eq!(composed[1..], argv, "compose runs the image's check");
+
+                let want = [
+                    format!("GET {path} HTTP/1.0"),
+                    format!("Host: localhost:{}", contract.metrics_port),
+                ];
+                let server = status.map(|status| {
+                    std::thread::spawn(move || {
+                        let (mut stream, _) = listener.accept().expect("accept");
+                        let got: Vec<String> = BufReader::new(&stream)
+                            .lines()
+                            .map(|line| line.expect("line"))
+                            .take_while(|line| !line.is_empty())
+                            .collect();
+                        let status = if got == want { status } else { 404 };
+                        let _ = write!(stream, "HTTP/1.1 {status} x\r\n\r\n");
+                        got
+                    })
+                });
+                let ran = std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .output()
+                    .expect("bash");
+                let got = server.map(|server| server.join().expect("server"));
+                assert_eq!(
+                    ran.status.success(),
+                    healthy,
+                    "{path} answered {status:?} to {got:?}: {}",
+                    String::from_utf8_lossy(&ran.stderr)
+                );
+            }
+        }
     }
 
     /// The header lines every generated Dockerfile starts with, before the
@@ -234,8 +303,9 @@ mod tests {
         assert!(dockerfile.contains("signed-by=/usr/share/keyrings/vendor.gpg"));
         assert!(dockerfile.contains("vendor-runtime"));
         assert!(dockerfile.contains("libgit2-1.7"));
-        // The key import needs gnupg.
-        assert!(dockerfile.contains("gnupg"));
+        let keyring = "/usr/share/keyrings/vendor.gpg";
+        let copy = format!("\nCOPY --from=apt-keys {keyring} {keyring}\n");
+        assert!(dockerfile.contains(&copy), "{dockerfile}");
     }
 
     #[test]
@@ -711,18 +781,122 @@ mod tests {
         contract.native_deps = deps_with_repo("debian:trixie-slim");
 
         let dockerfile = generate_dockerfile(&contract, None).unwrap();
-        assert!(
-            dockerfile.contains("gpg --show-keys --with-colons --with-fingerprint"),
-            "the signing key must be checked before it is trusted"
-        );
-        assert!(
-            dockerfile.contains(&format!("^fpr:::::::::{VENDOR_FINGERPRINT}:")),
-            "the pinned fingerprint must be asserted"
-        );
-        // The assertion has to precede the dearmor that installs the keyring.
-        let check = dockerfile.find("--with-fingerprint").unwrap();
-        let install = dockerfile.find("gpg --dearmor").unwrap();
-        assert!(check < install, "key is trusted before it is verified");
+        let export = format!("--export {VENDOR_FINGERPRINT} ");
+        let check = format!("/tmp/repo-key.info)\" = \"{VENDOR_FINGERPRINT}\"");
+        for line in [export, check] {
+            assert!(dockerfile.contains(&line), "{line}:\n{dockerfile}");
+        }
+    }
+
+    /// A name, each repo's key file and pin, and the keys in each keyring, or
+    /// `None` for a build that fails.
+    #[cfg(unix)]
+    type Case<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        Option<&'a [&'a [&'a str]]>,
+    );
+
+    /// Runs the key stage's commands. APT trusts every key a keyring holds, so a
+    /// pinned repo's holds the pinned one alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_keyring_holds_only_the_key_its_repo_pins() {
+        // two-keys.asc holds all three and other-key.asc the second with no subkey.
+        // rebound-only.asc is another key with the pinned one as its subkey, and
+        // rebound-key.asc holds that beside the pinned one.
+        const PINNED: &str = "8E9182F4256BED5CBEC62D21CEABA32127480BF8";
+        const OTHER: &str = "B05685C8DB1AF67EBA5DA2EA58D1135B1E104FBD";
+        const OTHER_SUBKEY: &str = "30706322627DF5AFEA3A4DAA54F29AF3F43509EF";
+        const ABSENT: &str = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
+        let has = |tool| {
+            let found = std::process::Command::new(tool).arg("--version").output();
+            found.is_ok_and(|out| out.status.success())
+        };
+        if !has("gpg") || !has("curl") {
+            assert!(std::env::var_os("CI").is_none(), "CI has no gpg or curl");
+            eprintln!("skipped: no gpg or curl on this host");
+            return;
+        }
+        let cases: [Case; 8] = [
+            ("pinned", &[("two-keys", PINNED)], Some(&[&[PINNED]])),
+            (
+                "pinned with its subkey",
+                &[("two-keys", OTHER)],
+                Some(&[&[OTHER, OTHER_SUBKEY]]),
+            ),
+            ("pinned by a subkey", &[("two-keys", OTHER_SUBKEY)], None),
+            (
+                "a key with the pinned one as its subkey",
+                &[("rebound-only", PINNED)],
+                None,
+            ),
+            (
+                "that key beside the pinned one",
+                &[("rebound-key", PINNED)],
+                None,
+            ),
+            (
+                "no pin",
+                &[("two-keys", "")],
+                Some(&[&[PINNED, OTHER, OTHER_SUBKEY]]),
+            ),
+            ("a key the file lacks", &[("two-keys", ABSENT)], None),
+            (
+                "a subkey in another repo's file",
+                &[("two-keys", PINNED), ("other-key", OTHER)],
+                Some(&[&[PINNED], &[OTHER]]),
+            ),
+        ];
+        for (name, repos, trusted) in cases {
+            let home = tempfile::tempdir().unwrap();
+            let keyring = |i: usize| home.path().join(format!("repo{i}.gpg"));
+            let mut contract = test_contract();
+            contract.native_deps = deps_with_repo("debian:trixie-slim");
+            let list = &mut contract.native_deps.apt_repos;
+            list.resize(repos.len(), list[0].clone());
+            for (i, (repo, (file, pin))) in list.iter_mut().zip(repos).enumerate() {
+                repo.key_url = format!(
+                    "file://{}/tests/fixtures/deployment/{file}.asc",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                repo.key_fingerprint = (*pin).into();
+                repo.keyring = keyring(i).display().to_string();
+            }
+
+            let image = generate_runtime_stage(&contract).unwrap();
+            let (stage, _) = image.split_once("\n\n").unwrap();
+            let (_, commands) = stage
+                .split_once("ca-certificates curl gnupg \\\n    && ")
+                .unwrap();
+            let commands = commands
+                .strip_suffix(" \\\n    && rm -rf /var/lib/apt/lists/*")
+                .unwrap();
+            let key_file = home.path().join("repo-key").display().to_string();
+            let sh = |script: &str| {
+                std::process::Command::new("sh")
+                    .args(["-c", script])
+                    .env("GNUPGHOME", home.path())
+                    .env("TMPDIR", home.path())
+                    .output()
+                    .unwrap()
+            };
+            let run = sh(&commands.replace("/tmp/repo-key", &key_file));
+            assert_eq!(run.status.success(), trusted.is_some(), "{name}: {run:?}");
+            let Some(trusted) = trusted else { continue };
+            for (i, want) in trusted.iter().enumerate() {
+                let shown = sh(&format!(
+                    "gpg --show-keys --with-colons {}",
+                    keyring(i).display()
+                ));
+                let shown = String::from_utf8(shown.stdout).unwrap();
+                let held: Vec<&str> = shown
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("fpr:::::::::")?.strip_suffix(':'))
+                    .collect();
+                assert_eq!(held, *want, "{name}: keyring {i}");
+            }
+        }
     }
 
     /// Every line that directly follows a `marker` line in `text`.
@@ -916,35 +1090,36 @@ mod tests {
     fn a_production_image_carries_no_fetch_or_network_tools() {
         let mut contract = test_contract();
         contract.native_deps = deps_with_repo("debian:trixie-slim");
-        let cases = [
-            ("production with a repo", contract.clone(), true),
-            ("production, no deps", test_contract(), false),
-        ];
-        for (name, contract, purges) in cases {
-            let text = generate_dockerfile(&contract, None).unwrap();
-            for tool in ["netcat-openbsd", "iputils-ping"] {
-                assert!(!text.contains(tool), "{name} installs {tool}:\n{text}");
+        let mut listed = contract.clone();
+        listed.native_deps.apt_packages.push("curl".into());
+
+        for (name, contract, curl) in [
+            ("no deps", test_contract(), false),
+            ("a repo", contract.clone(), false),
+            ("curl listed", listed, true),
+        ] {
+            for text in [
+                generate_dockerfile(&contract, None).unwrap(),
+                generate_runtime_stage(&contract).unwrap(),
+            ] {
+                // Everything from the last FROM is the image that ships.
+                let shipped = &text[text.rfind("\nFROM ").unwrap()..];
+                for tool in ["netcat-openbsd", "iputils-ping", "gnupg", "apt-mark"] {
+                    assert!(!shipped.contains(tool), "{name} has {tool}:\n{text}");
+                }
+                assert_eq!(shipped.contains("curl"), curl, "{name}:\n{text}");
             }
-            assert!(
-                !text.contains("CMD curl"),
-                "{name} healthcheck uses curl:\n{text}"
-            );
-            assert_eq!(
-                text.contains("apt-get purge -y --auto-remove curl gnupg"),
-                purges,
-                "{name}:\n{text}"
-            );
         }
 
         let dev = contract.with_dev_profile();
         let text = generate_dockerfile(&dev, None).unwrap();
-        for tool in ["curl", "netcat-openbsd", "iputils-ping", "gnupg"] {
+        let text = &text[text.rfind("\nFROM ").unwrap()..];
+        for tool in ["curl", "netcat-openbsd", "iputils-ping"] {
             assert!(
                 text.contains(tool),
                 "a development image keeps {tool}:\n{text}"
             );
         }
-        assert!(!text.contains("apt-get purge"), "{text}");
     }
 
     /// hadolint reads a pragma only from the line directly above the
@@ -962,7 +1137,10 @@ mod tests {
             for (name, text) in [("dockerfile", &dockerfile), ("runtime stage", &runtime)] {
                 assert_eq!(
                     lines_after(text, "# hadolint ignore=DL3008"),
-                    ["RUN apt-get update && apt-get install -y --no-install-recommends \\"],
+                    vec![
+                        "RUN apt-get update && apt-get install -y --no-install-recommends \\";
+                        1 + usize::from(!contract.native_deps.apt_repos.is_empty())
+                    ],
                     "{name}:\n{text}"
                 );
                 assert!(

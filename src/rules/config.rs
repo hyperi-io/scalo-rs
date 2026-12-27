@@ -36,7 +36,10 @@ fn default_name() -> String {
     DEFAULT_RULE_SET_NAME.to_string()
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
 fn is_false(value: &bool) -> bool {
     !*value
 }

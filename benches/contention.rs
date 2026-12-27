@@ -10,7 +10,7 @@
 //! A time per call that rises with the thread count is contention on state the
 //! threads share. Pin the process to the cores under test with `taskset`.
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "each bench uses part of the shared file")]
 #[path = "support/scaling.rs"]
 mod scaling;
 

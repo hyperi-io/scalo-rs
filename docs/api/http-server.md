@@ -59,7 +59,7 @@ let server = HttpServer::new(HttpServerConfig::default());
 let app = Router::new()
     .route("/whoami", get(|| async { "my-app" }));
 
-server.serve_with_shutdown(app, shutdown.cancelled()).await?;
+server.serve_with_shutdown(app, shutdown.cancelled_owned()).await?;
 ```
 
 The probe and (opt-in) `/config` routes are merged onto your
@@ -70,11 +70,9 @@ router internally by `serve` / `serve_with_shutdown` / `serve_with_handle`
 
 ## Ready flag
 
-The ready flag is an `Arc<AtomicBool>`, true from construction, that the
-server hands out via `ready_flag()`. The shutdown handler clears it before draining traffic,
-so K8s sees `/readyz` flip to 503 BEFORE the cancellation token starts
-draining work. That is what avoids in-flight requests dying mid-flight
-during a rolling deploy.
+The ready flag is an `Arc<AtomicBool>`, true from construction, that the server hands out via `ready_flag()`. Shutdown clears it, stops accepting and drains the open requests.
+
+Kubernetes takes a terminating pod out of the endpoints, but requests still arrive for a few seconds. `run_app` and `install_signal_handler` keep serving through a [pre-stop delay](../core-pillars/shutdown.md) before they cancel the token, and `/readyz` keeps its answer. An app that passes its own shutdown future waits before it resolves.
 
 ```rust
 let flag = server.ready_flag();
@@ -85,7 +83,7 @@ flag.store(true, Ordering::Release);
 
 ### Graceful shutdown
 
-`serve_with_shutdown` takes any `Future<Output = ()>`. The typical wiring is `shutdown_token.cancelled()`. axum drains in-flight requests, then the future returns.
+`serve_with_shutdown` takes a `Future<Output = ()> + Send + 'static`, such as `shutdown_token.cancelled_owned()`. Once it resolves, the server drains open requests for up to `shutdown_timeout_ms`, then returns.
 
 For test wiring or programmatic shutdown, `serve_with_handle` returns a `ShutdownHandle` you can call `.shutdown()` on plus a `ServerFuture` you await for the drain.
 
@@ -125,7 +123,7 @@ http_server:
   request_timeout_ms: 30000
   max_connections: 10000          # in-flight requests, excess requests queue
   max_open_connections: 10000     # open sockets, excess closed at accept, 0 none
-  header_read_timeout_ms: 30000   # time to send a request's headers (HTTP/1), 0 none
+  header_read_timeout_ms: 30000   # HTTP/1: time to send a request's headers. Any connection: time to sit idle. 0 none
   max_body_bytes: 16777216        # 413 past this, 0 turns the cap off
   enable_health_endpoints: true
   enable_config_endpoint: false   # opt-in -- exposes redacted /config
@@ -134,7 +132,7 @@ http_server:
 
 `max_body_bytes` applies to every route, so a handler that takes the body through a custom extractor or streams it is capped too. A declared `Content-Length` over the limit is answered 413 before the handler runs. A `tls` section turns on TLS, see [TLS](#tls).
 
-A connection over `max_open_connections` is closed at accept and counted in `http_server_connections_closed_total{server, reason="over_limit"}`. With TLS, up to as many again may be mid-handshake, and one past that counts `reason="handshakes_over_limit"`. A client that hasn't sent its headers within `header_read_timeout_ms`, the next request's on a kept-alive connection included, is closed.
+A connection over `max_open_connections` is closed at accept (after the handshake with TLS) and counted in `http_server_connections_closed_total{server, reason="over_limit"}`. With TLS, up to as many again may be mid-handshake, and one past that counts `reason="handshakes_over_limit"`. An HTTP/1 client that hasn't sent its headers within `header_read_timeout_ms`, the next request's on a kept-alive connection included, is closed, and so is an HTTP/2 connection with no request open for that long.
 
 ---
 

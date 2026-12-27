@@ -105,10 +105,6 @@ impl EnrichmentTable {
 
     /// Set the cache's entry count.
     #[inline]
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a cache size fits an f64 gauge exactly to 2^53"
-    )]
     pub fn set_cache_size(&self, size: usize) {
         self.size.set(size as f64);
     }

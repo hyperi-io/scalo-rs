@@ -45,6 +45,8 @@ pub struct Spool {
     packed: Vec<u8>,
     /// Decompresses each pop under the codec its entry names.
     decoders: Decoders,
+    /// Where the front record starts, once a peek has decoded it.
+    peeked: Option<yaque::QueueState>,
     full: FullDisk,
     metrics: StoreMetrics,
     /// The open queue's shared half, for the timed sync.
@@ -144,6 +146,7 @@ impl Spool {
             compressor,
             packed: Vec::new(),
             decoders: Decoders::default(),
+            peeked: None,
             full,
             metrics,
             cell,
@@ -178,6 +181,7 @@ impl Spool {
         *self.cell.lock() = None;
         self.len = 0;
         self.bytes = 0;
+        self.peeked = None;
         report_depth(self.len);
         spool_codec::quarantine(&self.config.path, trigger, reason)?;
         let (sender, receiver) = open_queue(
@@ -186,6 +190,7 @@ impl Spool {
             options(&self.config),
         )?;
         *self.cell.lock() = Some(sender.shared());
+        self.metrics.disk(sender.disk_bytes());
         self.queue = Some(Queue { sender, receiver });
         Ok(())
     }
@@ -395,6 +400,8 @@ impl Spool {
             queue.receiver.commit(usize::from(commit), guard);
             self.metrics
                 .reserved(queue.receiver.reserved_bytes(), false);
+            // A commit deletes the segment it ends.
+            self.metrics.disk(queue.sender.disk_bytes());
         }
     }
 
@@ -408,6 +415,11 @@ impl Spool {
             spool_codec::unframe(&queue.receiver.taken()[0]).map_err(Unreadable::Damaged)?;
         self.decoders
             .decode_into(&entry, out, spool_codec::PREVIOUS_DECODE_CAP)
+    }
+
+    /// Where the front record starts.
+    fn front(&self) -> Option<yaque::QueueState> {
+        self.queue.as_ref().map(|queue| queue.receiver.front())
     }
 
     /// Whether a front record that can't be returned stays there.
@@ -443,6 +455,7 @@ impl Spool {
     /// to the next record. Under `Hold` it returns `Corrupted` and the record
     /// stays.
     pub async fn peek(&mut self) -> Result<Option<Vec<u8>>> {
+        self.peeked = None;
         let mut out = Vec::new();
         loop {
             let Some(written) = self.read_front()? else {
@@ -451,6 +464,7 @@ impl Spool {
             match self.decode_front(&mut out) {
                 Ok(()) => {
                     self.finish(false);
+                    self.peeked = self.front();
                     return Ok(Some(out));
                 }
                 Err(Unreadable::Damaged(error)) => self.drop_damaged(written, &error)?,
@@ -473,7 +487,7 @@ impl Spool {
     /// Returns an error if an I/O error occurs, and under the `Hold` policy
     /// for an item [`peek`](Self::peek) could not return, which stays.
     pub async fn pop(&mut self) -> Result<()> {
-        if self.holds() {
+        if self.holds() && (self.peeked.is_none() || self.peeked != self.front()) {
             return self.pop_front_into(&mut Vec::new()).await.map(|_| ());
         }
         if let Some(written) = self.read_front()? {
@@ -505,6 +519,7 @@ impl Spool {
     /// the next record. Under `Hold` it returns `Corrupted` and the record
     /// stays.
     pub async fn pop_front_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        self.peeked = None;
         loop {
             let Some(written) = self.read_front()? else {
                 return Ok(false);
@@ -541,7 +556,8 @@ impl Spool {
     /// [`SetAside::whole_segment`]. On a filesystem with no hard links a segment
     /// is renamed, so a kill in between reads on from the next one.
     ///
-    /// Blocks its thread for a few disk syncs.
+    /// Blocks its thread for a few disk syncs, and to count the queue again when
+    /// a whole segment goes or none are left.
     ///
     /// # Errors
     ///
@@ -614,7 +630,14 @@ impl Spool {
             tracing::warn!(error = %e, "cannot release the spool's drained segment");
         }
         self.taken(usize::try_from(stored).unwrap_or(usize::MAX));
+        if self.len == 0 {
+            // A segment no read could count at open may be readable now.
+            self.recount();
+        }
         self.release_drained();
+        if let Some(queue) = &self.queue {
+            self.metrics.disk(queue.sender.disk_bytes());
+        }
         Ok(kept.set_aside(front.position, stored, false))
     }
 
@@ -1285,46 +1308,73 @@ mod tests {
 
     /// A damaged header in the newest segment keeps every record before it.
     /// The open copies the segment from that header on into a `corrupt-*`
-    /// directory, cuts it off, and takes new records after it.
+    /// directory, cuts it off, and takes new records after it. A damaged
+    /// header among records already read cuts nothing.
     #[tokio::test]
     async fn a_damaged_header_in_the_newest_segment_is_kept_aside_at_open() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("damaged-header");
-        let config = SpoolConfig::new(&path);
         let records: Vec<Vec<u8>> = (0..10)
             .map(|i| format!("record-{i}").into_bytes())
             .collect();
-        let mut spool = Spool::open(config.clone()).await.unwrap();
-        for record in &records {
-            spool.push(record).await.unwrap();
-        }
-        drop(spool);
-        let entry = 4 + spool_codec::PREFIX_LEN + records[0].len();
-        let segment = path.join("0.q");
-        let mut bytes = std::fs::read(&segment).unwrap();
-        // A parity bit of record 4's header.
-        bytes[4 * entry] ^= 0x04;
-        std::fs::write(&segment, &bytes).unwrap();
+        // (records read before the restart, records read after it), record 4 damaged
+        let rows = [
+            (0, 0..4),
+            (3, 3..4),
+            (4, 4..4),
+            (5, 5..10),
+            (6, 6..10),
+            (10, 10..10),
+        ];
+        for (before, after) in rows {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("damaged-header");
+            let config = SpoolConfig::new(&path);
+            let mut spool = Spool::open(config.clone()).await.unwrap();
+            for record in &records {
+                spool.push(record).await.unwrap();
+            }
+            for _ in 0..before {
+                spool.pop().await.unwrap();
+            }
+            drop(spool);
+            let entry = 4 + spool_codec::PREFIX_LEN + records[0].len();
+            let segment = path.join("0.q");
+            let mut bytes = std::fs::read(&segment).unwrap();
+            // A parity bit of record 4's header.
+            bytes[4 * entry] ^= 0x04;
+            std::fs::write(&segment, &bytes).unwrap();
 
-        let mut spool = Spool::open(config).await.unwrap();
-        assert_eq!(spool.len(), 4);
-        for record in &records[..4] {
-            assert_eq!(spool.pop_front().await.unwrap().as_ref(), Some(record));
+            let mut spool = Spool::open(config).await.unwrap();
+            assert_eq!(spool.len(), after.len(), "{before} read before");
+            for record in &records[after.clone()] {
+                assert_eq!(
+                    spool.pop_front().await.unwrap().as_ref(),
+                    Some(record),
+                    "{before} read before"
+                );
+            }
+            assert_eq!(spool.pop_front().await.unwrap(), None, "{before}");
+            let kept: Vec<_> = std::fs::read_dir(&path)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("corrupt-"))
+                .collect();
+            if after.end == 4 {
+                assert_eq!(kept.len(), 1, "{before}: one corrupt-* directory");
+                assert_eq!(
+                    std::fs::read(kept[0].path().join("0.q")).unwrap(),
+                    bytes[4 * entry..],
+                    "{before}: the bytes from the damaged header on are kept"
+                );
+            } else {
+                assert!(kept.is_empty(), "{before}: nothing unread is damaged");
+            }
+            spool.push(b"after").await.unwrap();
+            assert_eq!(
+                spool.pop_front().await.unwrap(),
+                Some(b"after".to_vec()),
+                "{before}"
+            );
         }
-        assert_eq!(spool.pop_front().await.unwrap(), None);
-        let kept: Vec<_> = std::fs::read_dir(&path)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("corrupt-"))
-            .collect();
-        assert_eq!(kept.len(), 1, "one corrupt-* directory");
-        assert_eq!(
-            std::fs::read(kept[0].path().join("0.q")).unwrap(),
-            bytes[4 * entry..],
-            "the bytes from the damaged header on are kept"
-        );
-        spool.push(b"after").await.unwrap();
-        assert_eq!(spool.pop_front().await.unwrap(), Some(b"after".to_vec()));
     }
 
     /// A header damaged on disk quarantines the queue on read. The old

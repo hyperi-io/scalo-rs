@@ -170,7 +170,7 @@ fn read_vm_rss(proc_self: &Path) -> Option<u64> {
 
 /// The pages Windows holds resident for this process.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a Windows API call")]
 fn process_working_set() -> Option<u64> {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows::Win32::System::Threading::GetCurrentProcess;
@@ -190,7 +190,7 @@ fn process_working_set() -> Option<u64> {
 
 /// This process's resident size, the figure macOS `task_info` reports.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a libc call")]
 fn task_resident_size() -> Option<u64> {
     let pid = libc::c_int::try_from(std::process::id()).ok()?;
     let size = libc::c_int::try_from(size_of::<libc::proc_taskinfo>()).ok()?;

@@ -70,7 +70,7 @@ fn cpu_work(seed: u64, iters: u64) -> u64 {
 ///
 /// USER_HZ is 100 on every supported Linux target. Reading it via `sysconf`
 /// needs `unsafe`, which this crate forbids, so it is hard-coded with a note.
-#[allow(clippy::cast_precision_loss)] // tick counts are tiny; f64 is exact here
+#[expect(clippy::cast_precision_loss, reason = "a tick count is far below 2^52")]
 fn process_cpu_seconds() -> f64 {
     const USER_HZ: f64 = 100.0;
     let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {

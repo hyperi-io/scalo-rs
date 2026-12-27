@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Buf;
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use prost::{Message, Name};
-use tonic::Status;
 use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
+use tonic::{Code, Status};
 use tonic_prost::{ProstDecoder, ProstEncoder};
+
+use super::proto;
 
 /// The fields of every message the services carry, written by build.rs from
 /// the proto descriptors.
@@ -33,6 +35,9 @@ mod schema {
 
 /// The `max_batch_records` default.
 pub(crate) const DEFAULT_MAX_BATCH_RECORDS: usize = 1_000_000;
+
+/// How the refusal of a message over the cap starts.
+pub(crate) const OVER_CAP: &str = "gRPC message holds";
 
 /// prost's nesting limit below the root, past which it refuses a message anyway.
 const MAX_DEPTH: u32 = 100;
@@ -124,7 +129,19 @@ where
         BoundedDecoder {
             prost: ProstDecoder::default(),
             message: schema::message_index(U::PACKAGE, U::NAME),
+            over_cap: over_cap::<U>(),
         }
+    }
+}
+
+/// The code for an `M` over the cap. A scalo sender goes on record by record
+/// after `OutOfRange`. A Vector client drops the whole push after it, though each
+/// event may fit, so a Vector message gets the code that client sends again.
+fn over_cap<M: Name>() -> Code {
+    if M::PACKAGE == proto::Batch::PACKAGE {
+        Code::OutOfRange
+    } else {
+        Code::ResourceExhausted
     }
 }
 
@@ -134,6 +151,8 @@ pub(crate) struct BoundedDecoder<U> {
     prost: ProstDecoder<U>,
     /// `U` in `schema::MESSAGES`, which holds every message the services carry.
     message: Option<usize>,
+    /// The code for a message over the cap.
+    over_cap: Code,
 }
 
 impl<U: Message + Default> Decoder for BoundedDecoder<U> {
@@ -142,7 +161,8 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<U>, Status> {
         if let Some(message) = self.message {
-            refuse_over(message, buf.chunk(), buf.remaining(), max_entries())?;
+            let (wire, len) = (buf.chunk(), buf.remaining());
+            refuse_over(message, wire, len, max_entries(), self.over_cap)?;
         }
         self.prost.decode(buf)
     }
@@ -152,25 +172,31 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
     }
 }
 
-/// `ResourceExhausted` for a message of more than `max` entries, `Internal`
-/// (prost's code) for one that doesn't parse. `chunk` is the whole message,
-/// as tonic decodes from one contiguous buffer.
-fn refuse_over(message: usize, chunk: &[u8], len: usize, max: usize) -> Result<(), Status> {
+/// `over_cap` for a message of more than `max` entries, and `Internal` (prost's
+/// code) for one that doesn't parse. `chunk` is the whole message, as tonic
+/// decodes from one contiguous buffer.
+fn refuse_over(
+    message: usize,
+    chunk: &[u8],
+    len: usize,
+    max: usize,
+    over_cap: Code,
+) -> Result<(), Status> {
     if chunk.len() < len {
         return Err(Status::internal("gRPC message split across buffers"));
     }
     match entries(message, chunk, MAX_DEPTH) {
         None => Err(Status::internal("failed to decode gRPC message")),
-        Some(n) if n > max => Err(Status::resource_exhausted(format!(
-            "gRPC message holds {n} repeated entries, over max_batch_records ({max})"
-        ))),
+        Some(n) if n > max => Err(Status::new(
+            over_cap,
+            format!("{OVER_CAP} {n} repeated entries, over max_batch_records ({max})"),
+        )),
         Some(_) => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::proto;
     use super::*;
 
     fn index<M: Name>() -> usize {
@@ -264,18 +290,16 @@ mod tests {
     fn refuses_past_the_cap_before_decoding() {
         let wire = batch(4, 1);
         let batch = index::<proto::Batch>();
-        for (max, code) in [
-            (8, None),
-            (7, Some(tonic::Code::ResourceExhausted)),
-            (usize::MAX, None),
-        ] {
-            let got = refuse_over(batch, &wire, wire.len(), max).err();
+        let over = over_cap::<proto::Batch>();
+        assert_eq!(over, Code::OutOfRange);
+        for (max, code) in [(8, None), (7, Some(over)), (usize::MAX, None)] {
+            let got = refuse_over(batch, &wire, wire.len(), max, over).err();
             assert_eq!(got.map(|s| s.code()), code, "max {max}");
         }
-        let split = refuse_over(batch, &wire[..2], wire.len(), 100).err();
-        assert_eq!(split.map(|s| s.code()), Some(tonic::Code::Internal));
-        let bad = refuse_over(batch, &[0x0a, 0xff], 2, 100).err();
-        assert_eq!(bad.map(|s| s.code()), Some(tonic::Code::Internal));
+        let split = refuse_over(batch, &wire[..2], wire.len(), 100, over).err();
+        assert_eq!(split.map(|s| s.code()), Some(Code::Internal));
+        let bad = refuse_over(batch, &[0x0a, 0xff], 2, 100, over).err();
+        assert_eq!(bad.map(|s| s.code()), Some(Code::Internal));
     }
 
     /// 16 MiB of empty records, which prost would build about 800 MiB for, is
@@ -289,11 +313,9 @@ mod tests {
             &wire,
             wire.len(),
             DEFAULT_MAX_BATCH_RECORDS,
+            Code::OutOfRange,
         );
-        assert_eq!(
-            refused.err().map(|s| s.code()),
-            Some(tonic::Code::ResourceExhausted)
-        );
+        assert_eq!(refused.err().map(|s| s.code()), Some(Code::OutOfRange));
     }
 
     #[test]
@@ -390,19 +412,21 @@ mod tests {
         }
 
         /// One event of empty log fields is counted field by field, so it's
-        /// refused at the cap however few events carry them.
+        /// refused at the cap however few events carry them. The code is one a
+        /// Vector client sends the push again after.
         #[test]
         fn one_event_of_empty_fields_is_refused_past_the_cap() {
             let fields = [0x0a, 0x00].repeat(600_000);
             let wire = len_field(1, &len_field(1, &fields));
             assert_eq!(entries_of::<PushEventsRequest>(&wire), Some(600_001));
             let request = index::<PushEventsRequest>();
-            let refused = refuse_over(request, &wire, wire.len(), 600_000);
+            let over = over_cap::<PushEventsRequest>();
+            let refused = refuse_over(request, &wire, wire.len(), 600_000, over);
             assert_eq!(
                 refused.err().map(|s| s.code()),
-                Some(tonic::Code::ResourceExhausted)
+                Some(Code::ResourceExhausted)
             );
-            assert!(refuse_over(request, &wire, wire.len(), 600_001).is_ok());
+            assert!(refuse_over(request, &wire, wire.len(), 600_001, over).is_ok());
         }
 
         /// Lists nested past prost's limit fail to parse, not overflow the stack.

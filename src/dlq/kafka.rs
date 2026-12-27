@@ -31,14 +31,15 @@
 //! With no backend beside Kafka, an entry the broker refuses for its size is
 //! refused for good, and the barrier says so with `DlqError::Refused`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tracing::{debug, error, info, warn};
 
-use crate::transport::KafkaConfig;
-use crate::transport::kafka::{KafkaProducer, ProducerProfile};
+use crate::transport::kafka::{KafkaProducer, ProducerProfile, UndeliveredMessage};
+use crate::transport::{KafkaConfig, TransportResult};
 
 use super::config::{DlqRouting, KafkaDlqConfig};
 use super::entry::DlqEntry;
@@ -46,6 +47,10 @@ use super::error::{DlqError, RefusedEntries};
 
 /// How long a barrier waits for the reports of the messages it purged.
 const PURGE_REPORT_WAIT: Duration = Duration::from_secs(5);
+
+/// Payload bytes the writes between two barriers keep to send again. Past it
+/// an entry stays lost.
+const MAX_RESEND_BYTES: usize = 16 * 1024 * 1024;
 
 /// Why the broker never acked an entry Kafka queued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +75,10 @@ impl Unacked {
 pub struct KafkaDlqInner {
     /// Shared with the blocking task a barrier waits on.
     producer: Arc<KafkaProducer>,
+    /// Sends each entry in a batch of its own, built when the broker first
+    /// refuses a shared one.
+    lone_producer: Option<Arc<KafkaProducer>>,
+    kafka_config: Box<KafkaConfig>,
     /// How long a barrier waits for the broker to ack everything queued.
     ack_wait: Duration,
     routing: DlqRouting,
@@ -85,10 +94,15 @@ pub struct KafkaDlqInner {
     durable_losses: u64,
     /// Those of `durable_losses` the broker refused for good.
     refused: RefusedEntries,
+    /// Those the broker refused for the size of the batch they shared, for the
+    /// next barrier to send again.
+    shared: Vec<UndeliveredMessage>,
     /// Whether a later backend takes what the broker never acked.
     hand_on: bool,
     /// Whether Kafka is the only backend, so nothing takes what the broker refuses.
     alone: bool,
+    /// Whether an entry is cut to [`DlqEntry::kafka_limit`].
+    cuts: bool,
     /// Entries the broker never acked, until the drain takes them to hand on.
     returned: Vec<(Unacked, DlqEntry)>,
 }
@@ -137,6 +151,8 @@ impl KafkaDlqInner {
 
         Ok(Self {
             producer: Arc::new(producer),
+            lone_producer: None,
+            kafka_config: Box::new(kafka_config.clone()),
             ack_wait: Duration::from_millis(dlq_config.send_timeout_ms),
             routing: dlq_config.routing,
             topic_suffix: dlq_config.topic_suffix.clone(),
@@ -147,8 +163,10 @@ impl KafkaDlqInner {
             queued_before_failure: 0,
             durable_losses: 0,
             refused: RefusedEntries::default(),
+            shared: Vec::new(),
             hand_on: false,
             alone: false,
+            cuts: false,
             returned: Vec::new(),
         })
     }
@@ -165,10 +183,22 @@ impl KafkaDlqInner {
         self.alone = true;
     }
 
+    /// Queue only the start of a large entry, since a backend beside this one
+    /// keeps it whole.
+    pub(crate) fn cut_oversize(&mut self) {
+        self.cuts = true;
+    }
+
+    /// Whether this backend takes only the start of `entry`'s payload.
+    pub(crate) fn cuts(&self, entry: &DlqEntry) -> bool {
+        self.cuts && entry.payload.len() > entry.kafka_limit(self.entry_ceiling())
+    }
+
     /// Charge the delivery failures reported since the last call to the
     /// entries only Kafka holds: handed back when a later backend takes them,
-    /// counted lost when none does.
-    fn reap(&mut self) {
+    /// counted lost when none does. At most `resend_bytes` of the entries
+    /// refused in a shared batch are kept to send again.
+    fn reap(&mut self, resend_bytes: usize) {
         let undelivered = self.producer.take_undelivered();
         let failed = undelivered.len() as u64;
         let charged = failed.min(self.sole_custody);
@@ -184,10 +214,14 @@ impl KafkaDlqInner {
             // A loss charged by count alone can't be pinned to an entry, so it stays one a retry may land.
             if self.alone && charged == failed {
                 let ceiling = self.producer.batch_ceiling();
-                for message in &undelivered {
-                    // A smaller entry can be refused for the batch it shared, and lands on its own.
-                    if message.too_large && message.payload.len() > ceiling {
+                let mut kept: usize = self.shared.iter().map(|m| m.payload.len()).sum();
+                for message in undelivered.into_iter().filter(|m| m.too_large) {
+                    // Over `batch.size` it travelled alone, so the refusal is its own.
+                    if message.payload.len() > ceiling {
                         self.refused.push(&message.payload);
+                    } else if kept + message.payload.len() <= resend_bytes {
+                        kept += message.payload.len();
+                        self.shared.push(message);
                     }
                 }
             }
@@ -251,37 +285,61 @@ impl KafkaDlqInner {
     /// Takes the delivery failures reported since the last write first, so
     /// the payloads they hold never outgrow what the producer had queued.
     pub async fn send_batch(&mut self, batch: &[DlqEntry]) -> Result<(), DlqError> {
-        self.reap();
+        self.reap(MAX_RESEND_BYTES);
         let mut queued = 0;
-        let result = self.enqueue(batch, &mut queued);
+        let result = batch.iter().try_for_each(|entry| {
+            self.enqueue(entry, |producer, topic, payload| {
+                producer.send(topic, None, payload)
+            })?;
+            queued += 1;
+            Ok(())
+        });
         self.sole_custody += queued as u64;
         self.queued_before_failure = if result.is_err() { queued } else { 0 };
         result
     }
 
-    fn enqueue(&self, batch: &[DlqEntry], queued: &mut usize) -> Result<(), DlqError> {
-        for entry in batch {
-            let topic = self.resolve_topic(entry);
-            let payload = serde_json::to_vec(entry)
-                .map_err(|e| DlqError::Serialization(format!("DLQ serialise: {e}")))?;
+    /// Queue `entries`, which another backend holds, so one the broker never
+    /// takes is no loss.
+    pub(crate) fn send_copies(&self, entries: &[DlqEntry]) {
+        for entry in entries {
+            // `enqueue` logs and counts the failure.
+            let _ = self.enqueue(entry, KafkaProducer::send_copy);
+        }
+    }
 
-            match self.producer.send(&topic, None, &payload) {
-                Ok(()) => {
-                    *queued += 1;
-                    self.entries_written.fetch_add(1, Ordering::Relaxed);
-                    debug!(topic = %topic, reason = %entry.reason, "DLQ entry queued to Kafka");
-                }
-                Err(e) => {
-                    self.write_errors.fetch_add(1, Ordering::Relaxed);
-                    error!(
-                        error = %e,
-                        topic = %topic,
-                        "Failed to queue DLQ entry to Kafka"
-                    );
-                    return Err(DlqError::Kafka(format!("DLQ send failed: {e}")));
-                }
+    fn enqueue(
+        &self,
+        whole: &DlqEntry,
+        send: impl FnOnce(&KafkaProducer, &str, &[u8]) -> TransportResult<()>,
+    ) -> Result<(), DlqError> {
+        let mut entry = Cow::Borrowed(whole);
+        if self.cuts {
+            let max = whole.kafka_limit(self.entry_ceiling());
+            // `truncate_to` leaves a payload of half the limit as it is.
+            if whole.payload.len() > max / 2 {
+                entry = Cow::Owned(whole.start(max));
             }
         }
+        let topic = self.resolve_topic(&entry);
+        let payload = serde_json::to_vec(&entry)
+            .map_err(|e| DlqError::Serialization(format!("DLQ serialise: {e}")))?;
+
+        if let Err(e) = send(&self.producer, &topic, &payload) {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            error!(
+                error = %e,
+                topic = %topic,
+                "Failed to queue DLQ entry to Kafka"
+            );
+            return Err(DlqError::Kafka(format!("DLQ send failed: {e}")));
+        }
+        #[cfg(feature = "metrics")]
+        if entry.payload.len() < whole.payload.len() {
+            ::metrics::counter!("dlq_payload_truncated_total").increment(1);
+        }
+        self.entries_written.fetch_add(1, Ordering::Relaxed);
+        debug!(topic = %topic, reason = %entry.reason, "DLQ entry queued to Kafka");
         Ok(())
     }
 
@@ -290,7 +348,8 @@ impl KafkaDlqInner {
     /// Kafka holds.
     ///
     /// The wait runs on the blocking pool for up to `kafka.send_timeout_ms`.
-    /// Whatever is still unacked then is purged, which adds up to 5 s. An
+    /// Whatever is still unacked then is purged, which adds up to 5 s. Entries
+    /// refused in a shared batch are sent again, with the same bound. An
     /// entry the broker refused or never acked is handed back through
     /// `take_returned` when a later backend takes such entries, and counted
     /// as lost otherwise. An entry in flight to a stalled broker at the purge
@@ -302,9 +361,9 @@ impl KafkaDlqInner {
     ///
     /// `DlqError::Refused` when Kafka is the only backend, every report is in,
     /// and every entry lost since the previous barrier is one the broker
-    /// refused for its size: one larger than `batch.size`, so it travelled
-    /// alone. `DlqError::Kafka` when any other entry lost since then was held
-    /// by Kafka alone, or the blocking task failed.
+    /// refused for its size, sent by itself. `DlqError::Kafka` when any other
+    /// entry lost since then was held by Kafka alone, or the blocking task
+    /// failed.
     pub async fn flush_durable(&mut self) -> Result<(), DlqError> {
         let producer = Arc::clone(&self.producer);
         let ack_wait = self.ack_wait;
@@ -318,10 +377,14 @@ impl KafkaDlqInner {
         .await
         .map_err(|e| DlqError::Kafka(format!("DLQ durable flush task failed: {e}")))?;
 
-        self.reap();
+        self.reap(usize::MAX);
+        let shared = std::mem::take(&mut self.shared);
         // Every report is in, so what is left in custody was acked.
         if drained {
             self.sole_custody = 0;
+            if !shared.is_empty() {
+                self.resend_alone(shared).await?;
+            }
         } else {
             warn!(
                 pending = self.sole_custody,
@@ -339,6 +402,57 @@ impl KafkaDlqInner {
                 "{lost} DLQ entries lost: the broker refused them or did not ack within {} ms",
                 self.ack_wait.as_millis()
             )));
+        }
+        Ok(())
+    }
+
+    /// Send each of `shared` again in a batch of its own, so the broker's answer
+    /// is about that entry alone. One that isn't answered in time stays lost.
+    async fn resend_alone(&mut self, shared: Vec<UndeliveredMessage>) -> Result<(), DlqError> {
+        let built = self.lone_producer.take();
+        let config = self.kafka_config.clone();
+        let ack_wait = self.ack_wait;
+        let sent = tokio::task::spawn_blocking(move || {
+            let producer = match built {
+                Some(producer) => producer,
+                None => Arc::new(KafkaProducer::keeping_undelivered(
+                    &(*config).with_override("batch.num.messages", "1"),
+                    ProducerProfile::LowLatency,
+                )?),
+            };
+            let queued = shared
+                .iter()
+                .filter(|m| producer.send(&m.topic, None, &m.payload).is_ok())
+                .count();
+            let mut is_settled = producer.drain_within(ack_wait);
+            if !is_settled {
+                producer.purge_outstanding();
+                is_settled = producer.drain_within(PURGE_REPORT_WAIT);
+            }
+            let undelivered = producer.take_undelivered();
+            let landed = if is_settled {
+                queued.saturating_sub(undelivered.len())
+            } else {
+                0
+            };
+            // One still owed a report is dropped, so a late one can't be read as the next resend's.
+            let producer = is_settled.then_some(producer);
+            Ok::<_, crate::transport::TransportError>((producer, landed, undelivered))
+        })
+        .await
+        .map_err(|e| DlqError::Kafka(format!("DLQ resend task failed: {e}")))?;
+        let (producer, landed, undelivered) =
+            sent.map_err(|e| DlqError::Kafka(format!("DLQ resend producer: {e}")))?;
+        self.lone_producer = producer;
+
+        debug!(
+            landed,
+            undelivered = undelivered.len(),
+            "Kafka DLQ entries refused in a shared batch sent again by themselves"
+        );
+        self.durable_losses = self.durable_losses.saturating_sub(landed as u64);
+        for message in undelivered.iter().filter(|m| m.too_large) {
+            self.refused.push(&message.payload);
         }
         Ok(())
     }
@@ -363,11 +477,6 @@ impl KafkaDlqInner {
     /// Entries the last failed `send_batch` queued before it stopped.
     pub(crate) fn queued_before_failure(&self) -> usize {
         self.queued_before_failure
-    }
-
-    /// Record that another backend also holds `entries` of the last batch.
-    pub(crate) fn share_custody(&mut self, entries: usize) {
-        self.sole_custody = self.sole_custody.saturating_sub(entries as u64);
     }
 
     /// Entries the barriers since the last call found lost.

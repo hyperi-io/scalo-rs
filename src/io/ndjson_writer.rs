@@ -268,6 +268,16 @@ impl NdjsonWriter {
         Ok(writer)
     }
 
+    /// Open the live file now if it isn't open, rather than at the next write.
+    #[cfg(feature = "dlq")]
+    pub(crate) fn ensure_open(&self) -> Result<(), std::io::Error> {
+        let mut target = self.target.lock();
+        if target.file.is_some() {
+            return Ok(());
+        }
+        self.open_live(&mut target, OpenMode::Append)
+    }
+
     /// Open the live file into `target`, reporting a cut partial line.
     fn open_live(&self, target: &mut Target, mode: OpenMode) -> Result<(), std::io::Error> {
         target.file = None;

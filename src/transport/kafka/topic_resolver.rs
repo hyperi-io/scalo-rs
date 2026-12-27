@@ -148,6 +148,15 @@ pub(super) fn add_pins(topics: &mut Vec<String>, pins: &[String]) {
     }
 }
 
+/// The topics to read while no listing has worked: the pins, sorted as a
+/// listing is, so one that adds no topic is no change.
+pub(super) fn pins_alone(pins: &[String]) -> Vec<String> {
+    let mut topics = Vec::new();
+    add_pins(&mut topics, pins);
+    topics.sort();
+    topics
+}
+
 // ============================================================================
 // Suppression Logic
 // ============================================================================
@@ -338,8 +347,8 @@ impl TopicResolver {
         shutdown: tokio_util::sync::CancellationToken,
     ) -> TopicRefreshHandle {
         let initial = self.resolve().unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "First topic listing failed, starting with no topics");
-            Vec::new()
+            tracing::warn!(error = %e, "First topic listing failed, starting with `topic_pins` alone");
+            pins_alone(&self.config.topic_pins)
         });
         Arc::new(self).refresh_from(initial, interval, shutdown)
     }

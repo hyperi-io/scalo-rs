@@ -75,6 +75,25 @@ pub(crate) fn is_sensitive_name(name: &str) -> bool {
     CONFIG_CREDENTIALS.matches(name, "")
 }
 
+/// Why a path or a reference that holds PEM text or a line break is refused.
+/// The value stays out of the error, because it can be a private key.
+#[allow(dead_code, reason = "read by the TLS and secrets features")]
+pub(crate) const NOT_A_PATH: &str = "it takes a file path, and holds PEM text or a line break";
+
+/// What every error about a pasted value says in place of it, [`NOT_A_PATH`]
+/// included.
+#[allow(dead_code, reason = "read by the TLS and YAML features")]
+pub(crate) const PASTED: &str = "PEM text or a line break";
+
+/// Whether `text`, where a path or a reference belongs, is PEM text or has a
+/// line break.
+#[allow(dead_code, reason = "called by the TLS and secrets features")]
+pub(crate) fn is_pasted_text(text: &[u8]) -> bool {
+    text.contains(&b'\n')
+        || text.contains(&b'\r')
+        || text.trim_ascii_start().starts_with(b"-----BEGIN ")
+}
+
 thread_local! {
     /// Per-thread serde-exposure flag. When set (via [`expose_during`])
     /// [`SensitiveString::serialize`] writes the inner value verbatim
@@ -574,7 +593,7 @@ mod tests {
     #[test]
     fn derived_struct_inlines_secret_marker() {
         #[derive(schemars::JsonSchema)]
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "the test reads some fields or none")]
         struct Cfg {
             host: String,
             password: SensitiveString,

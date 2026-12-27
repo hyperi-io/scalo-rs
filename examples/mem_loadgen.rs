@@ -79,7 +79,7 @@ fn main() {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(duration_secs);
     // Inter-arrival sleep target. We batch sleeps to keep overhead low.
-    #[allow(clippy::cast_precision_loss)] // rate_hz is small; exactness irrelevant
+    #[expect(clippy::cast_precision_loss, reason = "a rate is far below 2^52")]
     let per_op = Duration::from_secs_f64(1.0 / rate_hz as f64);
     let mut last_report = start;
 

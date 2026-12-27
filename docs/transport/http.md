@@ -29,9 +29,13 @@ transport:
 - `user:password@` in an endpoint URL is basic auth, and an endpoint with both that and `auth` is refused at build.
 - `headers` go on every request. Their values are secrets, like passwords and tokens: they serialise as `***REDACTED***`, are marked sensitive on the request, and never appear in `Debug`, an error or a log. A header the sender sets itself (`Content-Type`, `Content-Encoding`, the `auth` header) wins over one of the same name here. Env vars can't name a header with a `-` in it, so set `headers` in a file.
 - `user_agent` unset sends no `User-Agent`.
-- Logs, errors and `Debug` show each URL without its user name and password.
+- Logs, errors and `Debug` show each URL without its user name, password and query.
 
-## Request body
+<a name="request-body"></a>
+
+## Request URL and body
+
+A record's key goes below the endpoint's path, split at each `/`. Tabs and line breaks in it are dropped, its other characters are escaped and `.` and `..` segments are left out, so a key can't reach another path or add a query.
 
 `framing` is any [framing](framing.md) by name: `ndjson`, `json_array`, `json_wrapped` (records under `key`), `json_concat`, `single`, or one an app registered with `register_framing`. The body's `Content-Type` is the framing's. A block becomes one body per run of records with the same key, posted to `{endpoint}/{key}`. `single` posts each record as its own request.
 
@@ -92,7 +96,7 @@ Each status maps to an answer, and the answer tells the caller what to do with i
 | 408, 429, 5xx, a 2xx not in `success_status` | `RetryAfter(wait)` from `Retry-After`, else `Backpressured` | sends them again |
 | any other 3xx or 4xx | `Fatal(Config)` | keeps them until the endpoint or its credential is fixed |
 
-- A refused, reset or timed-out connection is `Backpressured`. A request that can't be built (a key that makes a bad URL) is `Reject`.
+- A refused, reset or timed-out connection is `Backpressured`. A request that can't be built is `Reject`.
 - A failed TLS handshake (an untrusted or misnamed certificate, a key off `tls.pin_sha256`, a client certificate the endpoint turns away, no version, suite or group in common) is not retried. When no other endpoint takes the body or is worth a retry, the answer is `Fatal(Config)` naming the `TlsFailure`.
 - `Retry-After` is taken in seconds or as an HTTP date, capped at `max_retry_after_ms`. A past date waits nothing. A `max_retry_after_ms` of 0 leaves the caller's own schedule in charge.
 - A listed 202 counts as stored. Left out of the list, it is sent again: accepted is not stored.
@@ -105,7 +109,7 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 
 - `proxy: none`, the default, connects directly whatever `HTTP_PROXY` says. `system` takes `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` from the environment, then fills what they leave unset from the machine WinHTTP proxy on Windows (`netsh winhttp set proxy`) or the System Settings proxies on macOS. With `system`, a loopback target (`127.0.0.0/8`, `::1` or `localhost`) is always dialled directly. A URL sends every request through that proxy, and `user:password@` in it is basic proxy auth, never logged.
 - Only an `http://` proxy is taken. An https endpoint goes through a CONNECT tunnel. A CONNECT the proxy refuses is `Backpressured`, so the batch is held and sent again: the proxy's policy is the operator's to fix and the records are fine, and many proxies allow CONNECT to port 443 only. Each refusal adds to `transport_proxy_refused_total`, the first of a run is logged with the proxy's status and the endpoint's port, and `is_healthy()` and the `transport:http` health check report not-ready until a send goes through. The gRPC transport takes the same `proxy` key.
-- Redirects are refused: a 3xx is `Fatal(Config)`, and the `Location` is never requested. `follow_redirects: true` follows up to 5 redirects within the endpoint's own scheme, host and port, so a credential never goes to a host the config didn't name. A 307 or 308 resends the body. A 301, 302 or 303 turns the POST into a body-less GET, which an intake answers with an error.
+- Redirects are rejected: a 3xx is `Fatal(Config)`, and the `Location` is never requested. `follow_redirects: true` follows up to 5 redirects, 307 and 308 alone because they send the body again, within the endpoint's own scheme, host and port, so a credential never goes to a host the config didn't name. A 301, 302 or 303 is `Fatal(Config)`, because following it would drop the body. A 3xx that isn't followed counts as delivered when `success_status` lists it, though the endpoint stored nothing, so list none.
 
 - `info` once at build: the endpoints, the `auth` kind, the header names, framing, compression, proxy kind and redirect setting.
 - `warn` per endpoint that fails a body, `error` when no endpoint takes it for a reason a retry won't fix, `debug` per body delivered, `trace` per record framed.
@@ -115,7 +119,7 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 
 `HttpTransport::builder(&config).resolver(Arc::new(routes)).start()` takes a `ConnectResolver`, asked at every connect where to dial an endpoint's host in place of DNS. It's code, not config, because the address is the app's runtime state. TLS still sends and checks the endpoint's host name, and `Host` names it.
 
-- An endpoint that names its port is dialled at that port, otherwise at the answer's port, or the scheme's default when that is 0. An IP address host is dialled as written.
+- An endpoint that names a port other than its scheme's default is dialled at that port, otherwise at the answer's port, or the scheme's default when that is 0. An IP address host is dialled as written.
 - A host the resolver has no answer for fails that endpoint, and the batch is sent again.
 - The sender keeps no idle connection, so a changed answer takes the next request, at the cost of a TCP and TLS handshake each.
 - A `proxy` other than `none` fails the build, since the proxy looks the name up itself.
@@ -130,4 +134,4 @@ Source: [../../src/transport/http/send.rs](../../src/transport/http/send.rs), [.
 
 These sections moved to the pages named below, and each heading keeps its old anchor.
 
-<a name="body-shape"></a>The request body section is now [Request body](#request-body).
+<a name="body-shape"></a>The request body section is now [Request URL and body](#request-url-and-body).

@@ -74,11 +74,7 @@ impl DlqBackend {
     /// [`super::orchestrator::Dlq::flush`]. Each backend honours the
     /// strongest durability it can express:
     ///
-    /// - **File**: `flush()` on the rotating writer. `file-rotate`
-    ///   doesn't expose the inner `File`, so we can't `fsync()` -- this
-    ///   only flushes to the kernel page cache, so power loss before
-    ///   write-back can still lose data. Limitation, tracked until
-    ///   `file-rotate` exposes a sync hook.
+    /// - **File**: in the kernel page cache, or on disk with `file.durable`.
     /// - **Kafka**: waits on the blocking pool, up to `kafka.send_timeout_ms`,
     ///   for the broker to ack every queued entry (per the producer's `acks`
     ///   config), then purges what is left. The entries only Kafka held that
@@ -101,33 +97,16 @@ impl DlqBackend {
         }
     }
 
-    /// Entries the last failed `send_batch` handed on before it stopped.
-    /// Only Kafka queues entry by entry. The others fail a batch whole.
-    #[allow(clippy::match_same_arms, reason = "only Kafka can fail part-way")]
+    /// Entries the last failed `send_batch` handed on before it stopped. Kafka
+    /// queues entry by entry, the file splits a batch over its own size, and
+    /// HTTP one the endpoint finds too large.
     pub(crate) fn queued_before_failure(&self) -> usize {
         match self {
-            Self::File(_) => 0,
+            Self::File(b) => b.written_before_failure(),
             #[cfg(feature = "dlq-kafka")]
             Self::Kafka(b) => b.queued_before_failure(),
             #[cfg(feature = "dlq-http")]
-            Self::Http(_) => 0,
-        }
-    }
-
-    /// Record that another backend also holds `entries` of the last batch,
-    /// so their loss here is not a loss of the dead letter.
-    #[cfg_attr(
-        not(feature = "dlq-kafka"),
-        allow(unused_variables, reason = "only Kafka tracks custody")
-    )]
-    #[allow(clippy::match_same_arms, reason = "only Kafka tracks custody")]
-    pub(crate) fn share_custody(&mut self, entries: usize) {
-        match self {
-            Self::File(_) => {}
-            #[cfg(feature = "dlq-kafka")]
-            Self::Kafka(b) => b.share_custody(entries),
-            #[cfg(feature = "dlq-http")]
-            Self::Http(_) => {}
+            Self::Http(b) => b.sent_before_failure(),
         }
     }
 
@@ -183,6 +162,44 @@ impl DlqBackend {
             Self::Kafka(b) => b.take_unconfirmed(),
             #[cfg(feature = "dlq-http")]
             Self::Http(_) => 0,
+        }
+    }
+
+    /// Whether this backend takes only the start of `entry`'s payload, so the
+    /// drain offers it whole to the backends after it.
+    #[cfg_attr(
+        not(feature = "dlq-kafka"),
+        allow(unused_variables, reason = "only Kafka cuts an entry")
+    )]
+    #[allow(clippy::match_same_arms, reason = "only Kafka cuts an entry")]
+    pub(crate) fn cuts(&self, entry: &DlqEntry) -> bool {
+        match self {
+            Self::File(_) => false,
+            #[cfg(feature = "dlq-kafka")]
+            Self::Kafka(b) => b.cuts(entry),
+            #[cfg(feature = "dlq-http")]
+            Self::Http(_) => false,
+        }
+    }
+
+    /// Queue `entries`, which another backend holds, where losing one later is
+    /// then no loss. `false` from a backend whose write is final, which is
+    /// given them as any other batch.
+    #[cfg_attr(
+        not(feature = "dlq-kafka"),
+        allow(unused_variables, reason = "only Kafka loses after a write")
+    )]
+    #[allow(clippy::match_same_arms, reason = "only Kafka loses after a write")]
+    pub(crate) fn send_copies(&self, entries: &[DlqEntry]) -> bool {
+        match self {
+            Self::File(_) => false,
+            #[cfg(feature = "dlq-kafka")]
+            Self::Kafka(b) => {
+                b.send_copies(entries);
+                true
+            }
+            #[cfg(feature = "dlq-http")]
+            Self::Http(_) => false,
         }
     }
 

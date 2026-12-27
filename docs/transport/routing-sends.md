@@ -26,6 +26,8 @@ sender.send_fanout(&["loader", "archiver"], "orders_land", payload).await;
 
 The first `Backpressured`/`Fatal` short-circuits and is returned, so the caller retries the whole fan-out and re-delivers to whichever destinations accepted: at-least-once, duplicates never loss -- the same contract as `send_batch`'s per-record fallback. An empty list is `Ok`.
 
+A destination that answers `Reject` doesn't stop the others, and the answer is the first `Reject`. A later `Backpressured`, `RetryAfter` or `Fatal` is returned in its place, and the retry finds the `Reject` again.
+
 Destinations are sent to in turn. Sending to all at once is a parked design, see [parallel-fanout.md](parallel-fanout.md).
 
 ---
@@ -36,7 +38,7 @@ Destinations are sent to in turn. Sending to all at once is a parked design, see
 
 Order is preserved within a group, and every record is counted on its own route's metrics exactly as `send` counts it. Two things follow from grouping that the per-record default cannot give you: an unroutable record fails the whole block with nothing sent (the routing is deterministic, so a retry would re-deliver the same prefix and fail again forever), and a `Backpressured`/`Fatal` short-circuits at group granularity -- the failing destination's result is the block's result, groups after it stay unsent for the caller's retry. An empty block is `Ok`.
 
-`send_batch_fanout` is the batch form of `send_fanout`: the whole block to every named destination, one call each.
+`send_batch_fanout` is the batch form of `send_fanout`: the whole block to every named destination, one call each. A lone record goes on past a `Reject` as a payload does. A rejected block of several records stops there, and the caller sends its records again by themselves.
 
 `send_fanout_resumable(&dests, key_for, payload, &mut taken)` lets a retry skip the destinations that already accepted. `key_for` gives each destination its own wire key, and `taken` holds the destinations that answered `Ok`. A pass sends to every destination not taken unless one is `Fatal`, and answers with the first that applies: `Fatal`, then the longest `RetryAfter` or `Backpressured`, then one `Reject` naming every destination that refused, then `FilteredDlq`. A refusing or dead-lettering destination stays out of `taken` and answers the same on a retry, so a pass that stops early doesn't lose the refusal.
 

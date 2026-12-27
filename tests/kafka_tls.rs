@@ -45,7 +45,7 @@
 //! Skips when Docker is absent, and fails instead of skipping under CI.
 
 #![cfg(all(feature = "transport-kafka-test-support", unix))]
-#![allow(clippy::large_futures)]
+#![expect(clippy::large_futures, reason = "a test awaits its future once")]
 
 mod common;
 

@@ -81,6 +81,6 @@ Queues and sinks:
 `cli-service` and `top` add no transport. `expression` and `auth` bring in the CEL engine and the HTTP client.
 
 - `cli-service` reaches across the stack -- `health + metrics + memory + scaling + shutdown + governor + lifecycle`. It pulls no transport. A control or admin service built on it compiles none. `ServiceRuntime::outbound_sink_stack` needs `sink-stack` declared. It does not pull `worker-pool` either. So rayon is compiled only by a service that asks for `worker-pool` or `worker-batch`.
-- `top` pulls `cli-service` (and through that, the full L2 runtime) and `grippo/format-prometheus`.
+- `top` pulls `cli-service` (and through that, the `ServiceApp` runtime), `ratatui`, `grippo/format-prometheus` and `grippo/strmatch`.
 - `expression` pulls grippo's `expr-cel`, which brings the `cel` crate as its fallback engine. A transport filter needs it for Tier 2 or Tier 3 CEL (see [transport/filter-engine.md](transport/filter-engine.md)). `rules` pulls it for its CEL conditions.
 - `auth` pulls `http` and turns on reqwest's `form` and `query` encoders. reqwest gates both behind features. A build with `http` alone has neither. `geoip-download` turns on `query` for the same reason.

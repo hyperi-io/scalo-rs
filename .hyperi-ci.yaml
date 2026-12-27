@@ -72,6 +72,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.14.88"
       reason: "CorruptionPolicy gains Hold, and GrpcConfig, HttpTransportConfig and SyslogListenConfig gain tcp_recv_buffer_bytes. Consumers move in lockstep per docs/migrations/2.14.88.md."
+    - tool: cargo-semver-checks
+      id: "2.14.89"
+      reason: "WasmConfig gains pull_connect_timeout_ms and pull_read_timeout_ms, DlqConfig max_queued_bytes, AutoDownloadConfig download_timeout_secs, GeoIpDownloadError TimedOut and BackpressureMetrics a private field. Consumers move in lockstep per docs/migrations/2.14.89.md."
 test:
   enabled: true
   coverage: false

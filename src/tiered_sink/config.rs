@@ -416,7 +416,7 @@ fn parse_quantity(quantity: &str) -> Option<u64> {
         .unwrap_or((quantity, 1.0));
     let value: f64 = number.parse().ok()?;
     let bytes = value * scale;
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "checked finite, positive and under u64::MAX"

@@ -12,7 +12,10 @@
 //! was bound on rather than dropping it to hand the port over, so no second
 //! process can take the address between bind and serve. Every request is
 //! recorded, so an assertion is what went over the wire.
-#![allow(clippy::unused_async_trait_impl)] // the trait contract stays async fn
+#![expect(
+    clippy::unused_async_trait_impl,
+    reason = "the trait's method is async"
+)]
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};

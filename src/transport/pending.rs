@@ -26,7 +26,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::transport::ack::{AckControl, AckKind, HeldAcks, HeldBytes, HeldSlot};
+use crate::transport::ack::{AckControl, AckKind, HeldAcks, HeldBytes, HeldSource};
 use crate::transport::finalizer::DeliveryStatus;
 #[cfg(any(feature = "transport-grpc", test))]
 use crate::transport::hold::HoldLadder;
@@ -122,16 +122,18 @@ pub(crate) struct PendingRegistry {
     armed: AtomicBool,
     max_hold: Duration,
     label: &'static str,
-    held_slot: HeldSlot,
 }
 
 impl PendingRegistry {
-    pub(crate) fn new(settings: HoldSettings) -> Self {
-        #[cfg_attr(not(feature = "memory"), allow(unused_mut))]
+    pub(crate) fn new(settings: HoldSettings) -> Arc<Self> {
+        #[cfg_attr(
+            not(feature = "memory"),
+            allow(unused_mut, reason = "changed only with the `memory` feature")
+        )]
         let mut held_bytes = HeldBytes::new(settings.max_held_bytes);
         #[cfg(feature = "memory")]
         held_bytes.set_guard(settings.guard);
-        Self {
+        let registry = Arc::new(Self {
             entries: parking_lot::Mutex::new(BTreeMap::new()),
             count: AtomicUsize::new(0),
             records: AtomicU64::new(0),
@@ -140,8 +142,9 @@ impl PendingRegistry {
             armed: AtomicBool::new(settings.armed),
             max_hold: settings.max_hold,
             label: settings.label,
-            held_slot: HeldSlot::default(),
-        }
+        });
+        crate::transport::ack::register_held(&registry);
+        registry
     }
 
     /// Hold responses once armed, or answer every request at enqueue.
@@ -179,13 +182,10 @@ impl PendingRegistry {
         if !self.held_bytes.reserve(bytes) {
             return None;
         }
-        // Built before the gauges, so a panic there still returns the bytes.
-        let reservation = Reservation {
+        Some(Reservation {
             registry: Arc::clone(self),
             bytes,
-        };
-        self.publish();
-        Some(reservation)
+        })
     }
 
     /// Release records by sequence number with `status`, answering every
@@ -297,7 +297,6 @@ impl PendingRegistry {
                 Some((label, entry.admitted))
             })
             .collect();
-        self.publish();
         for (label, admitted) in answered {
             self.count_answer(label, admitted);
         }
@@ -322,7 +321,6 @@ impl PendingRegistry {
         match expired {
             Some((admitted, bytes)) => {
                 self.return_bytes(bytes);
-                self.publish();
                 self.count_answer("expired", admitted);
                 true
             }
@@ -354,22 +352,12 @@ impl PendingRegistry {
         if let Some(entry) = done {
             self.return_bytes(entry.bytes);
         }
-        self.publish();
     }
 
     /// Return `bytes` to the ceiling and the memory guard: atomics only, so it
     /// cannot panic.
     fn return_bytes(&self, bytes: u64) {
         self.held_bytes.release(bytes);
-    }
-
-    /// Publish what is held, which the slot does safely while unwinding.
-    fn publish(&self) {
-        self.held_slot.publish(
-            self.label,
-            self.records.load(Ordering::Relaxed),
-            self.held_bytes.held(),
-        );
     }
 
     /// Count one answered or abandoned request, never while unwinding.
@@ -404,6 +392,28 @@ impl PendingRegistry {
         .increment(1);
         #[cfg(not(feature = "metrics"))]
         let _ = (reason, self.label);
+    }
+}
+
+impl HeldSource for PendingRegistry {
+    fn held_label(&self) -> &'static str {
+        self.label
+    }
+
+    fn held_now(&self) -> HeldAcks {
+        let entries = self.entries.lock();
+        // Sequence numbers rise, so the first entry is the oldest.
+        let oldest = entries.values().next().map(|entry| entry.admitted);
+        HeldAcks::new(
+            self.records.load(Ordering::Relaxed),
+            self.held_bytes.held(),
+            oldest.map(|admitted| admitted.elapsed()),
+            None,
+        )
+    }
+
+    fn is_holding(&self) -> bool {
+        self.holding()
     }
 }
 
@@ -485,17 +495,14 @@ impl Reservation {
             registry.records.fetch_add(len, Ordering::Relaxed);
             registry.count.store(entries.len(), Ordering::Release);
         }
-        // Built before the gauges, so a panic there still removes the entry.
-        let held = Held {
+        Held {
             registry,
             base,
             deadline,
             answer,
             progress: 0,
             queued: false,
-        };
-        held.registry.publish();
-        held
+        }
     }
 }
 
@@ -503,7 +510,6 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if self.bytes > 0 {
             self.registry.return_bytes(self.bytes);
-            self.registry.publish();
         }
     }
 }
@@ -569,7 +575,7 @@ mod tests {
     use super::*;
 
     fn registry(max_held_bytes: u64) -> Arc<PendingRegistry> {
-        Arc::new(PendingRegistry::new(HoldSettings {
+        PendingRegistry::new(HoldSettings {
             enabled: true,
             armed: true,
             max_held_bytes,
@@ -577,7 +583,7 @@ mod tests {
             label: "test",
             #[cfg(feature = "memory")]
             guard: None,
-        }))
+        })
     }
 
     fn held(registry: &Arc<PendingRegistry>, base: u64, len: u64, bytes: u64) -> Held {
@@ -855,6 +861,36 @@ mod tests {
                 .expect("room")
                 .hold(0, 1, Duration::MAX, DeliveryStatus::Delivered);
         assert!(registry.deadline([0]).is_some());
+    }
+
+    /// What a scrape reads agrees with the full snapshot, through a partial
+    /// release and an expiry, and an unarmed registry has no gauges.
+    #[tokio::test(start_paused = true)]
+    async fn a_scrape_reads_what_is_held() {
+        let registry = registry(1024);
+        assert!(registry.is_holding());
+        assert!(!PendingRegistry::new(settings(true, false)).is_holding());
+        let _first = held(&registry, 10, 3, 30);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let _second = held(&registry, 13, 2, 20);
+        registry.release([11], DeliveryStatus::Delivered);
+
+        let scraped = registry.held_now();
+        assert_eq!((scraped.count, scraped.bytes), (4, 50));
+        assert_eq!(scraped.oldest_age, Some(Duration::from_secs(4)));
+        let full = registry.snapshot();
+        assert_eq!(
+            HeldAcks {
+                earliest_deadline: None,
+                ..full
+            },
+            scraped
+        );
+
+        assert!(registry.expire(10));
+        assert_eq!(registry.held_now().bytes, 20, "its bytes go back at once");
+        registry.release([10, 12, 13, 14], DeliveryStatus::Delivered);
+        assert_eq!(registry.held_now(), HeldAcks::default());
     }
 
     fn settings(enabled: bool, armed: bool) -> HoldSettings {

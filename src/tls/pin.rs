@@ -55,7 +55,10 @@ pub(super) fn checked(
 }
 
 /// Count one full client handshake on `protocol` under `exception`.
-#[cfg_attr(not(feature = "metrics-core"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "metrics-core"),
+    allow(unused_variables, reason = "read only with the `metrics-core` feature")
+)]
 fn note_client_handshake(protocol: &'static str, exception: &str) {
     #[cfg(feature = "metrics-core")]
     metrics::counter!(

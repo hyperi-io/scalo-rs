@@ -4,7 +4,10 @@
 // Protobuf code generation for gRPC transport.
 // Only runs when transport-grpc or transport-grpc-vector-compat features are enabled.
 
-#[allow(clippy::unnecessary_wraps)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "it fails only with a gRPC feature on"
+)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "transport-grpc")]
     let mut schema = wire_schema::Schema::default();

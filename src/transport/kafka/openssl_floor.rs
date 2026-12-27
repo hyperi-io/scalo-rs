@@ -64,7 +64,10 @@ enum Held {
 
 impl Held {
     /// The `state` label of `kafka_tls_floor`.
-    #[cfg_attr(not(feature = "metrics"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "metrics"),
+        allow(dead_code, reason = "used only with the `metrics` feature")
+    )]
     fn state(&self) -> &'static str {
         match self {
             Self::Written => "written",
@@ -423,7 +426,10 @@ fn report(held: &Held) {
 }
 
 /// Set `kafka_tls_floor` to 1 on `held`'s state.
-#[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "metrics"),
+    allow(unused_variables, reason = "read only with the `metrics` feature")
+)]
 fn publish(held: &Held) {
     #[cfg(feature = "metrics")]
     ::metrics::gauge!("kafka_tls_floor", "state" => held.state()).set(1.0);
@@ -1045,7 +1051,7 @@ mod tests {
             "a missing file is scalo's to write"
         );
         // (case, the path, what the refusal names)
-        #[cfg_attr(not(unix), allow(unused_mut))]
+        #[cfg_attr(not(unix), allow(unused_mut, reason = "only Unix adds a case"))]
         let mut cases = vec![
             ("scalo's, unwritable", unwritable, "os error"),
             ("unreadable", dir.path().to_path_buf(), "os error"),

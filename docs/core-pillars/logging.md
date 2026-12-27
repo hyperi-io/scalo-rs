@@ -41,7 +41,7 @@ setup(LoggerOptions {
 | `LOG_COLOR` | Text-mode colour. Outranks `NO_COLOR` and `logger.color` |
 | `NO_COLOR` | Disable ANSI colour, even on a TTY |
 | `LOG_THROTTLE_ENABLED` | Global `tracing-throttle` token bucket (default off) |
-| `LOG_THROTTLE_BURST` | Burst capacity (default 50) |
+| `LOG_THROTTLE_BURST` | Burst capacity, at least 1 (default 50, with a warning for a value it can't use) |
 | `LOG_THROTTLE_RATE` | Recovery tokens/sec (default 1.0) |
 | `LOG_SCRUB_HASH_KEY` | The key `logger.hash_redaction` hashes with |
 | `SERVICE_NAME` / `SERVICE_VERSION` | Injected into JSON lines |
@@ -92,7 +92,7 @@ A line longer than `logger.max_line_bytes` (16,000, 0 for no limit) is cut befor
 - When that isn't enough, `spans` becomes `[]`. Then values become `<elided>`, the largest first and the last logged first on a tie. Then whole fields go, the span's before the event's and the last logged first. The message is the last to go, unless it's JSON text or the digits rule below takes it.
 - A text line loses its colour and ends `truncated=true`.
 - The scrub reads the text twice, with and without 4,096 characters past the cut. What both agree on is kept, back to the last space. One with no space left is `<elided>`. A private key whose end is past the cut goes from its first line. If the masks make the line too long again, it's cut a second time at any character.
-- Any value with 6 or more digits in it is `<elided>` when a key beside it that says what the object is, such as `type`, `kind` or `method`, was `<elided>` or dropped.
+- When a key that says what the object is, such as `type`, `kind` or `method`, was cut, `<elided>` or dropped, the numbers beside it that may be a card's read `<elided>`: 8 or more digits with one space or dash between two at most, or 13 or more with up to 3 characters of spacing. The rest of the text stays, an IPv4 address too. JSON text, or a number, with 6 or more digits goes whole.
 
 ---
 

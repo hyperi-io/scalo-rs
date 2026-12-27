@@ -490,12 +490,15 @@ where
                 tracing::Level::INFO,
                 format!(
                     "OTLP span export enabled -> {} (sample_ratio {}, max_queue {})",
-                    resolved.endpoint, resolved.sample_ratio, resolved.batch_max_queue_size
+                    crate::otel_endpoint::shown(&resolved.endpoint),
+                    resolved.sample_ratio,
+                    resolved.batch_max_queue_size
                 ),
             ));
             Some(layer.with_filter(self_telemetry_filter()))
         }
         Err(e) => {
+            let e = crate::otel_endpoint::without_path(&e.to_string(), &resolve(config).endpoint);
             let _ = INIT_STATUS.set((
                 tracing::Level::WARN,
                 format!("OTLP span export unavailable, continuing without it: {e}"),

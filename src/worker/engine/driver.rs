@@ -301,15 +301,331 @@ pub(super) const SHUTDOWN_RETRY_LIMIT: Duration = Duration::from_secs(10);
 pub(super) struct RetryWindow<'a> {
     shutdown: &'a CancellationToken,
     shutdown_seen: std::sync::OnceLock<tokio::time::Instant>,
+    #[cfg(feature = "scaling")]
+    sink_watch: std::sync::Arc<SinkWatch>,
+}
+
+/// How long a failing sink takes no block before the run reports an outage, so
+/// one short retry doesn't move the autoscaler.
+#[cfg(all(feature = "transport", feature = "scaling"))]
+const OUTAGE_AFTER: Duration = Duration::from_secs(10);
+
+/// How long a sink that is tried takes no block before it counts as down,
+/// though no attempt failed, and how long after the last attempt an idle one
+/// no longer does.
+#[cfg(all(feature = "transport", feature = "scaling"))]
+const SINK_SILENCE: Duration = Duration::from_secs(60);
+
+/// Whether the run's sink is down, for the scaling pressure.
+#[cfg(all(feature = "transport", feature = "scaling"))]
+struct SinkWatch {
+    pressure: Option<std::sync::Arc<crate::scaling::ScalingPressure>>,
+    state: parking_lot::Mutex<SinkState>,
+    /// Wakes [`late`](Self::late) when a write fails late, which brings its time forward.
+    failed_late: tokio::sync::Notify,
+}
+
+#[cfg(all(feature = "transport", feature = "scaling"))]
+#[derive(Default)]
+struct SinkState {
+    /// When the sink last took a block.
+    took: Option<tokio::time::Instant>,
+    waiting: Option<SinkWait>,
+}
+
+/// A sink that has taken no block since it was given one.
+#[cfg(all(feature = "transport", feature = "scaling"))]
+struct SinkWait {
+    /// When the first attempt began.
+    since: tokio::time::Instant,
+    /// When the first attempt to fail began.
+    failing_since: Option<tokio::time::Instant>,
+    last: tokio::time::Instant,
+    outage: Option<crate::scaling::SinkOutage>,
+}
+
+#[cfg(all(feature = "transport", feature = "scaling"))]
+impl SinkWait {
+    /// When the sink counts as down if it takes nothing before.
+    fn down_at(&self) -> tokio::time::Instant {
+        let silent = self.since + SINK_SILENCE;
+        self.failing_since
+            .map_or(silent, |since| silent.min(since + OUTAGE_AFTER))
+    }
+}
+
+#[cfg(all(feature = "transport", feature = "scaling"))]
+impl SinkWatch {
+    fn took(&self) {
+        if self.pressure.is_some() {
+            *self.state.lock() = SinkState {
+                took: Some(tokio::time::Instant::now()),
+                waiting: None,
+            };
+        }
+    }
+
+    /// The attempt begun at `began` delivered nothing so far, or failed.
+    fn not_taken(&self, began: tokio::time::Instant, has_failed: bool) {
+        if self.pressure.is_none() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock();
+        // A block taken since says more than an older attempt.
+        let began = state.took.map_or(began, |took| began.max(took));
+        let wait = state.waiting.get_or_insert(SinkWait {
+            since: began,
+            failing_since: None,
+            last: now,
+            outage: None,
+        });
+        wait.last = now;
+        if has_failed {
+            wait.failing_since.get_or_insert(began);
+        }
+    }
+
+    /// A write of the attempt begun at `began` failed after its call returned.
+    /// It says nothing about a sink that has taken a block since, or one with no
+    /// block waiting.
+    fn failed_late(&self, began: tokio::time::Instant) {
+        {
+            let mut state = self.state.lock();
+            if state.took.is_some_and(|took| began < took) {
+                return;
+            }
+            let Some(wait) = &mut state.waiting else {
+                return;
+            };
+            // The earliest failure since the wait began.
+            let began = began.max(wait.since);
+            wait.failing_since = Some(wait.failing_since.map_or(began, |since| since.min(began)));
+        }
+        self.report_if_down();
+        self.failed_late.notify_one();
+    }
+
+    fn report_if_down(&self) {
+        let Some(pressure) = &self.pressure else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock();
+        if let Some(wait) = &mut state.waiting
+            && wait.outage.is_none()
+            && now >= wait.down_at()
+        {
+            tracing::warn!(
+                silent_for = ?now.duration_since(wait.since),
+                "The sink takes no block, so the scaling pressure is 0 until it does"
+            );
+            wait.outage = Some(pressure.report_outage());
+        }
+    }
+
+    /// Resolves when an attempt begun at `began` and still pending shows the
+    /// sink is down. After a report it resolves every [`OUTAGE_AFTER`], for a
+    /// late confirmation that ended it.
+    async fn late(&self, began: tokio::time::Instant) {
+        let at = match &self.state.lock().waiting {
+            None => began + SINK_SILENCE,
+            Some(wait) if wait.outage.is_some() => tokio::time::Instant::now() + OUTAGE_AFTER,
+            Some(wait) => wait.down_at(),
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => {}
+            () = self.failed_late.notified() => {}
+        }
+    }
+}
+
+/// Reports a write the sink confirms after its call returned. It holds nothing
+/// of the run, so a piece kept past the run's end can't hold an outage open.
+#[cfg(feature = "transport")]
+pub(super) struct LateWrite {
+    #[cfg(feature = "scaling")]
+    watch: std::sync::Weak<SinkWatch>,
+    #[cfg(feature = "scaling")]
+    began: tokio::time::Instant,
+}
+
+#[cfg(feature = "transport")]
+impl LateWrite {
+    /// The write settled with `status`.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(
+            clippy::unused_self,
+            unused_variables,
+            reason = "read only with the `scaling` feature"
+        )
+    )]
+    pub(super) fn settled(&self, status: crate::transport::DeliveryStatus) {
+        #[cfg(feature = "scaling")]
+        if let Some(watch) = self.watch.upgrade() {
+            if status == crate::transport::DeliveryStatus::Errored {
+                watch.failed_late(self.began);
+            } else {
+                watch.took();
+            }
+        }
+    }
 }
 
 #[cfg(feature = "transport")]
 impl<'a> RetryWindow<'a> {
-    pub(super) fn new(shutdown: &'a CancellationToken) -> Self {
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(unused_variables, reason = "read only with the `scaling` feature")
+    )]
+    pub(super) fn new(shutdown: &'a CancellationToken, engine: &BatchEngine) -> Self {
         Self {
             shutdown,
             shutdown_seen: std::sync::OnceLock::new(),
+            #[cfg(feature = "scaling")]
+            sink_watch: std::sync::Arc::new(SinkWatch {
+                pressure: engine.scaling.clone(),
+                state: parking_lot::Mutex::default(),
+                failed_late: tokio::sync::Notify::new(),
+            }),
         }
+    }
+
+    /// The sink delivered a block, which ends an outage.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(clippy::unused_self, reason = "read only with the `scaling` feature")
+    )]
+    pub(super) fn sink_took(&self) {
+        #[cfg(feature = "scaling")]
+        self.sink_watch.took();
+    }
+
+    /// The attempt begun at `began` failed in a way that may pass.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(
+            clippy::unused_self,
+            unused_variables,
+            reason = "read only with the `scaling` feature"
+        )
+    )]
+    pub(super) fn sink_failed(&self, began: tokio::time::Instant) {
+        #[cfg(feature = "scaling")]
+        {
+            self.sink_watch.not_taken(began, true);
+            self.sink_watch.report_if_down();
+        }
+    }
+
+    /// The attempt begun at `began` was cut off, or returned before its write
+    /// was confirmed.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(
+            clippy::unused_self,
+            unused_variables,
+            reason = "read only with the `scaling` feature"
+        )
+    )]
+    pub(super) fn sink_unconfirmed(&self, began: tokio::time::Instant) {
+        #[cfg(feature = "scaling")]
+        {
+            self.sink_watch.not_taken(began, false);
+            self.sink_watch.report_if_down();
+        }
+    }
+
+    /// The attempt begun at `began` returned `Ok`, and `settle` hears whether its
+    /// writes landed, now or later.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(
+            clippy::unused_self,
+            unused_variables,
+            reason = "read only with the `scaling` feature"
+        )
+    )]
+    pub(super) fn sink_answered(&self, began: tokio::time::Instant, settle: impl FnOnce()) {
+        #[cfg(feature = "scaling")]
+        self.sink_watch.not_taken(began, false);
+        settle();
+        // After it, so a write that has landed reports no outage.
+        #[cfg(feature = "scaling")]
+        self.sink_watch.report_if_down();
+    }
+
+    /// For a write of the attempt begun at `began` that is confirmed later.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(
+            clippy::unused_self,
+            unused_variables,
+            reason = "read only with the `scaling` feature"
+        )
+    )]
+    pub(super) fn late_write(&self, began: tokio::time::Instant) -> LateWrite {
+        LateWrite {
+            #[cfg(feature = "scaling")]
+            watch: std::sync::Arc::downgrade(&self.sink_watch),
+            #[cfg(feature = "scaling")]
+            began,
+        }
+    }
+
+    /// Run `attempt`, begun at `began`, and report an outage while it is still
+    /// pending, since a sink that hangs returns no failure.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(
+            clippy::unused_self,
+            unused_variables,
+            reason = "read only with the `scaling` feature"
+        )
+    )]
+    pub(super) async fn watched<F: Future>(
+        &self,
+        began: tokio::time::Instant,
+        attempt: F,
+    ) -> F::Output {
+        #[cfg(feature = "scaling")]
+        if self.sink_watch.pressure.is_some() {
+            let mut attempt = std::pin::pin!(attempt);
+            loop {
+                tokio::select! {
+                    biased;
+                    output = attempt.as_mut() => return output,
+                    () = self.sink_watch.late(began) => self.sink_unconfirmed(began),
+                }
+            }
+        }
+        attempt.await
+    }
+
+    /// Resolves once an idle sink's last attempt is too old to say it is still
+    /// down, and forgets it. A run that waits for its next block selects on it.
+    #[cfg_attr(
+        not(feature = "scaling"),
+        allow(clippy::unused_self, reason = "read only with the `scaling` feature")
+    )]
+    pub(super) async fn failure_lapsed(&self) {
+        #[cfg(feature = "scaling")]
+        if self.sink_watch.pressure.is_some() {
+            let last = self
+                .sink_watch
+                .state
+                .lock()
+                .waiting
+                .as_ref()
+                .map(|w| w.last);
+            if let Some(last) = last {
+                tokio::time::sleep_until(last + SINK_SILENCE).await;
+                self.sink_watch.state.lock().waiting = None;
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
     }
 
     /// Start the window from now, unless a retry already saw shutdown.
@@ -332,7 +648,10 @@ pub(super) enum RecvCap {
     /// `recv(max)`.
     Records(usize),
     /// `recv_limited(limits)`, the governed loops' byte-bounded receive.
-    #[cfg_attr(not(feature = "governor"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "governor"),
+        allow(dead_code, reason = "used only with the `governor` feature")
+    )]
     Limits(RecvLimits),
 }
 
@@ -505,19 +824,22 @@ where
     loop {
         // An attempt still pending when the window closes is dropped too, so a
         // hung sink cannot hold shutdown.
+        let began = tokio::time::Instant::now();
         let result = tokio::select! {
             biased;
-            result = sink(batch) => result,
+            result = retry.watched(began, sink(batch)) => result,
             () = retry.closed() => return Ok(Delivery::Abandoned),
         };
         match result {
             Ok(()) => {
                 note_recovered("sink", failures);
+                retry.sink_took();
                 return Ok(Delivery::Sunk);
             }
             Err(e) if e.is_transient() => {
                 failures = failures.saturating_add(1);
                 note_transient("sink", &e, failures);
+                retry.sink_failed(began);
                 tokio::select! {
                     biased;
                     () = retry.closed() => return Ok(Delivery::Abandoned),
@@ -623,7 +945,6 @@ impl BatchEngine {
     /// already delivered and the next commit is cumulative, so a lost commit
     /// costs re-delivery after a restart, never data.
     #[cfg(feature = "transport")]
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_workbatch<R, P, Sink, SinkFut, Ticker, TickerFut>(
         &self,
         receiver: &R,
@@ -650,7 +971,7 @@ impl BatchEngine {
         note_unarmed(receiver);
 
         let mut ticker = LoopTicker::new(ticker);
-        let retry = RetryWindow::new(&shutdown);
+        let retry = RetryWindow::new(&shutdown, self);
         let mut recv_failures = 0_u32;
 
         loop {
@@ -729,7 +1050,10 @@ impl BatchEngine {
     ///
     /// Same as [`run_workbatch`](Self::run_workbatch).
     #[cfg(feature = "transport")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input"
+    )]
     pub async fn run_workbatch_streaming<R, P, Sink, SinkFut, Ticker, TickerFut>(
         &self,
         receiver: &R,
@@ -766,7 +1090,7 @@ impl BatchEngine {
         note_unarmed(receiver);
 
         let mut ticker = LoopTicker::new(ticker);
-        let retry = RetryWindow::new(&shutdown);
+        let retry = RetryWindow::new(&shutdown, self);
         let mut recv_failures = 0_u32;
 
         loop {
@@ -833,9 +1157,8 @@ impl BatchEngine {
     ///   Without memory pressure the budget stays at or above its big start
     ///   value, however busy the stage, so the block becomes a SINGLE sub-block
     ///   -- no per-record overhead, behaviour matches the whole-batch loop.
-    /// - **Governor OFF** (no budget): delegates verbatim to
-    ///   [`run_workbatch`](Self::run_workbatch) -- byte-identical to
-    ///   pre-governor behaviour.
+    /// - **Governor OFF** (no budget): delegates to
+    ///   [`run_workbatch`](Self::run_workbatch).
     ///
     /// The inbound GATE (Kafka pause-partitions / HTTP-gRPC 503) is wired
     /// SEPARATELY into the receive transport, not here -- this method is the
@@ -850,7 +1173,6 @@ impl BatchEngine {
     ///
     /// Same as [`run_workbatch`](Self::run_workbatch).
     #[cfg(all(feature = "transport", feature = "governor"))]
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_governed<R, P, Sink, SinkFut, Ticker, TickerFut>(
         &self,
         receiver: &R,
@@ -896,7 +1218,7 @@ impl BatchEngine {
         note_unarmed(receiver);
 
         let mut ticker = LoopTicker::new(ticker);
-        let retry = RetryWindow::new(&shutdown);
+        let retry = RetryWindow::new(&shutdown, self);
 
         // The previous block's arrival, for the ingest interval `observe` takes.
         let mut last_recv: Option<std::time::Instant> = None;
@@ -1011,7 +1333,6 @@ impl BatchEngine {
     ///
     /// Same as [`run_workbatch`](Self::run_workbatch).
     #[cfg(feature = "transport")]
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_workbatch_parsed<R, P, Sink, SinkFut, Ticker, TickerFut>(
         &self,
         receiver: &R,
@@ -1041,7 +1362,7 @@ impl BatchEngine {
         note_unarmed(receiver);
 
         let mut ticker = LoopTicker::new(ticker);
-        let retry = RetryWindow::new(&shutdown);
+        let retry = RetryWindow::new(&shutdown, self);
         let mut recv_failures = 0_u32;
 
         // Wrap the parse-then-process so drive_block stays generic.
@@ -1138,7 +1459,10 @@ impl BatchEngine {
     /// [`DRAIN_IDLE_LIMIT`], and a sink's transient refusals are retried until
     /// `retry` closes.
     #[cfg(feature = "transport")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input"
+    )]
     async fn drain_on_shutdown<R, P, Sink, SinkFut>(
         &self,
         receiver: &R,
@@ -1353,7 +1677,10 @@ impl BatchEngine {
     /// [`Delivery::Abandoned`] when the sink still refused a sub-block as
     /// `retry` closed, leaving the whole block uncommitted.
     #[cfg(feature = "transport")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate input"
+    )]
     async fn drive_block_streaming<R, P, Sink, SinkFut>(
         &self,
         receiver: &R,
@@ -1383,7 +1710,7 @@ impl BatchEngine {
         // Drain into consecutive byte-budget-sized sub-blocks LAZILY (floor 1
         // record). `SubBlockDrain` yields ONE sub-block at a time as the loop
         // pulls it -- it never pre-materialises every sub-block vector up front,
-        // so the only sub-block resident is the one currently being leased and
+        // so the only sub-block resident is the one being leased and
         // sunk (the streaming peak-memory contract holds for the SPLIT itself,
         // not just the lease).
         let mut sub_blocks = SubBlockDrain::new(records, sub_block_bytes);

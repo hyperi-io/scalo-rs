@@ -21,7 +21,7 @@ use serde_json::{Value as Json, json};
 
 use crate::logger::line_cap::{
     ELIDED, Names, SHORTEST, before_open_key, common_start, gives_kind, holds_json, holds_number,
-    plain_key, window_end,
+    plain_key, window_end, without_numbers,
 };
 use crate::logger::{REDACTED, SpanScrub};
 
@@ -165,6 +165,10 @@ impl Masking<'_> {
             .iter()
             .map(|attribute| plain_key(attribute.key.as_str()))
             .collect();
+        let names: Vec<opentelemetry::Key> = attributes
+            .iter()
+            .map(|attribute| attribute.key.clone())
+            .collect();
         let mut read: Vec<(Json, Vec<Fit>)> = attributes
             .iter()
             .map(|attribute| self.fit_value(to_json(&attribute.value)))
@@ -174,6 +178,16 @@ impl Masking<'_> {
         let is_lost = |at: usize, read: &[(Json, Vec<Fit>)]| {
             shortened(&read[at].1) || keys[at + 1..].contains(&keys[at])
         };
+        let lost_kind = |read: &[(Json, Vec<Fit>)]| {
+            keys.iter()
+                .zip(read)
+                .enumerate()
+                .any(|(at, (key, (_, fits)))| {
+                    // `Type` and `type` are two members, and either names the kind.
+                    let is_sent_again = names[at + 1..].contains(&names[at]);
+                    shortened(fits) && gives_kind(key) && !is_sent_again
+                })
+        };
         // Eliding one can take a name another goes by.
         loop {
             let lost = Names::of(
@@ -181,14 +195,13 @@ impl Masking<'_> {
                     .filter(|&at| is_lost(at, &read))
                     .map(|at| keys[at].as_str()),
             );
-            let lost_kind = keys
-                .iter()
-                .zip(&read)
-                .any(|(key, (_, fits))| fits.contains(&Fit::Elided) && gives_kind(key));
+            let unkinded = lost_kind(&read);
             let mut changed = false;
             for (key, (value, fits)) in keys.iter().zip(&mut read) {
-                let goes =
-                    lost.cover(key) || (lost_kind && holds_number(value.to_string().as_bytes()));
+                // A string keeps the rest of its text, and loses the number once scrubbed.
+                let is_text = value.as_str().is_some_and(|text| !holds_json(text));
+                let goes = lost.cover(key)
+                    || (unkinded && !is_text && holds_number(value.to_string().as_bytes()));
                 if goes && *fits != [Fit::Elided] {
                     *value = ELIDED.into();
                     *fits = vec![Fit::Elided];
@@ -199,6 +212,8 @@ impl Masking<'_> {
                 break;
             }
         }
+
+        let unkinded = lost_kind(&read);
 
         let members: serde_json::Map<String, Json> = attributes
             .iter()
@@ -212,7 +227,7 @@ impl Masking<'_> {
             .scrubber
             .scrub_value_with(&mut record, self.scratch, self.report);
         for (attribute, (value, fits)) in attributes.iter_mut().zip(read) {
-            if !masked && sent_last.is_none() && !shortened(&fits) {
+            if !masked && sent_last.is_none() && !shortened(&fits) && !unkinded {
                 continue;
             }
             let key = attribute.key.as_str();
@@ -230,6 +245,9 @@ impl Masking<'_> {
             {
                 let short = self.alone(parent, attribute, &json!(sent[..*keep]), &members);
                 close(text, short.as_str().unwrap_or_default(), fits[0]);
+            }
+            if unkinded && let Some(safe) = new.as_str().and_then(without_numbers) {
+                new = safe.into();
             }
             if shortened(&fits) || new != value {
                 attribute.value = from_json(new);
@@ -576,6 +594,71 @@ mod tests {
             let got = span.attributes[0].value.to_string();
             assert!(!got.contains(&card), "{filler}: {got}");
         }
+    }
+
+    /// A short `TYPE` is another member, so it doesn't stand in for a lost `type`.
+    #[test]
+    fn a_type_in_capitals_does_not_stand_in_for_a_lost_one() {
+        let card = format!("4111{}", "1".repeat(12));
+        let span = exported(&ScrubSettings::default(), "work", |span| {
+            span.set_attributes([
+                KeyValue::new("number", card.parse::<i64>().unwrap()),
+                KeyValue::new("type", "debit card ".repeat(4_000)),
+                KeyValue::new("TYPE", "ok"),
+            ]);
+        });
+        let got = span.attributes[0].value.to_string();
+        assert!(!got.contains(&card), "{got}");
+    }
+
+    /// Beside a lost `type` a long number goes, and an address stays.
+    #[test]
+    fn an_address_stays_beside_a_lost_type() {
+        let json = format!("{{{}}}", "a".repeat(17_000));
+        for lost in [json, "word ".repeat(4_000)] {
+            let span = exported(&ScrubSettings::default(), "work", |span| {
+                span.set_attributes([
+                    KeyValue::new("client", "203.0.113.77"),
+                    KeyValue::new("note", "paid 4111.1111.1111.1111 ok"),
+                    KeyValue::new("account", 1_234_567),
+                    KeyValue::new("port", 12_345),
+                    KeyValue::new("content_type", lost),
+                ]);
+            });
+            let got: Vec<_> = span.attributes[..4]
+                .iter()
+                .map(|attribute| attribute.value.to_string())
+                .collect();
+            assert_eq!(got, ["203.0.113.77", "paid <elided> ok", ELIDED, "12345"]);
+        }
+    }
+
+    /// A `type` sent twice in a span that fits takes no number with it.
+    #[test]
+    fn a_type_sent_twice_keeps_the_numbers_beside_it() {
+        let span = exported(&ScrubSettings::default(), "work", |span| {
+            span.set_attributes([
+                KeyValue::new("note", "order 123456"),
+                KeyValue::new("busy_ns", 1_234_567),
+                KeyValue::new("error.type", "timeout"),
+                KeyValue::new("error.type", "refused"),
+            ]);
+        });
+        assert_eq!(span.attributes[0].value.as_str(), "order 123456");
+        assert_eq!(span.attributes[1].value, Value::I64(1_234_567));
+    }
+
+    /// A `type` that was cut and then sent whole still says what the others are.
+    #[test]
+    fn a_type_sent_whole_after_a_cut_one_keeps_the_numbers() {
+        let span = exported(&ScrubSettings::default(), "work", |span| {
+            span.set_attributes([
+                KeyValue::new("busy_ns", 1_234_567),
+                KeyValue::new("error.type", "word ".repeat(20_000)),
+                KeyValue::new("error.type", "timeout"),
+            ]);
+        });
+        assert_eq!(span.attributes[0].value, Value::I64(1_234_567));
     }
 
     /// The value goes when the first of two names was the credential's.

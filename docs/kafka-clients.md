@@ -22,7 +22,7 @@ Each listing is a metadata fetch of up to 10 s, run on tokio's blocking pool so 
 
 `topic_pins` names topics the transport always subscribes to, in the explicit list and in discovery alike. A pin skips `topic_include`, `topic_exclude` and the suppression rules, and stays subscribed while the broker has no such topic.
 
-A broker that does not answer at construction is not fatal. The transport logs a warning with the error, builds subscribed to nothing, and the first refresh that lists the matching topics subscribes it. With `topic_refresh_secs: 0` nothing would recover, so construction fails with `TransportError::Admin`. Explicit `topics` never contact the broker at construction: librdkafka connects later.
+A broker that doesn't answer at construction isn't fatal. The transport logs a warning with the error, builds subscribed to `topic_pins` alone, and the first receive after a refresh that lists the matching topics subscribes to them. With `topic_refresh_secs: 0` nothing would recover, so construction fails with `TransportError::Admin`. Explicit `topics` never contact the broker at construction: librdkafka connects later.
 
 `close()`, or dropping the transport, ends the refresh loop at once, even while a fetch is still waiting on the broker.
 

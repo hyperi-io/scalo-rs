@@ -912,7 +912,10 @@ impl<S: TransportSender + 'static> TieredSink<S> {
             }
             // Backpressured, a named wait, or the deadline elapsed: spool and
             // count toward the circuit so sustained failure trips it.
-            SendResult::Backpressured | SendResult::RetryAfter(_) => {
+            busy @ (SendResult::Backpressured | SendResult::RetryAfter(_)) => {
+                if let Some(wait) = busy.retry_after() {
+                    self.circuit.note_named_wait(wait);
+                }
                 self.circuit.record_failure().await;
                 #[cfg(feature = "metrics")]
                 ::metrics::counter!("spool_circuit_trips_total").increment(1);
@@ -944,10 +947,10 @@ impl<S: TransportSender + 'static> TieredSink<S> {
 
     /// `when_full: dlq`: write the records to the DLQ, or block without one.
     ///
-    /// A disabled DLQ, or one with no backend that can hold every record,
-    /// blocks too, and so does a broker that refuses one for its size: the
-    /// records only overflowed, so dropping one would lose a record the sink
-    /// could still take.
+    /// A disabled DLQ, or one with no backend that can hold every record whole,
+    /// blocks too, and so does an only backend that refuses one for its size: the
+    /// records only overflowed, so cutting or dropping one would lose what the
+    /// sink could still take.
     async fn full_to_dlq(&self, records: &[Record]) -> Option<DeliveryStatus> {
         #[cfg(feature = "dlq")]
         if self.dead_letters.dlq().is_some() {
@@ -1170,7 +1173,10 @@ impl<S: TransportSender + 'static> TieredSink<S> {
     }
 
     /// Get the number of messages in the spool.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the count is of records on this disk"
+    )]
     pub async fn spool_len(&self) -> usize {
         self.spool_count.load(AtomicOrdering::Relaxed) as usize
     }
@@ -1436,16 +1442,17 @@ async fn open_spill(config: &TieredSinkConfig) -> Result<OpenedSpill> {
 ///
 /// Calls `libc::statvfs` which is unsafe but well-defined when given a valid path.
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a libc call")]
 fn check_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
     use std::ffi::CString;
-    let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
 
     // SAFETY: zeroed statvfs is a valid initialisation for the struct
     // before passing to libc::statvfs which fills all fields.
     // c_path is a valid null-terminated C string pointing to an existing
     // filesystem path, and stat is a properly-sized statvfs struct.
-    #[allow(unsafe_code)]
     let stat = unsafe {
         let mut stat: libc::statvfs = std::mem::zeroed();
         let result = libc::statvfs(c_path.as_ptr(), &raw mut stat);
@@ -1478,7 +1485,7 @@ fn check_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
 /// Total and available bytes of the volume holding `path`, as this process's
 /// quota sees them.
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a Windows API call")]
 fn check_disk_space(path: &std::path::Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -1514,17 +1521,20 @@ impl PeriodicTask for DiskCapacityPoller {
             .await
             .ok()
             .flatten();
+        // The last answer stands, so a missed check can't let a full disk fill.
+        let Some((total, avail)) = disk_space else {
+            return Err(TickError::Generic(
+                format!("no disk space reading for '{}'", self.spool_path.display()).into(),
+            ));
+        };
 
         #[cfg(feature = "metrics")]
-        if let Some((total, avail)) = disk_space {
+        {
             ::metrics::gauge!("spool_disk_available_bytes").set(avail as f64);
             ::metrics::gauge!("spool_disk_total_bytes").set(total as f64);
         }
 
-        let available = disk_space.is_none_or(|(total, avail)| {
-            if total == 0 {
-                return true;
-            }
+        let available = total == 0 || {
             let used_ratio = 1.0 - (avail as f64 / total as f64);
             let ok = used_ratio < self.max_usage_percent;
             #[cfg(feature = "tracing")]
@@ -1536,7 +1546,7 @@ impl PeriodicTask for DiskCapacityPoller {
                 );
             }
             ok
-        });
+        };
 
         self.disk_available
             .store(available, std::sync::atomic::Ordering::Relaxed);
@@ -1622,6 +1632,10 @@ mod tests {
         dead_lettered: std::sync::Mutex<Option<&'static [u8]>>,
         /// A payload named in `dead_letter_reason`.
         screened: std::sync::Mutex<Option<&'static [u8]>>,
+        /// The next `send_batch` answers `RetryAfter` with this wait, 50 ms on.
+        busy: std::sync::Mutex<Option<Duration>>,
+        /// When each `send_batch` came.
+        calls: std::sync::Mutex<Vec<std::time::Instant>>,
     }
 
     impl TestSink {
@@ -1635,6 +1649,8 @@ mod tests {
                 refused: std::sync::Mutex::new(None),
                 dead_lettered: std::sync::Mutex::new(None),
                 screened: std::sync::Mutex::new(None),
+                busy: std::sync::Mutex::new(None),
+                calls: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -1719,6 +1735,13 @@ mod tests {
         }
 
         async fn send_batch(&self, records: &[Record]) -> SendResult {
+            self.calls.lock().unwrap().push(std::time::Instant::now());
+            let busy = self.busy.lock().unwrap().take();
+            if let Some(wait) = busy {
+                // Several drain intervals, so a drain is waiting behind this send.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return SendResult::RetryAfter(wait);
+            }
             if let Some(fatal) = self.fatal_answer() {
                 return fatal;
             }
@@ -2954,7 +2977,17 @@ mod tests {
     /// A file DLQ under `dir`, and the token that stops it.
     #[cfg(feature = "dlq")]
     fn file_dlq(dir: &std::path::Path) -> (Arc<crate::dlq::Dlq>, CancellationToken) {
+        file_dlq_within(dir, None)
+    }
+
+    /// [`file_dlq`] with `max_payload_bytes`.
+    #[cfg(feature = "dlq")]
+    fn file_dlq_within(
+        dir: &std::path::Path,
+        max_payload_bytes: Option<usize>,
+    ) -> (Arc<crate::dlq::Dlq>, CancellationToken) {
         let config = crate::dlq::DlqConfig {
+            max_payload_bytes,
             file: crate::dlq::FileDlqConfig {
                 enabled: true,
                 path: dir.to_path_buf(),
@@ -2981,6 +3014,7 @@ mod tests {
                 .iter()
                 .map(|line| {
                     let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(entry["service"], "svc", "the app's name");
                     entry["reason"].as_str().unwrap_or_default().to_string()
                 })
                 .collect()
@@ -3050,16 +3084,18 @@ mod tests {
     }
 
     /// `when_full: dlq` writes the record a full spool cannot take to the DLQ,
-    /// and blocks with `SpoolFull` when no DLQ is set or the DLQ is disabled,
-    /// since nothing would store it.
+    /// and blocks with `SpoolFull` when no DLQ is set, or the DLQ is disabled or
+    /// would cut the record, since nothing would store it whole.
     #[cfg(feature = "dlq")]
     #[tokio::test]
     async fn a_full_spool_writes_to_the_dlq_under_when_full_dlq() {
-        for case in ["file", "none", "disabled"] {
+        for case in ["file", "cut", "none", "disabled"] {
             let dir = tempdir().unwrap();
-            let (file, dlq_shutdown) = file_dlq(&dir.path().join("dlq"));
+            // Under the length of the record, for the DLQ that would cut it.
+            let cap = (case == "cut").then_some(4);
+            let (file, dlq_shutdown) = file_dlq_within(&dir.path().join("dlq"), cap);
             let dlq = match case {
-                "file" => Some(file),
+                "file" | "cut" => Some(file),
                 "disabled" => Some(Arc::new(crate::dlq::Dlq::disabled())),
                 _ => None,
             };
@@ -3081,36 +3117,48 @@ mod tests {
     }
 
     /// A record over the ceiling of every DLQ backend blocks rather than being
-    /// dropped. No broker is needed: the ceiling check runs before any write.
+    /// dropped, and so does one Kafka would be given cut, though the file beside
+    /// it takes the whole. No broker is needed: the check runs before any write.
     #[cfg(feature = "dlq-kafka")]
     #[tokio::test]
     async fn a_full_spool_blocks_a_record_no_dlq_backend_can_hold() {
         let mut kafka = crate::dlq::unreachable_broker();
         kafka.sizing.producer.message_max_bytes = Some(4_096);
-        let config = crate::dlq::DlqConfig {
-            mode: crate::dlq::DlqMode::KafkaOnly,
-            file: crate::dlq::FileDlqConfig {
-                enabled: false,
-                ..crate::dlq::FileDlqConfig::default()
-            },
-            kafka: crate::dlq::KafkaDlqConfig {
-                enabled: true,
-                common_topic: Some("dlq.unreachable".to_string()),
-                ..crate::dlq::KafkaDlqConfig::default()
-            },
-            ..crate::dlq::DlqConfig::default()
-        };
-        let shutdown = CancellationToken::new();
-        let dlq = Arc::new(
-            crate::dlq::Dlq::spawn(&config, "svc", Some(&kafka), shutdown.clone()).unwrap(),
-        );
-        let dir = tempdir().unwrap();
-        let (tiered, overflow) =
-            overflow_into(dir.path(), Some(Arc::clone(&dlq)), &[b'x'; 8_192]).await;
-        std::assert_matches!(overflow, Err(TieredSinkError::SpoolFull(_)), "{overflow:?}");
-        assert_eq!(tiered.spool_len().await, 1);
-        tiered.shutdown().await;
-        shutdown.cancel();
+        for (mode, max_payload_bytes) in [
+            (crate::dlq::DlqMode::KafkaOnly, Some(usize::MAX)),
+            (crate::dlq::DlqMode::Cascade, None),
+        ] {
+            let dir = tempdir().unwrap();
+            let config = crate::dlq::DlqConfig {
+                mode,
+                max_payload_bytes,
+                file: crate::dlq::FileDlqConfig {
+                    enabled: mode == crate::dlq::DlqMode::Cascade,
+                    path: dir.path().join("dlq"),
+                    ..crate::dlq::FileDlqConfig::default()
+                },
+                kafka: crate::dlq::KafkaDlqConfig {
+                    enabled: true,
+                    common_topic: Some("dlq.unreachable".to_string()),
+                    ..crate::dlq::KafkaDlqConfig::default()
+                },
+                ..crate::dlq::DlqConfig::default()
+            };
+            let shutdown = CancellationToken::new();
+            let dlq = Arc::new(
+                crate::dlq::Dlq::spawn(&config, "svc", Some(&kafka), shutdown.clone()).unwrap(),
+            );
+            let (tiered, overflow) =
+                overflow_into(dir.path(), Some(Arc::clone(&dlq)), &[b'x'; 8_192]).await;
+            std::assert_matches!(
+                overflow,
+                Err(TieredSinkError::SpoolFull(_)),
+                "{mode:?}: {overflow:?}"
+            );
+            assert_eq!(tiered.spool_len().await, 1, "{mode:?}");
+            tiered.shutdown().await;
+            shutdown.cancel();
+        }
     }
 
     /// The drain writes two spooled dead letters to a Kafka-only DLQ whose
@@ -3289,6 +3337,50 @@ mod tests {
         tiered
     }
 
+    /// The drain sends again once the wait the sink named is over, whether it
+    /// named it to a direct send or to the drain, though the drain's interval
+    /// and the breaker's reset are shorter.
+    #[tokio::test]
+    async fn the_drain_waits_as_long_as_the_sink_asks() {
+        let asked = Duration::from_millis(500);
+        // In strict order the drain queues behind the direct send.
+        for (told_directly, ordering) in [
+            (false, OrderingMode::Interleaved),
+            (true, OrderingMode::Interleaved),
+            (true, OrderingMode::StrictFifo),
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("spool");
+            let tiered = if told_directly {
+                let mut config = spilling_config(&path);
+                config.ordering = ordering;
+                TieredSink::new(TestSink::new(), config).await.unwrap()
+            } else {
+                spilled(&path, &payloads(1)).await
+            };
+            *tiered.inner().busy.lock().unwrap() = Some(asked);
+            tiered.inner().set_available(true);
+            if told_directly {
+                tiered.send(&rec(b"{}")).await.unwrap();
+            }
+            wait_for_drain(&tiered).await;
+
+            let calls = tiered.inner().calls.lock().unwrap().clone();
+            let [.., answered, next] = calls[..] else {
+                panic!(
+                    "sent {} times, told directly {told_directly}, {ordering:?}",
+                    calls.len()
+                );
+            };
+            assert!(
+                next.duration_since(answered) >= asked,
+                "sent again after {:?}, told directly {told_directly}, {ordering:?}",
+                next.duration_since(answered)
+            );
+            tiered.shutdown().await;
+        }
+    }
+
     /// Spill `payloads` into a spool at `path`, then close it cleanly.
     async fn spill(path: &std::path::Path, payloads: &[Vec<u8>]) {
         spilled(path, payloads).await.shutdown().await;
@@ -3347,6 +3439,38 @@ mod tests {
 
     /// How long a shutdown may take before the test calls it hung.
     const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_missed_disk_check_keeps_the_last_answer() {
+        let dir = tempdir().unwrap();
+        let disk_available = Arc::new(AtomicBool::new(false));
+        let mut poller = DiskCapacityPoller {
+            spool_path: dir.path().join("gone"),
+            disk_available: Arc::clone(&disk_available),
+            max_usage_percent: 1.1,
+        };
+        poller.tick().await.expect_err("no such path");
+        assert!(!disk_available.load(AtomicOrdering::Relaxed));
+
+        poller.spool_path = dir.path().to_path_buf();
+        poller.tick().await.expect("the disk is there");
+        assert!(disk_available.load(AtomicOrdering::Relaxed));
+        poller.spool_path = dir.path().join("gone");
+        poller.tick().await.expect_err("no such path");
+        assert!(disk_available.load(AtomicOrdering::Relaxed));
+    }
+
+    /// Linux takes any bytes but NUL and `/` in a name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_that_is_not_utf8_has_its_disk_checked() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(b"spool-\xff"));
+        std::fs::create_dir(&path).unwrap();
+        assert!(check_disk_space(&path).is_some());
+    }
 
     /// Spilling config with the disk poller on. Its 5 s poll keeps it parked on the shutdown signal.
     /// The byte cap keeps it valid when the tests run inside a Kubernetes pod, as CI runners do.

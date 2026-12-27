@@ -72,7 +72,9 @@ The key's buffer is wiped when its last copy drops, `Debug` prints `***REDACTED*
 
 ## Failures
 
-`TlsFailure::find` takes an error chain, reqwest's and tonic's included, and the profile with its settings, and says why the handshake failed: `VersionMismatch`, `NoSharedParameters`, `BrokerNeedsTls13`, `UntrustedChain`, `NameMismatch`, `Expired`, `NotYetValid`, `PinMismatch` or `ClientCertRejected`, each worded to name the fix, the exception axis to widen included. A transport whose handshake fails reports that text.
+A path field that holds PEM text or a line break fails the config load. Set in code, it fails the build with `TlsError::SecretRead` (`TransportError::Config` from the Kafka client), which names the field. Neither shows the value, and no error quotes what a key or certificate file holds. `TlsError::EmptyTrustStore` names `SSL_CERT_FILE` or `SSL_CERT_DIR` when one is set, because either replaces the OS root store.
+
+`TlsFailure::find` takes an error chain, reqwest's and tonic's included, and the profile with its settings, and says why the handshake failed: `VersionMismatch`, `NoSharedParameters`, `UntrustedChain`, `NameMismatch`, `Expired`, `NotYetValid`, `PinMismatch` or `ClientCertRejected`. Each message states the cause, and `NoSharedParameters` names the exception axis to widen. None repeats what the peer sent, so an app can log it as it is. `find` returns `None` when no TLS error is in the chain, and for a TLS error it doesn't name, where a transport reports the text of rustls. `BrokerNeedsTls13` comes from the Kafka client alone.
 
 ## Server certificate
 
@@ -166,7 +168,7 @@ The label values:
 - `role` is `client` or `server`.
 - `kafka_tls_floor` is 1 on the `state` of the OpenSSL floor file Kafka clients run on (`written`, `operator`, `unset` or `failed`), see [tls-kafka.md](../tls-kafka.md#admission-and-self-test).
 
-A failed handshake logs at debug and emits a `tls.event` security event with the peer address. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
+A failed handshake logs at debug. At most one in 10 s, across every listener, also emits a `tls.event` security event with that peer's address, and `tls_handshake_failures_total` counts them all. The event needs the `logger` feature and the counter `metrics-core`. A TLS 1.2 handshake, on either side, logs at warn once an hour for each side and profile, and `tls_tls12_handshakes_total` counts every one.
 
 For axum, `scalo::http_server::TlsListener` wraps a `TcpListener` and a `ServerTls`, runs each handshake in its own task, and hands axum the finished streams. `HttpServer` uses it, see [http-server.md](http-server.md#tls).
 

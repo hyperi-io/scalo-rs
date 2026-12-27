@@ -435,7 +435,7 @@ fn key_to_filename(key: &str) -> String {
 /// Ensure `dir` exists. Chmod to `mode` on Unix when `mode` is
 /// `Some`. `None` skips chmod -- used by operators on S3-FUSE,
 /// root-squashed NFS, or other mounts that reject chmod.
-#[cfg_attr(not(unix), allow(unused_variables))]
+#[cfg_attr(not(unix), allow(unused_variables, reason = "only Unix sets a mode"))]
 fn ensure_dir_private(dir: &std::path::Path, mode: Option<u32>) -> SecretsResult<()> {
     std::fs::create_dir_all(dir).map_err(|e| {
         SecretsError::CacheError(format!(
@@ -459,7 +459,7 @@ fn ensure_dir_private(dir: &std::path::Path, mode: Option<u32>) -> SecretsResult
 /// Atomic-write `bytes` to `path`. On Unix with `mode` set, the temp file is
 /// set to `mode` before any bytes are written, a temp file left by an earlier
 /// write included, so its contents are never readable beyond `mode`.
-#[cfg_attr(not(unix), allow(unused_variables))]
+#[cfg_attr(not(unix), allow(unused_variables, reason = "only Unix sets a mode"))]
 fn write_private_file_atomic(
     path: &std::path::Path,
     bytes: &[u8],

@@ -78,7 +78,10 @@ impl Spec {
 }
 
 // Each bool is one command-line switch.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one field per command-line switch"
+)]
 #[derive(Debug, Clone)]
 pub struct Args {
     pub approaches: Vec<Spec>,

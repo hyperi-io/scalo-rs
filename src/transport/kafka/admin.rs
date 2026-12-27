@@ -33,8 +33,8 @@
 use super::config::{KafkaConfig, MESSAGE_MAX_BYTES, raw_layer};
 use crate::transport::error::{TransportError, TransportResult};
 use rdkafka::admin::{
-    AdminClient, AdminOptions, AlterConfig, NewPartitions, NewTopic, ResourceSpecifier,
-    TopicReplication,
+    AdminClient, AdminOptions, AlterConfig, ConfigEntry, ConfigSource, NewPartitions, NewTopic,
+    ResourceSpecifier, TopicReplication,
 };
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
@@ -324,7 +324,9 @@ impl KafkaAdmin {
 
     /// Get consumer lag per partition.
     ///
-    /// Lag is the difference between the high watermark and the committed offset.
+    /// Lag is the offsets left to read: from the committed offset, or from the
+    /// partition's first record when retention has passed it or the group has
+    /// committed nothing. On a compacted topic it can be more than the records.
     ///
     /// # Returns
     ///
@@ -418,7 +420,7 @@ impl KafkaAdmin {
     /// # Errors
     ///
     /// Returns error if partition increase fails.
-    #[allow(clippy::cast_sign_loss)] // new_total is validated to be positive
+    #[expect(clippy::cast_sign_loss, reason = "clamped to 0 first")]
     pub async fn increase_partitions(&self, topic: &str, new_total: i32) -> TransportResult<()> {
         let new_partitions = NewPartitions::new(topic, new_total.max(0) as usize);
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
@@ -443,6 +445,10 @@ impl KafkaAdmin {
 
     /// Set the retention period for a topic.
     ///
+    /// The request replaces the topic's whole configuration, so the topic's own
+    /// settings are read first and sent back with it. A setting someone else
+    /// changes between the two goes back to what was read.
+    ///
     /// # Arguments
     ///
     /// * `topic` - Topic name
@@ -450,11 +456,28 @@ impl KafkaAdmin {
     ///
     /// # Errors
     ///
-    /// Returns error if configuration change fails.
+    /// Returns error if the first read fails or the broker hides the value of a
+    /// setting, which leaves the topic as it was. Returns error too if the topic
+    /// can't be seen to have the new retention within 10 s of the change, which
+    /// may still have been made.
     pub async fn set_retention(&self, topic: &str, retention_ms: i64) -> TransportResult<()> {
+        const RETENTION: &str = "retention.ms";
         let retention_str = retention_ms.to_string();
-        let alter_config =
-            AlterConfig::new(ResourceSpecifier::Topic(topic)).set("retention.ms", &retention_str);
+        let entries = self.topic_config(topic).await?;
+        let mut alter_config =
+            AlterConfig::new(ResourceSpecifier::Topic(topic)).set(RETENTION, &retention_str);
+        for entry in entries
+            .iter()
+            .filter(|e| is_topics_own(e) && e.name != RETENTION)
+        {
+            let value = entry.value.as_deref().ok_or_else(|| {
+                TransportError::Admin(format!(
+                    "Failed to set retention: the broker hides the value of {}",
+                    entry.name
+                ))
+            })?;
+            alter_config = alter_config.set(&entry.name, value);
+        }
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
 
         let results = self
@@ -472,7 +495,33 @@ impl KafkaAdmin {
             }
         }
 
-        Ok(())
+        // rdkafka reports a change the broker refuses as `Ok`.
+        let deadline = Instant::now() + SETTING_WAIT;
+        loop {
+            let read = self.topic_config(topic).await;
+            let is_set = |e: &ConfigEntry| {
+                is_topics_own(e)
+                    && e.name == RETENTION
+                    && e.value.as_deref() == Some(retention_str.as_str())
+            };
+            if read
+                .as_ref()
+                .is_ok_and(|entries| entries.iter().any(is_set))
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(TransportError::Admin(match read {
+                    Ok(_) => format!(
+                        "Failed to set retention: the broker didn't set {retention_ms} ms on {topic}"
+                    ),
+                    Err(e) => format!(
+                        "The retention of {topic} may be {retention_ms} ms now, and reading it back failed: {e}"
+                    ),
+                }));
+            }
+            tokio::time::sleep(SETTING_RETRY).await;
+        }
     }
 
     /// Get topic configuration.
@@ -485,6 +534,14 @@ impl KafkaAdmin {
     ///
     /// Returns error if configuration fetch fails.
     pub async fn get_topic_config(&self, topic: &str) -> TransportResult<HashMap<String, String>> {
+        let entries = self.topic_config(topic).await?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|entry| Some((entry.name, entry.value?)))
+            .collect())
+    }
+
+    async fn topic_config(&self, topic: &str) -> TransportResult<Vec<ConfigEntry>> {
         let resource = ResourceSpecifier::Topic(topic);
         let opts = AdminOptions::new().request_timeout(Some(Duration::from_secs(30)));
 
@@ -495,25 +552,20 @@ impl KafkaAdmin {
             .await
             .map_err(|e| TransportError::Admin(format!("Failed to describe configs: {e}")))?;
 
-        let mut config_map = HashMap::new();
+        let mut entries = Vec::new();
         for result in results {
-            match result {
-                Ok(config_resource) => {
-                    for entry in config_resource.entries {
-                        if let Some(value) = entry.value {
-                            config_map.insert(entry.name, value);
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(TransportError::Admin(format!(
-                        "Failed to get topic config: {e}"
-                    )));
-                }
-            }
+            let resource = result
+                .map_err(|e| TransportError::Admin(format!("Failed to get topic config: {e}")))?;
+            entries.extend(resource.entries);
         }
-
-        Ok(config_map)
+        // rdkafka drops the broker's reason. A topic has a value for every setting.
+        if entries.is_empty() {
+            return Err(TransportError::Admin(format!(
+                "Failed to get topic config: the broker returned none for {topic}, which doesn't \
+                 exist or can't be read with these credentials"
+            )));
+        }
+        Ok(entries)
     }
 
     /// List all topics.
@@ -537,12 +589,20 @@ impl KafkaAdmin {
     pub fn describe_topic(&self, topic: &str) -> TransportResult<TopicInfo> {
         let partitions = self.inner.partitions(topic)?;
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "a Kafka count is an `i32` on the wire"
+        )]
         let replication_factor = partitions
             .first()
             .map_or_default(|&(_, replicas)| replicas as i32);
 
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "a Kafka count is an `i32` on the wire"
+        )]
         let partition_count = partitions.len() as i32;
 
         Ok(TopicInfo {
@@ -565,6 +625,16 @@ impl KafkaAdmin {
             inner.reset(&group_id, &topic, partitions.as_deref(), to, claim)
         })
         .await
+    }
+}
+
+/// Whether `entry` is set on the topic, not inherited. A broker before Kafka 1.1
+/// names no source.
+fn is_topics_own(entry: &ConfigEntry) -> bool {
+    match entry.source {
+        ConfigSource::DynamicTopic => true,
+        ConfigSource::Unknown => !entry.is_default && !entry.is_read_only,
+        _ => false,
     }
 }
 
@@ -679,19 +749,20 @@ impl Inner {
         let tpl = self.partition_list(topic, None)?;
         let (_, committed) = self.group_consumer(group_id, &tpl)?;
 
-        // lag = high watermark - committed offset, per partition.
         let mut lag_map = HashMap::new();
         for elem in committed.elements() {
-            let (_, high) = self.watermarks(topic, elem.partition())?;
-
-            let committed_offset = if let Offset::Offset(o) = elem.offset() {
-                o
-            } else {
-                0
+            elem.error().map_err(|e| {
+                TransportError::Admin(format!(
+                    "Failed to get the committed offset of {topic}/{}: {e}",
+                    elem.partition()
+                ))
+            })?;
+            let (low, high) = self.watermarks(topic, elem.partition())?;
+            let next = match elem.offset() {
+                Offset::Offset(committed) => committed.max(low),
+                _ => low,
             };
-
-            let lag = high - committed_offset;
-            lag_map.insert(elem.partition(), lag.max(0));
+            lag_map.insert(elem.partition(), (high - next).max(0));
         }
 
         Ok(lag_map)
@@ -742,14 +813,13 @@ impl Inner {
         asked: Option<&[i32]>,
     ) -> TransportResult<TopicPartitionList> {
         let held: Vec<i32> = self.partitions(topic)?.iter().map(|&(id, _)| id).collect();
-        let asked = asked.unwrap_or(&held);
-        if let Some(missing) = asked.iter().find(|id| !held.contains(id)) {
+        if let Some(missing) = asked.into_iter().flatten().find(|id| !held.contains(id)) {
             return Err(TransportError::Admin(format!(
                 "Topic {topic} has no partition {missing}"
             )));
         }
         let mut tpl = TopicPartitionList::new();
-        for &partition in asked {
+        for &partition in asked.unwrap_or(&held) {
             tpl.add_partition(topic, partition);
         }
         Ok(tpl)
@@ -787,6 +857,12 @@ impl Inner {
         }
     }
 }
+
+/// How long to wait for a topic to show a changed setting.
+const SETTING_WAIT: Duration = Duration::from_secs(10);
+
+/// The pause before reading the setting again.
+const SETTING_RETRY: Duration = Duration::from_millis(100);
 
 /// How long to wait for a group's coordinator.
 const COORDINATOR_WAIT: Duration = Duration::from_secs(10);
@@ -1046,10 +1122,15 @@ mod tests {
 
     /// Each reset moves every partition of the group: one whose first record is
     /// deleted, one with an old record alone, and an empty one. A timestamp
-    /// after every record is an error and moves none.
+    /// after every record is an error and moves none. Then the lag past deleted
+    /// records, and a retention change that keeps the other settings.
     #[cfg(feature = "transport-kafka-test-support")]
     #[tokio::test]
     #[ignore = "needs Docker for a Kafka broker -- run: cargo nextest run --run-ignored all --ignore-default-filter"]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one broker and topic take every case in turn"
+    )]
     async fn a_reset_moves_every_partition_of_the_group() {
         use crate::deployment::test_support::shared_service::Suite;
         use crate::transport::kafka::test_support::{KAFKA_PORT, require_docker, shared_kafka};
@@ -1179,6 +1260,71 @@ mod tests {
         assert_eq!(
             admin.get_consumer_lag(&group, &topic).await.unwrap(),
             HashMap::from([(0, 1), (1, 1), (2, 0)])
+        );
+        // Partition 0 holds two records of the three it was sent.
+        let new_group = format!("{group}-new");
+        assert_eq!(
+            admin.get_consumer_lag(&new_group, &topic).await.unwrap(),
+            HashMap::from([(0, 2), (1, 1), (2, 0)]),
+            "a group with no commit"
+        );
+        let mut past_the_commit = TopicPartitionList::new();
+        past_the_commit
+            .add_partition_offset(&topic, 0, Offset::Offset(3))
+            .unwrap();
+        admin
+            .inner
+            .admin
+            .delete_records(&past_the_commit, &AdminOptions::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            admin.get_consumer_lag(&group, &topic).await.unwrap(),
+            HashMap::from([(0, 0), (1, 1), (2, 0)]),
+            "records deleted past the commit"
+        );
+
+        let own = AlterConfig::new(ResourceSpecifier::Topic(&topic))
+            .set("cleanup.policy", "compact")
+            .set("max.message.bytes", "2000000")
+            .set("retention.ms", "120000");
+        for altered in admin
+            .inner
+            .admin
+            .alter_configs(&[own], &AdminOptions::new())
+            .await
+            .unwrap()
+        {
+            altered.unwrap();
+        }
+        for (case, target, retention_ms) in [
+            ("a value the broker refuses", topic.as_str(), -5),
+            ("a topic that isn't there", "no-such-topic", 60_000),
+        ] {
+            let refused = admin.set_retention(target, retention_ms).await;
+            std::assert_matches!(refused, Err(TransportError::Admin(_)), "{case}");
+        }
+        admin.set_retention(&topic, 60_000).await.unwrap();
+        let config = admin.get_topic_config(&topic).await.unwrap();
+        for (name, want) in [
+            ("retention.ms", "60000"),
+            ("cleanup.policy", "compact"),
+            ("max.message.bytes", "2000000"),
+        ] {
+            assert_eq!(config[name], want, "{name}");
+        }
+        let unchanged: Vec<String> = admin
+            .topic_config(&topic)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(is_topics_own)
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            unchanged.len(),
+            3,
+            "an inherited setting was set: {unchanged:?}"
         );
     }
 

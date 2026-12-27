@@ -27,6 +27,7 @@
 //!     max_age_days: 30
 //!     # Cap on a download and on the database decompressed from it.
 //!     max_database_bytes: 536870912
+//!     download_timeout_secs: 600
 //!     # Credentials are SensitiveString: redacted in Debug and in any
 //!     # serialised form. Supply them through the secrets layer, not literals.
 //!     maxmind_account_id: null
@@ -55,6 +56,9 @@ const DEFAULT_MAX_AGE_DAYS: u32 = 30;
 /// largest free database the providers publish, so growth does not trip it and
 /// a decompression bomb cannot fill the disk.
 const DEFAULT_MAX_DATABASE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A database runs to hundreds of MB, so the 30 s an API call gets is too short.
+const DEFAULT_DOWNLOAD_TIMEOUT_SECS: u64 = 600;
 
 /// Source of the MMDB databases.
 ///
@@ -128,6 +132,11 @@ pub struct AutoDownloadConfig {
     /// Largest download, and largest database decompressed from it, in bytes.
     /// A transfer past it is abandoned and the local copy kept. Default 512 MiB.
     pub max_database_bytes: u64,
+
+    /// Longest one database transfer may take, in seconds, headers to last
+    /// byte. A transfer with no bytes for 30 s ends sooner. `0` for no limit.
+    /// Default 600.
+    pub download_timeout_secs: u64,
 }
 
 impl AutoDownloadConfig {
@@ -160,6 +169,7 @@ impl Default for AutoDownloadConfig {
             ipinfo_token: None,
             max_age_days: DEFAULT_MAX_AGE_DAYS,
             max_database_bytes: DEFAULT_MAX_DATABASE_BYTES,
+            download_timeout_secs: DEFAULT_DOWNLOAD_TIMEOUT_SECS,
         }
     }
 }
@@ -269,6 +279,7 @@ mod tests {
         assert_eq!(auto.data_dir, PathBuf::from("/var/lib/geoip"));
         assert_eq!(auto.max_age_days, 30);
         assert_eq!(auto.max_database_bytes, 512 * 1024 * 1024);
+        assert_eq!(auto.download_timeout_secs, 600);
         assert!(auto.maxmind_account_id.is_none());
         assert!(auto.maxmind_license_key.is_none());
         assert!(auto.ipinfo_token.is_none());
@@ -315,6 +326,30 @@ mod tests {
         // Unset keys fall back to the struct defaults, not to zero values.
         assert!(config.enabled);
         assert!(config.auto_download.enabled);
+    }
+
+    #[cfg(feature = "config")]
+    #[test]
+    fn an_env_var_sets_the_download_timeout() {
+        use crate::config::flat_env::{ApplyFlatEnv, Normalize};
+
+        #[derive(Debug, Default, Serialize, Deserialize)]
+        #[serde(default)]
+        struct App {
+            geoip: GeoIpConfig,
+        }
+
+        impl ApplyFlatEnv for App {
+            fn apply_flat_env(&mut self, _prefix: &str) {}
+        }
+
+        impl Normalize for App {}
+
+        let var = "GEODL__GEOIP__AUTO_DOWNLOAD__DOWNLOAD_TIMEOUT_SECS";
+        temp_env::with_var(var, Some("1800"), || {
+            let app: App = crate::config::load_typed(None, "GEODL").unwrap();
+            assert_eq!(app.geoip.auto_download.download_timeout_secs, 1_800);
+        });
     }
 
     #[test]

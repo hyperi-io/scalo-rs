@@ -92,7 +92,7 @@ A supervisor that sizes its child's SIGTERM grace reads the same number through 
 
 At the deadline the service logs one WARN line with `deadline_secs`, `held_records` and `held_bytes`, flushes OTLP metrics and spans (2 s each at most), and exits with status 0. A second SIGTERM or Ctrl-C logs one WARN line with the held counts and exits with status 0 at once, with no OTLP flush.
 
-Either way no destructor runs, so nothing held is released: a Kafka offset stays uncommitted and is read again after the restart, and a gRPC or HTTP sender gets no answer and sends again. The held counts sum every live source's `transport_ack_held` and `transport_ack_held_bytes` as last published.
+Either way no destructor runs, so nothing held is released: a Kafka offset stays uncommitted and is read again after the restart, and a gRPC or HTTP sender gets no answer and sends again. The held counts sum every live source's `transport_ack_held` and `transport_ack_held_bytes`, read at that moment.
 
 The deadline runs on a thread of its own, so it fires with every runtime worker stuck, or with `main` returned and the runtime hung on a blocking task. `shutdown::trigger()` starts no deadline. Only an OS signal does.
 

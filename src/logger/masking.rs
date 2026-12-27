@@ -1322,13 +1322,13 @@ mod tests {
     #[test]
     fn a_debug_dump_masks_wrapped_and_multi_line_values() {
         #[derive(Debug)]
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "the test reads some fields or none")]
         struct Sasl {
             username: String,
             password: Option<String>,
         }
         #[derive(Debug)]
-        #[allow(dead_code)]
+        #[allow(dead_code, reason = "the test reads some fields or none")]
         struct Config {
             host: String,
             db_password: String,
@@ -1889,6 +1889,28 @@ mod tests {
         );
         let out = written(&text, 16_000, true);
         assert!(!out.contains(&card) && !out.contains("debit"), "{out}");
+        // JSON text under a name that ends in `type` goes, and an address stays.
+        for (value, want) in [
+            ("login failed for 203.0.113.77", None),
+            (
+                "order 4111 1111 for 203.0.113.77",
+                Some("order <elided> for 203.0.113.77"),
+            ),
+            ("[203, 0, 113, 77, 1]", Some("<elided>")),
+        ] {
+            let out = written(
+                &line(serde_json::json!({
+                    "message": value, "client": value, "content_type": format!("{{{}}}", "a".repeat(17_000))
+                })),
+                16_000,
+                true,
+            );
+            let read: serde_json::Value = serde_json::from_str(&out).expect(value);
+            assert_eq!(read["fields"]["content_type"], "<elided>", "{value}");
+            for name in ["message", "client"] {
+                assert_eq!(read["fields"][name], want.unwrap_or(value), "{name}");
+            }
+        }
         // A list is kept or goes whole, so a pair in it keeps its name.
         let pair = serde_json::json!([[format!("{pad} Authorization"), "hunter2xyz"]]);
         for name in ["headers", "body"] {
@@ -2275,6 +2297,43 @@ mod tests {
         }
     }
 
+    /// The numbers beside a lost `type` that go, and what looks like one and stays.
+    #[test]
+    fn long_numbers_go_and_addresses_and_hashes_stay() {
+        let hash = "ab123456cdef7890ab123456cdef7890";
+        let token = format!("sent to [EMAIL_{hash}] ok");
+        // (text, what is left, or `None` when it stays whole)
+        let cases = [
+            ("5432 203.0.113.77 1234567", None),
+            ("order 12345678 sent", Some("order <elided> sent")),
+            ("5432 1733 3333-33 up", Some("<elided> up")),
+            ("6304  0000\t0000 up", None),
+            ("6304  0000\t0000  0000 up", Some("<elided> up")),
+            ("203.0.113.77 - 198.51.100.7", None),
+            ("22:43:10 192.168.100.200 up", None),
+            ("1.2.3.4.5", None),
+            ("acct 12.34.56.01234567 ok", Some("acct <elided> ok")),
+            ("acct 1.2.3.45678901 ok", Some("acct 1.2.3.<elided> ok")),
+            ("0255.0255.0255.0255", Some("<elided>")),
+            ("X_12345678901234567890123456789012]", Some("X_<elided>]")),
+            ("\u{FF14}\u{FF11}\u{FF11}\u{FF11}1111", Some("<elided>")),
+            ("tax 123\u{A0}456\u{A0}782 paid", Some("tax <elided> paid")),
+            (
+                "6304\u{FF0D}0000\u{FF0D}0000\u{FF0D}0000\u{FF0D}000",
+                Some("<elided>"),
+            ),
+            ("12345 and 67890", None),
+            ("n\u{e9}e 1234-5678", Some("n\u{e9}e <elided>")),
+            (token.as_str(), None),
+        ];
+        for (text, want) in cases {
+            assert_eq!(line_cap::without_numbers(text).as_deref(), want, "{text}");
+        }
+        let started = std::time::Instant::now();
+        assert_eq!(line_cap::without_numbers(&"_".repeat(400_000)), None);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
     /// The record cap cases scalo-py runs too.
     #[test]
     fn cap_cases_match_the_shared_corpus() {
@@ -2297,7 +2356,7 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/json_log_line_cap.json"))
                 .expect("corpus parses");
         let rows = corpus["rows"].as_array().expect("rows");
-        assert!(rows.len() >= 18, "corpus lost its cap cases");
+        assert!(rows.len() >= 25, "corpus lost its cap cases");
         for row in rows {
             let mut fields = Vec::new();
             for field in row["fields"].as_array().expect("fields") {
@@ -2339,6 +2398,11 @@ mod tests {
                         let rest = was.strip_prefix(got).unwrap_or_default();
                         !got.is_empty() && rest.starts_with([' ', '\n'])
                     }),
+                    // The scrub may have read the value's name before it went.
+                    line_cap::ELIDED => {
+                        got == line_cap::ELIDED
+                            || got.as_str().is_some_and(|got| got.ends_with("_REDACTED]"))
+                    }
                     text => got == text,
                 };
                 assert!(holds, "{}: {name} should be {want}: {got}", row["name"]);

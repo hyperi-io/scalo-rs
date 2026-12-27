@@ -379,7 +379,11 @@ fn median(samples: &[Duration]) -> Duration {
 /// The sample at quantile `q` of sorted `samples`.
 fn quantile(samples: &[Duration], q: f64) -> Duration {
     let last = samples.len().saturating_sub(1);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "an index from 0 to the last"
+    )]
     let at = ((last as f64) * q).round() as usize;
     samples.get(at.min(last)).copied().unwrap_or_default()
 }

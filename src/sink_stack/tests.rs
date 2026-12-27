@@ -385,6 +385,31 @@ async fn bisect_salvage_stops_when_the_destination_fails() {
     assert!(sent.dead_letters.is_empty());
 }
 
+/// With `max_retries: 0` a caller that paces its own resends gets the first
+/// answer, and keeps every record.
+#[tokio::test]
+async fn with_no_retries_the_first_answer_comes_back() {
+    let cfg = SinkStackConfig {
+        max_retries: 0,
+        salvage: Salvage::Bisect,
+        ..fast_cfg()
+    };
+    let wait = Duration::from_millis(700);
+    for (script, want) in [
+        (Script::FailThenOk(9), None),
+        (Script::WaitThenOk(9, 700), Some(wait)),
+    ] {
+        let sender = FakeSender::new(script);
+        let sent = SinkStack::new(Arc::clone(&sender), &cfg)
+            .send_batch(batch())
+            .await;
+        assert!(sent.result.is_retryable(), "{:?}", sent.result);
+        assert_eq!(sent.result.retry_after(), want);
+        assert_eq!(sender.call_count(), 1);
+        assert!(sent.dead_letters.is_empty());
+    }
+}
+
 /// A named wait replaces the schedule's own, capped at `max_backoff_ms`, and
 /// adds no attempt: past `max_retries` the wait comes back to the caller.
 #[tokio::test(start_paused = true)]

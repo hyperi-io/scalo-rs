@@ -337,7 +337,10 @@ pub enum ServiceAccount {
 
 impl ServiceAccount {
     /// True for [`ServiceAccount::Own`], the value the serialised contract omits.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `skip_serializing_if` passes a reference"
+    )]
     fn is_own(&self) -> bool {
         *self == Self::Own
     }
@@ -384,7 +387,10 @@ fn default_volume_size() -> String {
     "1Gi".to_string()
 }
 
-#[allow(clippy::trivially_copy_pass_by_ref)]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
 fn is_false(b: &bool) -> bool {
     !*b
 }

@@ -341,10 +341,7 @@ async fn test_read_only_rejects_writes() {
 
     // Remove write permission
     let mut perms = std::fs::metadata(tmp.path()).unwrap().permissions();
-    #[allow(clippy::permissions_set_readonly_false)]
-    {
-        perms.set_readonly(true);
-    }
+    perms.set_readonly(true);
     std::fs::set_permissions(tmp.path(), perms.clone()).unwrap();
 
     let config = DirectoryConfigStoreConfig {
@@ -474,7 +471,6 @@ async fn test_background_refresh_detects_removed_table() {
 
     store.start().await.unwrap();
 
-    // Remove the file
     std::fs::remove_file(tmp.path().join("temporary.yaml")).unwrap();
 
     eventually("no tables", async || store.list_tables().await.is_empty()).await;

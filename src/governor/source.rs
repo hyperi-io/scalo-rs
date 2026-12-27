@@ -330,6 +330,9 @@ pub struct UnifiedPressure {
     /// Whether a caller that admits work has ever asked the latch. Until one
     /// has, nothing else can end an expired hold.
     admitter_seen: AtomicBool,
+    /// When the second chance a gate gave its source ends at the latest, on
+    /// the latch clock. `0` when none is open.
+    second_chance_until: AtomicU64,
     clock: HoldClock,
     /// When the last expired-hold warning went out, in Unix epoch ms.
     #[cfg(feature = "logger")]
@@ -351,6 +354,7 @@ impl UnifiedPressure {
             max_hold_nanos: nanos(Duration::from_secs(DEFAULT_MAX_HOLD_SECS)),
             expired_holds: AtomicU64::new(0),
             admitter_seen: AtomicBool::new(false),
+            second_chance_until: AtomicU64::new(0),
             clock: HoldClock::Monotonic(Instant::now()),
             #[cfg(feature = "logger")]
             last_expiry_warn_ms: AtomicU64::new(0),
@@ -514,8 +518,25 @@ impl UnifiedPressure {
         if held_for < self.max_hold_nanos {
             return None;
         }
-        let kept = self.max_effective(|src| !src.hold_expires()) > self.hyst.read().resume_below;
-        (!kept).then_some(held_for)
+        (!self.is_kept()).then_some(held_for)
+    }
+
+    /// Whether a source whose hold doesn't expire reads above `resume_below`.
+    pub(crate) fn is_kept(&self) -> bool {
+        self.max_effective(|src| !src.hold_expires()) > self.hyst.read().resume_below
+    }
+
+    /// Start a second chance for the source of a gate on this latch. It runs
+    /// out by itself, since another gate's chance may outlast this one's.
+    pub(crate) fn start_second_chance(&self, lasts: Duration) {
+        let lasts = u64::try_from(lasts.as_nanos()).unwrap_or(u64::MAX);
+        self.second_chance_until
+            .fetch_max(self.now_nanos().saturating_add(lasts), Ordering::AcqRel);
+    }
+
+    /// Whether a gate on this latch is giving its source a second chance.
+    pub(crate) fn in_second_chance(&self) -> bool {
+        self.now_nanos() < self.second_chance_until.load(Ordering::Acquire)
     }
 
     /// Holds that `max_hold` has ended since the latch was built.

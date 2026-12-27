@@ -17,9 +17,9 @@
 //! A caller is answered once the call carrying its records returns, with that
 //! call's result: a call that fails for now fails every caller in it, and each
 //! sends again. When the receiver refuses a call of several blocks for good, or
-//! `ResourceExhausted`, each block goes again on its own through the same
-//! slots, so one block's refusal stays its own, and a receiver whose limit is
-//! below the sender's still takes each block.
+//! answers it `ResourceExhausted`, `Internal` or `Unknown`, each block goes again
+//! on its own through the same slots, so one block's failure stays its own, and
+//! a receiver whose limit is below the sender's still takes each block.
 //!
 //! A block no call has taken by its caller's deadline is withdrawn unsent, and
 //! the caller answered `Backpressured`. A block in a call waits for that call,
@@ -40,7 +40,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::config::CoalesceConfig;
-use super::{Answer, BodyLimit, Framed, Wire, bodies_within};
+use super::{Answer, BlockId, BodyLimit, Framed, Wire, bodies_within};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::types::SendResult;
 
@@ -91,8 +91,8 @@ fn timed_out() -> Answer {
 enum Joined {
     /// The call's result.
     Answered(Answer),
-    /// The receiver refused a call that carried other blocks too, for good or
-    /// `ResourceExhausted`, so the caller sends its block again on its own.
+    /// The failure of a call that carried other blocks too may be one block's
+    /// alone, so the caller sends its block again on its own.
     Alone,
 }
 
@@ -450,16 +450,34 @@ async fn send_taken(wire: Wire, slot: OwnedSemaphorePermit, taken: Vec<Item>, bo
         blocks.push(item.records);
     }
     let several = blocks.len() > 1;
-    let call = wire.answer_to(bodies_within(blocks.into_iter().flatten(), body));
+    let ids: Vec<BlockId> = blocks.iter().map(|records| BlockId::of(records)).collect();
+    let bodies = bodies_within(blocks.into_iter().flatten(), body);
+    let call = async {
+        if several {
+            wire.answer_joined(bodies).await
+        } else {
+            wire.answer_to(bodies).await
+        }
+    };
     #[cfg(feature = "transport-trace")]
     let call = opentelemetry::context::FutureExt::with_context(call, context);
     let sent = call.await;
     drop(slot);
-    // A refusal, for good or of these records, may be one block's alone, and
-    // `ResourceExhausted` the joined request past a receiver's decode limit once decompressed.
+    // A block delivered here ends the time its own failures have used up.
+    if several && sent.result.is_ok() && wire.passing.is_failing() {
+        for id in &ids {
+            wire.passing.served(id);
+        }
+    }
+    // A refusal, for good or of these records, may be one block's alone, and so
+    // may a failure the server answered. `ResourceExhausted` may be the joined
+    // request past a receiver's decode limit once decompressed.
     let alone = sent.result.is_fatal()
         || matches!(sent.result, SendResult::Reject(_))
-        || sent.code == Some(tonic::Code::ResourceExhausted);
+        || matches!(
+            sent.code,
+            Some(tonic::Code::ResourceExhausted | tonic::Code::Internal | tonic::Code::Unknown)
+        );
     if several && alone {
         for reply in replies {
             let _ = reply.send(Joined::Alone);
@@ -524,6 +542,10 @@ mod tests {
         Refuse,
         /// Refuse a request carrying a record whose payload has a `!`.
         RefuseMarked,
+        /// Answer such a request `Internal`.
+        FailMarked,
+        /// Accept, except for this many calls from the third with this code.
+        FailThird(usize, tonic::Code),
     }
 
     /// The calls a recording receive server took, and the gate its answers
@@ -611,6 +633,7 @@ mod tests {
             calls.peak.fetch_max(now, Ordering::SeqCst);
             calls.batches.lock().push(batch);
             calls.arrived.send_modify(|n| *n += 1);
+            let number = *calls.arrived.borrow();
             let mut unanswered = Unanswered(Some(&calls.dropped));
             calls
                 .gate
@@ -622,12 +645,20 @@ mod tests {
             calls.in_flight.fetch_sub(1, Ordering::SeqCst);
             let reply = *calls.reply.lock();
             match reply {
-                Reply::Accept => Ok(Response::new(proto::BatchAck { accepted })),
-                Reply::RefuseMarked if !marked => Ok(Response::new(proto::BatchAck { accepted })),
+                Reply::FailThird(times, code) if (3..3 + times).contains(&number) => {
+                    Err(Status::new(code, "not this one"))
+                }
+                Reply::Accept | Reply::FailThird(..) => {
+                    Ok(Response::new(proto::BatchAck { accepted }))
+                }
+                Reply::RefuseMarked | Reply::FailMarked if !marked => {
+                    Ok(Response::new(proto::BatchAck { accepted }))
+                }
                 Reply::Unavailable => Err(Status::unavailable("receiver busy")),
                 Reply::Refuse | Reply::RefuseMarked => {
                     Err(Status::invalid_argument("block refused"))
                 }
+                Reply::FailMarked => Err(Status::internal("server bug")),
             }
         }
 
@@ -714,6 +745,92 @@ mod tests {
         let sender = Arc::clone(sender);
         let records = block(payloads);
         tokio::spawn(async move { sender.send_batch(&records).await })
+    }
+
+    /// A record the receiver refuses for good is answered `Reject`, and the ones
+    /// beside it are delivered. Alone it is sent once.
+    #[tokio::test]
+    async fn a_refused_record_leaves_the_rest_of_its_block() {
+        for enabled in [true, false] {
+            let (calls, uri) = recording(1_000).await;
+            *calls.reply.lock() = Reply::RefuseMarked;
+            let stage = CoalesceConfig {
+                enabled,
+                ..joining(1 << 16, 1)
+            };
+            let sender = sender(client(&uri, stage)).await;
+            let answers = sender.send_batch_each(&block(&["a", "!b", "c"])).await;
+            assert!(
+                matches!(
+                    answers.as_slice(),
+                    [SendResult::Ok, SendResult::Reject(_), SendResult::Ok]
+                ),
+                "joined {enabled}: {answers:?}"
+            );
+            let before = calls.payloads().len();
+            let alone = sender.send_batch_each(&block(&["!d"])).await;
+            assert!(alone[0].is_reject(), "joined {enabled}: {alone:?}");
+            assert_eq!(calls.payloads().len(), before + 1, "joined {enabled}");
+        }
+    }
+
+    /// A block sent in several calls. The third finds the receiver full twice and
+    /// goes again, so each record arrives once. A failure that lasts, or is not
+    /// for want of room, stops the block, and only the records of the calls taken
+    /// before it are `Ok`.
+    #[tokio::test]
+    async fn a_full_receiver_gets_only_the_rejected_call_of_a_split_block_again() {
+        use tonic::Code::{ResourceExhausted, Unavailable};
+
+        // Two records to a call.
+        const LIMIT: usize = 128;
+        let names: Vec<String> = (0..8).map(|i| format!("{i}{}", "r".repeat(49))).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let records = block(&names);
+        let pairs: Vec<Vec<&str>> = names.chunks(2).map(<[_]>::to_vec).collect();
+        for enabled in [true, false] {
+            for (times, code, is_taken) in [
+                (2, ResourceExhausted, true),
+                (usize::MAX - 3, ResourceExhausted, false),
+                (1, Unavailable, false),
+            ] {
+                let name = format!("joined {enabled}, {code:?} {times} times");
+                let (calls, uri) = recording(1_000).await;
+                *calls.reply.lock() = Reply::FailThird(times, code);
+                let stage = CoalesceConfig {
+                    enabled,
+                    ..joining(1 << 16, 1)
+                };
+                let mut config = client(&uri, stage).with_max_message_size(LIMIT);
+                config.send_timeout_ms = 400;
+                let sender = sender(config).await;
+
+                let answers = sender.send_batch_each(&records).await;
+                let sent = calls.payloads();
+                assert_eq!(sent[..3], pairs[..3], "{name}");
+                if is_taken {
+                    assert!(answers.iter().all(SendResult::is_ok), "{name}: {answers:?}");
+                    assert_eq!(sent[2], sent[4], "{name}");
+                    assert_eq!(sent[5..], pairs[3..], "{name}");
+                } else {
+                    let (taken, rest) = answers.split_at(4);
+                    assert!(taken.iter().all(SendResult::is_ok), "{name}: {answers:?}");
+                    assert!(
+                        rest.iter().all(SendResult::is_backpressured),
+                        "{name}: {answers:?}"
+                    );
+                    let again = &sent[3..];
+                    assert!(
+                        again
+                            .iter()
+                            .flatten()
+                            .all(|record| pairs[2].contains(&&**record)),
+                        "{name}: {again:?}"
+                    );
+                    assert_eq!(again.is_empty(), code == Unavailable, "{name}");
+                }
+            }
+        }
     }
 
     /// Send a block of `name` to `sender`'s stage, counting each time it is
@@ -865,7 +982,7 @@ mod tests {
                     Reply::Unavailable => got.is_backpressured(),
                     _ => matches!(
                         &got,
-                        SendResult::Fatal(TransportError::Send(message)) if message == "block refused"
+                        SendResult::Reject(TransportError::Send(message)) if message == "block refused"
                     ),
                 };
                 assert!(expected, "{reply:?}: got {got:?}");
@@ -885,60 +1002,62 @@ mod tests {
         }
     }
 
-    /// When the receiver refuses a joined call for one caller's record, the
-    /// blocks go again on their own, through the outbound filters and the size
-    /// check once more: that caller is refused, and the other gets the answer
-    /// its own block earns, with its dead letters left out again and counted
-    /// once.
+    /// When a joined call fails for one caller's record, the blocks go again on
+    /// their own, through the outbound filters and the size check once more: that
+    /// caller gets its failure, and the other the answer its own block earns,
+    /// with its dead letters left out again and counted once.
     #[tokio::test]
-    async fn a_refusal_of_a_joined_call_fails_only_the_block_it_was_for() {
-        #[cfg(feature = "metrics")]
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        // Current-thread runtime: the stage's tasks run on this thread and see it.
-        #[cfg(feature = "metrics")]
-        let _local = metrics::set_default_local_recorder(&recorder);
+    async fn a_failure_of_a_joined_call_fails_only_the_block_it_was_for() {
+        for reply in [Reply::RefuseMarked, Reply::FailMarked] {
+            #[cfg(feature = "metrics")]
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            // Current-thread runtime: the stage's tasks run on this thread and see it.
+            #[cfg(feature = "metrics")]
+            let _local = metrics::set_default_local_recorder(&recorder);
 
-        let (calls, uri) = recording(0).await;
-        *calls.reply.lock() = Reply::RefuseMarked;
-        let mut config = client(&uri, joining(1 << 16, 1)).with_max_message_size(256);
-        config.filters_out = vec![FilterRule {
-            expression: r#"status == "bad""#.into(),
-            action: FilterAction::Dlq,
-        }];
-        let sender = sender(config).await;
-        let oversize = format!(r#"{{"pad":"{}"}}"#, "x".repeat(300));
-        let names = ["x", "a0", "!a1", "b0"].map(|n| format!(r#"{{"n":"{n}"}}"#));
-        let [x, a0, a1, b0] = names.each_ref().map(String::as_str);
+            let (calls, uri) = recording(0).await;
+            *calls.reply.lock() = reply;
+            let mut config = client(&uri, joining(1 << 16, 1)).with_max_message_size(256);
+            config.filters_out = vec![FilterRule {
+                expression: r#"status == "bad""#.into(),
+                action: FilterAction::Dlq,
+            }];
+            let sender = sender(config).await;
+            let oversize = format!(r#"{{"pad":"{}"}}"#, "x".repeat(300));
+            let names = ["x", "a0", "!a1", "b0"].map(|n| format!(r#"{{"n":"{n}"}}"#));
+            let [x, a0, a1, b0] = names.each_ref().map(String::as_str);
 
-        let first = offer(&sender, &[x]);
-        calls.arrived(1).await;
-        let bad = queue(&sender, &[a0, a1]).await;
-        let other = queue(&sender, &[b0, r#"{"status":"bad"}"#, oversize.as_str()]).await;
+            let first = offer(&sender, &[x]);
+            calls.arrived(1).await;
+            let bad = queue(&sender, &[a0, a1]).await;
+            let other = queue(&sender, &[b0, r#"{"status":"bad"}"#, oversize.as_str()]).await;
 
-        calls.answer(1_000);
-        assert!(result(first).await.is_ok());
-        let refused = result(bad).await;
-        assert!(
-            refused.is_fatal(),
-            "the caller with the bad record got {refused:?}"
-        );
-        let got = result(other).await;
-        assert!(got.is_filtered_dlq(), "the other caller got {got:?}");
-        let mut payloads = calls.payloads();
-        assert_eq!(payloads[..2], [vec![x], vec![a0, a1, b0]]);
-        let mut resent = payloads.split_off(2);
-        resent.sort();
-        assert_eq!(resent, [vec![a0, a1], vec![b0]]);
+            calls.answer(1_000);
+            assert!(result(first).await.is_ok());
+            let refused = result(bad).await;
+            let is_own = match reply {
+                Reply::FailMarked => refused.is_backpressured(),
+                _ => refused.is_reject(),
+            };
+            assert!(is_own, "the caller with the bad record got {refused:?}");
+            let got = result(other).await;
+            assert!(got.is_filtered_dlq(), "the other caller got {got:?}");
+            let mut payloads = calls.payloads();
+            assert_eq!(payloads[..2], [vec![x], vec![a0, a1, b0]]);
+            let mut resent = payloads.split_off(2);
+            resent.sort();
+            assert_eq!(resent, [vec![a0, a1], vec![b0]]);
 
-        #[cfg(feature = "metrics")]
-        {
-            let rendered = recorder.handle().render();
-            let too_large = series(
-                &rendered,
-                "transport_message_too_large_total",
-                &[r#"transport="grpc""#],
-            );
-            assert_eq!(too_large, 1.0, "counted on the resend too:\n{rendered}");
+            #[cfg(feature = "metrics")]
+            {
+                let rendered = recorder.handle().render();
+                let too_large = series(
+                    &rendered,
+                    "transport_message_too_large_total",
+                    &[r#"transport="grpc""#],
+                );
+                assert_eq!(too_large, 1.0, "counted on the resend too:\n{rendered}");
+            }
         }
     }
 
@@ -1226,7 +1345,7 @@ mod tests {
         assert!(result(y).await.is_ok());
         for (name, caller) in names.iter().zip(callers) {
             let got = result(caller).await;
-            assert_eq!(got.is_fatal(), name.starts_with('!'), "{name} got {got:?}");
+            assert_eq!(got.is_reject(), name.starts_with('!'), "{name} got {got:?}");
         }
         assert_eq!(prepared.load(Ordering::SeqCst), names.len());
         assert_eq!(*calls.arrived.borrow(), 13);
@@ -1473,7 +1592,7 @@ mod tests {
         calls.answer(1);
         let got = result(held).await;
         if held_is_bad {
-            assert!(got.is_fatal(), "the refused resend got {got:?}");
+            assert!(got.is_reject(), "the refused resend got {got:?}");
         } else {
             assert!(got.is_ok(), "the resend in a request got {got:?}");
         }

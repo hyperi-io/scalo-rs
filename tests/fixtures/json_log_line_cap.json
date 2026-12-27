@@ -551,7 +551,7 @@
         ],
         [
           "cs1_label",
-          "123456_DB_PASSWORD"
+          "[\"DB_PASSWORD\", 12345678]"
         ],
         [
           "f",
@@ -575,6 +575,264 @@
         "cs1_label": "<elided>",
         "f0": "cut",
         "scheme": "<elided>"
+      }
+    },
+    {
+      "name": "an address stays beside a cut type, and a date goes",
+      "fields": [
+        [
+          "message",
+          "login failed for 203.0.113.77 at 2026-12-26 22:43:10"
+        ],
+        [
+          "client",
+          "from 203.0.113.77 at 2026-12-26 22:43:10"
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "message": "login failed for 203.0.113.77 at <elided>:43:10",
+        "client": "from 203.0.113.77 at <elided>:43:10",
+        "content_type": "cut"
+      }
+    },
+    {
+      "name": "a card in any spacing goes with a cut type",
+      "fields": [
+        [
+          "message",
+          "paid 4111.1111.1111.1111 ok"
+        ],
+        [
+          "note",
+          "paid 4111.1111.1111.1111 ok"
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "message": "paid <elided> ok",
+        "content_type": "cut",
+        "note": "paid <elided> ok"
+      },
+      "never": [
+        "1111.1111"
+      ]
+    },
+    {
+      "name": "a token with digits in it stays hidden beside a cut type",
+      "fields": [
+        [
+          "message",
+          {
+            "parts": [
+              "post failed for xo",
+              "xb-12345678901-234567890123-",
+              "AbCdEfGhIjKlMnOpQrStUvWx"
+            ]
+          }
+        ],
+        [
+          "why",
+          {
+            "parts": [
+              "post failed for xo",
+              "xb-12345678901-234567890123-",
+              "AbCdEfGhIjKlMnOpQrStUvWx"
+            ]
+          }
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "content_type": "cut",
+        "why": "post failed for [SLACK_BOT_TOKEN_REDACTED]"
+      },
+      "never": [
+        "AbCdEfGh",
+        "OpQrStUvWx"
+      ]
+    },
+    {
+      "name": "an address stays beside other numbers",
+      "fields": [
+        [
+          "message",
+          "5432 203.0.113.77 1234567, 1733333333"
+        ],
+        [
+          "client",
+          "5432 203.0.113.77 1234567, 1733333333"
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "message": "5432 203.0.113.77 1234567, <elided>",
+        "client": "5432 203.0.113.77 1234567, <elided>",
+        "content_type": "cut"
+      }
+    },
+    {
+      "name": "JSON text with digits goes whole beside a cut type",
+      "fields": [
+        [
+          "message",
+          "{\"a\": 123, \"b\": 456, \"c\": 78}"
+        ],
+        [
+          "note",
+          "{\"a\": 123, \"b\": 456, \"c\": 78}"
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "message": "<elided>",
+        "note": "<elided>",
+        "content_type": "cut"
+      }
+    },
+    {
+      "name": "a value goes with a label that loses its digits",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "cs1",
+          "the value"
+        ],
+        [
+          "cs1_label",
+          "api_key-12345678"
+        ],
+        [
+          "f",
+          {
+            "text": "word ",
+            "times": 200
+          },
+          300
+        ],
+        [
+          "scheme",
+          {
+            "text": "the long scheme ",
+            "times": 80
+          }
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "cs1": "<elided>",
+        "cs1_label": "api_key-<elided>",
+        "f0": "cut",
+        "scheme": "<elided>"
+      }
+    },
+    {
+      "name": "short fields that lose digits keep to the line",
+      "fields": [
+        [
+          "message",
+          "short text"
+        ],
+        [
+          "k",
+          "id 12345678",
+          700
+        ],
+        [
+          "content_type",
+          {
+            "text": "word ",
+            "times": 1000
+          }
+        ]
+      ],
+      "want": {
+        "message": "whole",
+        "k0": "id <elided>",
+        "k699": "id <elided>"
+      }
+    },
+    {
+      "name": "a card in odd groups goes with a cut type",
+      "fields": [
+        [
+          "message",
+          "ref 3782.822463.10005, to 411.111.111.111.1111 ok"
+        ],
+        [
+          "note",
+          "ref 3782.822463.10005, to 411.111.111.111.1111 ok"
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "message": "ref <elided>, to <elided> ok",
+        "note": "ref <elided>, to <elided> ok",
+        "content_type": "cut"
+      }
+    },
+    {
+      "name": "digits that only look like an address or a token go",
+      "fields": [
+        [
+          "message",
+          "acct 12.34.56.01234567, 0255.0255.0255.0255, X_1234567890123456789012345678901a], [EMAIL_12345678901234567890123456789012], \uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18, 123\u00a0456\u00a0782 ok"
+        ],
+        [
+          "note",
+          "acct 12.34.56.01234567, 0255.0255.0255.0255, X_1234567890123456789012345678901a], [EMAIL_12345678901234567890123456789012], \uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18, 123\u00a0456\u00a0782 ok"
+        ],
+        [
+          "content_type",
+          {
+            "text": "the long type ",
+            "times": 3000
+          }
+        ]
+      ],
+      "want": {
+        "message": "acct <elided>, <elided>, X_<elided>a], [EMAIL_<elided>], <elided>, <elided> ok",
+        "note": "acct <elided>, <elided>, X_<elided>a], [EMAIL_<elided>], <elided>, <elided> ok",
+        "content_type": "cut"
       }
     }
   ]

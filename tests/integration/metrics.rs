@@ -10,14 +10,10 @@
 //!
 //! These tests must run serially because the metrics crate uses a global recorder.
 //! Run with: `cargo test --test integration_tests -- --test-threads=1`
-//!
-//! `clippy::await_holding_lock` is deliberately allowed here: the suite uses a
-//! `std::sync::Mutex` to externally serialise tests that touch the global
-//! recorder. The lock is held across `.await` points by design -- there is no
-//! second task that can contend (tests are serialised, the lock has no cross-
-//! task purpose). Switching to `tokio::sync::Mutex` would change nothing
-//! semantically and just churn every call site.
-#![allow(clippy::await_holding_lock)]
+#![expect(
+    clippy::await_holding_lock,
+    reason = "one test at a time holds the lock, and no task waits for it"
+)]
 
 #[cfg(feature = "scaling")]
 use std::sync::Arc;
@@ -171,7 +167,6 @@ async fn test_01_server_start_and_stop() {
         "server should be accepting connections"
     );
 
-    // Stop server
     manager.stop_server().await.expect("failed to stop server");
 
     // Give server time to shut down
@@ -565,7 +560,6 @@ async fn test_15_shutdown_stops_accepting() {
         "server should accept connections before shutdown"
     );
 
-    // Stop the server
     manager.stop_server().await.expect("failed to stop server");
     tokio::time::sleep(Duration::from_millis(100)).await;
 

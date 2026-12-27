@@ -38,7 +38,10 @@ async fn inject_json(transport: &MemoryTransport, n: usize) {
 }
 
 /// No-ticker placeholder for the driver's `ticker` argument.
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "the types the `ticker` argument needs"
+)]
 fn no_ticker() -> Option<(
     std::time::Duration,
     fn() -> std::future::Ready<Result<(), EngineError>>,

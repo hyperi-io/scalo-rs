@@ -539,7 +539,7 @@ mod tests {
         };
         let (long_host, long_kind) = ("h".repeat(300), "k".repeat(40));
         // (case, config, record key, record headers, wire)
-        #[allow(clippy::type_complexity, reason = "a case table")]
+        #[expect(clippy::type_complexity, reason = "a case table")]
         let cases: Vec<(&str, SyslogConfig, Option<&str>, Vec<(&str, &[u8])>, String)> = vec![
             (
                 "unset, the headers change nothing",

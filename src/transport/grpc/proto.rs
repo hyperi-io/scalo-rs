@@ -8,7 +8,7 @@
 
 //! Generated protobuf types for the native gRPC transport.
 
-#[allow(clippy::all, clippy::pedantic)]
+#[allow(clippy::all, clippy::pedantic, reason = "generated code")]
 mod inner {
     tonic::include_proto!("scalo.transport.v1");
 }

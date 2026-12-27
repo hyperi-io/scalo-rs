@@ -216,6 +216,7 @@ pub fn merge_with_overrides<S: std::hash::BuildHasher>(
 /// | `fetch.min.bytes` | 1 MiB | 1 byte | Batch fetches for throughput |
 /// | `fetch.wait.max.ms` | 100 ms | 500 ms | Bound latency when fetch.min.bytes not met |
 /// | `queued.min.messages` | 20000 | 100000 | 10-20K batches are most efficient |
+/// | `fetch.queue.backoff.ms` | 50 ms | 1000 ms | Fetch again soon after the local queue fills |
 /// | `enable.auto.commit` | false | true | data-plane services manage offset commits |
 /// | `statistics.interval.ms` | 1000 ms | 0 (disabled) | Enable Prometheus metrics |
 pub const CONSUMER_PRODUCTION: &[(&str, &str)] = &[
@@ -223,6 +224,7 @@ pub const CONSUMER_PRODUCTION: &[(&str, &str)] = &[
     ("fetch.min.bytes", "1048576"),
     ("fetch.wait.max.ms", "100"),
     ("queued.min.messages", "20000"),
+    ("fetch.queue.backoff.ms", "50"),
     ("enable.auto.commit", "false"),
     ("statistics.interval.ms", "1000"),
 ];
@@ -233,6 +235,7 @@ pub const CONSUMER_PRODUCTION: &[(&str, &str)] = &[
 /// |---|---|---|---|
 /// | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` | Consistent across environments |
 /// | `queued.min.messages` | 1000 | 100000 | Lower memory for dev machines |
+/// | `fetch.queue.backoff.ms` | 50 ms | 1000 ms | Fetch again soon after the local queue fills |
 /// | `enable.auto.commit` | false | true | data-plane services manage commits |
 /// | `reconnect.backoff.ms` | 10 ms | 100 ms | Fast reconnect for quick iteration |
 /// | `reconnect.backoff.max.ms` | 100 ms | 10000 ms | Cap quickly |
@@ -241,6 +244,7 @@ pub const CONSUMER_PRODUCTION: &[(&str, &str)] = &[
 pub const CONSUMER_DEVTEST: &[(&str, &str)] = &[
     ("partition.assignment.strategy", "cooperative-sticky"),
     ("queued.min.messages", "1000"),
+    ("fetch.queue.backoff.ms", "50"),
     ("enable.auto.commit", "false"),
     ("reconnect.backoff.ms", "10"),
     ("reconnect.backoff.max.ms", "100"),
@@ -255,6 +259,7 @@ pub const CONSUMER_DEVTEST: &[(&str, &str)] = &[
 /// | `partition.assignment.strategy` | `cooperative-sticky` | `range,roundrobin` | Consistent across envs |
 /// | `fetch.wait.max.ms` | 10 ms | 500 ms | Return quickly |
 /// | `queued.min.messages` | 1000 | 100000 | Smaller pre-fetch queue |
+/// | `fetch.queue.backoff.ms` | 50 ms | 1000 ms | Fetch again soon after the local queue fills |
 /// | `enable.auto.commit` | false | true | the data plane manages commits |
 /// | `reconnect.backoff.ms` | 10 ms | 100 ms | Fast reconnect |
 /// | `reconnect.backoff.max.ms` | 100 ms | 10000 ms | Cap quickly |
@@ -263,6 +268,7 @@ pub const CONSUMER_LOW_LATENCY: &[(&str, &str)] = &[
     ("partition.assignment.strategy", "cooperative-sticky"),
     ("fetch.wait.max.ms", "10"),
     ("queued.min.messages", "1000"),
+    ("fetch.queue.backoff.ms", "50"),
     ("enable.auto.commit", "false"),
     ("reconnect.backoff.ms", "10"),
     ("reconnect.backoff.max.ms", "100"),

@@ -22,8 +22,8 @@
 //!
 //! - **`production`** ([`PRODUCTION_PROFILE`]): cooperative rebalancing, 1 MiB
 //!   fetches, offsets committed by the service.
-//! - **`devtest`** ([`DEVTEST_PROFILE`]): smaller queues, fast reconnects,
-//!   connection-close logging, and certificate verification off.
+//! - **`devtest`** ([`DEVTEST_PROFILE`]): smaller queues, fast reconnects and
+//!   connection-close logging.
 //!
 //! Both are defined in [`crate::kafka_config`], with the producer profiles.
 //!
@@ -1050,7 +1050,6 @@ pub enum KafkaProfile {
     /// Development/test profile: fast iteration, low memory.
     ///
     /// Cooperative rebalancing, fast reconnects, debug logging.
-    /// SSL certificate verification disabled by default.
     DevTest,
 }
 
@@ -1105,7 +1104,10 @@ pub const HIGH_THROUGHPUT_CONSUMER_DEFAULTS: &[(&str, &str)] = PRODUCTION_PROFIL
 /// and `librdkafka_overrides` allows overriding any setting.
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[allow(clippy::struct_excessive_bools)] // Kafka config legitimately has many boolean flags
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is a separate setting"
+)]
 pub struct KafkaConfig {
     /// Configuration profile (production, devtest).
     ///
@@ -1435,6 +1437,15 @@ fn is_raw_credential_key(key: &str) -> bool {
         || RAW_CREDENTIAL_KEYS.contains(&lower.as_str())
 }
 
+/// Whether raw `key` names a TLS file and `value` is PEM text or has a line
+/// break. librdkafka's error for a file it can't open quotes the path.
+pub(crate) fn is_pasted_location(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("ssl.")
+        && key.ends_with(".location")
+        && crate::sensitive::is_pasted_text(value.as_bytes())
+}
+
 /// A raw librdkafka map for `Debug`, with every credential value redacted.
 struct RedactedRawMap<'a>(RawLayer<'a>);
 
@@ -1448,7 +1459,8 @@ impl fmt::Debug for RedactedRawMap<'_> {
         }
         f.debug_map()
             .entries(self.0.iter().map(|(key, value)| {
-                let shown: &dyn fmt::Debug = if is_raw_credential_key(key) {
+                let is_pasted = crate::sensitive::is_pasted_text(value.as_bytes());
+                let shown: &dyn fmt::Debug = if is_raw_credential_key(key) || is_pasted {
                     &Redacted
                 } else {
                     value
@@ -1460,7 +1472,7 @@ impl fmt::Debug for RedactedRawMap<'_> {
 }
 
 impl fmt::Debug for KafkaConfig {
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KafkaConfig")
             .field("profile", &self.profile)
@@ -1593,7 +1605,7 @@ crate::tls_config::removed_keys! {
 
 impl Default for KafkaConfig {
     fn default() -> Self {
-        #[allow(deprecated)]
+        #[allow(deprecated, reason = "a deprecated name is still accepted")]
         Self {
             profile: KafkaProfile::default(),
             brokers: default_brokers(),
@@ -1706,7 +1718,7 @@ impl KafkaConfig {
     /// 3. `extra_config` (legacy, deprecated)
     /// 4. `librdkafka_overrides` (highest priority)
     #[must_use]
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     pub fn build_librdkafka_config(&self) -> HashMap<String, String> {
         let mut config = HashMap::new();
 
@@ -1741,7 +1753,7 @@ impl KafkaConfig {
     /// and group: profile defaults, the explicit consumer fields,
     /// `extra_config`, the sizing surface, then `librdkafka_overrides`, which
     /// wins. A key replaces its other librdkafka name from the layers below it.
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     pub(crate) fn resolved_consumer_settings(&self) -> BTreeMap<String, String> {
         let fields = [
             ("enable.auto.commit", self.enable_auto_commit.to_string()),
@@ -1881,6 +1893,22 @@ impl KafkaConfig {
                 "key_share classical is not taken: librdkafka sends its OpenSSL's own key share",
             );
         }
+        let paths = [
+            ("client_cert_path", &tls.client_cert_path),
+            ("client_key_path", &tls.client_key_path),
+        ];
+        let paths = paths
+            .into_iter()
+            .filter_map(|(field, p)| Some((field, p.as_ref()?)));
+        // librdkafka's error for a file it can't open quotes the path.
+        for (field, path) in paths.chain(tls.ca_paths.iter().map(|p| ("ca_paths", p))) {
+            if crate::tls_config::is_pasted_text(path) {
+                return Err(format!(
+                    "kafka: tls.{field}: {}",
+                    crate::tls_config::NOT_A_PATH
+                ));
+            }
+        }
         match (tls.trust, tls.ca_paths.is_empty()) {
             (TrustChoice::Platform, _) if !cfg!(windows) => {
                 return refuse(
@@ -1958,7 +1986,7 @@ impl KafkaConfig {
 
     /// Every raw librdkafka map a client builder lays over the typed fields,
     /// by its config path.
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     fn raw_librdkafka_maps(&self) -> [(&'static str, RawLayer<'_>); 4] {
         [
             ("extra_config", raw_layer(&self.extra_config)),
@@ -2013,6 +2041,15 @@ impl KafkaConfig {
     /// the map and the key.
     pub fn validate(&self, is_production: bool) -> Result<(), String> {
         let raw_maps = self.raw_librdkafka_maps();
+        for (map, layer) in &raw_maps {
+            let pasted = layer
+                .iter()
+                .find(|(key, value)| is_pasted_location(key, value));
+            if let Some((key, _)) = pasted {
+                let why = crate::sensitive::NOT_A_PATH;
+                return Err(format!("kafka: {map} key '{key}': {why}"));
+            }
+        }
         if self.brokers.iter().all(|broker| broker.trim().is_empty())
             && raw_settings(&raw_maps, BOOTSTRAP_KEYS).all(|setting| setting.value.is_empty())
         {
@@ -2155,7 +2192,7 @@ impl KafkaConfig {
     /// Apply producer defaults.
     #[must_use]
     #[deprecated(since = "2.0.0", note = "Use producer profile constants directly")]
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     pub fn with_producer_defaults(mut self) -> Self {
         for (key, value) in PRODUCER_HIGH_THROUGHPUT {
             self.extra_config
@@ -2168,7 +2205,7 @@ impl KafkaConfig {
     /// Apply high-throughput consumer defaults.
     #[must_use]
     #[deprecated(since = "2.0.0", note = "Use KafkaConfig::production() instead")]
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     pub fn with_high_throughput(mut self) -> Self {
         for (key, value) in PRODUCTION_PROFILE {
             self.extra_config
@@ -2181,7 +2218,7 @@ impl KafkaConfig {
     /// Apply low-latency consumer defaults.
     #[must_use]
     #[deprecated(since = "2.0.0", note = "Use LOW_LATENCY_CONSUMER_DEFAULTS directly")]
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "a deprecated name is still accepted")]
     pub fn with_low_latency(mut self) -> Self {
         for (key, value) in LOW_LATENCY_CONSUMER_DEFAULTS {
             self.extra_config
@@ -2471,6 +2508,43 @@ mod tests {
             ..Default::default()
         };
         assert!(prod.validate(true).is_ok());
+    }
+
+    /// PEM text in a path field is refused by the field's name and never quoted.
+    #[test]
+    fn pasted_key_text_never_reaches_a_kafka_error() {
+        use std::path::PathBuf;
+
+        use crate::tls_config::ClientTlsConfig;
+
+        let pasted = || PathBuf::from("-----BEGIN PRIVATE KEY-----\nc2VjcmV0");
+        let set: [(&str, fn(&mut ClientTlsConfig, PathBuf)); 3] = [
+            ("tls.ca_paths", |tls, path| tls.ca_paths = vec![path]),
+            ("tls.client_cert_path", |tls, path| {
+                tls.client_cert_path = Some(path);
+            }),
+            ("tls.client_key_path", |tls, path| {
+                tls.client_key_path = Some(path);
+            }),
+        ];
+        for (field, set) in set {
+            let mut config = KafkaConfig {
+                security_protocol: "ssl".to_string(),
+                ..Default::default()
+            };
+            set(&mut config.tls, pasted());
+            let error = config.validate(false).unwrap_err();
+            assert!(error.contains(field), "{error}");
+            assert!(!error.contains("c2VjcmV0"), "{error}");
+        }
+        let raw = KafkaConfig::default()
+            .with_override("SSL.key.location", "-----BEGIN PRIVATE KEY-----c2VjcmV0");
+        let error = raw.validate(false).unwrap_err();
+        assert!(
+            error.contains("librdkafka_overrides key 'SSL.key.location'"),
+            "{error}"
+        );
+        assert!(!format!("{error} {raw:?}").contains("c2VjcmV0"), "{raw:?}");
     }
 
     /// `producer_only` names no group and no topics and guesses no broker,
@@ -2848,7 +2922,7 @@ mod tests {
             "enable.ssl.certificate.verification".to_string(),
             "false".to_string(),
         );
-        #[allow(deprecated)]
+        #[allow(deprecated, reason = "a deprecated name is still accepted")]
         let legacy = {
             let mut legacy = secure();
             legacy.extra_config.insert(
@@ -2917,7 +2991,7 @@ mod tests {
         ];
         for (map, key, value) in credentials {
             let (key, value) = (key.to_string(), value.to_string());
-            #[allow(deprecated)]
+            #[allow(deprecated, reason = "a deprecated name is still accepted")]
             match map {
                 "librdkafka_overrides" => {
                     config.librdkafka_overrides.insert(key, value);
@@ -4177,6 +4251,7 @@ mod tests {
         ("fetch.min.bytes", "1048576"),
         ("fetch.wait.max.ms", "100"),
         ("queued.min.messages", "20000"),
+        ("fetch.queue.backoff.ms", "50"),
         ("enable.auto.commit", "false"),
         ("statistics.interval.ms", "1000"),
     ];
@@ -4185,6 +4260,7 @@ mod tests {
     const DEVTEST: Pairs = &[
         ("partition.assignment.strategy", "cooperative-sticky"),
         ("queued.min.messages", "1000"),
+        ("fetch.queue.backoff.ms", "50"),
         ("enable.auto.commit", "false"),
         ("reconnect.backoff.ms", "10"),
         ("reconnect.backoff.max.ms", "100"),
@@ -4292,6 +4368,7 @@ mod tests {
                     ("partition.assignment.strategy", "cooperative-sticky"),
                     ("fetch.wait.max.ms", "10"),
                     ("queued.min.messages", "1000"),
+                    ("fetch.queue.backoff.ms", "50"),
                     ("enable.auto.commit", "false"),
                     ("reconnect.backoff.ms", "10"),
                     ("reconnect.backoff.max.ms", "100"),

@@ -35,6 +35,34 @@ pub fn json_to_event_wrapper(value: &serde_json::Value) -> event::EventWrapper {
     }
 }
 
+/// Messages a protobuf decoder follows below a log's value: its limit is 100, and
+/// the event, the log and the value take three.
+const LEVELS: u32 = 97;
+
+/// Objects nested this deep, the costliest JSON nesting, still decode.
+pub(super) const DEPTH_THAT_DECODES: usize = 32;
+
+/// Whether a source can decode `value` as an event. One it can't fails its whole
+/// push with `Internal`, on every retry.
+pub(super) fn decodes(value: &serde_json::Value) -> bool {
+    decodes_within(value, LEVELS)
+}
+
+/// An object takes a message for itself, and two more to reach a field. An array
+/// takes one, and one more to reach an item.
+fn decodes_within(value: &serde_json::Value, levels: u32) -> bool {
+    match value {
+        serde_json::Value::Object(map) if !map.is_empty() => levels
+            .checked_sub(3)
+            .is_some_and(|left| map.values().all(|v| decodes_within(v, left))),
+        serde_json::Value::Array(items) if !items.is_empty() => levels
+            .checked_sub(2)
+            .is_some_and(|left| items.iter().all(|v| decodes_within(v, left))),
+        serde_json::Value::Object(_) | serde_json::Value::Array(_) => levels > 0,
+        _ => true,
+    }
+}
+
 /// Convert a Vector `Log` to a JSON value.
 ///
 /// Prefers `log.value` (newer API) over `log.fields` (deprecated).
@@ -76,13 +104,11 @@ fn vector_value_to_json(value: &event::Value) -> serde_json::Value {
             }
         }
         Some(Kind::Timestamp(ts)) => {
-            // Epoch milliseconds, saturating so a timestamp past the i64 range
+            // Epoch milliseconds, held to the i64 range so a timestamp past it
             // can't wrap to a plausible wrong time.
-            let millis = ts
-                .seconds
-                .saturating_mul(1000)
-                .saturating_add(i64::from(ts.nanos) / 1_000_000);
-            serde_json::Value::Number(serde_json::Number::from(millis))
+            let millis = i128::from(ts.seconds) * 1000 + i128::from(ts.nanos / 1_000_000);
+            let bound = if millis < 0 { i64::MIN } else { i64::MAX };
+            serde_json::Value::from(i64::try_from(millis).unwrap_or(bound))
         }
         Some(Kind::Integer(i)) => serde_json::json!(*i),
         Some(Kind::Float(f)) => serde_json::Number::from_f64(*f)
@@ -133,7 +159,10 @@ fn json_to_vector_value(value: &serde_json::Value) -> event::Value {
 }
 
 /// Convert a `serde_json::Value` to a Vector `Log` message.
-#[allow(deprecated)]
+#[allow(
+    deprecated,
+    reason = "the literal has to name `metadata`, which is deprecated"
+)]
 fn json_to_log(value: &serde_json::Value) -> event::Log {
     event::Log {
         fields: std::collections::HashMap::new(), // Deprecated, leave empty
@@ -143,10 +172,63 @@ fn json_to_log(value: &serde_json::Value) -> event::Log {
     }
 }
 
+#[allow(
+    deprecated,
+    reason = "the tests build `event::Log`, whose `metadata` is deprecated"
+)]
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::*;
+
+    /// `decodes` agrees with the decoder on every mix of nested objects and
+    /// arrays near its limit, whatever is innermost.
+    #[test]
+    fn decodes_agrees_with_the_decoder() {
+        use prost::Message as _;
+
+        let decoder = |value: &serde_json::Value| {
+            let sent = crate::transport::vector_compat::proto::vector::PushEventsRequest {
+                events: vec![json_to_event_wrapper(value)],
+            };
+            crate::transport::vector_compat::proto::vector::PushEventsRequest::decode(
+                sent.encode_to_vec().as_slice(),
+            )
+            .is_ok()
+        };
+        let mut answers = [0, 0];
+        for objects in 0..=34 {
+            for arrays in 0..=50 {
+                // Mixes far from the limit all decode, or all don't.
+                if !(88..=106).contains(&(objects * 3 + arrays * 2)) {
+                    continue;
+                }
+                for innermost in ["1", "null", "[]", "{}", r#""x""#] {
+                    let mut value: serde_json::Value =
+                        serde_json::from_str(innermost).expect("valid JSON");
+                    for _ in 0..arrays {
+                        value = serde_json::json!([0, value]);
+                    }
+                    for _ in 0..objects {
+                        value = serde_json::json!({ "a": 0, "b": value });
+                    }
+                    let want = decoder(&value);
+                    assert_eq!(
+                        decodes(&value),
+                        want,
+                        "{objects} objects round {arrays} arrays round {innermost}"
+                    );
+                    answers[usize::from(want)] += 1;
+                }
+            }
+        }
+        assert!(answers.iter().all(|&n| n > 100), "{answers:?}");
+
+        let mut value = serde_json::json!(1);
+        for _ in 0..DEPTH_THAT_DECODES {
+            value = serde_json::json!({ "a": value });
+        }
+        assert!(decodes(&value) && decoder(&value));
+    }
 
     #[test]
     fn convert_string_value() {
@@ -197,7 +279,7 @@ mod tests {
     #[test]
     fn convert_timestamp_to_millis() {
         const EDGE: i64 = i64::MAX / 1000;
-        let cases: [(i64, i32, i64); 8] = [
+        let cases: [(i64, i32, i64); 9] = [
             (1_700_000_000, 500_000_000, 1_700_000_000_500),
             (-1, 500_000_000, -500),
             (EDGE, 0, EDGE * 1000),
@@ -205,6 +287,7 @@ mod tests {
             (EDGE + 1, 0, i64::MAX),
             (i64::MAX, 999_999_999, i64::MAX),
             (-EDGE - 1, 0, i64::MIN),
+            (-EDGE - 1, 999_999_999, -9_223_372_036_854_775_001),
             (i64::MIN, -999_999_999, i64::MIN),
         ];
         for (seconds, nanos, millis) in cases {

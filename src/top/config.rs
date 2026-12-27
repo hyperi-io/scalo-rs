@@ -8,6 +8,10 @@
 
 //! Configuration for the `top` TUI dashboard.
 
+use grippo::strmatch::StrMatcher;
+
+use super::TopError;
+
 /// Output mode for the `top` command.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TopOutputMode {
@@ -32,8 +36,8 @@ pub struct TopConfig {
     /// Output mode (TUI, once, or JSON).
     pub output_mode: TopOutputMode,
 
-    /// Optional metric-name filter: substring match, or `.*` wildcards
-    /// with `^`/`$` anchors. Not a full regex.
+    /// Regex a metric's name must match, anywhere in the name unless anchored
+    /// with `^` or `$`. Blank shows every metric.
     pub filter: Option<String>,
 }
 
@@ -65,6 +69,16 @@ impl TopConfig {
             interval_secs: args.interval,
             output_mode,
             filter: args.filter.clone(),
+        }
+    }
+
+    /// The compiled `filter`, `None` when there is none.
+    pub(super) fn matcher(&self) -> Result<Option<StrMatcher>, TopError> {
+        match self.filter.as_deref() {
+            None | Some("") => Ok(None),
+            Some(pattern) => StrMatcher::new(pattern)
+                .map(Some)
+                .map_err(|e| TopError::Runtime(format!("--filter: {e}"))),
         }
     }
 }

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::transport::ack::{AckControl, AckKind, AcknowledgementsConfig, HeldAcks, HeldSlot};
+use crate::transport::ack::{AckControl, AckKind, AcknowledgementsConfig, HeldAcks, HeldSource};
 use crate::transport::finalizer::DeliveryStatus;
 
 use super::KafkaToken;
@@ -427,21 +427,27 @@ impl PartitionHold {
 /// The acknowledgement state a [`KafkaTransport`](super::KafkaTransport) holds.
 #[derive(Debug, Default)]
 pub(super) struct KafkaAcks {
-    config: AcknowledgementsConfig,
+    config: parking_lot::Mutex<AcknowledgementsConfig>,
     armed: AtomicBool,
     partitions: parking_lot::Mutex<HashMap<PartitionKey, PartitionHold>>,
     /// Serialises commits so a lower target never lands after a higher one.
     commit_serial: tokio::sync::Mutex<()>,
-    held_slot: HeldSlot,
 }
 
 impl KafkaAcks {
-    pub(super) fn set_config(&mut self, config: AcknowledgementsConfig) {
-        self.config = config;
+    /// An empty ledger, counted in the held gauges.
+    pub(super) fn shared() -> Arc<Self> {
+        let acks = Arc::new(Self::default());
+        crate::transport::ack::register_held(&acks);
+        acks
+    }
+
+    pub(super) fn set_config(&self, config: AcknowledgementsConfig) {
+        *self.config.lock() = config;
     }
 
     pub(super) fn config(&self) -> AcknowledgementsConfig {
-        self.config
+        *self.config.lock()
     }
 
     /// Record in each of `tokens` its partition's current assignment. Call it
@@ -500,8 +506,6 @@ impl KafkaAcks {
                 hold.register(run);
             }
         }
-        drop(partitions);
-        self.publish_held();
     }
 
     /// Wait for any commit in progress. Hold the guard across the next commit.
@@ -544,7 +548,6 @@ impl KafkaAcks {
             .collect();
         drop(partitions);
         Self::note_released(tokens.len(), outcome, oldest);
-        self.publish_held();
         targets
     }
 
@@ -569,7 +572,6 @@ impl KafkaAcks {
                 .min()
         };
         Self::note_released(tokens.len(), DeliveryStatus::Errored, oldest);
-        self.publish_held();
     }
 
     /// Offsets released `Errored` and still held: each pins its partition's
@@ -614,8 +616,6 @@ impl KafkaAcks {
                 }
             }
         }
-        drop(partitions);
-        self.publish_held();
         revoked_at
     }
 
@@ -627,7 +627,6 @@ impl KafkaAcks {
         for hold in self.partitions.lock().values_mut() {
             hold.reset(true);
         }
-        self.publish_held();
     }
 
     /// Record the commits that landed.
@@ -664,18 +663,6 @@ impl KafkaAcks {
         #[cfg(not(feature = "metrics"))]
         let _ = (count, outcome, oldest);
     }
-
-    /// Publish what is held, and the withheld gauge never while unwinding, as
-    /// `note_released`.
-    fn publish_held(&self) {
-        let held = self.held();
-        self.held_slot.publish("kafka", held.count, held.bytes);
-        #[cfg(feature = "metrics")]
-        if !std::thread::panicking() {
-            ::metrics::gauge!("transport_ack_withheld", "transport" => "kafka")
-                .set(self.withheld() as f64);
-        }
-    }
 }
 
 /// The `outcome` label of a release.
@@ -689,9 +676,27 @@ fn outcome_label(outcome: DeliveryStatus) -> &'static str {
     }
 }
 
+impl HeldSource for KafkaAcks {
+    fn held_label(&self) -> &'static str {
+        "kafka"
+    }
+
+    fn held_now(&self) -> HeldAcks {
+        self.held()
+    }
+
+    fn is_holding(&self) -> bool {
+        self.enabled() && self.is_armed()
+    }
+
+    fn withheld_now(&self) -> Option<u64> {
+        Some(self.withheld())
+    }
+}
+
 impl AckControl for KafkaAcks {
     fn enabled(&self) -> bool {
-        self.config.enabled
+        self.config().enabled
     }
 
     fn arm(&self) {
@@ -1083,81 +1088,32 @@ mod tests {
         assert_eq!(acks.held().count, 0, "the revoke in the drop still applied");
     }
 
-    /// A recorder that keeps the `transport_ack_withheld` gauge and drops the rest.
-    #[cfg(feature = "metrics")]
-    #[derive(Default)]
-    struct WithheldGauge(std::sync::Arc<std::sync::atomic::AtomicU64>);
-
-    #[cfg(feature = "metrics")]
-    impl WithheldGauge {
-        /// The gauge as the whole count it carries.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        fn count(&self) -> u64 {
-            f64::from_bits(self.0.load(Ordering::Acquire)) as u64
-        }
-    }
-
-    #[cfg(feature = "metrics")]
-    impl ::metrics::Recorder for WithheldGauge {
-        fn describe_counter(
-            &self,
-            _: ::metrics::KeyName,
-            _: Option<::metrics::Unit>,
-            _: ::metrics::SharedString,
-        ) {
-        }
-        fn describe_gauge(
-            &self,
-            _: ::metrics::KeyName,
-            _: Option<::metrics::Unit>,
-            _: ::metrics::SharedString,
-        ) {
-        }
-        fn describe_histogram(
-            &self,
-            _: ::metrics::KeyName,
-            _: Option<::metrics::Unit>,
-            _: ::metrics::SharedString,
-        ) {
-        }
-        fn register_counter(
-            &self,
-            _: &::metrics::Key,
-            _: &::metrics::Metadata<'_>,
-        ) -> ::metrics::Counter {
-            ::metrics::Counter::noop()
-        }
-        fn register_gauge(
-            &self,
-            key: &::metrics::Key,
-            _: &::metrics::Metadata<'_>,
-        ) -> ::metrics::Gauge {
-            if key.name() == "transport_ack_withheld" {
-                ::metrics::Gauge::from_arc(std::sync::Arc::clone(&self.0))
-            } else {
-                ::metrics::Gauge::noop()
-            }
-        }
-        fn register_histogram(
-            &self,
-            _: &::metrics::Key,
-            _: &::metrics::Metadata<'_>,
-        ) -> ::metrics::Histogram {
-            ::metrics::Histogram::noop()
-        }
+    /// A Kafka source counts in the held gauges once armed, and a config given
+    /// after that keeps what is held.
+    #[test]
+    fn a_config_given_after_arming_keeps_the_ledger() {
+        let acks = KafkaAcks::shared();
+        assert!(
+            !acks.is_holding(),
+            "a send-only transport has no held gauges"
+        );
+        acks.arm();
+        register(&acks, 0, 0..10);
+        acks.set_config(AcknowledgementsConfig::new(true));
+        assert!(acks.is_holding());
+        assert_eq!((acks.held_now().count, acks.withheld_now()), (10, Some(0)));
+        acks.set_config(AcknowledgementsConfig::new(false));
+        assert!(!acks.is_holding());
     }
 
     /// An `Errored` release pins its partition's commit, so the gauge an
     /// alert watches counts it until a revoke drops it.
-    #[cfg(feature = "metrics")]
     #[test]
     fn a_withheld_offset_is_counted_until_its_partition_goes() {
-        let recorder = WithheldGauge::default();
-        let _local = ::metrics::set_default_local_recorder(&recorder);
         let acks = KafkaAcks::default();
         let block = register(&acks, 0, 0..10);
         acks.withhold(&block[3..5]);
-        assert_eq!(recorder.count(), 2, "two offsets withheld");
+        assert_eq!(acks.withheld(), 2, "two offsets withheld");
 
         assert_eq!(targets(&acks, &block[..3]), vec![3]);
         let later = register(&acks, 0, 10..20);
@@ -1166,10 +1122,10 @@ mod tests {
             targets(&acks, &later).is_empty(),
             "the commit is pinned at the withheld offset"
         );
-        assert_eq!(recorder.count(), 2, "still pinned after later releases");
+        assert_eq!(acks.withheld(), 2, "still pinned after later releases");
 
         acks.rebalanced(vec![change(1, true, 0)]);
-        assert_eq!(recorder.count(), 0, "a revoke hands them to the next owner");
+        assert_eq!(acks.withheld(), 0, "a revoke hands them to the next owner");
     }
 
     #[test]

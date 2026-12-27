@@ -45,7 +45,7 @@ When a queue won't open, `on_corruption` decides (default `quarantine`). That's 
 
 A record's 4-byte header carries parity bits. One that fails them is damaged, and no record after it can be found, so a read that meets it quarantines the queue under `quarantine` and `fail`, counted as `trigger="damaged_header"`. So does a length in the open segment that runs past the last record pushed, or an end marker before it.
 
-A damaged header in the newest segment is met at open, where the sender looks for its end. The records before it stay. The segment from that header on is copied into a new `corrupt-*` subdirectory, synced, then cut off, counted as `trigger="damaged_header"` with one warn. The records after it are kept there for inspection, not replayed.
+A damaged header in the newest segment is met at open, where the sender looks for its end. The records before it stay. The segment from that header on is copied into a new `corrupt-*` subdirectory, synced, then cut off, counted as `trigger="damaged_header"` with one warn. The records after it are kept there for inspection, not replayed. Damage before the saved read position cuts nothing off. The position is saved every 250 records or 350 ms and at a clean stop, so after a crash the last few records read can still lie past it.
 
 Under `quarantine` and `fail` a record that fails its CRC is dropped, counted in `spool_damaged_entries_total{store}` with one warn, and the read goes on. Under `on_corruption: fail` that pop also returns `SpoolError::Corrupted` once. At open, a newest segment's last record that fails is a torn write, cut off and counted in `spool_torn_entries_cut_total`. Under `hold` it's copied first and counted in `spool_quarantined_total` instead ([At open](spool-hold.md#at-open)).
 

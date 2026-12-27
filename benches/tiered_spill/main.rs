@@ -169,7 +169,7 @@ fn config(dir: &Path, codec: Codec, batch_bytes: Option<u64>) -> TieredSinkConfi
 
 /// CPU seconds this process has used, user and system.
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "a libc call reads the CPU time")]
 fn cpu_seconds() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: getrusage fills the struct it is given for RUSAGE_SELF.
@@ -221,7 +221,11 @@ fn percentile(values: &mut [f64], p: f64) -> f64 {
         return f64::NAN;
     }
     values.sort_by(f64::total_cmp);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "an index from 0 to the last"
+    )]
     let at = ((values.len() - 1) as f64 * p).round() as usize;
     values[at]
 }

@@ -38,7 +38,7 @@ pub const REFUSED_BYTES: usize = 1_258_291;
 /// 999-record bulk batch, below [`REFUSED_BYTES`].
 #[cfg_attr(
     not(all(feature = "testcontainers", feature = "transport-grpc", unix)),
-    allow(dead_code)
+    allow(dead_code, reason = "tier 2 alone reads it")
 )]
 pub const REFUSING_LIMIT: usize = 1_153_434;
 

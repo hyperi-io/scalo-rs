@@ -86,7 +86,6 @@ impl ConsumerMetrics {
     /// Set consumer lag for a specific topic/partition.
     #[inline]
     pub fn set_lag(&self, topic: &str, partition: i32, lag: i64) {
-        #[allow(clippy::cast_precision_loss)]
         metrics::gauge!(
             LAG,
             "topic" => topic.to_string(),

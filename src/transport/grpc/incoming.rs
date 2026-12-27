@@ -12,13 +12,15 @@
 //! the server frees its port when it stops. A connection past the listener's
 //! cap is closed as it is accepted, before any byte of it is read. Each TLS
 //! connection runs its handshake in its own task and reaches tonic once the
-//! handshake completes.
+//! handshake completes. A connection that doesn't send its HTTP/2 preface in
+//! time is closed, because keepalive starts only behind the preface.
 
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,6 +35,9 @@ use crate::tls::ServerTls;
 /// Finished handshakes waiting for tonic to take them.
 const HANDSHAKED_BACKLOG: usize = 1024;
 
+/// The bytes a client opens an HTTP/2 connection with, RFC 9113 section 3.4.
+const PREFACE_LEN: usize = 24;
+
 /// An accepted connection's stream.
 enum Io {
     Plain(TcpStream),
@@ -44,9 +49,40 @@ enum Io {
 pub(super) struct Connection {
     io: Io,
     _slot: ConnectionSlot,
+    /// What is left of the preface and the time to send it, `None` once it's
+    /// in or with no limit.
+    preface: Option<(usize, Pin<Box<tokio::time::Sleep>>)>,
 }
 
 impl Connection {
+    fn new(io: Io, slot: ConnectionSlot, limit: Option<Duration>) -> Self {
+        Self {
+            io,
+            _slot: slot,
+            preface: limit.map(|limit| (PREFACE_LEN, Box::pin(tokio::time::sleep(limit)))),
+        }
+    }
+
+    /// Count `read` bytes against the preface, or an error once its time is up.
+    fn check_preface(&mut self, read: usize, cx: &mut Context<'_>) -> io::Result<()> {
+        let Some((left, limit)) = self.preface.as_mut() else {
+            return Ok(());
+        };
+        *left = left.saturating_sub(read);
+        if *left == 0 {
+            self.preface = None;
+        } else if limit.as_mut().poll(cx).is_ready() {
+            metrics::counter!(
+                "transport_connections_closed_total",
+                "transport" => "grpc",
+                "reason" => "no_preface"
+            )
+            .increment(1);
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn nodelay(&self) -> io::Result<bool> {
         match &self.io {
@@ -68,10 +104,14 @@ impl AsyncRead for Connection {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.get_mut().io {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = match &mut this.io {
             Io::Plain(tcp) => Pin::new(tcp).poll_read(cx, buf),
             Io::Tls(tls) => Pin::new(tls.as_mut()).poll_read(cx, buf),
-        }
+        };
+        this.check_preface(buf.filled().len() - before, cx)?;
+        polled
     }
 }
 
@@ -108,6 +148,7 @@ pub(super) struct Incoming {
     listener: TcpListener,
     tls: Option<ServerTls>,
     cap: ConnectionCap,
+    preface_timeout: Option<Duration>,
     /// Kept so the handshake channel stays open while the stream lives.
     sender: mpsc::Sender<Connection>,
     handshaked: mpsc::Receiver<Connection>,
@@ -128,10 +169,18 @@ impl Incoming {
             listener,
             tls,
             cap: ConnectionCap::new(max_connections),
+            preface_timeout: None,
             sender,
             handshaked,
             pause: None,
         }
+    }
+
+    /// Close a connection that hasn't sent its HTTP/2 preface `ms` after the
+    /// accept or the TLS handshake, 0 for no limit.
+    pub(super) fn preface_timeout(mut self, ms: u64) -> Self {
+        self.preface_timeout = (ms > 0).then(|| Duration::from_millis(ms));
+        self
     }
 
     /// `tcp` with its place under the cap, or `None` when it is closed over
@@ -151,11 +200,9 @@ impl Incoming {
         if let Err(e) = tcp.set_nodelay(true) {
             tracing::debug!(%peer, error = %e, "gRPC: TCP_NODELAY not set on a connection");
         }
+        let limit = self.preface_timeout;
         let Some(tls) = self.tls.clone() else {
-            return Some(Connection {
-                io: Io::Plain(tcp),
-                _slot: slot,
-            });
+            return Some(Connection::new(Io::Plain(tcp), slot, limit));
         };
         let sender = self.sender.clone();
         tokio::spawn(async move {
@@ -163,10 +210,7 @@ impl Incoming {
             if let Ok(stream) = tls.accept(tcp, Some(peer)).await {
                 // The receiver is gone once the server has stopped.
                 let _ = sender
-                    .send(Connection {
-                        io: Io::Tls(Box::new(stream)),
-                        _slot: slot,
-                    })
+                    .send(Connection::new(Io::Tls(Box::new(stream)), slot, limit))
                     .await;
             }
         });
@@ -211,9 +255,7 @@ impl Stream for Incoming {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_stream::StreamExt as _;
 
     use super::*;
@@ -239,6 +281,40 @@ mod tests {
             accepted.nodelay().expect("read TCP_NODELAY"),
             "Nagle is on for an accepted connection"
         );
+    }
+
+    /// A client that stops short of the preface fails its read when the time
+    /// is up, and one that sent it is left alone.
+    #[tokio::test]
+    async fn a_connection_has_a_limited_time_to_send_its_preface() {
+        for (sent, open) in [(0, false), (PREFACE_LEN - 1, false), (PREFACE_LEN, true)] {
+            let (incoming, addr) = listening(0).await;
+            let mut incoming = incoming.preface_timeout(200);
+            let mut client = TcpStream::connect(addr).await.expect("connect");
+            let mut accepted = incoming
+                .next()
+                .await
+                .expect("a connection is accepted")
+                .expect("the accept succeeds");
+            client.write_all(&vec![0; sent]).await.expect("write");
+            let mut read = vec![0; PREFACE_LEN];
+            let mut got = 0;
+            let ended = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match accepted.read(&mut read).await {
+                        Ok(n) => got += n,
+                        Err(e) => break e.kind(),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(ended.is_err(), open, "{sent} bytes sent");
+            // A late first read can end in the error with its bytes taken.
+            assert!(got == sent || !open, "{got} of {sent} bytes read");
+            if let Ok(kind) = ended {
+                assert_eq!(kind, io::ErrorKind::TimedOut);
+            }
+        }
     }
 
     /// Past the cap a connection is closed at accept, and a closed one frees

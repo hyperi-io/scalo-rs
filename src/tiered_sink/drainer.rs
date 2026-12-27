@@ -130,8 +130,8 @@ enum DrainResult {
     Isolate(usize),
     /// Sink is unavailable, backpressured, or did not answer by `send_timeout`.
     /// The entry is still on disk, uncommitted, and is offered again on the
-    /// next pass.
-    SinkUnavailable,
+    /// next pass, after the wait the sink named if it did.
+    SinkUnavailable(Option<Duration>),
     /// The DLQ did not confirm the batch's dead letters. The batch is still
     /// spooled, and is offered again on the next pass.
     DeadLetterUnwritten,
@@ -178,7 +178,7 @@ async fn settle(result: DrainResult, drainer: &mut Drainer, circuit: &CircuitBre
             #[cfg(not(feature = "tracing"))]
             let _ = entries;
         }
-        DrainResult::SinkUnavailable => {
+        DrainResult::SinkUnavailable(_) => {
             drainer.record_failure();
             circuit.record_failure().await;
             #[cfg(feature = "tracing")]
@@ -296,12 +296,13 @@ impl DeadLetters {
         DeliveryStatus::Dropped
     }
 
-    /// Whether writing `dead` would store it: a DLQ is set, enabled, and has a
-    /// backend that can hold it. [`write`](Self::write) drops it otherwise.
+    /// Whether writing `dead` would store it whole: a DLQ is set, enabled, and
+    /// cuts it in no backend, and one can hold it.
     #[cfg(feature = "dlq")]
     pub(crate) fn holds(&self, dead: &Undeliverable) -> bool {
         self.dlq()
-            .is_some_and(|dlq| dlq.is_enabled() && dlq.refusal(&dlq_entry(&dlq, dead)).is_none())
+            .filter(|dlq| dlq.is_enabled())
+            .is_some_and(|dlq| dlq.keeps_whole(dlq_entry(&dlq, dead)))
     }
 
     /// Write `dead` to the DLQ and wait up to `wait` for it to confirm, or
@@ -341,18 +342,18 @@ impl DeadLetters {
     }
 }
 
-/// `dead` as `dlq` writes it, capped.
+/// `dead` as `dlq` writes it, before its payload cap.
 #[cfg(feature = "dlq")]
 fn dlq_entry(dlq: &crate::dlq::Dlq, dead: &Undeliverable) -> crate::dlq::DlqEntry {
     let entry = crate::dlq::DlqEntry::new(
-        DLQ_SERVICE,
+        dlq.service_or(DLQ_SERVICE),
         dead.reason.clone(),
         dead.record.payload.to_vec(),
     );
-    dlq.cap(match &dead.record.key {
+    match &dead.record.key {
         Some(key) => entry.with_destination(key.as_ref()),
         None => entry,
-    })
+    }
 }
 
 /// The DLQ half of [`DeadLetters::write`].
@@ -366,7 +367,7 @@ async fn write_to(
     let mut labels = Vec::with_capacity(dead.len());
     let mut entries = Vec::with_capacity(dead.len());
     for d in dead {
-        let entry = dlq_entry(dlq, &d);
+        let entry = dlq.cap(dlq_entry(dlq, &d));
         if let Some(refused) = dlq.refusal(&entry) {
             count_dead_letter(d.label, "dropped");
             #[cfg(feature = "tracing")]
@@ -409,7 +410,7 @@ async fn write_to(
             #[cfg(feature = "tracing")]
             tracing::warn!(
                 dropped,
-                "The DLQ's broker refused a dead letter for its size; it is dropped"
+                "The only DLQ backend refused a dead letter for its size; it is dropped"
             );
             #[cfg(not(feature = "tracing"))]
             let _ = dropped;
@@ -687,7 +688,10 @@ impl DrainQueue {
 /// every entry only when the sink takes them. Any other answer returns the
 /// whole batch to the queue. With a `cursor`, take the head entry and send
 /// only its next record, committing the entry after its last.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate part of the drain"
+)]
 async fn drain_once<S: TransportSender>(
     sink: &S,
     queue: &DrainQueue,
@@ -746,7 +750,10 @@ impl Default for Cursor {
 /// its status for the pieces waiting on it, the rest going back to the queue.
 /// With a `cursor`, only the head entry's next record goes, and the entry
 /// commits once the cursor passes its last.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate part of the drain"
+)]
 async fn deliver<S: TransportSender>(
     sink: &S,
     queue: &DrainQueue,
@@ -842,11 +849,14 @@ async fn deliver<S: TransportSender>(
         // Backpressure, a named wait, an elapsed deadline (the batch may or
         // may not have reached the sink) and a closed or misconfigured sink
         // keep the whole batch spooled (at-least-once).
-        Some(SendResult::Backpressured | SendResult::RetryAfter(_)) => {
-            return (vec![DrainResult::SinkUnavailable], Vec::new());
+        Some(busy @ (SendResult::Backpressured | SendResult::RetryAfter(_))) => {
+            return (
+                vec![DrainResult::SinkUnavailable(busy.retry_after())],
+                Vec::new(),
+            );
         }
         Some(SendResult::Fatal(e)) if e.is_fatal() => {
-            return (vec![DrainResult::SinkUnavailable], Vec::new());
+            return (vec![DrainResult::SinkUnavailable(None)], Vec::new());
         }
         // A refusal or dead letter in a batch cannot say which record: keep
         // them all and send them one at a time until that one is past.
@@ -929,7 +939,10 @@ const STALLED_AFTER_PASSES: u32 = 50;
 ///
 /// `fifo_gate`: `Some` in StrictFifo, acquired per delivery cycle
 /// to serialise with senders. `None` in Interleaved (lock-free).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate part of the drain"
+)]
 pub async fn drain_loop<S: TransportSender + 'static>(
     queue: DrainQueue,
     sink: Arc<S>,
@@ -989,17 +1002,22 @@ pub async fn drain_loop<S: TransportSender + 'static>(
             .metrics
             .oldest(counters.oldest_ms.load(AtomicOrdering::Acquire));
 
+        // StrictFifo: hold the gate across dequeue + send + commit. Taken first,
+        // so what the send ahead of it was told is seen below.
+        let _gate = match &fifo_gate {
+            Some(gate) => Some(gate.lock().await),
+            None => None,
+        };
+
+        if !circuit.named_wait_left().is_zero() {
+            continue;
+        }
+
         // Gate the drain through the breaker. When half-open this claims the
         // single recovery-probe permit, so the drainer alone probes the
         // recovering sink rather than racing the hot path onto it.
         let Some(_admission) = circuit.admit() else {
             continue;
-        };
-
-        // StrictFifo: hold the gate across dequeue + send + commit.
-        let _gate = match &fifo_gate {
-            Some(gate) => Some(gate.lock().await),
-            None => None,
         };
 
         // A second's worth at the current rate, so a rate-limited drain stays smooth.
@@ -1046,6 +1064,9 @@ pub async fn drain_loop<S: TransportSender + 'static>(
                     cursor = Cursor::default();
                     pause = Duration::ZERO;
                 }
+                DrainResult::SinkUnavailable(Some(wait)) => {
+                    circuit.note_named_wait(*wait);
+                }
                 DrainResult::Damaged(reason) => {
                     queue.quarantine(reason.clone(), &counters).await;
                     isolate = 0;
@@ -1083,7 +1104,7 @@ pub async fn drain_loop<S: TransportSender + 'static>(
 fn note_read_error(result: &DrainResult, failing: &mut bool) {
     let now_failing = match result {
         DrainResult::IoError(_) => true,
-        DrainResult::Empty | DrainResult::SinkUnavailable => return,
+        DrainResult::Empty | DrainResult::SinkUnavailable(_) => return,
         _ => false,
     };
     if let DrainResult::IoError(_) = result {
@@ -1122,7 +1143,7 @@ fn note_stall(stalled: bool, flag: &AtomicBool) {
 fn note_hold(result: &DrainResult, held: &AtomicBool) {
     let holding = match result {
         DrainResult::Held(_) => true,
-        DrainResult::Empty | DrainResult::IoError(_) | DrainResult::SinkUnavailable => return,
+        DrainResult::Empty | DrainResult::IoError(_) | DrainResult::SinkUnavailable(_) => return,
         _ => false,
     };
     if held.swap(holding, AtomicOrdering::Relaxed) == holding {
@@ -1161,7 +1182,11 @@ fn per_pass(max_records: usize, rate: f64) -> usize {
     if rate >= max_records as f64 {
         return max_records.max(1);
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the rate is below `max_records` here"
+    )]
     let at_rate = rate.ceil() as usize;
     at_rate.clamp(1, max_records.max(1))
 }

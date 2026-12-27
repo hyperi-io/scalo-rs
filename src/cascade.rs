@@ -14,6 +14,39 @@
 //! naming the key. [`check_runtime_sections`] reads every section scalo's own
 //! runtime reads, so `run_app` refuses a bad one at startup.
 
+/// Every top-level section or key scalo reads by itself, whatever features this
+/// build has, so one config file can serve two builds.
+///
+/// `config::load_typed_strict` lets these through. A transport's section is the
+/// app's to name, except `transport`.
+#[must_use]
+pub fn runtime_keys() -> &'static [&'static str] {
+    &[
+        "app_env",
+        "batch_processing",
+        "deployment",
+        "expression",
+        "geoip",
+        "grpc",
+        "health",
+        "http_client",
+        "logger",
+        "memory",
+        "metrics",
+        "otel_tracing",
+        "parse",
+        "scaling",
+        "secrets",
+        "self_regulation",
+        "shutdown",
+        "sink_stack",
+        "tls",
+        "transport",
+        "version_check",
+        "worker_pool",
+    ]
+}
+
 /// A config section that is present in the cascade but does not deserialise.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("config section `{key}` does not parse: {reason}")]
@@ -231,5 +264,45 @@ shutdown: nope
 
         let absent: crate::metrics::MetricsSettings = super::section("absent.metrics").unwrap();
         assert_eq!(absent.namespace, "");
+    }
+}
+
+#[cfg(test)]
+mod runtime_key_tests {
+    /// Every section the source reads by a literal name is in the list.
+    #[test]
+    fn every_section_scalo_reads_is_listed() {
+        let mut files = Vec::new();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        crate::source_census::sources(&src, &[], &mut files);
+        let mut read = std::collections::BTreeSet::new();
+        for (path, text) in &files {
+            let code = text
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"));
+            for line in code {
+                for call in [
+                    "cascade::section",
+                    "unmarshal_key",
+                    "from_cascade",
+                    "cfg.get_",
+                ] {
+                    let literal = line
+                        .split_once(call)
+                        .and_then(|(_, rest)| rest.split_once("(\""))
+                        .and_then(|(_, rest)| rest.split_once('"'));
+                    if let Some((key, _)) = literal {
+                        let section = key.split('.').next().unwrap_or(key);
+                        read.insert(section.to_string());
+                        assert!(
+                            super::runtime_keys().contains(&section),
+                            "{} reads `{section}`, which runtime_keys() doesn't list",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(read.len() > 12, "the scan found only {read:?}");
     }
 }

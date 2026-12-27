@@ -184,12 +184,14 @@ pub struct BatchEngine {
     filter_dlq_policy: parking_lot::RwLock<FilterDlqPolicy>,
     /// Self-regulation byte-budget lever (`governor` feature). `None` (the
     /// default, and whenever self-regulation is OFF) keeps the engine on the
-    /// whole-batch [`run_workbatch`](Self::run_workbatch) loop -- byte-identical
-    /// to pre-governor behaviour. When wired (by `ServiceRuntime` when the
+    /// whole-batch [`run_workbatch`](Self::run_workbatch) loop. When wired (by `ServiceRuntime` when the
     /// governor is enabled), [`run_governed`](Self::run_governed) streams in
     /// budget-sized sub-blocks and feeds the AIMD loop per block.
     #[cfg(feature = "governor")]
     byte_budget: Option<Arc<crate::governor::ByteBudgetController>>,
+    /// Told when a sink has refused a block for a while.
+    #[cfg(feature = "scaling")]
+    scaling: Option<Arc<crate::scaling::ScalingPressure>>,
     /// Where the pipeline loop writes dead letters, confirming each before the
     /// source is released. `None` routes them through `filter_dlq_policy`.
     #[cfg(all(feature = "transport", feature = "dlq"))]
@@ -229,6 +231,8 @@ impl BatchEngine {
             filter_dlq_policy: parking_lot::RwLock::new(FilterDlqPolicy::default()),
             #[cfg(feature = "governor")]
             byte_budget: None,
+            #[cfg(feature = "scaling")]
+            scaling: None,
             #[cfg(all(feature = "transport", feature = "dlq"))]
             dlq: parking_lot::RwLock::new(None),
         }
@@ -274,6 +278,17 @@ impl BatchEngine {
     #[cfg(feature = "governor")]
     pub fn set_byte_budget(&mut self, budget: Arc<crate::governor::ByteBudgetController>) {
         self.byte_budget = Some(budget);
+    }
+
+    /// Report a sink outage to `pressure`, which serves 0.0 until it ends.
+    ///
+    /// An outage starts once a sink has failed for 10 s with no block delivered,
+    /// or has been tried for 60 s with none delivered. It ends at the first
+    /// block delivered, or 60 s after the last attempt with no block to send.
+    /// `ServiceRuntime` calls this when `scaling.runtime_feed` is on.
+    #[cfg(feature = "scaling")]
+    pub fn set_scaling_pressure(&mut self, pressure: Arc<crate::scaling::ScalingPressure>) {
+        self.scaling = Some(pressure);
     }
 
     /// Whether the self-regulation byte-budget lever is wired (`governor`
@@ -678,6 +693,8 @@ impl std::fmt::Debug for BatchEngine {
         s.field("filter_dlq_policy", &*self.filter_dlq_policy.read());
         #[cfg(feature = "governor")]
         s.field("self_regulated", &self.byte_budget.is_some());
+        #[cfg(feature = "scaling")]
+        s.field("scaling", &self.scaling.is_some());
         #[cfg(all(feature = "transport", feature = "dlq"))]
         s.field("dlq", &self.dlq.read().is_some());
         s.finish()
@@ -1189,7 +1206,10 @@ mod engine_tests {
         }
 
         /// No-ticker placeholder for the `ticker` argument.
-        #[allow(clippy::type_complexity)]
+        #[expect(
+            clippy::type_complexity,
+            reason = "the type spells out the ticker's future"
+        )]
         fn no_ticker() -> Option<(
             std::time::Duration,
             fn() -> std::future::Ready<Result<(), EngineError>>,
