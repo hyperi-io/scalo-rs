@@ -30,19 +30,32 @@ pub fn generate_container_manifest(
     contract.validate()?;
     let binary = contract.binary();
 
+    let release = contract
+        .native_deps
+        .distro
+        .unwrap_or(crate::deployment::DEFAULT_BASE_DISTRO);
     let apt_repos: Vec<serde_json::Value> = contract
         .native_deps
         .apt_repos
         .iter()
         .map(|r| {
-            serde_json::json!({
+            let codename = if r.codename.is_empty() {
+                release.as_str()
+            } else {
+                &r.codename
+            };
+            let mut entry = serde_json::json!({
                 "key_url": r.key_url,
                 "key_fingerprint": r.key_fingerprint,
                 "keyring": r.keyring,
                 "url": r.url,
-                "codename": r.codename,
+                "codename": codename,
                 "packages": r.packages,
-            })
+            });
+            if !r.install_env.is_empty() {
+                entry["install_env"] = serde_json::json!(r.install_env);
+            }
+            entry
         })
         .collect();
 

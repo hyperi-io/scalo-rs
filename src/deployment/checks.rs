@@ -229,12 +229,18 @@ impl DeploymentContract {
                     ),
                 ));
             }
-            let Some(list) = std::path::Path::new(&repo.keyring).file_stem() else {
+            let name = repo.keyring.rsplit('/').next().unwrap_or_default();
+            if !repo.keyring.starts_with('/') || matches!(name, "" | "." | "..") {
                 return Err(invalid(
                     field("keyring"),
-                    format!("{:?} names no file to write the key to", repo.keyring),
+                    format!(
+                        "{:?} is not an absolute path to a file, such as \
+                         /usr/share/keyrings/vendor.gpg",
+                        repo.keyring
+                    ),
                 ));
-            };
+            }
+            let list = std::path::Path::new(name).file_stem();
             if let Some(first) = lists.insert(list, index) {
                 return Err(invalid(
                     field("keyring"),
@@ -932,6 +938,9 @@ mod tests {
             ("one keyring", repo("/k/a.gpg", pin), "keyring"),
             ("no keyring", repo("", pin), "keyring"),
             ("a folder as the keyring", repo("/", pin), "keyring"),
+            ("a path ending in a slash", repo("/k/", pin), "keyring"),
+            ("a path ending in dots", repo("/k/..", pin), "keyring"),
+            ("a relative keyring", repo("b.gpg", pin), "keyring"),
             (
                 "one name in two folders",
                 repo("/etc/a.asc", pin),

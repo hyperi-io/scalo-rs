@@ -441,6 +441,19 @@ fn apt_key_stage(contract: &DeploymentContract) -> String {
     out.push_str(APT_UNPINNED_NOTE);
     out.push_str("RUN apt-get update && apt-get install -y --no-install-recommends \\\n");
     out.push_str("    ca-certificates curl gnupg");
+    let mut folders: Vec<&str> = Vec::new();
+    for repo in repos {
+        // Validated absolute, so there is always a slash.
+        let folder = repo
+            .keyring
+            .rsplit_once('/')
+            .map_or("", |(folder, _)| folder);
+        let folder = if folder.is_empty() { "/" } else { folder };
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    out.push_str(&format!(" \\\n    && mkdir -p {}", folders.join(" ")));
     for repo in repos {
         let keyring = &repo.keyring;
         let fingerprint = &repo.key_fingerprint;
