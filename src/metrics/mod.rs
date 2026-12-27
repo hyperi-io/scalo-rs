@@ -1495,16 +1495,23 @@ impl PeriodicTask for GaugeRefresh {
 /// blocks.
 ///
 /// The recorder hands drained blocks to crossbeam's epoch collector, which
-/// frees them only after enough later pins. An idle service pins too rarely
-/// for that, so the flush runs the collector here.
+/// frees them once its epoch has moved on twice. A flush moves it on once and
+/// frees 8 bags at most, and an idle service does no other work that would, so
+/// each tick flushes [`UPKEEP_FLUSHES`] times.
 #[cfg(feature = "metrics")]
 struct Upkeep(PrometheusHandle);
+
+/// Enough to free about 13 million drained samples a tick.
+#[cfg(feature = "metrics")]
+const UPKEEP_FLUSHES: usize = 16;
 
 #[cfg(feature = "metrics")]
 impl PeriodicTask for Upkeep {
     async fn tick(&mut self) -> Result<(), TickError> {
         self.0.run_upkeep();
-        crossbeam_epoch::pin().flush();
+        for _ in 0..UPKEEP_FLUSHES {
+            crossbeam_epoch::pin().flush();
+        }
         Ok(())
     }
 }

@@ -613,7 +613,7 @@ async fn a_refused_offer_is_logged_once_an_address() {
             assert!(server.is_err(), "{name}");
         }
         drop(guard);
-        let log = std::fs::read_to_string(log.path()).expect("read");
+        let log = tokio::fs::read_to_string(log.path()).await.expect("read");
         let mut lines = log.lines().filter(|l| l.contains("offers nothing"));
         let line = lines.next().unwrap_or_default();
         assert_eq!(lines.count(), 0, "{name}, twice: {log}");
@@ -659,7 +659,7 @@ async fn a_renewal_moves_the_expiry_gauge() {
     tls.reload().await.unwrap();
     assert_eq!(expiry("server"), Some(3_786_912_000.0), "2090");
 
-    let log = std::fs::read_to_string(log.path()).expect("read");
+    let log = tokio::fs::read_to_string(log.path()).await.expect("read");
     let warned: Vec<&str> = log.lines().filter(|l| l.contains("has expired")).collect();
     assert_eq!(warned.len(), 1, "{log}");
     assert!(warned[0].contains("CN=old"), "{log}");

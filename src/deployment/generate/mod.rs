@@ -882,7 +882,9 @@ mod tests {
         ];
         for (name, repos, trusted) in cases {
             let home = tempfile::tempdir().unwrap();
-            let keyring = |i: usize| home.path().join(format!("keys{i}/repo{i}.gpg"));
+            // The commands run with `/keys` under `home`.
+            let keyring = |i: usize| format!("/keys{i}/repo{i}.gpg");
+            let root = format!("{}/keys", home.path().display());
             let mut contract = test_contract();
             contract.native_deps = deps_with_repo("debian:trixie-slim");
             let list = &mut contract.native_deps.apt_repos;
@@ -893,7 +895,7 @@ mod tests {
                     env!("CARGO_MANIFEST_DIR")
                 );
                 repo.key_fingerprint = (*pin).into();
-                repo.keyring = keyring(i).display().to_string();
+                repo.keyring = keyring(i);
             }
 
             let image = generate_runtime_stage(&contract).unwrap();
@@ -913,13 +915,15 @@ mod tests {
                     .output()
                     .unwrap()
             };
-            let run = sh(&commands.replace("/tmp/repo-key", &key_file));
+            let run = sh(&commands
+                .replace("/tmp/repo-key", &key_file)
+                .replace("/keys", &root));
             assert_eq!(run.status.success(), trusted.is_some(), "{name}: {run:?}");
             let Some(trusted) = trusted else { continue };
             for (i, want) in trusted.iter().enumerate() {
                 let shown = sh(&format!(
                     "gpg --show-keys --with-colons {}",
-                    keyring(i).display()
+                    keyring(i).replace("/keys", &root)
                 ));
                 let shown = String::from_utf8(shown.stdout).unwrap();
                 let held: Vec<&str> = shown

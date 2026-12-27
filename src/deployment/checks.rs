@@ -229,18 +229,18 @@ impl DeploymentContract {
                     ),
                 ));
             }
-            let name = repo.keyring.rsplit('/').next().unwrap_or_default();
-            if !repo.keyring.starts_with('/') || matches!(name, "" | "." | "..") {
+            if !is_keyring_path(&repo.keyring) {
                 return Err(invalid(
                     field("keyring"),
                     format!(
-                        "{:?} is not an absolute path to a file, such as \
-                         /usr/share/keyrings/vendor.gpg",
+                        "{:?} is not a keyring path: write an absolute path ending in .gpg, such \
+                         as /usr/share/keyrings/vendor.gpg. Each part takes letters, digits, \
+                         \".\", \"_\" and \"-\", and can't start with a dot",
                         repo.keyring
                     ),
                 ));
             }
-            let list = std::path::Path::new(name).file_stem();
+            let list = std::path::Path::new(&repo.keyring).file_stem();
             if let Some(first) = lists.insert(list, index) {
                 return Err(invalid(
                     field("keyring"),
@@ -477,6 +477,22 @@ fn holds_a_control_character(text: &str) -> String {
 
 fn invalid(field: String, reason: String) -> DeploymentError {
     DeploymentError::InvalidContract { field, reason }
+}
+
+/// Whether `path` matches `(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+\.gpg`: a path the
+/// shell, `COPY` and a sources list each read the same way. APT takes `.gpg` as
+/// a binary key and skips a sources list whose name starts with a dot.
+fn is_keyring_path(path: &str) -> bool {
+    let is_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    path.strip_suffix(".gpg")
+        .and_then(|path| path.strip_prefix('/'))
+        .is_some_and(|parts| parts.split('/').all(is_part))
 }
 
 #[cfg(test)]
@@ -936,14 +952,9 @@ mod tests {
 
         for (what, second, field) in [
             ("one keyring", repo("/k/a.gpg", pin), "keyring"),
-            ("no keyring", repo("", pin), "keyring"),
-            ("a folder as the keyring", repo("/", pin), "keyring"),
-            ("a path ending in a slash", repo("/k/", pin), "keyring"),
-            ("a path ending in dots", repo("/k/..", pin), "keyring"),
-            ("a relative keyring", repo("b.gpg", pin), "keyring"),
             (
                 "one name in two folders",
-                repo("/etc/a.asc", pin),
+                repo("/etc/a.gpg", pin),
                 "keyring",
             ),
             (
@@ -962,6 +973,36 @@ mod tests {
             bad.native_deps.apt_repos = vec![repo("/k/a.gpg", pin), second];
             let want = format!("native_deps.apt_repos[1].{field}");
             assert_eq!(refused_field(&bad), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_keyring_is_a_plain_absolute_gpg_path() {
+        for good in [
+            "/usr/share/keyrings/vendor.gpg",
+            "/v.gpg",
+            "/a-b/_c/d.1.gpg",
+        ] {
+            assert!(is_keyring_path(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/",
+            "/.gpg",
+            "vendor.gpg",
+            "/k/",
+            "/usr/share/keyrings",
+            "/k/vendor.asc",
+            "/k/.v.gpg",
+            "/.k/v.gpg",
+            "/a/../b/v.gpg",
+            "//v.gpg",
+            "/k/v .gpg",
+            "/k/v\n.gpg",
+            "/k/$(id).gpg",
+            "/k/\u{e9}.gpg",
+        ] {
+            assert!(!is_keyring_path(bad), "{bad:?}");
         }
     }
 }
