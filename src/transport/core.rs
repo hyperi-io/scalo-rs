@@ -12,13 +12,32 @@
 //! label. Every key is built at compile time, so a count costs what a
 //! `metrics::counter!` with literal labels costs: no allocation and no hashing.
 //! Without the `metrics` feature a transport's counts compile away, except
-//! syslog's, which reach a recorder the app installs through `metrics-core`.
+//! where [`Meter::CORE_COUNTS`] is set (syslog and UDP). Those reach a recorder
+//! the app installs through `metrics-core`.
 //!
 //! [`Lifecycle`] holds a transport's closed flag and readiness, and its
 //! `transport:<name>` entry in the health registry, which answers from the same
 //! readiness.
 
 use metrics::{Key, Label};
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+use tokio_util::sync::CancellationToken;
+
+/// Spawn `task`, which owns a socket, with a token cancelled once the task and
+/// the socket are gone.
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+pub(crate) fn spawn_socket(
+    task: impl Future<Output = ()> + Send + 'static,
+) -> (tokio::task::AbortHandle, CancellationToken) {
+    let gone = CancellationToken::new();
+    // In this order, so a task aborted unpolled drops its socket first too.
+    let held = (task, gone.clone().drop_guard());
+    let task = tokio::spawn(async move {
+        let (task, _guard) = held;
+        task.await;
+    });
+    (task.abort_handle(), gone)
+}
 
 static METADATA: metrics::Metadata<'static> =
     metrics::Metadata::new(module_path!(), metrics::Level::INFO, Some(module_path!()));
@@ -37,7 +56,7 @@ pub(crate) trait Meter {
     const LABELS: &'static [Label] = &[Label::from_static_parts("transport", Self::TRANSPORT)];
 
     /// Whether the counts reach a recorder without the `metrics` feature, through
-    /// `metrics-core` alone. Syslog's always have, and the others' never have.
+    /// `metrics-core` alone.
     const CORE_COUNTS: bool = false;
 
     /// Whether this build counts the series at all.
@@ -62,7 +81,11 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
-        all(feature = "transport-http", feature = "http-server")
+        feature = "transport-udp",
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        )
     ))]
     fn count_received(records: u64, bytes: u64) {
         count::<Self>(
@@ -97,6 +120,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         feature = "transport-otlp"
     ))]
     fn count_backpressured() {
@@ -112,6 +136,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         feature = "transport-otlp"
     ))]
     fn count_send_error() {
@@ -126,7 +151,8 @@ pub(crate) trait Meter {
         feature = "transport-file",
         feature = "transport-grpc",
         feature = "transport-kafka",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     ))]
     fn count_too_large() {
         count::<Self>(
@@ -138,7 +164,10 @@ pub(crate) trait Meter {
     /// A push the receiver refused because it is closed.
     #[cfg(any(
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server")
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        )
     ))]
     fn count_refused() {
         count::<Self>(
@@ -153,6 +182,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         feature = "transport-otlp"
     ))]
     fn send_timer() -> SendTimer<Self>
@@ -173,6 +203,7 @@ pub(crate) trait Meter {
     feature = "transport-grpc",
     feature = "transport-kafka",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 pub(crate) struct SendTimer<M> {
@@ -185,6 +216,7 @@ pub(crate) struct SendTimer<M> {
     feature = "transport-grpc",
     feature = "transport-kafka",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 impl<M: Meter> SendTimer<M> {
@@ -205,6 +237,7 @@ impl<M: Meter> SendTimer<M> {
     feature = "transport-http",
     feature = "transport-grpc",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 pub(crate) use lifecycle::Lifecycle;
@@ -215,6 +248,7 @@ pub(crate) use lifecycle::Lifecycle;
     feature = "transport-http",
     feature = "transport-grpc",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 mod lifecycle {
@@ -312,7 +346,14 @@ fn count<M: Meter + ?Sized>(key: &Key, n: u64) {
 }
 
 /// A recorder that keeps each series registered on it, as `name{labels}`.
-#[cfg(all(test, any(feature = "transport-grpc", feature = "transport-syslog")))]
+#[cfg(all(
+    test,
+    any(
+        feature = "transport-grpc",
+        feature = "transport-syslog",
+        feature = "transport-udp"
+    )
+))]
 pub(crate) mod capture {
     use metrics::{
         Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,

@@ -21,6 +21,7 @@ use scalo::framing::{BUILT_IN, DecodeLimits, FramingConfig, StreamDecoder};
 use scalo::rules::{JsonPayload, MatchConfig, RuleConfig, RuleSet, RuleSetConfig, SetAction};
 use scalo::transport::filter::compiled::CompiledFilter;
 use scalo::transport::filter::{FilterAction, FilterDirection, TransportFilterTierConfig};
+use scalo::transport::otlp::{OtlpEncoding, OtlpExport, OtlpSignal, log_records, log_rows};
 use scalo::transport::{PayloadFormat, Record};
 use scalo::worker::engine::parse::parse_payload;
 
@@ -36,6 +37,9 @@ pub enum Feed {
     Compressed(Codec),
     Framed(Codec),
     Units,
+    Otlp,
+    OtlpJson,
+    UdpPackets,
 }
 
 /// One entry point, called with the input after the pick byte.
@@ -90,6 +94,76 @@ pub fn entries() -> Vec<Entry> {
     entries.push(entry(Feed::Json, |input| {
         let _ = serde_json::from_slice::<DlqEntry>(input);
     }));
+    entries.extend(otlp());
+    // Its entry point is there only in a fuzzing build. A seed is written by a
+    // plain one.
+    entries.push(entry(Feed::UdpPackets, |input| {
+        #[cfg(fuzzing)]
+        scalo::transport::udp::take_packets(input);
+        let _ = input;
+    }));
+    entries
+}
+
+/// One step of [`Feed::UdpPackets`]: a packet of `kind` numbered `number`, its
+/// checksums left for the entry point to fill in.
+fn udp_step(step: u8, kind: u8, number: u8, rest: &[&[u8]]) -> Vec<u8> {
+    let mut packet = [b"SU".as_slice(), &[1, kind, 0, 0, 0, 0], &[7; 16]].concat();
+    packet.extend_from_slice(&u64::from(number).to_be_bytes());
+    packet.extend(rest.concat());
+    let len = u16::try_from(packet.len()).expect("a short packet");
+    [&[step][..], &len.to_be_bytes(), &packet].concat()
+}
+
+/// Sessions of one sender: a whole message, one with a packet missing, a
+/// heartbeat past them and a last one after a wait.
+fn udp_seeds() -> Vec<Vec<u8>> {
+    let record = [1, 1, 0, 0, 0, b'a', 0, 0, 0, 0, 0, 0, 0];
+    let message = [
+        &[0; 8][..],
+        &[0, 0, 0, 1, 1, b's', 0, 0, 0, 13],
+        &record,
+        &[0],
+    ]
+    .concat();
+    let whole = udp_step(
+        0,
+        1,
+        0,
+        &[&[0, 0, 0, 31, 0, 0, 0, 0, 0, 1, 0, 5, 0, 0], &message],
+    );
+    let head = [0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 6, 0];
+    let part = |kind, place| udp_step(2, kind, 1, &[&head, &[place], &[0; 512]]);
+    let beat = |step, flags| udp_step(step, 3, 2, &[&[flags], &[0; 7], &[2, 1, b's']]);
+    vec![
+        whole.clone(),
+        [whole.clone(), part(1, 0), part(2, 3), beat(4, 0)].concat(),
+        [whole, part(1, 1), beat(6, 1)].concat(),
+    ]
+}
+
+/// An OTLP request of each signal in each encoding, and what a log request
+/// becomes.
+fn otlp() -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+        for (feed, encoding) in [
+            (Feed::Otlp, OtlpEncoding::Protobuf),
+            (Feed::OtlpJson, OtlpEncoding::Json),
+        ] {
+            entries.push(entry(feed, move |input| {
+                let Ok(export) = OtlpExport::decode(signal, encoding, input, 1000) else {
+                    return;
+                };
+                let count = export.len();
+                assert!(count <= 1000, "more records than entries counted");
+                if let OtlpExport::Logs(logs) = export {
+                    assert_eq!(log_rows(&logs).len(), count, "rows");
+                    assert_eq!(log_records(logs).len(), count, "records");
+                }
+            }));
+        }
+    }
     entries
 }
 
@@ -191,6 +265,30 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
             vec![0xc6, 0xff, 0xff, 0xff, 0xff, 1, 2, 3],
             vec![0x82, 0xa1, b'a', 0x01, 0xa1, b'b', 0x92, 0xc0, 0xc3],
         ],
+        // A record whose body and attribute are "a", a point of 1.0 and a span
+        // named "s", each in its scope and block, then lies.
+        Feed::Otlp => vec![
+            vec![
+                0x0a, 0x14, 0x12, 0x12, 0x12, 0x10, 0x2a, 0x03, 0x0a, 0x01, b'a', 0x32, 0x09, 0x0a,
+                0x02, b'i', b'd', 0x12, 0x03, 0x0a, 0x01, b'a',
+            ],
+            vec![
+                0x0a, 0x14, 0x12, 0x12, 0x12, 0x10, 0x0a, 0x01, b'm', 0x2a, 0x0b, 0x0a, 0x09, 0x21,
+                0, 0, 0, 0, 0, 0, 0xf0, 0x3f,
+            ],
+            vec![0x0a, 0x07, 0x12, 0x05, 0x12, 0x03, 0x2a, 0x01, b's'],
+            [0x0a, 0].repeat(64),
+            vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f],
+        ],
+        Feed::OtlpJson => [
+            r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"r","value":{"intValue":"1"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1","body":{"stringValue":"a"},"attributes":[{"key":"id","value":{"stringValue":"a"}}]}]}]}]}"#,
+            r#"{"resourceLogs":[[null,[[null,[[],[],[]]]]]]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","gauge":{"dataPoints":[{"asDouble":1.0}]}}]}]}]}"#,
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"s"}]}]}]}"#,
+        ]
+        .map(|request| request.as_bytes().to_vec())
+        .into(),
+        Feed::UdpPackets => udp_seeds(),
         Feed::RecordFrame => vec![
             vec![1, 0, 0, 0, 0, 0],
             [&[1][..], &lie].concat(),
@@ -226,9 +324,11 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
 fn json_corpus(root: &Path) -> Vec<Vec<u8>> {
     let dir = root.join("tests/fixtures/hostile/jsontestsuite");
     let read = std::fs::read_dir(&dir).expect("read the JSON corpus directory");
-    read.filter_map(Result::ok)
-        .map(|entry| entry.path())
+    let seeds: Vec<_> = read
+        .map(|entry| entry.expect("list the JSON corpus").path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| std::fs::read(path).ok())
-        .collect()
+        .map(|path| std::fs::read(path).expect("read a JSON seed"))
+        .collect();
+    assert!(seeds.len() > 300, "{} JSON seeds", seeds.len());
+    seeds
 }

@@ -13,13 +13,15 @@ The last column says whether the backend holds its source acknowledgement. File 
 | Pipe | `transport-pipe` | - | Unix pipeline composition | No, none to hold |
 | HTTP | `transport-http` | - | Webhook delivery, REST ingest | With an `acknowledgements` section |
 | Syslog | `transport-syslog` | - | Syslog send and receive | No, none to hold |
-| OTLP | `transport-otlp` | - | Logs and metrics to an OpenTelemetry collector | No, sends only |
+| OTLP | `transport-otlp` | - | Send OpenTelemetry logs and metrics, receive logs | Yes, with `http-server` |
+| UDP | `transport-udp` | - | One way, for a network with no path back | No, none to hold |
 
 - Kafka needs no native dep at runtime (static), and `librdkafka-dev` for a dev build.
 - gRPC needs no native dep at runtime (pure Rust, `tonic`), and `protoc` to build.
 - OTLP is pure Rust and needs no `protoc`.
 - Syslog sends to receivers over TCP, TLS, UDP and RELP, and listens over TCP, TLS and UDP ([syslog.md](syslog.md)).
-- OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector. It never receives ([otlp.md](otlp.md)).
+- OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector ([otlp.md](otlp.md)). It receives logs as a transport, and all three signals through a service the app mounts ([otlp-receiving.md](otlp-receiving.md)).
+- One-way UDP confirms nothing, so its sender needs `delivery: none` ([udp.md](udp.md)).
 
 A source that holds its acknowledgement releases it only once its records are delivered. See [../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it).
 
@@ -34,7 +36,8 @@ The Vector-compat shim lives behind `transport-grpc-vector-compat`, a wire-proto
 - File: [backends-file.md](backends-file.md).
 - HTTP: [backends-http.md](backends-http.md), with sending in depth in [http.md](http.md).
 - Syslog: [syslog.md](syslog.md), [syslog-receiving.md](syslog-receiving.md) and [syslog-failures.md](syslog-failures.md).
-- OTLP: [otlp.md](otlp.md).
+- OTLP: [otlp.md](otlp.md) and [otlp-receiving.md](otlp-receiving.md).
+- One-way UDP: [udp.md](udp.md).
 
 Memory and Pipe are short enough to sit below.
 
@@ -104,7 +107,7 @@ Source: [../../src/transport/pipe.rs](../../src/transport/pipe.rs).
 
 ## Filter wiring
 
-Every backend reads `filters_in` and `filters_out` from its own config section and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
+Every backend reads `filters_in` and `filters_out` from its own config section (for syslog, OTLP and UDP `filters_in` goes in the `listen` section) and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
 
 ---
 

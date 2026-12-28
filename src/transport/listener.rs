@@ -13,9 +13,72 @@ use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpSocket};
 
+use super::error::{TransportError, TransportResult};
+
 /// The receive buffer a scalo receiver asks for when a pressure governor or a
 /// memory guard is attached and its config sets none: 128 KiB.
 pub const GUARDED_RECV_BUFFER_BYTES: u32 = 128 * 1024;
+
+/// A listener's settings, for [`check_listen`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct Listening<'a> {
+    /// The address it binds, `host:port`.
+    pub address: &'a str,
+    /// Whether it has TLS.
+    pub has_tls: bool,
+    /// Whether its config lets it go without.
+    pub allow_insecure_transport: bool,
+    /// [`crate::env::is_production`]'s answer, passed in so a caller can test
+    /// both.
+    pub is_production: bool,
+}
+
+impl<'a> Listening<'a> {
+    /// A listener on `address` with no TLS and no leave to go without, judged
+    /// by [`crate::env::is_production`]. Set the fields that differ.
+    #[must_use]
+    pub fn new(address: &'a str) -> Self {
+        Self {
+            address,
+            has_tls: false,
+            allow_insecure_transport: false,
+            is_production: crate::env::is_production(),
+        }
+    }
+}
+
+/// The rule the gRPC and OTLP receivers have on plaintext: in production, a
+/// listener off loopback has TLS or says that it goes without. An app that
+/// binds its own listener calls this with its own config.
+///
+/// # Errors
+///
+/// `TransportError::Config` when it would take data unencrypted.
+pub fn check_listen(listener: &Listening<'_>) -> TransportResult<()> {
+    if !listener.is_production
+        || listener.has_tls
+        || listener.allow_insecure_transport
+        || is_loopback(listener.address)
+    {
+        return Ok(());
+    }
+    Err(TransportError::Config(
+        "a listener with no TLS receives data unencrypted and is not permitted in production \
+         -- set its TLS section, or set allow_insecure_transport=true to deliberately opt in \
+         (e.g. mesh-encrypted in-cluster traffic)"
+            .to_string(),
+    ))
+}
+
+/// Whether `listen` names loopback, so its traffic never leaves the host: an IP
+/// in 127.0.0.0/8, `::1` or `localhost`. The bind rejects `localhost`, which isn't
+/// an IP.
+fn is_loopback(listen: &str) -> bool {
+    listen
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| crate::loopback::is_loopback(host))
+}
 
 /// The pending connections `TcpListener::bind` asks for.
 const BACKLOG: u32 = 128;
@@ -80,7 +143,10 @@ pub(super) fn cut_short(asked: u64, reported: u64) -> Option<u64> {
 /// [`GUARDED_RECV_BUFFER_BYTES`] when `guarded`.
 #[cfg(any(
     feature = "transport-grpc",
-    all(feature = "transport-http", feature = "http-server"),
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    ),
     feature = "transport-syslog"
 ))]
 pub(crate) fn recv_buffer(configured: Option<u32>, guarded: bool) -> Option<u32> {
@@ -211,6 +277,7 @@ mod tests {
         feature = "transport-grpc",
         feature = "transport-http",
         feature = "http-server",
+        feature = "transport-otlp",
         feature = "transport-syslog"
     ))]
     #[tokio::test]
@@ -224,6 +291,7 @@ mod tests {
         use crate::transport::TransportBase;
         use crate::transport::grpc::{GrpcConfig, GrpcTransport};
         use crate::transport::http::{HttpTransport, HttpTransportConfig};
+        use crate::transport::otlp::{OtlpListenConfig, OtlpReceiver};
         use crate::transport::syslog::{SyslogListenConfig, SyslogReceiver};
 
         let of = |addr: SocketAddr| test_sizes::BOUND.lock().as_ref().unwrap()[&addr];
@@ -277,6 +345,19 @@ mod tests {
                 .unwrap();
             assert_eq!(of(http.local_addr().unwrap()), want, "http {case}");
             http.close().await.unwrap();
+
+            let config = OtlpListenConfig {
+                address: "127.0.0.1:0".to_string(),
+                tcp_recv_buffer_bytes: configured,
+                ..OtlpListenConfig::default()
+            };
+            let mut builder = OtlpReceiver::builder(&config);
+            if let Some(pressure) = &pressure {
+                builder = builder.pressure(Arc::clone(pressure));
+            }
+            let otlp = builder.start().await.unwrap();
+            assert_eq!(of(otlp.local_addr()), want, "otlp {case}");
+            otlp.close().await.unwrap();
 
             let config = SyslogListenConfig {
                 tcp_address: listen.clone(),

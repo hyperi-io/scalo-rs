@@ -19,13 +19,13 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Buf;
-use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use prost::{Message, Name};
 use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
 use tonic::{Code, Status};
 use tonic_prost::{ProstDecoder, ProstEncoder};
 
 use super::proto;
+use crate::transport::wire_entries::{MAX_DEPTH, entries};
 
 /// The fields of every message the services carry, written by build.rs from
 /// the proto descriptors.
@@ -38,9 +38,6 @@ pub(crate) const DEFAULT_MAX_BATCH_RECORDS: usize = 1_000_000;
 
 /// How the refusal of a message over the cap starts.
 pub(crate) const OVER_CAP: &str = "gRPC message holds";
-
-/// prost's nesting limit below the root, past which it refuses a message anyway.
-const MAX_DEPTH: u32 = 100;
 
 /// The cap every receiver in the process decodes with: the lowest any has
 /// set, 0 until one starts.
@@ -60,45 +57,18 @@ pub(crate) fn lower_max_entries(max_batch_records: usize) {
     });
 }
 
-fn max_entries() -> usize {
+pub(crate) fn max_entries() -> usize {
     match MAX_ENTRIES.load(Ordering::Relaxed) {
         0 => DEFAULT_MAX_BATCH_RECORDS,
         max => max,
     }
 }
 
-/// The repeated entries in the `wire` bytes of `schema::MESSAGES[message]`,
-/// nested messages included. `None` when the bytes don't parse or nest more
-/// than `depth` levels below it.
-fn entries(message: usize, mut wire: &[u8], depth: u32) -> Option<usize> {
-    let fields = schema::MESSAGES.get(message)?;
-    let mut total = 0usize;
-    while wire.has_remaining() {
-        let (tag, wire_type) = decode_key(&mut wire).ok()?;
-        let field = fields
-            .binary_search_by_key(&tag, |&(number, _, _)| number)
-            .ok()
-            .and_then(|at| fields.get(at))
-            .filter(|_| wire_type == WireType::LengthDelimited);
-        let Some(&(_, counted, nested)) = field else {
-            skip_field(wire_type, tag, &mut wire, DecodeContext::default()).ok()?;
-            continue;
-        };
-        let len = usize::try_from(decode_varint(&mut wire).ok()?).ok()?;
-        let body = wire.get(..len)?;
-        wire.advance(len);
-        total = total.checked_add(usize::from(counted))?;
-        if let Some(nested) = nested {
-            total = total.checked_add(entries(nested, body, depth.checked_sub(1)?)?)?;
-        }
-    }
-    Some(total)
-}
-
 /// The repeated entries in `wire`, a message of type `M`.
 #[cfg(test)]
 pub(crate) fn entries_of<M: Name>(wire: &[u8]) -> Option<usize> {
-    entries(schema::message_index(M::PACKAGE, M::NAME)?, wire, MAX_DEPTH)
+    let message = schema::message_index(M::PACKAGE, M::NAME)?;
+    entries(schema::MESSAGES, message, wire, MAX_DEPTH, usize::MAX).map(|counted| counted.entries)
 }
 
 /// prost's codec, decoding through [`BoundedDecoder`].
@@ -185,11 +155,11 @@ fn refuse_over(
     if chunk.len() < len {
         return Err(Status::internal("gRPC message split across buffers"));
     }
-    match entries(message, chunk, MAX_DEPTH) {
+    match entries(schema::MESSAGES, message, chunk, MAX_DEPTH, max).map(|counted| counted.entries) {
         None => Err(Status::internal("failed to decode gRPC message")),
         Some(n) if n > max => Err(Status::new(
             over_cap,
-            format!("{OVER_CAP} {n} repeated entries, over max_batch_records ({max})"),
+            format!("{OVER_CAP} more repeated entries than max_batch_records ({max})"),
         )),
         Some(_) => Ok(()),
     }
@@ -302,6 +272,27 @@ mod tests {
         assert_eq!(bad.map(|s| s.code()), Some(Code::Internal));
     }
 
+    /// The count ends at the cap, so what follows isn't read.
+    #[test]
+    fn counting_ends_at_the_cap() {
+        let bad = [0x0a, 0xff];
+        let mut record = proto::Record {
+            headers: vec![proto::Header::default(); 20],
+            ..proto::Record::default()
+        }
+        .encode_to_vec();
+        record.extend(bad);
+        let in_a_record = [vec![0x0a, u8::try_from(record.len()).unwrap()], record].concat();
+        let after_records = [batch(20, 0), bad.to_vec()].concat();
+        let index = index::<proto::Batch>();
+        for (what, wire) in [("in a record", in_a_record), ("after", after_records)] {
+            for (max, code) in [(10, Code::OutOfRange), (100, Code::Internal)] {
+                let got = refuse_over(index, &wire, wire.len(), max, Code::OutOfRange).err();
+                assert_eq!(got.map(|s| s.code()), Some(code), "{what}, max {max}");
+            }
+        }
+    }
+
     /// 16 MiB of empty records, which prost would build about 800 MiB for, is
     /// refused at the default cap.
     #[test]
@@ -338,6 +329,8 @@ mod tests {
     #[cfg(feature = "transport-grpc-vector-compat")]
     mod vector_compat {
         use std::collections::HashMap;
+
+        use prost::encoding::WireType;
 
         use super::*;
         use crate::transport::vector_compat::proto::event;

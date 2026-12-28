@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -31,6 +32,7 @@ use crate::framing::Framing;
 use crate::sensitive::SensitiveString;
 use crate::transport::core::Meter;
 use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::link::{LinkFault, Unstored};
 use crate::transport::proxy::{self, ProxyDialer, ProxyRefused, Refusals, Scheme};
 use crate::transport::types::SendResult;
 
@@ -168,13 +170,14 @@ fn header_name(name: &str) -> TransportResult<HeaderName> {
 
 /// The custom headers, every value marked sensitive.
 fn header_map(headers: &BTreeMap<String, SensitiveString>) -> TransportResult<HeaderMap> {
-    let mut map = HeaderMap::with_capacity(headers.len());
+    let mut map = HeaderMap::new();
     for (configured, value) in headers {
         let mut value = HeaderValue::from_str(value.expose()).map_err(|_| {
             TransportError::Config(format!("HTTP header {configured}: the value is not valid"))
         })?;
         value.set_sensitive(true);
-        map.insert(header_name(configured)?, value);
+        map.try_insert(header_name(configured)?, value)
+            .map_err(|e| TransportError::Config(format!("HTTP headers: {e}")))?;
     }
     Ok(map)
 }
@@ -221,8 +224,10 @@ fn describe(error: reqwest::Error) -> String {
 pub(super) enum Answer {
     /// Stored.
     Delivered,
-    /// The endpoint is busy or failing, or took the body without storing it.
+    /// The endpoint is busy or failing.
     Retry,
+    /// The endpoint took the body with a success `success_status` doesn't list.
+    Unstored,
     /// The endpoint or its credentials are wrong, which says nothing about the body.
     Hold,
     /// The body can never be accepted.
@@ -243,7 +248,8 @@ pub(super) fn classify(status: StatusCode, success: &[StatusCode]) -> Answer {
         400 | 413 | 422 => Answer::Reject,
         408 | 429 | 500..=599 => Answer::Retry,
         300..=499 => Answer::Hold,
-        // 1xx, and a 2xx not listed: accepted is not stored.
+        200..=299 => Answer::Unstored,
+        // 1xx.
         _ => Answer::Retry,
     }
 }
@@ -265,6 +271,8 @@ struct Target {
     scheme: Scheme,
     host: String,
     port: u16,
+    /// Whether the proxy refused the last tunnel to it, until it answers.
+    is_refused: AtomicBool,
 }
 
 impl Target {
@@ -295,6 +303,7 @@ impl Target {
             scheme,
             host: parsed.host_str().unwrap_or_default().to_string(),
             port: parsed.port_or_known_default().unwrap_or(80),
+            is_refused: AtomicBool::new(false),
             url: parsed,
         })
     }
@@ -306,11 +315,16 @@ pub(super) struct Sender {
     dialer: ProxyDialer,
     /// Whether the proxy is refusing CONNECT, shared with the transport's readiness.
     refusals: Refusals,
+    /// Whether an endpoint answers with a success that isn't counted as stored.
+    unstored: Unstored,
     targets: Vec<Target>,
     framing: Arc<dyn Framing>,
     /// One body codec context per send compressing at once, kept between
     /// bodies. `None` sends as framed.
     compressors: Option<std::sync::Arc<CompressorPool>>,
+    /// Bodies compressing at once. One given up on keeps its place until it
+    /// ends, so sends that come back can't pile up behind it.
+    pub(super) compressing: Arc<tokio::sync::Semaphore>,
     /// The `Content-Encoding` a compressed body goes with.
     encoding: Option<&'static str>,
     success: Vec<StatusCode>,
@@ -382,7 +396,7 @@ impl Sender {
 
         tracing::info!(
             endpoints = ?targets.iter().map(|t| t.shown.as_str()).collect::<Vec<&str>>(),
-            auth = config.auth.kind(),
+            auth_kind = config.auth.kind(),
             headers = ?config.headers.keys().collect::<Vec<&String>>(),
             framing = %config.framing.framing_type,
             compression = %compression,
@@ -395,9 +409,13 @@ impl Sender {
             client,
             dialer,
             refusals: Refusals::default(),
+            unstored: Unstored::default(),
             targets,
             framing,
             compressors,
+            compressing: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            )),
             encoding: (!compression.is_none()).then_some(compression.codec.name()),
             success,
             max_retry_after: Duration::from_millis(config.max_retry_after_ms),
@@ -409,6 +427,14 @@ impl Sender {
     /// Whether the proxy is refusing CONNECT, for the transport's readiness.
     pub(super) fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    pub(super) fn link_fault(&self) -> Option<LinkFault> {
+        if self.refusals.is_refused() {
+            Some(LinkFault::ProxyRefused)
+        } else {
+            self.unstored.fault()
+        }
     }
 
     /// Send `(destination, payload)` pairs, one body per run of the same
@@ -456,7 +482,10 @@ impl Sender {
         };
         let len = framed.len();
         let codec = pool.compression().codec;
+        // Never closed, so there is always a place.
+        let place = Arc::clone(&self.compressing).acquire_owned().await;
         let packed = tokio::task::spawn_blocking(move || {
+            let _place = place;
             let mut body = Vec::new();
             pool.compress_into(&framed, &mut body).map(|()| body)
         })
@@ -478,36 +507,33 @@ impl Sender {
         deadline: Instant,
     ) -> SendResult {
         let framed_len = framed.len();
-        let body = match self.body(framed).await {
-            Ok(body) => body,
-            Err(failed) => return failed,
+        let body = match tokio::time::timeout_at(deadline, self.body(framed)).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(failed)) => return failed,
+            // This body wasn't sent, so it goes again.
+            Err(_) => {
+                tracing::warn!(
+                    bytes = framed_len,
+                    "HTTP: a body wasn't compressed by the send deadline"
+                );
+                HttpTransport::count_backpressured();
+                return SendResult::Backpressured;
+            }
         };
 
         let mut retry = false;
         let mut wait: Option<Duration> = None;
+        // Why the first endpoint that answered stored nothing, noted when none did.
+        let mut unstored: Option<(LinkFault, reqwest::Url)> = None;
+        // The first refused tunnel, noted when no endpoint stored the body.
+        let mut tunnel: Option<ProxyRefused> = None;
         let mut reasons = Vec::new();
         let total = self.targets.len();
         for (index, target) in self.targets.iter().enumerate() {
             let left = u32::try_from(total - index).unwrap_or(u32::MAX);
             let budget = deadline.saturating_duration_since(Instant::now()) / left;
-            let url = join(&target.url, destination);
             let shown = join(&target.shown, destination);
-            let mut request = self
-                .client
-                .post(url)
-                .timeout(budget)
-                .header(CONTENT_TYPE, self.framing.content_type())
-                .body(body.clone());
-            if let Some(encoding) = self.encoding {
-                request = request.header(CONTENT_ENCODING, encoding);
-            }
-            if let Some((name, value)) = &target.auth {
-                request = request.header(name.clone(), value.clone());
-            }
-            #[cfg(feature = "transport-trace")]
-            if let Some(tp) = crate::transport::propagation::current_traceparent() {
-                request = request.header(crate::transport::propagation::TRACEPARENT_HEADER, tp);
-            }
+            let request = self.request(target, destination, body.clone(), budget);
 
             let timer = HttpTransport::send_timer();
             let answered = request.send().await;
@@ -518,12 +544,12 @@ impl Sender {
                 Err(e) if e.is_builder() => {
                     let detail =
                         format!("HTTP request to {shown} cannot be built: {}", describe(e));
+                    self.note_faults(tunnel.as_ref(), unstored.as_ref());
                     tracing::warn!(endpoint = %shown, records, "{detail}");
                     HttpTransport::count_send_error();
                     return SendResult::Reject(TransportError::Send(detail));
                 }
                 Err(e) => {
-                    let held = e.is_redirect();
                     let timed_out = e.is_timeout();
                     let tls = crate::tls::describe_failure(&e, &self.settings);
                     let detail = describe(e);
@@ -532,29 +558,37 @@ impl Sender {
                     // A refused certificate, name or key pin is the config's to fix, so it
                     // holds the batch unless another endpoint takes it or can be retried.
                     if let Some(tls) = tls {
+                        // A handshake began, so the proxy opened the tunnel.
+                        target.is_refused.store(false, Ordering::Relaxed);
+                        unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
                         reasons.push(format!("{shown}: TLS: {tls}"));
                         continue;
                     }
-                    if !held
-                        && !timed_out
-                        && let Some(refused) = self.refused(target, deadline).await
-                    {
+                    retry = true;
+                    if !timed_out && let Some(refused) = self.refused(target, deadline).await {
                         // A refused tunnel holds the batch: the proxy's policy is the
                         // operator's to fix, and the records are fine.
-                        self.refusals.note(&refused, "http");
+                        #[cfg(feature = "metrics")]
+                        Refusals::count("http");
+                        target.is_refused.store(true, Ordering::Relaxed);
                         reasons.push(format!("{shown}: {refused}"));
-                        retry = true;
+                        tunnel.get_or_insert(refused);
                         continue;
                     }
-                    retry |= !held;
                     reasons.push(format!("{shown}: {detail}"));
                     continue;
                 }
             };
+            // An answer means the proxy, if any, let the request through.
+            target.is_refused.store(false, Ordering::Relaxed);
             let status = response.status();
             match classify(status, &self.success) {
                 Answer::Delivered => {
-                    self.refusals.clear("http");
+                    self.unstored.clear("http");
+                    for target in &self.targets {
+                        target.is_refused.store(false, Ordering::Relaxed);
+                    }
+                    self.note_tunnels(None);
                     tracing::debug!(
                         endpoint = %shown,
                         records,
@@ -566,6 +600,7 @@ impl Sender {
                     return SendResult::Ok;
                 }
                 Answer::Reject => {
+                    self.note_faults(tunnel.as_ref(), unstored.as_ref());
                     let detail = format!("HTTP {status} from {shown}");
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP batch rejected");
                     HttpTransport::count_send_error();
@@ -592,14 +627,26 @@ impl Sender {
                     wait = wait.max(after);
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }
+                Answer::Unstored => {
+                    let fault = LinkFault::StatusNotStored(status.as_u16());
+                    unstored.get_or_insert_with(|| (fault, shown.clone()));
+                    HttpTransport::count_backpressured();
+                    retry = true;
+                    wait = wait.max(retry_after(response.headers(), self.max_retry_after));
+                    reasons.push(format!(
+                        "{shown} {fault}; list it in success_status if it is"
+                    ));
+                }
                 Answer::Hold => {
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");
+                    unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
                     HttpTransport::count_send_error();
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }
             }
         }
 
+        self.note_faults(tunnel.as_ref(), unstored.as_ref());
         let reason = reasons.join("; ");
         if retry {
             tracing::debug!(records, reason = %reason, "HTTP batch to be sent again");
@@ -628,6 +675,59 @@ pub(super) fn uncompressed(error: &std::io::Error, detail: String) -> SendResult
 }
 
 impl Sender {
+    /// The POST of `body` to `target`, with its credential and coding.
+    fn request(
+        &self,
+        target: &Target,
+        destination: &str,
+        body: bytes::Bytes,
+        timeout: Duration,
+    ) -> reqwest::RequestBuilder {
+        let mut request = self
+            .client
+            .post(join(&target.url, destination))
+            .timeout(timeout)
+            .header(CONTENT_TYPE, self.framing.content_type())
+            .body(body);
+        if let Some(encoding) = self.encoding {
+            request = request.header(CONTENT_ENCODING, encoding);
+        }
+        if let Some((name, value)) = &target.auth {
+            request = request.header(name.clone(), value.clone());
+        }
+        #[cfg(feature = "transport-trace")]
+        if let Some(tp) = crate::transport::propagation::current_traceparent() {
+            request = request.header(crate::transport::propagation::TRACEPARENT_HEADER, tp);
+        }
+        request
+    }
+
+    /// Record why a send that no endpoint stored came to nothing.
+    fn note_faults(
+        &self,
+        tunnel: Option<&ProxyRefused>,
+        unstored: Option<&(LinkFault, reqwest::Url)>,
+    ) {
+        self.note_tunnels(tunnel);
+        if let Some((fault, shown)) = unstored {
+            self.unstored.note(*fault, "http", shown.as_str(), None);
+        }
+    }
+
+    /// Start a run of proxy refusals for `refused`, or end one once no endpoint
+    /// is behind a refused tunnel.
+    fn note_tunnels(&self, refused: Option<&ProxyRefused>) {
+        if let Some(refused) = refused {
+            self.refusals.start(refused, "http");
+        } else if !self
+            .targets
+            .iter()
+            .any(|target| target.is_refused.load(Ordering::Relaxed))
+        {
+            self.refusals.clear("http");
+        }
+    }
+
     /// The proxy's refusal of a CONNECT to `target`. reqwest's tunnel error
     /// carries no status, so one CONNECT of our own reads it.
     async fn refused(&self, target: &Target, deadline: Instant) -> Option<ProxyRefused> {

@@ -10,7 +10,7 @@ use std::io::{self, Write};
 
 use flate2::{FlushCompress, Status};
 
-use super::engine::read_limited;
+use super::limited::read_limited;
 
 /// The RFC 1952 member header: deflate, no flags, no time, unknown OS.
 const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];

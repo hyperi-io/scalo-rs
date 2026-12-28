@@ -24,6 +24,10 @@ use crate::tonic_tls::{TlsConnector, plain_tcp};
 /// has none.
 pub(crate) const DEFAULT_SEND_TIMEOUT_MS: u64 = 30_000;
 
+/// The longest deadline a call is given. tonic panics on one past 8 digits of
+/// seconds.
+pub(crate) const LONGEST_TIMEOUT: Duration = Duration::from_secs(99_999_999);
+
 /// Every encoding a tonic server or client here reads. tonic's zstd, and the
 /// zstd C library under it, comes only with the `compression` feature.
 #[cfg(feature = "compression")]
@@ -70,7 +74,6 @@ pub(crate) fn lazy_channel(
 }
 
 /// The channel a send goes out on.
-#[cfg(feature = "transport-grpc")]
 #[derive(Clone)]
 pub(crate) enum Channels {
     /// One lazily dialled channel for the client's life.
@@ -81,7 +84,6 @@ pub(crate) enum Channels {
     Fresh(std::sync::Arc<dyn Fn() -> tonic::transport::Channel + Send + Sync>),
 }
 
-#[cfg(feature = "transport-grpc")]
 impl Channels {
     /// A [`lazy_channel`] per send, dialled where `resolver` says for
     /// `origin`, with no proxy. With no `send_timeout_ms` the dial still ends

@@ -11,6 +11,7 @@
 use std::io::{self, Read, Write};
 use std::sync::{Mutex, PoisonError};
 
+use super::limited::{over_limit, read_limited};
 use super::{Codec, Compression, CompressionError, gzip_codec, lz4_codec, zstd_codec};
 
 #[cfg(feature = "compression-snappy")]
@@ -416,28 +417,9 @@ impl<R: Read> Read for Decoder<R> {
     }
 }
 
-/// The error for output past a decompression limit, `FileTooLarge` so a
-/// caller can tell it from bytes that are not the codec's.
-pub(super) fn over_limit(limit: usize) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::FileTooLarge,
-        format!("decompressed past the {limit}-byte limit"),
-    )
-}
-
 /// A codec error as `InvalidData`.
 pub(super) fn invalid(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-}
-
-/// Reads `reader` into `dst`, refusing more than `limit` bytes.
-pub(super) fn read_limited(reader: impl Read, dst: &mut Vec<u8>, limit: usize) -> io::Result<()> {
-    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    reader.take(cap).read_to_end(dst)?;
-    if dst.len() > limit {
-        return Err(over_limit(limit));
-    }
-    Ok(())
 }
 
 #[cfg(not(feature = "compression-snappy"))]

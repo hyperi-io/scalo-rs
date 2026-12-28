@@ -409,6 +409,7 @@ pub fn acquire(suite: &Suite, spec: &ServiceSpec) -> SharedContainer {
         match state(&name) {
             State::Running => {
                 let container = published(&name, &host, &spec.all_ports(), deadline);
+                wait_prepared(&container, deadline);
                 wait_ready(&container, &spec.ready, deadline);
                 wait_reachable(&container, deadline);
                 return container;
@@ -568,6 +569,7 @@ fn start_owned(
         Daemon::Local | Daemon::Tcp { .. } => None,
     };
     (spec.after_start)(&container);
+    mark_prepared(&container, dir.path());
     wait_ready(&container, &spec.ready, deadline);
     wait_reachable(&container, deadline);
     (container, tunnel)
@@ -962,6 +964,36 @@ pub fn bound_addresses(name: &str) -> Vec<String> {
             Some(bound.rsplit_once(':')?.0.to_string())
         })
         .collect()
+}
+
+/// In a container once [`ServiceSpec::after_start`] is done, whose work the
+/// readiness signal need not cover.
+const PREPARED: &str = "/shared-service-prepared";
+
+fn mark_prepared(container: &SharedContainer, dir: &Path) {
+    let staged = dir.join("prepared");
+    std::fs::write(&staged, "").unwrap_or_else(|e| panic!("stage {PREPARED}: {e}"));
+    let target = format!("{}:{PREPARED}", container.name);
+    let copied = docker(&["cp", &staged.to_string_lossy(), &target]);
+    assert!(
+        copied.status.success(),
+        "copy {PREPARED} into {}: {}",
+        container.name,
+        String::from_utf8_lossy(&copied.stderr)
+    );
+}
+
+/// Wait until the process that created the container has prepared it.
+fn wait_prepared(container: &SharedContainer, deadline: Instant) {
+    let marker = format!("{}:{PREPARED}", container.name);
+    while !docker(&["cp", &marker, "-"]).status.success() {
+        assert!(
+            Instant::now() < deadline,
+            "{} was not prepared by the process that created it",
+            container.name
+        );
+        std::thread::sleep(POLL);
+    }
 }
 
 fn wait_ready(container: &SharedContainer, ready: &Ready, deadline: Instant) {

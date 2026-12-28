@@ -404,7 +404,18 @@ impl Refusals {
     /// refusals.
     pub fn note(&self, refused: &ProxyRefused, transport: &'static str) {
         #[cfg(feature = "metrics")]
+        Self::count(transport);
+        self.start(refused, transport);
+    }
+
+    /// Counts one refused CONNECT.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn count(transport: &'static str) {
         metrics::counter!("transport_proxy_refused_total", "transport" => transport).increment(1);
+    }
+
+    /// Starts a run of refusals, or goes on with one, and logs a start.
+    pub(crate) fn start(&self, refused: &ProxyRefused, transport: &'static str) {
         if !self.refused.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 transport,
@@ -425,7 +436,7 @@ impl Refusals {
         SendResult::Backpressured
     }
 
-    /// Ends a run of refusals. Call it when a send the target took comes back.
+    /// Ends a run of refusals. Call it when the target answers, whatever it says.
     pub fn clear(&self, transport: &'static str) {
         if self.refused.load(Ordering::Relaxed) && self.refused.swap(false, Ordering::Relaxed) {
             tracing::info!(transport, "proxy opened a CONNECT tunnel again");
@@ -644,7 +655,7 @@ pub(crate) struct Connector {
     dialer: ProxyDialer,
     direct: hyper_util::client::legacy::connect::HttpConnector,
     tls: bool,
-    #[cfg(feature = "transport-grpc")]
+    #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
     resolved: Option<crate::transport::resolver::ResolvedDial>,
 }
 
@@ -663,13 +674,13 @@ impl Connector {
             dialer,
             direct,
             tls: false,
-            #[cfg(feature = "transport-grpc")]
+            #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
             resolved: None,
         }
     }
 
     /// Dial every host where `resolved` says, ahead of the proxy and DNS.
-    #[cfg(feature = "transport-grpc")]
+    #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
     pub(crate) fn resolved_by(
         mut self,
         resolved: crate::transport::resolver::ResolvedDial,
@@ -707,7 +718,7 @@ impl Service<http::Uri> for Connector {
     }
 
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        #[cfg(feature = "transport-grpc")]
+        #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
         if let Some(resolved) = self.resolved.clone() {
             return Box::pin(async move {
                 let stream = resolved.connect(&uri).await?;

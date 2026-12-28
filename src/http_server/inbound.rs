@@ -13,7 +13,8 @@
 //! request's timestamp, method, path and body. Both compare in constant time
 //! through aws-lc-rs, and both return a [`Rejection`] whose label is the
 //! `reason` of the `auth_failures_total` series. [`record_rejection`] counts
-//! one and logs the `auth.failure` security event.
+//! one and logs the `auth.failure` security event. [`require_signature`] does
+//! all of it for a signed request, as middleware.
 //!
 //! ```rust
 //! use std::time::Duration;
@@ -24,10 +25,16 @@
 //! assert!(outcome.is_err());
 //! ```
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::{constant_time::verify_slices_are_equal, digest, hmac};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest as _, OriginalUri, Request, State};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -193,18 +200,22 @@ impl BearerTokens {
     /// it is not `Bearer <token>`, and [`Rejection::InvalidToken`] when no
     /// token in the set matches.
     pub fn verify(&self, authorization: Option<&str>) -> Result<(), Rejection> {
+        self.matching(authorization).map(drop)
+    }
+
+    /// The place in the set of the token `authorization` carries, checked as
+    /// [`verify`](Self::verify) does.
+    pub(crate) fn matching(&self, authorization: Option<&str>) -> Result<usize, Rejection> {
         let value = authorization.ok_or(Rejection::Missing)?;
         let token = bearer_token(value).ok_or(Rejection::Malformed)?;
         let presented = digest::digest(&digest::SHA256, token.as_bytes());
-        let mut matched = false;
-        for stored in &self.digests {
-            matched |= verify_slices_are_equal(presented.as_ref(), stored.as_ref()).is_ok();
+        let mut matched = None;
+        for (place, stored) in self.digests.iter().enumerate() {
+            if verify_slices_are_equal(presented.as_ref(), stored.as_ref()).is_ok() {
+                matched = Some(place);
+            }
         }
-        if matched {
-            Ok(())
-        } else {
-            Err(Rejection::InvalidToken)
-        }
+        matched.ok_or(Rejection::InvalidToken)
     }
 }
 
@@ -214,6 +225,36 @@ impl std::fmt::Debug for BearerTokens {
             .field("tokens", &self.digests.len())
             .finish()
     }
+}
+
+/// Shortest token or secret a receiver's config may hold.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+const MIN_CREDENTIAL_BYTES: usize = 16;
+
+/// Why `credential` is no use as a receiver's token or secret, `None` when it
+/// will do.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub(crate) fn weak_credential(credential: &str) -> Option<String> {
+    if credential == crate::sensitive::REDACTED {
+        Some("is the redacted placeholder, not a credential".to_string())
+    } else if credential.len() < MIN_CREDENTIAL_BYTES {
+        Some(format!(
+            "is under {MIN_CREDENTIAL_BYTES} bytes, too short to resist guessing"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Why `token` is no use as a receiver's bearer token: [`weak_credential`]'s
+/// reasons, or one no `Authorization` header can match.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub(crate) fn weak_bearer(token: &str) -> Option<String> {
+    weak_credential(token).or_else(|| {
+        let is_text = |b: u8| b == b'\t' || (b' '..=b'~').contains(&b);
+        let is_sent = token.trim() == token && token.bytes().all(is_text);
+        (!is_sent).then(|| "has a space at an end, or isn't printable ASCII".to_string())
+    })
 }
 
 /// The token of a `Bearer <token>` value, the scheme matched without case.
@@ -351,6 +392,117 @@ impl std::fmt::Debug for SignedRequest {
         f.debug_struct("SignedRequest")
             .field("tolerance", &self.tolerance)
             .finish_non_exhaustive()
+    }
+}
+
+/// What [`require_signature`] checks a request with.
+#[derive(Debug, Clone)]
+pub struct SignedIntake {
+    verifier: Arc<SignedRequest>,
+    signature: HeaderName,
+    timestamp: HeaderName,
+    action: &'static str,
+    max_body: Option<usize>,
+}
+
+impl SignedIntake {
+    /// Check with `verifier`, reading the `X-Signature` and `X-Timestamp`
+    /// headers. `action` names the intake in the `auth.failure` event.
+    #[must_use]
+    pub fn new(verifier: SignedRequest, action: &'static str) -> Self {
+        Self {
+            verifier: Arc::new(verifier),
+            signature: HeaderName::from_static("x-signature"),
+            timestamp: HeaderName::from_static("x-timestamp"),
+            action,
+            max_body: None,
+        }
+    }
+
+    /// Read the signature and the timestamp from these headers instead.
+    #[must_use]
+    pub fn headers(mut self, signature: HeaderName, timestamp: HeaderName) -> Self {
+        self.signature = signature;
+        self.timestamp = timestamp;
+        self
+    }
+
+    /// The largest body read, in bytes. The handler has the same limit. Without
+    /// it, a `DefaultBodyLimit` layered outside the middleware is used, else
+    /// axum's 2 MiB.
+    #[must_use]
+    pub const fn max_body_bytes(mut self, bytes: usize) -> Self {
+        self.max_body = Some(bytes);
+        self
+    }
+
+    /// The signature and timestamp in `headers`. One that isn't text comes back
+    /// empty, so it is malformed and not missing.
+    fn read<'a>(&self, headers: &'a HeaderMap) -> (Option<&'a str>, Option<&'a str>) {
+        let text = |name| headers.get(name).map(|v| v.to_str().unwrap_or_default());
+        (text(&self.signature), text(&self.timestamp))
+    }
+}
+
+/// Middleware that lets a request through once its signature is verified.
+///
+/// The headers and the timestamp are checked before the body is read. The body
+/// is read once, up to [`SignedIntake::max_body_bytes`], and the handler gets the
+/// bytes that were verified. A request turned down is answered 401 and goes to
+/// [`record_rejection`]. The path is the one the sender asked for, a nested
+/// router's prefix included.
+///
+/// The query and the other headers aren't signed, so a handler can't trust
+/// them. Use it on a fixed path: on one with a capture, bytes can move between
+/// the end of the path and the start of the body with the signature still right.
+///
+/// ```rust
+/// use std::time::Duration;
+/// use scalo::http_server::inbound::{SignedIntake, SignedRequest, require_signature};
+/// use scalo::http_server::{Router, post};
+/// use axum::{body::Bytes, middleware::from_fn_with_state};
+///
+/// let verifier = SignedRequest::new(b"shared-secret", Duration::from_secs(300));
+/// let app: Router = Router::new()
+///     .route("/hook", post(|body: Bytes| async move { body.len().to_string() }))
+///     .layer(from_fn_with_state(SignedIntake::new(verifier, "hook"), require_signature));
+/// ```
+pub async fn require_signature(
+    State(intake): State<SignedIntake>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    let refuse = |rejection| {
+        record_rejection(intake.action, rejection, peer);
+        StatusCode::UNAUTHORIZED.into_response()
+    };
+    let (signature, timestamp) = intake.read(request.headers());
+    if let Err(rejection) = intake.verifier.pre_check(signature, timestamp) {
+        return refuse(rejection);
+    }
+    if let Some(bytes) = intake.max_body {
+        DefaultBodyLimit::max(bytes).apply(&mut request);
+    }
+    let (parts, body) = request.into_parts();
+    // The copy has the body limit among its extensions.
+    let body = match Bytes::from_request(Request::from_parts(parts.clone(), body), &()).await {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let asked = parts.extensions.get::<OriginalUri>();
+    let path = asked.map_or(&parts.uri, |OriginalUri(uri)| uri).path();
+    let (signature, timestamp) = intake.read(&parts.headers);
+    let method = parts.method.as_str();
+    let verified = intake
+        .verifier
+        .verify(signature, timestamp, method, path, &body);
+    match verified {
+        Ok(()) => next.run(Request::from_parts(parts, Body::from(body))).await,
+        Err(rejection) => refuse(rejection),
     }
 }
 
@@ -689,6 +841,64 @@ mod tests {
         }
     }
 
+    /// The handler runs for a verified request alone, on the bytes that were
+    /// signed, and each other one has its answer.
+    #[tokio::test]
+    async fn require_signature_guards_a_route() {
+        use axum::Router;
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::post;
+        use tower::ServiceExt as _;
+
+        let hook = |name: &'static str| {
+            let verifier = SignedRequest::new(SECRET, Duration::from_secs(60));
+            let intake = SignedIntake::new(verifier, "test").headers(
+                HeaderName::from_static(name),
+                HeaderName::from_static("x-timestamp"),
+            );
+            Router::new()
+                .route("/hook", post(|body: Bytes| async move { body }))
+                .layer(from_fn_with_state(intake, require_signature))
+                .layer(DefaultBodyLimit::max(8))
+        };
+        let own = SignedIntake::new(SignedRequest::new(SECRET, Duration::from_secs(60)), "test");
+        let own = Router::new()
+            .route("/own", post(|body: Bytes| async move { body }))
+            .layer(from_fn_with_state(own.max_body_bytes(7), require_signature));
+        let app = hook("x-signature").nest("/in", hook("x-hub")).merge(own);
+
+        let now = now_secs().to_string();
+        let old = (now_secs() - 120).to_string();
+        let tag = |time: &str, path: &str| hex_lower(sign(time, path, b"payload").as_ref());
+        let good = tag(&now, "/hook");
+        let nested = tag(&now, "/in/hook");
+        let expired = tag(&old, "/hook");
+        let own = tag(&now, "/own");
+        for (path, header, signature, time, body, want) in [
+            ("/hook", "x-signature", &good, &now, "payload", 200),
+            ("/in/hook", "x-hub", &nested, &now, "payload", 200),
+            ("/in/hook", "x-hub", &good, &now, "payload", 401),
+            ("/hook", "x-signature", &good, &now, "forged", 401),
+            ("/hook", "x-signature", &nested, &now, "payload", 401),
+            ("/hook", "x-signature", &expired, &old, "payload", 401),
+            ("/hook", "x-hub", &good, &now, "payload", 401),
+            ("/hook", "x-signature", &good, &now, "too long for it", 413),
+            ("/own", "x-signature", &own, &now, "payload", 200),
+            ("/own", "x-signature", &own, &now, "payload+", 413),
+        ] {
+            let request = Request::post(path)
+                .header(header, signature)
+                .header("x-timestamp", time)
+                .body(Body::from(body))
+                .unwrap();
+            let got = app.clone().oneshot(request).await.unwrap();
+            let case = format!("{path} {header} {body} {time}");
+            assert_eq!(got.status(), want, "{case}");
+            let answer = axum::body::to_bytes(got.into_body(), 100).await.unwrap();
+            assert_eq!(answer == "payload", want == 200, "{case}");
+        }
+    }
+
     /// A refusal lands in `auth_failures_total` under its label.
     #[cfg(feature = "metrics")]
     #[test]
@@ -755,6 +965,28 @@ mod tests {
                 AuthFailureReason::from(rejection).as_label(),
                 rejection.as_label()
             );
+        }
+    }
+
+    /// A token some `Authorization` header can carry whole is taken.
+    #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+    #[test]
+    fn a_bearer_token_is_one_a_header_can_carry() {
+        for (token, is_good) in [
+            ("0123456789abcdef", true),
+            ("01234567\t9abcdef", true),
+            ("0123456789abcdef\n", false),
+            ("\t0123456789abcdef", false),
+            ("0123456789abcde\u{e9}", false),
+            ("01234567\n9abcdef", false),
+            ("01234567\u{7f}9abcdef", false),
+            ("0123456789abcde", false),
+        ] {
+            assert_eq!(weak_bearer(token).is_none(), is_good, "{token:?}");
+            if is_good {
+                let sent = format!("Bearer {token}");
+                assert!(BearerTokens::new([token]).matching(Some(&sent)).is_ok());
+            }
         }
     }
 }

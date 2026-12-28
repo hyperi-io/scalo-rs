@@ -18,6 +18,7 @@ use std::sync::Arc;
 /// the factory looks up among the senders registered with
 /// [`register_sender`](super::register_sender).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TransportType {
     /// Apache Kafka (production default).
     #[default]
@@ -34,8 +35,10 @@ pub enum TransportType {
     Http,
     /// Syslog: sends over TCP, TLS, UDP or RELP, receives over TCP, TLS or UDP.
     Syslog,
-    /// OTLP log records to an OpenTelemetry collector (send only).
+    /// OTLP: log records to an OpenTelemetry collector, or received from one.
     Otlp,
+    /// One-way UDP: records over a network with no path back.
+    Udp,
     /// A sender registered under this type name.
     Custom(String),
 }
@@ -43,7 +46,7 @@ pub enum TransportType {
 impl TransportType {
     /// The built-in type names, which no custom sender may take.
     pub const BUILT_IN: &'static [&'static str] = &[
-        "kafka", "grpc", "memory", "file", "pipe", "http", "syslog", "otlp",
+        "kafka", "grpc", "memory", "file", "pipe", "http", "syslog", "otlp", "udp",
     ];
 
     /// The config name of this type.
@@ -58,6 +61,7 @@ impl TransportType {
             Self::Http => "http",
             Self::Syslog => "syslog",
             Self::Otlp => "otlp",
+            Self::Udp => "udp",
             Self::Custom(name) => name,
         }
     }
@@ -74,6 +78,7 @@ impl TransportType {
             "http" => Self::Http,
             "syslog" => Self::Syslog,
             "otlp" => Self::Otlp,
+            "udp" => Self::Udp,
             other => Self::Custom(other.to_string()),
         }
     }
@@ -317,7 +322,7 @@ impl BlockOutcome {
 /// matching `transport_type` is read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportConfig {
-    /// Transport type (kafka, grpc, memory, file, pipe, http, syslog, otlp), or the
+    /// Transport type (kafka, grpc, memory, file, pipe, http, syslog, otlp, udp), or the
     /// name a custom sender was registered under.
     #[serde(rename = "type", default)]
     pub transport_type: TransportType,
@@ -367,10 +372,15 @@ pub struct TransportConfig {
     #[serde(default)]
     pub syslog: Option<super::syslog::SyslogConfig>,
 
-    /// OTLP logs transport configuration (send only).
+    /// OTLP transport configuration: the sender, and the `listen` section to receive.
     #[cfg(feature = "transport-otlp")]
     #[serde(default)]
     pub otlp: Option<super::otlp::OtlpConfig>,
+
+    /// One-way UDP configuration: the sender, and the `listen` section to receive.
+    #[cfg(feature = "transport-udp")]
+    #[serde(default)]
+    pub udp: Option<super::udp::UdpConfig>,
 
     // Placeholder fields when features are disabled
     #[cfg(not(feature = "transport-kafka"))]
@@ -403,6 +413,9 @@ pub struct TransportConfig {
     #[cfg(not(feature = "transport-otlp"))]
     #[serde(default, skip)]
     pub otlp: Option<()>,
+    #[cfg(not(feature = "transport-udp"))]
+    #[serde(default, skip)]
+    pub udp: Option<()>,
 
     /// Every other key, by name. A custom sender reads its section from the
     /// key named after its type.
@@ -571,6 +584,7 @@ mod tests {
             ("http", TransportType::Http),
             ("syslog", TransportType::Syslog),
             ("otlp", TransportType::Otlp),
+            ("udp", TransportType::Udp),
             ("audit_log", TransportType::Custom("audit_log".into())),
             ("Kafka", TransportType::Custom("Kafka".into())),
         ];

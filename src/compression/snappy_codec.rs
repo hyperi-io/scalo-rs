@@ -10,7 +10,8 @@ use std::io;
 
 use snap::raw;
 
-use super::engine::{invalid, over_limit};
+use super::engine::invalid;
+use super::limited::over_limit;
 
 /// The encoder's hash table and the decoder, kept between blocks.
 pub(super) struct Block {

@@ -253,7 +253,7 @@ pub trait TransportSender: TransportBase {
     /// The default sends each record individually via
     /// [`send_record`](Self::send_record), awaiting each before the next.
     /// Transports that can do better override this: gRPC sends the block as one
-    /// `RouteBatch` RPC, OTLP as one export request, Kafka queues the whole
+    /// `RouteBatch` RPC, OTLP as one export request unless it is too big, Kafka queues the whole
     /// block before awaiting any delivery report, and HTTP posts each run of
     /// records with the same key as one body. Commit tokens and inline-DLQ
     /// entries are NOT sent -- they are the SENDER's local concern. Fire the commit tokens
@@ -576,7 +576,8 @@ pub trait TransportReceiver: TransportBase {
     /// nothing waits on them (a pull source).
     ///
     /// A push source returns its held senders' deadline, so a caller abandons a
-    /// block it cannot deliver in time and releases it `Errored`.
+    /// block it cannot deliver in time and releases it `Errored`. A sender that left
+    /// keeps its deadline, and one still waiting comes before it.
     fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<tokio::time::Instant> {
         let _ = tokens;
         None

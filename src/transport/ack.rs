@@ -50,7 +50,11 @@ use super::traits::{FromCascade, TransportReceiver};
 pub const HOLD_RELEASE_MARGIN: Duration = Duration::from_millis(100);
 
 /// The held-byte ceiling of a push source when no memory guard sizes it.
-#[cfg(any(feature = "transport-grpc", feature = "transport-http"))]
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-http",
+    all(feature = "transport-otlp", feature = "http-server")
+))]
 pub(crate) const DEFAULT_MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -177,8 +181,8 @@ pub trait AckControl: Send + Sync {
 /// A receive transport that can hold its source acknowledgement until every
 /// piece built from a record is delivered.
 ///
-/// Kafka, gRPC, HTTP and file implement it. Pipe and memory
-/// cannot: they have no acknowledgement to hold.
+/// Kafka, gRPC, OTLP, HTTP and file implement it. Memory, pipe, syslog and UDP
+/// have no acknowledgement to hold.
 pub trait AcknowledgingReceiver: TransportReceiver {
     /// The `acknowledgements` config this source was built with.
     fn acknowledgements(&self) -> AcknowledgementsConfig;
@@ -939,7 +943,10 @@ impl HeldBytes {
 
     #[cfg(any(
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server")
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        )
     ))]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(Ordering::Acquire)
@@ -954,7 +961,10 @@ impl HeldBytes {
         feature = "governor",
         any(
             feature = "transport-grpc",
-            all(feature = "transport-http", feature = "http-server")
+            all(
+                any(feature = "transport-http", feature = "transport-otlp"),
+                feature = "http-server"
+            )
         )
     ))]
     pub(crate) fn counter(&self) -> Arc<AtomicU64> {

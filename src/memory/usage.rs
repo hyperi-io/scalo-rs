@@ -33,7 +33,6 @@
 //!   is left where the OS exposes none of the above.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -210,25 +209,48 @@ fn task_resident_size() -> Option<u64> {
     None
 }
 
-/// Bytes leases took from one usage reading's window and have not given back.
+/// Bytes let in that the last usage reading may not hold yet.
 ///
-/// A lease keeps the window it was charged to, so giving the bytes back lands
-/// there and nowhere else. Once a sample replaces the window the ledger no
-/// longer holds it, because the new reading already counts what it held.
+/// A plain charge names no lease, so a release is spent on the oldest one. One
+/// made before a reading and released after it then leaves the ledger alone,
+/// because the reading already counts it. A lease keeps the number of the
+/// reading it was charged under, for the same reason.
 #[derive(Debug, Default)]
-pub(crate) struct Window {
-    held: AtomicU64,
+struct Ledger {
+    /// The number of the last reading.
+    reading: u64,
+    /// Plain charges from before it that aren't released, which it counts.
+    counted: u64,
+    /// Plain charges since.
+    plain: u64,
+    /// What leases took since, and still hold.
+    leased: u64,
+    /// Leased ahead of its allocation, so no reading holds it.
+    ahead: u64,
 }
 
-impl Window {
-    /// Give back `bytes`, never more than the window holds.
-    pub(crate) fn give_back(&self, bytes: u64) {
-        let _ = self
-            .held
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                Some(held.saturating_sub(bytes))
-            });
+impl Ledger {
+    fn total(&self) -> u64 {
+        self.plain
+            .saturating_add(self.leased)
+            .saturating_add(self.ahead)
     }
+}
+
+/// How an admission is charged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Plain,
+    Lease,
+    Ahead,
+}
+
+/// What the process uses, by each source that can be read.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Usage {
+    pub(crate) sampled: Option<u64>,
+    /// A live figure, which holds everything but what is leased ahead.
+    pub(crate) heap: Option<u64>,
 }
 
 /// A [`UsageSource`] plus the short-interval cache that keeps its file read off
@@ -242,20 +264,15 @@ pub(crate) struct UsageReader {
     cached_at_nanos: AtomicU64,
     /// False until the first successful read, so a cold reader never serves 0.
     primed: AtomicBool,
-    /// Running total of bytes charged, wrapping. The ledger -- bytes admitted
-    /// since the cached sample and not yet released -- is read off this and
-    /// the two totals below, because the kernel figure is up to
-    /// [`CACHE_INTERVAL`] stale and a burst inside one window would otherwise
-    /// be admitted against a reading that predates it.
-    charged: AtomicU64,
-    /// Running total of bytes released, wrapping, never ahead of `charged`.
-    released: AtomicU64,
-    /// `charged` when the cached sample was taken. A sample moves this mark
-    /// rather than zeroing a balance, so no release can reach back across it.
-    charged_at_sample: AtomicU64,
-    /// Where leases charge: replaced at every sample, so a lease's bytes leave
-    /// the ledger when the reading takes them over and not before.
-    window: arc_swap::ArcSwap<Window>,
+    /// Bytes admitted since the cached sample. The kernel figure is up to
+    /// [`CACHE_INTERVAL`] stale, and a burst inside one interval would otherwise
+    /// be admitted against a reading from before it. One lock holds every kind
+    /// of charge, so no two callers are let into the same room.
+    ledger: parking_lot::Mutex<Ledger>,
+    /// [`Ledger::total`] and `ahead` as they last were, for readers that charge
+    /// nothing.
+    total: AtomicU64,
+    ahead: AtomicU64,
     /// File reads taken, so a test can count them.
     #[cfg(test)]
     samples: std::sync::atomic::AtomicUsize,
@@ -276,10 +293,9 @@ impl UsageReader {
             cached_bytes: AtomicU64::new(0),
             cached_at_nanos: AtomicU64::new(0),
             primed: AtomicBool::new(false),
-            charged: AtomicU64::new(0),
-            released: AtomicU64::new(0),
-            charged_at_sample: AtomicU64::new(0),
-            window: arc_swap::ArcSwap::from_pointee(Window::default()),
+            ledger: parking_lot::Mutex::default(),
+            total: AtomicU64::new(0),
+            ahead: AtomicU64::new(0),
             #[cfg(test)]
             samples: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -330,105 +346,98 @@ impl UsageReader {
         Some(sampled.saturating_add(self.ledger()))
     }
 
+    /// Change the ledger, and what readers see of it.
+    fn charge<T>(&self, change: impl FnOnce(&mut Ledger) -> T) -> T {
+        let mut ledger = self.ledger.lock();
+        let changed = change(&mut ledger);
+        self.total.store(ledger.total(), Ordering::Release);
+        self.ahead.store(ledger.ahead, Ordering::Release);
+        changed
+    }
+
     /// Charge an admission to the ledger, until the next sample sees it.
     pub(crate) fn admit(&self, bytes: u64) {
-        self.charged.fetch_add(bytes, Ordering::Relaxed);
+        self.charge(|ledger| ledger.plain = ledger.plain.saturating_add(bytes));
     }
 
-    /// Charge an admission only if `sampled` plus the ledger, this charge
-    /// included, stays within `limit`. The judgement and the charge are one
-    /// compare-exchange, so threads sharing one reading cannot each admit
-    /// against the same headroom, and a refusal leaves nothing to roll back.
-    pub(crate) fn try_admit(&self, sampled: u64, bytes: u64, limit: u64) -> bool {
-        // Loaded before `charged`, so neither total can be ahead of it.
-        let charged_at_sample = self.charged_at_sample.load(Ordering::Acquire);
-        let released = self.released.load(Ordering::Acquire);
-        let leased = self.window.load().held.load(Ordering::Relaxed);
-        self.charged
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |charged| {
-                let ledger =
-                    since_sample(charged, charged_at_sample, released).saturating_add(leased);
-                let fits = sampled.saturating_add(ledger).saturating_add(bytes) <= limit;
-                fits.then(|| charged.wrapping_add(bytes))
-            })
-            .is_ok()
-    }
-
-    /// Charge a lease `bytes` if `sampled` plus the ledger, this charge
-    /// included, stays within `limit`, and return the window it was charged to.
-    pub(crate) fn try_admit_lease(
+    /// Charge an admission only if each source of `usage`, with what it doesn't
+    /// hold yet and this charge, stays within `limit`. Returns the number of the
+    /// reading it was charged under. A refusal charges nothing.
+    pub(crate) fn try_admit(
         &self,
-        sampled: u64,
+        admission: Admission,
+        usage: Usage,
         bytes: u64,
         limit: u64,
-    ) -> Option<Arc<Window>> {
-        let marked = self.marked_ledger();
-        self.charge_window(bytes, |held| {
-            sampled
-                .saturating_add(marked)
-                .saturating_add(held)
-                .saturating_add(bytes)
-                <= limit
+    ) -> Option<u64> {
+        self.charge(|ledger| {
+            let fits = |used: Option<u64>, missing: u64| {
+                used.is_none_or(|used| used.saturating_add(missing).saturating_add(bytes) <= limit)
+            };
+            if !fits(usage.sampled, ledger.total()) || !fits(usage.heap, ledger.ahead) {
+                return None;
+            }
+            let charged = match admission {
+                Admission::Plain => &mut ledger.plain,
+                Admission::Lease => &mut ledger.leased,
+                Admission::Ahead => &mut ledger.ahead,
+            };
+            *charged = charged.saturating_add(bytes);
+            Some(ledger.reading)
         })
     }
 
-    /// Charge a lease `bytes` with no limit, and return the window it was
-    /// charged to.
-    pub(crate) fn admit_lease(&self, bytes: u64) -> Arc<Window> {
-        // With no limit to fail, the charge always lands.
-        self.charge_window(bytes, |_| true).unwrap_or_default()
+    /// Bytes leased ahead of their allocation.
+    pub(crate) fn ahead(&self) -> u64 {
+        self.ahead.load(Ordering::Acquire)
     }
 
-    /// Charge the current window when `fits` its held bytes. A sample that
-    /// replaces the window mid-charge may not count these bytes, so the charge
-    /// is moved to the new window.
-    fn charge_window(&self, bytes: u64, fits: impl Fn(u64) -> bool) -> Option<Arc<Window>> {
-        loop {
-            let window = self.window.load_full();
-            window
-                .held
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                    fits(held).then(|| held.saturating_add(bytes))
-                })
-                .ok()?;
-            if Arc::ptr_eq(&window, &self.window.load()) {
-                return Some(window);
+    /// Give back `bytes` leased ahead.
+    pub(crate) fn end_ahead(&self, bytes: u64) {
+        self.charge(|ledger| ledger.ahead = ledger.ahead.saturating_sub(bytes));
+    }
+
+    /// `bytes` leased ahead are allocated, so the next reading holds them.
+    /// Returns the number of the current one.
+    pub(crate) fn mark_allocated(&self, bytes: u64) -> u64 {
+        self.charge(|ledger| {
+            ledger.ahead = ledger.ahead.saturating_sub(bytes);
+            ledger.leased = ledger.leased.saturating_add(bytes);
+            ledger.reading
+        })
+    }
+
+    /// Charge a lease `bytes` with no limit, and return the number of the
+    /// reading it was charged under.
+    pub(crate) fn admit_lease(&self, bytes: u64) -> u64 {
+        self.charge(|ledger| {
+            ledger.leased = ledger.leased.saturating_add(bytes);
+            ledger.reading
+        })
+    }
+
+    /// Give back a lease's `bytes`, unless a reading since holds them.
+    pub(crate) fn end_lease(&self, bytes: u64, reading: u64) {
+        self.charge(|ledger| {
+            if ledger.reading == reading {
+                ledger.leased = ledger.leased.saturating_sub(bytes);
             }
-            window.give_back(bytes);
-        }
+        });
     }
 
     /// Discharge released bytes, oldest charge first, never more than is
     /// outstanding.
-    ///
-    /// A release names no charge, so it is taken from what was outstanding at
-    /// the last sample before any charge made since. A lease taken before a
-    /// re-sample and released after it then leaves the ledger alone, because
-    /// the fresh reading already counts it.
     pub(crate) fn forget(&self, bytes: u64) {
-        let _ = self
-            .released
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |released| {
-                // Loaded after `released`, so it is never behind it.
-                let outstanding = self.charged.load(Ordering::Relaxed).wrapping_sub(released);
-                Some(released.wrapping_add(bytes.min(outstanding)))
-            });
+        self.charge(|ledger| {
+            let newer = bytes.saturating_sub(ledger.counted);
+            ledger.counted = ledger.counted.saturating_sub(bytes);
+            ledger.plain = ledger.plain.saturating_sub(newer);
+        });
     }
 
-    /// Bytes charged since the cached sample and not yet released, by
-    /// callers that name no lease and by leases.
+    /// Bytes charged since the cached sample and not yet released.
     fn ledger(&self) -> u64 {
-        self.marked_ledger()
-            .saturating_add(self.window.load().held.load(Ordering::Relaxed))
-    }
-
-    /// The ledger of charges that name no lease.
-    fn marked_ledger(&self) -> u64 {
-        // Loaded before `charged`, so neither total can be ahead of it.
-        let charged_at_sample = self.charged_at_sample.load(Ordering::Acquire);
-        let released = self.released.load(Ordering::Acquire);
-        let charged = self.charged.load(Ordering::Relaxed);
-        since_sample(charged, charged_at_sample, released)
+        self.total.load(Ordering::Acquire)
     }
 
     fn sample(&self) -> Option<u64> {
@@ -437,9 +446,12 @@ impl UsageReader {
         // Marked before the file read, not after: an admission landing between
         // the two is then double-counted rather than dropped, and over-counting
         // brakes early where an under-count is the overshoot that OOM-kills.
-        let charged = self.charged.load(Ordering::Relaxed);
-        self.charged_at_sample.store(charged, Ordering::Release);
-        self.window.store(Arc::new(Window::default()));
+        self.charge(|ledger| {
+            ledger.reading += 1;
+            ledger.counted = ledger.counted.saturating_add(ledger.plain);
+            ledger.plain = 0;
+            ledger.leased = 0;
+        });
         match self.source.read() {
             Some(bytes) => {
                 self.cached_bytes.store(bytes, Ordering::Relaxed);
@@ -468,18 +480,6 @@ impl UsageReader {
     pub(super) fn resample(&self) -> Option<u64> {
         self.sample()
     }
-}
-
-/// Bytes charged after the sample mark and not yet released:
-/// `charged - max(charged_at_sample, released)`.
-///
-/// Releases are spent on the charges outstanding at the mark first, so they
-/// shrink the ledger only once they pass it. Both totals trail `charged`, so
-/// each wrapping difference is exact while under 2^64 bytes are outstanding.
-fn since_sample(charged: u64, charged_at_sample: u64, released: u64) -> u64 {
-    charged
-        .wrapping_sub(charged_at_sample)
-        .min(charged.wrapping_sub(released))
 }
 
 /// The OS source that reads this process's resident memory where the tests
@@ -717,20 +717,25 @@ mod tests {
     #[test]
     fn try_admit_charges_only_what_fits() {
         let reader = UsageReader::new(UsageSource::Reservations);
-        assert!(reader.try_admit(0, 6, 10));
-        assert!(!reader.try_admit(0, 5, 10), "6 + 5 is over 10");
+        let try_admit = |sampled, bytes, limit| {
+            let usage = Usage {
+                sampled: Some(sampled),
+                heap: None,
+            };
+            let admitted = reader.try_admit(Admission::Plain, usage, bytes, limit);
+            admitted.is_some()
+        };
+        assert!(try_admit(0, 6, 10));
+        assert!(!try_admit(0, 5, 10), "6 + 5 is over 10");
         assert!(
-            reader.try_admit(0, 4, 10),
+            try_admit(0, 4, 10),
             "the refusal charged nothing, so 6 + 4 fits exactly"
         );
         assert!(
-            !reader.try_admit(0, u64::MAX, 10),
+            !try_admit(0, u64::MAX, 10),
             "10 + u64::MAX saturates rather than wrapping back under the limit"
         );
-        assert!(
-            !reader.try_admit(1, 0, 10),
-            "a reading of 1 over a full ledger"
-        );
+        assert!(!try_admit(1, 0, 10), "a reading of 1 over a full ledger");
         assert_eq!(reader.ledger(), 10);
     }
 
@@ -745,30 +750,6 @@ mod tests {
             reader.ledger(),
             3,
             "the excess release left no credit against a later charge"
-        );
-    }
-
-    /// The totals are running counters, so they wrap. The ledger reads their
-    /// differences and must not notice.
-    #[test]
-    fn the_ledger_survives_its_totals_wrapping() {
-        let reader = UsageReader::new(UsageSource::Reservations);
-        let near_wrap = u64::MAX - 5;
-        reader.charged.store(near_wrap, Ordering::Relaxed);
-        reader.released.store(near_wrap, Ordering::Relaxed);
-        reader.charged_at_sample.store(near_wrap, Ordering::Relaxed);
-
-        reader.admit(10);
-        assert_eq!(reader.ledger(), 10, "charged wrapped past zero");
-        reader.forget(8);
-        assert_eq!(reader.ledger(), 2, "released wrapped past zero");
-        assert!(reader.try_admit(0, 8, 10));
-        assert!(!reader.try_admit(0, 1, 10));
-        reader.forget(u64::MAX);
-        assert_eq!(
-            reader.ledger(),
-            0,
-            "released stops at charged, past the wrap"
         );
     }
 

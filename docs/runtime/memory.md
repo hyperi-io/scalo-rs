@@ -63,6 +63,8 @@ A release names no lease, so it discharges the oldest charges first. A lease tak
 
 `lease(n)` and `lease_unchecked(n)` are the same two charges as a `MemoryLease`, which gives its bytes back on drop and discharges the reading window it was charged in, so a newer lease's drop is never spent on an older one. `MemoryLease::carry(bytes)` ties the lease to a `Bytes` block until its last clone or slice drops.
 
+`lease_ahead(n)` is for bytes the caller has yet to allocate. A lease leaves the ledger at the next reading, which can come before the allocation and hold nothing of it. This one stays counted until the first reading after `mark_allocated()` or `carry(..)`, or until it drops. Bytes allocated before that call can count twice.
+
 ## Thresholds and the hot path
 
 ```yaml
@@ -74,12 +76,12 @@ memory:
 
 `pressure_threshold` is the one setting `under_pressure()` uses. The self-regulation latch uses `self_regulation.pause_above` and `resume_below` instead, so moving `pressure_threshold` doesn't move it. `under_pressure()` returns a bool, and `pressure()` returns `Low` (ratio under 0.5), `Medium` or `High` (at or over `pressure_threshold`) for log and metric labels. There's no separate warn, soft or hard tier.
 
-Every call is lock-free atomics, plus the usage file read at most once per 50 ms.
+The pressure reads are atomics, and the usage file is read at most once per 50 ms. A charge or a release takes the ledger's mutex for a few additions.
 
 ```rust
 let guard = Arc::new(MemoryGuard::new(MemoryGuardConfig::from_env("MYAPP")));
 
-// On data arrival -- one atomic check-and-charge, refused if it would exceed:
+// On data arrival -- checked and charged in one step, refused if it would exceed:
 if !guard.try_reserve(payload_len) {
     return Err(BackpressureError::MemoryFull);   // 503 / pause / spill
 }
@@ -93,9 +95,9 @@ if guard.under_pressure() {
 }
 ```
 
-- `try_reserve(n)` is one cached usage read and a compare-exchange that checks and charges the ledger in one step. It rolls back the reservation counter on rung 6 only.
-- `add_bytes(n)` is two `fetch_add` and a threshold update.
-- `release(n)` is two `try_update`. The reservation counter floors at zero, and the ledger discharges oldest-first and never past what's outstanding.
+- `try_reserve(n)` is one cached usage read, then a check and a charge under the ledger's mutex. On rung 6 it uses the reservation counter alone, and rolls that back over the limit.
+- `add_bytes(n)` charges the ledger and the reservation counter, with no check.
+- `release(n)` takes it off both. The reservation counter floors at zero, and the ledger discharges oldest-first and never past what's outstanding.
 - `under_pressure()` is one cached usage read and a compare, with one file read or OS call per 50 ms.
 - `pressure_ratio()` is the same read and one division. Over 1.0 is a burst, retained memory or a limit set too low.
 
@@ -128,6 +130,7 @@ The public items of the `memory` module and their job.
 | `MemoryGuard::add_bytes(n)` | unchecked lease tracking |
 | `MemoryGuard::release(n)` | end a lease, oldest charge first |
 | `MemoryGuard::lease(n)`, `lease_unchecked(n)` | the same, as a `MemoryLease` that drops its own bytes |
+| `MemoryGuard::lease_ahead(n)`, `MemoryLease::mark_allocated()` | a lease taken before its bytes are allocated |
 | `MemoryLease::carry(Bytes) -> Bytes` | hold the lease for the block's life |
 | `MemoryGuard::under_pressure() -> bool` | the hot-path probe |
 | `MemoryGuard::pressure() -> MemoryPressure` | three levels for logs and labels |

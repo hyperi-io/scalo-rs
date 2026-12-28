@@ -30,21 +30,19 @@
 //! are counted from `/proc/net/udp`.
 
 mod config;
-mod ip_filter;
-mod kernel_drops;
 mod tcp;
 mod udp;
 
 #[cfg(test)]
 mod tests;
 
+pub use crate::transport::ip_filter::{IpFilterConfig, IpFilterMode};
 pub use config::SyslogListenConfig;
-pub use ip_filter::{IpFilterConfig, IpFilterMode};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
@@ -52,16 +50,17 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
-use self::ip_filter::IpFilter;
 use self::tcp::{Connection, Gate};
 use crate::tls::ServerTls;
-use crate::transport::core::{Lifecycle, Meter};
+use crate::transport::core::{Lifecycle, Meter, spawn_socket};
 use crate::transport::delivery::DeliveryGuarantee;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
+use crate::transport::ip_filter::IpFilter;
 use crate::transport::queue_bytes::QueueBytes;
 use crate::transport::traits::{CommitToken, RecvBatch, TransportBase, TransportReceiver};
 use crate::transport::types::{Message, PayloadFormat};
+use crate::transport::udp_socket::kernel_drops;
 use crate::transport::work_batch::WorkBatch;
 
 /// Where a received record came from. Nothing is committed back.
@@ -287,6 +286,8 @@ pub struct SyslogReceiver {
     filter_engine: TransportFilterEngine,
     /// Stops the listeners and every connection.
     shutdown: CancellationToken,
+    /// Each cancelled once a listening socket is closed.
+    sockets_gone: Vec<CancellationToken>,
     lifecycle: Lifecycle,
     /// A listener whose task has ended reads as not ready.
     #[cfg_attr(
@@ -340,7 +341,7 @@ impl SyslogReceiver {
         #[cfg(feature = "governor")] pressure: Option<Arc<crate::governor::UnifiedPressure>>,
     ) -> TransportResult<Self> {
         let addresses = config.addresses()?;
-        let ip_filter = Arc::new(IpFilter::new(&config.ip_filter)?);
+        let ip_filter = Arc::new(IpFilter::new(&config.ip_filter, "syslog listen")?);
         let tls = match &config.tls {
             Some(tls) => Some(
                 ServerTls::load_with(
@@ -389,10 +390,10 @@ impl SyslogReceiver {
         let inbox = Arc::new(inbox);
         let connection = Arc::new(Connection::new(config));
         let shutdown = CancellationToken::new();
-        let mut listeners = Vec::new();
+        let (mut listeners, mut sockets_gone) = (Vec::new(), Vec::new());
         for (name, listener, tls) in [("tcp", tcp, None), ("tls", secure, tls)] {
             if let Some(listener) = listener {
-                let task = tokio::spawn(tcp::accept(
+                let (task, gone) = spawn_socket(tcp::accept(
                     listener,
                     tls,
                     Arc::clone(&connection),
@@ -400,13 +401,16 @@ impl SyslogReceiver {
                     Arc::clone(&inbox),
                     shutdown.clone(),
                 ));
-                listeners.push(Listener::new(name, task.abort_handle()));
+                listeners.push(Listener::new(name, task));
+                sockets_gone.push(gone);
             }
         }
         if let Some(udp) = udp {
-            kernel_drops::watch(udp.socket(), shutdown.clone());
-            let task = tokio::spawn(udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone()));
-            listeners.push(Listener::new("udp", task.abort_handle()));
+            kernel_drops::watch(udp.socket(), SyslogReceiver::TRANSPORT, shutdown.clone());
+            let reading = udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone());
+            let (task, gone) = spawn_socket(reading);
+            listeners.push(Listener::new("udp", task));
+            sockets_gone.push(gone);
         }
         let tasks: Vec<AbortHandle> = listeners.iter().map(|l| l.task.clone()).collect();
         let guarantee = if bound.udp.is_some() {
@@ -433,6 +437,7 @@ impl SyslogReceiver {
             guarantee,
             filter_engine,
             shutdown,
+            sockets_gone,
             lifecycle: Lifecycle::new::<Self>(move || tasks.iter().all(|t| !t.is_finished())),
             listeners,
         })
@@ -466,27 +471,6 @@ impl SyslogReceiver {
     }
 }
 
-/// Says when a repeated log line is due, at most once per `every`.
-struct LogEvery {
-    every: Duration,
-    last: Option<Instant>,
-}
-
-impl LogEvery {
-    const fn new(every: Duration) -> Self {
-        Self { every, last: None }
-    }
-
-    /// Whether to log now. True marks it logged.
-    fn due(&mut self) -> bool {
-        let due = self.last.is_none_or(|at| at.elapsed() >= self.every);
-        if due {
-            self.last = Some(Instant::now());
-        }
-        due
-    }
-}
-
 /// Bind a TCP listener at `addr`, when there is one.
 async fn bind_tcp(
     addr: Option<SocketAddr>,
@@ -513,6 +497,9 @@ impl TransportBase for SyslogReceiver {
         self.lifecycle.close();
         self.shutdown.cancel();
         self.receiver.lock().await.close();
+        for gone in &self.sockets_gone {
+            gone.cancelled().await;
+        }
         Ok(())
     }
 

@@ -19,7 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
-use super::engine::over_limit;
+use super::limited::over_limit;
 use super::{Codec, Compression, MAGICS};
 
 /// Bytes the decoder thread sends at a time.

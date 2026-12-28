@@ -81,6 +81,11 @@ struct Entry {
 }
 
 impl Entry {
+    /// Its deadline, `None` once it has been answered or its client has left.
+    fn waits_until(&self) -> Option<Instant> {
+        self.responder.is_some().then_some(self.deadline)
+    }
+
     /// Whether `index` is one of this entry's records.
     fn covers(&self, index: u64) -> bool {
         index < self.len
@@ -229,7 +234,8 @@ impl PendingRegistry {
         }
     }
 
-    /// The earliest answer deadline among the requests `seqs` belong to.
+    /// The earliest answer deadline among the requests `seqs` belong to, first
+    /// those that still wait for an answer, then those whose sender left.
     pub(crate) fn deadline<I>(&self, seqs: I) -> Option<Instant>
     where
         I: IntoIterator<Item = u64>,
@@ -241,9 +247,13 @@ impl PendingRegistry {
         seqs.into_iter()
             .filter_map(|seq| {
                 let (&base, entry) = entries.range(..=seq).next_back()?;
-                entry.covers(seq - base).then_some(entry.deadline)
+                let has_left = entry.responder.is_none();
+                entry
+                    .covers(seq - base)
+                    .then_some((has_left, entry.deadline))
             })
             .min()
+            .map(|(_, deadline)| deadline)
     }
 
     /// What is held now: records not yet released, and the bytes, age and
@@ -259,7 +269,7 @@ impl PendingRegistry {
                 .map(|e| e.admitted)
                 .min()
                 .map(|t| now.saturating_duration_since(t)),
-            entries.values().map(|e| e.deadline).min(),
+            entries.values().filter_map(Entry::waits_until).min(),
         )
     }
 
@@ -292,7 +302,7 @@ impl PendingRegistry {
                 let label = if responder.send(answer).is_ok() {
                     outcome_label(answer)
                 } else {
-                    "orphaned"
+                    ORPHANED
                 };
                 Some((label, entry.admitted))
             })
@@ -302,12 +312,12 @@ impl PendingRegistry {
         }
     }
 
-    /// Take the responder of the request at `base` so its handler answers it
-    /// as expired, or false when release answered it first.
+    /// Take the responder of the request at `base`, counted as `label`, or
+    /// false when release answered it first.
     ///
     /// The entry stays for its late releases but gives its bytes back now, so
     /// a token nobody releases cannot hold the ceiling.
-    fn expire(&self, base: u64) -> bool {
+    fn expire(&self, base: u64, label: &'static str) -> bool {
         let expired = {
             let mut entries = self.entries.lock();
             entries.get_mut(&base).and_then(|entry| {
@@ -321,7 +331,7 @@ impl PendingRegistry {
         match expired {
             Some((admitted, bytes)) => {
                 self.return_bytes(bytes);
-                self.count_answer("expired", admitted);
+                self.count_answer(label, admitted);
                 true
             }
             None => false,
@@ -439,6 +449,9 @@ impl AckControl for PendingRegistry {
     }
 }
 
+/// The label of a held request whose sender went away unanswered.
+const ORPHANED: &str = "orphaned";
+
 /// The `outcome` label for an answered request.
 fn outcome_label(outcome: Outcome) -> &'static str {
     match outcome {
@@ -518,7 +531,9 @@ impl Drop for Reservation {
 /// it is answered.
 ///
 /// Dropped before [`queued`](Self::queued), it releases the records that
-/// never reached the queue as `Errored`, since nothing else will.
+/// never reached the queue as `Errored`, since nothing else will. Dropped after
+/// it with no answer, as when the client goes away, it is orphaned: its bytes go
+/// back to the ceiling at once.
 pub(crate) struct Held {
     registry: Arc<PendingRegistry>,
     base: u64,
@@ -555,16 +570,24 @@ impl Held {
             Ok(Ok(outcome)) => outcome,
             // The registry drops a responder unanswered only when it goes away.
             Ok(Err(_)) => Outcome::Shutdown,
-            Err(_) if self.registry.expire(self.base) => Outcome::Expired,
-            // Release answered between the budget running out and the take.
-            Err(_) => self.answer.try_recv().unwrap_or(Outcome::Shutdown),
+            Err(_)
+                if self
+                    .registry
+                    .expire(self.base, outcome_label(Outcome::Expired)) =>
+            {
+                Outcome::Expired
+            }
+            // A release took the responder as the budget ran out, and answers next.
+            Err(_) => (&mut self.answer).await.unwrap_or(Outcome::Shutdown),
         }
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if !self.queued {
+        if self.queued {
+            self.registry.expire(self.base, ORPHANED);
+        } else {
             self.registry.refuse_from(self.base, self.progress);
         }
     }
@@ -738,6 +761,9 @@ mod tests {
         }
         assert_eq!(registry.snapshot().bytes, 0, "expiry returned the bytes");
         assert_eq!(registry.snapshot().count, 2, "the records are still out");
+        let past = registry.deadline([0, 1]).expect("the records are out");
+        assert!(past <= Instant::now(), "they are given up on at once");
+        assert_eq!(registry.snapshot().earliest_deadline, None);
         let admitted = registry.reserve(100).expect("a new request is admitted");
 
         registry.release([0, 1], DeliveryStatus::Delivered);
@@ -749,6 +775,34 @@ mod tests {
         drop(admitted);
         assert_eq!(registry.snapshot().bytes, 0);
         assert_eq!(registry.snapshot().count, 0);
+    }
+
+    /// A release that has taken the sender's place as the budget runs out is the
+    /// answer, however late it comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_as_the_budget_runs_out_is_the_answer() {
+        let registry = registry(100);
+        let held = held(&registry, 0, 1, 10);
+        let taken = registry.entries.lock().remove(&0).expect("held");
+        let released = Outcome::Released(DeliveryStatus::Delivered);
+        let releasing = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            taken.responder.expect("waiting").send(released).unwrap();
+        };
+        let (got, ()) = tokio::join!(held.outcome(), releasing);
+        assert_eq!(got, released);
+    }
+
+    #[test]
+    fn a_queued_request_whose_client_left_gives_its_bytes_back() {
+        let registry = registry(100);
+        drop(held(&registry, 0, 2, 100));
+        assert_eq!(registry.snapshot().bytes, 0);
+        assert_eq!(registry.snapshot().count, 2, "its records are still out");
+        let _next = registry.reserve(100).expect("the next one is admitted");
+        registry.release([0, 1], DeliveryStatus::Delivered);
+        assert_eq!(registry.snapshot().count, 0);
+        assert_eq!(registry.snapshot().bytes, 100, "the next one's");
     }
 
     #[test]
@@ -804,17 +858,20 @@ mod tests {
             Duration::from_secs(20),
             DeliveryStatus::Delivered,
         );
-        let early = registry.reserve(1).expect("room").hold(
+        let mut early = registry.reserve(1).expect("room").hold(
             2,
             2,
             Duration::from_secs(2),
             DeliveryStatus::Delivered,
         );
+        early.queued();
         let only_late = registry.deadline([0, 1]).expect("held");
         let both = registry.deadline([1, 3]).expect("held");
         assert!(both < only_late);
         assert_eq!(registry.deadline([9]), None);
+        // The early sender leaves, and the late one still waits.
         drop(early);
+        assert_eq!(registry.deadline([1, 3]), Some(only_late));
     }
 
     /// A panic caught around a release finds every sender answered and every
@@ -887,7 +944,7 @@ mod tests {
             scraped
         );
 
-        assert!(registry.expire(10));
+        assert!(registry.expire(10, "expired"));
         assert_eq!(registry.held_now().bytes, 20, "its bytes go back at once");
         registry.release([10, 12, 13, 14], DeliveryStatus::Delivered);
         assert_eq!(registry.held_now(), HeldAcks::default());
@@ -925,5 +982,31 @@ mod tests {
         armed.arm();
         armed.arm();
         assert!(armed.holding());
+    }
+
+    /// A request whose client goes away is counted apart from one whose hold ran
+    /// out, and gives its bytes back.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_client_that_leaves_is_orphaned() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let registry = registry(1024);
+        let left = held(&registry, 0, 2, 10);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || drop(left));
+        let outcomes: Vec<String> = snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .map(|(key, ..)| key.key())
+            .filter(|key| key.name() == "transport_ack_released_total")
+            .flat_map(metrics::Key::labels)
+            .filter(|label| label.key() == "outcome")
+            .map(|label| label.value().to_string())
+            .collect();
+        assert_eq!(outcomes, ["orphaned"]);
+        assert_eq!(registry.held_now().bytes, 0);
     }
 }

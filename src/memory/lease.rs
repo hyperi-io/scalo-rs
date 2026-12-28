@@ -11,24 +11,26 @@
 use std::sync::Arc;
 
 use super::guard::MemoryGuard;
-use super::usage::Window;
 
 /// What a lease took from the guard, so dropping it gives back the same.
 #[derive(Debug, Default)]
 pub(super) struct Charge {
-    /// The reading window the usage ledger was charged in, kept so the
-    /// bytes leave that window and no other.
-    pub(super) window: Option<Arc<Window>>,
+    /// The usage reading it was charged under, by number. A later one holds the
+    /// bytes itself.
+    pub(super) reading: Option<u64>,
     /// Whether the guard's reservation counter was charged too.
     pub(super) counted: bool,
+    /// Whether the bytes are held as not allocated yet.
+    pub(super) ahead: bool,
 }
 
 /// Bytes reserved from a [`MemoryGuard`], given back when the lease drops.
 ///
-/// Made by [`MemoryGuard::lease`] or [`MemoryGuard::lease_unchecked`]. The
-/// lease keeps the usage reading window it was charged in, so its drop
-/// discharges exactly its own bytes, where [`MemoryGuard::release`] names no
-/// lease and spends a newer lease's bytes on an older one first.
+/// Made by [`MemoryGuard::lease`], [`MemoryGuard::lease_ahead`] or
+/// [`MemoryGuard::lease_unchecked`]. The lease keeps the usage reading it was
+/// charged under, so its drop discharges exactly its own bytes, where
+/// [`MemoryGuard::release`] names no lease and spends a newer lease's bytes on
+/// an older one first.
 #[must_use = "a lease held for nothing gives its bytes back at once"]
 pub struct MemoryLease {
     guard: Arc<MemoryGuard>,
@@ -51,12 +53,22 @@ impl MemoryLease {
         self.bytes
     }
 
+    /// Say that the bytes of a [`lease_ahead`](MemoryGuard::lease_ahead) are
+    /// allocated, so the next usage reading takes them over. Nothing on another
+    /// lease.
+    pub fn mark_allocated(&mut self) {
+        if self.charge.ahead {
+            self.guard.take_over(self.bytes, &mut self.charge);
+        }
+    }
+
     /// Tie the lease to `data`: the returned [`Bytes`](bytes::Bytes), its
     /// clones and its slices share one owner, and the lease drops with the
-    /// last of them.
+    /// last of them. The bytes are then allocated, so it marks them so.
     #[cfg(feature = "bytes")]
     #[cfg_attr(docsrs, doc(cfg(feature = "bytes")))]
-    pub fn carry(self, data: bytes::Bytes) -> bytes::Bytes {
+    pub fn carry(mut self, data: bytes::Bytes) -> bytes::Bytes {
+        self.mark_allocated();
         bytes::Bytes::from_owner(Leased { data, _lease: self })
     }
 }

@@ -11,7 +11,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use lz4_flex::block;
 use lz4_flex::frame::{FrameDecoder, FrameEncoder, FrameInfo};
 
-use super::engine::{invalid, over_limit};
+use super::engine::invalid;
+use super::limited::over_limit;
 
 /// Bytes of the little-endian length `lz4_flex::compress_prepend_size` writes.
 const LEN: usize = 4;

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::ip_filter::IpFilterConfig;
+use super::IpFilterConfig;
 use crate::framing::{CarriageReturns, DecodeLimits};
 use crate::tls_config::ServerTlsConfig;
 use crate::transport::error::{TransportError, TransportResult};

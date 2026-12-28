@@ -136,7 +136,11 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
         )
         .labels(&["server", "reason"])],
     );
-    #[cfg(any(feature = "transport-kafka", feature = "transport-syslog"))]
+    #[cfg(any(
+        feature = "transport-kafka",
+        feature = "transport-syslog",
+        feature = "transport-udp"
+    ))]
     registry.describe(
         "platform",
         &[Series::counter(
@@ -144,6 +148,31 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
             "Records a transport dropped before delivery, by reason",
         )
         .labels(&["transport", "reason"])],
+    );
+    #[cfg(feature = "transport-udp")]
+    registry.describe(
+        "platform",
+        &[
+            Series::counter(
+                "udp_messages_total",
+                "One-way UDP messages, by what became of them",
+            )
+            .labels(&["outcome"]),
+            Series::counter(
+                "udp_records_lost_total",
+                "Records in one-way UDP messages that never arrived",
+            ),
+            Series::gauge("udp_sessions", "One-way UDP senders heard from now"),
+            Series::counter(
+                "udp_sessions_ended_total",
+                "One-way UDP senders that ended, by whether they said how much they sent",
+            )
+            .labels(&["tail"]),
+            Series::counter(
+                "udp_sessions_joined_late_total",
+                "One-way UDP senders already under way when first heard",
+            ),
+        ],
     );
     #[cfg(all(feature = "transport-proxy", feature = "metrics"))]
     registry.describe(
@@ -711,6 +740,7 @@ fn wasm(registry: &MetricRegistry) {
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-proxy",
+    feature = "transport-udp",
     feature = "dlq",
     feature = "dlq-http",
     feature = "io",
@@ -791,6 +821,17 @@ mod tests {
                 "consumer_lag",
                 "consumer_partitions_assigned",
                 "consumer_rebalance_total",
+            ],
+        ),
+        // The UDP receiver's totals, named by their callers.
+        (
+            "transport/udp/assemble.rs",
+            "metric",
+            &[
+                "udp_messages_total",
+                "udp_records_lost_total",
+                "udp_sessions_ended_total",
+                "udp_sessions_joined_late_total",
             ],
         ),
         // The queue's failure counter, named by its callers.

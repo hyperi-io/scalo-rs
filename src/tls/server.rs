@@ -281,7 +281,7 @@ impl ServerTls {
             connection = options.connection.as_deref().unwrap_or(""),
             profile = settings.profile().as_str(),
             exception = settings.exception_name().unwrap_or(crate::crypto::NO_EXCEPTION),
-            client_auth = %config.client_auth,
+            client_verification = %config.client_auth,
             "TLS server config built"
         );
 
@@ -430,7 +430,7 @@ impl ServerTls {
                 }
                 if reloaded.certificate || reloaded.client_ca {
                     tracing::info!(
-                        certificate = reloaded.certificate,
+                        certificate_changed = reloaded.certificate,
                         client_ca = reloaded.client_ca,
                         "TLS certificate reloaded"
                     );
@@ -502,8 +502,8 @@ impl ServerTls {
         inner.expiry.report(SystemTime::now());
         tracing::info!(
             connection = inner.options.connection.as_deref().unwrap_or(""),
-            client_auth = %mode,
-            certificates = cas.len(),
+            client_verification = %mode,
+            ca_count = cas.len(),
             "TLS client CA set by the app"
         );
         Ok(())

@@ -12,7 +12,7 @@
 use scalo::deployment::test_support::shared_service::{self, OwnedContainer};
 use scalo::transport::kafka::test_support::{KAFKA_PORT, kafka_spec, shared_kafka};
 
-use super::SUITE;
+use super::{SUITE, free_port};
 
 /// The run's shared broker's bootstrap address.
 pub async fn shared_bootstrap() -> String {
@@ -26,22 +26,47 @@ const CONSUMER_SESSION_TIMEOUT_MS: &str = "240000";
 /// A broker only `test` uses, on a host port that survives a restart, and its
 /// bootstrap address. Removed when the holder drops or this process exits.
 pub async fn broker_alone(test: &str) -> (OwnedContainer, String) {
-    let port = free_port();
-    let name = shared_service::container_name(&SUITE, Some(test), "kafka");
-    let mut spec = kafka_spec(Some(port));
-    for key in [
-        "KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS",
-        "KAFKA_GROUP_CONSUMER_MAX_SESSION_TIMEOUT_MS",
-    ] {
-        spec.env
-            .push((key.to_string(), CONSUMER_SESSION_TIMEOUT_MS.to_string()));
-    }
-    let node =
-        tokio::task::spawn_blocking(move || shared_service::start_alone(&SUITE, &spec, &name))
-            .await
-            .expect("start a broker of the test's own");
+    let mut attempt = 1;
+    let node = loop {
+        let mut spec = kafka_spec(Some(free_port()));
+        for key in [
+            "KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS",
+            "KAFKA_GROUP_CONSUMER_MAX_SESSION_TIMEOUT_MS",
+        ] {
+            spec.env
+                .push((key.to_string(), CONSUMER_SESSION_TIMEOUT_MS.to_string()));
+        }
+        let service = format!("kafka-{attempt}");
+        let name = shared_service::container_name(&SUITE, Some(test), &service);
+        let failed = name.clone();
+        let start = move || shared_service::start_alone(&SUITE, &spec, &name);
+        match tokio::task::spawn_blocking(start).await {
+            Ok(node) => break node,
+            Err(e) => {
+                let panic = e.into_panic();
+                // Nothing holds a free port until Docker binds it.
+                if attempt < START_ATTEMPTS && lost_the_port(&*panic) {
+                    // Made and never started.
+                    let _ = shared_service::docker(&["rm", "--force", "--volumes", &failed]);
+                    attempt += 1;
+                    continue;
+                }
+                std::panic::resume_unwind(panic);
+            }
+        }
+    };
     let bootstrap = node.container.addr(KAFKA_PORT);
     (node, bootstrap)
+}
+
+/// Starts [`broker_alone`] makes when another process takes its port first.
+const START_ATTEMPTS: u32 = 5;
+
+/// Whether `docker start` failed because the host port was taken.
+fn lost_the_port(panic: &(dyn std::any::Any + Send)) -> bool {
+    panic.downcast_ref::<String>().is_some_and(|said| {
+        said.contains("port is already allocated") || said.contains("address already in use")
+    })
 }
 
 /// Stop `node` at once, off the async runtime.
@@ -88,12 +113,4 @@ async fn docker_on(node: &OwnedContainer, verb: &'static str) {
 /// produce to it is delivered.
 pub async fn restart(node: &OwnedContainer) {
     docker_on(node, "start").await;
-}
-
-/// A loopback port nothing holds, for a broker to keep across its restart.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("bind an ephemeral port")
-        .port()
 }

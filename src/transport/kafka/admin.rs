@@ -43,6 +43,7 @@ use rdkafka::error::KafkaError;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList, TopicPartitionListElem};
 use rdkafka::types::RDKafkaErrorCode;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -341,7 +342,25 @@ impl KafkaAdmin {
         topic: &str,
     ) -> TransportResult<HashMap<i32, i64>> {
         let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
-        self.blocking(move |inner, _| inner.consumer_lag(&group_id, &topic))
+        self.blocking(move |inner, claim| inner.consumer_lag(&group_id, &topic, claim))
+            .await
+    }
+
+    /// The offsets each partition of `topic` holds, by partition: its first
+    /// record's, up to the one its next record takes. A reader has read all there
+    /// was once its position, the offset after its last record, reaches the end.
+    /// Markers and compaction can leave no record just before it. While a
+    /// transaction is open the end is where that transaction started, unless the
+    /// client's `isolation.level` is `read_uncommitted`. No consumer group is
+    /// joined.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Admin` for a topic that doesn't exist, or a broker that
+    /// doesn't answer.
+    pub async fn offset_ranges(&self, topic: &str) -> TransportResult<HashMap<i32, Range<i64>>> {
+        let topic = topic.to_owned();
+        self.blocking(move |inner, claim| inner.offset_ranges(&topic, claim))
             .await
     }
 
@@ -644,6 +663,10 @@ fn is_topics_own(entry: &ConfigEntry) -> bool {
 struct Claim(Arc<AtomicBool>);
 
 impl Claim {
+    fn is_taken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     /// Whether this is the first to take it.
     fn take(&self) -> bool {
         !self.0.swap(true, Ordering::AcqRel)
@@ -681,11 +704,11 @@ impl Inner {
         let mut tpl = self.partition_list(topic, partitions)?;
         let (group_consumer, _) = self.group_consumer(group_id, &tpl)?;
         if let ResetTo::Timestamp(timestamp_ms) = to {
-            tpl = self.offsets_at(&group_consumer, topic, tpl, timestamp_ms)?;
+            tpl = self.offsets_at(&group_consumer, topic, tpl, timestamp_ms, claim)?;
         } else {
             for mut elem in tpl.elements() {
                 // librdkafka commits an absolute offset and refuses `Offset::Beginning`.
-                let (low, high) = self.watermarks(topic, elem.partition())?;
+                let (low, high) = self.watermarks(topic, elem.partition(), claim)?;
                 let offset = if matches!(to, ResetTo::Earliest) {
                     low
                 } else {
@@ -694,13 +717,23 @@ impl Inner {
                 set_offset(&mut elem, offset)?;
             }
         }
-        // The group may have been restarted since the caller gave up.
+        Self::commit_reset(&group_consumer, group_id, &tpl, claim)
+    }
+
+    /// Commit a reset's offsets, unless its caller has gone: the group may have
+    /// been restarted since.
+    fn commit_reset(
+        group_consumer: &BaseConsumer,
+        group_id: &str,
+        offsets: &TopicPartitionList,
+        claim: &Claim,
+    ) -> TransportResult<()> {
         if !claim.take() {
             return Err(TransportError::Admin(
                 "the reset was dropped before its commit".into(),
             ));
         }
-        commit_offsets(&group_consumer, group_id, &tpl)
+        commit_offsets(group_consumer, group_id, offsets)
     }
 
     /// Each partition's first offset at or after `timestamp_ms`, or its end when
@@ -711,11 +744,12 @@ impl Inner {
         topic: &str,
         tpl: TopicPartitionList,
         timestamp_ms: i64,
+        claim: &Claim,
     ) -> TransportResult<TopicPartitionList> {
         // Read before the lookup, so a message that arrives during it isn't skipped.
         let mut ends = HashMap::new();
         for mut elem in tpl.elements() {
-            let (_, high) = self.watermarks(topic, elem.partition())?;
+            let (_, high) = self.watermarks(topic, elem.partition(), claim)?;
             ends.insert(elem.partition(), high);
             set_offset(&mut elem, timestamp_ms)?;
         }
@@ -745,7 +779,12 @@ impl Inner {
         Ok(offsets)
     }
 
-    fn consumer_lag(&self, group_id: &str, topic: &str) -> TransportResult<HashMap<i32, i64>> {
+    fn consumer_lag(
+        &self,
+        group_id: &str,
+        topic: &str,
+        claim: &Claim,
+    ) -> TransportResult<HashMap<i32, i64>> {
         let tpl = self.partition_list(topic, None)?;
         let (_, committed) = self.group_consumer(group_id, &tpl)?;
 
@@ -757,7 +796,7 @@ impl Inner {
                     elem.partition()
                 ))
             })?;
-            let (low, high) = self.watermarks(topic, elem.partition())?;
+            let (low, high) = self.watermarks(topic, elem.partition(), claim)?;
             let next = match elem.offset() {
                 Offset::Offset(committed) => committed.max(low),
                 _ => low,
@@ -768,8 +807,31 @@ impl Inner {
         Ok(lag_map)
     }
 
-    /// The first offset a partition holds and the one after its last.
-    fn watermarks(&self, topic: &str, partition: i32) -> TransportResult<(i64, i64)> {
+    fn offset_ranges(
+        &self,
+        topic: &str,
+        claim: &Claim,
+    ) -> TransportResult<HashMap<i32, Range<i64>>> {
+        self.partitions(topic)?
+            .into_iter()
+            .map(|(partition, _)| {
+                let (low, high) = self.watermarks(topic, partition, claim)?;
+                Ok((partition, low..high))
+            })
+            .collect()
+    }
+
+    /// The first offset a partition holds and the one after its last, unless the
+    /// caller has gone.
+    fn watermarks(
+        &self,
+        topic: &str,
+        partition: i32,
+        claim: &Claim,
+    ) -> TransportResult<(i64, i64)> {
+        if claim.is_taken() {
+            return Err(TransportError::Admin("the caller is gone".to_string()));
+        }
         self.admin
             .inner()
             .fetch_watermarks(topic, partition, Duration::from_secs(10))
@@ -782,6 +844,12 @@ impl Inner {
 
     /// Each partition of `topic` and its replica count.
     fn partitions(&self, topic: &str) -> TransportResult<Vec<(i32, usize)>> {
+        // librdkafka's client panics on a name it can't make a topic from.
+        if topic.is_empty() || topic.len() > 249 || topic.contains('\0') {
+            return Err(TransportError::Admin(format!(
+                "{topic:?} is not a Kafka topic name"
+            )));
+        }
         let metadata = self
             .admin
             .inner()
@@ -1089,6 +1157,32 @@ mod tests {
         );
     }
 
+    /// A name librdkafka can't make a topic from is an error, not its panic.
+    #[test]
+    fn a_topic_name_that_cannot_exist_is_refused() {
+        let admin = KafkaAdmin::new(&unreachable()).unwrap();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for topic in ["", "a\0b", &"t".repeat(250), &"t".repeat(513)] {
+            let got = std::pin::pin!(admin.offset_ranges(topic)).poll(&mut context);
+            std::assert_matches!(
+                got,
+                std::task::Poll::Ready(Err(TransportError::Admin(why)))
+                    if why.contains("not a Kafka topic name")
+            );
+        }
+    }
+
+    /// No broker is asked for a partition once the caller has gone.
+    #[test]
+    fn a_partition_is_not_read_for_a_caller_that_left() {
+        let admin = KafkaAdmin::new(&unreachable()).unwrap();
+        let claim = Claim(Arc::new(AtomicBool::new(true)));
+        std::assert_matches!(
+            admin.inner.watermarks("events", 0, &claim),
+            Err(TransportError::Admin(why)) if why.contains("the caller is gone")
+        );
+    }
+
     /// Work the caller stopped waiting for can tell, and with no runtime the
     /// work runs all the same.
     #[test]
@@ -1212,12 +1306,18 @@ mod tests {
             .blocking({
                 let (group, topic) = (group.clone(), topic.clone());
                 move |inner, claim| {
+                    let offsets = inner.partition_list(&topic, None)?;
+                    for mut offset in offsets.elements() {
+                        set_offset(&mut offset, 0)?;
+                    }
+                    let (consumer, _) = inner.group_consumer(&group, &offsets)?;
                     claim.take();
-                    inner.reset(&group, &topic, None, ResetTo::Earliest, claim)
+                    Inner::commit_reset(&consumer, &group, &offsets, claim)
                 }
             })
             .await;
-        std::assert_matches!(dropped, Err(TransportError::Admin(_)));
+        let why = dropped.unwrap_err().to_string();
+        assert!(why.contains("dropped before its commit"), "{why}");
         assert_eq!(committed(), at([2, 1, 0]), "a dropped reset moves none");
         let after_all = admin
             .reset_offsets_to_timestamp(&group, &topic, start + 50_000, None)
@@ -1255,6 +1355,13 @@ mod tests {
             std::assert_matches!(described, Err(TransportError::Admin(_)), "look {look}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        let ranges = admin.offset_ranges(&absent).await;
+        std::assert_matches!(ranges, Err(TransportError::Admin(_)));
+        assert_eq!(
+            admin.offset_ranges(&topic).await.unwrap(),
+            HashMap::from([(0, 1..3), (1, 0..1), (2, 0..0)]),
+            "partition 0's first record is deleted"
+        );
         let lag = admin.get_consumer_lag(&group, &absent).await;
         std::assert_matches!(lag, Err(TransportError::Admin(_)));
         assert_eq!(

@@ -63,11 +63,7 @@ pub(crate) fn pause_for(kind: io::ErrorKind) -> Option<Duration> {
 }
 
 /// Log a failed accept on `listener` and back off unless it was the client's.
-#[cfg(any(
-    feature = "metrics",
-    all(feature = "http-server", feature = "tls"),
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "metrics", feature = "transport-syslog"))]
 pub(crate) async fn pause_after_error(listener: &'static str, e: &io::Error) {
     let Some(pause) = pause_for(e.kind()) else {
         return;

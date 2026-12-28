@@ -229,22 +229,7 @@ pub(crate) fn note_refusal(pending: Option<&PendingRegistry>, reason: &'static s
 /// ```
 #[must_use]
 pub fn sender_deadline(metadata: &tonic::metadata::MetadataMap) -> Option<Duration> {
-    let value = metadata.get("grpc-timeout")?.to_str().ok()?;
-    let split = value.len().checked_sub(1)?;
-    let (digits, unit) = value.split_at(split);
-    if digits.is_empty() || digits.len() > 8 {
-        return None;
-    }
-    let n: u64 = digits.parse().ok()?;
-    Some(match unit {
-        "H" => Duration::from_secs(n * 3_600),
-        "M" => Duration::from_secs(n * 60),
-        "S" => Duration::from_secs(n),
-        "m" => Duration::from_millis(n),
-        "u" => Duration::from_micros(n),
-        "n" => Duration::from_nanos(n),
-        _ => return None,
-    })
+    super::hold::grpc_timeout(metadata.get("grpc-timeout")?.to_str().ok()?)
 }
 
 /// The answer to a push the held-byte ceiling has no room for:
@@ -609,7 +594,8 @@ impl GrpcTransportBuilder<'_> {
     /// Returns error if the listen address is invalid or the server fails to
     /// start, or a resolver is set beside a proxy.
     pub async fn start(self) -> TransportResult<GrpcTransport> {
-        GrpcTransport::new_inner(self).await
+        // Boxed, or every caller's future carries its 16 KiB.
+        Box::pin(GrpcTransport::new_inner(self)).await
     }
 }
 
@@ -637,6 +623,18 @@ impl GrpcTransportBuilder<'_> {
             guard: self.memory_guard.clone(),
         }))
     }
+}
+
+/// The receive queue's length, once it and `max_requests_per_connection` are
+/// known to fit a semaphore.
+fn recv_queue(config: &GrpcConfig) -> TransportResult<usize> {
+    if config.max_requests_per_connection > 0 {
+        super::error::queue_capacity(
+            "max_requests_per_connection",
+            config.max_requests_per_connection,
+        )?;
+    }
+    super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)
 }
 
 /// A receive server builder with `config`'s stream, connection and keepalive
@@ -834,6 +832,11 @@ impl GrpcTransport {
         let config = options.config;
         config.check_compression()?;
         config.check_listen(crate::env::is_production())?;
+        let filter_engine = super::filter::TransportFilterEngine::new(
+            &config.filters_in,
+            &config.filters_out,
+            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+        )?;
         let pending = options.hold_registry();
         #[cfg(feature = "memory")]
         let guarded = options.memory_guard.is_some();
@@ -871,22 +874,8 @@ impl GrpcTransport {
                 .parse()
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
             let listen_tls = load_listen_tls(config).await?;
-
-            let (tx, rx) = mpsc::channel(super::error::queue_capacity(
-                "recv_buffer_size",
-                config.recv_buffer_size,
-            )?);
+            let (tx, rx) = mpsc::channel(recv_queue(config)?);
             let (sd_tx, sd_rx) = oneshot::channel();
-
-            // Held bytes near the ceiling hold the same latch the governor's
-            // other sources do. Nothing is held while unarmed or disabled.
-            #[cfg(feature = "governor")]
-            if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
-                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                    pending.held_bytes(),
-                    pending.max_held_bytes(),
-                )));
-            }
 
             // Native service
             let transport_svc = TransportServiceImpl {
@@ -899,7 +888,6 @@ impl GrpcTransport {
                 pressure: pressure.clone(),
             };
 
-            bounded::lower_max_entries(config.max_batch_records);
             let transport_server = native_server(transport_svc, config.max_message_size);
 
             // Build server with optional Vector compat
@@ -958,6 +946,17 @@ impl GrpcTransport {
             local_addr = Some(listener.local_addr().map_err(|e| {
                 TransportError::Config(format!("cannot read the address bound for {addr}: {e}"))
             })?);
+            // Both reach past this receiver, so nothing after them fails the build.
+            bounded::lower_max_entries(config.max_batch_records);
+            // Held bytes near the ceiling hold the same latch the governor's
+            // other sources do. Nothing is held while unarmed or disabled.
+            #[cfg(feature = "governor")]
+            if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
+                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                    pending.held_bytes(),
+                    pending.max_held_bytes(),
+                )));
+            }
             let shutdown = async move {
                 sd_rx.await.ok();
             };
@@ -974,12 +973,6 @@ impl GrpcTransport {
             #[cfg(feature = "governor")]
             let _ = pressure;
         }
-
-        let filter_engine = super::filter::TransportFilterEngine::new(
-            &config.filters_in,
-            &config.filters_out,
-            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
-        )?;
 
         let lifecycle = {
             let refusals = wire.as_ref().map(|w| w.refusals.clone());
@@ -1314,7 +1307,8 @@ impl TransportSender for GrpcTransport {
 
         // The grpc-timeout header tells the server the deadline.
         if self.send_timeout_ms > 0 {
-            request.set_timeout(Duration::from_millis(self.send_timeout_ms));
+            let limit = Duration::from_millis(self.send_timeout_ms);
+            request.set_timeout(limit.min(super::tonic_channel::LONGEST_TIMEOUT));
         }
 
         let timer = Self::send_timer();
@@ -1871,7 +1865,8 @@ impl Wire {
         }
 
         if self.send_timeout_ms > 0 {
-            request.set_timeout(Duration::from_millis(self.send_timeout_ms));
+            let limit = Duration::from_millis(self.send_timeout_ms);
+            request.set_timeout(limit.min(super::tonic_channel::LONGEST_TIMEOUT));
         }
 
         let timer = GrpcTransport::send_timer();
@@ -1976,14 +1971,8 @@ impl TransportBase for GrpcTransport {
             stage.close();
         }
 
-        // The slot first: once recv sees the channel closed, nothing more can
-        // land in the slot.
-        self.oversize.close();
-        if let Some(receiver) = &self.receiver {
-            receiver.lock().await.close();
-        }
-        self.stop_server().await;
-
+        // Before anything waits, so a caller that gives up on `close` still
+        // leaves the held responses a deadline.
         if first && let Some(pending) = &self.pending {
             // Weak, so a transport dropped before the deadline is not kept.
             let pending = Arc::downgrade(pending);
@@ -1995,6 +1984,14 @@ impl TransportBase for GrpcTransport {
                 }
             });
         }
+
+        // The slot first: once recv sees the channel closed, nothing more can
+        // land in the slot.
+        self.oversize.close();
+        if let Some(receiver) = &self.receiver {
+            receiver.lock().await.close();
+        }
+        self.stop_server().await;
         Ok(())
     }
 
@@ -2156,6 +2153,9 @@ impl AcknowledgingReceiver for GrpcTransport {
 
 impl Drop for GrpcTransport {
     fn drop(&mut self) {
+        // An open connection outlives the serve task, and nobody is left to
+        // drain what it lands here.
+        self.oversize.close();
         // Abort explicitly: dropping the handle would detach the serve task.
         if let Some(task) = self.server_task.get_mut().take() {
             task.abort();
@@ -2168,6 +2168,10 @@ impl Drop for GrpcTransport {
 }
 
 // --- Transport gRPC service implementation ---
+
+/// A request with fewer bytes than this is copied off the buffer it came in,
+/// which is 8 KiB at least and stays whole while any slice of it is held.
+const OWN_BELOW: usize = 4096;
 
 /// Internal service implementation that receives Push RPCs
 /// and forwards messages into the transport's mpsc channel.
@@ -2251,16 +2255,27 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             tracing::Span::current().record("traceparent", tp.as_str());
         }
 
-        let format = PayloadFormat::detect(&req.payload);
+        let format = if req.format == i32::from(proto::Format::Auto) {
+            PayloadFormat::detect(&req.payload)
+        } else {
+            batch::format_from_proto(req.format)
+        };
 
         // Capture wire size before `req.payload` moves into the message.
         let payload_len = req.payload.len();
 
         // `req.payload` is prost `Bytes` (`.bytes(".")`) -- zero-copy decode,
-        // so this is a move not a copy.
+        // so one that is most of its request moves with no copy. A smaller one
+        // would keep the rest of the buffer, which isn't counted.
+        let is_minor =
+            payload_len < OWN_BELOW || payload_len < prost::Message::encoded_len(&req) / 2;
         let msg = Message {
             key,
-            payload: req.payload,
+            payload: if is_minor {
+                bytes::Bytes::copy_from_slice(&req.payload)
+            } else {
+                req.payload
+            },
             token: GrpcToken::new(seq),
             timestamp_ms: None,
             format,
@@ -2327,7 +2342,7 @@ impl proto::transport_server::Transport for TransportServiceImpl {
         // Decode proto Batch -> scalo Records (payloads zero-copy `Bytes`,
         // codec NOT invoked). recv() delivers them unchanged, from the channel
         // the single-message Push path uses or from the oversize slot.
-        let records = batch::proto_batch_to_records(proto_batch);
+        let mut records = batch::proto_batch_to_records(proto_batch);
         let count = records.len();
         let accepted = count as u64;
         // Nothing to hold or queue, but a closed receiver still says so.
@@ -2343,6 +2358,14 @@ impl proto::transport_server::Transport for TransportServiceImpl {
             .iter()
             .map(|r| record_bytes(r.key.as_deref(), &r.payload, &r.headers))
             .sum();
+        if held_bytes < OWN_BELOW as u64 {
+            for record in &mut records {
+                record.payload = bytes::Bytes::copy_from_slice(&record.payload);
+                for (_, value) in &mut record.headers {
+                    *value = bytes::Bytes::copy_from_slice(value);
+                }
+            }
+        }
         // One contiguous sequence range per request, so a held request is
         // found from any of its tokens.
         let (base, held) = admit(
@@ -2945,7 +2968,7 @@ mod tests {
                 "Error decompressing: size limit, of 1024 bytes, exceeded while decompressing",
             ),
             tonic::Status::resource_exhausted(
-                "gRPC message holds 16 repeated entries, over max_batch_records (10)",
+                "gRPC message holds more repeated entries than max_batch_records (10)",
             ),
         ] {
             assert!(
@@ -4023,6 +4046,139 @@ mod tests {
                 assert!(counted <= limit.entries, "{case}: {counted} entries");
             }
         }
+    }
+
+    /// A payload that is little of its request is held at its own size, not its
+    /// receive buffer's. A `Push` that names its format keeps it, and one whose
+    /// format has no name here isn't guessed at.
+    #[tokio::test]
+    async fn a_small_request_leaves_its_receive_buffer() {
+        let (server, uri) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let mut raw = proto::transport_client::TransportClient::connect(uri)
+            .await
+            .unwrap();
+        let mut push = push_request("events", bytes::Bytes::from_static(&[1]));
+        push.format = proto::Format::Msgpack.into();
+        raw.push(push).await.unwrap();
+        let mut padded = push_request("events", vec![b'['; OWN_BELOW].into());
+        padded.format = proto::Format::ArrowIpc.into();
+        let pad = "x".repeat(64 * 1024);
+        padded.metadata.insert("pad".to_string(), pad);
+        raw.push(padded).await.unwrap();
+        raw.route_batch(proto::Batch {
+            records: vec![proto::Record {
+                payload: bytes::Bytes::from_static(b"{}"),
+                headers: vec![proto::Header {
+                    key: "h".to_string(),
+                    value: bytes::Bytes::from_static(b"v"),
+                }],
+                ..proto::Record::default()
+            }],
+        })
+        .await
+        .unwrap();
+        let mut got = recv_n(&server, 3).await.records;
+        assert_eq!(got[0].metadata.format, PayloadFormat::MsgPack);
+        assert_eq!(got[1].metadata.format, PayloadFormat::Auto);
+        let header = got[2].headers.remove(0).1;
+        for (bytes, len) in [
+            (got.remove(0).payload, 1),
+            (got.remove(0).payload, OWN_BELOW),
+            (got.remove(0).payload, 2),
+            (header, 1),
+        ] {
+            assert_eq!(bytes.len(), len);
+            let owned = bytes.try_into_mut().expect("its only holder");
+            assert!(
+                owned.capacity() < len + 64,
+                "{} bytes kept",
+                owned.capacity()
+            );
+        }
+    }
+
+    /// A receiver that can't bind leaves the process's entry cap and the shared
+    /// governor alone, and one that is gone leaves the governor.
+    #[cfg(feature = "governor")]
+    #[tokio::test]
+    async fn only_a_running_receiver_counts_on_the_governor() {
+        use crate::governor::{Hysteresis, UnifiedPressure};
+
+        let pressure = Arc::new(UnifiedPressure::new(
+            Vec::new(),
+            Hysteresis::new(0.8, 0.6).unwrap(),
+        ));
+        let start = |listen: String| {
+            let mut config = GrpcConfig::server(&listen);
+            config.max_batch_records = 7;
+            let pressure = Arc::clone(&pressure);
+            async move {
+                GrpcTransport::builder(&config)
+                    .armed(true)
+                    .pressure(pressure)
+                    .start()
+                    .await
+            }
+        };
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = taken.local_addr().map(|addr| (taken, addr)).unwrap();
+        assert!(start(taken.1.to_string()).await.is_err());
+        assert_eq!(pressure.snapshot().sources.len(), 0);
+        assert_eq!(bounded::max_entries(), bounded::DEFAULT_MAX_BATCH_RECORDS);
+
+        for _ in 0..3 {
+            let server = start("127.0.0.1:0".to_string()).await.unwrap();
+            assert_eq!(pressure.snapshot().sources.len(), 1);
+            assert_eq!(bounded::max_entries(), 7);
+            server.close().await.unwrap();
+        }
+    }
+
+    /// A batch landing after the receiver is dropped is refused, since nobody
+    /// is left to take it.
+    #[tokio::test]
+    async fn a_dropped_receiver_takes_no_more_batches() {
+        let (server, _) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let slot = Arc::clone(&server.oversize);
+        drop(server);
+        let status = slot.admit(VecDeque::new()).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+
+    /// A caller that gives up on `close` leaves the drain deadline running.
+    #[tokio::test]
+    async fn an_abandoned_close_still_answers_held_responses() {
+        let (server, uri) = armed(1 << 20, Duration::from_millis(100)).await;
+        let client = GrpcTransport::new(&GrpcConfig::client(&uri)).await.unwrap();
+        let sending = tokio::spawn(async move {
+            client
+                .send("events", bytes::Bytes::from_static(b"{}"))
+                .await
+        });
+        let _held = recv_n(&server, 1).await;
+        let _receiving = server.receiver.as_ref().unwrap().lock().await;
+        let closed = tokio::time::timeout(Duration::from_millis(20), server.close()).await;
+        assert!(closed.is_err(), "it waits for the recv");
+        let answer = tokio::time::timeout(Duration::from_secs(5), sending).await;
+        let answer = answer.expect("answered at the drain deadline").unwrap();
+        std::assert_matches!(answer, SendResult::Backpressured);
+    }
+
+    /// Settings past what tonic and tokio count are an error or clamped, and
+    /// never a panic.
+    #[tokio::test]
+    async fn settings_past_their_limits_do_not_panic() {
+        let mut config = GrpcConfig::server("127.0.0.1:0");
+        config.max_requests_per_connection = usize::MAX;
+        let refused = GrpcTransport::new(&config).await.err().unwrap().to_string();
+        assert!(refused.contains("max_requests_per_connection"), "{refused}");
+
+        let (_server, uri) = receiver(GrpcConfig::server("127.0.0.1:0")).await;
+        let mut config = GrpcConfig::client(&uri);
+        config.send_timeout_ms = 360_000_000_000_000;
+        let client = GrpcTransport::new(&config).await.unwrap();
+        assert!(client.send("events", filled(8)).await.is_ok());
+        assert!(client.send_batch(&[json_record(b"{}")]).await.is_ok());
     }
 
     /// A receiver refuses a `RouteBatch` past `max_batch_records`, headers

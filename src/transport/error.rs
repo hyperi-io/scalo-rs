@@ -15,15 +15,26 @@ pub type TransportResult<T> = Result<T, TransportError>;
 ///
 /// # Errors
 ///
-/// [`TransportError::Config`] naming `field` when it is 0.
+/// [`TransportError::Config`] naming `field` when it is 0, or more than a tokio
+/// channel holds.
 #[cfg(any(
     feature = "transport-grpc",
     feature = "transport-memory",
-    all(feature = "transport-http", feature = "http-server")
+    feature = "transport-udp",
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    )
 ))]
 pub(crate) fn queue_capacity(field: &str, size: usize) -> TransportResult<usize> {
     if size == 0 {
         return Err(TransportError::Config(format!("{field} must be above 0")));
+    }
+    let most = tokio::sync::Semaphore::MAX_PERMITS;
+    if size > most {
+        return Err(TransportError::Config(format!(
+            "{field} {size} is over {most}"
+        )));
     }
     Ok(size)
 }

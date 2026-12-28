@@ -23,9 +23,89 @@ use crate::transport::proxy::ProxyConfig;
 #[cfg(all(feature = "transport-proxy-test-support", unix))]
 use crate::transport::proxy::squid::{Squid, TARGET_HOST, USER};
 use crate::transport::proxy::test_front::tls_front;
-use crate::transport::traits::TransportSender;
+use crate::transport::traits::{TransportBase as _, TransportSender};
 use crate::transport::types::{PayloadFormat, SendResult};
 use crate::transport::{Record, RecordMeta};
+
+/// Compression that finds no free thread ends at the send deadline.
+#[test]
+fn a_slow_compression_ends_at_the_deadline() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (free, busy) = std::sync::mpsc::channel::<()>();
+    runtime.block_on(async move {
+        let config = HttpTransportConfig {
+            endpoint: Some("http://127.0.0.1:9".to_string()),
+            compression: crate::compression::Compression::new(crate::compression::Codec::Gzip),
+            send_timeout_ms: 50,
+            ..HttpTransportConfig::default()
+        };
+        let sender = HttpTransport::new(&config).await.unwrap();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let places = std::thread::available_parallelism().map_or(1, usize::from);
+        for _ in 0..places + 5 {
+            let sending = sender.send("", bytes::Bytes::from_static(b"{}"));
+            let sent = tokio::time::timeout(Duration::from_secs(5), sending).await;
+            std::assert_matches!(sent, Ok(SendResult::Backpressured));
+        }
+        let queued = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        free.send(()).unwrap();
+        assert!(
+            queued <= places + 2,
+            "{queued} compressions wait for a thread"
+        );
+    });
+}
+
+/// A send given up on keeps its place among the bodies compressing at once
+/// until its compression ends.
+#[tokio::test]
+async fn a_compression_keeps_its_place_until_it_ends() {
+    let config = HttpTransportConfig {
+        endpoint: Some("http://127.0.0.1:9".to_string()),
+        compression: crate::compression::Compression::new(crate::compression::Codec::Gzip),
+        ..HttpTransportConfig::default()
+    };
+    let transport = HttpTransport::new(&config).await.unwrap();
+    let compressing = Arc::clone(&transport.sender.as_ref().unwrap().compressing);
+    let places = compressing.available_permits();
+    let mut noise = 0x9e37_79b9_u32;
+    let body: Vec<u8> = std::iter::repeat_with(|| {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        noise.to_le_bytes()[0]
+    })
+    .take(32 << 20)
+    .collect();
+    let sending = transport.send("", body.into());
+    let given_up = tokio::time::timeout(Duration::from_millis(100), sending).await;
+    assert!(given_up.is_err(), "still compressing");
+    assert_eq!(compressing.available_permits(), places - 1);
+    let all = u32::try_from(places).unwrap();
+    let ended = compressing.acquire_many(all);
+    let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+    assert!(ended.is_ok(), "the place comes back");
+}
+
+/// More headers than a map holds are an error, where `insert` panics.
+#[tokio::test]
+async fn too_many_headers_fail_the_build() {
+    let config = HttpTransportConfig {
+        endpoint: Some("http://127.0.0.1:9".to_string()),
+        headers: (0..40_000)
+            .map(|n| (format!("x-{n}"), SensitiveString::from("v")))
+            .collect(),
+        ..HttpTransportConfig::default()
+    };
+    let refused = HttpTransport::new(&config).await.err().unwrap();
+    assert!(refused.to_string().contains("HTTP headers"), "{refused}");
+}
 
 /// One request as a [`Server`] read it.
 #[derive(Debug, Clone)]
@@ -581,6 +661,7 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
         (204, None, vec![], 60_000, Got::Ok),
         (202, None, vec![], 60_000, Got::Ok),
         (202, None, vec![200, 201, 204], 60_000, Got::Backpressured),
+        (202, Some("7"), vec![200], 60_000, Got::RetryAfter(s(7))),
         (202, None, vec![202], 60_000, Got::Ok),
         (400, None, vec![], 60_000, Got::Reject),
         (422, None, vec![], 60_000, Got::Reject),
@@ -643,6 +724,229 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
         ..HttpTransportConfig::sender("http://127.0.0.1:9")
     };
     assert!(build_error(&bad).await.contains("success_status 42"));
+}
+
+/// A 2xx left out of `success_status` is a link fault that names the status
+/// until a send is stored. Readiness stands.
+#[tokio::test]
+async fn an_unlisted_success_is_a_named_link_fault() {
+    use crate::transport::LinkFault;
+
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(202));
+    let answers = Arc::clone(&status);
+    let server =
+        Server::start(move |_| reply(answers.load(std::sync::atomic::Ordering::Relaxed), &[]))
+            .await;
+    let config = HttpTransportConfig {
+        success_status: vec![200],
+        ..HttpTransportConfig::sender(&server.url())
+    };
+    let sender = sender(&config).await;
+    // (status, wanted, the fault after it)
+    let rows = [
+        (
+            202,
+            Got::Backpressured,
+            Some(LinkFault::StatusNotStored(202)),
+        ),
+        (
+            503,
+            Got::Backpressured,
+            Some(LinkFault::StatusNotStored(202)),
+        ),
+        (
+            204,
+            Got::Backpressured,
+            Some(LinkFault::StatusNotStored(204)),
+        ),
+        (401, Got::Hold, Some(LinkFault::Misconfigured)),
+        (200, Got::Ok, None),
+        (503, Got::Backpressured, None),
+    ];
+    for (answer, want, fault) in rows {
+        status.store(answer, std::sync::atomic::Ordering::Relaxed);
+        let result = sender.send("ingest", "{}".into()).await;
+        assert_eq!(got(&result), want, "HTTP {answer}: {result:?}");
+        assert_eq!(sender.link_fault(), fault, "HTTP {answer}");
+        assert!(
+            sender.is_healthy(),
+            "HTTP {answer}: another send can end it"
+        );
+    }
+}
+
+/// A tunnel the proxy refuses keeps the sender unready whatever another endpoint
+/// answers, until that one stores a send.
+#[tokio::test]
+async fn a_refused_tunnel_outlasts_another_endpoints_answer() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use crate::transport::LinkFault;
+
+    let status = Arc::new(AtomicU16::new(0));
+    let answers = Arc::clone(&status);
+    // It refuses every tunnel, and answers for the plain endpoint itself.
+    let proxy = Server::start(move |request| {
+        let is_tunnel = request.line.starts_with("CONNECT ");
+        let plain = answers.load(Ordering::Relaxed);
+        reply(if is_tunnel { 403 } else { plain }, &[])
+    })
+    .await;
+    let (tunnelled, plain) = ("https://first.example", "http://second.example");
+    for (first, second) in [(tunnelled, plain), (plain, tunnelled)] {
+        let config = HttpTransportConfig {
+            proxy: ProxyConfig::Url(secret(&proxy.url())),
+            failover: vec![HttpEndpoint {
+                url: second.to_string(),
+                auth: None,
+            }],
+            ..HttpTransportConfig::sender(first)
+        };
+        let sender = sender(&config).await;
+        // A 422 from the plain endpoint ends a send, so with it first the tunnel
+        // isn't tried again.
+        for (answer, want, fault) in [
+            (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
+            (422, Got::Reject, Some(LinkFault::ProxyRefused)),
+            (200, Got::Ok, None),
+            (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
+        ] {
+            status.store(answer, Ordering::Relaxed);
+            let result = sender.send("ingest", "{}".into()).await;
+            assert_eq!(got(&result), want, "{first}, HTTP {answer}: {result:?}");
+            assert_eq!(sender.link_fault(), fault, "{first}, HTTP {answer}");
+            assert_eq!(
+                sender.is_healthy(),
+                fault.is_none(),
+                "{first}, HTTP {answer}"
+            );
+        }
+    }
+}
+
+/// A TLS failure inside the tunnel ends the proxy's refusal: the proxy opened it.
+#[cfg(feature = "transport-otlp")]
+#[tokio::test]
+async fn a_tls_failure_ends_a_proxys_refusal() {
+    use crate::transport::LinkFault;
+    use crate::transport::proxy::test_front::opening_proxy;
+
+    let target = Server::status(200).await;
+    let (untrusted, _) = tls_front(target.addr, &[b"http/1.1"]).await;
+    let (proxy, is_open) = opening_proxy(untrusted).await;
+    let sender = sender(&HttpTransportConfig {
+        proxy: ProxyConfig::Url(secret(&proxy)),
+        ..HttpTransportConfig::sender("https://localhost")
+    })
+    .await;
+    for (opens, want, fault) in [
+        (false, Got::Backpressured, LinkFault::ProxyRefused),
+        (true, Got::Hold, LinkFault::Misconfigured),
+    ] {
+        is_open.store(opens, std::sync::atomic::Ordering::Relaxed);
+        let result = sender.send("ingest", "{}".into()).await;
+        assert_eq!(got(&result), want, "{result:?}");
+        assert_eq!(sender.link_fault(), Some(fault), "{result:?}");
+    }
+}
+
+/// An endpoint that stores nothing is no fault while another stores the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failover_that_stores_the_body_leaves_no_link_fault() {
+    let first = Server::status(202).await;
+    let second = Server::start(|_| {
+        std::thread::sleep(Duration::from_millis(200)); // allow-sync-in-async: the stub answers from a plain function
+        reply(200, &[])
+    })
+    .await;
+    let config = HttpTransportConfig {
+        success_status: vec![200],
+        failover: vec![HttpEndpoint {
+            url: second.url(),
+            auth: None,
+        }],
+        ..HttpTransportConfig::sender(&first.url())
+    };
+    let sender = Arc::new(sender(&config).await);
+    let sending = tokio::spawn({
+        let sender = Arc::clone(&sender);
+        async move { sender.send("ingest", "{}".into()).await }
+    });
+    while !sending.is_finished() {
+        assert_eq!(sender.link_fault(), None);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(sending.await.unwrap().is_ok());
+    assert_eq!(first.seen().len(), 1);
+    assert!(sender.is_healthy());
+}
+
+/// A later endpoint's rejection doesn't hide that the first one stores nothing.
+#[tokio::test]
+async fn a_rejection_keeps_the_fault_before_it() {
+    let first = Server::status(202).await;
+    let second = Server::status(422).await;
+    let config = HttpTransportConfig {
+        success_status: vec![200],
+        failover: vec![HttpEndpoint {
+            url: second.url(),
+            auth: None,
+        }],
+        ..HttpTransportConfig::sender(&first.url())
+    };
+    let sender = sender(&config).await;
+    let result = sender.send("ingest", "{}".into()).await;
+    assert_eq!(got(&result), Got::Reject, "{result:?}");
+    let fault = crate::transport::LinkFault::StatusNotStored(202);
+    assert_eq!(sender.link_fault(), Some(fault));
+}
+
+/// An `http://` endpoint is reached from a host with no root certificates.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_endpoint_needs_no_root_store() {
+    let nothing = Some("/nonexistent");
+    temp_env::with_vars(
+        [("SSL_CERT_FILE", nothing), ("SSL_CERT_DIR", nothing)],
+        || {
+            assert!(reqwest::Client::builder().build().is_err(), "none here");
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let config = HttpTransportConfig::sender("http://127.0.0.1:9");
+            let built = runtime.block_on(HttpTransport::new(&config));
+            assert!(built.is_ok(), "{:?}", built.err());
+        },
+    );
+}
+
+/// A receiver's path without its `/` is a config error, and `recv_limited` ends
+/// at the record that takes the bodies to `max_bytes`.
+#[cfg(feature = "http-server")]
+#[tokio::test]
+async fn a_receiver_checks_its_path_and_keeps_to_a_byte_limit() {
+    use crate::transport::{RecvLimits, TransportReceiver as _};
+
+    let listening = |recv_path: &str| HttpTransportConfig {
+        listen: Some("127.0.0.1:0".to_string()),
+        recv_path: recv_path.to_string(),
+        ..HttpTransportConfig::default()
+    };
+    let error = build_error(&listening("ingest")).await;
+    assert!(error.contains("recv_path"), "{error}");
+
+    let receiver = sender(&listening("/ingest")).await;
+    let url = format!("http://{}", receiver.local_addr().unwrap());
+    let client = sender(&HttpTransportConfig::sender(&url)).await;
+    for _ in 0..3 {
+        assert!(client.send("ingest", "0123456789".into()).await.is_ok());
+    }
+    let limits = RecvLimits {
+        max_records: 10,
+        max_bytes: 15,
+    };
+    for want in [2, 1, 0] {
+        let got = receiver.recv_limited(limits).await.unwrap();
+        assert_eq!(got.records.len(), want);
+    }
 }
 
 /// Endpoints are tried in order, from the first on every send, until one
@@ -771,9 +1075,12 @@ async fn redirects_are_refused_unless_followed_within_the_origin() {
             },
             ..HttpTransportConfig::sender(&server.url())
         };
-        let result = sender(&config).await.send("ingest", "{}".into()).await;
+        let sender = sender(&config).await;
+        let result = sender.send("ingest", "{}".into()).await;
         let name = format!("follow={follow} same_origin={same_origin} {status}");
         assert_eq!(got(&result), want, "{name}: {result:?}");
+        let fault = (want != Got::Ok).then_some(crate::transport::LinkFault::Misconfigured);
+        assert_eq!(sender.link_fault(), fault, "{name}");
         let seen = server.seen();
         if want == Got::Ok {
             assert_eq!(seen.len(), 2, "{name}");
@@ -974,8 +1281,11 @@ async fn a_tls_refusal_holds_the_batch_once_no_endpoint_takes_it() {
             },
             ..HttpTransportConfig::sender(&urls[0])
         };
-        let result = sender(&config).await.send("ingest", "{}".into()).await;
+        let sender = sender(&config).await;
+        let result = sender.send("ingest", "{}".into()).await;
         assert_eq!(got(&result), want, "{ends:?}: {result:?}");
+        let fault = (want != Got::Ok).then_some(crate::transport::LinkFault::Misconfigured);
+        assert_eq!(sender.link_fault(), fault, "{ends:?}");
         if want == Got::Hold {
             let text = format!("{result:?}");
             assert!(text.contains(named), "{ends:?}: {text}");

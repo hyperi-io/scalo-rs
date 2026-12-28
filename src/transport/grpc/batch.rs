@@ -60,7 +60,7 @@ fn format_to_proto(format: PayloadFormat) -> proto::Format {
 /// `FORMAT_ARROW_IPC` has no scalo equivalent yet, so it collapses to
 /// [`PayloadFormat::Auto`] (the safe "detect later" default). An out-of-range
 /// enum value (forward-compat from a newer peer) likewise maps to `Auto`.
-fn format_from_proto(format: i32) -> PayloadFormat {
+pub(crate) fn format_from_proto(format: i32) -> PayloadFormat {
     match proto::Format::try_from(format) {
         Ok(proto::Format::Json) => PayloadFormat::Json,
         Ok(proto::Format::Msgpack) => PayloadFormat::MsgPack,

@@ -56,6 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 {"timestamp":"2026-12-18T19:46:39.629228684Z","level":"INFO","fields":{"message":"started","environment":"BareMetal","db_host":"db.local"},"target":"quickstart"}
 ```
 
+Saved you some time and integration? [Star it on GitHub](https://github.com/hyperi-io/scalo-rs).
+
 Every feature is listed in [docs/feature-flags.md](docs/feature-flags.md). A build with `transport-kafka` links librdkafka, and the native libraries a container needs are covered in [docs/deployment/native-deps.md](docs/deployment/native-deps.md).
 
 ## Wired together

@@ -119,10 +119,14 @@ impl HttpDlqInner {
 
         let refused =
             |e: &dyn std::fmt::Display| DlqError::BackendError(format!("HTTP DLQ TLS: {e}"));
-        let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(config.timeout_secs))
-            .redirect(redirects_with_the_body());
-        if crate::tls::is_https(&config.endpoint) {
+        let base = || {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(config.timeout_secs))
+                .redirect(redirects_with_the_body())
+        };
+        let mut builder = base();
+        let is_https = crate::tls::is_https(&config.endpoint);
+        if is_https {
             let tls = config
                 .tls
                 .client_tls()
@@ -138,8 +142,16 @@ impl HttpDlqInner {
                 builder = builder.redirect(origins.redirects(redirects_with_the_body()));
             }
         }
+        // Plain text can be redirected to `https://`, so it has the host's roots,
+        // and none on a host without a root store.
         let client = builder
             .build()
+            .or_else(|e| {
+                if is_https {
+                    return Err(e);
+                }
+                base().tls_certs_only([]).build()
+            })
             .map_err(|e| DlqError::BackendError(format!("failed to build HTTP DLQ client: {e}")))?;
 
         Ok(Self {
@@ -394,6 +406,24 @@ pub(super) async fn limited(limit: usize) -> (String, Arc<Mutex<Vec<u8>>>, Arc<A
 mod tests {
     use super::*;
 
+    /// An `http://` endpoint is reached from a host with no root certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plain_endpoint_needs_no_root_store() {
+        let nothing = Some("/nonexistent");
+        temp_env::with_vars(
+            [("SSL_CERT_FILE", nothing), ("SSL_CERT_DIR", nothing)],
+            || {
+                assert!(reqwest::Client::builder().build().is_err(), "none here");
+                let built = HttpDlqInner::new(&HttpDlqConfig {
+                    endpoint: "http://127.0.0.1:9/dlq".to_string(),
+                    ..HttpDlqConfig::default()
+                });
+                assert!(built.is_ok(), "{:?}", built.err());
+            },
+        );
+    }
+
     /// An `https://` endpoint builds its TLS from the `tls` section, so a
     /// mistake in it fails the build, and an `http://` one builds none.
     #[test]
@@ -562,6 +592,34 @@ mod tests {
             let sent = backend.send_batch(&entries_of(&[10])).await;
             assert_eq!(sent.is_ok(), delivered, "{redirect}: {sent:?}");
         }
+    }
+
+    /// An `http://` endpoint may redirect to `https://`, whose certificate the
+    /// host's roots vouch for.
+    #[cfg(all(target_os = "linux", feature = "http"))]
+    #[tokio::test]
+    async fn a_redirect_to_https_is_trusted_by_the_hosts_roots() {
+        let ca = crate::tls::test_pki::TestCa::new("dlq redirect");
+        let versions = [&rustls::version::TLS13];
+        let secure = crate::tls::test_pki::https_server(&ca.server("dlq"), &versions, "").await;
+        let redirect = format!(
+            "307 Temporary Redirect\r\nlocation: https://localhost:{}/",
+            secure.port()
+        );
+        let redirect: &'static str = redirect.leak();
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/dlq", plain.local_addr().unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let roots = dir.path().join("ca.pem");
+        tokio::fs::write(&roots, ca.pem()).await.unwrap();
+        let mut backend = temp_env::with_vars(
+            [("SSL_CERT_FILE", Some(roots)), ("SSL_CERT_DIR", None)],
+            || backend_at(endpoint),
+        );
+        tokio::spawn(async move { serve_one(&plain, |_| redirect).await });
+        let sent = backend.send_batch(&entries_of(&[10])).await;
+        assert!(sent.is_ok(), "{sent:?}");
     }
 
     #[test]

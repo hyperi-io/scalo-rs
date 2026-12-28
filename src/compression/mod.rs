@@ -45,6 +45,11 @@ mod async_decode;
 mod engine;
 #[cfg(feature = "compression")]
 mod gzip_codec;
+#[cfg(any(
+    feature = "compression",
+    all(feature = "transport-otlp", feature = "http-server")
+))]
+pub(crate) mod limited;
 #[cfg(feature = "compression")]
 mod lz4_codec;
 #[cfg(feature = "compression-snappy")]

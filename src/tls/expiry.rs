@@ -108,7 +108,7 @@ impl ExpiryWatch {
         if unread > 0 {
             tracing::warn!(
                 listener = self.listener,
-                certificate = role.label(),
+                role = role.label(),
                 unread,
                 "Can't read when a TLS certificate expires"
             );
@@ -162,7 +162,7 @@ impl ExpiryWatch {
                 };
                 tracing::warn!(
                     listener = self.listener,
-                    certificate = role.label(),
+                    role = role.label(),
                     subject = first.subject,
                     sha256 = first.sha256,
                     days_left,

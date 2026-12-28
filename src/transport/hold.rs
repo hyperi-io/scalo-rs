@@ -47,6 +47,29 @@ pub fn hold_budget(max_hold: Duration, sender_deadline: Option<Duration>) -> Dur
     max_hold.min(deadline.saturating_sub(margin))
 }
 
+/// A `grpc-timeout` value, read as tonic's server reads it: at most 8 digits
+/// and a unit of H, M, S, m, u or n.
+#[cfg(any(
+    feature = "transport-grpc",
+    all(feature = "transport-otlp", feature = "http-server")
+))]
+pub(crate) fn grpc_timeout(value: &str) -> Option<Duration> {
+    let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
+    if digits.is_empty() || digits.len() > 8 {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(n * 3_600),
+        "M" => Duration::from_secs(n * 60),
+        "S" => Duration::from_secs(n),
+        "m" => Duration::from_millis(n),
+        "u" => Duration::from_micros(n),
+        "n" => Duration::from_nanos(n),
+        _ => return None,
+    })
+}
+
 /// Hold times and next-hop deadlines for a chain of hops that each hold their
 /// sender's answer until the next hop has the records.
 ///
