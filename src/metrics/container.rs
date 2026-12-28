@@ -63,17 +63,14 @@ impl ContainerMetrics {
 
     /// Update container metrics.
     pub fn update(&self) {
-        // Memory limit
         if let Some(limit) = self.read_memory_limit() {
             metrics::gauge!("container_memory_limit_bytes").set(limit as f64);
         }
 
-        // Memory usage
         if let Some(usage) = self.read_memory_usage() {
             metrics::gauge!("container_memory_usage_bytes").set(usage as f64);
         }
 
-        // CPU limit
         if let Some(cores) = self.read_cpu_limit() {
             metrics::gauge!("container_cpu_limit_cores").set(cores);
         }
@@ -84,7 +81,6 @@ impl ContainerMetrics {
         match self.cgroup_version {
             CgroupVersion::V2 => read_cgroup_value(&Cgroups::own().limited().join("memory.max")),
             CgroupVersion::V1 => {
-                // cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
                 read_cgroup_value(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
             }
             CgroupVersion::Unknown => None,
@@ -98,7 +94,6 @@ impl ContainerMetrics {
                 read_cgroup_value(&Cgroups::own().limited().join("memory.current"))
             }
             CgroupVersion::V1 => {
-                // cgroup v1: /sys/fs/cgroup/memory/memory.usage_in_bytes
                 read_cgroup_value(Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
             }
             CgroupVersion::Unknown => None,
