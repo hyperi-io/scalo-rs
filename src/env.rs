@@ -15,6 +15,8 @@
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
+use crate::cgroup::Cgroups;
+
 /// Runtime environment types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Environment {
@@ -202,9 +204,10 @@ pub struct RuntimeContext {
     pub node_name: Option<String>,
     /// Container ID (from `HOSTNAME` in container environments).
     pub container_id: Option<String>,
-    /// cgroup memory limit in bytes (`None` if unlimited or bare metal).
+    /// The lowest cgroup v2 memory limit in bytes, of a container or a systemd
+    /// service (`None` if unlimited).
     pub memory_limit_bytes: Option<u64>,
-    /// cgroup CPU quota in cores (`None` if unlimited or bare metal).
+    /// The lowest cgroup v2 CPU quota in cores (`None` if unlimited).
     pub cpu_quota_cores: Option<f64>,
 }
 
@@ -240,18 +243,10 @@ impl RuntimeContext {
             None
         };
 
-        // cgroup resource limits (container environments only)
-        let memory_limit_bytes = if environment.is_container() {
-            read_cgroup_memory_limit()
-        } else {
-            None
-        };
-
-        let cpu_quota_cores = if environment.is_container() {
-            read_cgroup_cpu_quota()
-        } else {
-            None
-        };
+        // A container's or a systemd service's.
+        let cgroups = Cgroups::own();
+        let memory_limit_bytes = cgroups.memory_max();
+        let cpu_quota_cores = cgroups.cpu_cores();
 
         Self {
             environment,
@@ -305,38 +300,6 @@ pub fn runtime_context() -> &'static RuntimeContext {
 /// commit.
 #[cfg(any(feature = "shutdown", feature = "deployment"))]
 pub(crate) const DEFAULT_TERMINATION_GRACE_SECONDS: u32 = 45;
-
-// =============================================================================
-// cgroup resource limit helpers
-// =============================================================================
-
-/// Read cgroup v2 memory limit (returns None if unlimited or not in a cgroup).
-fn read_cgroup_memory_limit() -> Option<u64> {
-    let content = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
-    let trimmed = content.trim();
-    if trimmed == "max" {
-        return None; // No limit set
-    }
-    trimmed.parse::<u64>().ok()
-}
-
-/// Read cgroup v2 CPU quota as fractional cores (returns None if unlimited).
-///
-/// Reads `/sys/fs/cgroup/cpu.max` which contains `quota period` (e.g. "200000 100000" = 2 cores).
-fn read_cgroup_cpu_quota() -> Option<f64> {
-    let content = std::fs::read_to_string("/sys/fs/cgroup/cpu.max").ok()?;
-    let parts: Vec<&str> = content.split_whitespace().collect();
-    if parts.len() < 2 || parts[0] == "max" {
-        return None; // No limit
-    }
-    let quota: f64 = parts[0].parse().ok()?;
-    let period: f64 = parts[1].parse().ok()?;
-    if period > 0.0 {
-        Some(quota / period)
-    } else {
-        None
-    }
-}
 
 // =============================================================================
 // Helm detection and app env helpers
@@ -1243,22 +1206,6 @@ mod tests {
         assert!(!ctx.is_kubernetes());
         assert!(!ctx.is_container());
         assert!(ctx.is_bare_metal());
-    }
-
-    // --- cgroup helper tests ---
-
-    #[test]
-    fn test_read_cgroup_memory_limit_returns_option() {
-        // On bare metal, returns None (no cgroup). On container, returns Some.
-        let limit = read_cgroup_memory_limit();
-        // Just verify it doesn't panic -- result depends on environment
-        let _ = limit;
-    }
-
-    #[test]
-    fn test_read_cgroup_cpu_quota_returns_option() {
-        let quota = read_cgroup_cpu_quota();
-        let _ = quota;
     }
 
     #[test]

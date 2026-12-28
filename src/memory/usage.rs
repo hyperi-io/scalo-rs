@@ -21,10 +21,11 @@
 //!
 //! Six sources, tried in that order of fidelity to the kill decision:
 //!
-//! - **cgroup v2** `memory.current` less `inactive_file`.
+//! - **cgroup v2** `memory.current` less `inactive_file`, of the cgroup with
+//!   the lowest limit.
 //! - **cgroup v1** `memory.usage_in_bytes` less `total_inactive_file`.
 //! - **`/proc/self/status`** `VmRSS` -- this process alone, for a Linux host
-//!   running no cgroup memory controller.
+//!   running no cgroup memory controller, or with no limit on this process.
 //! - **working set** -- this process's resident pages on Windows, from
 //!   `GetProcessMemoryInfo`.
 //! - **task info** -- this process's resident size on macOS, from
@@ -36,9 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// cgroup v2 mount root, which inside a container namespace is the container's
-/// own cgroup. Same root the limit reader uses.
-const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+use crate::cgroup::Cgroups;
 
 /// cgroup v1 memory-controller root.
 const CGROUP_V1_MEMORY_ROOT: &str = "/sys/fs/cgroup/memory";
@@ -81,7 +80,7 @@ impl UsageSource {
     #[must_use]
     pub fn detect() -> Self {
         Self::detect_in(
-            Path::new(CGROUP_V2_ROOT),
+            Cgroups::own().tightest(),
             Path::new(CGROUP_V1_MEMORY_ROOT),
             Path::new(PROC_SELF),
         )

@@ -72,12 +72,24 @@ struct Held {
 }
 
 impl Held {
+    /// Hold these instead. A first to expire that stays the same goes on being
+    /// warned about once a day.
+    fn replace(&mut self, mut expiries: Vec<Expiry>) {
+        expiries.sort_by_key(|e| e.at);
+        if expiries.first() != self.expiries.first() {
+            self.warned = None;
+        }
+        self.expiries = expiries;
+    }
+
     /// The first to expire and how many are within [`WARN_FROM`], when a
     /// warning is due at `now`.
     fn warning(&mut self, now: i64) -> Option<(&Expiry, usize)> {
         let near = |e: &&Expiry| e.at.saturating_sub(now) < WARN_FROM;
         let count = self.expiries.iter().take_while(near).count();
-        if count == 0 || self.warned.is_some_and(|at| now.saturating_sub(at) < DAY) {
+        // A warning from after `now` was before the clock was set back.
+        let is_recent = |at| (0..DAY).contains(&now.saturating_sub(at));
+        if count == 0 || self.warned.is_some_and(is_recent) {
             return None;
         }
         self.warned = Some(now);
@@ -101,9 +113,9 @@ impl ExpiryWatch {
     }
 
     /// Replaces the certificates held for `role`. The next
-    /// [`report`](Self::report) warns about them again.
+    /// [`report`](Self::report) warns about a new first to expire.
     pub(super) fn hold(&self, role: Role, certs: &[CertificateDer<'_>]) {
-        let mut expiries: Vec<Expiry> = certs.iter().filter_map(Expiry::of).collect();
+        let expiries: Vec<Expiry> = certs.iter().filter_map(Expiry::of).collect();
         let unread = certs.len() - expiries.len();
         if unread > 0 {
             tracing::warn!(
@@ -113,16 +125,12 @@ impl ExpiryWatch {
                 "Can't read when a TLS certificate expires"
             );
         }
-        expiries.sort_by_key(|e| e.at);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if expiries.is_empty() {
             // Under the lock, so a report can't put the last certificate's date back.
             self.publish(role, f64::NAN);
         }
-        held[role as usize] = Held {
-            expiries,
-            warned: None,
-        };
+        held[role as usize].replace(expiries);
     }
 
     #[cfg_attr(
@@ -178,19 +186,21 @@ impl ExpiryWatch {
 mod tests {
     use super::*;
 
-    /// Certificates that expire on day 100 and day 110 warn once a day from
-    /// day 70, name the first of them, and go on after it expires.
-    #[test]
-    fn a_warning_comes_once_a_day_from_thirty_days_out() {
-        let expiry = |day: i64| Expiry {
+    fn expiry(day: i64) -> Expiry {
+        Expiry {
             at: day * DAY,
             subject: format!("CN=day {day}"),
             sha256: String::new(),
-        };
-        let mut held = Held {
-            expiries: vec![expiry(100), expiry(110)],
-            warned: None,
-        };
+        }
+    }
+
+    /// Certificates that expire on day 100 and day 110 warn once a day from
+    /// day 70, name the first of them, and go on after it expires, whichever way
+    /// the clock is set.
+    #[test]
+    fn a_warning_comes_once_a_day_from_thirty_days_out() {
+        let mut held = Held::default();
+        held.replace(vec![expiry(110), expiry(100)]);
         for (now, want) in [
             (70 * DAY, None),
             (70 * DAY + 1, Some(1)),
@@ -198,12 +208,32 @@ mod tests {
             (71 * DAY + 1, Some(1)),
             (81 * DAY, Some(2)),
             (101 * DAY, Some(2)),
+            (75 * DAY, Some(1)),
+            (75 * DAY + 1, None),
         ] {
             let warned = held.warning(now).map(|(first, count)| {
                 assert_eq!(first.subject, "CN=day 100", "{now}");
                 count
             });
             assert_eq!(warned, want, "at {now}");
+        }
+    }
+
+    /// A reload warns again only about another certificate.
+    #[test]
+    fn a_reload_warns_again_about_a_new_first_to_expire() {
+        let now = 95 * DAY;
+        let mut held = Held::default();
+        for (days, want) in [
+            (vec![100], true),
+            (vec![100], false),
+            (vec![120, 100], false),
+            (vec![99, 100], true),
+            (vec![], false),
+            (vec![99], true),
+        ] {
+            held.replace(days.iter().copied().map(expiry).collect());
+            assert_eq!(held.warning(now).is_some(), want, "{days:?}");
         }
     }
 }

@@ -85,7 +85,7 @@ Out of CPU, the work runs slower. Out of memory, the kernel OOM-kills the pod an
 
 ## The memory signal: max, high and PSI
 
-The HARD memory source reads the container's cgroup v2 files, never host `used/total`, which on a shared node says nothing about this pod's limit.
+The HARD memory source reads the cgroup v2 files of the container or systemd service, never host `used/total`, which on a shared node says nothing about this pod's limit.
 
 - `memory.max` is the hard ceiling, past which the kernel OOM-kills the pod. The guard's ratio is `(memory.current - inactive_file) / (0.85 * memory.max)`, so the default `pause_above` of 0.80 arms at 68% of `memory.max`.
 - `memory.high` is the soft throttle, where the kernel reclaims hard and throttles allocations before any OOM-kill. Below `0.85 * memory.max` it becomes the guard's limit, so the brake arms before the throttle's latency cliff. The worker-pool scaler's `detect_memory_pressure()` takes the worst of `current/max` and `current/high`, without the headroom.
