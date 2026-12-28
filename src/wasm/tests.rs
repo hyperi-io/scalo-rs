@@ -710,7 +710,7 @@ fn a_plugin_loads_from_a_path_named_after_its_file() {
 }
 
 /// A pull from a real registry, through the shared test containers.
-#[cfg(all(feature = "wasm-oci", feature = "deployment-test-support"))]
+#[cfg(all(feature = "wasm-oci", feature = "deployment-test-support", unix))]
 mod registry {
     use std::time::Duration;
 
