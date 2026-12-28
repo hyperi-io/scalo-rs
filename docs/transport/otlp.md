@@ -71,7 +71,7 @@ The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, e
 
 A collector answer maps to a `SendResult` like this:
 
-- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0.
+- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0. An HTTP 2xx with a body over 1 MiB, or one that isn't an OTLP answer, is `Ok` and a run of them logs one warning.
 - HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` or `RetryInfo`, else `Backpressured`.
 - gRPC `RESOURCE_EXHAUSTED` with `RetryInfo`: `RetryAfter(wait)`, even when the message names a size.
 - HTTP 413, a proxy's 413 under gRPC (`UNKNOWN` or `INTERNAL`), and gRPC `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` whose message names a size: `Reject(MessageTooLarge)`, once the block is down to one record ([Size](#size)).

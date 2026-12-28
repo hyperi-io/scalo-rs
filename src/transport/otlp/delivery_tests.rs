@@ -707,6 +707,43 @@ async fn an_answer_cut_short_is_no_delivery() {
     }
 }
 
+/// An answer that is too long or isn't an OTLP one took the export, and a run of
+/// them is logged once.
+#[cfg(feature = "logger")]
+#[tokio::test]
+async fn a_run_of_unreadable_answers_is_logged_once() {
+    use opentelemetry_proto::tonic::collector::logs::v1::{
+        ExportLogsPartialSuccess, ExportLogsServiceResponse,
+    };
+    use prost::Message as _;
+
+    let over = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 1,
+            error_message: "x".repeat(super::MAX_RESPONSE_BYTES),
+        }),
+    };
+    let other = b"\x01ab".to_vec();
+    let answers = [other.clone(), over.encode_to_vec(), Vec::new(), other];
+    let left = Arc::new(Mutex::new(answers.to_vec()));
+    let app =
+        axum::Router::new().fallback(move || std::future::ready(left.lock().unwrap().remove(0)));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(socket, app).await });
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let writer = Mutex::new(file.reopen().unwrap());
+    let subscriber = tracing_subscriber::fmt().with_writer(writer).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let sender = OtlpTransport::new(&config(OtlpProtocol::Http, addr)).unwrap();
+    for _ in answers {
+        assert!(sender.send_batch(&records(&["{}"])).await.is_ok());
+    }
+    let log = tokio::fs::read_to_string(file.path()).await.unwrap();
+    assert_eq!(log.matches("aren't counted").count(), 2, "{log}");
+}
+
 /// A TLS failure inside the tunnel ends the proxy's refusal: the proxy opened it.
 #[cfg(feature = "transport-http")]
 #[tokio::test]

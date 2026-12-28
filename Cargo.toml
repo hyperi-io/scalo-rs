@@ -324,7 +324,7 @@ metrics-exporter-prometheus = { version = ">=0.18.3, <0.19", default-features = 
 crossbeam-epoch = { version = ">=0.9.21, <0.10", optional = true }
 metrics-util = { version = ">=0.20.4, <0.21", optional = true }
 metrics-exporter-opentelemetry = { version = ">=0.2.2, <0.2.3", optional = true }
-sysinfo = { version = ">=0.40.5, <0.41", optional = true }
+sysinfo = { version = ">=0.40.5, <0.41", default-features = false, features = ["system"], optional = true }
 
 tokio = { version = ">=1.55.0, <2", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal", "fs", "io-std", "io-util"], optional = true }
 tokio-util = { version = ">=0.7.20, <0.8", optional = true }
