@@ -3394,7 +3394,7 @@ pub(in crate::transport) mod tests {
                 .start()
                 .await;
             assert_eq!(started.is_ok(), want == 1, "{listen}");
-            assert_eq!(pressure.source_count(), want, "{listen}");
+            assert_eq!(pressure.snapshot().sources.len(), want, "{listen}");
         }
     }
 

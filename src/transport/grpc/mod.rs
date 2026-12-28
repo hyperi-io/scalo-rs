@@ -4123,12 +4123,12 @@ mod tests {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = taken.local_addr().map(|addr| (taken, addr)).unwrap();
         assert!(start(taken.1.to_string()).await.is_err());
-        assert_eq!(pressure.source_count(), 0);
+        assert_eq!(pressure.snapshot().sources.len(), 0);
         assert_eq!(bounded::max_entries(), bounded::DEFAULT_MAX_BATCH_RECORDS);
 
         for _ in 0..3 {
             let server = start("127.0.0.1:0".to_string()).await.unwrap();
-            assert_eq!(pressure.source_count(), 1);
+            assert_eq!(pressure.snapshot().sources.len(), 1);
             assert_eq!(bounded::max_entries(), 7);
             server.close().await.unwrap();
         }

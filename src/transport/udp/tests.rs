@@ -926,6 +926,10 @@ async fn the_factory_wants_delivery_none() {
     };
     let listening = config(DeliveryRequirement::default(), listening);
     let receiver = AnyReceiver::from_transport_config(&listening).await;
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "AnyReceiver has one variant when this is the only transport"
+    )]
     let AnyReceiver::Udp(receiver) = receiver.unwrap() else {
         panic!("not a UDP receiver");
     };

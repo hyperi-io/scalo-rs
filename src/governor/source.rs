@@ -455,11 +455,6 @@ impl UnifiedPressure {
         sources.push(source);
     }
 
-    #[cfg(test)]
-    pub(crate) fn source_count(&self) -> usize {
-        self.sources.read().len()
-    }
-
     /// Combined pressure level in `[0.0, 1.0]`.
     ///
     /// `hard_max` = max raw reading over HARD sources (never weighted,
