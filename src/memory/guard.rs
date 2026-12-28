@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use super::cgroup;
 use super::lease::{Charge, MemoryLease};
 use super::usage::{Admission, Usage, UsageReader, UsageSource};
+use crate::cgroup::Cgroups;
 
 /// Process-wide total-heap byte source, set once at startup.
 ///
@@ -376,7 +377,14 @@ impl MemoryGuard {
     /// then applies `cgroup_headroom` factor to leave room for process overhead.
     #[must_use]
     pub fn new(config: MemoryGuardConfig) -> Self {
-        Self::with_usage_source(config, UsageSource::detect())
+        let is_set = config.limit_bytes > 0;
+        Self::build(config, |limit, headroom| {
+            if is_set {
+                UsageReader::new(UsageSource::detect_alone())
+            } else {
+                UsageReader::under(Cgroups::own(), limit, headroom)
+            }
+        })
     }
 
     /// Create a memory guard reading usage from `source` instead of the
@@ -384,12 +392,12 @@ impl MemoryGuard {
     /// picks the wrong cgroup.
     #[must_use]
     pub fn with_usage_source(config: MemoryGuardConfig, source: UsageSource) -> Self {
-        Self::with_usage_reader(config, UsageReader::new(source))
+        Self::build(config, |_, _| UsageReader::new(source))
     }
 
-    /// Create a memory guard around a usage reader already built, so a test
-    /// can choose how long the reader reuses each reading.
-    fn with_usage_reader(config: MemoryGuardConfig, usage: UsageReader) -> Self {
+    /// Create a memory guard with the usage reader `usage` makes for its limit
+    /// and headroom.
+    fn build(config: MemoryGuardConfig, usage: impl FnOnce(u64, f64) -> UsageReader) -> Self {
         // Defensive: a non-finite / out-of-range threshold or headroom would
         // produce a zero/NaN limit and a divide-by-zero pressure ratio. Clamp
         // to the safe default and log loudly. Callers wanting hard rejection
@@ -417,6 +425,7 @@ impl MemoryGuard {
         // Never permit a zero effective limit: every pressure calculation
         // divides by it.
         let limit_bytes = raw_limit.max(1);
+        let usage = usage(limit_bytes, cgroup_headroom);
 
         let usage_source = source_name(usage.source());
         let usage_bytes = larger(heap_bytes(), usage.read());
@@ -932,12 +941,13 @@ mod tests {
             return;
         };
         let headroom = 32 * 1024 * 1024;
-        let guard = MemoryGuard::with_usage_reader(
+        let reader = UsageReader::with_interval(source, EVERY_CALL);
+        let guard = MemoryGuard::build(
             MemoryGuardConfig {
                 limit_bytes: before + headroom,
                 ..Default::default()
             },
-            UsageReader::with_interval(source, EVERY_CALL),
+            |_, _| reader,
         );
         assert!(
             guard.try_reserve(1024 * 1024),
@@ -973,12 +983,13 @@ mod tests {
     /// only be refused by the ledger of bytes taken since that reading, which
     /// is re-sampled after `interval`.
     fn ledger_guard(dir: &tempfile::TempDir, interval: Duration) -> MemoryGuard {
-        MemoryGuard::with_usage_reader(
+        let source = UsageSource::CgroupV2(dir.path().to_path_buf());
+        MemoryGuard::build(
             MemoryGuardConfig {
                 limit_bytes: 10 * 1024 * 1024,
                 ..Default::default()
             },
-            UsageReader::with_interval(UsageSource::CgroupV2(dir.path().to_path_buf()), interval),
+            |_, _| UsageReader::with_interval(source, interval),
         )
     }
 

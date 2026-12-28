@@ -388,7 +388,12 @@ impl NdjsonWriter {
     /// Rename the live file away and open a fresh one. A failed rename
     /// reopens the live file to write on into, and holds rotation off with
     /// backoff.
-    fn rotate(&self, target: &mut Target, trigger: Trigger) -> Result<(), std::io::Error> {
+    fn rotate(
+        &self,
+        target: &mut Target,
+        trigger: Trigger,
+        incoming: usize,
+    ) -> Result<(), std::io::Error> {
         let from_len = target.file.as_ref().map_or_default(LiveFile::len);
         target.file = None;
         let rotated = match rotating::rename_live(&self.file_path, self.config.write.naming) {
@@ -431,6 +436,7 @@ impl NdjsonWriter {
         let retention = Retention {
             config: &self.config,
             label: &self.label,
+            incoming,
             on_delete: self.on_delete,
         };
         retention.apply(&self.file_path);
@@ -459,7 +465,7 @@ impl NdjsonWriter {
                 if held {
                     target.rotate.schedule_next(Instant::now());
                 }
-                self.rotate(target, trigger)?;
+                self.rotate(target, trigger, bytes.len())?;
             }
         }
         let live = target.file.as_mut().ok_or_else(not_open)?;

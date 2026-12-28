@@ -22,6 +22,7 @@
 use std::fs;
 use std::path::Path;
 
+use super::usage::UsageSource;
 use crate::cgroup::Cgroups;
 
 /// Detect the memory limit for this process.
@@ -63,9 +64,10 @@ pub fn detect_memory_high() -> Option<u64> {
 /// Detect this container's or service's own memory pressure as a 0.0-1.0+
 /// usage fraction.
 ///
-/// Returns the WORST of `current/max` and `current/high` (v2), so the signal
-/// rises as a cgroup this process is in approaches EITHER the hard OOM ceiling or the soft
-/// throttle, whichever is nearer. Falls back to v1 `usage/limit`. `None` when
+/// Returns the worst of usage over `memory.max` and over `memory.high` in each
+/// cgroup this process is in (v2), so the signal rises as any of them nears a
+/// limit. Usage leaves out the inactive page cache, which the kernel reclaims
+/// first. Falls back to v1 `usage/limit`. `None` when
 /// no cgroup memory limit is in force (bare metal, or `memory.max == max`), in
 /// which case callers fall back to a process/host signal.
 ///
@@ -77,9 +79,11 @@ pub fn detect_memory_pressure() -> Option<f64> {
     // v1 has usage and limit only, no `memory.high`.
     let v1 = || {
         let limit = read_cgroup_v1_limit().filter(|&limit| limit > 0)?;
-        Some(read_cgroup_v1_current()? as f64 / limit as f64)
+        let used = UsageSource::CgroupV1("/sys/fs/cgroup/memory".into()).read()?;
+        Some(used as f64 / limit as f64)
     };
-    Cgroups::own().memory_pressure().or_else(v1)
+    let used = |at: &Path| UsageSource::CgroupV2(at.to_path_buf()).read();
+    Cgroups::own().memory_pressure(used).or_else(v1)
 }
 
 /// Memory PSI stall fraction: cgroup v2 `memory.pressure` `some avg10`, as a
@@ -117,14 +121,6 @@ fn read_memory_psi_some_avg10_at(root: &Path) -> Option<f64> {
         return None;
     }
     Some((avg10 / 100.0).clamp(0.0, 1.0))
-}
-
-fn read_cgroup_v1_current() -> Option<u64> {
-    fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
 }
 
 fn read_cgroup_v1_limit() -> Option<u64> {

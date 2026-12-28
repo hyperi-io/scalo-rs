@@ -75,7 +75,10 @@ impl FileDlqInner {
         check: impl FnOnce(&NdjsonWriter) -> std::io::Result<()>,
     ) -> Result<Self, DlqError> {
         let writer_config = config.to_writer_config();
-        let writer = NdjsonWriter::new(&writer_config, service_name, "dlq.ndjson", "dlq")
+        // Other services can share the folder above, so the DLQ's own mode isn't its.
+        let above = config.path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        let writer = above
+            .and_then(|()| NdjsonWriter::new(&writer_config, service_name, "dlq.ndjson", "dlq"))
             .and_then(|writer| check(&writer).map(|()| writer))
             .map_err(|e| {
                 DlqError::File(format!(
@@ -309,7 +312,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let config = FileDlqConfig {
                 write,
-                ..cfg(dir.path())
+                ..cfg(&dir.path().join("spool/dlq"))
             };
             let mut backend = FileDlqInner::new(&config, "svc").expect("create");
             let entry = DlqEntry::new("svc", "refused", b"a".to_vec());
@@ -318,7 +321,16 @@ mod tests {
                 let meta = std::fs::metadata(dir.path().join(path)).expect("stat");
                 meta.permissions().mode() & 0o777
             };
-            assert_eq!((mode("svc"), mode("svc/dlq.ndjson")), want);
+            std::fs::create_dir(dir.path().join("plain")).expect("create");
+            let shared = mode("plain");
+            assert_eq!(mode("spool"), shared, "the folder above has the umask's");
+            // The umask holds back what it does for any other folder.
+            let (folder, file) = (want.0 & shared, want.1 & shared);
+            assert_eq!(mode("spool/dlq"), folder);
+            assert_eq!(
+                (mode("spool/dlq/svc"), mode("spool/dlq/svc/dlq.ndjson")),
+                (folder, file)
+            );
         }
     }
 

@@ -283,16 +283,17 @@ impl FileWriterConfig {
     ///
     /// # Errors
     ///
-    /// `max_total_bytes` no larger than `max_bytes`. Under `numbered`, a
+    /// `max_total_bytes` under twice `max_bytes`, which has no room for a full
+    /// rotated file beside the live one. Under `numbered`, a
     /// `compress_rotated` codec, or an age limit, since numbered names carry no
     /// date.
     pub(crate) fn check_retention(&self) -> Result<(), String> {
         if let (Some(total), Some(max)) = (self.write.total(), self.write.max_bytes)
-            && total <= max
+            && total < max.saturating_mul(2)
         {
             return Err(format!(
-                "max_total_bytes {total} leaves no room for a rotated file beside \
-                 max_bytes {max}; set it higher"
+                "max_total_bytes {total} has no room for a rotated file beside the live one; \
+                 set it to at least twice max_bytes {max}"
             ));
         }
         if self.write.naming != RotatedNaming::Numbered {
@@ -453,12 +454,12 @@ mod tests {
                 Some("max_age_days 30"),
             ),
             ("stamped takes both", FileWriterConfig::default(), None),
-            ("a total with room", total(Some(9), 10), None),
+            ("a total with room", total(Some(5), 10), None),
             ("a total and no size", total(None, 10), None),
             ("no total", total(Some(10), 0), None),
             (
                 "a total with none",
-                total(Some(10), 10),
+                total(Some(6), 10),
                 Some("max_total_bytes 10"),
             ),
         ];

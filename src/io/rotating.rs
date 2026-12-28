@@ -607,6 +607,8 @@ pub(crate) type OnDelete = fn(lines: u64, by: Limit);
 pub(super) struct Retention<'a> {
     pub(super) config: &'a FileWriterConfig,
     pub(super) label: &'a str,
+    /// Bytes about to be written to the new live file.
+    pub(super) incoming: usize,
     /// Set, each file is read for its lines before it goes.
     pub(super) on_delete: Option<OnDelete>,
 }
@@ -630,13 +632,16 @@ impl Retention<'_> {
         let Some(total) = self.config.write.total() else {
             return;
         };
-        // The live file can grow to its own limit before the next rotation.
+        // The live file can grow to its own limit before the next rotation, or
+        // past it by one write.
         let live_most = self.config.write.rotates_at().unwrap_or(0);
-        let room = total.saturating_sub(live_most);
+        let incoming = u64::try_from(self.incoming).unwrap_or(u64::MAX);
+        let room = total.saturating_sub(live_most.max(incoming));
         let mut used = 0_u64;
-        for path in kept {
+        for (index, path) in kept.into_iter().enumerate() {
             used = used.saturating_add(fs::metadata(&path).map_or(0, |meta| meta.len()));
-            if used > room {
+            // The newest stays whatever its size, until one is newer.
+            if index > 0 && used > room {
                 self.delete(&path, Limit::Size);
             }
         }
@@ -645,10 +650,10 @@ impl Retention<'_> {
     fn delete(self, path: &Path, by: Limit) {
         let label = self.label;
         let lines = self.on_delete.map(|on_delete| {
-            let lines = count_lines(path).unwrap_or_else(|e| {
-                warn!(label, path = %path.display(), error = %e, "could not count a rotated file's lines");
-                0
-            });
+            let (lines, ended) = count_lines(path);
+            if let Err(e) = ended {
+                warn!(label, path = %path.display(), lines, error = %e, "counted only some of a rotated file's lines");
+            }
             (on_delete, lines)
         });
         match fs::remove_file(path) {
@@ -665,8 +670,17 @@ impl Retention<'_> {
     }
 }
 
-/// The lines in a rotated file, decompressed where its name says so.
-fn count_lines(path: &Path) -> io::Result<u64> {
+/// The lines in a rotated file, decompressed where its name says so, up to the
+/// first error.
+fn count_lines(path: &Path) -> (u64, io::Result<()>) {
+    let mut lines = 0;
+    let ended = each_chunk(path, |chunk| {
+        lines += memchr::memchr_iter(b'\n', chunk).count() as u64;
+    });
+    (lines, ended)
+}
+
+fn each_chunk(path: &Path, mut read: impl FnMut(&[u8])) -> io::Result<()> {
     let extension = path.extension().and_then(OsStr::to_str);
     let codec = Codec::ALL
         .into_iter()
@@ -676,15 +690,14 @@ fn count_lines(path: &Path) -> io::Result<u64> {
         COUNT_CHUNK,
         Compression::new(codec).decoder(File::open(path)?)?,
     );
-    let mut lines = 0_u64;
     loop {
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
-            return Ok(lines);
+            return Ok(());
         }
-        lines += memchr::memchr_iter(b'\n', chunk).count() as u64;
-        let read = chunk.len();
-        reader.consume(read);
+        read(chunk);
+        let len = chunk.len();
+        reader.consume(len);
     }
 }
 
@@ -739,6 +752,8 @@ fn retain_stamped(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathB
             }
         }
     }
+    // A copy a crash left beside its original has just been replaced.
+    kept.dedup();
     Ok(kept)
 }
 

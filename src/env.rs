@@ -215,7 +215,8 @@ impl RuntimeContext {
     /// Detect the full runtime context.
     ///
     /// Reads environment variables and filesystem signals. Safe to call
-    /// on bare metal -- fields will be `None` when not in a container.
+    /// on bare metal, where the pod and container fields are `None`, and so is a
+    /// limit unless a systemd service or slice sets one.
     #[must_use]
     pub fn detect() -> Self {
         let environment = Environment::detect();

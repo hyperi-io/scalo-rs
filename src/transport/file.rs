@@ -853,7 +853,7 @@ impl FileTransport {
             path = %config.path,
             append = config.append,
             rotation = ?config.rotation,
-            max_bytes = ?config.write.max_bytes,
+            rotates_at = ?config.write.rotates_at(),
             durable = config.write.durable,
             "File transport opened"
         );
@@ -2982,7 +2982,7 @@ mod tests {
             dir.path().join("settings.yaml"),
             "transport:\n  file:\n    path: /var/log/app/out.ndjson\n    rotation: daily\n    \
              max_age_days: 3\n    compress_rotated: {codec: zstd}\n    max_bytes: 1048576\n    \
-             max_files: 4\n    naming: stamped\n    file_mode: \"0640\"\n",
+             max_files: 4\n    max_total_bytes: 4194304\n    naming: stamped\n    file_mode: \"0640\"\n",
         )
         .unwrap();
         temp_env::with_vars(
@@ -3009,6 +3009,7 @@ mod tests {
         assert_eq!(config.compress_rotated, Compression::new(Codec::Zstd));
         assert_eq!(config.write.max_bytes, Some(1_048_576));
         assert_eq!(config.write.max_files, Some(9), "env wins");
+        assert_eq!(config.write.max_total_bytes, Some(4_194_304));
         assert_eq!(
             config.write.naming,
             crate::io::RotatedNaming::Numbered,
@@ -3039,6 +3040,16 @@ mod tests {
         };
         std::assert_matches!(lz4.writer_config(), Err(TransportError::Config(_)));
         assert_eq!(config.write, FileWriteOptions::default());
+        let cramped = FileTransportConfig {
+            path: "/tmp/out.ndjson".into(),
+            write: FileWriteOptions {
+                max_bytes: Some(10),
+                max_total_bytes: Some(19),
+                ..FileWriteOptions::default()
+            },
+            ..FileTransportConfig::default()
+        };
+        std::assert_matches!(cramped.writer_config(), Err(TransportError::Config(e)) if e.contains("max_total_bytes 19"));
 
         let numbered = FileTransportConfig {
             path: "/tmp/out.ndjson".into(),

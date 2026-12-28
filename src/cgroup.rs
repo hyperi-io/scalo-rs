@@ -56,15 +56,51 @@ impl Cgroups {
         self.0.first().map_or(Path::new(MOUNT), PathBuf::as_path)
     }
 
-    /// The cgroup with the lowest memory limit, hard or soft, which is the one to
-    /// read usage from. The mount's root where no limit holds.
-    #[cfg(any(feature = "memory", feature = "metrics"))]
-    pub(crate) fn tightest(&self) -> &Path {
-        let limits = self.limits("memory.max").chain(self.limits("memory.high"));
-        let root = || self.0.last().map_or(Path::new(MOUNT), PathBuf::as_path);
-        limits
-            .min_by_key(|&(limit, _)| limit)
-            .map_or_else(root, |(_, at)| at)
+    /// The process's own cgroup, where nothing but this service shares it: the
+    /// mount's root, as a container has, or one with a limit of its own.
+    #[cfg(feature = "memory")]
+    pub(crate) fn alone(&self) -> Option<&Path> {
+        let own = self.first();
+        let has_limit = |file: &str| read_bytes(&own.join(file)).is_some();
+        let is_alone = self.0.len() == 1 || has_limit("memory.max") || has_limit("memory.high");
+        is_alone.then_some(own)
+    }
+
+    /// The cgroup with the lowest `memory.max`, else the mount's root.
+    #[cfg(any(feature = "metrics", feature = "otel-metrics"))]
+    pub(crate) fn limited(&self) -> &Path {
+        let lowest = self.limits("memory.max").min_by_key(|&(limit, _)| limit);
+        lowest.map_or_else(|| self.root(), |(_, at)| at)
+    }
+
+    /// The mount's root.
+    #[cfg(any(feature = "memory", feature = "metrics", feature = "otel-metrics"))]
+    pub(crate) fn root(&self) -> &Path {
+        self.0.last().map_or(Path::new(MOUNT), PathBuf::as_path)
+    }
+
+    /// Each cgroup with a memory limit and what to stay under there: `headroom`
+    /// of its `memory.max`, or its `memory.high` where that's lower. The lowest
+    /// first.
+    #[cfg(feature = "memory")]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "headroom is a fraction, so the product fits"
+    )]
+    pub(crate) fn held_under(&self, headroom: f64) -> Vec<(u64, &Path)> {
+        let mut levels: Vec<(u64, &Path)> = self
+            .0
+            .iter()
+            .filter_map(|at| {
+                let max = read_bytes(&at.join("memory.max"));
+                let max = max.map(|max| (max as f64 * headroom) as u64);
+                let high = read_bytes(&at.join("memory.high"));
+                Some((max.into_iter().chain(high).min()?, at.as_path()))
+            })
+            .collect();
+        levels.sort_by_key(|&(most, _)| most);
+        levels
     }
 
     /// The lowest `memory.max`.
@@ -78,17 +114,14 @@ impl Cgroups {
         self.limits("memory.high").map(|(limit, _)| limit).min()
     }
 
-    /// How near the nearest limit is: the largest `memory.current` over a limit
-    /// of the same cgroup.
+    /// How near the nearest limit is: the largest of what `used` reads of a
+    /// cgroup over a limit of the same one.
     #[cfg(feature = "memory")]
-    pub(crate) fn memory_pressure(&self) -> Option<f64> {
+    pub(crate) fn memory_pressure(&self, used: impl Fn(&Path) -> Option<u64>) -> Option<f64> {
         let limits = self.limits("memory.max").chain(self.limits("memory.high"));
         limits
             .filter(|&(limit, _)| limit > 0)
-            .filter_map(|(limit, at)| {
-                let current = read_bytes(&at.join("memory.current"))?;
-                Some(current as f64 / limit as f64)
-            })
+            .filter_map(|(limit, at)| Some(used(at)? as f64 / limit as f64))
             .reduce(f64::max)
     }
 
@@ -198,28 +231,48 @@ mod tests {
         }
     }
 
-    /// Usage is read where the lowest limit is, and at the root where there is
-    /// none, as in a container with no limit.
-    #[cfg(any(feature = "memory", feature = "metrics"))]
+    /// The container gauges read one cgroup, the one with the lowest hard limit.
+    #[cfg(any(feature = "metrics", feature = "otel-metrics"))]
     #[test]
-    fn usage_is_read_where_the_lowest_limit_is() {
-        for (max, high, slice, want) in [
-            ("max\n", "max\n", "max\n", ""),
-            ("512\n", "max\n", "max\n", "system.slice/app.service"),
-            ("max\n", "400\n", "600\n", "system.slice/app.service"),
-            ("512\n", "max\n", "300\n", "system.slice"),
+    fn the_gauges_read_the_cgroup_with_the_lowest_hard_limit() {
+        for (max, slice, want) in [
+            ("max\n", "max\n", ""),
+            ("512\n", "max\n", "system.slice/app.service"),
+            ("512\n", "300\n", "system.slice"),
         ] {
             let dir = mount(&[
                 ("system.slice/app.service/memory.max", max),
-                ("system.slice/app.service/memory.high", high),
+                ("system.slice/app.service/memory.high", "100\n"),
                 ("system.slice/memory.max", slice),
             ]);
             let cgroups = Cgroups::find(dir.path(), SERVICE);
             assert_eq!(
-                cgroups.tightest(),
+                cgroups.limited(),
                 dir.path().join(want),
-                "{max:?} {high:?}"
+                "{max:?} {slice:?}"
             );
+        }
+    }
+
+    /// A cgroup with no limit of its own can hold other programs, as a login
+    /// session does.
+    #[cfg(feature = "memory")]
+    #[test]
+    fn a_cgroup_with_no_limit_can_be_shared() {
+        for (max, high, of, want) in [
+            ("max\n", "max\n", SERVICE, None),
+            ("512\n", "max\n", SERVICE, Some("system.slice/app.service")),
+            ("max\n", "400\n", SERVICE, Some("system.slice/app.service")),
+            ("max\n", "max\n", "0::/\n", Some("")),
+        ] {
+            let dir = mount(&[
+                ("system.slice/app.service/memory.max", max),
+                ("system.slice/app.service/memory.high", high),
+                ("system.slice/memory.max", "300\n"),
+            ]);
+            let cgroups = Cgroups::find(dir.path(), of);
+            let want = want.map(|path| dir.path().join(path));
+            assert_eq!(cgroups.alone(), want.as_deref(), "{max:?} {high:?} {of:?}");
         }
     }
 
@@ -236,8 +289,17 @@ mod tests {
             ("system.slice/memory.current", "1800\n"),
         ]);
         let cgroups = Cgroups::find(dir.path(), SERVICE);
-        assert_eq!(cgroups.memory_pressure(), Some(0.9));
+        let current = |at: &Path| read_bytes(&at.join("memory.current"));
+        assert_eq!(cgroups.memory_pressure(current), Some(0.9));
+        let at = |path: &str| dir.path().join(path);
+        assert_eq!(
+            cgroups.held_under(0.5),
+            [
+                (500, at("system.slice/app.service").as_path()),
+                (1000, at("system.slice").as_path())
+            ]
+        );
         assert_eq!(cgroups.memory_high(), Some(800));
-        assert_eq!(Cgroups::find(dir.path(), "").memory_pressure(), None);
+        assert_eq!(Cgroups::find(dir.path(), "").memory_pressure(current), None);
     }
 }

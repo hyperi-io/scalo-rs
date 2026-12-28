@@ -387,6 +387,7 @@ fn rotation_renames_a_file_a_reader_holds_open() {
     );
 }
 
+#[cfg(feature = "dlq")]
 std::thread_local! {
     /// What the writer under test said of the files it deleted.
     static DELETED: std::cell::RefCell<Vec<(u64, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -395,6 +396,7 @@ std::thread_local! {
 /// `max_total_bytes` bounds the file and its rotated files together, deletes the
 /// oldest first and says how many lines went with each. A compressed file counts
 /// for what it takes.
+#[cfg(feature = "dlq")]
 #[test]
 fn max_total_bytes_bounds_every_file_together() {
     use crate::compression::{Codec, Compression};
@@ -457,6 +459,40 @@ fn max_total_bytes_bounds_every_file_together() {
         let newest = std::fs::read_to_string(dir.path().join("out.ndjson")).expect("read");
         assert!(newest.ends_with(&line(299)), "{name}");
     }
+}
+
+/// A file far over the limit, as one from before there was a limit, is kept until
+/// a newer one is rotated. A write larger than the live file's limit has its room
+/// made first.
+#[test]
+fn the_newest_rotated_file_is_kept_whatever_its_size() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("out.ndjson");
+    std::fs::write(&old, format!("{}\n", "o".repeat(9_000))).expect("write");
+    let write = FileWriteOptions {
+        max_total_bytes: Some(8_000),
+        ..FileWriteOptions::default()
+    };
+    let config = with_write(dir.path(), RotationPeriod::Never, write);
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("create");
+    let sizes = || {
+        let names = rotated_names(dir.path(), "out.ndjson");
+        let len = |name| {
+            std::fs::metadata(dir.path().join(name))
+                .expect("stat")
+                .len()
+        };
+        let mut sizes: Vec<u64> = names.into_iter().map(len).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+    let line = |len: usize| format!("{}\n", "n".repeat(len - 1));
+    writer.write_line(line(600).as_bytes()).expect("write");
+    assert_eq!(sizes(), [9_001]);
+    writer.write_line(line(700).as_bytes()).expect("write");
+    assert_eq!(sizes(), [600]);
+    writer.write_line(line(7_000).as_bytes()).expect("write");
+    assert_eq!(sizes(), [700], "8,000 less the 7,000 being written");
 }
 
 /// Retention only touches names of the rotated form, so a sidecar beside the

@@ -436,8 +436,8 @@ impl FileDlqConfig {
         let mut write = self.write.private_by_default();
         let is_bounded = write.max_bytes.is_some() && write.max_files.is_some();
         if write.max_total_bytes.is_none() && !is_bounded {
-            let twice = write.max_bytes.unwrap_or(0).saturating_mul(2);
-            write.max_total_bytes = Some(DEFAULT_MAX_TOTAL_BYTES.max(twice));
+            let twice = write.max_bytes.unwrap_or(0).checked_mul(2);
+            write.max_total_bytes = twice.map(|twice| DEFAULT_MAX_TOTAL_BYTES.max(twice));
         }
         FileWriterConfig {
             path: self.path.clone(),

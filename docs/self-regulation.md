@@ -70,7 +70,7 @@ Each controller answers its own question.
 | ScalingPressure | "Do we need more pods?" | the KEDA scaler signal | pool sizing, not the data path |
 | UnifiedPressure | "Should I pull more work now?" | the inbound gate and byte budget | derived from the sources |
 
-- `MemoryGuard` (`src/memory/`) is the authority. Its `pressure_ratio()` is the process's memory, less inactive page cache, over `min(cgroup_headroom * memory.max, memory.high)` with `cgroup_headroom` 0.85, or over `memory.limit_bytes` when set. How usage is read on each platform is in [runtime/memory.md](runtime/memory.md). The ratio enters the governor as a HARD source, never weighted or masked, so a saturated soft signal can't lower the level below what memory demands.
+- `MemoryGuard` (`src/memory/`) is the authority. Its `pressure_ratio()` is the cgroup's memory, less inactive page cache, over `min(cgroup_headroom * memory.max, memory.high)` with `cgroup_headroom` 0.85, or the process's over `memory.limit_bytes` when set. Where a slice above the service has a limit too, its other services count against that one. How usage is read on each platform is in [runtime/memory.md](runtime/memory.md). The ratio enters the governor as a HARD source, never weighted or masked, so a saturated soft signal can't lower the level below what memory demands.
 - `ScalingPressure` (`src/scaling/`) publishes a 0-100 score a KEDA trigger can read. The scalo-service chart's default triggers read CPU and Kafka lag, not this score, and the score never pauses intake.
 - `UnifiedPressure` (`src/governor/source.rs`) samples every registered source and combines them into one level in `[0.0, 1.0]` under a hysteretic latch. The inbound gate and the byte-budget controller both consult it.
 

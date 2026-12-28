@@ -82,10 +82,7 @@ impl ContainerMetrics {
     /// Read memory limit from cgroups.
     fn read_memory_limit(&self) -> Option<u64> {
         match self.cgroup_version {
-            CgroupVersion::V2 => {
-                let unlimited = || read_cgroup_value(&Cgroups::own().tightest().join("memory.max"));
-                Cgroups::own().memory_max().or_else(unlimited)
-            }
+            CgroupVersion::V2 => read_cgroup_value(&Cgroups::own().limited().join("memory.max")),
             CgroupVersion::V1 => {
                 // cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
                 read_cgroup_value(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
@@ -98,7 +95,7 @@ impl ContainerMetrics {
     fn read_memory_usage(&self) -> Option<u64> {
         match self.cgroup_version {
             CgroupVersion::V2 => {
-                read_cgroup_value(&Cgroups::own().tightest().join("memory.current"))
+                read_cgroup_value(&Cgroups::own().limited().join("memory.current"))
             }
             CgroupVersion::V1 => {
                 // cgroup v1: /sys/fs/cgroup/memory/memory.usage_in_bytes
