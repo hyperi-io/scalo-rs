@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::rotating::{parent_of, sync_dir};
+use super::rotating::{parent_of, sync_dir, sync_file};
 
 /// Replaces `path` with `bytes`, so a crash or power loss leaves the old
 /// contents or the new, never a torn file.
@@ -52,7 +52,7 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(&temp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
-            file.sync_all()
+            sync_file(&file, &temp)
         })
         .and_then(|()| fs::rename(&temp, path));
     if let Err(e) = written {

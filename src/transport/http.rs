@@ -2766,7 +2766,7 @@ pub(in crate::transport) mod tests {
         let mut context = hmac::Context::with_key(&key);
         context.update(format!("{timestamp}.POST {path}.").as_bytes());
         context.update(body);
-        crate::http_server::inbound::hex_lower(context.sign().as_ref())
+        crate::hex::encode(context.sign().as_ref())
     }
 
     /// A receiver with `recv_auth` set, answering at enqueue.

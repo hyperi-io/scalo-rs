@@ -125,6 +125,12 @@ mod cgroup;
 pub mod cpu_floor;
 pub mod crypto;
 pub mod env;
+#[cfg(any(
+    feature = "wasm",
+    feature = "http-server",
+    feature = "transport-signed-files"
+))]
+mod hex;
 pub mod kafka_config;
 pub mod sensitive;
 
@@ -144,6 +150,7 @@ pub mod backoff;
     feature = "transport-pipe",
     feature = "transport-file",
     feature = "transport-syslog",
+    feature = "transport-signed-files",
     feature = "http-server"
 ))]
 pub(crate) mod clock;

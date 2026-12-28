@@ -66,7 +66,7 @@ impl Signer {
                 |_| "key:unreadable".to_string(),
                 |key| {
                     let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-                    format!("key:{}", &super::engine::hex(&digest)[..16])
+                    format!("key:{}", &crate::hex::encode(&digest)[..16])
                 },
             ),
         }
@@ -192,17 +192,7 @@ pub(super) fn trusted_root(path: Option<&std::path::Path>) -> Result<TrustedRoot
 
 /// `hex` as 32 bytes, or `None` when it isn't 64 hex digits.
 pub(super) fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
-    let hex = hex.as_bytes();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0_u8; 32];
-    let (pairs, _) = hex.as_chunks::<2>();
-    for (byte, [high, low]) in out.iter_mut().zip(pairs) {
-        let digit = |c: u8| char::from(c).to_digit(16);
-        *byte = u8::try_from(digit(*high)? * 16 + digit(*low)?).ok()?;
-    }
-    Some(out)
+    crate::hex::decode(hex)?.try_into().ok()
 }
 
 #[cfg(test)]

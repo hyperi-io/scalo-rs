@@ -31,6 +31,8 @@
 mod config;
 mod durable;
 mod ndjson_writer;
+#[cfg(all(test, unix))]
+pub(crate) mod power;
 mod rotating;
 
 #[cfg(feature = "transport-file")]
@@ -49,5 +51,13 @@ pub(crate) use ndjson_writer::same_file;
 pub use ndjson_writer::{AsyncNdjsonWriter, NdjsonWriter};
 #[cfg(feature = "dlq")]
 pub(crate) use rotating::Limit;
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+pub(crate) use rotating::sync_to_root;
 #[cfg(feature = "transport-file")]
 pub(crate) use rotating::{RotatedFile, Stamp, rotated_oldest_first};
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub(crate) use rotating::{sync_dir, sync_file};

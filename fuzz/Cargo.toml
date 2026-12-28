@@ -25,6 +25,7 @@ scalo = { path = "..", default-features = false, features = [
     "dlq",
     "transport-otlp",
     "transport-udp",
+    "transport-signed-files",
     "http-server",
 ] }
 bytes = ">=1.12.2, <2"

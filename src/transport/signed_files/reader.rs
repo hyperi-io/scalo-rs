@@ -1,0 +1,876 @@
+// Project:   scalo
+// File:      src/transport/signed_files/reader.rs
+// Purpose:   Signed files in: find, check and copy each one, and name what is missing
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! The folder is anyone's to write, so nothing in it is believed before a key of
+//! the site signed for it. A file is copied once to this side's disk and checked
+//! there, and its records come from that copy. The folder is never written.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use sha2::{Digest as _, Sha384};
+use uuid::Uuid;
+
+use super::format::{Flaw, Hash, List, Manifest, Name, Part, read_line};
+use super::keys::SiteKeys;
+use super::ledger::{HIGHEST, Heard, Ledger, Standing};
+use crate::backoff::Backoff;
+use crate::clock::epoch_millis;
+use crate::compression::{Codec, Compression, Decoder};
+use crate::io::{sync_dir, sync_to_root};
+use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::work_batch::Record;
+
+/// The largest manifest or list read.
+const MOST_ENVELOPE_BYTES: u64 = 64 * 1024;
+
+/// Files of one start of a site taken from one look at the folder.
+const MOST_FROM_ONE: usize = 64;
+
+/// Names of starts nobody has signed for yet, tried from one look.
+const MOST_UNKNOWN: usize = 1024;
+
+/// Files that failed and are remembered, for each start of a site.
+const MOST_TROUBLED: usize = 1024;
+
+/// Waits before a file that failed is tried again. One that changes goes sooner.
+const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(10));
+
+/// Why a number of a site is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignedFileState {
+    /// No manifest of it has come that the site signed.
+    Absent,
+    /// The manifest is here, and the data isn't or isn't whole yet.
+    Incomplete,
+    /// The data isn't what the site signed, or the manifest isn't signed.
+    Damaged,
+    /// The site signed it, and it isn't in a format this version reads.
+    Invalid,
+    /// Its records were released as failed, and it is to be read again.
+    Failed,
+    /// Its records are out and not all released.
+    InHand,
+}
+
+impl SignedFileState {
+    /// The `reason` label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Incomplete => "incomplete",
+            Self::Damaged => "damaged",
+            Self::Invalid => "invalid",
+            Self::Failed => "failed",
+            Self::InHand => "in_hand",
+        }
+    }
+}
+
+/// Files a site signed for that haven't been read in the time they had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SignedFileGap {
+    /// The site.
+    pub site: String,
+    /// The start of the site's sender these numbers are of.
+    pub generation: Uuid,
+    /// The first number missing.
+    pub first: u64,
+    /// The last number missing.
+    pub last: u64,
+    /// What is known of them.
+    pub state: SignedFileState,
+}
+
+/// What is known of one start of a site's sender.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SignedFileSite {
+    /// The site.
+    pub site: String,
+    /// The start of its sender.
+    pub generation: Uuid,
+    /// The highest number it signed for.
+    pub highest: u64,
+    /// The time in its newest list, by its own clock, in ms since 1970.
+    pub listed_ms: Option<i64>,
+    /// When that list was read, by this host's clock.
+    pub list_read_ms: Option<i64>,
+    /// Whether it follows another start and nobody has accepted it.
+    pub is_unaccepted: bool,
+}
+
+pub(super) struct Settings {
+    pub(super) folder: PathBuf,
+    pub(super) state_path: PathBuf,
+    pub(super) settle: Duration,
+    /// How old a site's newest list can be.
+    pub(super) quiet: Duration,
+    pub(super) max_open_files: usize,
+    pub(super) max_record_bytes: usize,
+}
+
+/// One start of a site's sender.
+pub(super) type Origin = (String, Uuid);
+
+/// A file as it was when it failed, so a change shows.
+type Stamp = [Option<(u64, i64, i64, u64)>; 2];
+
+#[derive(Debug, Clone, Copy)]
+struct Trouble {
+    state: SignedFileState,
+    tries: u32,
+    due: Instant,
+    stamp: Stamp,
+}
+
+struct Start {
+    ledger: Ledger,
+    in_hand: BTreeSet<u64>,
+    /// Files that failed, a list by its count.
+    trouble: BTreeMap<(bool, u64), Trouble>,
+    /// Finished files whose manifest is the one that was read.
+    compared: BTreeMap<u64, Stamp>,
+    /// The count of missing files last logged.
+    logged: u64,
+}
+
+/// A file that is what its site signed, its records not out yet.
+pub(super) struct Checked {
+    pub(super) origin: Origin,
+    pub(super) number: u64,
+    pub(super) sha384: Hash,
+    pub(super) records: u64,
+    pub(super) lines: Lines,
+}
+
+/// Why a file can't be read now.
+enum Fault {
+    File(SignedFileState, String),
+    /// This side's disk.
+    Disk(io::Error),
+}
+
+impl From<io::Error> for Fault {
+    fn from(error: io::Error) -> Self {
+        Self::Disk(error)
+    }
+}
+
+pub(super) struct Reader {
+    settings: Settings,
+    keys: SiteKeys,
+    starts: BTreeMap<Origin, Start>,
+    /// What the last look at the folder found to read.
+    queue: VecDeque<Name>,
+    /// The last name tried of a start nobody has signed for, so each gets a turn.
+    tried: Option<(String, Uuid, u64, bool)>,
+    /// The sites with no list of late, and since when one was looked for.
+    quiet: BTreeSet<String>,
+    opened_ms: i64,
+    /// When finished files are compared again.
+    compare_again: Instant,
+    /// The directory's own lock.
+    _lock: File,
+}
+
+impl Reader {
+    pub(super) fn open(settings: Settings, keys: SiteKeys) -> TransportResult<Self> {
+        let state = settings.state_path.clone();
+        let fail = |what: String| {
+            TransportError::Config(format!("signed files: {}: {what}", state.display()))
+        };
+        let disk = |e: io::Error| fail(e.to_string());
+        fs::create_dir_all(&state).map_err(disk)?;
+        sync_to_root(&state, sync_dir).map_err(disk)?;
+        let lock = File::open(&state).map_err(disk)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(fail("another reader has this directory".into()));
+            }
+            Err(TryLockError::Error(e)) => return Err(disk(e)),
+        }
+        let mut starts = BTreeMap::new();
+        for entry in fs::read_dir(&state).map_err(disk)? {
+            let name = entry.map_err(disk)?.file_name();
+            let origin = name.to_str().and_then(|name| name.split_once('.'));
+            let origin = origin.and_then(|(site, id)| Some((site, Uuid::try_parse(id).ok()?)));
+            if let Some((site, id)) = origin.filter(|(site, _)| keys.has(site)) {
+                let ledger = Ledger::open(state.join(&name), settings.settle).map_err(disk)?;
+                starts.insert((site.to_owned(), id), Start::new(ledger));
+            }
+        }
+        Ok(Self {
+            compare_again: Instant::now() + settings.settle,
+            quiet: BTreeSet::new(),
+            opened_ms: epoch_millis(),
+            settings,
+            keys,
+            starts,
+            queue: VecDeque::new(),
+            tried: None,
+            _lock: lock,
+        })
+    }
+
+    /// Look at the folder for files to read, each site and start in turn and the
+    /// lowest numbers first. A finished file is only compared, so it comes after
+    /// the new ones.
+    pub(super) fn scan(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        if now >= self.compare_again {
+            self.compare_again = now + self.settings.settle;
+            for start in self.starts.values_mut() {
+                start.compared.clear();
+            }
+        }
+        let folder = &self.settings.folder;
+        let mut found: BTreeMap<&Origin, BTreeSet<(bool, bool, u64)>> = BTreeMap::new();
+        let mut unknown = BTreeSet::new();
+        let mut unknown_before = BTreeSet::new();
+        for entry in fs::read_dir(folder)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str().and_then(Name::parse) else {
+                continue;
+            };
+            if name.part == Part::Data || !self.keys.has(&name.site) {
+                continue;
+            }
+            let file = (name.part == Part::Manifest, name.number);
+            let Some((origin, start)) = self
+                .starts
+                .get_key_value(&(name.site.clone(), name.generation))
+            else {
+                let name = (name.site, name.generation, file.1, file.0);
+                let is_before = self.tried.as_ref().is_some_and(|tried| name <= *tried);
+                let into = if is_before {
+                    &mut unknown_before
+                } else {
+                    &mut unknown
+                };
+                keep_lowest(into, name, MOST_UNKNOWN);
+                continue;
+            };
+            if start.wants(folder, &name, now) {
+                let is_compared = start.is_as_finished(&name);
+                let file = (is_compared, file.0, file.1);
+                keep_lowest(found.entry(origin).or_default(), file, MOST_FROM_ONE);
+            }
+        }
+        let mut queue: Vec<(usize, Name)> = Vec::new();
+        for ((site, generation), files) in found {
+            let files = files.into_iter().enumerate();
+            queue.extend(files.map(|(turn, (_, is_manifest, number))| {
+                let name = Name {
+                    site: site.clone(),
+                    generation: *generation,
+                    number,
+                    part: part(is_manifest),
+                };
+                (turn, name)
+            }));
+        }
+        let unknown = unknown.into_iter().chain(unknown_before);
+        let unknown = unknown.take(MOST_UNKNOWN).enumerate();
+        queue.extend(
+            unknown.map(|(turn, (site, generation, number, is_manifest))| {
+                let name = Name {
+                    site,
+                    generation,
+                    number,
+                    part: part(is_manifest),
+                };
+                (turn, name)
+            }),
+        );
+        queue.sort_by_key(|(turn, _)| *turn);
+        self.queue = queue.into_iter().map(|(_, name)| name).collect();
+        Ok(())
+    }
+
+    /// The next file whose records can go out, `None` once the last look at the
+    /// folder has no more. An error is this side's disk.
+    pub(super) fn next(&mut self) -> io::Result<Option<Checked>> {
+        while let Some(name) = self.queue.pop_front() {
+            let origin = (name.site.clone(), name.generation);
+            if !self.starts.contains_key(&origin) {
+                let is_manifest = name.part == Part::Manifest;
+                self.tried = Some((name.site.clone(), name.generation, name.number, is_manifest));
+            }
+            let taken = if name.part == Part::List {
+                self.take_list(&name, &origin).map(|()| None)
+            } else {
+                self.take_file(&name, &origin)
+            };
+            match taken {
+                Ok(None) => {}
+                Ok(checked) => return Ok(checked),
+                Err(Fault::Disk(e)) => return Err(e),
+                Err(Fault::File(state, why)) => self.note_trouble(&name, &origin, state, &why),
+            }
+        }
+        Ok(None)
+    }
+
+    fn take_list(&mut self, name: &Name, origin: &Origin) -> Result<(), Fault> {
+        let list = List::open(name, &self.envelope(name)?, &self.keys).map_err(flawed)?;
+        let heard = Heard {
+            count: list.count,
+            time_ms: list.time_ms,
+            read_ms: epoch_millis(),
+        };
+        let start = self.start(origin)?;
+        start.ledger.hear(heard, list.last)?;
+        start.trouble.remove(&(false, name.number));
+        Ok(())
+    }
+
+    fn take_file(&mut self, name: &Name, origin: &Origin) -> Result<Option<Checked>, Fault> {
+        let is_finished = |start: &Start| start.ledger.finished().contains(name.number);
+        // One that is finished is compared, which takes no place.
+        let is_compared = self.starts.get(origin).is_some_and(is_finished);
+        if !is_compared && !self.has_place(&name.site) {
+            return Ok(None);
+        }
+        let manifest = Manifest::open(name, &self.envelope(name)?, &self.keys).map_err(flawed)?;
+        let number = manifest.number;
+        if number > HIGHEST {
+            let why = format!("numbers go up to {HIGHEST}");
+            return Err(Fault::File(SignedFileState::Invalid, why));
+        }
+        let has_place = self.has_place(&name.site);
+        let start = self.start(origin)?;
+        start.ledger.expect(number, epoch_millis())?;
+        match start.ledger.standing(number, manifest.sha384)? {
+            Standing::Finished => {
+                let stamp = stamp(&self.settings.folder, name);
+                let start = self.start(origin)?;
+                start.compared.insert(number, stamp);
+                start.trouble.remove(&(true, number));
+                return Ok(None);
+            }
+            _ if !has_place => return Ok(None),
+            Standing::New => {}
+            Standing::Conflict => {
+                count("signed_files_conflicts_total", "site", &name.site);
+                tracing::warn!(
+                    %name,
+                    "signed files: the site signed other content under a number it had used, so \
+                     its sender went back to an old copy of its state. It is read too"
+                );
+            }
+        }
+        if !start.follows(&manifest)? {
+            tracing::warn!(
+                %name,
+                "signed files: the file does not follow the one read before it, so the site's \
+                 sender went back to an old copy of its state"
+            );
+        }
+        let lines = self.copy(name, &manifest)?;
+        let start = self.start(origin)?;
+        start.ledger.begin(number, manifest.sha384)?;
+        start.in_hand.insert(number);
+        Ok(Some(Checked {
+            origin: origin.clone(),
+            number,
+            sha384: manifest.sha384,
+            records: manifest.records,
+            lines,
+        }))
+    }
+
+    /// Whether another file of `site` may be out. One site leaves room for the rest.
+    fn has_place(&self, site: &str) -> bool {
+        let most = self.settings.max_open_files;
+        let out = |starts: &mut dyn Iterator<Item = (&Origin, &Start)>| -> usize {
+            starts.map(|(_, start)| start.in_hand.len()).sum()
+        };
+        let of_site = &mut self.starts.iter().filter(|((of, _), _)| of == site);
+        out(&mut self.starts.iter()) < most && out(of_site) < most.div_ceil(2)
+    }
+
+    /// The start `origin`, which something signed has named.
+    fn start(&mut self, origin: &Origin) -> io::Result<&mut Start> {
+        if !self.starts.contains_key(origin) {
+            let (site, generation) = origin;
+            let dir = self
+                .settings
+                .state_path
+                .join(format!("{site}.{generation}"));
+            let mut ledger = Ledger::open(dir, self.settings.settle)?;
+            let before = self.starts.keys().rfind(|(of, _)| of == site);
+            if let Some((_, before)) = before {
+                tracing::warn!(
+                    %site,
+                    %generation,
+                    %before,
+                    "signed files: the site's sender started again. Its files are read, and those \
+                     of the start before stay expected until its gaps are closed"
+                );
+            } else {
+                ledger.accept()?;
+            }
+            self.starts.insert(origin.clone(), Start::new(ledger));
+        }
+        self.starts
+            .get_mut(origin)
+            .ok_or_else(|| io::Error::other("a start was just added"))
+    }
+
+    fn note_trouble(&mut self, name: &Name, origin: &Origin, state: SignedFileState, why: &str) {
+        let stamp = stamp(&self.settings.folder, name);
+        // Nothing is kept for a start that nothing signed has named.
+        let Some(start) = self.starts.get_mut(origin) else {
+            count("signed_files_rejected_total", "reason", state.as_str());
+            return;
+        };
+        if start.fail((name.part == Part::Manifest, name.number), state, stamp) {
+            count("signed_files_rejected_total", "reason", state.as_str());
+            if state == SignedFileState::Incomplete {
+                tracing::debug!(%name, why, "signed files: not whole yet");
+            } else {
+                tracing::warn!(%name, why, "signed files: a file can't be used and is tried again");
+            }
+        }
+    }
+
+    /// Every record of a file is released. An error leaves it in hand, to be
+    /// said again.
+    pub(super) fn finish(&mut self, (origin, number): &(Origin, u64), sha: Hash) -> io::Result<()> {
+        if let Some(start) = self.starts.get_mut(origin) {
+            start.ledger.finish(*number, sha)?;
+            start.in_hand.remove(number);
+            start.trouble.remove(&(true, *number));
+            count("signed_files_read_total", "site", &origin.0);
+        }
+        Ok(())
+    }
+
+    /// A file's records can't all be released, so the whole of it goes again.
+    pub(super) fn give_up(&mut self, (origin, number): &(Origin, u64)) {
+        let name = Name {
+            site: origin.0.clone(),
+            generation: origin.1,
+            number: *number,
+            part: Part::Manifest,
+        };
+        if let Some(start) = self.starts.get_mut(origin) {
+            start.in_hand.remove(number);
+        }
+        let why = "its records were released as failed";
+        self.note_trouble(&name, origin, SignedFileState::Failed, why);
+    }
+
+    /// The bytes of a manifest or a list.
+    fn envelope(&self, name: &Name) -> Result<Vec<u8>, Fault> {
+        let mut bytes = Vec::new();
+        let file = open_file(&self.settings.folder, name).map_err(unread)?;
+        let read = file.take(MOST_ENVELOPE_BYTES + 1).read_to_end(&mut bytes);
+        if read.map_err(unread)? as u64 > MOST_ENVELOPE_BYTES {
+            return Err(Fault::File(
+                SignedFileState::Damaged,
+                "too large for a manifest".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Copy the data `manifest` signs to a file nobody else can open, and check
+    /// all of it there.
+    fn copy(&self, name: &Name, manifest: &Manifest) -> Result<Lines, Fault> {
+        let incomplete = |why: &str| Fault::File(SignedFileState::Incomplete, why.into());
+        let damaged = |why: &str| Fault::File(SignedFileState::Damaged, why.into());
+        let data = Name {
+            part: Part::Data,
+            ..name.clone()
+        };
+        let from = match open_file(&self.settings.folder, &data) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(incomplete("no data yet")),
+            opened => opened.map_err(unread)?,
+        };
+        let len = from.metadata().map_err(unread)?.len();
+        if len < manifest.bytes {
+            return Err(incomplete("the data is short"));
+        }
+        if len > manifest.bytes {
+            return Err(damaged("the data is longer than the site signed"));
+        }
+        let mut ours = tempfile::tempfile_in(&self.settings.state_path)?;
+        // One byte more shows a file that grows while it is read.
+        let mut from = from.take(manifest.bytes + 1);
+        let mut sha = Sha384::new();
+        let mut copied = 0;
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            let read = match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(unread(e)),
+            };
+            sha.update(&buffer[..read]);
+            ours.write_all(&buffer[..read])?;
+            copied += read as u64;
+        }
+        if copied != manifest.bytes || Hash(sha.finalize().into()) != manifest.sha384 {
+            return Err(damaged("the data is not what the site signed"));
+        }
+        let invalid = |e: io::Error| Fault::File(SignedFileState::Invalid, e.to_string());
+        let open = |mut file: File| -> io::Result<Lines> {
+            file.rewind()?;
+            Lines::new(file, manifest, &name.site, self.settings.max_record_bytes)
+        };
+        let mut lines = open(ours.try_clone()?).map_err(invalid)?;
+        let mut records = 0;
+        while lines.next().map_err(invalid)?.is_some() {
+            records += 1;
+        }
+        if records != manifest.records || lines.left > 0 {
+            let why = "it doesn't have the records its manifest says";
+            return Err(Fault::File(SignedFileState::Invalid, why.into()));
+        }
+        // The two share a place in the file.
+        drop(lines);
+        Ok(open(ours)?)
+    }
+
+    /// What is missing by now, by site and start.
+    pub(super) fn gaps(&self) -> Vec<SignedFileGap> {
+        let now = epoch_millis();
+        let mut gaps = Vec::new();
+        for ((site, generation), start) in &self.starts {
+            for (first, last) in start.ledger.missing(now) {
+                for (first, last, state) in start.split(first, last) {
+                    gaps.push(SignedFileGap {
+                        site: site.clone(),
+                        generation: *generation,
+                        first,
+                        last,
+                        state,
+                    });
+                }
+            }
+        }
+        gaps
+    }
+
+    /// Set the gauges, and log files that have become missing and sites that have
+    /// become quiet.
+    pub(super) fn report(&mut self) {
+        let now = epoch_millis();
+        let mut by_site: BTreeMap<&str, u64> = BTreeMap::new();
+        for ((site, generation), start) in &mut self.starts {
+            let gaps = start.ledger.missing(now);
+            let missing = gaps.iter().map(|(first, last)| last - first + 1).sum();
+            if missing > start.logged {
+                let (first, last) = gaps.first().copied().unwrap_or_default();
+                tracing::warn!(
+                    %site,
+                    %generation,
+                    missing,
+                    first,
+                    last,
+                    "signed files: files the site signed for have not been read. `gaps` names \
+                     each, for the site to copy again from its outbox"
+                );
+            }
+            start.logged = missing;
+            *by_site.entry(site).or_default() += missing;
+        }
+        #[cfg(feature = "metrics")]
+        for (site, missing) in by_site {
+            #[allow(clippy::cast_precision_loss, reason = "a gauge")]
+            metrics::gauge!("signed_files_missing", "site" => site.to_owned()).set(missing as f64);
+        }
+        #[cfg(not(feature = "metrics"))]
+        drop(by_site);
+        for site in self.keys.sites() {
+            // A list can take a while to come at first, and its own time shows an old one.
+            let starts = self.starts.iter().rfind(|((of, _), _)| of == site);
+            let heard = starts.and_then(|(_, start)| start.ledger.list());
+            let last = heard.map_or(self.opened_ms, |heard| heard.time_ms);
+            let quiet_ms = i64::try_from(self.settings.quiet.as_millis()).unwrap_or(i64::MAX);
+            let is_quiet = now.saturating_sub(last) > quiet_ms;
+            #[cfg(feature = "metrics")]
+            metrics::gauge!("signed_files_site_quiet", "site" => site.to_owned())
+                .set(f64::from(u8::from(is_quiet)));
+            if !is_quiet {
+                self.quiet.remove(site);
+            } else if self.quiet.insert(site.to_owned()) {
+                tracing::warn!(
+                    %site,
+                    newest_list_ms = heard.map(|heard| heard.time_ms),
+                    "signed files: no list of late, so files of the site can be missing without \
+                     a sign of it"
+                );
+            }
+        }
+    }
+
+    pub(super) fn sites(&self) -> Vec<SignedFileSite> {
+        let starts = self.starts.iter();
+        let sites = starts.map(|((site, generation), start)| {
+            let heard = start.ledger.list();
+            SignedFileSite {
+                site: site.clone(),
+                generation: *generation,
+                highest: start.ledger.highest(),
+                listed_ms: heard.map(|heard| heard.time_ms),
+                list_read_ms: heard.map(|heard| heard.read_ms),
+                is_unaccepted: !start.ledger.is_accepted(),
+            }
+        });
+        sites.collect()
+    }
+
+    /// The first and last number of each run of files read.
+    pub(super) fn finished(&self, origin: &Origin) -> Vec<(u64, u64)> {
+        let start = self.starts.get(origin);
+        start.map_or_else(Vec::new, |start| start.ledger.finished().iter().collect())
+    }
+
+    pub(super) fn close_gap(
+        &mut self,
+        origin: &Origin,
+        range: (u64, u64),
+        why: String,
+    ) -> io::Result<()> {
+        let start = self.starts.get_mut(origin).ok_or_else(unknown_start)?;
+        start.ledger.close(range, why, epoch_millis())
+    }
+
+    pub(super) fn accept(&mut self, origin: &Origin) -> io::Result<()> {
+        let start = self.starts.get_mut(origin).ok_or_else(unknown_start)?;
+        start.ledger.accept()
+    }
+}
+
+fn unknown_start() -> io::Error {
+    io::Error::new(
+        ErrorKind::NotFound,
+        "no file of that start of the site has come",
+    )
+}
+
+impl Start {
+    fn new(ledger: Ledger) -> Self {
+        Self {
+            ledger,
+            in_hand: BTreeSet::new(),
+            trouble: BTreeMap::new(),
+            compared: BTreeMap::new(),
+            logged: 0,
+        }
+    }
+
+    /// Whether the manifest or list `name` is to be read now.
+    fn wants(&self, folder: &Path, name: &Name, now: Instant) -> bool {
+        let is_manifest = name.part == Part::Manifest;
+        let is_done = if is_manifest {
+            self.in_hand.contains(&name.number)
+                || (self.compared.get(&name.number))
+                    .is_some_and(|compared| *compared == stamp(folder, name))
+        } else {
+            let heard = self.ledger.list();
+            heard.is_some_and(|heard| heard.count >= name.number)
+        };
+        let trouble = self.trouble.get(&(is_manifest, name.number));
+        !is_done
+            && trouble
+                .is_none_or(|trouble| now >= trouble.due || trouble.stamp != stamp(folder, name))
+    }
+
+    /// Whether the file `name` is finished, and not known to have changed since.
+    fn is_as_finished(&self, name: &Name) -> bool {
+        name.part == Part::Manifest
+            && self.ledger.finished().contains(name.number)
+            && !self.compared.contains_key(&name.number)
+    }
+
+    /// Whether `manifest` names the file read before it, or that one isn't read.
+    fn follows(&self, manifest: &Manifest) -> io::Result<bool> {
+        let before = manifest.number - 1;
+        let Some(previous) = manifest.previous else {
+            return Ok(true);
+        };
+        Ok(!self.ledger.finished().contains(before)
+            || self.ledger.standing(before, previous)? == Standing::Finished)
+    }
+
+    /// Remember a file that failed. Whether that is news.
+    fn fail(&mut self, file: (bool, u64), state: SignedFileState, stamp: Stamp) -> bool {
+        let before = self.trouble.get(&file).copied();
+        let same = before.filter(|before| before.stamp == stamp && before.state == state);
+        let tries = same.map_or(1, |same| same.tries.saturating_add(1));
+        let trouble = Trouble {
+            state,
+            tries,
+            due: Instant::now() + AGAIN.delay(tries),
+            stamp,
+        };
+        self.trouble.insert(file, trouble);
+        if self.trouble.len() > MOST_TROUBLED {
+            self.trouble.pop_last();
+        }
+        before.is_none_or(|before| before.state != state)
+    }
+
+    /// The missing numbers `first` to `last` by what is known of them.
+    fn split(&self, first: u64, last: u64) -> Vec<(u64, u64, SignedFileState)> {
+        let troubled = self.trouble.range((true, first)..=(true, last));
+        let mut known: BTreeMap<u64, SignedFileState> = troubled
+            .map(|(&(_, number), trouble)| (number, trouble.state))
+            .collect();
+        let in_hand = self.in_hand.range(first..=last);
+        known.extend(in_hand.map(|&number| (number, SignedFileState::InHand)));
+        let mut runs: Vec<(u64, u64, SignedFileState)> = Vec::new();
+        let mut add = |first: u64, last: u64, state| match runs.last_mut() {
+            Some((_, to, of)) if *of == state && *to + 1 == first => *to = last,
+            _ if first > last => {}
+            _ => runs.push((first, last, state)),
+        };
+        let mut next = first;
+        for (number, state) in known {
+            if number > next {
+                add(next, number - 1, SignedFileState::Absent);
+            }
+            add(number, number, state);
+            next = number + 1;
+        }
+        add(next, last, SignedFileState::Absent);
+        runs
+    }
+}
+
+/// The records of a checked file, in order.
+pub(super) struct Lines {
+    from: BufReader<Decoder<File>>,
+    /// Unpacked bytes the manifest says are to come.
+    left: u64,
+    line: Vec<u8>,
+    max_record_bytes: usize,
+    site: bytes::Bytes,
+}
+
+/// The header with the site a record came from.
+pub const SITE_HEADER: &str = "site";
+
+impl Lines {
+    fn new(file: File, manifest: &Manifest, site: &str, max: usize) -> io::Result<Self> {
+        let from = Compression::new(Codec::Zstd).decoder(file)?;
+        Ok(Self {
+            from: BufReader::with_capacity(64 * 1024, from),
+            left: manifest.unpacked_bytes,
+            line: Vec::new(),
+            max_record_bytes: max,
+            site: bytes::Bytes::copy_from_slice(site.as_bytes()),
+        })
+    }
+
+    /// The next record and the bytes its line took.
+    pub(super) fn next(&mut self) -> io::Result<Option<(Record, usize)>> {
+        let bad = |why: String| io::Error::new(ErrorKind::InvalidData, why);
+        self.line.clear();
+        let most = self.max_record_bytes as u64 + 1;
+        let read = self
+            .from
+            .by_ref()
+            .take(most)
+            .read_until(b'\n', &mut self.line)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if self.line.pop() != Some(b'\n') {
+            return Err(bad(if read as u64 == most {
+                format!(
+                    "a record is over max_record_bytes {}",
+                    self.max_record_bytes
+                )
+            } else {
+                "its last line is cut short".into()
+            }));
+        }
+        let left = self.left.checked_sub(read as u64);
+        self.left = left.ok_or_else(|| bad("it unpacks to more than the site signed".into()))?;
+        let mut record = read_line(&self.line).map_err(|flaw| bad(format!("a line: {flaw}")))?;
+        // The signature says who sent it, not a header.
+        record.headers.retain(|(name, _)| &**name != SITE_HEADER);
+        record.headers.push((SITE_HEADER.into(), self.site.clone()));
+        Ok(Some((record, read)))
+    }
+}
+
+const fn part(is_manifest: bool) -> Part {
+    if is_manifest {
+        Part::Manifest
+    } else {
+        Part::List
+    }
+}
+
+/// Add `one` to `all`, of which the `most` lowest stay.
+fn keep_lowest<T: Ord>(all: &mut BTreeSet<T>, one: T, most: usize) {
+    all.insert(one);
+    if all.len() > most {
+        all.pop_last();
+    }
+}
+
+fn unread(error: io::Error) -> Fault {
+    Fault::File(SignedFileState::Damaged, error.to_string())
+}
+
+fn flawed(flaw: Flaw) -> Fault {
+    Fault::File(SignedFileState::Damaged, flaw.to_string())
+}
+
+/// Open the regular file `name`. A link, a pipe or a device is anyone's to leave
+/// there, and none is waited for or followed.
+fn open_file(folder: &Path, name: &Name) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(openat(
+        CWD,
+        folder.join(name.to_string()),
+        flags,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// The size, time and inode of `name` and of its data.
+fn stamp(folder: &Path, name: &Name) -> Stamp {
+    [name.part, Part::Data].map(|part| {
+        let name = Name {
+            part,
+            ..name.clone()
+        };
+        let there = fs::symlink_metadata(folder.join(name.to_string())).ok()?;
+        Some((there.len(), there.mtime(), there.mtime_nsec(), there.ino()))
+    })
+}
+
+/// Count one of `metric` under `key`: the site, or the reason.
+fn count(metric: &'static str, key: &'static str, label: &str) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(metric, key => label.to_owned()).increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = (metric, key, label);
+}

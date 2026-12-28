@@ -478,8 +478,8 @@ impl WasmEngine {
             if expected != digest {
                 return Err(LoadError::DigestMismatch {
                     name,
-                    expected: hex(&expected),
-                    actual: hex(&digest),
+                    expected: crate::hex::encode(&expected),
+                    actual: crate::hex::encode(&digest),
                 });
             }
         }
@@ -487,7 +487,7 @@ impl WasmEngine {
             if !trust.allow_unsigned {
                 return Err(LoadError::Unsigned { name });
             }
-            tracing::warn!(plugin = %name, sha256 = %hex(&digest), "wasm: loading an unsigned plugin, as its trust policy allows");
+            tracing::warn!(plugin = %name, sha256 = %crate::hex::encode(&digest), "wasm: loading an unsigned plugin, as its trust policy allows");
             UNSIGNED.to_string()
         } else {
             match trust::check(bytes, evidence, trust, &self.inner.trusted_root) {
@@ -639,13 +639,4 @@ fn read_beside(path: &Path, suffix: &str, limit: usize) -> Result<Option<Vec<u8>
         return Ok(None);
     }
     read_capped(&beside, limit).map(Some)
-}
-
-pub(super) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]])
-        .map(char::from)
-        .collect()
 }

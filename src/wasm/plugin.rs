@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use wasmtime::component::{InstancePre, Linker};
 use wasmtime::{PoolConcurrencyLimitError, Store, Trap};
 
-use super::engine::{EngineInner, InfoLabels, Lease, hex};
+use super::engine::{EngineInner, InfoLabels, Lease};
 use super::host::{HostCtx, LimitHit};
 use super::metrics::PluginMetrics;
 
@@ -153,7 +153,11 @@ impl<W: World> Plugin<W> {
         engine: Arc<EngineInner>,
     ) -> Self {
         let limit = engine.config.unhealthy_after_traps;
-        let info = [name.to_string(), hex(&digest), signer.clone()];
+        let info = [
+            name.to_string(),
+            crate::hex::encode(&digest),
+            signer.clone(),
+        ];
         engine.info_acquire(&info);
         Self {
             metrics: PluginMetrics::new(&name),

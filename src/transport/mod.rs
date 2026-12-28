@@ -78,7 +78,8 @@ pub mod codec;
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-udp",
-    feature = "transport-otlp"
+    feature = "transport-otlp",
+    feature = "transport-signed-files"
 ))]
 mod core;
 mod custom;
@@ -92,6 +93,7 @@ pub mod hold;
 mod in_flight;
 #[cfg(any(
     feature = "transport-udp",
+    feature = "transport-signed-files",
     all(
         any(feature = "transport-http", feature = "transport-otlp"),
         feature = "http-server"
@@ -175,6 +177,9 @@ pub mod otlp;
 
 #[cfg(feature = "transport-udp")]
 pub mod udp;
+
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub mod signed_files;
 
 #[cfg(feature = "transport-otlp")]
 mod connect_to;
