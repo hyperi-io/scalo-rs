@@ -26,6 +26,8 @@ struct FarEnd {
     is_up: AtomicBool,
     stored: Mutex<Vec<Bytes>>,
     tries: AtomicUsize,
+    /// How many it took.
+    blocks: AtomicUsize,
     /// Milliseconds each block takes.
     takes_ms: AtomicU64,
     /// Whether it's each record that takes them.
@@ -53,6 +55,7 @@ impl FarEnd {
             is_up: AtomicBool::new(is_up),
             stored: Mutex::default(),
             tries: AtomicUsize::new(0),
+            blocks: AtomicUsize::new(0),
             takes_ms: AtomicU64::new(0),
             takes_ms_each: AtomicBool::new(false),
             gives_up_ms: AtomicU64::new(u64::MAX),
@@ -94,6 +97,7 @@ impl FarEnd {
         {
             return SendResult::Reject(TransportError::Send("forbidden".into()));
         }
+        self.blocks.fetch_add(1, Ordering::Relaxed);
         self.stored.lock().extend(payloads);
         SendResult::Ok
     }
@@ -358,7 +362,7 @@ async fn a_disk_that_fails_to_read_holds_the_queue_for_a_while() {
         }
         spool.close().await.unwrap();
         let far = FarEnd::new(false);
-        let relay = StoreForward::open_with(&config, Arc::clone(&far), unreadable)
+        let relay = StoreForward::open_with(&config, Arc::clone(&far), None, unreadable)
             .await
             .unwrap();
         until(|| far.tries.load(Ordering::Relaxed) > 0).await;
@@ -447,6 +451,91 @@ async fn a_cut_segment_does_not_stop_the_queue() {
     let far = FarEnd::new(true);
     let _relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
     assert_eq!(far.stored(2).await, ["second", "third"]);
+}
+
+/// Long enough that no test sees it pass.
+const HOUR: Duration = Duration::from_hours(1);
+
+/// A block waits until more is synced than it holds, goes as one, and again as
+/// one after the link was down. What didn't fit waits for the next.
+#[tokio::test]
+async fn a_gathered_block_goes_once_it_is_full() {
+    let dir = tempdir().unwrap();
+    let [one, two, six] = ["1", "2", "6"].map(|digit| digit.repeat(LONGEST));
+    let each = encoded_len(&record(&one)) as u64;
+    let config = StoreForwardConfig {
+        max_block_bytes: each,
+        ..quick(dir.path())
+    };
+    let far = FarEnd::new(false);
+    // Room for two and the frames the queue keeps them in.
+    let gather = Gather::new(each * 29 / 10, HOUR);
+    let relay = StoreForward::open_gathering(&config, Arc::clone(&far), gather);
+    let relay = relay.await.unwrap();
+    let rest = Duration::from_millis(200);
+    for payload in [&one, &two] {
+        relay.store(&[record(payload)]).await.unwrap();
+    }
+    tokio::time::sleep(rest).await;
+    assert_eq!(far.tries.load(Ordering::Relaxed), 0);
+    relay.store(&[record(&six)]).await.unwrap();
+    until(|| far.tries.load(Ordering::Relaxed) > 1).await;
+    far.is_up.store(true, Ordering::Relaxed);
+    assert_eq!(far.stored(2).await, [one, two]);
+    assert_eq!(far.blocks.load(Ordering::Relaxed), 1);
+    tokio::time::sleep(rest).await;
+    assert_eq!(far.stored.lock().len(), 2);
+}
+
+/// A block that doesn't fill goes once its first records have waited, with those
+/// that came since.
+#[tokio::test]
+async fn a_gathered_block_goes_after_its_wait() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    let far = FarEnd::new(true);
+    let wait = Duration::from_millis(400);
+    let gather = Gather::new(config.max_block_bytes, wait);
+    let relay = StoreForward::open_gathering(&config, Arc::clone(&far), gather);
+    let relay = relay.await.unwrap();
+    for round in 1..=2 {
+        let started = Instant::now();
+        for payload in ["first", "second"] {
+            relay.store(&[record(payload)]).await.unwrap();
+        }
+        far.stored(2 * round).await;
+        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
+        assert_eq!(far.tries.load(Ordering::Relaxed), round);
+    }
+}
+
+/// What the queue holds at open doesn't wait, nor does what is behind a damaged
+/// entry.
+#[tokio::test]
+async fn a_gathering_queue_sends_its_backlog_at_once() {
+    for is_damaged in [false, true] {
+        let dir = tempdir().unwrap();
+        let config = quick(dir.path());
+        let mut spool = Spool::open(config.spool().segment_bytes(1)).await.unwrap();
+        for payload in ["first", "second", "third"] {
+            spool.push(&encode(&[record(payload)])).await.unwrap();
+        }
+        spool.close().await.unwrap();
+        if is_damaged {
+            let segment = dir.path().join("0.q");
+            let bytes = tokio::fs::read(&segment).await.unwrap();
+            let half = &bytes[..bytes.len() / 2];
+            tokio::fs::write(&segment, half).await.unwrap();
+        }
+        let far = FarEnd::new(true);
+        let gather = Gather::new(config.max_block_bytes, HOUR);
+        let relay = StoreForward::open_gathering(&config, Arc::clone(&far), gather);
+        let relay = relay.await.unwrap();
+        let all = ["first", "second", "third"];
+        let want = &all[usize::from(is_damaged)..];
+        assert_eq!(far.stored(want.len()).await, want);
+        relay.close().await.unwrap();
+    }
 }
 
 /// A block too slow for the timeout, or for the sender's own, goes again in
@@ -701,6 +790,13 @@ async fn settings_out_of_range_do_not_open() {
     ] {
         let opened = StoreForward::open(&config, FarEnd::new(true)).await;
         assert!(matches!(opened, Err(SpoolError::Queue(_))), "{config:?}");
+    }
+    let config = with(&|c| c.max_size_bytes = Some(4 * c.max_block_bytes));
+    let most = config.max_block_bytes;
+    for bytes in [most - 1, 2 * most + 1, (64 << 20) + 1] {
+        let gather = Gather::new(bytes, HOUR);
+        let opened = StoreForward::open_gathering(&config, FarEnd::new(true), gather).await;
+        assert!(matches!(opened, Err(SpoolError::Queue(_))), "{bytes}");
     }
 }
 

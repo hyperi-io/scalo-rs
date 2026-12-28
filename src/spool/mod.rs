@@ -62,7 +62,7 @@ pub use config::{CorruptionPolicy, SpoolConfig};
 pub use error::SpoolError;
 #[cfg(feature = "transport")]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "spool", feature = "transport"))))]
-pub use forward::{StoreForward, StoreForwardConfig, StoreForwardError};
+pub use forward::{Gather, StoreForward, StoreForwardConfig, StoreForwardError};
 pub use kept::SetAside;
 pub use queue::Spool;
 
