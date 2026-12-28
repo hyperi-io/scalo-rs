@@ -54,6 +54,7 @@
 //! | **Pipe** | Yes | Yes | Unix pipelines, sidecar pattern |
 //! | **HTTP** | Yes | Yes | Webhook delivery, REST ingest |
 //! | **Syslog** | Yes | No | RFC 5424 and 3164 over TCP, TLS, UDP and RELP |
+//! | **UDP** | Yes | Yes | One way, for a network with no path back |
 //! | **OTLP** | Yes | Yes | Log records over gRPC or HTTP, from and to OpenTelemetry |
 //! | **Custom** | Yes | No | A sender the app registers with [`register_sender`] |
 //!
@@ -76,6 +77,7 @@ pub mod codec;
     feature = "transport-grpc",
     feature = "transport-kafka",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 mod core;
@@ -88,6 +90,16 @@ pub mod filter;
 pub mod finalizer;
 pub mod hold;
 mod in_flight;
+#[cfg(any(
+    feature = "transport-udp",
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    )
+))]
+mod inbox;
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+mod ip_filter;
 #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 mod link;
 mod listener;
@@ -110,6 +122,8 @@ mod request_queue;
 mod resolver;
 mod traits;
 mod types;
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+mod udp_socket;
 #[cfg(any(
     feature = "transport-grpc",
     all(feature = "transport-otlp", feature = "http-server")
@@ -158,6 +172,9 @@ pub mod syslog;
 
 #[cfg(feature = "transport-otlp")]
 pub mod otlp;
+
+#[cfg(feature = "transport-udp")]
+pub mod udp;
 
 #[cfg(feature = "transport-otlp")]
 mod connect_to;
@@ -240,3 +257,8 @@ pub use otlp::{
 };
 #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
 pub use otlp::{OtlpListenConfig, OtlpReceiver, OtlpReceiverBuilder, OtlpToken};
+
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+pub use ip_filter::{IpFilterConfig, IpFilterMode};
+#[cfg(feature = "transport-udp")]
+pub use udp::{UdpConfig, UdpListenConfig, UdpReceiver, UdpToken, UdpTransport};

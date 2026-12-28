@@ -24,6 +24,7 @@ scalo = { path = "..", default-features = false, features = [
     "rules",
     "dlq",
     "transport-otlp",
+    "transport-udp",
     "http-server",
 ] }
 bytes = ">=1.12.2, <2"
@@ -43,6 +44,9 @@ path = "src/bin/seed.rs"
 test = false
 doc = false
 bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 # Its own workspace, so a build of scalo never pulls the fuzzer in.
 [workspace]

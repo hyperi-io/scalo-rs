@@ -1,6 +1,6 @@
 // Project:   scalo
-// File:      src/transport/syslog/receive/kernel_drops.rs
-// Purpose:   Datagrams the kernel drops for the syslog UDP socket, from /proc/net/udp
+// File:      src/transport/udp_socket/kernel_drops.rs
+// Purpose:   Datagrams the kernel drops for a UDP socket, from /proc/net/udp
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -14,10 +14,10 @@
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
-/// Count the datagrams the kernel drops for `socket` in
-/// `transport_dropped_total{reason="kernel"}`, read every 10 s until `shutdown`.
+/// Count the datagrams the kernel drops for `socket`, a listener of `transport`,
+/// in `transport_dropped_total{reason="kernel"}`, read every 10 s until `shutdown`.
 #[cfg(target_os = "linux")]
-pub(super) fn watch(socket: &UdpSocket, shutdown: CancellationToken) {
+pub(crate) fn watch(socket: &UdpSocket, transport: &'static str, shutdown: CancellationToken) {
     use std::os::fd::AsRawFd;
     use std::time::Duration;
 
@@ -26,20 +26,20 @@ pub(super) fn watch(socket: &UdpSocket, shutdown: CancellationToken) {
     match linux::socket_inode(socket.as_raw_fd()) {
         Ok(inode) => {
             PeriodicWorker::spawn(
-                linux::KernelDrops::new(inode),
+                linux::KernelDrops::new(inode, transport),
                 Duration::from_secs(10),
                 shutdown,
             );
         }
         Err(e) => {
-            tracing::warn!(error = %e, "syslog UDP: socket inode unreadable, kernel drops not counted");
+            tracing::warn!(error = %e, transport, "UDP socket inode unreadable, kernel drops not counted");
         }
     }
 }
 
 /// Kernel drops are read on Linux only.
 #[cfg(not(target_os = "linux"))]
-pub(super) fn watch(_socket: &UdpSocket, _shutdown: CancellationToken) {}
+pub(crate) fn watch(_socket: &UdpSocket, _transport: &'static str, _shutdown: CancellationToken) {}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -78,13 +78,18 @@ mod linux {
     /// One socket's kernel drops, counted as they rise.
     pub(super) struct KernelDrops {
         inode: u64,
+        transport: &'static str,
         seen: u64,
     }
 
     impl KernelDrops {
         /// The socket with `inode`, its count taken to start at 0.
-        pub(super) const fn new(inode: u64) -> Self {
-            Self { inode, seen: 0 }
+        pub(super) const fn new(inode: u64, transport: &'static str) -> Self {
+            Self {
+                inode,
+                transport,
+                seen: 0,
+            }
         }
 
         /// The drops since the last call.
@@ -104,7 +109,7 @@ mod linux {
             if rise > 0 {
                 metrics::counter!(
                     "transport_dropped_total",
-                    "transport" => "syslog",
+                    "transport" => self.transport,
                     "reason" => "kernel"
                 )
                 .increment(rise);
@@ -143,9 +148,9 @@ mod tests {
     /// drops in the live table under its own inode, each counted once.
     #[tokio::test]
     async fn a_flooded_socket_counts_its_drops_once() {
-        let socket = super::super::udp::bind("127.0.0.1:0".parse().unwrap(), 1).unwrap();
+        let socket = super::super::bind("127.0.0.1:0".parse().unwrap(), 1, "test").unwrap();
         let to = socket.local_addr().unwrap();
-        let mut drops = KernelDrops::new(socket_inode(socket.as_raw_fd()).unwrap());
+        let mut drops = KernelDrops::new(socket_inode(socket.as_raw_fd()).unwrap(), "test");
         assert_eq!(drops.take(), 0, "an unread socket that nothing was sent to");
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         for _ in 0..500 {

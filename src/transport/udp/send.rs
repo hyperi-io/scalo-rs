@@ -1,0 +1,688 @@
+// Project:   scalo
+// File:      src/transport/udp/send.rs
+// Purpose:   One-way UDP sender: paced packets, repair packets behind them, heartbeats
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use quinn_udp::{Transmit, UdpSocketState};
+use reed_solomon_simd::ReedSolomonEncoder;
+use tokio::io::Interest;
+use tokio::net::UdpSocket;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
+use tokio_util::sync::CancellationToken;
+
+use super::assemble::write_message;
+use super::config::{UdpConfig, UdpListenConfig};
+use super::packet::{
+    Heartbeat, Layout, MIN_MESSAGE, PIECE_HEAD, Piece, Repair, Session, write_heartbeat,
+    write_piece,
+};
+use crate::transport::ack::DeadLetterReason;
+use crate::transport::core::{Lifecycle, Meter};
+use crate::transport::delivery::DeliveryGuarantee;
+use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
+use crate::transport::traits::{TransportBase, TransportSender};
+use crate::transport::types::{BlockOutcome, PayloadFormat, SendResult};
+use crate::transport::work_batch::{Record, RecordMeta};
+
+/// Bytes of repair packets waiting for their time, past which a send waits.
+const MOST_WAITING: usize = 32 * 1024 * 1024;
+
+/// The most datagrams handed to the kernel at once.
+const MOST_SEGMENTS: usize = 16;
+
+/// The most bytes in those, which is what one UDP send takes.
+const MOST_SENT: usize = 65_000;
+
+/// How far a late wake may let the rate catch up.
+const CATCH_UP: Duration = Duration::from_millis(5);
+
+/// Times a run of packets is tried, over 62 ms in all.
+const TRIES: u32 = 6;
+
+/// The last heartbeats and the time between them.
+const LAST_BEATS: u32 = 3;
+const LAST_BEAT_GAP: Duration = Duration::from_millis(50);
+
+/// A message longer than this is cut and coded on another thread.
+const INLINE_BYTES: usize = 64 * 1024;
+
+/// Sends records one way to a [`UdpReceiver`](super::UdpReceiver), with packets
+/// to spare for those lost on the way. Build it from a [`UdpConfig`].
+///
+/// `Ok` means the kernel took the packets. Nothing says they arrived.
+pub struct UdpTransport {
+    address: String,
+    datagram: usize,
+    repair: Repair,
+    /// The most one record's frame has, beside its length.
+    longest_frame: usize,
+    setup: Setup,
+    filter_engine: TransportFilterEngine,
+    state: Mutex<State>,
+    lifecycle: Lifecycle,
+}
+
+/// What a [`Link`] is started with.
+#[derive(Clone)]
+struct Setup {
+    address: String,
+    name: Arc<str>,
+    session: Session,
+    rate: u64,
+    repair_delay: Duration,
+    heartbeat: Duration,
+}
+
+/// Held for a whole send, so messages go in the order of their numbers.
+#[derive(Default)]
+struct State {
+    /// The next message's number.
+    next: u64,
+    /// The records in every message before it.
+    records: u64,
+    link: Option<Link>,
+}
+
+/// The task that owns the socket, started at the first send.
+struct Link {
+    jobs: mpsc::Sender<Job>,
+    closing: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.closing.cancel();
+    }
+}
+
+/// One message as packets of the same size, back to back.
+pub(super) struct Packets {
+    pub(super) size: usize,
+    pub(super) data: Vec<u8>,
+    pub(super) repair: Vec<u8>,
+}
+
+struct Job {
+    packets: Packets,
+    /// What the sender has sent once this is out.
+    next: u64,
+    records: u64,
+    done: oneshot::Sender<Result<(), Broken>>,
+}
+
+/// Why a message's packets didn't all go.
+#[derive(Debug)]
+struct Broken {
+    /// Whether some did.
+    has_begun: bool,
+    error: io::Error,
+}
+
+impl UdpTransport {
+    /// A sender for `config`. The address is looked up at the first send.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` for a setting out of range or an outbound
+    /// filter that does not compile.
+    pub fn new(config: &UdpConfig) -> TransportResult<Self> {
+        config.validate()?;
+        let name = config.sender_name();
+        let filter_engine = TransportFilterEngine::new(
+            &[],
+            &config.filters_out,
+            &TransportFilterTierConfig::from_cascade()?,
+        )?;
+        let delay = config.repair_delay();
+        if delay >= Duration::from_millis(UdpListenConfig::default().message_idle_ms) {
+            tracing::warn!(
+                repair_delay = ?delay,
+                "one-way UDP: at this rate the receiver's message_idle_ms must be over the repair delay"
+            );
+        }
+        tracing::info!(
+            address = %config.address,
+            sender = %name,
+            datagram_bytes = config.datagram_bytes,
+            rate_bytes_per_sec = config.rate_bytes_per_sec,
+            repair_percent = config.repair_percent,
+            burst_packets = config.burst_packets,
+            "one-way UDP sender built"
+        );
+        Ok(Self {
+            address: config.address.clone(),
+            datagram: config.datagram_bytes,
+            repair: config.repair(),
+            longest_frame: config.max_message_bytes - MIN_MESSAGE - name.len(),
+            setup: Setup {
+                address: config.address.clone(),
+                name: name.into(),
+                session: *uuid::Uuid::now_v7().as_bytes(),
+                rate: config.rate_bytes_per_sec,
+                repair_delay: delay,
+                heartbeat: Duration::from_millis(config.heartbeat_ms),
+            },
+            filter_engine,
+            state: Mutex::new(State::default()),
+            lifecycle: Lifecycle::new::<Self>(|| true),
+        })
+    }
+
+    /// Load the config from the cascade under `transport.udp` and build.
+    ///
+    /// # Errors
+    ///
+    /// As [`UdpConfig::from_cascade`] and [`new`](Self::new).
+    pub fn from_cascade() -> TransportResult<Self> {
+        Self::new(&UdpConfig::from_cascade()?)
+    }
+
+    /// Send `frames` as one message.
+    async fn send_message(&self, state: &mut State, frames: Vec<Vec<u8>>) -> SendResult {
+        let link = state.link.get_or_insert_with(|| Link::start(&self.setup));
+        // Its room first: a send given up on while it waits has no number yet.
+        let Ok(room) = link.jobs.reserve().await else {
+            return SendResult::Fatal(TransportError::Closed);
+        };
+        let (number, before) = (state.next, state.records);
+        let count = frames.len() as u64;
+        let len: usize = frames.iter().map(|frame| 4 + frame.len()).sum();
+        let (name, session) = (Arc::clone(&self.setup.name), self.setup.session);
+        let (datagram, repair) = (self.datagram, self.repair);
+        let make = move || {
+            let text = write_message(before, &name, &frames);
+            Packets::of(&text, datagram, repair, session, number)
+        };
+        let cut = if len > INLINE_BYTES {
+            tokio::task::spawn_blocking(make).await.ok().flatten()
+        } else {
+            make()
+        };
+        let Some(packets) = cut else {
+            return self.misfit("a message doesn't fit its packets");
+        };
+        let (done, sent) = oneshot::channel();
+        state.next = number + 1;
+        state.records = before + count;
+        room.send(Job {
+            packets,
+            next: state.next,
+            records: state.records,
+            done,
+        });
+        match sent.await {
+            Ok(Ok(())) => SendResult::Ok,
+            Ok(Err(Broken { has_begun, error })) => {
+                if !has_begun {
+                    // Nothing left with this number, so the next message has it.
+                    (state.next, state.records) = (number, before);
+                }
+                Self::count_send_error();
+                if is_too_long(&error) {
+                    return self.misfit("datagram_bytes is over what the path takes");
+                }
+                tracing::warn!(address = %self.address, error = %error, "one-way UDP can't send");
+                Self::count_backpressured();
+                SendResult::Backpressured
+            }
+            Err(_) => SendResult::Fatal(TransportError::Closed),
+        }
+    }
+
+    fn misfit(&self, what: &str) -> SendResult {
+        tracing::error!(address = %self.address, datagram_bytes = self.datagram, "one-way UDP: {what}");
+        SendResult::Fatal(TransportError::Config(format!(
+            "udp {}: {what}",
+            self.address
+        )))
+    }
+}
+
+impl Packets {
+    /// `text` cut into data packets, and the repair packets for them.
+    pub(super) fn of(
+        text: &[u8],
+        datagram: usize,
+        repair: Repair,
+        session: Session,
+        number: u64,
+    ) -> Option<Self> {
+        let layout = Layout::of(text, datagram, repair)?;
+        let size = PIECE_HEAD + layout.piece;
+        let write = |out: &mut Vec<u8>, place: usize, bytes: &[u8]| {
+            let piece = Piece {
+                session,
+                number,
+                layout,
+                place,
+                bytes,
+            };
+            write_piece(out, &piece);
+        };
+        let mut data = Vec::with_capacity(size * layout.data);
+        for (place, bytes) in text.chunks(layout.piece).enumerate() {
+            write(&mut data, place, bytes);
+        }
+        let mut encoder = ReedSolomonEncoder::new(layout.data, layout.repair, layout.piece).ok()?;
+        for packet in data.chunks_exact(size) {
+            encoder.add_original_shard(&packet[PIECE_HEAD..]).ok()?;
+        }
+        let coded = encoder.encode().ok()?;
+        let mut spare = Vec::with_capacity(size * layout.repair);
+        for (place, bytes) in coded.recovery_iter().enumerate() {
+            write(&mut spare, layout.data + place, bytes);
+        }
+        Some(Self {
+            size,
+            data,
+            repair: spare,
+        })
+    }
+}
+
+impl Link {
+    fn start(setup: &Setup) -> Self {
+        let (jobs, arrivals) = mpsc::channel(1);
+        let closing = CancellationToken::new();
+        let task = Task {
+            setup: setup.clone(),
+            jobs: arrivals,
+            closing: closing.clone(),
+            socket: None,
+            pace: Pace {
+                rate: setup.rate,
+                next: Instant::now(),
+            },
+            waiting: BTreeMap::new(),
+            waiting_bytes: 0,
+            next: 0,
+            records: 0,
+        };
+        Self {
+            jobs,
+            closing,
+            task: tokio::spawn(task.run()),
+        }
+    }
+}
+
+/// Keeps what is sent to a rate.
+struct Pace {
+    /// Bytes a second.
+    rate: u64,
+    /// When the next byte may go.
+    next: Instant,
+}
+
+impl Pace {
+    /// Wait until `bytes` may go.
+    async fn wait(&mut self, bytes: usize) {
+        let now = Instant::now();
+        if self.next > now {
+            sleep_until(self.next).await;
+        } else if let Some(oldest) = now.checked_sub(CATCH_UP) {
+            self.next = self.next.max(oldest);
+        }
+        let nanos = (bytes as u64).saturating_mul(1_000_000_000) / self.rate;
+        self.next += Duration::from_nanos(nanos);
+    }
+}
+
+/// An unconnected socket and where it sends: a connected one would report what
+/// happened to an earlier packet as the error of the next.
+struct Socket {
+    io: UdpSocket,
+    state: UdpSocketState,
+    peer: SocketAddr,
+}
+
+impl Socket {
+    async fn open(address: &str) -> io::Result<Self> {
+        let peer = look_up(address).await?;
+        let any = if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let io = UdpSocket::bind(any).await?;
+        let state = UdpSocketState::new((&io).into())?;
+        tracing::info!(address, %peer, "one-way UDP socket ready");
+        Ok(Self { io, state, peer })
+    }
+
+    /// Hand the kernel the first of `packets`, `size` bytes each, and return how
+    /// many bytes it took.
+    async fn send(&self, packets: &[u8], size: usize) -> io::Result<usize> {
+        let mut tries = 0;
+        loop {
+            // Down to 1 once the kernel or the network card won't split them.
+            let segments = self.state.max_gso_segments();
+            let most = segments.min(MOST_SEGMENTS).min(MOST_SENT / size).max(1);
+            let contents = &packets[..packets.len().min(most * size)];
+            let transmit = Transmit {
+                destination: self.peer,
+                ecn: None,
+                contents,
+                segment_size: (contents.len() > size).then_some(size),
+                src_ip: None,
+            };
+            self.io.writable().await?;
+            let sent = self.io.try_io(Interest::WRITABLE, || {
+                self.state.try_send((&self.io).into(), &transmit)
+            });
+            match sent {
+                Ok(()) => return Ok(contents.len()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) if self.state.max_gso_segments() < segments => {}
+                Err(e) if is_too_long(&e) => return Err(e),
+                // A full queue on the network card passes in milliseconds.
+                Err(e) => {
+                    tries += 1;
+                    if tries == TRIES {
+                        return Err(e);
+                    }
+                    sleep(Duration::from_millis(1 << tries)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn look_up(address: &str) -> io::Result<SocketAddr> {
+    let mut found = tokio::net::lookup_host(address).await?;
+    let nothing = || io::Error::other("the address resolved to nothing");
+    found.next().ok_or_else(nothing)
+}
+
+/// Whether the path takes no datagram of that size.
+fn is_too_long(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let code = libc::EMSGSIZE;
+    // WSAEMSGSIZE.
+    #[cfg(not(unix))]
+    let code = 10_040;
+    error.raw_os_error() == Some(code)
+}
+
+/// Half a message's repair packets.
+struct Waiting {
+    size: usize,
+    packets: Bytes,
+}
+
+struct Task {
+    setup: Setup,
+    jobs: mpsc::Receiver<Job>,
+    closing: CancellationToken,
+    /// None before the first send, and after one that failed.
+    socket: Option<Socket>,
+    pace: Pace,
+    /// By when they go. The message and the half keep two of a time apart.
+    waiting: BTreeMap<(Instant, u64, bool), Waiting>,
+    waiting_bytes: usize,
+    /// What a heartbeat says: the next message's number, and the records in
+    /// those before it.
+    next: u64,
+    records: u64,
+}
+
+impl Task {
+    async fn run(mut self) {
+        let mut beats = interval(self.setup.heartbeat);
+        beats.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let closing = self.closing.clone();
+        loop {
+            let due = self.next_due();
+            tokio::select! {
+                biased;
+                () = closing.cancelled() => break,
+                () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    self.repair().await;
+                }
+                _ = beats.tick() => self.beat(false).await,
+                Some(job) = self.jobs.recv(), if self.waiting_bytes < MOST_WAITING => {
+                    self.take(job).await;
+                }
+            }
+        }
+        self.jobs.close();
+        while let Some(job) = self.jobs.recv().await {
+            self.take(job).await;
+        }
+        while let Some(due) = self.next_due() {
+            sleep_until(due).await;
+            self.repair().await;
+        }
+        for _ in 0..LAST_BEATS {
+            self.beat(true).await;
+            sleep(LAST_BEAT_GAP).await;
+        }
+    }
+
+    /// When the next repair packets go.
+    fn next_due(&self) -> Option<Instant> {
+        self.waiting.first_key_value().map(|(&(due, ..), _)| due)
+    }
+
+    /// Send a message's data packets, and keep its repair packets for later.
+    async fn take(&mut self, job: Job) {
+        let Packets { size, data, repair } = job.packets;
+        let sent = self.send(&data, size).await;
+        if !matches!(sent, Err(Broken { has_begun, .. }) if !has_begun) {
+            (self.next, self.records) = (job.next, job.records);
+        }
+        if sent.is_ok() {
+            // In halves, so one gap in the link leaves the data or a half.
+            self.waiting_bytes += repair.len();
+            let half = (repair.len() / size).div_ceil(2) * size;
+            let mut first = Bytes::from(repair);
+            let second = first.split_off(half);
+            let due = Instant::now() + self.setup.repair_delay;
+            for (due, is_second, packets) in [
+                (due, false, first),
+                (due + self.setup.repair_delay, true, second),
+            ] {
+                let key = (due, job.next, is_second);
+                self.waiting.insert(key, Waiting { size, packets });
+            }
+        }
+        // A caller that went away has no use for the answer.
+        let _ = job.done.send(sent);
+    }
+
+    async fn repair(&mut self) {
+        let Some((_, Waiting { size, packets })) = self.waiting.pop_first() else {
+            return;
+        };
+        self.waiting_bytes -= packets.len();
+        if let Err(Broken { error, .. }) = self.send(&packets, size).await {
+            tracing::debug!(error = %error, "one-way UDP repair packets not sent");
+        }
+    }
+
+    /// Tell the receiver what was sent so far.
+    async fn beat(&mut self, is_last: bool) {
+        let packet = write_heartbeat(&Heartbeat {
+            session: self.setup.session,
+            next: self.next,
+            records: self.records,
+            is_last,
+            name: &self.setup.name,
+        });
+        if let Err(Broken { error, .. }) = self.send(&packet, packet.len()).await {
+            tracing::debug!(error = %error, "one-way UDP heartbeat not sent");
+        }
+    }
+
+    /// Send `packets` at the rate set. After a failure the address is looked up
+    /// again.
+    async fn send(&mut self, mut packets: &[u8], size: usize) -> Result<(), Broken> {
+        let mut has_begun = false;
+        while !packets.is_empty() {
+            let run = packets.len().min(size * MOST_SEGMENTS);
+            self.pace.wait(run).await;
+            let mut left = &packets[..run];
+            while !left.is_empty() {
+                let sent = async {
+                    let socket = match self.socket.take() {
+                        Some(socket) => socket,
+                        None => Socket::open(&self.setup.address).await?,
+                    };
+                    let sent = socket.send(left, size).await?;
+                    self.socket = Some(socket);
+                    Ok(sent)
+                };
+                match sent.await {
+                    Ok(sent) => left = &left[sent..],
+                    Err(error) => return Err(Broken { has_begun, error }),
+                }
+                has_begun = true;
+            }
+            packets = &packets[run..];
+        }
+        Ok(())
+    }
+}
+
+impl Meter for UdpTransport {
+    const TRANSPORT: &'static str = "udp";
+    const CORE_COUNTS: bool = true;
+}
+
+impl TransportBase for UdpTransport {
+    /// Stop sending, once what waits is out: the repair packets at their time,
+    /// then a last word on how much was sent. Idempotent.
+    async fn close(&self) -> TransportResult<()> {
+        self.lifecycle.close();
+        let mut state = self.state.lock().await;
+        if let Some(link) = &mut state.link {
+            link.closing.cancel();
+            if let Err(e) = (&mut link.task).await {
+                tracing::error!(error = %e, "the one-way UDP sender stopped");
+            }
+            state.link = None;
+        }
+        Ok(())
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.lifecycle.is_healthy()
+    }
+
+    fn name(&self) -> &'static str {
+        Self::TRANSPORT
+    }
+
+    fn delivery_guarantee(&self) -> DeliveryGuarantee {
+        DeliveryGuarantee::FireAndForget
+    }
+
+    /// Look up the address. Nothing can say whether a receiver is there.
+    async fn healthcheck(&self) -> TransportResult<()> {
+        let fail = |e| TransportError::Connection(format!("udp {}: {e}", self.address));
+        look_up(&self.address).await.map(|_| ()).map_err(fail)
+    }
+}
+
+impl TransportSender for UdpTransport {
+    async fn send(&self, destination: &str, payload: Bytes) -> SendResult {
+        let format = PayloadFormat::detect(&payload);
+        let record = Record {
+            payload,
+            key: (!destination.is_empty()).then(|| Arc::from(destination)),
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format,
+            },
+        };
+        self.send_batch(std::slice::from_ref(&record)).await
+    }
+
+    async fn send_record(&self, record: &Record) -> SendResult {
+        self.send_batch(std::slice::from_ref(record)).await
+    }
+
+    /// Send the block, in as many messages as it needs. `Ok` once the kernel has
+    /// every data packet.
+    async fn send_batch(&self, records: &[Record]) -> SendResult {
+        if self.lifecycle.is_closed() {
+            return SendResult::Fatal(TransportError::Closed);
+        }
+        let timer = Self::send_timer();
+        let mut outcome = BlockOutcome::default();
+        let mut messages: Vec<Vec<Vec<u8>>> = Vec::new();
+        let mut room = 0;
+        let (mut count, mut bytes) = (0_u64, 0_u64);
+        for record in records {
+            if let Some(settled) = self.filter_engine.outbound_one(&record.payload) {
+                let _ = outcome.add(settled);
+                continue;
+            }
+            let frame = record.encode();
+            let len = 4 + frame.len();
+            if len > self.longest_frame {
+                Self::count_too_large();
+                tracing::warn!(
+                    bytes = len,
+                    limit = self.longest_frame,
+                    "one-way UDP: record over max_message_bytes dead-lettered"
+                );
+                let _ = outcome.add(SendResult::FilteredDlq);
+                continue;
+            }
+            count += 1;
+            bytes += record.payload.len() as u64;
+            match messages.last_mut() {
+                Some(last) if len <= room => {
+                    room -= len;
+                    last.push(frame);
+                }
+                _ => {
+                    room = self.longest_frame - len;
+                    messages.push(vec![frame]);
+                }
+            }
+        }
+        if messages.is_empty() {
+            return outcome.finish();
+        }
+        let mut state = self.state.lock().await;
+        for frames in messages {
+            let result = self.send_message(&mut state, frames).await;
+            if let Some(ended) = outcome.add(result) {
+                return ended;
+            }
+        }
+        drop(state);
+        timer.record();
+        Self::count_sent(count, bytes);
+        outcome.finish()
+    }
+
+    /// A record an outbound `dlq` filter matches, or one no message can hold.
+    fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
+        if self.filter_engine.outbound_dead_letter(&record.payload) {
+            return Some(DeadLetterReason::OutboundFilter);
+        }
+        let bytes = 4 + record.encode().len();
+        (bytes > self.longest_frame).then_some(DeadLetterReason::TooLarge {
+            bytes,
+            limit: self.longest_frame,
+        })
+    }
+}

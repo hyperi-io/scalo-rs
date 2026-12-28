@@ -1,6 +1,6 @@
 // Project:   scalo
-// File:      src/transport/syslog/receive/ip_filter.rs
-// Purpose:   Syslog listener IP filter: allowlist or denylist of CIDRs
+// File:      src/transport/ip_filter.rs
+// Purpose:   A listener's IP filter: allowlist or denylist of CIDRs
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::transport::error::{TransportError, TransportResult};
 
-/// Which senders the syslog listeners take traffic from.
+/// Which senders a listener takes traffic from.
 ///
 /// ```yaml
 /// ip_filter:
@@ -47,7 +47,7 @@ pub enum IpFilterMode {
 
 /// [`IpFilterConfig`] compiled into a sorted range set, one lookup per
 /// connection or datagram.
-pub(super) struct IpFilter {
+pub(crate) struct IpFilter {
     /// The mode and its CIDRs, `None` when disabled.
     rule: Option<(IpFilterMode, IpSet)>,
 }
@@ -60,9 +60,8 @@ impl IpFilter {
     /// `TransportError::Config` for an entry that is not a CIDR, an address or
     /// a range name, for a prefix length on an IPv4-mapped IPv6 address, and
     /// for an allowlist with none, which would take no sender.
-    pub(super) fn new(config: &IpFilterConfig) -> TransportResult<Self> {
-        let fail =
-            |what: String| TransportError::Config(format!("syslog listen: ip_filter: {what}"));
+    pub(crate) fn new(config: &IpFilterConfig) -> TransportResult<Self> {
+        let fail = |what: String| TransportError::Config(format!("ip_filter: {what}"));
         let set = IpSet::new(config.cidrs.iter().map(|cidr| cidr.trim())).map_err(|e| {
             let index = match e {
                 IpSetError::Entry { index, .. } | IpSetError::MappedPrefix { index } => index,
@@ -87,7 +86,7 @@ impl IpFilter {
     /// Whether traffic from `ip` is taken. An IPv4-mapped IPv6 address, as a
     /// dual-stack listener sees an IPv4 sender, is checked as the IPv4 one.
     #[must_use]
-    pub(super) fn admits(&self, ip: IpAddr) -> bool {
+    pub(crate) fn admits(&self, ip: IpAddr) -> bool {
         let Some((mode, set)) = &self.rule else {
             return true;
         };

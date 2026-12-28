@@ -30,21 +30,19 @@
 //! are counted from `/proc/net/udp`.
 
 mod config;
-mod ip_filter;
-mod kernel_drops;
 mod tcp;
 mod udp;
 
 #[cfg(test)]
 mod tests;
 
+pub use crate::transport::ip_filter::{IpFilterConfig, IpFilterMode};
 pub use config::SyslogListenConfig;
-pub use ip_filter::{IpFilterConfig, IpFilterMode};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
@@ -52,16 +50,17 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 
-use self::ip_filter::IpFilter;
 use self::tcp::{Connection, Gate};
 use crate::tls::ServerTls;
 use crate::transport::core::{Lifecycle, Meter};
 use crate::transport::delivery::DeliveryGuarantee;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
+use crate::transport::ip_filter::IpFilter;
 use crate::transport::queue_bytes::QueueBytes;
 use crate::transport::traits::{CommitToken, RecvBatch, TransportBase, TransportReceiver};
 use crate::transport::types::{Message, PayloadFormat};
+use crate::transport::udp_socket::kernel_drops;
 use crate::transport::work_batch::WorkBatch;
 
 /// Where a received record came from. Nothing is committed back.
@@ -404,7 +403,7 @@ impl SyslogReceiver {
             }
         }
         if let Some(udp) = udp {
-            kernel_drops::watch(udp.socket(), shutdown.clone());
+            kernel_drops::watch(udp.socket(), SyslogReceiver::TRANSPORT, shutdown.clone());
             let task = tokio::spawn(udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone()));
             listeners.push(Listener::new("udp", task.abort_handle()));
         }
@@ -463,27 +462,6 @@ impl SyslogReceiver {
     #[must_use]
     pub fn udp_addr(&self) -> Option<SocketAddr> {
         self.bound.udp
-    }
-}
-
-/// Says when a repeated log line is due, at most once per `every`.
-struct LogEvery {
-    every: Duration,
-    last: Option<Instant>,
-}
-
-impl LogEvery {
-    const fn new(every: Duration) -> Self {
-        Self { every, last: None }
-    }
-
-    /// Whether to log now. True marks it logged.
-    fn due(&mut self) -> bool {
-        let due = self.last.is_none_or(|at| at.elapsed() >= self.every);
-        if due {
-            self.last = Some(Instant::now());
-        }
-        due
     }
 }
 

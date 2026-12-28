@@ -108,6 +108,7 @@ Runtime:
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.
 - [transport/otlp.md](transport/otlp.md): OTLP log records and metrics to a collector over gRPC or HTTP, and how each answer maps.
 - [transport/otlp-receiving.md](transport/otlp-receiving.md): OTLP received on one port, as a transport or as a service an app mounts.
+- [transport/udp.md](transport/udp.md): records sent one way over UDP, for a network with no path back.
 - [transport/filter-engine.md](transport/filter-engine.md): 3-tier filter (SIMD / compiled [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) / complex CEL).
 - [transport/filter-config.md](transport/filter-config.md): filter rules, tier gates, the budget, reload.
 - [transport/filter-engine-api.md](transport/filter-engine-api.md): the filter API, where each backend embeds it, tests.

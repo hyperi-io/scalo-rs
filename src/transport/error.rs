@@ -20,6 +20,7 @@ pub type TransportResult<T> = Result<T, TransportError>;
 #[cfg(any(
     feature = "transport-grpc",
     feature = "transport-memory",
+    feature = "transport-udp",
     all(
         any(feature = "transport-http", feature = "transport-otlp"),
         feature = "http-server"

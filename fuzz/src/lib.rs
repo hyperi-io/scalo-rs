@@ -39,6 +39,7 @@ pub enum Feed {
     Units,
     Otlp,
     OtlpJson,
+    UdpPackets,
 }
 
 /// One entry point, called with the input after the pick byte.
@@ -94,7 +95,51 @@ pub fn entries() -> Vec<Entry> {
         let _ = serde_json::from_slice::<DlqEntry>(input);
     }));
     entries.extend(otlp());
+    // Its entry point is there only in a fuzzing build. A seed is written by a
+    // plain one.
+    entries.push(entry(Feed::UdpPackets, |input| {
+        #[cfg(fuzzing)]
+        scalo::transport::udp::take_packets(input);
+        let _ = input;
+    }));
     entries
+}
+
+/// One step of [`Feed::UdpPackets`]: a packet of `kind` numbered `number`, its
+/// checksums left for the entry point to fill in.
+fn udp_step(step: u8, kind: u8, number: u8, rest: &[&[u8]]) -> Vec<u8> {
+    let mut packet = [b"SU".as_slice(), &[1, kind, 0, 0, 0, 0], &[7; 16]].concat();
+    packet.extend_from_slice(&u64::from(number).to_be_bytes());
+    packet.extend(rest.concat());
+    let len = u16::try_from(packet.len()).expect("a short packet");
+    [&[step][..], &len.to_be_bytes(), &packet].concat()
+}
+
+/// Sessions of one sender: a whole message, one with a packet missing, a
+/// heartbeat past them and a last one after a wait.
+fn udp_seeds() -> Vec<Vec<u8>> {
+    let record = [1, 1, 0, 0, 0, b'a', 0, 0, 0, 0, 0, 0, 0];
+    let message = [
+        &[0; 8][..],
+        &[0, 0, 0, 1, 1, b's', 0, 0, 0, 13],
+        &record,
+        &[0],
+    ]
+    .concat();
+    let whole = udp_step(
+        0,
+        1,
+        0,
+        &[&[0, 0, 0, 31, 0, 0, 0, 0, 0, 1, 0, 5, 0, 0], &message],
+    );
+    let head = [0, 0, 4, 0, 0, 0, 0, 0, 0, 2, 0, 6, 0];
+    let part = |kind, place| udp_step(2, kind, 1, &[&head, &[place], &[0; 512]]);
+    let beat = |step, flags| udp_step(step, 3, 2, &[&[flags], &[0; 7], &[2, 1, b's']]);
+    vec![
+        whole.clone(),
+        [whole.clone(), part(1, 0), part(2, 3), beat(4, 0)].concat(),
+        [whole, part(1, 1), beat(6, 1)].concat(),
+    ]
 }
 
 /// An OTLP request of each signal in each encoding, and what a log request
@@ -243,6 +288,7 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
         ]
         .map(|request| request.as_bytes().to_vec())
         .into(),
+        Feed::UdpPackets => udp_seeds(),
         Feed::RecordFrame => vec![
             vec![1, 0, 0, 0, 0, 0],
             [&[1][..], &lie].concat(),

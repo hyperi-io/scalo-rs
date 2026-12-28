@@ -82,7 +82,7 @@ At start the loop sets `pipeline_delivery_guarantee{guarantee, reason}` to 1:
 | `sink_confirms_locally` | `at_least_once_local` | The sink confirms a durable local write |
 | `sink_cannot_confirm` | `best_effort` | The sink's `Ok` proves nothing more |
 | `acks_disabled` | `best_effort` | `acknowledgements.enabled: false` |
-| `source_cannot_ack` | `best_effort` | Pipe, memory or syslog source, or file with no section |
+| `source_cannot_ack` | `best_effort` | Pipe, memory, syslog or UDP source, or file with no section |
 | `unarmed` | `best_effort` | Push source, acks on, loop does not arm it |
 
 A remote confirmation is `SinkConfirmation::Remote`: Kafka, gRPC, OTLP, and a `RoutedSender` whose routes all confirm remotely. `sink_cannot_confirm` includes a pipeline with neither `.sender(&sender)` nor `.sink_confirms(..)`, and `.sink_confirms(..)` declares a custom sink that does confirm. For `unarmed` the source answers at enqueue because its loop does not arm it.

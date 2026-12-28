@@ -62,6 +62,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         all(
             any(feature = "transport-http", feature = "transport-otlp"),
             feature = "http-server"
@@ -100,6 +101,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         feature = "transport-otlp"
     ))]
     fn count_backpressured() {
@@ -115,6 +117,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         feature = "transport-otlp"
     ))]
     fn count_send_error() {
@@ -129,7 +132,8 @@ pub(crate) trait Meter {
         feature = "transport-file",
         feature = "transport-grpc",
         feature = "transport-kafka",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     ))]
     fn count_too_large() {
         count::<Self>(
@@ -159,6 +163,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        feature = "transport-udp",
         feature = "transport-otlp"
     ))]
     fn send_timer() -> SendTimer<Self>
@@ -179,6 +184,7 @@ pub(crate) trait Meter {
     feature = "transport-grpc",
     feature = "transport-kafka",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 pub(crate) struct SendTimer<M> {
@@ -191,6 +197,7 @@ pub(crate) struct SendTimer<M> {
     feature = "transport-grpc",
     feature = "transport-kafka",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 impl<M: Meter> SendTimer<M> {
@@ -211,6 +218,7 @@ impl<M: Meter> SendTimer<M> {
     feature = "transport-http",
     feature = "transport-grpc",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 pub(crate) use lifecycle::Lifecycle;
@@ -221,6 +229,7 @@ pub(crate) use lifecycle::Lifecycle;
     feature = "transport-http",
     feature = "transport-grpc",
     feature = "transport-syslog",
+    feature = "transport-udp",
     feature = "transport-otlp"
 ))]
 mod lifecycle {

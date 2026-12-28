@@ -4,7 +4,7 @@ The transport layer is the boundary between an app and any message-carrying back
 
 | Fact | Value |
 | --- | --- |
-| Backends | Kafka, gRPC, HTTP, file, pipe, memory, syslog, OTLP |
+| Backends | Kafka, gRPC, HTTP, file, pipe, memory, syslog, OTLP, one-way UDP |
 | Picked by | config, at start |
 | Features | `transport-<name>`, one per backend |
 | Dispatch | `AnySender` and `AnyReceiver` enums |
@@ -274,6 +274,7 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 - [http.md](http.md) -- HTTP sending: credentials, framing, failover, proxy, status answers
 - [otlp.md](otlp.md) -- OTLP log records and metrics to a collector
 - [otlp-receiving.md](otlp-receiving.md) -- OTLP over gRPC and HTTP on one port, as a transport or a service
+- [udp.md](udp.md) -- records one way over UDP, what repair covers and what was lost
 - [filter-engine.md](filter-engine.md) -- tiered [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filtering
 - [filter-config.md](filter-config.md) -- filter rules, tier gates, the budget, reload
 - [filter-engine-api.md](filter-engine-api.md) -- the filter API, where each backend embeds it, tests

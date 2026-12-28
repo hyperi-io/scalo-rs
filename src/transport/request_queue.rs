@@ -16,13 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::mpsc::error::TrySendError;
 
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::in_flight::InFlight;
+use super::inbox::{Inbox, Queued};
 use super::pending::{Held, PendingRegistry};
-use super::traits::{CommitToken, RecvLimits};
+use super::traits::CommitToken;
 use super::types::Message;
 use crate::compression::Codec;
 use crate::compression::limited::read_limited;
@@ -106,17 +107,9 @@ pub(crate) enum NotQueued {
     Closed,
 }
 
-/// One request's records, queued as one so a request is taken whole or not at
-/// all.
-struct Queued<T: CommitToken> {
-    messages: std::vec::IntoIter<Message<T>>,
-    /// Goes back once `recv` has taken the last record.
-    _in_flight: InFlight,
-}
-
 /// The end of the queue that request handlers hold.
 pub(crate) struct RequestIntake<T: CommitToken> {
-    sender: mpsc::Sender<Queued<T>>,
+    sender: mpsc::Sender<Queued<T, InFlight>>,
     sequence: Arc<AtomicU64>,
     /// Responses held until their records are released.
     pending: Option<Arc<PendingRegistry>>,
@@ -132,12 +125,8 @@ impl<T: CommitToken> Clone for RequestIntake<T> {
     }
 }
 
-/// The end of the queue `recv` takes from.
-pub(crate) struct RequestInbox<T: CommitToken> {
-    queue: mpsc::Receiver<Queued<T>>,
-    /// The rest of the request `recv` last took part of.
-    partial: Option<Queued<T>>,
-}
+/// The end of that queue `recv` takes from.
+pub(crate) type RequestInbox<T> = Inbox<T, InFlight>;
 
 /// A queue for `capacity` requests, whose answers `pending` holds.
 pub(crate) fn channel<T: CommitToken>(
@@ -150,11 +139,7 @@ pub(crate) fn channel<T: CommitToken>(
         sequence: Arc::new(AtomicU64::new(0)),
         pending,
     };
-    let inbox = RequestInbox {
-        queue,
-        partial: None,
-    };
-    (intake, inbox)
+    (intake, Inbox::new(queue))
 }
 
 impl<T: CommitToken> RequestIntake<T> {
@@ -221,66 +206,10 @@ impl<T: CommitToken> RequestIntake<T> {
                 (first, Some(held))
             }
         };
-        slot.send(Queued {
-            messages: messages(first).into_iter(),
-            _in_flight: in_flight,
-        });
+        slot.send(Queued::new(messages(first), in_flight));
         Ok(held.map(|mut held| {
             held.queued();
             held
         }))
-    }
-}
-
-impl<T: CommitToken> RequestInbox<T> {
-    /// Records up to `limits`, the last being the one that takes the payloads to
-    /// `max_bytes`. Only the first is waited for, for `wait`, and the rest are
-    /// what is queued already. `Closed` once the queue is closed and empty.
-    ///
-    /// Cancel-safe: the one wait runs before any record is taken.
-    pub(crate) async fn take(
-        &mut self,
-        limits: RecvLimits,
-        wait: Duration,
-    ) -> TransportResult<Vec<Message<T>>> {
-        let mut messages = Vec::new();
-        let mut bytes = 0_u64;
-        let has_room = |taken: usize, bytes: u64| {
-            taken < limits.max_records && (taken == 0 || bytes < limits.max_bytes)
-        };
-        while has_room(messages.len(), bytes) {
-            let mut queued = match self.partial.take() {
-                Some(queued) => queued,
-                None if wait.is_zero() || !messages.is_empty() => match self.queue.try_recv() {
-                    Ok(queued) => queued,
-                    Err(TryRecvError::Disconnected) if messages.is_empty() => {
-                        return Err(TransportError::Closed);
-                    }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                },
-                None => match tokio::time::timeout(wait, self.queue.recv()).await {
-                    Ok(Some(queued)) => queued,
-                    Ok(None) => return Err(TransportError::Closed),
-                    Err(_elapsed) => break,
-                },
-            };
-            let left = limits.max_records - messages.len();
-            messages.reserve(left.min(queued.messages.len()));
-            while has_room(messages.len(), bytes)
-                && let Some(message) = queued.messages.next()
-            {
-                bytes = bytes.saturating_add(message.payload.len() as u64);
-                messages.push(message);
-            }
-            if !queued.messages.as_slice().is_empty() {
-                self.partial = Some(queued);
-            }
-        }
-        Ok(messages)
-    }
-
-    /// Refuse requests from now on. What is queued stays for [`take`](Self::take).
-    pub(crate) fn close(&mut self) {
-        self.queue.close();
     }
 }

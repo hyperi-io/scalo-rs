@@ -17,12 +17,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::config::millis;
-use super::ip_filter::IpFilter;
-use super::{Inbox, LogEvery, SyslogListenConfig, SyslogReceiver};
+use super::{Inbox, SyslogListenConfig, SyslogReceiver};
 use crate::accept::{ConnectionCap, ConnectionSlot, pause_after_error};
 use crate::framing::{DecodeLimits, Frame, Framing, OctetCounting, StreamDecoder};
 use crate::tls::ServerTls;
 use crate::transport::core::Meter;
+use crate::transport::ip_filter::IpFilter;
+use crate::transport::udp_socket::LogEvery;
 
 /// The least time between two logged refusals on one listener.
 const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(5);

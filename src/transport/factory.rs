@@ -77,6 +77,8 @@ pub enum AnySender {
 
     #[cfg(feature = "transport-syslog")]
     Syslog(super::syslog::SyslogTransport),
+    #[cfg(feature = "transport-udp")]
+    Udp(super::udp::UdpTransport),
     #[cfg(feature = "transport-otlp")]
     Otlp(super::otlp::OtlpTransport),
 
@@ -105,6 +107,8 @@ macro_rules! each_sender {
             AnySender::Http($t) => $body,
             #[cfg(feature = "transport-syslog")]
             AnySender::Syslog($t) => $body,
+            #[cfg(feature = "transport-udp")]
+            AnySender::Udp($t) => $body,
             #[cfg(feature = "transport-otlp")]
             AnySender::Otlp($t) => $body,
             AnySender::Custom($c) => $custom,
@@ -363,6 +367,14 @@ impl AnySender {
                     syslog_config,
                 )?))
             }
+            #[cfg(feature = "transport-udp")]
+            TransportType::Udp => {
+                let udp_config = config
+                    .udp
+                    .as_ref()
+                    .ok_or_else(|| TransportError::Config("udp config missing".into()))?;
+                Ok(Self::Udp(super::udp::UdpTransport::new(udp_config)?))
+            }
             #[cfg(feature = "transport-otlp")]
             TransportType::Otlp => {
                 let otlp_config = config
@@ -432,6 +444,9 @@ pub enum AnyToken {
     #[cfg(feature = "transport-syslog")]
     /// Syslog sequence and sender token.
     Syslog(super::syslog::SyslogToken),
+    #[cfg(feature = "transport-udp")]
+    /// One-way UDP sequence token.
+    Udp(super::udp::UdpToken),
     #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
     /// OTLP sequence and sender token.
     Otlp(super::otlp::OtlpToken),
@@ -454,6 +469,8 @@ impl std::fmt::Display for AnyToken {
             Self::Http(t) => std::fmt::Display::fmt(t, f),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => std::fmt::Display::fmt(t, f),
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => std::fmt::Display::fmt(t, f),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => std::fmt::Display::fmt(t, f),
             _ => write!(f, "none"),
@@ -501,6 +518,8 @@ pub enum AnyReceiver {
 
     #[cfg(feature = "transport-syslog")]
     Syslog(super::syslog::SyslogReceiver),
+    #[cfg(feature = "transport-udp")]
+    Udp(super::udp::UdpReceiver),
     #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
     Otlp(super::otlp::OtlpReceiver),
 }
@@ -522,6 +541,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.close().await,
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.close().await,
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.close().await,
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.close().await,
             _ => Err(TransportError::Config(
@@ -546,6 +567,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.is_healthy(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.is_healthy(),
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.is_healthy(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.is_healthy(),
             _ => false,
@@ -568,6 +591,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.name(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.name(),
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.name(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.name(),
             _ => "none",
@@ -590,6 +615,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.delivery_guarantee(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.delivery_guarantee(),
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.delivery_guarantee(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.delivery_guarantee(),
             _ => DeliveryGuarantee::Acknowledged,
@@ -612,6 +639,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.healthcheck().await,
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.healthcheck().await,
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.healthcheck().await,
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.healthcheck().await,
             _ => Err(TransportError::Config(
@@ -633,6 +662,7 @@ impl TransportBase for AnyReceiver {
     feature = "transport-file",
     feature = "transport-http",
     feature = "transport-syslog",
+    feature = "transport-udp",
     all(feature = "transport-otlp", feature = "http-server")
 ))]
 fn wrap_batch<B: CommitToken>(
@@ -655,6 +685,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-file",
             feature = "transport-http",
             feature = "transport-syslog",
+            feature = "transport-udp",
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -696,6 +727,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::Syslog))
             }
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => {
+                let batch = t.recv(max).await?;
+                Ok(wrap_batch(batch, AnyToken::Udp))
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 let batch = t.recv(max).await?;
@@ -721,6 +757,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-file",
             feature = "transport-http",
             feature = "transport-syslog",
+            feature = "transport-udp",
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -765,6 +802,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::Syslog))
             }
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => {
+                let batch = t.recv_limited(limits).await?;
+                Ok(wrap_batch(batch, AnyToken::Udp))
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 let batch = t.recv_limited(limits).await?;
@@ -785,6 +827,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-file",
             feature = "transport-http",
             feature = "transport-syslog",
+            feature = "transport-udp",
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -853,6 +896,14 @@ impl TransportReceiver for AnyReceiver {
                 }))
                 .await
             }
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => {
+                t.commit(&extract_tokens(tokens, |tok| match tok {
+                    AnyToken::Udp(s) => Some(*s),
+                    _ => None,
+                }))
+                .await
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
@@ -883,6 +934,8 @@ impl TransportReceiver for AnyReceiver {
             Self::Http(t) => t.ack_control(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.ack_control(),
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.ack_control(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.ack_control(),
             _ => None,
@@ -898,6 +951,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-file",
             feature = "transport-http",
             feature = "transport-syslog",
+            feature = "transport-udp",
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -981,6 +1035,17 @@ impl TransportReceiver for AnyReceiver {
                 )
                 .await
             }
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => {
+                t.release(
+                    &extract_tokens(tokens, |tok| match tok {
+                        AnyToken::Udp(s) => Some(*s),
+                        _ => None,
+                    }),
+                    outcome,
+                )
+                .await
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 t.release(
@@ -1007,6 +1072,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-file",
             feature = "transport-http",
             feature = "transport-syslog",
+            feature = "transport-udp",
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -1046,6 +1112,11 @@ impl TransportReceiver for AnyReceiver {
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Syslog(s) => Some(*s),
+                _ => None,
+            })),
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
+                AnyToken::Udp(s) => Some(*s),
                 _ => None,
             })),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
@@ -1173,7 +1244,8 @@ async fn armed_otlp(
     any(
         feature = "transport-memory",
         feature = "transport-pipe",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     )
 ))]
 const NO_ACKNOWLEDGEMENT_TO_HOLD: &str = "acknowledgements has no effect here: this source has no \
@@ -1186,7 +1258,8 @@ const NO_ACKNOWLEDGEMENT_TO_HOLD: &str = "acknowledgements has no effect here: t
     any(
         feature = "transport-memory",
         feature = "transport-pipe",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     )
 ))]
 fn warn_acknowledgements_ignored(
@@ -1215,6 +1288,7 @@ fn warn_acknowledgements_ignored(
     feature = "transport-file",
     feature = "transport-http",
     feature = "transport-syslog",
+    feature = "transport-udp",
     all(feature = "transport-otlp", feature = "http-server")
 ))]
 fn extract_tokens<T>(tokens: &[AnyToken], pick: impl Fn(&AnyToken) -> Option<T>) -> Vec<T> {
@@ -1234,6 +1308,17 @@ fn syslog_listen(
             TransportError::Config(
                 "syslog listen config missing: set syslog.listen to receive".into(),
             )
+        })
+}
+
+#[cfg(feature = "transport-udp")]
+fn udp_listen(config: &super::TransportConfig) -> TransportResult<&super::udp::UdpListenConfig> {
+    config
+        .udp
+        .as_ref()
+        .and_then(|udp| udp.listen.as_ref())
+        .ok_or_else(|| {
+            TransportError::Config("udp listen config missing: set udp.listen to receive".into())
         })
 }
 
@@ -1555,6 +1640,7 @@ impl AnyReceiver {
             feature = "transport-file",
             feature = "transport-http",
             feature = "transport-syslog",
+            feature = "transport-udp",
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -1620,6 +1706,13 @@ impl AnyReceiver {
                     std::sync::atomic::AtomicBool::new(false);
                 warn_acknowledgements_ignored(key, "syslog", &WARNED, NO_ACKNOWLEDGEMENT_TO_HOLD);
                 Ok(Self::Syslog(t))
+            }
+            #[cfg(feature = "transport-udp")]
+            Self::Udp(t) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                warn_acknowledgements_ignored(key, "udp", &WARNED, NO_ACKNOWLEDGEMENT_TO_HOLD);
+                Ok(Self::Udp(t))
             }
         }
     }
@@ -1690,6 +1783,11 @@ impl AnyReceiver {
             TransportType::Syslog => {
                 let transport = super::syslog::SyslogReceiver::new(syslog_listen(config)?).await?;
                 Ok(Self::Syslog(transport))
+            }
+            #[cfg(feature = "transport-udp")]
+            TransportType::Udp => {
+                let transport = super::udp::UdpReceiver::new(udp_listen(config)?)?;
+                Ok(Self::Udp(transport))
             }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             TransportType::Otlp => {
@@ -1764,6 +1862,8 @@ impl AnyReceiver {
     ///   `with_pressure(Some(governor.pressure()))`, so its TCP and TLS
     ///   listeners stop reading and its UDP listener drops datagrams while the
     ///   latch holds.
+    /// - **UDP**: built with `with_pressure` as well, so a message that begins
+    ///   while the latch holds is lost, and counted.
     ///
     /// Backends with no inbound brake the governor works (memory, pipe, file)
     /// construct exactly as in
@@ -1806,6 +1906,7 @@ impl AnyReceiver {
                 feature = "transport-grpc",
                 feature = "transport-http",
                 feature = "transport-syslog",
+                feature = "transport-udp",
                 all(feature = "transport-otlp", feature = "http-server")
             )),
             allow(unused_variables, reason = "no transport that reads it is built")
@@ -1868,6 +1969,14 @@ impl AnyReceiver {
                 )
                 .await?;
                 Ok(Self::Syslog(transport))
+            }
+            #[cfg(feature = "transport-udp")]
+            TransportType::Udp => {
+                let transport = super::udp::UdpReceiver::with_pressure(
+                    udp_listen(config)?,
+                    Some(governor.pressure()),
+                )?;
+                Ok(Self::Udp(transport))
             }
 
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
@@ -2056,7 +2165,8 @@ mod governor_tests {
             feature = "http-server"
         ),
         feature = "transport-memory",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     ))]
     use super::*;
 
@@ -2070,7 +2180,8 @@ mod governor_tests {
             feature = "http-server"
         ),
         feature = "transport-memory",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     ))]
     fn governor(pinned_high: bool) -> crate::SelfRegulationGovernor {
         governor_with(pinned_high, crate::SelfRegulationConfig::default())
@@ -2085,7 +2196,8 @@ mod governor_tests {
             feature = "http-server"
         ),
         feature = "transport-memory",
-        feature = "transport-syslog"
+        feature = "transport-syslog",
+        feature = "transport-udp"
     ))]
     fn governor_with(
         pinned_high: bool,
@@ -2144,7 +2256,8 @@ mod governor_tests {
                 feature = "transport-file",
                 feature = "transport-http",
                 all(feature = "transport-otlp", feature = "http-server"),
-                feature = "transport-syslog"
+                feature = "transport-syslog",
+                feature = "transport-udp"
             ))]
             _ => panic!("expected Kafka variant"),
         }
@@ -2165,7 +2278,8 @@ mod governor_tests {
                 feature = "transport-file",
                 feature = "transport-http",
                 all(feature = "transport-otlp", feature = "http-server"),
-                feature = "transport-syslog"
+                feature = "transport-syslog",
+                feature = "transport-udp"
             ))]
             _ => panic!("expected Kafka variant"),
         }

@@ -4,7 +4,7 @@ The transport, DLQ, secrets, OpenTelemetry and directory-config features and the
 
 ## Transport
 
-Each backend is its own feature and `transport-all` turns on all eight.
+Each backend is its own feature and `transport-all` turns on all nine.
 
 - `transport` -- Base trait architecture, factory, `AnySender` and the `parse_guard` JSON depth pre-check (grippo `json`).
 - `transport-trace` -- `transport` + W3C traceparent propagation (pulls `opentelemetry`).
@@ -13,7 +13,8 @@ Each backend is its own feature and `transport-all` turns on all eight.
 - `transport-grpc-vector-compat` -- Vector.dev wire-compat for a transform consumer.
 - `transport-syslog` -- Syslog sent over TCP, TLS, UDP and RELP and received over TCP, TLS and UDP ([transport/syslog.md](transport/syslog.md)). Pulls `tls`, `jiff`, `sysinfo`, `tokio-util`, `concurrency`, `socket2`, `quinn-udp` and `grippo/field` (the listener IP filter).
 - `transport-otlp` -- OTLP log records and metrics to a collector over gRPC or HTTP/protobuf ([transport/otlp.md](transport/otlp.md)). With `http-server` it receives OTLP too ([transport/otlp-receiving.md](transport/otlp-receiving.md)), in gzip, and zstd with `compression`. Pulls `tls`, `reqwest`, `tonic`, `opentelemetry-proto`, `opentelemetry-resource-detectors`, `base64` and `jiff` and needs no `protoc`. It maps a received log request to ClickHouse exporter table rows.
-- `transport-all` -- All eight backends.
+- `transport-udp` -- Records sent one way over UDP, with repair packets for those lost, and received ([transport/udp.md](transport/udp.md)). Pulls `reed-solomon-simd`, `crc32c`, `uuid`, `sysinfo`, `tokio-util`, `concurrency`, `socket2`, `quinn-udp`, `libc` and `grippo/field`.
+- `transport-all` -- All nine backends.
 
 `transport-grpc`, `transport-http`, `transport-syslog` and `transport-otlp` pull `transport-proxy`, the `proxy` setting (`none`, `system` or an `http://` URL) they share ([transport/http.md](transport/http.md#proxy-redirects-and-logs)). It adds `system-configuration` on macOS and `windows` on Windows.
 
