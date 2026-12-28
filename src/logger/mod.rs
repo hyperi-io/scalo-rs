@@ -1241,6 +1241,24 @@ mod tests {
         (result, text.lines().map(str::to_owned).collect())
     }
 
+    /// What an error came from is printed too, and masked by the same rules.
+    #[test]
+    fn a_json_line_masks_the_sources_of_an_error() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("can't sign in")]
+        struct Outer(#[source] std::io::Error);
+
+        let outer = Outer(std::io::Error::other("password=hunter2 rejected"));
+        let error: &dyn std::error::Error = &outer;
+        let ((), lines) = json_lines(|| tracing::warn!(error, password = error, "failed"));
+        let line = &lines[0];
+        assert!(
+            line.contains(r#""error":"can't sign in","error.sources":["password="#),
+            "{line}"
+        );
+        assert!(!line.contains("hunter2"), "{line}");
+    }
+
     /// The line matches the fixture scalo-py tests against, and each level
     /// prints under the fixture's name for it.
     #[test]

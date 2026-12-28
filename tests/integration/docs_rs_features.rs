@@ -1,6 +1,6 @@
 // Project:   scalo
 // File:      tests/integration/docs_rs_features.rs
-// Purpose:   Keep the hand-listed docs.rs feature set naming real features
+// Purpose:   Keep the hand-listed feature sets in step with the crate's features
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -83,6 +83,41 @@ fn every_docs_rs_feature_is_a_feature_of_the_crate() {
         unknown.is_empty(),
         "[package.metadata.docs.rs].features names features the crate does not have, \
          so docs.rs would refuse the build: {unknown:?}"
+    );
+}
+
+/// The Windows and macOS CI legs take a list, because `transport-kafka` doesn't
+/// build there. A feature left out of it is never compiled on either.
+#[test]
+fn windows_and_macos_lint_every_feature_they_can_build() {
+    // librdkafka, what turns it on, and Docker.
+    const NOT_THERE: [&str; 7] = [
+        "default",
+        "dlq-kafka",
+        "full",
+        "testcontainers",
+        "transport-all",
+        "transport-kafka",
+        "transport-kafka-test-support",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let ci = std::fs::read_to_string(root.join(".hyperi-ci.yaml")).unwrap();
+    let list = ci
+        .split_once("features: &off_linux \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(list, _)| list)
+        .expect(".hyperi-ci.yaml has no off_linux list");
+    let listed: BTreeSet<&str> = list.split(',').collect();
+    let expected: BTreeSet<&str> = table(&manifest, "[features]")
+        .into_iter()
+        .filter_map(key)
+        .filter(|name| !NOT_THERE.contains(name))
+        .collect();
+    let differ: Vec<_> = listed.symmetric_difference(&expected).collect();
+    assert!(
+        differ.is_empty(),
+        "the off_linux list in .hyperi-ci.yaml differs from [features] in: {differ:?}"
     );
 }
 

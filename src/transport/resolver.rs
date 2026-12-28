@@ -20,13 +20,14 @@ use std::net::SocketAddr;
 /// certificate against, and the `Host` or `:authority` a request names. An
 /// endpoint that names a port other than its scheme's default is dialled at
 /// that port. Any other is dialled at the answer's port, or at the scheme's
-/// default when the answer's port is 0. An endpoint whose host is an IP address
+/// default when the answer's port is 0. OTLP puts 4317 or 4318 on an endpoint
+/// with no port, so it's dialled there. An endpoint whose host is an IP address
 /// is dialled as written, without asking.
 ///
-/// The HTTP, gRPC, OTLP and Vector clients keep no connection between sends when given a
-/// resolver, so a changed answer takes effect at the next send rather than
-/// whenever a kept connection drops. Each send pays a TCP and TLS handshake
-/// for that. The syslog sender asks before every batch instead, and keeps its
+/// The HTTP, gRPC, OTLP and Vector clients keep no connection between sends
+/// when given a resolver, so a changed answer takes effect at the next send
+/// rather than whenever a kept connection drops. Each send pays a TCP and TLS
+/// handshake for that. The syslog sender asks before every batch instead, and keeps its
 /// connection until the answer changes. A `proxy` other than `none` is refused
 /// beside a resolver, since the proxy looks the name up itself.
 pub trait ConnectResolver: Send + Sync {

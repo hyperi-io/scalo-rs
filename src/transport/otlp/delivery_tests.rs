@@ -633,6 +633,9 @@ async fn files_are_checked_once_an_interval() {
     let (got, ()) = tokio::join!(hanging, tokio::time::advance(Files::LONGEST_WAIT));
     assert!(!got, "nobody waits for it any longer");
     hang_up.send(()).unwrap();
+    // Waits for the check that hung to let go of the files.
+    assert!(!check(Check::Now, Ok(())).await, "it read them as they are");
+    assert_eq!(built(), 0, "so nothing is built again");
 
     // A caller that goes away leaves its check running, and a send meanwhile
     // goes out without waiting for it.
