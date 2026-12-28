@@ -181,7 +181,10 @@ mod tests {
             ("4:memory:/v1\n", vec![dir.path().to_path_buf()]),
             ("", vec![dir.path().to_path_buf()]),
         ] {
-            assert_eq!(Cgroups::find(dir.path(), of), Cgroups(want), "{of:?}");
+            let cgroups = Cgroups::find(dir.path(), of);
+            #[cfg(feature = "memory")]
+            assert_eq!(cgroups.first(), want[0], "{of:?}");
+            assert_eq!(cgroups, Cgroups(want), "{of:?}");
         }
     }
 
@@ -248,26 +251,33 @@ mod tests {
     #[cfg(feature = "memory")]
     #[test]
     fn the_level_nearest_its_limit_sets_the_pressure() {
-        let dir = mount(&[
-            ("system.slice/app.service/memory.max", "1000\n"),
-            ("system.slice/app.service/memory.high", "800\n"),
-            ("system.slice/app.service/memory.current", "400\n"),
-            ("system.slice/memory.max", "2000\n"),
-            ("system.slice/memory.high", "max\n"),
-            ("system.slice/memory.current", "1800\n"),
-        ]);
-        let cgroups = Cgroups::find(dir.path(), SERVICE);
         let current = |at: &Path| read_bytes(&at.join("memory.current"));
-        assert_eq!(cgroups.memory_pressure(current), Some(0.9));
-        let at = |path: &str| dir.path().join(path);
-        assert_eq!(
-            cgroups.held_under(0.5),
-            [
-                (500, at("system.slice/app.service").as_path()),
-                (1000, at("system.slice").as_path())
-            ]
-        );
-        assert_eq!(cgroups.memory_high(), Some(800));
-        assert_eq!(Cgroups::find(dir.path(), "").memory_pressure(current), None);
+        // What the service uses, the pressure, the headroom, and what the
+        // service and its slice stay under. `memory.high` is the lower at 0.9.
+        for (used, pressure, headroom, service, slice) in [
+            ("400\n", 0.9, 0.5, 500, 1000),
+            ("760\n", 0.95, 0.9, 800, 1800),
+        ] {
+            let dir = mount(&[
+                ("system.slice/app.service/memory.max", "1000\n"),
+                ("system.slice/app.service/memory.high", "800\n"),
+                ("system.slice/app.service/memory.current", used),
+                ("system.slice/memory.max", "2000\n"),
+                ("system.slice/memory.high", "max\n"),
+                ("system.slice/memory.current", "1800\n"),
+            ]);
+            let cgroups = Cgroups::find(dir.path(), SERVICE);
+            assert_eq!(cgroups.memory_pressure(current), Some(pressure));
+            let at = |path: &str| dir.path().join(path);
+            assert_eq!(
+                cgroups.held_under(headroom),
+                [
+                    (service, at("system.slice/app.service").as_path()),
+                    (slice, at("system.slice").as_path())
+                ]
+            );
+            assert_eq!(cgroups.memory_high(), Some(800));
+            assert_eq!(Cgroups::find(dir.path(), "").memory_pressure(current), None);
+        }
     }
 }

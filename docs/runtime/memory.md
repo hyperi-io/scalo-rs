@@ -47,7 +47,11 @@ Both halves of the pressure ratio come from the kernel. `UsageSource` is picked 
 | 5 | macOS task info | `pti_resident_size` | `task-info` |
 | 6 | reservations | - | `reservations` |
 
-Rung 1 reads `memory.current` and `inactive_file` from `memory.stat` in every cgroup with a limit, or in `/sys/fs/cgroup` where there is none. Each has its own limit, and the one with the least room under it decides, so other services that fill a shared slice hold this one back too. Where the host's memory is the lowest limit, the process's `VmRSS` counts against that. With `limit_bytes` set the reading is `/sys/fs/cgroup`'s in a container and `VmRSS` elsewhere. Rung 2 reads v1's under `/sys/fs/cgroup/memory/`. Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) mostly don't count, whatever allocator the binary installed, though a failed read of `memory.stat` leaves the full charge in place. Rung 3 covers a Linux host with no cgroup memory controller, and a process on one with no limit, and reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
+Rung 1 reads `memory.current` and `inactive_file` from `memory.stat` in every cgroup with a limit. Each has its own limit, and the one with the least room under it decides, so other services that fill a shared slice hold this one back too. Where none has a limit, or the host's memory is lower, it reads `/sys/fs/cgroup` in a container and the process's `VmRSS` elsewhere. With `limit_bytes` set the reading is `/sys/fs/cgroup`'s in a container and `VmRSS` elsewhere. Rung 2 reads v1's under `/sys/fs/cgroup/memory/`.
+
+Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) mostly don't count, whatever allocator the binary installed, though a failed read of `memory.stat` leaves the full charge in place.
+
+Rung 3 covers a Linux host with no cgroup memory controller and any Linux process with no limit. It reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
 
 Rung 6 is the last resort, where the OS exposes none of these. The guard then sees only bytes callers reserved by hand, and says so with a warning at init. A binary can add an allocator figure beside any rung with `set_heap_source` ([allocator.md](allocator.md)).
 
@@ -147,7 +151,7 @@ The public items of the `memory` module and their job.
 | `MemoryGuardConfig::from_env(prefix)` | build from `{PREFIX}_MEMORY_*` |
 | `MemoryPressure` | `Low`, `Medium`, `High` |
 | `cgroup::detect_memory_limit() -> u64` | limit detection on its own |
-| `cgroup::detect_memory_pressure() -> Option<f64>` | this container's or service's `current/limit` |
+| `cgroup::detect_memory_pressure() -> Option<f64>` | usage less inactive page cache, over the nearest cgroup limit |
 
 </details>
 

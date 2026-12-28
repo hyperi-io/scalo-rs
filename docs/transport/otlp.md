@@ -1,6 +1,6 @@
 # OTLP -- log records and metrics to a collector
 
-`transport-otlp` sends records to an OpenTelemetry collector as OTLP log records, over gRPC (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). A `listen` section receives OTLP as well: see [otlp-receiving.md](otlp-receiving.md). A block goes out as one export request, or several when it is over the collector's [size limit](#size). `Ok` means the collector answered that it took every record sent, so its delivery guarantee is `Acknowledged`. A record an outbound `drop` filter matches is never sent. The same transport carries metrics on the same connection ([Metrics](#metrics)). The protobuf types come from `opentelemetry-proto`, so it needs no `protoc` to build.
+`transport-otlp` sends records to an OpenTelemetry collector as OTLP log records, over gRPC (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). A `listen` section receives OTLP as well: see [otlp-receiving.md](otlp-receiving.md). A block goes out as one export request, or several when it is over the collector's [size limit](#size). `Ok` means the collector answered that it took every record sent, or gave an HTTP 2xx whose body is [too long or isn't an OTLP answer](#collector-answers). Its delivery guarantee is `Acknowledged`. A record an outbound `drop` filter matches is never sent. The same transport carries metrics on the same connection ([Metrics](#metrics)). The protobuf types come from `opentelemetry-proto`, so it needs no `protoc` to build.
 
 ```yaml
 transport:
@@ -71,7 +71,7 @@ The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, e
 
 A collector answer maps to a `SendResult` like this:
 
-- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0. An HTTP 2xx with a body over 1 MiB, or one that isn't an OTLP answer, is `Ok` and a run of them logs one warning.
+- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0. An HTTP 2xx with a body over 1 MiB, or one that isn't an OTLP answer, is `Ok`. Any records it says were rejected are lost, and `transport_sent_total` counts them as sent. The first such answer for a signal logs a warning, and the next warning comes only after an answer that can be read. With `stored_count` set it's `Backpressured` instead, as a 2xx whose body breaks off always is.
 - HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` or `RetryInfo`, else `Backpressured`.
 - gRPC `RESOURCE_EXHAUSTED` with `RetryInfo`: `RetryAfter(wait)`, even when the message names a size.
 - HTTP 413, a proxy's 413 under gRPC (`UNKNOWN` or `INTERNAL`), and gRPC `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` whose message names a size: `Reject(MessageTooLarge)`, once the block is down to one record ([Size](#size)).

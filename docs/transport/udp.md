@@ -85,7 +85,7 @@ Each record arrives as it was sent, key, headers and timestamp included, with it
 | `filters_in` | - | inbound filters |
 
 - `ip_filter` works as it does for [syslog](syslog-receiving.md#who-gets-in).
-- A message holds its bytes from its first packet until `recv` has its records. It is charged at least 1 KiB, so the byte limits bound how many there are. Small records take about 230 bytes each once read, so `max_session_bytes` needs to be several times `max_message_bytes` for them.
+- A message holds its bytes from its first packet until `recv` has its records. It is charged at least 1 KiB, so the byte limits bound how many there are. Small records take about 230 bytes each once read. A message whose records don't fit in `max_session_bytes` is lost and counted `refused`, so keep it several times `max_message_bytes`.
 - A repair works in memory outside those limits, up to about 5 times the message for each of `decoders`.
 - `close` keeps every whole message for `recv` and counts the part ones `incomplete`.
 - A receiver built with a pressure governor rejects new messages while the governor holds. Those are lost, so size the receiver for the peak.

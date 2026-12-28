@@ -376,7 +376,9 @@ mod tests {
             ("message_max_ms", |c| c.message_max_ms = 0),
             ("session_idle_ms", |c| c.session_idle_ms = 0),
             ("batch_size", |c| c.batch_size = 1025),
-            ("max_session_bytes", |c| c.max_session_bytes = 1 << 20),
+            ("max_session_bytes", |c| {
+                c.max_session_bytes = most_held(c.max_message_bytes) - 1;
+            }),
             ("max_in_flight_bytes", |c| c.max_in_flight_bytes = 1 << 20),
         ];
         for (named, change) in listen {
@@ -395,6 +397,12 @@ mod tests {
     /// datagrams it comes in.
     #[test]
     fn the_largest_message_fits_the_least_budget() {
+        let mut least = UdpListenConfig {
+            address: "[::1]:0".into(),
+            ..UdpListenConfig::default()
+        };
+        least.max_session_bytes = most_held(least.max_message_bytes);
+        least.validate().unwrap();
         let repair = UdpConfig::default().repair();
         for len in (300..20_000).step_by(61).chain([8192, 1 << 20]) {
             for datagram in (576..=LARGEST_DATAGRAM).step_by(4) {

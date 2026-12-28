@@ -40,11 +40,11 @@ transport:
 
 Rotation renames the file to `<path>.<local YYYYMMDDTHHMMSS>`, adding `.1`, `.2` within one second, and starts a new one. Size and time rotation work together: either triggers it. A block larger than `max_bytes` still lands whole, in a file of its own. A rotation the folder refuses (a read-only folder, say) is logged at warn, the block goes into the current file, and rotation is tried again after 250 ms, doubling to 30 s. A reader of the same path follows a rotation only with acknowledgements on (below), so otherwise rotate only a file nothing reads through this transport. Each rotation is logged at info and counted in `file_writer_rotations_total{writer, trigger}`.
 
-`naming: numbered` names rotated files by number, newest first: each rotation moves `<path>.1` onwards up one, renames the file to `<path>.1` and deletes numbers past `max_files` (`0` keeps none, unset keeps all). Numbered files carry no date and stay uncompressed, so `max_age_days` or a `compress_rotated` codec beside it fails the build. Rotated files of the other naming are left alone, and don't count towards `max_total_bytes`.
+`naming: numbered` names rotated files by number, newest first: each rotation moves `<path>.1` onwards up one, renames the file to `<path>.1` and deletes numbers past `max_files` (`0` keeps none, unset keeps all). Numbered files carry no date and stay uncompressed, so `max_age_days` or a `compress_rotated` codec beside it fails the build. Rotated files of the other naming are left alone and don't count towards `max_total_bytes`.
 
-`max_total_bytes` is applied at each rotation. The oldest files go until the rest, a full live file and the block being written fit. The newest rotated file stays whatever its size, so a block larger than the live file's limit can take the total over until the next rotation.
+`max_total_bytes` is applied at each rotation. The oldest files go until the rest fit beside a full live file, or beside the block being written where that's larger. The newest rotated file stays whatever its size. A block larger than the live file's limit can take the total over until the next rotation.
 
-The DLQ file backend (`dlq.file`) and the file output take `naming` too. Their `max_age_days` is unset by default, which means 30 days for the DLQ and 7 for the file output under `stamped`, and no age limit under `numbered`. Their `compress_rotated` defaults to gzip, so a numbered one sets `compress_rotated: {codec: none}`.
+The DLQ file backend (`dlq.file`) and the file output take `naming` too. Their `max_age_days` is unset by default, which means 30 days for the DLQ and 7 for the file output under `stamped`, and no age limit under `numbered`. Their `compress_rotated` defaults to gzip, so a numbered one sets `compress_rotated: {codec: none}`. The DLQ's `max_total_bytes` is 1 GiB when unset (twice `max_bytes` where that's more), or no limit with `max_bytes` and `max_files` both set.
 
 ---
 
@@ -52,7 +52,7 @@ The DLQ file backend (`dlq.file`) and the file output take `naming` too. Their `
 
 `durable: true` makes a block that returned `Ok` survive power loss, at the cost of a disk flush per block. Without it a block is in the kernel page cache when `send` returns.
 
-Missing folders are created with `dir_mode`, and a new file with `file_mode`, both private by default in this transport and the DLQ file backend. The folder above the DLQ's `path` has the umask's mode, because other services can share it. The file output leaves them unset, so the process umask decides there and an operator or shipper can read the files. A file or folder that already exists keeps its mode. On Windows the modes are ignored: a file takes its folder's ACL, so set the ACL on the folder.
+Missing folders are created with `dir_mode`, and a new file with `file_mode`. Both are private by default in this transport and the DLQ file backend. The folder above the DLQ's `path` has the umask's mode, because other services can share it. The file output leaves them unset, so the process umask decides there and an operator or shipper can read the files. A file or folder that already exists keeps its mode. On Windows the modes are ignored: a file takes its folder's ACL, so set the ACL on the folder.
 
 ---
 

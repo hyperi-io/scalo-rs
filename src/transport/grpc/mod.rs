@@ -1140,20 +1140,6 @@ fn too_large_result(
     SendResult::FilteredDlq
 }
 
-/// The result for a failed block: `MessageTooLarge` where the receiver refused
-/// it for its size, so that a caller can send fewer records.
-fn block_refusal(answer: Answer, records: &[Record]) -> SendResult {
-    match answer.result {
-        SendResult::Reject(refusal) if answer.code == Some(tonic::Code::OutOfRange) => {
-            SendResult::Reject(TransportError::MessageTooLarge {
-                bytes: records.iter().map(batch::record_field_len).sum(),
-                detail: refusal.to_string(),
-            })
-        }
-        result => result,
-    }
-}
-
 /// Whether a failed RPC means the server is down or busy rather than refusing
 /// the request.
 ///
@@ -1570,7 +1556,7 @@ impl GrpcTransport {
         }
         let (sent, left_out) = self.send_kept(wire, to_send).await;
         if !sent.result.is_ok() {
-            return (block_refusal(sent, records), 0);
+            return (sent.result, 0);
         }
         if left_out > 0 {
             (SendResult::FilteredDlq, left_out)
@@ -1723,9 +1709,9 @@ impl GrpcTransport {
                 record.key.as_deref().unwrap_or(""),
                 batch::record_field_len(record),
                 self.max_message_size,
-                &match &answer.result {
-                    SendResult::Reject(refusal) => refusal.to_string(),
-                    _ => "over the receiver's limit".to_string(),
+                match &answer.result {
+                    SendResult::Reject(TransportError::MessageTooLarge { detail, .. }) => detail,
+                    _ => "over the receiver's limit",
                 },
             );
         }
@@ -1867,6 +1853,7 @@ impl Wire {
     /// `send_timeout_ms`.
     async fn route_batch(&self, body: Arc<Body>, id: Option<&BlockId>) -> Answer {
         let sent_count = body.records.len();
+        let encoded_len = body.encoded_len();
         #[cfg(feature = "metrics")]
         let payload_bytes = body.payload_len();
 
@@ -1945,13 +1932,25 @@ impl Wire {
                     });
                     retry_in = pushback(&status);
                 }
-                failed_rpc_result(
+                let result = failed_rpc_result(
                     &status,
                     &self.refusals,
                     &self.passing,
                     self.settings.as_ref(),
                     id,
-                )
+                );
+                match result {
+                    // The caller can send fewer records.
+                    SendResult::Reject(TransportError::Send(detail))
+                        if code == Some(tonic::Code::OutOfRange) =>
+                    {
+                        SendResult::Reject(TransportError::MessageTooLarge {
+                            bytes: encoded_len,
+                            detail,
+                        })
+                    }
+                    result => result,
+                }
             }
         };
 
@@ -3568,8 +3567,18 @@ mod tests {
                     let alone = client.send("events", sent[*large].payload.clone()).await;
                     assert!(alone.is_filtered_dlq(), "{case}: sent alone got {alone:?}");
                     let block = client.send_batch(&sent[*large..=*large]).await;
+                    let size = batch::record_field_len(&sent[*large]);
+                    let is_size = matches!(
+                        &block,
+                        SendResult::Reject(TransportError::MessageTooLarge { bytes, .. })
+                            if *bytes == size
+                    );
                     assert!(
-                        block.is_reject() || block.is_filtered_dlq(),
+                        if ours < theirs {
+                            block.is_filtered_dlq()
+                        } else {
+                            is_size
+                        },
                         "{case}: a block of it got {block:?}"
                     );
                 }

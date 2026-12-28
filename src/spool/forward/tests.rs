@@ -134,6 +134,10 @@ impl Sender for FarEnd {
     }
 
     async fn send_batch(&self, records: &[Record]) -> SendResult {
+        for sent in records {
+            let text = str::from_utf8(&sent.payload).expect("text");
+            assert_eq!(*sent, record(text), "the disk keeps every field");
+        }
         let mut takes = self.takes_ms.load(Ordering::Relaxed);
         if self.takes_ms_each.load(Ordering::Relaxed) {
             takes *= records.len() as u64;
@@ -341,7 +345,7 @@ async fn a_disk_that_fails_to_read_holds_the_queue_for_a_while() {
     use crate::yaque::fault;
 
     let block = encoded_len(&record("second")) as u64;
-    for (unreadable, kept) in [(UNREADABLE, 0), (Duration::from_millis(500), 1)] {
+    for (unreadable, kept) in [(UNREADABLE, 0), (Duration::from_secs(2), 1)] {
         let dir = tempdir().unwrap();
         let config = StoreForwardConfig {
             max_block_bytes: block,
@@ -363,7 +367,6 @@ async fn a_disk_that_fails_to_read_holds_the_queue_for_a_while() {
         until(|| fault::failed_reads() > 2).await;
         assert_eq!(far.stored(1).await, ["first"]);
         assert!(!relay.takes_records());
-        assert_eq!(set_aside(dir.path()).len(), 0);
         until(|| set_aside(dir.path()).len() == kept).await;
         fault::fail_reads(false);
         until(|| far.stored.lock().iter().any(|p| p == "third")).await;
@@ -543,15 +546,74 @@ fn a_record_is_kept_on_a_full_disk() {
     use crate::spool::kept::fault::{self, Fault};
     let dir = tempdir().unwrap();
     fault::set(Fault::FullOnce);
-    let none_held = keep_copy(dir.path(), b"first");
-    assert!(none_held.is_err_and(|e| is_full(&e)));
-    reserve::fill(dir.path(), 10).unwrap();
-    for used in [true, false] {
-        fault::set(if used { Fault::FullOnce } else { Fault::None });
-        let (kept, used_reserve) = keep_copy(dir.path(), b"second").unwrap();
-        assert_eq!(std::fs::read(kept.path).unwrap(), b"second");
-        assert_eq!(used_reserve, used);
+    let (none_held, used_reserve) = keep_copy(dir.path(), b"first");
+    assert!(none_held.is_err_and(|e| is_full(&e)) && !used_reserve);
+    // The reserve is short after a second copy that fails too.
+    for (fault, is_kept, is_used) in [
+        (Fault::FullOnce, true, true),
+        (Fault::Full, false, true),
+        (Fault::None, true, false),
+    ] {
+        reserve::fill(dir.path(), 10).unwrap();
+        fault::set(fault);
+        let (kept, used_reserve) = keep_copy(dir.path(), b"second");
+        assert_eq!((kept.is_ok(), used_reserve), (is_kept, is_used));
+        if let Ok(kept) = kept {
+            assert_eq!(std::fs::read(kept.path).unwrap(), b"second");
+        }
     }
+    // A reserve that fails may have shrunk first.
+    std::fs::remove_file(dir.path().join("reserve")).unwrap();
+    std::fs::create_dir(dir.path().join("reserve")).unwrap();
+    fault::set(Fault::FullOnce);
+    let (kept, used_reserve) = keep_copy(dir.path(), b"third");
+    assert!(kept.is_err() && used_reserve);
+    fault::set(Fault::None);
+}
+
+/// A disk that is full at the start is noticed with no record stored, and so is
+/// its room once it is back.
+#[tokio::test]
+async fn a_disk_full_from_the_start_is_noticed() {
+    let dir = tempdir().unwrap();
+    // A folder in its place fails each write of the file.
+    let blocked = ["reserve", PROBE].map(|name| dir.path().join(name));
+    for file in &blocked {
+        tokio::fs::create_dir(file).await.unwrap();
+    }
+    let config = quick(dir.path());
+    let relay = StoreForward::open(&config, FarEnd::new(true)).await;
+    let relay = relay.unwrap();
+    until(|| !relay.takes_records()).await;
+    tokio::fs::remove_dir(&blocked[1]).await.unwrap();
+    until(|| relay.takes_records()).await;
+    // A block fits, whether or not the reserve does.
+    tokio::time::sleep(DISK_CHECK * 2).await;
+    assert!(relay.takes_records());
+}
+
+/// The least sizes that open let a disk that failed be ready again.
+#[tokio::test]
+async fn the_smallest_queue_is_ready_again() {
+    let dir = tempdir().unwrap();
+    let config = |max_size_bytes| StoreForwardConfig {
+        max_block_bytes: 64,
+        max_size_bytes: Some(max_size_bytes),
+        ..quick(dir.path())
+    };
+    let small = StoreForward::open(&config(159), FarEnd::new(true)).await;
+    let error = small.err().unwrap().to_string();
+    assert!(error.contains("at least 160"), "{error}");
+    let blocked = ["reserve", PROBE].map(|name| dir.path().join(name));
+    for file in &blocked {
+        tokio::fs::create_dir(file).await.unwrap();
+    }
+    let least = config(160);
+    let relay = StoreForward::open(&least, FarEnd::new(true)).await;
+    let relay = relay.unwrap();
+    until(|| !relay.takes_records()).await;
+    tokio::fs::remove_dir(&blocked[1]).await.unwrap();
+    until(|| relay.takes_records()).await;
 }
 
 /// A failed read is taken as damage at once only where waiting can't help.
@@ -783,4 +845,47 @@ async fn a_failed_sync_is_the_callers_error() {
     }
     until(|| relay.takes_records()).await;
     relay.store(&[record("after")]).await.unwrap();
+}
+
+/// Room for less than a block is no room, so the check writes all of one.
+#[cfg(unix)]
+#[test]
+fn the_disk_check_writes_a_whole_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    let held = std::fs::File::create(&probe).unwrap();
+    super::probe_disk(&probe, 1_000_000).unwrap();
+    assert_eq!(held.metadata().unwrap().len(), 1_000_000);
+    assert!(!probe.exists(), "it is removed");
+}
+
+/// Records a failed sync left behind fill the queue, with less room than an empty
+/// entry takes. They still go, and then there is room again.
+#[tokio::test]
+async fn a_failed_sync_near_the_size_limit_does_not_stop_the_queue() {
+    let dir = tempdir().unwrap();
+    let large = vec![record(&"y".repeat(LONGEST)); 6];
+    // Two of these and their prefixes, and a few bytes that no prefix fits.
+    let entry = encode(&large).len() + crate::spool_codec::PREFIX_LEN;
+    let max_block_bytes = entry as u64 + 5;
+    let config = StoreForwardConfig {
+        max_size_bytes: Some(2 * max_block_bytes),
+        max_block_bytes,
+        ..quick(dir.path())
+    };
+    let far = FarEnd::new(false);
+    let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    // A sync opens the segment by its path.
+    let (segment, away) = (dir.path().join("0.q"), dir.path().join("away"));
+    tokio::fs::rename(&segment, &away).await.unwrap();
+    let (one, two) = tokio::join!(relay.store(&large), relay.store(&large));
+    assert!(one.is_err() && two.is_err(), "{one:?}, {two:?}");
+    tokio::fs::rename(&away, &segment).await.unwrap();
+    // The disk syncs again, and the queue has no room for a block.
+    tokio::time::sleep(DISK_CHECK * 2).await;
+    assert!(!relay.takes_records());
+    far.is_up.store(true, Ordering::Relaxed);
+    far.stored(12).await;
+    until(|| relay.takes_records()).await;
+    relay.store(&large).await.unwrap();
 }

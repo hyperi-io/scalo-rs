@@ -1,6 +1,6 @@
 # Store and Forward
 
-`StoreForward` is for a relay whose link to the next hop can be down for hours. It syncs each block of records to disk before its caller is answered, sends them on in order, and removes them once the far end has stored them. It needs the `spool` and `transport` features.
+`StoreForward` is for a relay whose link to the next hop can be down for hours. `store` returns `Ok` once its records are synced to disk. The relay sends them on in order and removes them once the far end has stored them. It needs the `spool` and `transport` features.
 
 A [tiered sink](tiered-sink.md) is the other way round: it sends first and uses the disk when that fails.
 
@@ -19,7 +19,7 @@ let relay = StoreForward::open(&config, Arc::new(sender)).await?;
 relay.store(&batch.records).await?;
 ```
 
-`sender` is any `TransportSender` whose `Ok` means stored: Kafka, gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A sender that confirms nothing logs a warning at open. One with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
+`sender` is any `TransportSender` whose `Ok` means stored: Kafka unless `acks` is 0, gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. Check this yourself: the warning at open covers only a sender whose `confirms_delivery` is `None`, which none of these is. One with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
 
 ---
 
@@ -30,14 +30,15 @@ The sender's answer for a block decides where its records go:
 | The sender answers | The records |
 | --- | --- |
 | `Ok` | leave the disk |
-| `Backpressured`, `RetryAfter`, `Fatal` | stay, and the block goes again after a wait |
-| no answer in time | stay, and go again in half the block |
-| `Reject` or `FilteredDlq` of several | stay, and go again in halves until one is left |
-| `Reject` of one as too large, or its `FilteredDlq` | goes to a `corrupt-*` folder in the path, because its size is all that's left |
-| any other `Reject` of one | stays, and holds the queue |
-| nothing, because its own filter picks a record for a dead-letter queue | stays, and holds the queue |
+| `Backpressured`, `RetryAfter`, `Fatal` | stay and go again after a wait, in half the block if the answer was slow |
+| no answer in time | stay and go again in half the block |
+| `Reject` or `FilteredDlq` of several | stay and go again in halves until one is left |
+| `Reject` of one as too large, or its `FilteredDlq` | goes to a `corrupt-*` folder in the path, because it can never be sent |
+| any other `Reject` of one | stays and holds the queue |
+| nothing, because the sender can't take the record | goes to a `corrupt-*` folder too |
+| nothing, because its own filter picks a record for a dead-letter queue | stays and holds the queue |
 
-Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records beside one that was rejected are stored as usual, once and in order. If each of them is taken on its own, the block was too large, and later ones are kept to the size that went.
+Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records before a rejected one are stored first, in order. Those behind it follow once it's set aside and wait while it holds the queue. If all of them are taken in smaller blocks, the block was too large. Later blocks are kept to the largest that went.
 
 One record that isn't answered in time gets up to 4 times `send_timeout_ms`. 16 blocks stored in a row double the block again.
 
@@ -49,9 +50,9 @@ Delivery is at least once. A restart sends again what the far end stored and thi
 
 ## Readiness
 
-The `store_forward` health component follows the disk. A full disk or a failed write is an error to the caller and makes the service unready, and it is checked each second until it takes writes again. A disk that fails to read the front entry makes it unready until it can. A link that is down changes nothing here, so a relay stays in its Service through an outage.
+With the `health` feature, the `store_forward` component follows the disk. A full disk, a failed write or a block that would pass `max_size_bytes` is an error to the caller and makes the service unready. It's checked each second until the disk and the limit have room for a full block again. A failed sync is an error too, though its records can still be sent. A disk that fails to read the front entry makes it unready until it can. A link that is down changes nothing here. A Kafka sender has a component of its own that does fail. Name `transport:kafka` under [`health.report_only`](../core-pillars/health.md#report-only-components) to keep a relay in its Service through an outage.
 
-A record can still be set aside on a full disk. The `reserve` file in the path holds a full block and 64 KiB for it, and fills up again once there is room.
+The `reserve` file in the path keeps a full block and 64 KiB free, so a record can be set aside on a full disk. It fills up again once there is room. If the reserve is short or the copy fails, the queue waits and tries again.
 
 ---
 
@@ -76,8 +77,8 @@ With the `metrics` feature:
 
 | Metric | |
 | --- | --- |
-| `store_forward_link_up` | 0 while blocks aren't stored, or the queue can't be read |
+| `store_forward_link_up` | 0 after a send that held the queue or a failed read, 1 after the next block stored |
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
-| `spool_queue_depth` | blocks on disk |
+| `spool_queue_depth` | entries on disk, one for each `store` |
 
-The rest of the spool's series are in [spool-durability.md](spool-durability.md). Alert on `spool_queue_depth` growing, and on any rise in `store_forward_set_aside_total` or `spool_quarantined_total`. The second alone counts a damaged tail cut off at open.
+The rest of the spool's series are in [spool-durability.md](spool-durability.md). Alert on `spool_queue_depth` growing, and on any rise in `store_forward_set_aside_total` or `spool_quarantined_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.

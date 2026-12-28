@@ -8,8 +8,9 @@
 
 //! Cgroup-aware memory limit and pressure detection.
 //!
-//! Three signals, all from the process's own cgroup and those above it (what
-//! the kernel/OOM-killer act on, not host-wide `used/total`):
+//! Three signals, the first two from the process's own cgroup and those above
+//! it, the third from its own alone (what the kernel/OOM-killer act on, not
+//! host-wide `used/total`):
 //!
 //! - **limit** (`memory.max`): the hard ceiling -- crossing it is an OOM-kill.
 //! - **high** (`memory.high`): the soft throttle -- the kernel reclaims hard
@@ -43,12 +44,17 @@ pub fn detect_memory_limit() -> u64 {
         .memory_max()
         .map(|limit| (limit, "cgroup-v2"));
     let v1 = || read_cgroup_v1_limit().map(|limit| (limit, "cgroup-v1"));
-    let (limit, source) = v2
-        .or_else(v1)
-        .filter(|&(limit, _)| total == 0 || limit < total)
-        .unwrap_or((total, "system-memory"));
+    let (limit, source) = within_host(v2.or_else(v1), total);
     tracing::info!(limit_bytes = limit, source, "detected memory limit");
     limit
+}
+
+/// The cgroup's limit, or the host's memory where that's less. A `total` of 0
+/// is a host that doesn't say.
+fn within_host(cgroup: Option<(u64, &'static str)>, total: u64) -> (u64, &'static str) {
+    cgroup
+        .filter(|&(limit, _)| total == 0 || limit < total)
+        .unwrap_or((total, "system-memory"))
 }
 
 /// Soft throttle ceiling: the lowest cgroup v2 `memory.high`.
@@ -151,6 +157,19 @@ mod tests {
     fn test_detect_memory_limit_returns_nonzero() {
         let limit = detect_memory_limit();
         assert!(limit > 0, "memory limit should be positive");
+    }
+
+    #[test]
+    fn the_hosts_memory_wins_over_a_larger_limit() {
+        let host = |total| (total, "system-memory");
+        for (limit, total, want) in [
+            (Some((5, "cgroup-v2")), 9, (5, "cgroup-v2")),
+            (Some((5, "cgroup-v2")), 0, (5, "cgroup-v2")),
+            (Some((9, "cgroup-v2")), 5, host(5)),
+            (None, 5, host(5)),
+        ] {
+            assert_eq!(within_host(limit, total), want, "{limit:?} of {total}");
+        }
     }
 
     #[test]

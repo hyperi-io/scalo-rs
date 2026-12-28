@@ -39,7 +39,7 @@ pub(super) fn fill(dir: &Path, bytes: u64) -> io::Result<()> {
 }
 
 /// Not zeros, which a filesystem can store as nothing.
-fn write_noise(file: &mut File, mut bytes: u64) -> io::Result<()> {
+pub(super) fn write_noise(file: &mut File, mut bytes: u64) -> io::Result<()> {
     let mut chunk = vec![0; CHUNK];
     let mut word = 1_u64;
     while bytes > 0 {

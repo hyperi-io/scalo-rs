@@ -154,8 +154,9 @@ impl schemars::JsonSchema for FileMode {
 #[serde(default)]
 pub struct FileWriteOptions {
     /// Rotate before a write that would take the file past this many bytes.
-    /// A write into an empty file always lands, however large. Unset: no size
-    /// rotation. Works beside the time rotation: either rotates.
+    /// A write into an empty file always lands, however large. Unset: an eighth
+    /// of `max_total_bytes`, or no size rotation without one. Works beside the
+    /// time rotation: either rotates.
     pub max_bytes: Option<u64>,
 
     /// Rotated files kept, newest first. Older ones are deleted at each
@@ -165,8 +166,9 @@ pub struct FileWriteOptions {
 
     /// The most bytes the file and its rotated files take together. The oldest
     /// rotated ones are deleted at each rotation, and `max_bytes` is an eighth
-    /// of this when unset. Unset or `0`: no limit, except in the file DLQ, where
-    /// unset is 1 GiB.
+    /// of this when unset. Unset or `0`: no limit. The file DLQ has a default of
+    /// its own, 1 GiB or twice `max_bytes`, unless `max_files` is set with
+    /// `max_bytes`.
     pub max_total_bytes: Option<u64>,
 
     /// How rotated files are named: `stamped` (default) or `numbered`.
@@ -468,6 +470,8 @@ mod tests {
                 (Ok(()), None) => {}
                 (Err(e), Some(key)) => {
                     assert!(e.contains(key), "{name}: {e}");
+                    let is_numbered = config.write.naming == RotatedNaming::Numbered;
+                    assert_eq!(e.contains("naming: numbered"), is_numbered, "{name}: {e}");
                 }
                 (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
             }

@@ -20,7 +20,6 @@
 //! does fail it.
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,14 +67,14 @@ const LARGEST_BLOCK: u64 = 32 * 1024 * 1024;
 /// How many times `send_timeout_ms` one record that keeps missing it gets.
 const LONGEST_TRY: u32 = 4;
 
-/// Written, synced and removed to see whether the disk takes records again.
-const PROBE_BYTES: usize = 64 * 1024;
+/// Written, synced and removed to see whether the disk takes a block again.
 const PROBE: &str = "disk-check";
 
 /// Settings for a [`StoreForward`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
 #[serde(default)]
+#[non_exhaustive]
 pub struct StoreForwardConfig {
     /// The directory the records are kept in.
     pub path: PathBuf,
@@ -138,11 +137,11 @@ impl StoreForwardConfig {
         if self.send_timeout_ms == 0 || self.retry_ms == 0 {
             return fail("send_timeout_ms and retry_ms must be above 0");
         }
-        if self
-            .max_size_bytes
-            .is_some_and(|max| max < 2 * self.max_block_bytes)
-        {
-            return fail("max_size_bytes must be at least twice max_block_bytes");
+        let least = (2 * self.max_block_bytes).max(stored_len(self.max_block_bytes));
+        if self.max_size_bytes.is_some_and(|max| max < least) {
+            return fail(&format!(
+                "max_size_bytes must be at least {least} for this max_block_bytes"
+            ));
         }
         Ok(())
     }
@@ -207,6 +206,12 @@ pub struct StoreForward {
     task: tokio::sync::Mutex<Option<JoinHandle<Result<(), SpoolError>>>>,
     #[cfg(feature = "health")]
     _health: crate::health::HealthRegistration,
+}
+
+/// The most a block of `bytes` takes on disk: what zstd adds to bytes it can't
+/// shrink, and the entry's header.
+const fn stored_len(bytes: u64) -> u64 {
+    bytes + bytes / 256 + 96
 }
 
 /// Remove the file a kill during a disk check leaves, then fill the reserve.
@@ -349,8 +354,9 @@ impl StoreForward {
         answer.await.map_err(closed)?
     }
 
-    /// Whether the disk took the last write and gives back what it holds. It's
-    /// what readiness goes by, and a link that is down doesn't change it.
+    /// False from a failed write until the disk check passes, and while the front
+    /// entry can't be read. It's what readiness goes by, and a link that is down
+    /// doesn't change it.
     #[must_use]
     pub fn takes_records(&self) -> bool {
         self.disk.load(Ordering::Relaxed)
@@ -482,7 +488,7 @@ struct Task<S> {
     send_limit: Duration,
     /// The front record, encoded, while it's still to be set aside.
     unkept: Option<Vec<u8>>,
-    /// How long that has to go on for the front entry to be taken as damaged.
+    /// How long reads of the front entry must fail before it's taken as damaged.
     unreadable: Duration,
     /// Since when the disk fails to read the front entry.
     unreadable_since: Option<Instant>,
@@ -623,35 +629,56 @@ impl<S: Sender + 'static> Task<S> {
     }
 
     /// Whether a disk that stopped taking records takes them again. No caller
-    /// comes while the relay isn't ready, so nothing else would find out. Then
-    /// the reserve is made whole.
+    /// comes while the relay isn't ready, so nothing else would find out. A
+    /// short reserve is filled first, because it takes room a block may need.
     async fn check_disk(&mut self) {
-        if !self.disk.takes && !self.takes_a_block().await {
-            return;
-        }
+        let most = self.config.max_block_bytes;
+        let mut held = Ok(());
         if self.is_reserve_short {
-            let (path, most) = (self.config.path.clone(), self.config.max_block_bytes);
-            let held = tokio::task::spawn_blocking(move || reserve::fill(&path, most)).await;
-            self.is_reserve_short = !matches!(held, Ok(Ok(())));
+            let path = self.config.path.clone();
+            let filled = tokio::task::spawn_blocking(move || reserve::fill(&path, most)).await;
+            held = filled.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            self.is_reserve_short = held.is_err();
+        }
+        if !self.disk.takes {
+            if self.takes_a_block().await {
+                self.note_disk(None);
+            }
+        } else if let Err(e) = held
+            && !self.probe(stored_len(most)).await
+        {
+            // No caller has to fail first to show that the disk is full.
+            self.note_disk(Some(&SpoolError::Io(e)));
         }
     }
 
     async fn takes_a_block(&mut self) -> bool {
-        let needed = self.spool.queued_bytes() + self.config.max_block_bytes;
+        // What isn't synced isn't sent, so it would keep its room.
+        let was_unsynced = self.unsynced_from.is_some();
+        if was_unsynced && !self.sync_again().await {
+            return false;
+        }
+        let most = stored_len(self.config.max_block_bytes);
+        let needed = self.spool.queued_bytes() + most;
         if self.config.max_size_bytes.is_some_and(|max| needed > max) {
             return false;
         }
+        self.probe(most).await && (was_unsynced || self.sync_again().await)
+    }
+
+    /// Whether the disk has room for `bytes` more.
+    async fn probe(&self, bytes: u64) -> bool {
         let probe = self.config.path.join(PROBE);
-        let written = tokio::task::spawn_blocking(move || probe_disk(&probe)).await;
-        if !matches!(written, Ok(Ok(()))) {
-            return false;
-        }
-        // The spool has its own say, and a failed sync is reported again until
-        // something more is written.
-        let is_ok = self.spool.push(&[]).await.is_ok() && self.spool.sync().await.is_ok();
+        let written = tokio::task::spawn_blocking(move || probe_disk(&probe, bytes)).await;
+        matches!(written, Ok(Ok(())))
+    }
+
+    /// Whether the queue's own files sync. A failed sync is reported again until
+    /// something more is written, so an empty entry goes first.
+    async fn sync_again(&mut self) -> bool {
+        let is_ok = self.spool.push_empty().await.is_ok() && self.spool.sync().await.is_ok();
         if is_ok {
             self.note_synced();
-            self.note_disk(None);
         }
         is_ok
     }
@@ -898,10 +925,11 @@ impl<S: Sender + 'static> Task<S> {
     async fn keep(&mut self, bytes: Vec<u8>, reason: &'static str) -> bool {
         let path = self.config.path.clone();
         let kept = tokio::task::spawn_blocking(move || keep_copy(&path, &bytes)).await;
-        match kept.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
-            Ok((kept, used_reserve)) => {
+        let (kept, used_reserve) = kept.unwrap_or_else(|e| (Err(std::io::Error::other(e)), false));
+        self.is_reserve_short |= used_reserve;
+        match kept {
+            Ok(kept) => {
                 tracing::warn!(reason, path = %kept.path.display(), "kept records aside");
-                self.is_reserve_short |= used_reserve;
                 count_kept(1, reason);
                 true
             }
@@ -930,7 +958,7 @@ impl<S: Sender + 'static> Task<S> {
                 if matches!(&e, SpoolError::Io(e) if is_full(e)) {
                     let path = self.config.path.clone();
                     let gave = tokio::task::spawn_blocking(move || reserve::give(&path, 0)).await;
-                    self.is_reserve_short |= matches!(gave, Ok(Ok(true)));
+                    self.is_reserve_short |= !matches!(gave, Ok(Ok(false)));
                 }
                 self.note_read(false);
                 self.note_link(false);
@@ -992,21 +1020,26 @@ fn may_pass(error: &SpoolError) -> bool {
 }
 
 /// Copies `bytes` to a set-aside folder in `path`, with space from the reserve
-/// when the disk has none. Returns whether it took any.
-fn keep_copy(path: &Path, bytes: &[u8]) -> std::io::Result<(SetAside, bool)> {
-    let copy = || Kept::write(path, "records.entry", bytes);
-    let mut used_reserve = false;
-    let kept = copy().or_else(|e| {
-        used_reserve = is_full(&e) && reserve::give(path, bytes.len() as u64)?;
-        if used_reserve { copy() } else { Err(e) }
-    })?;
-    Ok((kept.set_aside(0, 0, false), used_reserve))
+/// when the disk has none. Says too whether it took any, which a second copy
+/// that fails has done as well.
+fn keep_copy(path: &Path, bytes: &[u8]) -> (std::io::Result<SetAside>, bool) {
+    let copy = || Kept::write(path, "records.entry", bytes).map(|k| k.set_aside(0, 0, false));
+    match copy() {
+        Err(e) if is_full(&e) => match reserve::give(path, bytes.len() as u64) {
+            Ok(true) => (copy(), true),
+            Ok(false) => (Err(e), false),
+            // It may have shrunk before it failed.
+            Err(e) => (Err(e), true),
+        },
+        kept => (kept, false),
+    }
 }
 
-/// Write, sync and remove a small file, as an entry would be.
-fn probe_disk(probe: &Path) -> std::io::Result<()> {
+/// Write, sync and remove a file as large as a block. Room for less would have
+/// the relay ready until the next block failed.
+fn probe_disk(probe: &Path, bytes: u64) -> std::io::Result<()> {
     let written = std::fs::File::create(probe).and_then(|mut file| {
-        file.write_all(&vec![0; PROBE_BYTES])?;
+        reserve::write_noise(&mut file, bytes)?;
         file.sync_all()
     });
     let removed = std::fs::remove_file(probe);
@@ -1052,7 +1085,6 @@ fn decode(mut entry: &[u8], records: &mut Vec<Record>) -> Result<(), String> {
     Ok(())
 }
 
-/// Sets the `store_forward_link_up` gauge.
 fn report_link(is_up: bool) {
     #[cfg(feature = "metrics")]
     ::metrics::gauge!("store_forward_link_up").set(f64::from(u8::from(is_up)));
@@ -1060,7 +1092,6 @@ fn report_link(is_up: bool) {
     let _ = is_up;
 }
 
-/// Adds to `store_forward_set_aside_total`.
 fn count_kept(records: usize, reason: &'static str) {
     #[cfg(feature = "metrics")]
     ::metrics::counter!("store_forward_set_aside_total", "reason" => reason)

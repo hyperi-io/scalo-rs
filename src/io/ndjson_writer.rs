@@ -52,7 +52,7 @@ const RETRY_SCHEDULE: Backoff = Backoff::new(REOPEN_BACKOFF_MIN, REOPEN_BACKOFF_
 ///
 /// Each line written is expected to be a complete JSON object (NDJSON format).
 /// The writer rotates by time and size, compresses rotated files, and removes
-/// them by age and count. Each write lands whole: a failed one is cut back off
+/// them by age, count and total size. Each write lands whole: a failed one is cut back off
 /// the file, and opening a file whose last line has no newline, as a crash
 /// mid-write leaves it, cuts that line off before appending.
 ///

@@ -93,7 +93,6 @@ impl Drainer {
             1.0
         };
 
-        // Adjust rate based on success ratio
         self.current_rate = if success_ratio > 0.95 {
             // Very successful, increase rate
             (self.current_rate * 1.5).min(max_rate as f64)
@@ -108,7 +107,6 @@ impl Drainer {
             (self.current_rate * 0.5).max(initial_rate as f64 / 10.0)
         };
 
-        // Reset counters
         self.success_count = 0;
         self.failure_count = 0;
         self.last_adjustment = Instant::now();
@@ -154,14 +152,14 @@ enum DrainResult {
     IoError(String),
 }
 
-/// Feed one drain outcome back into the rate controller and the breaker.
+/// Feed one drain outcome back into the rate controller, and a failure into the
+/// breaker.
 async fn settle(result: DrainResult, drainer: &mut Drainer, circuit: &CircuitBreaker) {
     match result {
         DrainResult::Success(records) => {
             for _ in 0..records {
                 drainer.record_success();
             }
-            circuit.record_success().await;
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 records,
@@ -702,6 +700,7 @@ async fn drain_once<S: TransportSender>(
     send_timeout: Duration,
     counters: &Counters,
     dead_letters: &DeadLetters,
+    circuit: &CircuitBreaker,
     cursor: Option<&mut Cursor>,
 ) -> (Vec<DrainResult>, usize) {
     let taken = match queue.read(cap, batch.max_bytes).await {
@@ -721,6 +720,7 @@ async fn drain_once<S: TransportSender>(
         send_timeout,
         counters,
         dead_letters,
+        circuit,
         cursor,
     )
     .await;
@@ -763,6 +763,7 @@ async fn deliver<S: TransportSender>(
     send_timeout: Duration,
     counters: &Counters,
     dead_letters: &DeadLetters,
+    circuit: &CircuitBreaker,
     cursor: Option<&mut Cursor>,
 ) -> (Vec<DrainResult>, Vec<(QueueState, DeliveryStatus)>) {
     // Each record read, with the index of the entry it came from.
@@ -845,7 +846,12 @@ async fn deliver<S: TransportSender>(
     let delivered = match sent {
         // Only unreadable entries and dead letters: nothing to send.
         None => 0,
-        Some(SendResult::Ok) => records.len(),
+        // Before the spool reads empty, or a send then would still find the
+        // breaker half open.
+        Some(SendResult::Ok) => {
+            circuit.record_success().await;
+            records.len()
+        }
         // Backpressure, a named wait, an elapsed deadline (the batch may or
         // may not have reached the sink) and a closed or misconfigured sink
         // keep the whole batch spooled (at-least-once).
@@ -1037,6 +1043,7 @@ pub async fn drain_loop<S: TransportSender + 'static>(
             send_timeout,
             &counters,
             &dead_letters,
+            &circuit,
             isolating.then_some(&mut cursor),
         )
         .await;

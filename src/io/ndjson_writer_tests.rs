@@ -546,9 +546,8 @@ fn a_cut_copy_never_outlives_its_original() {
     assert!(!copy.exists());
 }
 
-/// A file far over the limit, as one from before there was a limit, is kept until
-/// a newer one is rotated. A write larger than the live file's limit has its room
-/// made first.
+/// A file far over the limit is kept until a newer one is rotated. A write larger
+/// than the live file's limit has its room made first.
 #[test]
 fn the_newest_rotated_file_is_kept_whatever_its_size() {
     let dir = tempfile::tempdir().expect("tempdir");

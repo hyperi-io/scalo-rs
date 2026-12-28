@@ -233,6 +233,17 @@ impl Spool {
     /// `sync_on_push` sync returns the error with the record queued, so a retry
     /// can queue it twice.
     pub async fn push(&mut self, data: &[u8]) -> Result<()> {
+        self.push_within(data, self.config.max_size_bytes).await
+    }
+
+    /// Push an empty record whatever `max_size_bytes` says, so a sync has
+    /// something new to try after one that failed.
+    #[cfg(feature = "transport")]
+    pub(super) async fn push_empty(&mut self) -> Result<()> {
+        self.push_within(&[], None).await
+    }
+
+    async fn push_within(&mut self, data: &[u8], max_size_bytes: Option<u64>) -> Result<()> {
         if let Some(max) = self.config.max_items
             && self.len >= max
         {
@@ -269,7 +280,7 @@ impl Spool {
         );
         let written = prefix.len() + body.len();
 
-        if let Some(max_bytes) = self.config.max_size_bytes
+        if let Some(max_bytes) = max_size_bytes
             && self.bytes.saturating_add(written as u64) > max_bytes
         {
             return Err(SpoolError::MaxSizeReached { max_bytes });
@@ -1245,11 +1256,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_peek_rolls_back_and_survives_restart() {
-        // Transactional read: peek() does an uncommitted try_recv and lets the
-        // guard roll back on drop, so the item is NOT consumed. After a restart
-        // the peeked item must still be present and re-readable -- this is the
-        // at-least-once property at the spool layer (an in-flight item that was
-        // never committed is redelivered, never silently lost).
+        // `peek` consumes nothing, so a restart gives the item again.
         let dir = tempdir().unwrap();
         let path = dir.path().join("rollback-queue");
 

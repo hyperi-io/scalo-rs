@@ -1668,6 +1668,8 @@ mod tests {
         busy: std::sync::Mutex<Option<Duration>>,
         /// When each `send_batch` came.
         calls: std::sync::Mutex<Vec<std::time::Instant>>,
+        /// Holds a blocking thread from the next delivery until its sender drops.
+        holds_disk: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     impl TestSink {
@@ -1683,6 +1685,7 @@ mod tests {
                 screened: std::sync::Mutex::new(None),
                 busy: std::sync::Mutex::new(None),
                 calls: std::sync::Mutex::new(Vec::new()),
+                holds_disk: std::sync::Mutex::new(None),
             }
         }
 
@@ -1800,6 +1803,9 @@ mod tests {
                     .fetch_max(records.len(), AtomicOrdering::SeqCst);
                 let mut r = self.received.lock().await;
                 r.extend(records.iter().cloned());
+                if let Some(until) = self.holds_disk.lock().unwrap().take() {
+                    tokio::task::spawn_blocking(move || until.recv());
+                }
                 SendResult::Ok
             } else {
                 SendResult::Backpressured
@@ -3429,6 +3435,32 @@ mod tests {
         }
         assert_eq!(tiered.spool_len().await, payloads.len());
         tiered
+    }
+
+    /// The breaker is closed by the time the spool reads empty, so the next
+    /// send goes straight out.
+    #[test]
+    fn a_send_after_the_last_drained_record_is_not_spooled() {
+        // The sink keeps the one disk thread, so the drain's commit waits.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempdir().unwrap();
+            let tiered = spilled(&dir.path().join("queue"), &[b"first".to_vec()]).await;
+            let (free, held) = std::sync::mpsc::channel();
+            *tiered.inner().holds_disk.lock().unwrap() = Some(held);
+            tiered.inner().set_available(true);
+            wait_for_drain(&tiered).await;
+            let second = rec(b"second");
+            let sent = tokio::time::timeout(Duration::from_secs(5), tiered.send(&second)).await;
+            assert!(matches!(sent, Ok(Ok(()))), "it went to the spool: {sent:?}");
+            assert_eq!(tiered.inner().received_count().await, 2);
+            drop(free);
+            tiered.shutdown().await;
+        });
     }
 
     /// The drain sends again once the wait the sink named is over, whether it

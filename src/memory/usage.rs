@@ -53,7 +53,7 @@ const PROC_SELF: &str = "/proc/self";
 const CACHE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Where a [`MemoryGuard`](super::MemoryGuard) reads this process's memory
-/// usage from. A guard finds its own; pass one explicitly to
+/// usage from. A guard finds its own. Pass one explicitly to
 /// [`MemoryGuard::with_usage_source`](super::MemoryGuard::with_usage_source)
 /// to pin it (a test fixture directory, or a host where detection is wrong).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -5,8 +5,7 @@ startup, cached in a `OnceLock`, read by every module that needs its
 deployment environment. Pod name, namespace, node name, cgroup memory
 limit, CPU quota -- all behind one `runtime_context()` call.
 
-Stops modules each rolling their own env-var probes and cgroup file
-reads. Detection happens once, and everything else is a `&'static` borrow.
+Detection happens once, and everything else is a `&'static` borrow.
 
 ---
 
@@ -62,7 +61,7 @@ The fields use these sources and fallbacks:
 - The two limits are the lowest from the process's own cgroup up to `/sys/fs/cgroup`, so a systemd service with `MemoryMax` or `CPUQuota`, or a slice above it, has them as a container does. `"max"` is no limit.
 - `cpu_quota_cores` is `quota / period`.
 
-On bare metal the pod and container fields stay `None`.
+On bare metal `container_id` is `None`, and so are the pod fields unless their env vars are set.
 
 The cgroup v1 fallback for the memory limit lives in
 [`memory/cgroup.rs`](../../src/memory/cgroup.rs) -- the

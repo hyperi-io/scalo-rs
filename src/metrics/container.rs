@@ -32,9 +32,8 @@ enum CgroupVersion {
 impl ContainerMetrics {
     /// Create a new container metrics collector.
     ///
-    /// The `namespace` argument is accepted for API compatibility but no longer
-    /// used to build names -- names are bare and the recorder's prefix layer
-    /// adds the namespace.
+    /// The `namespace` argument is unused: names are bare and the recorder's
+    /// prefix layer adds the namespace.
     #[must_use]
     pub fn new(_namespace: &str) -> Self {
         let cgroup_version = detect_cgroup_version();

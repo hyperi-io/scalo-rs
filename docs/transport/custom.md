@@ -41,8 +41,8 @@ impl TransportBase for ChannelSender {
     async fn close(&self) -> TransportResult<()> { Ok(()) }
     fn is_healthy(&self) -> bool { !self.0.is_closed() }
     fn name(&self) -> &'static str { "channel" }
-    // The receiving task took the record: that is the answer.
-    fn delivery_guarantee(&self) -> DeliveryGuarantee { DeliveryGuarantee::Acknowledged }
+    // `Ok` says only that the record is in the channel, in memory.
+    fn delivery_guarantee(&self) -> DeliveryGuarantee { DeliveryGuarantee::FireAndForget }
 }
 
 impl TransportSender for ChannelSender {
@@ -68,9 +68,10 @@ register_sender("channel", move |_config| {
 transport:
   output:
     type: channel
+    delivery: none
 ```
 
-`AnySender::from_config("transport.output").await?` now builds it. The default `send_batch` sends each record through `send`, and `send_batch_by` bounds that by a deadline. Override either only when the destination does better in one call.
+`AnySender::from_config("transport.output").await?` now builds it. `delivery: none` accepts a sender that states `FireAndForget`, which the default `ack` rejects. The default `send_batch` sends each record through `send`, and `send_batch_by` bounds that by a deadline. Override either only when the destination does better in one call.
 
 An app that builds its sender itself skips the registry: `AnySender::custom(ChannelSender(tx))`.
 
@@ -175,7 +176,7 @@ Each `SendResult` variant tells the caller what to do with its records.
 | `FilteredDlq` | scalo's filter or size cap took a record | dead-letters what `dead_letter_reason` names |
 | `Fatal(error)` | the sender itself cannot go on | stops, or keeps the records until it is fixed |
 
-A sender whose `dead_letter_reason` can answer `OutboundFilter` answers true to `has_dead_letter_filter` too, and one that wraps another sender passes both on. [`StoreForward`](../pipeline/store-and-forward.md) goes by it.
+A sender whose `dead_letter_reason` can answer `OutboundFilter` answers true to `has_dead_letter_filter` too. One that wraps another sender passes both on. [`StoreForward`](../pipeline/store-and-forward.md) has no dead-letter queue and won't open a sender that answers true.
 
 `SinkStack` waits out a `RetryAfter`, capped at `max_backoff_ms`, and dead-letters a rejected record. A rejected batch names no record, so it sends the batch again one record at a time to find it. A deadline that passes in `send_batch_by` answers `Backpressured`, because the records may or may not have landed.
 

@@ -153,13 +153,12 @@ async fn ran_as_relay() -> bool {
 }
 
 fn relay_config(queue: &Path) -> StoreForwardConfig {
-    StoreForwardConfig {
-        // Small, so a queue left by a kill is several blocks.
-        max_block_bytes: 1_000,
-        retry_ms: 1,
-        max_retry_ms: 10,
-        ..StoreForwardConfig::new(queue)
-    }
+    let mut config = StoreForwardConfig::new(queue);
+    // Small, so a queue left by a kill is several blocks.
+    config.max_block_bytes = 1_000;
+    config.retry_ms = 1;
+    config.max_retry_ms = 10;
+    config
 }
 
 /// Runs the relay until it has answered for `EACH` more records and kills it.
@@ -170,7 +169,6 @@ fn run_and_kill(queue: &Path, proxy: &str, first: usize) -> usize {
         .envs([(QUEUE, queue.to_str().expect("UTF-8")), (PROXY, proxy)])
         .env(FIRST, first.to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .expect("spawn the relay");
     let stdout = relay.stdout.take().expect("its stdout");

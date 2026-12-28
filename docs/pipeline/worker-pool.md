@@ -71,7 +71,7 @@ A background controller (`ScalingController`, started by `start_scaling_loop`) s
 
 Memory pressure overrides everything -- when memory is hot we shrink to the floor and stay there, regardless of CPU. The clamp is to `[min_threads, max_threads]`. Each decision other than steady increments `worker_pool_scale_events_total{direction}`, and every tick sets gauges for active, available and target threads, CPU, memory and saturation.
 
-The memory signal is the first available of the `MemoryGuard`'s pressure (attached with `set_memory_guard`), the cgroup's current over its limit, and host memory used over total. CPU is the host-wide sample from `sysinfo`.
+The memory signal is the first available of the `MemoryGuard`'s pressure (attached with `set_memory_guard`), the highest ratio of usage (less inactive page cache) to `memory.max` or `memory.high` in the process's cgroup and those above it, and host memory used over total. CPU is the host-wide sample from `sysinfo`.
 
 ---
 

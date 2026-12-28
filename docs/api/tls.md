@@ -142,7 +142,7 @@ An app that picks its client CAs itself loads with `ServerTls::load_with_client_
 tls_certificate_expiry_timestamp_seconds - time() < 14 * 86400
 ```
 
-From 30 days before the expiry, one warning a day names the certificate's subject and the first 8 hex digits of its SHA-256. A client CA past its expiry still verifies clients, because rustls doesn't check a trust anchor's dates.
+From 30 days before the expiry, one warning a day for each certificate names its subject and the first 8 hex digits of its SHA-256. A client CA past its expiry still verifies clients, because rustls doesn't check a trust anchor's dates.
 
 ---
 
