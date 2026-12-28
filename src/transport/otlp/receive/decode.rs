@@ -260,7 +260,7 @@ pub(super) fn count_entries(
                 OtlpSignal::Metrics => METRICS_REQUEST,
                 OtlpSignal::Traces => TRACES_REQUEST,
             };
-            entries(SCHEMA, root, body, MAX_DEPTH)
+            entries(SCHEMA, root, body, MAX_DEPTH, max)
         }
         OtlpEncoding::Json => json_depth_within(body, MAX_PARSE_DEPTH).then(|| json_entries(body)),
     };

@@ -110,6 +110,12 @@ pub trait PressureSource: Send + Sync {
     fn hold_expires(&self) -> bool {
         true
     }
+
+    /// Whether what this source reads is gone for good, so the governor can
+    /// drop it. Default `false`.
+    fn is_finished(&self) -> bool {
+        false
+    }
 }
 
 /// The value a source competes with for the level when it reads `raw`: `raw`
@@ -212,6 +218,11 @@ impl PressureSource for AckHeldSource {
 
     fn sample(&self) -> Pressure {
         Pressure::new(self.held.load(Ordering::Relaxed) as f64 / self.ceiling as f64)
+    }
+
+    /// Once nothing else holds the count, it can't change.
+    fn is_finished(&self) -> bool {
+        Arc::strong_count(&self.held) == 1
     }
 
     fn is_hard(&self) -> bool {
@@ -436,9 +447,17 @@ impl UnifiedPressure {
     /// Add a source to a governor already shared behind an `Arc`.
     ///
     /// It counts from the next [`level`](Self::level) on, for every holder of
-    /// the governor.
+    /// the governor. Sources that have [finished](PressureSource::is_finished)
+    /// are dropped.
     pub fn attach_source(&self, source: Arc<dyn PressureSource>) {
-        self.sources.write().push(source);
+        let mut sources = self.sources.write();
+        sources.retain(|source| !source.is_finished());
+        sources.push(source);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_count(&self) -> usize {
+        self.sources.read().len()
     }
 
     /// Combined pressure level in `[0.0, 1.0]`.

@@ -278,9 +278,11 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
 fn json_corpus(root: &Path) -> Vec<Vec<u8>> {
     let dir = root.join("tests/fixtures/hostile/jsontestsuite");
     let read = std::fs::read_dir(&dir).expect("read the JSON corpus directory");
-    read.filter_map(Result::ok)
-        .map(|entry| entry.path())
+    let seeds: Vec<_> = read
+        .map(|entry| entry.expect("list the JSON corpus").path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| std::fs::read(path).ok())
-        .collect()
+        .map(|path| std::fs::read(path).expect("read a JSON seed"))
+        .collect();
+    assert!(seeds.len() > 300, "{} JSON seeds", seeds.len());
+    seeds
 }

@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::cgroup;
 use super::lease::{Charge, MemoryLease};
-use super::usage::{UsageReader, UsageSource};
+use super::usage::{Admission, Usage, UsageReader, UsageSource};
 
 /// Process-wide total-heap byte source, set once at startup.
 ///
@@ -451,11 +451,10 @@ impl MemoryGuard {
     /// uncharges them on drop, so no `release` is needed to keep the check
     /// honest. An admission is charged to the usage reader's ledger so the
     /// callers behind it in the same cache window see it, and the check and
-    /// the charge are one compare-exchange, so callers racing on one reading
-    /// admit only what fits between them and a refusal charges nothing. Only
-    /// where no usage source is readable does it fall back to the classic
-    /// atomic check-and-add on the per-batch counter (rolled back if it would
-    /// exceed the limit).
+    /// the charge are one step, so callers racing on one reading admit only what
+    /// fits between them and a refusal charges nothing. Only where no usage
+    /// source is readable does it fall back to the classic atomic check-and-add
+    /// on the per-batch counter (rolled back if it would exceed the limit).
     #[inline]
     pub fn try_reserve(&self, bytes: u64) -> bool {
         self.admit(bytes, false).is_some()
@@ -464,7 +463,7 @@ impl MemoryGuard {
     /// Reserve `bytes` as a [`MemoryLease`] that gives them back when dropped,
     /// or `None` over the limit, as [`try_reserve`](Self::try_reserve) refuses.
     ///
-    /// The lease keeps the usage reading window it was charged in, so dropping
+    /// The lease keeps the usage reading it was charged under, so dropping
     /// it discharges exactly those bytes. `release` names no lease, so it
     /// spends a newer lease's bytes on an older one first and the ledger
     /// over-counts until that one ends.
@@ -474,50 +473,79 @@ impl MemoryGuard {
         Some(MemoryLease::new(Arc::clone(self), bytes, charge))
     }
 
+    /// Reserve `bytes` the caller has yet to allocate, or `None` over the
+    /// limit.
+    ///
+    /// A [`lease`](Self::lease) leaves the count at the next usage reading,
+    /// which is taken to hold its bytes. This one stays until
+    /// [`mark_allocated`](MemoryLease::mark_allocated) or its drop, so nobody
+    /// is let into the same room meanwhile. Bytes allocated before that call
+    /// can count twice.
+    #[must_use]
+    pub fn lease_ahead(self: &Arc<Self>, bytes: u64) -> Option<MemoryLease> {
+        let usage = self.usage();
+        if usage.sampled.is_none() && usage.heap.is_none() {
+            // The reservation counter holds a lease until it drops anyway.
+            return self.lease(bytes);
+        }
+        self.usage
+            .try_admit(Admission::Ahead, usage, bytes, self.limit_bytes)?;
+        let charge = Charge {
+            ahead: true,
+            ..Charge::default()
+        };
+        Some(MemoryLease::new(Arc::clone(self), bytes, charge))
+    }
+
+    /// Move a lease's `bytes` from ahead of the readings into the current one.
+    pub(super) fn take_over(&self, bytes: u64, charge: &mut Charge) {
+        charge.reading = Some(self.usage.mark_allocated(bytes));
+        charge.ahead = false;
+    }
+
     /// Account `bytes` already accepted as a [`MemoryLease`], with no limit
     /// check, as [`add_bytes`](Self::add_bytes) does.
     #[must_use]
     pub fn lease_unchecked(self: &Arc<Self>, bytes: u64) -> MemoryLease {
-        let window = self.usage.admit_lease(bytes);
+        let reading = self.usage.admit_lease(bytes);
         let total = self.reserved_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
         self.update_pressure(total);
         MemoryLease::new(
             Arc::clone(self),
             bytes,
             Charge {
-                window: Some(window),
+                reading: Some(reading),
                 counted: true,
+                ahead: false,
             },
         )
     }
 
-    /// The admission both reserves share. `lease` charges the usage ledger
-    /// through the reading window the caller keeps, where a plain reserve
-    /// charges the ledger as a whole.
+    /// Both sources, read once.
+    #[inline]
+    fn usage(&self) -> Usage {
+        Usage {
+            sampled: self.usage.read(),
+            heap: heap_bytes(),
+        }
+    }
+
+    /// The admission both reserves share. A `lease` is charged as one, where a
+    /// plain reserve charges the ledger as a whole.
     #[inline]
     fn admit(&self, bytes: u64, lease: bool) -> Option<Charge> {
-        // A registered heap source is read live, so it needs no ledger.
-        let heap = heap_bytes();
-        if heap.is_some_and(|heap| heap.saturating_add(bytes) > self.limit_bytes) {
-            return None;
-        }
-        if let Some(sampled) = self.usage.read() {
-            if lease {
-                let window = self
-                    .usage
-                    .try_admit_lease(sampled, bytes, self.limit_bytes)?;
-                return Some(Charge {
-                    window: Some(window),
-                    counted: false,
-                });
-            }
-            return self
-                .usage
-                .try_admit(sampled, bytes, self.limit_bytes)
-                .then(Charge::default);
-        }
-        if heap.is_some() {
-            return Some(Charge::default());
+        let usage = self.usage();
+        if usage.sampled.is_some() || usage.heap.is_some() {
+            let kind = if lease {
+                Admission::Lease
+            } else {
+                Admission::Plain
+            };
+            let charged = self.usage.try_admit(kind, usage, bytes, self.limit_bytes)?;
+            return Some(Charge {
+                reading: lease.then_some(charged),
+                ..Charge::default()
+            });
         }
         let current = self.reserved_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
         if current > self.limit_bytes {
@@ -528,8 +556,8 @@ impl MemoryGuard {
         }
         self.update_pressure(current);
         Some(Charge {
-            window: None,
             counted: true,
+            ..Charge::default()
         })
     }
 
@@ -562,8 +590,11 @@ impl MemoryGuard {
     /// Give back what a lease took, from its own window and the counter it
     /// was added to.
     pub(super) fn give_back(&self, bytes: u64, charge: &Charge) {
-        if let Some(window) = &charge.window {
-            window.give_back(bytes);
+        if let Some(reading) = charge.reading {
+            self.usage.end_lease(bytes, reading);
+        }
+        if charge.ahead {
+            self.usage.end_ahead(bytes);
         }
         if charge.counted {
             self.drop_reservation(bytes);
@@ -650,7 +681,15 @@ impl MemoryGuard {
     /// neither is readable.
     #[inline]
     fn usage_bytes(&self) -> Option<u64> {
-        larger(heap_bytes(), self.usage.estimate())
+        larger(self.heap_bytes(), self.usage.estimate())
+    }
+
+    /// The registered heap source's figure and what is leased ahead of it.
+    #[inline]
+    fn heap_bytes(&self) -> Option<u64> {
+        // Loaded first: bytes allocated in between count twice, never not at all.
+        let ahead = self.usage.ahead();
+        heap_bytes().map(|heap| heap.saturating_add(ahead))
     }
 
     /// Configured memory limit in bytes.
@@ -1226,30 +1265,96 @@ mod tests {
         assert!(guard.lease(6 * MIB).is_some());
     }
 
-    /// Two leases asked for together against room for one: one is granted, every round.
+    /// A reading taken before the bytes are allocated can't hold them, so a
+    /// lease ahead stays counted until it is marked or dropped.
+    #[test]
+    fn a_lease_ahead_outlives_a_reading_taken_before_its_allocation() {
+        let dir = cgroup_fixture(&[("memory.current", "0\n")]);
+        let guard = Arc::new(ledger_guard(&dir, ONE_WINDOW));
+
+        let mut lease = guard.lease_ahead(6 * MIB).expect("6 MiB of 10 MiB fits");
+        guard.usage.resample();
+        assert_eq!(guard.current_bytes(), 6 * MIB, "still counted");
+        assert!(!guard.try_reserve(6 * MIB), "a plain reserve sees it");
+        assert!(guard.lease(6 * MIB).is_none(), "a lease sees it");
+        assert!(
+            guard.lease_ahead(6 * MIB).is_none(),
+            "another ahead sees it"
+        );
+        assert_eq!(guard.current_bytes(), 6 * MIB, "refusals charged nothing");
+
+        lease.mark_allocated();
+        lease.mark_allocated();
+        assert_eq!(guard.current_bytes(), 6 * MIB, "until the next reading");
+        set_current(&dir, 6 * MIB);
+        guard.usage.resample();
+        assert_eq!(guard.current_bytes(), 6 * MIB, "the reading holds it, once");
+        drop(lease);
+        set_current(&dir, 0);
+        guard.usage.resample();
+        assert_eq!(guard.current_bytes(), 0);
+
+        drop(guard.lease_ahead(6 * MIB).expect("room again"));
+        assert_eq!(guard.current_bytes(), 0, "dropped with nothing allocated");
+
+        let mut plain = guard.lease(2 * MIB).expect("room");
+        plain.mark_allocated();
+        drop(plain);
+        assert_eq!(guard.current_bytes(), 0, "nothing on another lease");
+    }
+
+    /// Two callers together against room for one, by every pair of ways to ask:
+    /// one is let in, every round.
     #[test]
     fn two_racing_leases_against_room_for_one_grant_one() {
         let six_mib = 6 * MIB;
-        for round in 0..200 {
+        let ask = |guard: &Arc<MemoryGuard>, way: usize| match way {
+            0 => guard.lease(six_mib).map(Some),
+            1 => guard.lease_ahead(six_mib).map(Some),
+            _ => guard.try_reserve(six_mib).then_some(None),
+        };
+        for round in 0..900 {
+            let ways = [round % 3, round / 3 % 3];
             let dir = cgroup_fixture(&[("memory.current", "0\n")]);
             let guard = Arc::new(ledger_guard(&dir, ONE_WINDOW));
             let barrier = std::sync::Barrier::new(2);
             let granted: Vec<_> = std::thread::scope(|scope| {
-                let racers: Vec<_> = (0..2)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            barrier.wait();
-                            guard.lease(six_mib)
-                        })
+                let racers = ways.map(|way| {
+                    let (guard, barrier) = (&guard, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        ask(guard, way)
                     })
-                    .collect();
+                });
                 racers
                     .into_iter()
-                    .filter_map(|h| h.join().unwrap())
+                    .filter_map(|racer| racer.join().unwrap())
                     .collect()
             });
-            assert_eq!(granted.len(), 1, "round {round}: 12 MiB into 10 MiB");
-            assert_eq!(guard.current_bytes(), six_mib, "round {round}");
+            assert_eq!(granted.len(), 1, "{ways:?}: 12 MiB into 10 MiB");
+            assert_eq!(guard.current_bytes(), six_mib, "{ways:?}");
+        }
+    }
+
+    /// A lease is counted throughout the call that marks it allocated.
+    #[test]
+    fn a_lease_being_marked_keeps_its_room() {
+        for _ in 0..400 {
+            let dir = cgroup_fixture(&[("memory.current", "0\n")]);
+            let guard = Arc::new(ledger_guard(&dir, ONE_WINDOW));
+            let mut held = guard.lease_ahead(6 * MIB).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    held.mark_allocated();
+                });
+                barrier.wait();
+                for _ in 0..50 {
+                    assert!(!guard.try_reserve(6 * MIB));
+                    assert_eq!(guard.current_bytes(), 6 * MIB);
+                }
+            });
         }
     }
 
@@ -1267,6 +1372,11 @@ mod tests {
         assert!(guard.lease(600).is_none());
         assert_eq!(guard.reserved_bytes(), 600, "the refusal rolled back");
         drop(lease);
+        assert_eq!(guard.reserved_bytes(), 0);
+        let mut ahead = guard.lease_ahead(600).expect("600 of 1000");
+        ahead.mark_allocated();
+        assert_eq!(guard.reserved_bytes(), 600);
+        drop(ahead);
         assert_eq!(guard.reserved_bytes(), 0);
 
         let unchecked = guard.lease_unchecked(1500);
@@ -1301,6 +1411,20 @@ mod tests {
 
         drop(slice);
         assert_eq!(guard.reserved_bytes(), 0);
+    }
+
+    /// Bytes tied to a lease ahead are allocated, so the next reading holds them
+    /// and the lease stops counting beside it.
+    #[cfg(feature = "bytes")]
+    #[test]
+    fn a_carried_lease_ahead_is_counted_once() {
+        let dir = cgroup_fixture(&[("memory.current", "0\n")]);
+        let guard = Arc::new(ledger_guard(&dir, ONE_WINDOW));
+        let lease = guard.lease_ahead(6 * MIB).expect("6 MiB of 10 MiB fits");
+        let _carried = lease.carry(bytes::Bytes::from_static(b"x"));
+        set_current(&dir, 6 * MIB);
+        guard.usage.resample();
+        assert_eq!(guard.current_bytes(), 6 * MIB);
     }
 
     /// Threads take leases, a re-sample counts them, then the same threads

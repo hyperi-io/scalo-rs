@@ -24,6 +24,10 @@ use crate::tonic_tls::{TlsConnector, plain_tcp};
 /// has none.
 pub(crate) const DEFAULT_SEND_TIMEOUT_MS: u64 = 30_000;
 
+/// The longest deadline a call is given. tonic panics on one past 8 digits of
+/// seconds.
+pub(crate) const LONGEST_TIMEOUT: Duration = Duration::from_secs(99_999_999);
+
 /// Every encoding a tonic server or client here reads. tonic's zstd, and the
 /// zstd C library under it, comes only with the `compression` feature.
 #[cfg(feature = "compression")]

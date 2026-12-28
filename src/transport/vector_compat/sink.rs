@@ -436,7 +436,8 @@ impl VectorCompatClient {
         let mut request = tonic::Request::new(vector::HealthCheckRequest {});
         // The grpc-timeout header tells the server the deadline.
         if self.send_timeout_ms > 0 {
-            request.set_timeout(Duration::from_millis(self.send_timeout_ms));
+            let limit = Duration::from_millis(self.send_timeout_ms);
+            request.set_timeout(limit.min(crate::transport::tonic_channel::LONGEST_TIMEOUT));
         }
         let mut client = self.client();
         let probe = client.health_check(request);
@@ -658,6 +659,18 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "a probe at a 300 ms limit took {elapsed:?}"
         );
+    }
+
+    /// The longest send limit is more than a `grpc-timeout` header can say, so
+    /// the header says the most it can.
+    #[tokio::test]
+    async fn a_health_check_takes_the_longest_send_limit() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let client = VectorCompatClient::connect_lazy_within(&url, u64::MAX).unwrap();
+        let health = tokio::time::timeout(Duration::from_secs(20), client.health_check()).await;
+        std::assert_matches!(health, Ok(Err(TransportError::Connection(_))));
     }
 
     /// A send the receiver holds open while it waits for queue room is not cut

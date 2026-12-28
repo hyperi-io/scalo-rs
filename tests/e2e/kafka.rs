@@ -764,10 +764,7 @@ mod broker {
 
     /// A free loopback port, which refuses connections until a broker takes it.
     pub(super) fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("bind an ephemeral port")
-            .port()
+        crate::common::kafka::free_port()
     }
 
     /// Create a one-partition `topic` and wait for its metadata.

@@ -57,7 +57,7 @@ pub(crate) fn lower_max_entries(max_batch_records: usize) {
     });
 }
 
-fn max_entries() -> usize {
+pub(crate) fn max_entries() -> usize {
     match MAX_ENTRIES.load(Ordering::Relaxed) {
         0 => DEFAULT_MAX_BATCH_RECORDS,
         max => max,
@@ -68,7 +68,7 @@ fn max_entries() -> usize {
 #[cfg(test)]
 pub(crate) fn entries_of<M: Name>(wire: &[u8]) -> Option<usize> {
     let message = schema::message_index(M::PACKAGE, M::NAME)?;
-    entries(schema::MESSAGES, message, wire, MAX_DEPTH).map(|counted| counted.entries)
+    entries(schema::MESSAGES, message, wire, MAX_DEPTH, usize::MAX).map(|counted| counted.entries)
 }
 
 /// prost's codec, decoding through [`BoundedDecoder`].
@@ -155,11 +155,11 @@ fn refuse_over(
     if chunk.len() < len {
         return Err(Status::internal("gRPC message split across buffers"));
     }
-    match entries(schema::MESSAGES, message, chunk, MAX_DEPTH).map(|counted| counted.entries) {
+    match entries(schema::MESSAGES, message, chunk, MAX_DEPTH, max).map(|counted| counted.entries) {
         None => Err(Status::internal("failed to decode gRPC message")),
         Some(n) if n > max => Err(Status::new(
             over_cap,
-            format!("{OVER_CAP} {n} repeated entries, over max_batch_records ({max})"),
+            format!("{OVER_CAP} more repeated entries than max_batch_records ({max})"),
         )),
         Some(_) => Ok(()),
     }
@@ -270,6 +270,27 @@ mod tests {
         assert_eq!(split.map(|s| s.code()), Some(Code::Internal));
         let bad = refuse_over(batch, &[0x0a, 0xff], 2, 100, over).err();
         assert_eq!(bad.map(|s| s.code()), Some(Code::Internal));
+    }
+
+    /// The count ends at the cap, so what follows isn't read.
+    #[test]
+    fn counting_ends_at_the_cap() {
+        let bad = [0x0a, 0xff];
+        let mut record = proto::Record {
+            headers: vec![proto::Header::default(); 20],
+            ..proto::Record::default()
+        }
+        .encode_to_vec();
+        record.extend(bad);
+        let in_a_record = [vec![0x0a, u8::try_from(record.len()).unwrap()], record].concat();
+        let after_records = [batch(20, 0), bad.to_vec()].concat();
+        let index = index::<proto::Batch>();
+        for (what, wire) in [("in a record", in_a_record), ("after", after_records)] {
+            for (max, code) in [(10, Code::OutOfRange), (100, Code::Internal)] {
+                let got = refuse_over(index, &wire, wire.len(), max, Code::OutOfRange).err();
+                assert_eq!(got.map(|s| s.code()), Some(code), "{what}, max {max}");
+            }
+        }
     }
 
     /// 16 MiB of empty records, which prost would build about 800 MiB for, is

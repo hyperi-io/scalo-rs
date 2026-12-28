@@ -170,13 +170,14 @@ fn header_name(name: &str) -> TransportResult<HeaderName> {
 
 /// The custom headers, every value marked sensitive.
 fn header_map(headers: &BTreeMap<String, SensitiveString>) -> TransportResult<HeaderMap> {
-    let mut map = HeaderMap::with_capacity(headers.len());
+    let mut map = HeaderMap::new();
     for (configured, value) in headers {
         let mut value = HeaderValue::from_str(value.expose()).map_err(|_| {
             TransportError::Config(format!("HTTP header {configured}: the value is not valid"))
         })?;
         value.set_sensitive(true);
-        map.insert(header_name(configured)?, value);
+        map.try_insert(header_name(configured)?, value)
+            .map_err(|e| TransportError::Config(format!("HTTP headers: {e}")))?;
     }
     Ok(map)
 }
@@ -321,6 +322,9 @@ pub(super) struct Sender {
     /// One body codec context per send compressing at once, kept between
     /// bodies. `None` sends as framed.
     compressors: Option<std::sync::Arc<CompressorPool>>,
+    /// Bodies compressing at once. One given up on keeps its place until it
+    /// ends, so sends that come back can't pile up behind it.
+    pub(super) compressing: Arc<tokio::sync::Semaphore>,
     /// The `Content-Encoding` a compressed body goes with.
     encoding: Option<&'static str>,
     success: Vec<StatusCode>,
@@ -409,6 +413,9 @@ impl Sender {
             targets,
             framing,
             compressors,
+            compressing: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            )),
             encoding: (!compression.is_none()).then_some(compression.codec.name()),
             success,
             max_retry_after: Duration::from_millis(config.max_retry_after_ms),
@@ -475,7 +482,10 @@ impl Sender {
         };
         let len = framed.len();
         let codec = pool.compression().codec;
+        // Never closed, so there is always a place.
+        let place = Arc::clone(&self.compressing).acquire_owned().await;
         let packed = tokio::task::spawn_blocking(move || {
+            let _place = place;
             let mut body = Vec::new();
             pool.compress_into(&framed, &mut body).map(|()| body)
         })
@@ -497,9 +507,18 @@ impl Sender {
         deadline: Instant,
     ) -> SendResult {
         let framed_len = framed.len();
-        let body = match self.body(framed).await {
-            Ok(body) => body,
-            Err(failed) => return failed,
+        let body = match tokio::time::timeout_at(deadline, self.body(framed)).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(failed)) => return failed,
+            // This body wasn't sent, so it goes again.
+            Err(_) => {
+                tracing::warn!(
+                    bytes = framed_len,
+                    "HTTP: a body wasn't compressed by the send deadline"
+                );
+                HttpTransport::count_backpressured();
+                return SendResult::Backpressured;
+            }
         };
 
         let mut retry = false;

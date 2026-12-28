@@ -63,6 +63,8 @@ A release names no lease, so it discharges the oldest charges first. A lease tak
 
 `lease(n)` and `lease_unchecked(n)` are the same two charges as a `MemoryLease`, which gives its bytes back on drop and discharges the reading window it was charged in, so a newer lease's drop is never spent on an older one. `MemoryLease::carry(bytes)` ties the lease to a `Bytes` block until its last clone or slice drops.
 
+`lease_ahead(n)` is for bytes the caller has yet to allocate. A lease leaves the ledger at the next reading, which can come before the allocation and hold nothing of it. This one stays counted until `mark_allocated()` or its drop. Bytes allocated before that call can count twice.
+
 ## Thresholds and the hot path
 
 ```yaml
@@ -128,6 +130,7 @@ The public items of the `memory` module and their job.
 | `MemoryGuard::add_bytes(n)` | unchecked lease tracking |
 | `MemoryGuard::release(n)` | end a lease, oldest charge first |
 | `MemoryGuard::lease(n)`, `lease_unchecked(n)` | the same, as a `MemoryLease` that drops its own bytes |
+| `MemoryGuard::lease_ahead(n)`, `MemoryLease::mark_allocated()` | a lease taken before its bytes are allocated |
 | `MemoryLease::carry(Bytes) -> Bytes` | hold the lease for the block's life |
 | `MemoryGuard::under_pressure() -> bool` | the hot-path probe |
 | `MemoryGuard::pressure() -> MemoryPressure` | three levels for logs and labels |

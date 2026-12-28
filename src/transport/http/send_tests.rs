@@ -27,6 +27,86 @@ use crate::transport::traits::{TransportBase as _, TransportSender};
 use crate::transport::types::{PayloadFormat, SendResult};
 use crate::transport::{Record, RecordMeta};
 
+/// Compression that finds no free thread ends at the send deadline.
+#[test]
+fn a_slow_compression_ends_at_the_deadline() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (free, busy) = std::sync::mpsc::channel::<()>();
+    runtime.block_on(async move {
+        let config = HttpTransportConfig {
+            endpoint: Some("http://127.0.0.1:9".to_string()),
+            compression: crate::compression::Compression::new(crate::compression::Codec::Gzip),
+            send_timeout_ms: 50,
+            ..HttpTransportConfig::default()
+        };
+        let sender = HttpTransport::new(&config).await.unwrap();
+        tokio::task::spawn_blocking(move || busy.recv());
+        let places = std::thread::available_parallelism().map_or(1, usize::from);
+        for _ in 0..places + 5 {
+            let sending = sender.send("", bytes::Bytes::from_static(b"{}"));
+            let sent = tokio::time::timeout(Duration::from_secs(5), sending).await;
+            std::assert_matches!(sent, Ok(SendResult::Backpressured));
+        }
+        let queued = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        free.send(()).unwrap();
+        assert!(
+            queued <= places + 2,
+            "{queued} compressions wait for a thread"
+        );
+    });
+}
+
+/// A send given up on keeps its place among the bodies compressing at once
+/// until its compression ends.
+#[tokio::test]
+async fn a_compression_keeps_its_place_until_it_ends() {
+    let config = HttpTransportConfig {
+        endpoint: Some("http://127.0.0.1:9".to_string()),
+        compression: crate::compression::Compression::new(crate::compression::Codec::Gzip),
+        ..HttpTransportConfig::default()
+    };
+    let transport = HttpTransport::new(&config).await.unwrap();
+    let compressing = Arc::clone(&transport.sender.as_ref().unwrap().compressing);
+    let places = compressing.available_permits();
+    let mut noise = 0x9e37_79b9_u32;
+    let body: Vec<u8> = std::iter::repeat_with(|| {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        noise.to_le_bytes()[0]
+    })
+    .take(32 << 20)
+    .collect();
+    let sending = transport.send("", body.into());
+    let given_up = tokio::time::timeout(Duration::from_millis(100), sending).await;
+    assert!(given_up.is_err(), "still compressing");
+    assert_eq!(compressing.available_permits(), places - 1);
+    let all = u32::try_from(places).unwrap();
+    let ended = compressing.acquire_many(all);
+    let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+    assert!(ended.is_ok(), "the place comes back");
+}
+
+/// More headers than a map holds are an error, where `insert` panics.
+#[tokio::test]
+async fn too_many_headers_fail_the_build() {
+    let config = HttpTransportConfig {
+        endpoint: Some("http://127.0.0.1:9".to_string()),
+        headers: (0..40_000)
+            .map(|n| (format!("x-{n}"), SensitiveString::from("v")))
+            .collect(),
+        ..HttpTransportConfig::default()
+    };
+    let refused = HttpTransport::new(&config).await.err().unwrap();
+    assert!(refused.to_string().contains("HTTP headers"), "{refused}");
+}
+
 /// One request as a [`Server`] read it.
 #[derive(Debug, Clone)]
 pub(super) struct Seen {

@@ -37,18 +37,21 @@ pub(crate) struct Entries {
 }
 
 /// The repeated entries in the `wire` bytes of `schema[message]`. `None` when
-/// the bytes don't parse or nest more than `depth` levels below it.
+/// the bytes don't parse or nest more than `depth` levels below it. The count
+/// ends past `max`, whatever follows, so a message far over it costs no more to
+/// refuse than one just over.
 pub(crate) fn entries(
     schema: &Schema,
     message: usize,
     mut wire: &[u8],
     depth: u32,
+    max: usize,
 ) -> Option<Entries> {
     let fields = schema.get(message)?;
     let (mut total, mut lists) = (0_usize, 0_usize);
     // A bit for each field whose list has begun.
     let mut begun = 0_u32;
-    while wire.has_remaining() {
+    while wire.has_remaining() && total <= max {
         let (tag, wire_type) = decode_key(&mut wire).ok()?;
         let place = fields
             .binary_search_by_key(&tag, |&(number, _, _)| number)
@@ -74,7 +77,8 @@ pub(crate) fn entries(
         if nested == Some(PACKED) {
             total = total.checked_add(len.div_ceil(32))?;
         } else if let Some(nested) = nested {
-            let inner = entries(schema, nested, body, depth.checked_sub(1)?)?;
+            let left = max.saturating_sub(total);
+            let inner = entries(schema, nested, body, depth.checked_sub(1)?, left)?;
             total = total.checked_add(inner.entries)?;
             lists = lists.checked_add(inner.lists)?;
         }

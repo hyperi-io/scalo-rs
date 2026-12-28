@@ -90,7 +90,7 @@ use super::filter::{TransportFilterEngine, TransportFilterTierConfig};
 use super::link::{LinkFault, Unstored};
 use super::proxy::Scheme;
 use super::resolver::ConnectResolver;
-use super::tonic_channel::Channels;
+use super::tonic_channel::{Channels, LONGEST_TIMEOUT};
 use super::traits::{TransportBase, TransportSender};
 use super::types::{PayloadFormat, SendResult};
 use super::work_batch::{Record, RecordMeta};
@@ -1327,12 +1327,10 @@ fn grpc_call<T>(
     metadata: tonic::metadata::MetadataMap,
     budget: Duration,
 ) -> tonic::Request<T> {
-    // tonic panics on a timeout past 8 digits of seconds.
-    const LONGEST: Duration = Duration::from_secs(99_999_999);
     let mut call = tonic::Request::new(message);
     *call.metadata_mut() = metadata;
     // Sent as `grpc-timeout`, so the collector gives up when the sender does.
-    call.set_timeout(budget.min(LONGEST));
+    call.set_timeout(budget.min(LONGEST_TIMEOUT));
     call
 }
 
