@@ -55,10 +55,21 @@ impl TlsListener {
         tls: ServerTls,
         max_handshakes: usize,
     ) -> io::Result<Self> {
+        Self::serving(listener, tls, max_handshakes, "http")
+    }
+
+    /// [`with_max_handshakes`](Self::with_max_handshakes), counted under the
+    /// `server` label.
+    pub(crate) fn serving(
+        listener: TcpListener,
+        tls: ServerTls,
+        max_handshakes: usize,
+        server: &'static str,
+    ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (sender, connections) = mpsc::channel(HANDSHAKED_BACKLOG);
         let cap = ConnectionCap::new(max_handshakes);
-        let accept_loop = tokio::spawn(accept_loop(listener, tls, cap, sender));
+        let accept_loop = tokio::spawn(accept_loop(listener, tls, cap, sender, server));
         Ok(Self {
             connections,
             local_addr,
@@ -95,6 +106,7 @@ async fn accept_loop(
     tls: ServerTls,
     cap: ConnectionCap,
     sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    server: &'static str,
 ) {
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -108,11 +120,11 @@ async fn accept_loop(
             #[cfg(feature = "metrics-core")]
             metrics::counter!(
                 "http_server_connections_closed_total",
-                "server" => "http",
+                "server" => server,
                 "reason" => "handshakes_over_limit"
             )
             .increment(1);
-            tracing::debug!(%peer, "HTTP connection closed over the TLS handshake limit");
+            tracing::debug!(%peer, server, "connection closed over the TLS handshake limit");
             continue;
         };
         let tls = tls.clone();

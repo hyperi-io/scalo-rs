@@ -13,10 +13,12 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
+use super::super::OFF_WORKER_BYTES;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpExport, OtlpSignal};
-use super::records::log_records;
+use super::records::{log_records, records_cost};
 use super::service::{OtlpAnswer, OtlpHandler, OtlpRequest, OtlpService};
 use crate::http_server::TlsListener;
 use crate::http_server::serve::{Limits, serve};
@@ -55,26 +57,74 @@ impl std::fmt::Display for OtlpToken {
     }
 }
 
+/// A listener that says when it has gone, and its address with it.
+struct Noted<L> {
+    listener: L,
+    _gone: DropGuard,
+}
+
+impl<L> Noted<L> {
+    fn new(listener: L, gone: &CancellationToken) -> Self {
+        Self {
+            listener,
+            _gone: gone.clone().drop_guard(),
+        }
+    }
+}
+
+impl<L: axum::serve::Listener> axum::serve::Listener for Noted<L> {
+    type Io = L::Io;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        self.listener.accept().await
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
 /// Queues each request's log records for `recv`.
 struct Queue(RequestIntake<OtlpToken>);
 
 impl OtlpHandler for Queue {
-    async fn receive(&self, request: OtlpRequest) -> OtlpAnswer {
-        let OtlpExport::Logs(logs) = request.export else {
-            return OtlpAnswer::refused("this receiver takes logs alone");
+    async fn receive(&self, mut request: OtlpRequest) -> OtlpAnswer {
+        const LOGS_ALONE: &str = "this receiver takes logs alone";
+        let OtlpExport::Logs(logs) = &request.export else {
+            return OtlpAnswer::refused(LOGS_ALONE);
         };
-        let records = log_records(logs);
-        if records.is_empty() {
+        let (count, bytes) = records_cost(logs);
+        if count == 0 {
             return OtlpAnswer::stored();
         }
-        let count = records.len();
+        let cost = count
+            .saturating_mul(size_of::<Message<OtlpToken>>())
+            .saturating_add(bytes);
+        if let Err(answer) = request.reserve(cost) {
+            return answer;
+        }
+        let OtlpExport::Logs(logs) = request.export else {
+            return OtlpAnswer::refused(LOGS_ALONE);
+        };
+        let in_flight = request.in_flight;
+        let is_large = request.bytes.saturating_add(cost) >= OFF_WORKER_BYTES;
+        let (records, in_flight) = if is_large {
+            // The reservation goes with the work, which a client that leaves
+            // doesn't stop.
+            tokio::task::spawn_blocking(move || (log_records(logs), in_flight))
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        } else {
+            (log_records(logs), in_flight)
+        };
         let peer = request.peer.addr;
         let left = request.deadline.saturating_duration_since(Instant::now());
         let queued = self.0.queue_for(
             count,
             request.bytes as u64,
-            left.saturating_sub(ANSWER_MARGIN),
-            request.in_flight,
+            left.saturating_sub(ANSWER_MARGIN.min(left / 4)),
+            in_flight,
             |first| {
                 records
                     .into_iter()
@@ -130,6 +180,10 @@ pub struct OtlpReceiver {
     acknowledgements: AcknowledgementsConfig,
     filter_engine: TransportFilterEngine,
     shutdown: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
+    /// Wakes a `recv` that waits for a request.
+    closing: CancellationToken,
+    /// Cancelled once the listener has let its address go.
+    listener_gone: CancellationToken,
     task: tokio::task::AbortHandle,
     lifecycle: Lifecycle,
 }
@@ -183,6 +237,10 @@ impl OtlpReceiverBuilder<'_> {
     pub async fn start(self) -> TransportResult<OtlpReceiver> {
         let config = self.config;
         let address = config.listen_address(crate::env::is_production())?;
+        if self.max_hold.is_zero() {
+            let what = "OTLP listen: max_hold_ms must be above 0";
+            return Err(TransportError::Config(what.to_string()));
+        }
         let capacity =
             crate::transport::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
         let pending = PendingRegistry::new(HoldSettings {
@@ -206,13 +264,7 @@ impl OtlpReceiverBuilder<'_> {
         #[cfg(feature = "governor")]
         let service = match &self.pressure {
             None => service,
-            Some(pressure) => {
-                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                    pending.held_bytes(),
-                    pending.max_held_bytes(),
-                )));
-                service.pressure(Arc::clone(pressure))
-            }
+            Some(pressure) => service.pressure(Arc::clone(pressure)),
         };
         let router = service.build().router();
 
@@ -248,17 +300,30 @@ impl OtlpReceiverBuilder<'_> {
                 .then(|| Duration::from_millis(config.header_read_timeout_ms)),
             http2: true,
         };
+        // Nothing after this fails, so a start tried again adds no source twice.
+        #[cfg(feature = "governor")]
+        if let Some(pressure) = &self.pressure {
+            pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                pending.held_bytes(),
+                pending.max_held_bytes(),
+            )));
+        }
+        let listener_gone = CancellationToken::new();
         let (shutdown, stopped) = oneshot::channel::<()>();
         let stopped = async move {
             stopped.await.ok();
         };
         let has_tls = tls.is_some();
         let task = match tls {
-            None => tokio::spawn(serve(listener, router, limits, "otlp", stopped)),
+            None => {
+                let listener = Noted::new(listener, &listener_gone);
+                tokio::spawn(serve(listener, router, limits, "otlp", stopped))
+            }
             Some(tls) => {
                 let max = config.max_connections;
                 let listener =
-                    TlsListener::with_max_handshakes(listener, tls, max).map_err(cannot_bind)?;
+                    TlsListener::serving(listener, tls, max, "otlp").map_err(cannot_bind)?;
+                let listener = Noted::new(listener, &listener_gone);
                 tokio::spawn(serve(listener, router, limits, "otlp", stopped))
             }
         }
@@ -282,6 +347,8 @@ impl OtlpReceiverBuilder<'_> {
             acknowledgements: self.acknowledgements,
             filter_engine,
             shutdown: parking_lot::Mutex::new(Some(shutdown)),
+            closing: CancellationToken::new(),
+            listener_gone,
             task,
             lifecycle: Lifecycle::new::<OtlpReceiver>(move || !serving.is_finished()),
         })
@@ -336,10 +403,12 @@ impl TransportBase for OtlpReceiver {
     /// records are released. Idempotent.
     async fn close(&self) -> TransportResult<()> {
         self.lifecycle.close();
+        self.closing.cancel();
         self.inbox.lock().await.close();
         if let Some(shutdown) = self.shutdown.lock().take() {
             let _ = shutdown.send(());
         }
+        self.listener_gone.cancelled().await;
         Ok(())
     }
 
@@ -361,7 +430,16 @@ impl TransportReceiver for OtlpReceiver {
 
     /// Up to `max` log records. Cancel-safe.
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
-        let messages = self.inbox.lock().await.take(max, self.recv_timeout).await?;
+        let mut inbox = self.inbox.lock().await;
+        let messages = tokio::select! {
+            biased;
+            () = self.closing.cancelled() => {
+                inbox.close();
+                inbox.take(max, self.recv_timeout).await?
+            }
+            messages = inbox.take(max, self.recv_timeout) => messages?,
+        };
+        drop(inbox);
         let batch = self.filter_engine.partition_batch(
             messages,
             |m| m.payload.as_ref(),

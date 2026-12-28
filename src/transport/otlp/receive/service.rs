@@ -19,6 +19,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use tokio::time::Instant;
 
+use super::super::OFF_WORKER_BYTES;
 use super::super::config::CountHeaders;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
@@ -35,13 +36,17 @@ use crate::transport::request_queue::{BodyDecoders, body_codec};
 /// `LogRecord` or a `Span`. An attribute costs less.
 const ENTRY_BYTES: usize = 256;
 
-/// How many times its size a compressed body is first taken to be. One that is
-/// larger is decompressed again with the whole of `max_body_bytes` reserved.
+/// How many times its size a zstd body is first taken to be, where a gzip one
+/// ends with its size. One that is larger is decompressed again with the whole
+/// of `max_body_bytes` reserved.
 const EXPANSION: usize = 16;
 
-/// Bodies this size or larger are decoded on the blocking pool, and so is every
-/// compressed one.
-const OFF_WORKER_BYTES: usize = 64 * 1024;
+/// The codings a request's body may have, in `grpc-accept-encoding`'s form.
+pub(super) const CODINGS: &str = if cfg!(feature = "compression") {
+    "identity,gzip,zstd"
+} else {
+    "identity,gzip"
+};
 
 /// Who sent a request.
 ///
@@ -76,6 +81,21 @@ pub struct OtlpRequest {
     /// The memory reserved for it, given back when this drops. Move it out to
     /// hold it for as long as the records are held.
     pub in_flight: InFlight,
+    budget: InFlightBudget,
+}
+
+impl OtlpRequest {
+    /// Reserve `bytes` more in [`in_flight`](Self::in_flight), for what an app
+    /// makes of the request beside it.
+    ///
+    /// # Errors
+    ///
+    /// The answer to give when they don't fit: try again, or too large when the
+    /// whole budget couldn't hold them.
+    pub fn reserve(&mut self, bytes: usize) -> Result<(), OtlpAnswer> {
+        reserve(&mut self.in_flight, &self.budget, bytes)
+            .map_err(|refusal| OtlpAnswer::new(Outcome::Refused(refusal)))
+    }
 }
 
 /// How an app answers a request.
@@ -206,7 +226,12 @@ pub struct OtlpServiceBuilder<H> {
 impl<H: OtlpHandler> OtlpServiceBuilder<H> {
     /// Take these signals alone. The rest answer as a path that isn't there.
     pub fn signals(mut self, signals: impl IntoIterator<Item = OtlpSignal>) -> Self {
-        self.inner.signals = signals.into_iter().collect();
+        self.inner.signals.clear();
+        for signal in signals {
+            if !self.inner.signals.contains(&signal) {
+                self.inner.signals.push(signal);
+            }
+        }
         self
     }
 
@@ -387,7 +412,7 @@ impl<H: OtlpHandler> Inner<H> {
             });
         }
         let codec = body_codec(&parts.headers, &protocol.coding_header()).ok_or_else(|| {
-            Refusal::Unsupported("the body is compressed by neither gzip nor zstd".to_string())
+            Refusal::Unsupported(format!("the body's compression is none of {CODINGS}"))
         })?;
         let read = read_body(protocol, body, self.max_body_bytes, &self.budget);
         let (body, in_flight) = match self.body_timeout {
@@ -407,8 +432,21 @@ impl<H: OtlpHandler> Inner<H> {
             .await?;
 
         let records = export.len();
-        let budget = hold_budget(self.max_hold, sender_deadline(&parts.headers));
-        let deadline = started + budget;
+        // The sender's clock started with the request, ours once it was here.
+        let arrived = Instant::now();
+        let sender = sender_deadline(&parts.headers)
+            .map(|whole| whole.saturating_sub(arrived.duration_since(started)));
+        let hold = hold_budget(self.max_hold, sender);
+        if hold.is_zero() {
+            return Err(Refusal::Busy {
+                message: "the deadline passed as the request arrived: send it again",
+                after: None,
+            });
+        }
+        // A hold too long to add is a year, as for a held answer.
+        let deadline = arrived
+            .checked_add(hold)
+            .unwrap_or_else(|| arrived + Duration::from_hours(8760));
         let request = OtlpRequest {
             export,
             headers: parts.headers,
@@ -417,6 +455,7 @@ impl<H: OtlpHandler> Inner<H> {
             deadline,
             bytes,
             in_flight,
+            budget: self.budget.clone(),
         };
         let answer = tokio::time::timeout_at(deadline, self.handler.receive(request))
             .await
@@ -435,11 +474,11 @@ impl<H: OtlpHandler> Inner<H> {
         in_flight: InFlight,
     ) -> Result<(OtlpExport, usize, InFlight), Refusal> {
         if codec == Codec::None && body.len() < OFF_WORKER_BYTES {
-            return self.decode_now(signal, protocol, codec, &body, in_flight);
+            return self.decode_now(signal, protocol, codec, body, in_flight);
         }
         let inner = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            inner.decode_now(signal, protocol, codec, &body, in_flight)
+            inner.decode_now(signal, protocol, codec, body, in_flight)
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
@@ -450,15 +489,17 @@ impl<H: OtlpHandler> Inner<H> {
         signal: OtlpSignal,
         protocol: Protocol,
         codec: Codec,
-        body: &[u8],
+        body: Bytes,
         mut in_flight: InFlight,
     ) -> Result<(OtlpExport, usize, InFlight), Refusal> {
-        let plain;
         let message = if codec == Codec::None {
             body
         } else {
-            plain = self.decompress(codec, body, &mut in_flight)?;
-            &plain
+            let sent = in_flight.bytes();
+            let plain = self.decompress(codec, &body, &mut in_flight)?;
+            drop(body);
+            in_flight.shrink_to(in_flight.bytes() - sent);
+            Bytes::from(plain)
         };
         let encoding = protocol.encoding();
         let refused = |e: OtlpDecodeError| match e {
@@ -466,14 +507,18 @@ impl<H: OtlpHandler> Inner<H> {
             OtlpDecodeError::Malformed(_) => Refusal::Invalid(e.to_string()),
         };
         let entries =
-            count_entries(signal, encoding, message, self.max_entries).map_err(refused)?;
-        let decoded = entries.saturating_mul(ENTRY_BYTES);
+            count_entries(signal, encoding, &message, self.max_entries).map_err(refused)?;
+        // The decoder copies every string and byte field out of the message.
+        let bytes = message.len();
+        let decoded = entries.saturating_mul(ENTRY_BYTES).saturating_add(bytes);
         reserve(&mut in_flight, &self.budget, decoded)?;
-        let export = OtlpExport::decode_counted(signal, encoding, message).map_err(refused)?;
-        Ok((export, message.len(), in_flight))
+        let export = OtlpExport::decode_counted(signal, encoding, &message).map_err(refused)?;
+        drop(message);
+        in_flight.shrink_to(decoded);
+        Ok((export, bytes, in_flight))
     }
 
-    /// `body` decompressed, with `in_flight` left at the plain size.
+    /// `body` decompressed, with the plain size reserved beside it.
     fn decompress(
         &self,
         codec: Codec,
@@ -487,9 +532,13 @@ impl<H: OtlpHandler> Inner<H> {
         let most = self
             .max_body_bytes
             .min(self.budget.max_bytes().saturating_sub(sent));
-        let guess = body
-            .len()
-            .saturating_mul(EXPANSION)
+        let named = match (codec, body.last_chunk()) {
+            // A gzip body ends with its size. One that lies costs a second try.
+            (Codec::Gzip, Some(size)) => usize::try_from(u32::from_le_bytes(*size)).ok(),
+            _ => None,
+        };
+        let guess = named
+            .unwrap_or_else(|| body.len().saturating_mul(EXPANSION))
             .clamp(OFF_WORKER_BYTES.min(most), most);
         let limits = [guess, most];
         let tries = if guess == most { 1 } else { 2 };
@@ -498,7 +547,7 @@ impl<H: OtlpHandler> Inner<H> {
             reserve(in_flight, &self.budget, limit)?;
             match self.decoders.decode(codec, body, limit) {
                 Ok(plain) => {
-                    in_flight.shrink_to(plain.len());
+                    in_flight.shrink_to(sent + plain.len());
                     return Ok(plain);
                 }
                 Err(e) if e.kind() == ErrorKind::FileTooLarge => {}

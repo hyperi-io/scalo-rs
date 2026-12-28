@@ -206,8 +206,7 @@ mod spare;
     feature = "http",
     feature = "auth",
     feature = "deployment-test-support",
-    feature = "transport-grpc",
-    feature = "transport-proxy"
+    feature = "transport"
 ))]
 mod loopback;
 

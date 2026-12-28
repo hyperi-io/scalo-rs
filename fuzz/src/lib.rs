@@ -38,6 +38,7 @@ pub enum Feed {
     Framed(Codec),
     Units,
     Otlp,
+    OtlpJson,
 }
 
 /// One entry point, called with the input after the pick byte.
@@ -103,16 +104,17 @@ fn otlp() -> Vec<Entry> {
     for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
         for (feed, encoding) in [
             (Feed::Otlp, OtlpEncoding::Protobuf),
-            (Feed::Json, OtlpEncoding::Json),
+            (Feed::OtlpJson, OtlpEncoding::Json),
         ] {
             entries.push(entry(feed, move |input| {
                 let Ok(export) = OtlpExport::decode(signal, encoding, input, 1000) else {
                     return;
                 };
-                assert!(export.len() <= 1000, "more records than entries counted");
+                let count = export.len();
+                assert!(count <= 1000, "more records than entries counted");
                 if let OtlpExport::Logs(logs) = export {
-                    let _ = log_rows(&logs);
-                    let _ = log_records(logs);
+                    assert_eq!(log_rows(&logs).len(), count, "rows");
+                    assert_eq!(log_records(logs).len(), count, "records");
                 }
             }));
         }
@@ -218,15 +220,29 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
             vec![0xc6, 0xff, 0xff, 0xff, 0xff, 1, 2, 3],
             vec![0x82, 0xa1, b'a', 0x01, 0xa1, b'b', 0x92, 0xc0, 0xc3],
         ],
-        // A block, a scope and a record whose body and attribute are "a", then lies.
+        // A record whose body and attribute are "a", a point of 1.0 and a span
+        // named "s", each in its scope and block, then lies.
         Feed::Otlp => vec![
             vec![
                 0x0a, 0x14, 0x12, 0x12, 0x12, 0x10, 0x2a, 0x03, 0x0a, 0x01, b'a', 0x32, 0x09, 0x0a,
                 0x02, b'i', b'd', 0x12, 0x03, 0x0a, 0x01, b'a',
             ],
+            vec![
+                0x0a, 0x14, 0x12, 0x12, 0x12, 0x10, 0x0a, 0x01, b'm', 0x2a, 0x0b, 0x0a, 0x09, 0x21,
+                0, 0, 0, 0, 0, 0, 0xf0, 0x3f,
+            ],
+            vec![0x0a, 0x07, 0x12, 0x05, 0x12, 0x03, 0x2a, 0x01, b's'],
             [0x0a, 0].repeat(64),
             vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f],
         ],
+        Feed::OtlpJson => [
+            r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"r","value":{"intValue":"1"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1","body":{"stringValue":"a"},"attributes":[{"key":"id","value":{"stringValue":"a"}}]}]}]}]}"#,
+            r#"{"resourceLogs":[[null,[[null,[[],[],[]]]]]]}"#,
+            r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","gauge":{"dataPoints":[{"asDouble":1.0}]}}]}]}]}"#,
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"s"}]}]}]}"#,
+        ]
+        .map(|request| request.as_bytes().to_vec())
+        .into(),
         Feed::RecordFrame => vec![
             vec![1, 0, 0, 0, 0, 0],
             [&[1][..], &lie].concat(),

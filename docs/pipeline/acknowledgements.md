@@ -60,6 +60,7 @@ What each source holds, and what the key does under it.
 | --- | --- | --- |
 | Kafka | Yes, the offset commit | Applied |
 | gRPC | Yes, the answer to a push | Applied |
+| OTLP | Yes, the answer to an export | Applied |
 | HTTP | Yes, when the section is present | Applied, absent is off |
 | File, as a source | Yes, when the section is present | Applied, absent saves the highest released |
 | Pipe, memory | No | No effect, one WARN |

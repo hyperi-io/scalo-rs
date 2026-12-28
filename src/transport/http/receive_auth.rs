@@ -38,8 +38,8 @@ pub enum HttpReceiveAuth {
         /// The accepted tokens, so a token can rotate with both live.
         tokens: Vec<SensitiveString>,
     },
-    /// An HMAC-SHA256 over `<timestamp>.<body>`, the body as it travels
-    /// (compressed, when it is). See
+    /// An HMAC-SHA256 over `<timestamp>.<METHOD> <path>.<body>`, the body as it
+    /// travels (compressed, when it is). See
     /// [`SignedRequest`](crate::http_server::inbound::SignedRequest).
     SignedRequest {
         /// The shared secret.
@@ -74,19 +74,20 @@ impl HttpReceiveAuth {
     /// The check for this setting, `None` for [`HttpReceiveAuth::None`].
     pub(super) fn compile(&self) -> super::TransportResult<Option<std::sync::Arc<ReceiveCheck>>> {
         use super::TransportError;
-        use crate::http_server::inbound::{BearerTokens, SignedRequest, weak_credential};
+        use crate::http_server::inbound::{
+            BearerTokens, SignedRequest, weak_bearer, weak_credential,
+        };
 
         let refused = |what: &str| TransportError::Config(format!("HTTP recv_auth: {what}"));
-        let strong =
-            |credential: &SensitiveString, what: &str| match weak_credential(credential.expose()) {
-                Some(weak) => Err(refused(&format!("{what} {weak}"))),
-                None => Ok(()),
-            };
+        let strong = |weak: Option<String>, what: &str| match weak {
+            Some(weak) => Err(refused(&format!("{what} {weak}"))),
+            None => Ok(()),
+        };
         let check = match self {
             Self::None => return Ok(None),
             Self::Bearer { tokens } => {
                 for token in tokens {
-                    strong(token, "a bearer token")?;
+                    strong(weak_bearer(token.expose()), "a bearer token")?;
                 }
                 if tokens.is_empty() {
                     return Err(refused("bearer needs at least one token"));
@@ -101,7 +102,7 @@ impl HttpReceiveAuth {
                 timestamp_header,
                 tolerance_secs,
             } => {
-                strong(secret, "the secret")?;
+                strong(weak_credential(secret.expose()), "the secret")?;
                 if *tolerance_secs == 0 {
                     return Err(refused("tolerance_secs must be at least 1"));
                 }
@@ -277,6 +278,16 @@ mod tests {
                 "redacted token",
                 bearer(crate::sensitive::REDACTED),
                 "redacted placeholder",
+            ),
+            (
+                "a token with a newline",
+                bearer("0123456789abcdef\n"),
+                "a space at an end",
+            ),
+            (
+                "a token no header carries",
+                bearer("0123456789abcdef\u{e9}"),
+                "printable ASCII",
             ),
             (
                 "one weak token among good ones",

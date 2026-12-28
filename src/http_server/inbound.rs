@@ -239,6 +239,16 @@ pub(crate) fn weak_credential(credential: &str) -> Option<String> {
     }
 }
 
+/// Why `token` is no use as a receiver's bearer token: [`weak_credential`]'s
+/// reasons, or one no `Authorization` header can match.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub(crate) fn weak_bearer(token: &str) -> Option<String> {
+    weak_credential(token).or_else(|| {
+        let is_sent = token.trim() == token && token.bytes().all(|b| (b' '..=b'~').contains(&b));
+        (!is_sent).then(|| "has a space at an end, or isn't printable ASCII".to_string())
+    })
+}
+
 /// The token of a `Bearer <token>` value, the scheme matched without case.
 fn bearer_token(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;

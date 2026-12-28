@@ -713,9 +713,9 @@ impl HttpTransport {
         }
     }
 
-    /// Why the endpoint, or a proxy before it, answers and yet stores nothing.
-    /// `None` while the last answer was neither. The records are held, and
-    /// [`is_healthy`](TransportBase::is_healthy) is false, until a send lands.
+    /// Why no endpoint stored the last body one answered, or that a proxy refuses
+    /// the tunnel. It stays, and [`is_healthy`](TransportBase::is_healthy) is
+    /// false, until a send lands. A busy or unreachable endpoint sets none.
     #[must_use]
     pub fn link_fault(&self) -> Option<super::LinkFault> {
         self.sender.as_ref()?.link_fault()
@@ -1086,12 +1086,11 @@ async fn serve_receiver(
     };
     let handle = match tls {
         Some(tls) => {
-            let listener = crate::http_server::TlsListener::with_max_handshakes(
-                listener,
-                tls,
-                config.max_connections,
-            )
-            .map_err(|e| TransportError::Connection(format!("TLS listener on {addr}: {e}")))?;
+            let max = config.max_connections;
+            let listener =
+                crate::http_server::TlsListener::serving(listener, tls, max, "transport").map_err(
+                    |e| TransportError::Connection(format!("TLS listener on {addr}: {e}")),
+                )?;
             tokio::spawn(drive_receiver(listener, app, limits, stopped))
         }
         None => tokio::spawn(drive_receiver(listener, app, limits, stopped)),
@@ -1167,11 +1166,18 @@ async fn decode_body(
     decoders: Arc<BodyDecoders>,
     codec: Codec,
     body: bytes::Bytes,
+    mut in_flight: InFlight,
     limit: usize,
-) -> std::io::Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || decoders.decode(codec, &body, limit))
-        .await
-        .map_err(std::io::Error::other)?
+) -> std::io::Result<(Vec<u8>, InFlight)> {
+    // The job holds the reservation, because it runs on when the client goes.
+    tokio::task::spawn_blocking(move || {
+        let decoded = decoders.decode(codec, &body, limit)?;
+        drop(body);
+        in_flight.shrink_to(decoded.len());
+        Ok((decoded, in_flight))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// POST handler that accepts raw bytes and queues their records into the mpsc channel.
@@ -1342,25 +1348,24 @@ async fn ingest(
         body
     } else {
         // Decoding holds the body and up to `max_body_bytes` decoded at once.
-        if !in_flight.try_grow(state.max_body_bytes) {
+        // A budget of under twice that decodes to what is left of it.
+        let most = state
+            .max_body_bytes
+            .min(state.in_flight.max_bytes().saturating_sub(body.len()));
+        if !in_flight.try_grow(most) {
             return budget_spent();
         }
-        let decoded = match decode_body(
-            Arc::clone(&state.decoders),
-            codec,
-            body,
-            state.max_body_bytes,
-        )
-        .await
-        {
-            Ok(decoded) => decoded,
+        let decoders = Arc::clone(&state.decoders);
+        let decoded = match decode_body(decoders, codec, body, in_flight, most).await {
+            Ok((decoded, held)) => {
+                in_flight = held;
+                decoded
+            }
             Err(e) => return undecoded(e.kind()),
         };
         if decoded.is_empty() {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         }
-        // The compressed body is gone: keep exactly the decoded bytes.
-        in_flight.shrink_to(decoded.len());
         bytes::Bytes::from(decoded)
     };
 
@@ -1453,8 +1458,8 @@ fn queue(
         timestamp_ms,
         headers: captures.headers.clone(),
     };
-    let (records, overhead): (Vec<bytes::Bytes>, _) = match parts {
-        Split::Whole(body) => (vec![body], capture_cost(captures, 1)),
+    let (count, overhead) = match &parts {
+        Split::Whole(_) => (1, capture_cost(captures, 1)),
         // An empty array: nothing to queue, and its bytes go back here.
         Split::Each(records) if records.is_empty() => return Ok(None),
         Split::Each(records) => {
@@ -1463,7 +1468,7 @@ fn queue(
                 .len()
                 .saturating_mul(size_of::<Message<HttpToken>>() + source.len())
                 .saturating_add(capture_cost(captures, records.len()));
-            (records, overhead)
+            (records.len(), overhead)
         }
         Split::TooMany(max) => {
             let answer = format!("the body holds more than {max} records: send fewer per request");
@@ -1471,17 +1476,22 @@ fn queue(
         }
     };
     if !in_flight.try_grow(overhead) {
+        if in_flight.bytes().saturating_add(overhead) > state.in_flight.max_bytes() {
+            let answer = "the body's records need more memory than the receiver has: \
+                          send fewer per request";
+            return Err((axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response());
+        }
         return Err(budget_spent());
     }
-    let count = records.len();
     let queued = state
         .intake
-        .queue(count, body_len as u64, in_flight, |first| {
-            records
-                .into_iter()
-                .zip(first..)
-                .map(|(record, seq)| message(record, seq))
-                .collect()
+        .queue(count, body_len as u64, in_flight, |first| match parts {
+            Split::Whole(body) => vec![message(body, first)],
+            Split::Each(records) => {
+                let numbered = records.into_iter().zip(first..);
+                numbered.map(|(record, seq)| message(record, seq)).collect()
+            }
+            Split::TooMany(_) => Vec::new(),
         });
     match queued {
         Ok(held) => {
@@ -2340,6 +2350,8 @@ pub(in crate::transport) mod tests {
             listen: Some("127.0.0.1:0".to_string()),
             recv_timeout_ms: 200,
             max_body_bytes: 1024,
+            // No room for a body and `max_body_bytes` decoded beside it.
+            max_in_flight_bytes: 1024,
             ..Default::default()
         })
         .await

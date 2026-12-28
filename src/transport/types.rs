@@ -34,7 +34,7 @@ pub enum TransportType {
     Http,
     /// Syslog: sends over TCP, TLS, UDP or RELP, receives over TCP, TLS or UDP.
     Syslog,
-    /// OTLP log records to an OpenTelemetry collector (send only).
+    /// OTLP: log records to an OpenTelemetry collector, or received from one.
     Otlp,
     /// A sender registered under this type name.
     Custom(String),
@@ -367,7 +367,7 @@ pub struct TransportConfig {
     #[serde(default)]
     pub syslog: Option<super::syslog::SyslogConfig>,
 
-    /// OTLP logs transport configuration (send only).
+    /// OTLP transport configuration: the sender, and the `listen` section to receive.
     #[cfg(feature = "transport-otlp")]
     #[serde(default)]
     pub otlp: Option<super::otlp::OtlpConfig>,

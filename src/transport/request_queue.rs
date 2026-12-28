@@ -10,7 +10,7 @@
 //! decoders for its body, and a queue that takes a request's records whole or
 //! not at all.
 
-use std::io;
+use std::io::{self, Read as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,42 +24,49 @@ use super::in_flight::InFlight;
 use super::pending::{Held, PendingRegistry};
 use super::traits::CommitToken;
 use super::types::Message;
-use crate::compression::{Codec, Compression, CompressorPool};
+use crate::compression::Codec;
+#[cfg(feature = "compression")]
+use crate::compression::{Compression, CompressorPool};
 
-/// One decoder pool per `Content-Encoding` a receiver reads.
+/// What decodes a request's body: gzip always, zstd with the `compression`
+/// feature.
 pub(crate) struct BodyDecoders {
-    gzip: CompressorPool,
+    #[cfg(feature = "compression")]
     zstd: CompressorPool,
 }
 
 impl BodyDecoders {
     pub(crate) fn new() -> TransportResult<Self> {
-        let pool = |codec| {
-            CompressorPool::new(Compression::new(codec))
-                .map_err(|e| TransportError::Config(e.to_string()))
-        };
         Ok(Self {
-            gzip: pool(Codec::Gzip)?,
-            zstd: pool(Codec::Zstd)?,
+            #[cfg(feature = "compression")]
+            zstd: CompressorPool::new(Compression::new(Codec::Zstd))
+                .map_err(|e| TransportError::Config(e.to_string()))?,
         })
     }
 
     /// `body` decoded, held to `limit` bytes. Call it on the blocking pool.
     pub(crate) fn decode(&self, codec: Codec, body: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-        let pool = match codec {
-            Codec::Gzip => &self.gzip,
-            Codec::Zstd => &self.zstd,
-            other => return Err(io::Error::other(format!("no decoder for {other}"))),
-        };
         let mut decoded = Vec::new();
-        pool.decompress_into(body, &mut decoded, limit)?;
+        match codec {
+            Codec::Gzip => {
+                let most = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+                let gzip = flate2::read::MultiGzDecoder::new(body);
+                gzip.take(most).read_to_end(&mut decoded)?;
+                if decoded.len() > limit {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+            }
+            #[cfg(feature = "compression")]
+            Codec::Zstd => self.zstd.decompress_into(body, &mut decoded, limit)?,
+            other => return Err(io::Error::other(format!("no decoder for {other}"))),
+        }
         Ok(decoded)
     }
 }
 
 /// The codec that the header `name` gives a request's body: none when absent
-/// or `identity`, gzip or zstd. `None` for anything else, a list of codings
-/// included.
+/// or `identity`, gzip, or zstd with the `compression` feature. `None` for
+/// anything else, a list of codings included.
 pub(crate) fn body_codec(headers: &http::HeaderMap, name: &http::HeaderName) -> Option<Codec> {
     let mut values = headers.get_all(name).iter();
     let Some(value) = values.next() else {
@@ -71,7 +78,7 @@ pub(crate) fn body_codec(headers: &http::HeaderMap, name: &http::HeaderName) -> 
     match value.to_str().ok()?.trim().to_ascii_lowercase().as_str() {
         "" | "identity" => Some(Codec::None),
         "gzip" | "x-gzip" => Some(Codec::Gzip),
-        "zstd" => Some(Codec::Zstd),
+        "zstd" if cfg!(feature = "compression") => Some(Codec::Zstd),
         _ => None,
     }
 }
@@ -176,6 +183,18 @@ impl<T: CommitToken> RequestIntake<T> {
         in_flight: InFlight,
         messages: impl FnOnce(u64) -> Vec<Message<T>>,
     ) -> Result<Option<Held>, NotQueued> {
+        // Room first, so a full queue costs no hold and no messages.
+        let slot = match self.sender.try_reserve() {
+            Ok(slot) => slot,
+            Err(TrySendError::Full(())) => {
+                self.note_refusal("full");
+                return Err(NotQueued::Full);
+            }
+            Err(TrySendError::Closed(())) => {
+                self.note_refusal("closed");
+                return Err(NotQueued::Closed);
+            }
+        };
         let len = records as u64;
         let (first, held) = match self.holding() {
             None => (self.sequence.fetch_add(len, Ordering::Relaxed), None),
@@ -190,25 +209,14 @@ impl<T: CommitToken> RequestIntake<T> {
                 (first, Some(held))
             }
         };
-        let queued = Queued {
+        slot.send(Queued {
             messages: messages(first).into_iter(),
             _in_flight: in_flight,
-        };
-        // A hold dropped unqueued on a refusal releases its records Errored.
-        match self.sender.try_send(queued) {
-            Ok(()) => Ok(held.map(|mut held| {
-                held.queued();
-                held
-            })),
-            Err(TrySendError::Full(_)) => {
-                self.note_refusal("full");
-                Err(NotQueued::Full)
-            }
-            Err(TrySendError::Closed(_)) => {
-                self.note_refusal("closed");
-                Err(NotQueued::Closed)
-            }
-        }
+        });
+        Ok(held.map(|mut held| {
+            held.queued();
+            held
+        }))
     }
 }
 

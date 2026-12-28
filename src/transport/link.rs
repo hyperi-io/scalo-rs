@@ -55,7 +55,7 @@ const UNCONFIRMED: u16 = 1;
 const REFUSED: u16 = 2;
 const MISCONFIGURED: u16 = 3;
 
-/// Whether the destination's last success left the records unstored.
+/// Whether the destination's last answer left the records unstored.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Unstored(Arc<AtomicU16>);
 
@@ -95,7 +95,7 @@ impl Unstored {
                 transport,
                 endpoint,
                 detail,
-                "the destination {fault}, so the records are held and sent again"
+                "the destination {fault}, so the records aren't stored"
             );
         }
     }

@@ -34,11 +34,15 @@ use tonic::Code;
 use tonic_types::{ErrorDetails, StatusExt as _};
 
 use super::decode::{OtlpEncoding, OtlpSignal};
+use super::service::CODINGS;
 use crate::compression::Codec;
 use crate::transport::in_flight::{InFlight, InFlightBudget};
 
 /// The compressed flag and the length before a gRPC message.
 const PREFIX: usize = 5;
+
+/// The most of a refusal's text that is sent, in bytes.
+const MAX_MESSAGE_BYTES: usize = 1024;
 
 /// How a request came, and so how it is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +167,9 @@ impl Protocol {
     pub(super) fn refused(self, refusal: &Refusal, headers: HeaderMap) -> Response {
         let (code, status) = match refusal {
             Refusal::Busy { .. } => (Code::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
-            Refusal::TooLarge(_) => (Code::OutOfRange, StatusCode::PAYLOAD_TOO_LARGE),
+            // Without a retry delay OTLP takes this as final. OUT_OF_RANGE is
+            // sent again for ever.
+            Refusal::TooLarge(_) => (Code::ResourceExhausted, StatusCode::PAYLOAD_TOO_LARGE),
             Refusal::Invalid(_) => (Code::InvalidArgument, StatusCode::BAD_REQUEST),
             Refusal::Unauthenticated => (Code::Unauthenticated, StatusCode::UNAUTHORIZED),
             Refusal::Unsupported(_) => (Code::Unimplemented, StatusCode::UNSUPPORTED_MEDIA_TYPE),
@@ -173,6 +179,7 @@ impl Protocol {
             Refusal::TooLarge(text) | Refusal::Invalid(text) | Refusal::Unsupported(text) => text,
             Refusal::Unauthenticated => "a bearer token this receiver takes is needed",
         };
+        let message = &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)];
         let after = match refusal {
             Refusal::Busy { after, .. } => *after,
             _ => None,
@@ -203,7 +210,8 @@ impl Protocol {
                 let content_type = HeaderValue::from_static(media_type(encoding));
                 let mut response = (status, [(CONTENT_TYPE, content_type)], body).into_response();
                 if let Some(after) = after {
-                    let secs = after.as_secs() + u64::from(after.subsec_nanos() > 0);
+                    let part = u64::from(after.subsec_nanos() > 0);
+                    let secs = after.as_secs().saturating_add(part);
                     response
                         .headers_mut()
                         .insert(RETRY_AFTER, HeaderValue::from(secs));
@@ -216,7 +224,7 @@ impl Protocol {
             }
         };
         if matches!((self, refusal), (Self::Grpc, Refusal::Unsupported(_))) {
-            let codings = HeaderValue::from_static("identity,gzip,zstd");
+            let codings = HeaderValue::from_static(CODINGS);
             response
                 .headers_mut()
                 .insert("grpc-accept-encoding", codings);
@@ -278,42 +286,47 @@ pub(super) async fn read_body(
     max_bytes: usize,
     budget: &InFlightBudget,
 ) -> Result<(Bytes, InFlight), Refusal> {
-    let max_bytes = max_bytes.saturating_add(protocol.overhead());
+    let most = max_bytes.saturating_add(protocol.overhead());
     // Nothing always fits.
     let mut held = budget.try_reserve(0).ok_or_else(no_room)?;
-    let mut first = Bytes::new();
-    let mut whole = BytesMut::new();
+    let mut parts: Vec<Bytes> = Vec::new();
     loop {
         let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
         let data = match frame {
             None => break,
-            Some(Err(e)) => return Err(Refusal::Invalid(format!("the body broke off: {e}"))),
+            Some(Err(_)) => {
+                return Err(Refusal::Busy {
+                    message: "the body broke off: send it again",
+                    after: None,
+                });
+            }
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(data) => data,
                 Err(_trailers) => continue,
             },
         };
-        let read = first.len() + whole.len() + data.len();
-        if read > max_bytes {
+        if held.bytes() + data.len() > most {
             return Err(Refusal::TooLarge(format!(
                 "too large: a request over max_body_bytes ({max_bytes})"
             )));
         }
         reserve(&mut held, budget, data.len())?;
-        if first.is_empty() && whole.is_empty() {
-            first = data;
-        } else {
-            if whole.is_empty() {
-                whole.reserve(read);
-                whole.put(std::mem::take(&mut first));
-            }
-            whole.put(data);
-        }
+        parts.push(data);
     }
-    let body = if whole.is_empty() {
-        first
-    } else {
-        whole.freeze()
+    let body = match parts.len() {
+        0 => Bytes::new(),
+        1 => parts.swap_remove(0),
+        _ => {
+            // Joined once, with the copy reserved until the parts go.
+            let read = held.bytes();
+            reserve(&mut held, budget, read)?;
+            let mut whole = BytesMut::with_capacity(read);
+            for part in parts {
+                whole.put(part);
+            }
+            held.shrink_to(read);
+            whole.freeze()
+        }
     };
     Ok((body, held))
 }

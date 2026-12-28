@@ -19,8 +19,8 @@ use super::error::{TransportError, TransportResult};
 /// memory guard is attached and its config sets none: 128 KiB.
 pub const GUARDED_RECV_BUFFER_BYTES: u32 = 128 * 1024;
 
-/// The rule every scalo listener has on plaintext: in production, a listener
-/// off loopback has TLS or says that it goes without.
+/// The rule the gRPC and OTLP receivers have on plaintext: in production, a
+/// listener off loopback has TLS or says that it goes without.
 ///
 /// `is_production` is [`crate::env::is_production`]'s answer, passed in so a
 /// caller can test both. An app that binds its own listener calls this with

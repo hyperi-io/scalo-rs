@@ -9,13 +9,14 @@
 //! The same records sent over scalo's gRPC protocol and over OTLP/gRPC.
 //!
 //! ```text
-//! cargo bench --bench otlp_wire --features transport-grpc,transport-otlp -- \
+//! cargo bench --bench otlp_wire --features transport-grpc,transport-otlp,http-server -- \
 //!     [--seconds 1.5] [--runs 3] [--cells syslog] [--client-cpu 0 --server-cpu 2]
 //! ```
 //!
-//! The senders are `GrpcTransport` and `OtlpTransport`. Each receiver is a
-//! thin tonic service in a child process that turns every request into scalo
-//! `Record`s and drops them, so queues, holds and limits are in neither figure.
+//! The senders are `GrpcTransport` and `OtlpTransport`. A child process receives,
+//! turns every request into scalo `Record`s and drops them. OTLP comes in through
+//! `OtlpService`, its limits and memory budget included, and the native protocol
+//! through a thin tonic service with neither. Queues and holds are in no figure.
 //! One block is in flight at a time, in plain text over loopback, and each end
 //! runs on one thread. CPU is each process's own clock.
 //!
@@ -25,35 +26,31 @@
 //! Records are made up: JSON lines with the sizes and field counts of the
 //! source each cell is named for.
 
-#![expect(
+#[cfg(target_os = "linux")]
+#[expect(
     clippy::cast_precision_loss,
     reason = "counts and times here are far below 2^52"
 )]
-
-#[cfg(target_os = "linux")]
 mod bench {
     use std::fmt::Write as _;
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::hint::black_box;
     use std::io::{BufRead, BufReader, Write};
     use std::pin::Pin;
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
-    use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
-        LogsService, LogsServiceServer,
-    };
-    use opentelemetry_proto::tonic::collector::logs::v1::{
-        ExportLogsServiceRequest, ExportLogsServiceResponse,
-    };
-    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
     use scalo::compression::{Codec, Compression};
     use scalo::transport::grpc::batch::proto_batch_to_records;
     use scalo::transport::grpc::{GrpcConfig, GrpcTransport, proto};
-    use scalo::transport::otlp::{OtlpConfig, OtlpTransport};
+    use scalo::transport::otlp::{
+        OtlpAnswer, OtlpConfig, OtlpExport, OtlpHandler, OtlpListenConfig, OtlpRequest,
+        OtlpService, OtlpTransport, log_records,
+    };
     use scalo::transport::{PayloadFormat, Record, RecordMeta, SendResult, TransportSender};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::TcpStream;
@@ -226,10 +223,33 @@ mod bench {
         records: AtomicU64,
         payload: AtomicU64,
         wire: AtomicU64,
+        /// [`digest`] of the first request, which the warm-up sends.
+        first: OnceLock<u64>,
+    }
+
+    /// The payloads, times and [`MARKS`] of `records`, in order.
+    fn digest(records: &[Record], marks: impl Fn(&Record, &str) -> Option<Bytes>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for record in records {
+            record.payload.hash(&mut hasher);
+            record.metadata.timestamp_ms.hash(&mut hasher);
+            for (name, _) in MARKS {
+                marks(record, name).hash(&mut hasher);
+            }
+        }
+        hasher.finish()
     }
 
     impl Taken {
         fn count(&self, records: Vec<Record>) -> u64 {
+            self.first.get_or_init(|| {
+                digest(&records, |record, name| {
+                    let mut headers = record.headers.iter();
+                    headers
+                        .find(|(header, _)| &**header == name)
+                        .map(|(_, value)| value.clone())
+                })
+            });
             let bytes: usize = records.iter().map(|r| r.payload.len()).sum();
             let count = records.len() as u64;
             black_box(records);
@@ -267,60 +287,16 @@ mod bench {
         }
     }
 
-    #[tonic::async_trait]
-    impl LogsService for Receiver {
-        async fn export(
-            &self,
-            request: Request<ExportLogsServiceRequest>,
-        ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-            self.0.count(log_records(request.into_inner()));
-            Ok(Response::new(ExportLogsServiceResponse::default()))
+    impl OtlpHandler for Receiver {
+        fn receive(&self, request: OtlpRequest) -> impl Future<Output = OtlpAnswer> + Send {
+            let answer = if let OtlpExport::Logs(logs) = request.export {
+                self.0.count(log_records(logs));
+                OtlpAnswer::stored()
+            } else {
+                OtlpAnswer::refused("not benched")
+            };
+            std::future::ready(answer)
         }
-    }
-
-    fn value_bytes(value: Option<AnyValue>) -> Bytes {
-        match value.and_then(|v| v.value) {
-            Some(any_value::Value::StringValue(text)) => Bytes::from(text),
-            Some(any_value::Value::BytesValue(bytes)) => Bytes::from(bytes),
-            _ => Bytes::new(),
-        }
-    }
-
-    fn header(attribute: KeyValue) -> (Arc<str>, Bytes) {
-        (Arc::from(attribute.key), value_bytes(attribute.value))
-    }
-
-    /// Every log record as a scalo record: the body its payload, its own and
-    /// its resource's `relay.` attributes its headers.
-    fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
-        let mut records = Vec::new();
-        for resource_logs in request.resource_logs {
-            let shared: Vec<(Arc<str>, Bytes)> = resource_logs
-                .resource
-                .into_iter()
-                .flat_map(|r| r.attributes)
-                .filter(|a| a.key.starts_with("relay."))
-                .map(header)
-                .collect();
-            for scope in resource_logs.scope_logs {
-                records.reserve(scope.log_records.len());
-                for log in scope.log_records {
-                    let mut headers = Vec::with_capacity(shared.len() + log.attributes.len());
-                    headers.extend(shared.iter().cloned());
-                    headers.extend(log.attributes.into_iter().map(header));
-                    records.push(Record {
-                        payload: value_bytes(log.body),
-                        key: None,
-                        headers,
-                        metadata: RecordMeta {
-                            timestamp_ms: i64::try_from(log.time_unix_nano / 1_000_000).ok(),
-                            format: PayloadFormat::Json,
-                        },
-                    });
-                }
-            }
-        }
-        records
     }
 
     /// A connection that counts the bytes it reads.
@@ -377,6 +353,9 @@ mod bench {
 
     fn pin(cpu: Option<usize>) -> Result<(), Error> {
         if let Some(cpu) = cpu {
+            if cpu >= rustix::thread::CpuSet::MAX_CPU {
+                return Err(format!("no CPU {cpu}").into());
+            }
             let mut set = rustix::thread::CpuSet::new();
             set.set(cpu);
             rustix::thread::sched_setaffinity(None, &set)?;
@@ -401,11 +380,12 @@ mod bench {
             std::thread::spawn(move || {
                 for _ in std::io::stdin().lock().lines() {
                     println!(
-                        "{} {} {} {}",
+                        "{} {} {} {} {}",
                         cpu().as_nanos(),
                         totals.wire.load(Ordering::Relaxed),
                         totals.records.load(Ordering::Relaxed),
-                        totals.payload.load(Ordering::Relaxed)
+                        totals.payload.load(Ordering::Relaxed),
+                        totals.first.get().copied().unwrap_or_default()
                     );
                 }
                 std::process::exit(0);
@@ -417,14 +397,11 @@ mod bench {
                 Ok::<_, std::io::Error>(Counted(stream, Arc::clone(&counted)))
             });
             let receiver = Receiver(taken);
+            let otlp = OtlpService::new(&OtlpListenConfig::default(), receiver.clone())?;
             tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::from(otlp.router()))
                 .add_service(
-                    proto::transport_server::TransportServer::new(receiver.clone())
-                        .accept_compressed(CompressionEncoding::Gzip)
-                        .max_decoding_message_size(MAX_MESSAGE),
-                )
-                .add_service(
-                    LogsServiceServer::new(receiver)
+                    proto::transport_server::TransportServer::new(receiver)
                         .accept_compressed(CompressionEncoding::Gzip)
                         .max_decoding_message_size(MAX_MESSAGE),
                 )
@@ -469,6 +446,7 @@ mod bench {
         wire: u64,
         records: u64,
         payload: u64,
+        first: u64,
     }
 
     impl Server {
@@ -506,6 +484,7 @@ mod bench {
                 wire: next()?,
                 records: next()?,
                 payload: next()?,
+                first: next()?,
             })
         }
     }
@@ -528,6 +507,7 @@ mod bench {
     async fn drive<S: TransportSender>(
         sender: &S,
         records: &[Record],
+        gzip: bool,
         server: &mut Server,
         time: Duration,
     ) -> Result<Cost, Error> {
@@ -556,11 +536,22 @@ mod bench {
         {
             return Err("the receiver counted other records than were sent".into());
         }
+        let expected = digest(records, |_, name| {
+            let mark = MARKS.iter().find(|(mark, _)| *mark == name);
+            mark.map(|(_, value)| Bytes::from_static(value.as_bytes()))
+        });
+        if after.first != expected {
+            return Err("the receiver took other records than were sent".into());
+        }
+        let wire = after.wire - before.wire;
+        if gzip && wire >= blocks * payload as u64 {
+            return Err("the requests were not compressed".into());
+        }
         let per_record = 1.0 / count as f64;
         Ok(Cost {
             send: spent_ns * per_record / 1e3,
             receive: (after.cpu_ns - before.cpu_ns) as f64 * per_record / 1e3,
-            wire: (after.wire - before.wire) as f64 * per_record,
+            wire: wire as f64 * per_record,
         })
     }
 
@@ -597,7 +588,7 @@ mod bench {
             config.compression = compression;
             config.max_message_size = MAX_MESSAGE;
             let sender = GrpcTransport::new(&config).await?;
-            return drive(&sender, &records, &mut server, options.time).await;
+            return drive(&sender, &records, gzip, &mut server, options.time).await;
         }
         let mut config = OtlpConfig::grpc(&endpoint);
         config.compression = compression;
@@ -608,7 +599,7 @@ mod bench {
                 .collect();
         }
         let sender = OtlpTransport::new(&config)?;
-        drive(&sender, &records, &mut server, options.time).await
+        drive(&sender, &records, gzip, &mut server, options.time).await
     }
 
     fn median(mut values: Vec<f64>) -> f64 {
@@ -649,7 +640,9 @@ mod bench {
                     // cargo bench adds it.
                     "--bench" => {}
                     "--serve" => options.serve = true,
-                    "--seconds" => options.time = Duration::from_secs_f64(value()?.parse()?),
+                    "--seconds" => {
+                        options.time = Duration::try_from_secs_f64(value()?.parse()?)?;
+                    }
                     "--runs" => options.runs = value()?.parse::<usize>()?.max(1),
                     "--cells" => options.cells = value()?,
                     "--client-cpu" => options.client_cpu = Some(value()?.parse()?),
@@ -673,10 +666,12 @@ mod bench {
              wire bytes/record | receive vs native | send vs native |"
         );
         println!("|---|---|---|---|---|---|---|---|---|");
-        for (cell, payloads) in cells() {
-            if !cell.contains(&options.cells) {
-                continue;
-            }
+        let mut cells = cells();
+        cells.retain(|(cell, _)| cell.contains(&options.cells));
+        if cells.is_empty() {
+            return Err(format!("no cell is named {}", options.cells).into());
+        }
+        for (cell, payloads) in cells {
             for gzip in [false, true] {
                 let mut costs: [Vec<Cost>; 3] = Default::default();
                 for run in 0..options.runs {

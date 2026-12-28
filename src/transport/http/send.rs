@@ -504,6 +504,8 @@ impl Sender {
 
         let mut retry = false;
         let mut wait: Option<Duration> = None;
+        // Why the first endpoint that answered stored nothing, noted when none did.
+        let mut unstored = None;
         let mut reasons = Vec::new();
         let total = self.targets.len();
         for (index, target) in self.targets.iter().enumerate() {
@@ -570,10 +572,11 @@ impl Sender {
                     continue;
                 }
             };
+            // An answer means the proxy, if any, let the request through.
+            self.refusals.clear("http");
             let status = response.status();
             match classify(status, &self.success) {
                 Answer::Delivered => {
-                    self.refusals.clear("http");
                     self.unstored.clear("http");
                     tracing::debug!(
                         endpoint = %shown,
@@ -614,21 +617,26 @@ impl Sender {
                 }
                 Answer::Unstored => {
                     let fault = LinkFault::StatusNotStored(status.as_u16());
-                    self.unstored.note(fault, "http", shown.as_str(), None);
+                    unstored.get_or_insert_with(|| (fault, shown.clone()));
                     HttpTransport::count_backpressured();
                     retry = true;
+                    wait = wait.max(retry_after(response.headers(), self.max_retry_after));
                     reasons.push(format!(
                         "{shown} {fault}; list it in success_status if it is"
                     ));
                 }
                 Answer::Hold => {
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");
+                    unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
                     HttpTransport::count_send_error();
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }
             }
         }
 
+        if let Some((fault, shown)) = unstored {
+            self.unstored.note(fault, "http", shown.as_str(), None);
+        }
         let reason = reasons.join("; ");
         if retry {
             tracing::debug!(records, reason = %reason, "HTTP batch to be sent again");

@@ -30,7 +30,7 @@ transport:
         client_cert_path: /etc/tls/client.pem
         client_key_path: /etc/tls/client.key
       proxy: system               # none (default), system or a proxy URL
-      connect_to: 10.0.0.5:4317   # unset by default. Not with a proxy
+      # connect_to: 10.0.0.5:4317 # unset by default. Not with a proxy
 ```
 
 ## Settings
@@ -40,14 +40,14 @@ transport:
   - an `https://` endpoint naming no port keeps 443, where hosted collectors behind a TLS gateway listen
   - a named port is used as given, so `http://localhost:4317` under `http` stays on 4317
   - under `http`, `/v1/logs` and `/v1/metrics` are appended, and an endpoint ending in either is read as the base before it, so `https://collector:4318/v1/logs` sends metrics to `https://collector:4318/v1/metrics`
-- TLS: an `https://` endpoint with no `tls` section takes the defaults (`cnsa2`, the OS root store), and a `tls` section beside an `http://` endpoint is refused at build. The section is the `ClientTlsConfig` every transport reads ([../api/tls.md](../api/tls.md#client-trust)), and both protocols take every key, but `server_name` under `grpc` only: under `http` the endpoint's host is the name checked.
-- Headers: gRPC metadata or HTTP headers on every request, commonly an API key. They are never logged or serialised back out, and a name or value the protocol cannot carry fails the build, naming the header and not its value.
+- TLS: an `https://` endpoint with no `tls` section takes the defaults (`cnsa2`, the OS root store), and a `tls` section beside an `http://` endpoint is rejected at build. The section is the `ClientTlsConfig` every transport reads ([../api/tls.md](../api/tls.md#client-trust)), and both protocols take every key, but `server_name` under `grpc` only: under `http` the endpoint's host is the name checked.
+- Headers: gRPC metadata or HTTP headers on every request, commonly an API key. They are never logged or serialised back out, and a name or value the protocol can't carry fails the build, naming the header and not its value.
 - Header files: `header_files` takes a header's value from a file, trimmed, after an optional `prefix`. A header in both maps, or an empty or unreadable file, fails the build.
-- Rotation: a send reads the token and TLS files again every `reload_interval_secs` (default 30) and rebuilds the client when one changed. It also reads them when the collector turns the credential down, and a changed file makes that send `Backpressured`, so it goes again on the new one. A changed file no client can be built from is logged once, and the last client stays in use.
+- Rotation: a send reads the token and TLS files again every `reload_interval_secs` (default 30) and rebuilds the client when one changed. It also reads them when the collector turns the credential down, and a changed file makes that send `Backpressured`, so it goes again on the new one. A changed file no client can be built from is logged once, the last client stays in use, and each check tries again. A gRPC collector that turns a client certificate away ends the connection without saying why, so a rotated certificate needs an interval above 0.
 - Resolver: `OtlpTransport::builder(&config).resolver(..)` dials where a `ConnectResolver` says, over a connection for each export, as the HTTP and gRPC transports do. It is rejected beside a `proxy` or `connect_to`.
-- Deadline: `timeout_ms` (default 10 s, 0 refused) bounds each export, connect and TLS handshake included. `send_batch_by` answers by its deadline when that comes first. Either one running out is `Backpressured`: the records may have arrived, so the retry can duplicate them. gRPC sends the limit as `grpc-timeout` too.
-- Proxy: `proxy` is `none`, `system` or an `http://` proxy URL, as for the HTTP transport ([http.md](http.md#proxy-redirects-and-logs)). gRPC and an `https` collector go through an HTTP CONNECT tunnel. A refused CONNECT is `Backpressured`, so the records are held and sent again. It is counted in `transport_proxy_refused_total`, logged once per run with the proxy's status and the collector's port, and fails `is_healthy()` and the `transport:otlp` health check until an export goes through.
-- Connect-to: `connect_to` is an IP address, or `IP:port` (`[v6]:port`), dialled in place of the endpoint's host and port. TLS still checks the endpoint's host name, and requests carry the endpoint's host and port as `Host` (HTTP) or `:authority` (gRPC). The endpoint must name its host, and `connect_to` beside a `proxy` is refused at build, since the proxy looks the name up itself. Only the OTLP transport takes it for now.
+- Deadline: `timeout_ms` (default 10 s, 0 rejected) bounds each request, connect and TLS handshake included. A block sent in halves has that long for each. `send_batch_by` answers by its deadline when that comes first. Either one running out is `Backpressured`: the records may have arrived, so the retry can duplicate them. gRPC sends the limit as `grpc-timeout` too.
+- Proxy: `proxy` is `none`, `system` or an `http://` proxy URL, as for the HTTP transport ([http.md](http.md#proxy-redirects-and-logs)). gRPC and an `https` collector go through an HTTP CONNECT tunnel. A refused CONNECT is `Backpressured`, so the records are held and sent again. It is counted in `transport_proxy_refused_total`, logged once per run with the proxy's status and the collector's port, and fails `is_healthy()` and the `transport:otlp` health check until the collector answers one.
+- Connect-to: `connect_to` is an IP address, or `IP:port` (`[v6]:port`), dialled in place of the endpoint's host and port. TLS still checks the endpoint's host name, and requests carry the endpoint's host and port as `Host` (HTTP) or `:authority` (gRPC). The endpoint must name its host, and `connect_to` beside a `proxy` is rejected at build, since the proxy looks the name up itself. Only the OTLP transport takes it.
 - Redirects: not followed.
 - Filters: `filters_out` runs on each payload before the request is built. A `dlq` match makes the block's result `FilteredDlq`, and `dead_letter_reason` names the record.
 
@@ -81,29 +81,29 @@ A collector answer maps to a `SendResult` like this:
 
 The split is the OTLP specification's. `Backpressured` and `RetryAfter` hold the records and send them again. `Reject` goes to the caller's dead-letter path and is never retried, because the same request gets the same answer: that includes HTTP 500, gRPC `INTERNAL`, `UNKNOWN` and `INVALID_ARGUMENT`, and `RESOURCE_EXHAUSTED` without `RetryInfo`. `Fatal(Config)` stops until the config or the collector is fixed.
 
-- Waits: a `Retry-After` or `RetryInfo` wait is capped at `max_retry_delay_ms` (default 5 min), so a collector cannot hold the sender indefinitely. `Retry-After` is read in seconds or as an HTTP date, a past date being a zero wait. A zero wait is `Backpressured`.
-- A `Reject` from `send_batch` names no record. `send_batch_each` sends a refused block again in halves until it finds the records the refusal is for, so the collector can take a good record twice.
+- Waits: a `Retry-After` or `RetryInfo` wait is capped at `max_retry_delay_ms` (default 5 min), so a collector can't hold the sender indefinitely. `Retry-After` is read in seconds or as an HTTP date, a past date being a zero wait. A zero wait is `Backpressured`.
+- A `Reject` from `send_batch` names no record. `send_batch_each` sends a rejected block again in halves until it finds the records at fault, so the collector can take a good record twice.
 - Logs: the build at info, with the endpoint (user name and password left out), `connect_to`, protocol, trust and header count. Each export at debug, a retry or `Reject` at warn, `Fatal` at error.
 - Counters: `transport_sent_total` and `transport_sent_bytes_total` (payload bytes) for each record taken, `transport_backpressured_total` and `transport_send_errors_total` for each failed export, and `transport_send_duration_seconds`, all with `transport="otlp"`.
-- `is_healthy()`: `false` after `close()`, which refuses further sends with `Fatal(Closed)`, and during a link fault. It does not probe the collector.
+- `is_healthy()`: `false` after `close()`, which refuses further sends with `Fatal(Closed)`, and during a link fault. It doesn't probe the collector.
 
 ### Size
 
-A block over the collector's size limit goes again in halves, down to single records. The transport remembers the smallest block that was too big for ten minutes, and halves the next one of that size without asking. `timeout_ms` bounds the whole block, halves included.
+A block over the collector's size limit goes again in halves, down to single records. The transport remembers the smallest block that was too big for ten minutes, headers included, and halves the next one of that size without asking. Each request has `timeout_ms`, and `send_batch_by`'s deadline bounds the whole block.
 
 ### A counted answer
 
-A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many records it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. With it set:
+A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many records it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. Neither can be a header the protocol sets, such as `content-length`, or one in `headers`. With it set:
 
-- every other answer is `Backpressured`, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
+- every other answer is `Backpressured`, or `RetryAfter` when the collector named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
 - a size still halves the block, and a record too big by itself is the one `Reject`
-- an outbound `drop` filter is refused at the build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
+- an outbound `drop` filter is rejected at build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
 
-`link_fault()` says why the last answer took nothing: `Unconfirmed`, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. `is_healthy()` is `false` until a block is confirmed, and each start and end is logged once. A collector that refuses one block for good holds everything behind it, so alert on it.
+`link_fault()` says why the last answer took nothing: `Unconfirmed`, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. `is_healthy()` is `false` until a block is confirmed, and each start and end is logged once. Logs and metrics have a fault each: `link_fault()` gives the logs' first, and a metrics one leaves `is_healthy()` alone. A collector that refuses one block for good holds everything behind it, so alert on it.
 
 ## Metrics
 
-`OtlpMetricExporter` is an OpenTelemetry SDK push exporter over an `OtlpTransport`. Each export is one `MetricsService/Export` call or `POST /v1/metrics` on the transport's connection, with its TLS, client certificate, proxy, `connect_to`, headers, compression and `timeout_ms`. A refused proxy CONNECT fails readiness for a metric export as it does for logs, and an export that goes through clears it.
+`OtlpMetricExporter` is an OpenTelemetry SDK push exporter over an `OtlpTransport`. Each export is one `MetricsService/Export` call or `POST /v1/metrics` on the transport's connection, with its TLS, client certificate, proxy, `connect_to`, headers, compression and `timeout_ms`. A refused proxy CONNECT fails readiness for a metric export as it does for logs, and any answer from the collector clears it.
 
 ```rust
 let transport = Arc::new(OtlpTransport::new(&OtlpConfig::from_cascade()?)?);

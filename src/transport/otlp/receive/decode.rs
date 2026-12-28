@@ -13,7 +13,7 @@ use prost::Message as _;
 
 use super::super::metrics::data_points;
 use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
-use crate::transport::wire_entries::{MAX_DEPTH, Schema, entries};
+use crate::transport::wire_entries::{MAX_DEPTH, PACKED, Schema, entries};
 
 /// The three kinds of export request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,13 +95,13 @@ impl OtlpExport {
                 OtlpSignal::Metrics => ExportMetricsServiceRequest::decode(body).map(Self::Metrics),
                 OtlpSignal::Traces => ExportTraceServiceRequest::decode(body).map(Self::Traces),
             }
-            .map_err(|e| OtlpDecodeError::Malformed(e.to_string())),
+            .map_err(malformed),
             OtlpEncoding::Json => match signal {
                 OtlpSignal::Logs => serde_json::from_slice(body).map(Self::Logs),
                 OtlpSignal::Metrics => serde_json::from_slice(body).map(Self::Metrics),
                 OtlpSignal::Traces => serde_json::from_slice(body).map(Self::Traces),
             }
-            .map_err(|e| OtlpDecodeError::Malformed(e.to_string())),
+            .map_err(malformed),
         }
     }
 
@@ -143,9 +143,60 @@ impl OtlpExport {
     }
 }
 
+/// The longest a decoder's error is kept, in bytes. It can quote the request.
+const MAX_ERROR_BYTES: usize = 512;
+
+/// The error for bytes that don't parse, cut to [`MAX_ERROR_BYTES`].
+fn malformed(error: impl std::fmt::Display) -> OtlpDecodeError {
+    use std::fmt::Write as _;
+
+    struct Cut(String);
+    impl std::fmt::Write for Cut {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let room = MAX_ERROR_BYTES - self.0.len();
+            let end = text.floor_char_boundary(room);
+            self.0.push_str(&text[..end]);
+            if end < text.len() {
+                return Err(std::fmt::Error);
+            }
+            Ok(())
+        }
+    }
+    let mut text = Cut(String::new());
+    // An error is the text being cut.
+    let _ = write!(text, "{error}");
+    OtlpDecodeError::Malformed(text.0)
+}
+
+/// The objects and lists in the JSON `body`, and an entry for each 8 commas,
+/// which part a list's numbers and strings. Text inside a string counts for
+/// nothing.
+fn json_entries(body: &[u8]) -> usize {
+    let (mut opened, mut commas) = (0_usize, 0_usize);
+    let mut at = 0;
+    while let Some(byte) = body.get(at) {
+        at += 1;
+        match byte {
+            b'{' | b'[' => opened += 1,
+            b',' => commas += 1,
+            b'"' => {
+                while let Some(next) = memchr::memchr2(b'"', b'\\', &body[at..]) {
+                    at += next + 1;
+                    if body[at - 1] == b'"' {
+                        break;
+                    }
+                    // The escaped byte, unless the body ends here.
+                    at = (at + 1).min(body.len());
+                }
+            }
+            _ => {}
+        }
+    }
+    opened + commas.div_ceil(8)
+}
+
 /// The repeated entries in `body`, refusing more than `max` and a nesting the
-/// decoder would refuse. Every entry of a JSON request is an object, so there
-/// its objects are counted, and a brace inside a string counts as one.
+/// decoder would refuse.
 pub(super) fn count_entries(
     signal: OtlpSignal,
     encoding: OtlpEncoding,
@@ -161,8 +212,7 @@ pub(super) fn count_entries(
             };
             entries(SCHEMA, root, body, MAX_DEPTH)
         }
-        OtlpEncoding::Json => json_depth_within(body, MAX_PARSE_DEPTH)
-            .then(|| memchr::memchr_iter(b'{', body).count()),
+        OtlpEncoding::Json => json_depth_within(body, MAX_PARSE_DEPTH).then(|| json_entries(body)),
     };
     match counted {
         None => Err(OtlpDecodeError::Malformed(
@@ -204,10 +254,11 @@ const SCOPE_SPANS: usize = 26;
 const SPAN: usize = 27;
 const SPAN_EVENT: usize = 28;
 const SPAN_LINK: usize = 29;
+const BUCKETS: usize = 30;
 
 /// The fields of the OTLP messages that decode into a `Vec` (counted) or a
-/// nested message (walked). Packed numbers cost what they cost on the wire, up
-/// to 8 times, and aren't counted.
+/// nested message (walked). A histogram's fixed-width numbers take what they
+/// take on the wire, so they aren't here.
 const SCHEMA: &Schema = &[
     // 0: AnyValue
     &[
@@ -260,7 +311,12 @@ const SCHEMA: &Schema = &[
     // 19: ExponentialHistogram
     &[(1, true, Some(EXPONENTIAL_POINT))],
     // 20: ExponentialHistogramDataPoint
-    &[(1, true, Some(KEY_VALUE)), (11, true, Some(EXEMPLAR))],
+    &[
+        (1, true, Some(KEY_VALUE)),
+        (8, false, Some(BUCKETS)),
+        (9, false, Some(BUCKETS)),
+        (11, true, Some(EXEMPLAR)),
+    ],
     // 21: Summary
     &[(1, true, Some(SUMMARY_POINT))],
     // 22: SummaryDataPoint
@@ -283,4 +339,6 @@ const SCHEMA: &Schema = &[
     &[(3, true, Some(KEY_VALUE))],
     // 29: Span.Link
     &[(4, true, Some(KEY_VALUE))],
+    // 30: ExponentialHistogramDataPoint.Buckets
+    &[(2, false, Some(PACKED))],
 ];

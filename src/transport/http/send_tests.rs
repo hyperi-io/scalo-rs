@@ -581,6 +581,7 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
         (204, None, vec![], 60_000, Got::Ok),
         (202, None, vec![], 60_000, Got::Ok),
         (202, None, vec![200, 201, 204], 60_000, Got::Backpressured),
+        (202, Some("7"), vec![200], 60_000, Got::RetryAfter(s(7))),
         (202, None, vec![202], 60_000, Got::Ok),
         (400, None, vec![], 60_000, Got::Reject),
         (422, None, vec![], 60_000, Got::Reject),
@@ -678,6 +679,7 @@ async fn an_unlisted_success_is_a_named_link_fault() {
             Got::Backpressured,
             Some(LinkFault::StatusNotStored(204)),
         ),
+        (401, Got::Hold, Some(LinkFault::Misconfigured)),
         (200, Got::Ok, None),
         (503, Got::Backpressured, None),
     ];
@@ -688,6 +690,37 @@ async fn an_unlisted_success_is_a_named_link_fault() {
         assert_eq!(sender.link_fault(), fault, "HTTP {answer}");
         assert_eq!(sender.is_healthy(), fault.is_none(), "HTTP {answer}");
     }
+}
+
+/// An endpoint that stores nothing is no fault while another stores the body.
+#[tokio::test]
+async fn a_failover_that_stores_the_body_leaves_no_link_fault() {
+    let first = Server::status(202).await;
+    let second = Server::start(|_| {
+        std::thread::sleep(Duration::from_millis(200));
+        reply(200, &[])
+    })
+    .await;
+    let config = HttpTransportConfig {
+        success_status: vec![200],
+        failover: vec![HttpEndpoint {
+            url: second.url(),
+            auth: None,
+        }],
+        ..HttpTransportConfig::sender(&first.url())
+    };
+    let sender = Arc::new(sender(&config).await);
+    let sending = tokio::spawn({
+        let sender = Arc::clone(&sender);
+        async move { sender.send("ingest", "{}".into()).await }
+    });
+    while !sending.is_finished() {
+        assert_eq!(sender.link_fault(), None);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(sending.await.unwrap().is_ok());
+    assert_eq!(first.seen().len(), 1);
+    assert!(sender.is_healthy());
 }
 
 /// Endpoints are tried in order, from the first on every send, until one

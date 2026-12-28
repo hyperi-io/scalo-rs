@@ -17,12 +17,15 @@ use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message as _;
 use tonic::Code;
 
 use super::files::{Check, Files};
-use super::{HeaderFile, OtlpConfig, OtlpProtocol, OtlpTransport, StoredCount, TooBig};
+use super::{
+    HeaderFile, OtlpConfig, OtlpProtocol, OtlpTransport, StoredCount, TooBig, grpc_failure,
+};
 use crate::tls::test_pki::TestCa;
 use crate::tls::{ClientTlsConfig, TrustChoice};
 use crate::transport::filter::{FilterAction, FilterRule};
@@ -256,7 +259,7 @@ async fn only_a_full_count_is_a_delivery() {
             Some(LinkFault::Misconfigured),
         ),
     ];
-    let garbled = (Reply::Garbled, "Ok", HELD, None);
+    let garbled = (Reply::Garbled, "Ok", HELD, unconfirmed);
     for protocol in PROTOCOLS {
         let http_only = (protocol == OtlpProtocol::Http).then_some(garbled);
         for (reply, lax, strict, fault) in rows.into_iter().chain(http_only) {
@@ -309,6 +312,58 @@ async fn a_link_fault_lasts_until_a_block_is_confirmed() {
     }
 }
 
+/// A collector that takes logs alone is a fault with metrics, which logs neither
+/// end nor share.
+#[tokio::test]
+async fn logs_and_metrics_have_a_link_fault_each() {
+    for protocol in PROTOCOLS {
+        let stub = Stub::new(|_, _| Reply::Stored);
+        let mut config = config(protocol, stub.serve(protocol).await);
+        config.stored_count = Some(counted());
+        let sender = OtlpTransport::new(&config).unwrap();
+        let held = sender.export_metrics(ExportMetricsServiceRequest::default());
+        assert_eq!(kinds(&[held.await]), ["Backpressured"], "{protocol:?}");
+        for _ in 0..2 {
+            let fault = Some(LinkFault::Misconfigured);
+            assert_eq!(sender.link_fault(), fault, "{protocol:?}");
+            assert!(sender.is_healthy(), "{protocol:?}: logs are fine");
+            assert!(sender.send_batch(&records(&["{}"])).await.is_ok());
+        }
+    }
+}
+
+/// The words of a refusal, with a wait or without, as the result for a record.
+#[test]
+fn a_size_is_told_from_a_wait() {
+    use tonic_types::{ErrorDetails, StatusExt as _};
+
+    let max = Duration::from_secs(60);
+    let wait = Some(Duration::from_secs(7));
+    let by_proxy = "grpc-status header missing, mapped from HTTP status code 413";
+    for (code, message, retry, want) in [
+        (
+            Code::ResourceExhausted,
+            "message too large",
+            wait,
+            "RetryAfter(7s)",
+        ),
+        (
+            Code::ResourceExhausted,
+            "message too large",
+            None,
+            "Reject(MessageTooLarge",
+        ),
+        (Code::ResourceExhausted, "over quota", None, "Reject(Send("),
+        (Code::Unknown, by_proxy, None, "Reject(MessageTooLarge"),
+        (Code::Unknown, "a panic", None, "Reject(Send("),
+    ] {
+        let details = ErrorDetails::with_retry_info(retry);
+        let status = tonic::Status::with_error_details(code, message, details);
+        let got = grpc_failure(&status, max, None, 9);
+        assert_eq!(kinds(&[got]), [want], "{code:?} {message}");
+    }
+}
+
 /// A block over the collector's size limit goes in halves, each record once
 /// and in order, and the next block is halved without asking.
 #[tokio::test]
@@ -331,6 +386,52 @@ async fn a_block_too_big_is_halved_and_the_next_one_unasked() {
         assert!(sender.send_batch(&records(&sent)).await.is_ok());
         assert_eq!(stub.bodies(), [sent, sent].concat(), "{protocol:?}");
         assert_eq!(stub.refusals(), 0, "{protocol:?}: halved unasked");
+    }
+}
+
+/// Each half has `timeout_ms` of its own, so a block whose records take longer
+/// than that together still gets through.
+#[tokio::test]
+async fn halves_have_the_timeout_each() {
+    let sent = ["a", "b", "c", "d"];
+    for protocol in PROTOCOLS {
+        let stub = Stub::new(|bodies, _| {
+            if bodies.len() > 1 {
+                return TOO_BIG;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            Reply::Plain
+        });
+        let mut config = config(protocol, stub.serve(protocol).await);
+        config.timeout_ms = 1000;
+        let sender = OtlpTransport::new(&config).unwrap();
+        let got = sender.send_batch(&records(&sent)).await;
+        assert!(got.is_ok(), "{protocol:?}: {got:?}");
+        assert_eq!(stub.bodies(), sent, "{protocol:?}");
+    }
+}
+
+/// A size counts headers, so a block refused for its headers doesn't halve
+/// every later one with none.
+#[tokio::test]
+async fn headers_count_in_a_size() {
+    for protocol in PROTOCOLS {
+        let stub = Stub::new(|bodies, _| {
+            if bodies.concat().contains("big") && bodies.len() > 1 {
+                TOO_BIG
+            } else {
+                Reply::Plain
+            }
+        });
+        let sender = OtlpTransport::new(&config(protocol, stub.serve(protocol).await)).unwrap();
+        let mut big = records(&["big", "big"]);
+        for record in &mut big {
+            record.headers = vec![("x".into(), vec![b'x'; 1000].into())];
+        }
+        assert!(sender.send_batch(&big).await.is_ok());
+        assert!(sender.send_batch(&records(&["small"; 8])).await.is_ok());
+        let requests = stub.taken.lock().unwrap().len();
+        assert_eq!(requests, 3, "{protocol:?}: the small ones went together");
     }
 }
 
@@ -414,8 +515,10 @@ async fn a_rotated_token_file_is_picked_up() {
         );
 
         tokio::fs::write(&path, "new\n").await.unwrap();
-        let held = sender.send_batch(&block).await;
-        assert_eq!(kinds(&[held]), ["Backpressured"], "{protocol:?}");
+        // Both go out on the old token, and one of them reads the new one.
+        let (first, second) = tokio::join!(sender.send_batch(&block), sender.send_batch(&block));
+        let held = ["Backpressured"; 2];
+        assert_eq!(kinds(&[first, second]), held, "{protocol:?}");
         assert!(sender.send_batch(&block).await.is_ok(), "{protocol:?}");
     }
 }
@@ -460,7 +563,7 @@ async fn a_rotated_client_certificate_is_picked_up() {
 }
 
 /// The files are read once an interval, a change rebuilds once, and a failed
-/// rebuild isn't tried again until the next change.
+/// rebuild is tried again at every check.
 #[tokio::test(start_paused = true)]
 async fn files_are_checked_once_an_interval() {
     const EVERY: Duration = Duration::from_secs(30);
@@ -490,11 +593,29 @@ async fn files_are_checked_once_an_interval() {
     assert_eq!(built(), 0);
 
     tokio::fs::remove_file(&path).await.unwrap();
-    assert!(!check(Check::Now, Err("no file".to_string())).await);
-    assert!(!check(Check::Now, Ok(())).await, "the same missing file");
-    assert_eq!(built(), 1, "a failed rebuild is tried once a change");
-    tokio::fs::write(&path, "two").await.unwrap();
-    assert!(check(Check::Now, Ok(())).await, "the file is back");
+    let failed = || Err("no descriptors left".to_string());
+    assert!(!check(Check::Now, failed()).await);
+    assert!(!check(Check::Now, failed()).await);
+    assert!(
+        check(Check::Now, Ok(())).await,
+        "the same files, tried again"
+    );
+    assert_eq!(built(), 3);
+
+    // A caller that goes away leaves its check running, and a send meanwhile
+    // goes out without waiting for it.
+    tokio::fs::write(&path, "three").await.unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let left = files.check(Check::Now, move || wait.recv().map_err(|e| e.to_string()));
+    assert!(futures_util::poll!(std::pin::pin!(left)).is_pending());
+    tokio::time::advance(EVERY).await;
+    assert!(!check(Check::Due, Ok(())).await, "one is running");
+    go.send(()).unwrap();
+    assert!(
+        !check(Check::Now, Ok(())).await,
+        "it finished, so none is due"
+    );
+    assert_eq!(built(), 0);
 }
 
 /// Where one name dials, moved by the test.
@@ -556,7 +677,38 @@ async fn contradicting_settings_fail_the_build() {
     for protocol in PROTOCOLS {
         let base = || config(protocol, addr);
         // the error, the config, whether a resolver is set
-        let rows: [(&str, OtlpConfig, bool); 8] = [
+        let rows: [(&str, OtlpConfig, bool); 11] = [
+            (
+                "the protocol uses it",
+                OtlpConfig {
+                    stored_count: Some(StoredCount {
+                        stored_header: "Content-Length".to_string(),
+                        ..counted()
+                    }),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "two different headers",
+                OtlpConfig {
+                    stored_count: Some(StoredCount {
+                        sent_header: STORED.to_uppercase(),
+                        ..counted()
+                    }),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "is a configured header too",
+                OtlpConfig {
+                    headers: [(SENT.to_uppercase(), "v".into())].into(),
+                    stored_count: Some(counted()),
+                    ..base()
+                },
+                false,
+            ),
             (
                 "in headers and in header_files",
                 OtlpConfig {

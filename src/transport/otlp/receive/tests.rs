@@ -6,9 +6,11 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
@@ -30,6 +32,7 @@ use opentelemetry_proto::tonic::metrics::v1 as metrics;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1 as trace;
 use prost::Message as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt as _;
 
 use super::super::{OtlpConfig, OtlpProtocol, OtlpTransport, SEVERITY_HEADER, StoredCount};
@@ -334,6 +337,37 @@ async fn a_closed_receiver_answers_what_it_took() {
     }
 }
 
+/// A request whose body is still arriving when its receiver closes is a retry,
+/// and `recv` never has it.
+#[tokio::test]
+async fn a_request_that_ends_after_close_is_a_retry() {
+    let receiver = OtlpReceiver::new(&listening()).await.unwrap();
+    let body = empty_logs(1);
+    let address = receiver.local_addr();
+    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "POST /v1/logs HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\
+         content-type: application/x-protobuf\r\ncontent-length: {}\r\n\
+         expect: 100-continue\r\n\r\n",
+        body.len()
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    // Sent once the service reads the body.
+    let mut going_on = [0; 12];
+    client.read_exact(&mut going_on).await.unwrap();
+    assert_eq!(&going_on, b"HTTP/1.1 100");
+    receiver.close().await.unwrap();
+    client.write_all(&body).await.unwrap();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(answer.contains("HTTP/1.1 503"), "{answer}");
+    assert!(matches!(
+        receiver.recv(1).await,
+        Err(TransportError::Closed)
+    ));
+}
+
 /// What a hostile or a broken request is answered, with every reserved byte
 /// given back, on a 64 KiB body limit and 100 entries.
 #[tokio::test]
@@ -353,13 +387,13 @@ async fn a_bad_request_is_refused_and_holds_no_memory() {
         ("not UTF-8", not_utf8, None, (400, 3)),
         ("nested in reach", nested_logs(40), None, (200, 0)),
         ("nested too deep", nested_logs(200), None, (400, 3)),
-        ("too many entries", empty_logs(99), None, (413, 11)),
-        ("too long", vec![0; LIMIT + 1], None, (413, 11)),
+        ("too many entries", empty_logs(99), None, (413, 8)),
+        ("too long", vec![0; LIMIT + 1], None, (413, 8)),
         (
             "a gzip bomb",
             gzip(&vec![0; 32 * LIMIT]),
             Some("gzip"),
-            (413, 11),
+            (413, 8),
         ),
         ("not gzip", good.clone(), Some("gzip"), (400, 3)),
         (
@@ -389,6 +423,164 @@ async fn a_bad_request_is_refused_and_holds_no_memory() {
             assert_eq!(got.code, want, "{name} over {protocol:?}: {got:?}");
             assert_eq!(budget.available(), 4 * LIMIT, "{name} over {protocol:?}");
         }
+    }
+}
+
+/// A body that gives `parts`, then ends or waits for ever.
+struct Parts {
+    parts: VecDeque<Result<Bytes, std::io::Error>>,
+    ends: bool,
+}
+
+impl hyper::body::Body for Parts {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        match self.parts.pop_front() {
+            Some(part) => Poll::Ready(Some(part.map(hyper::body::Frame::data))),
+            None if self.ends => Poll::Ready(None),
+            None => Poll::Pending,
+        }
+    }
+}
+
+/// A body that comes in parts is put together in order, one that breaks off is
+/// a retry, and one that stalls holds what it sent and no more.
+#[tokio::test]
+async fn a_body_in_parts_is_joined_or_given_back() {
+    const BUDGET: usize = 256 * 1024;
+    let budget = InFlightBudget::new(BUDGET).unwrap();
+    let app = App(|request: OtlpRequest| {
+        assert_eq!(request.export.len(), 5);
+        OtlpAnswer::stored()
+    });
+    let config = OtlpListenConfig {
+        max_body_bytes: 1024,
+        max_in_flight_bytes: BUDGET,
+        ..OtlpListenConfig::default()
+    };
+    let service = OtlpService::builder(&config, app).unwrap();
+    let router = service.budget(budget.clone()).build().router();
+    for (protocol, stored, busy) in [(OtlpProtocol::Grpc, 0, 14), (OtlpProtocol::Http, 200, 503)] {
+        let whole = match protocol {
+            OtlpProtocol::Grpc => framed(&empty_logs(5), false),
+            OtlpProtocol::Http => empty_logs(5).into(),
+        };
+        let parts = || {
+            let parts = [whole.slice(..3), whole.slice(3..9), whole.slice(9..)];
+            VecDeque::from(parts.map(Ok))
+        };
+        let request = |parts, ends| {
+            logs_request(protocol, b"", None).map(|_| Body::new(Parts { parts, ends }))
+        };
+        let got = call(router.clone(), request(parts(), true)).await;
+        assert_eq!(got.code, stored, "{protocol:?}: {got:?}");
+
+        let mut broken = parts();
+        broken[2] = Err(std::io::ErrorKind::ConnectionReset.into());
+        let got = call(router.clone(), request(broken, true)).await;
+        assert_eq!(got.code, busy, "{protocol:?}: {got:?}");
+        assert_eq!(budget.available(), BUDGET, "{protocol:?}");
+
+        let mut stalled = parts();
+        stalled.truncate(2);
+        let waiting = call(router.clone(), request(stalled, false));
+        let waited = tokio::time::timeout(Duration::from_millis(50), async {
+            tokio::join!(waiting, async {
+                tokio::task::yield_now().await;
+                assert_eq!(budget.available(), BUDGET - 9, "{protocol:?}");
+            })
+        });
+        assert!(waited.await.is_err(), "{protocol:?}");
+        assert_eq!(budget.available(), BUDGET, "{protocol:?}: left");
+    }
+}
+
+/// A resource's attributes go on each of its records, so a request of a few KB
+/// that would take 190 MB is too large, and takes nothing from the next one.
+#[tokio::test]
+async fn attributes_on_every_record_count_against_the_budget() {
+    let receiver = OtlpReceiver::new(&OtlpListenConfig {
+        max_body_bytes: 1024 * 1024,
+        max_in_flight_bytes: 4 * 1024 * 1024,
+        ..listening()
+    })
+    .await
+    .unwrap();
+    let request = |entries: usize| ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![KeyValue::default(); entries],
+                ..Resource::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord::default(); entries],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let url = format!("http://{}/v1/logs", receiver.local_addr());
+    let client = reqwest::Client::new();
+    for (entries, want) in [(2_000, 413), (20, 200), (2_000, 413), (20, 200)] {
+        let body = request(entries).encode_to_vec();
+        assert!(body.len() < 16 * 1024);
+        let got = client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(got.status(), want, "{entries}");
+    }
+    let taken = receiver.recv(100).await.unwrap().records;
+    assert_eq!(taken.len(), 40);
+    assert_eq!(taken[0].headers.len(), 20, "each one the budget counted");
+}
+
+/// `close` ends a `recv` that waits, and the address is free when it returns.
+#[tokio::test]
+async fn close_ends_a_waiting_recv_and_frees_the_address() {
+    let config = OtlpListenConfig {
+        recv_timeout_ms: 60_000,
+        ..listening()
+    };
+    let receiver = Arc::new(OtlpReceiver::new(&config).await.unwrap());
+    let address = receiver.local_addr();
+    let waiting = {
+        let receiver = Arc::clone(&receiver);
+        tokio::spawn(async move { receiver.recv(10).await.map(|batch| batch.records.len()) })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(10), receiver.close())
+        .await
+        .expect("close doesn't wait for the recv")
+        .unwrap();
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(TransportError::Closed)
+    ));
+    std::net::TcpListener::bind(address).expect("the address is free");
+}
+
+/// Settings at their limits are taken, and answered with, as they are.
+#[tokio::test]
+async fn the_longest_waits_and_a_signal_named_twice_are_taken() {
+    let app = App(|_| OtlpAnswer::busy(Some(Duration::MAX)));
+    let router = OtlpService::builder(&OtlpListenConfig::default(), app)
+        .unwrap()
+        .max_hold(Duration::MAX)
+        .signals([OtlpSignal::Logs, OtlpSignal::Logs])
+        .build()
+        .router();
+    for (protocol, busy) in [(OtlpProtocol::Http, 503), (OtlpProtocol::Grpc, 14)] {
+        let got = call(router.clone(), logs_request(protocol, b"", None)).await;
+        assert_eq!(got.code, busy, "{protocol:?}: {got:?}");
     }
 }
 
@@ -433,7 +625,7 @@ async fn a_full_budget_is_a_retry_and_a_budget_too_small_is_a_size() {
         .router();
     for protocol in PROTOCOLS {
         let (busy, too_large) = match protocol {
-            OtlpProtocol::Grpc => (14, 11),
+            OtlpProtocol::Grpc => (14, 8),
             OtlpProtocol::Http => (503, 413),
         };
         for (body, coding) in [
@@ -476,7 +668,7 @@ async fn each_answer_reaches_the_sender() {
             14,
             None,
         ),
-        (|| OtlpAnswer::too_large("by half"), 413, 11, None),
+        (|| OtlpAnswer::too_large("by half"), 413, 8, None),
         (|| OtlpAnswer::refused("no such site"), 400, 3, None),
     ];
     let config = OtlpListenConfig {
@@ -755,6 +947,45 @@ fn every_repeated_entry_is_counted() {
         assert_eq!(export.signal(), signal);
     }
 
+    // A list of 640 numbers of a byte each, packed, inside four entries.
+    let point = metrics::ExponentialHistogramDataPoint {
+        positive: Some(metrics::exponential_histogram_data_point::Buckets {
+            offset: 0,
+            bucket_counts: vec![1; 640],
+        }),
+        ..metrics::ExponentialHistogramDataPoint::default()
+    };
+    let histogram = metrics::ExponentialHistogram {
+        data_points: vec![point],
+        ..metrics::ExponentialHistogram::default()
+    };
+    let buckets = ExportMetricsServiceRequest {
+        resource_metrics: vec![metrics::ResourceMetrics {
+            scope_metrics: vec![metrics::ScopeMetrics {
+                metrics: vec![metrics::Metric {
+                    data: Some(metrics::metric::Data::ExponentialHistogram(histogram)),
+                    ..metrics::Metric::default()
+                }],
+                ..metrics::ScopeMetrics::default()
+            }],
+            ..metrics::ResourceMetrics::default()
+        }],
+    }
+    .encode_to_vec();
+    let got = count_entries(OtlpSignal::Metrics, OtlpEncoding::Protobuf, &buckets, 1000);
+    assert_eq!(got, Ok(4 + 640 / 32));
+
+    // Objects, lists and each 8 commas, but nothing inside a string.
+    for (json, want) in [
+        ("{}", 1),
+        (r#"{"resourceLogs":[[null,[[null,[[],[],[]]]]]]}"#, 10),
+        (r#"{"a":"{[,\"{[,\\","b":"{"}"#, 2),
+        (&format!(r#"{{"x":[0{}]}}"#, ",0".repeat(80)), 12),
+    ] {
+        let got = count_entries(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 1000);
+        assert_eq!(got, Ok(want), "{json}");
+    }
+
     let json = "[".repeat(100_000);
     let refused = OtlpExport::decode(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 10);
     assert!(matches!(refused, Err(OtlpDecodeError::Malformed(_))));
@@ -766,8 +997,10 @@ fn every_repeated_entry_is_counted() {
 async fn a_token_is_matched_and_its_file_read_again() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tokens");
+    let other = dir.path().join("other");
     let (old, new) = ("o".repeat(40), "n".repeat(40));
     crate::tls::test_pki::write(&path, &format!("{old}\n"));
+    crate::tls::test_pki::write(&other, &"1".repeat(40));
     let own = "f".repeat(40);
     let configured = [
         ReceiveToken {
@@ -778,6 +1011,11 @@ async fn a_token_is_matched_and_its_file_read_again() {
         ReceiveToken {
             id: "hub".to_string(),
             value: Some(own.clone().into()),
+            ..ReceiveToken::default()
+        },
+        ReceiveToken {
+            id: "other".to_string(),
+            path: Some(other.clone()),
             ..ReceiveToken::default()
         },
     ];
@@ -800,7 +1038,13 @@ async fn a_token_is_matched_and_its_file_read_again() {
         assert_eq!(whose(token).await.as_deref(), Some("edge"), "both live");
     }
     crate::tls::test_pki::write(&path, "short");
+    crate::tls::test_pki::write(&other, &"2".repeat(40));
     assert_eq!(whose(&new).await.as_deref(), Some("edge"), "a weak file");
+    let moved = whose(&"2".repeat(40)).await;
+    assert_eq!(moved.as_deref(), Some("other"), "beside a weak file");
+    assert_eq!(whose(&"1".repeat(40)).await, None, "beside a weak file");
+    crate::tls::test_pki::write(&path, &own);
+    assert_eq!(whose(&own).await.as_deref(), Some("hub"), "another's token");
     crate::tls::test_pki::write(&path, &new);
     assert_eq!(whose(&old).await, None, "the old one ends");
     assert_eq!(whose(&new).await.as_deref(), Some("edge"));
@@ -1033,6 +1277,11 @@ fn a_log_record_becomes_a_record() {
             b"true",
             OtlpBodyKind::Structured,
         ),
+        (
+            value(Value::DoubleValue(f64::NAN)),
+            b"\"NaN\"",
+            OtlpBodyKind::Structured,
+        ),
     ] {
         assert_eq!(body_bytes(body), (Bytes::copy_from_slice(bytes), kind));
     }
@@ -1053,7 +1302,7 @@ fn a_log_record_becomes_a_record() {
                     LogRecord {
                         observed_time_unix_nano: 5_000_000,
                         severity_number: 9,
-                        attributes: vec![attribute("hop", "2")],
+                        attributes: vec![attribute("severity", "mine"), attribute("hop", "2")],
                         trace_id: vec![0xab; 16],
                         ..LogRecord::default()
                     },
@@ -1074,12 +1323,13 @@ fn a_log_record_becomes_a_record() {
     assert_eq!(
         headers(&records[0]),
         [
-            "hop=2".to_string(),
-            "site=north".to_string(),
             format!("{SEVERITY_HEADER}=9"),
             format!("{TRACE_ID_HEADER}={}", "ab".repeat(16)),
+            "severity=mine".to_string(),
+            "hop=2".to_string(),
+            "site=north".to_string(),
         ],
-        "the record's own attribute wins"
+        "the record's own fields, then its attributes, then the resource's"
     );
     assert_eq!(records[0].metadata.timestamp_ms, Some(5));
     assert_eq!(headers(&records[1]), ["site=north", "hop=1"]);
@@ -1110,7 +1360,15 @@ async fn a_config_that_cannot_work_is_refused() {
             with(&|c| c.max_in_flight_bytes = 1024),
             "max_in_flight_bytes",
         ),
+        (
+            with(&|c| c.max_in_flight_bytes = 2 * c.max_body_bytes - 1),
+            "max_in_flight_bytes",
+        ),
         (with(&|c| c.recv_buffer_size = 0), "recv_buffer_size"),
+        (
+            with(&|c| c.recv_buffer_size = usize::MAX),
+            "recv_buffer_size",
+        ),
         (
             with(&|c| c.tokens = vec![token("", Some(&long), None)]),
             "id is empty",
@@ -1130,6 +1388,12 @@ async fn a_config_that_cannot_work_is_refused() {
         (
             with(&|c| c.tokens = vec![token("a", None, Some("/no/such/file"))]),
             "/no/such/file",
+        ),
+        (
+            with(&|c| {
+                c.tokens = vec![token("a", Some(&long), None), token("b", Some(&long), None)];
+            }),
+            "\"a\" has the same token",
         ),
         (
             with(&|c| {

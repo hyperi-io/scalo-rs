@@ -15,11 +15,13 @@ use http::header::AUTHORIZATION;
 
 use super::super::files::{Check, Files};
 use super::config::ReceiveToken;
-use crate::http_server::inbound::{BearerTokens, Rejection, weak_credential};
+use crate::http_server::inbound::{BearerTokens, Rejection, weak_bearer};
 use crate::transport::error::{TransportError, TransportResult};
 
 /// The accepted tokens, and whose each is.
 struct Accepted {
+    /// The tokens of each configured entry, for one that can't be read later.
+    values: Vec<Vec<zeroize::Zeroizing<String>>>,
     bearer: BearerTokens,
     /// By the token's place in `bearer`.
     ids: Vec<Arc<str>>,
@@ -43,7 +45,10 @@ impl Tokens {
         }
         let paths = configured.iter().filter_map(|t| t.path.clone()).collect();
         let files = Files::new(paths, reload_interval);
-        let accepted = read(configured)?;
+        let (accepted, unread) = read(configured, None);
+        if let Some(refused) = unread.into_iter().next() {
+            return Err(refused);
+        }
         Ok(Some(Self {
             accepted: Arc::new(ArcSwap::from_pointee(accepted)),
             configured: Arc::new(configured.to_vec()),
@@ -56,8 +61,15 @@ impl Tokens {
         let (accepted, configured) = (Arc::clone(&self.accepted), Arc::clone(&self.configured));
         self.files
             .check(Check::Due, move || {
-                accepted.store(Arc::new(read(&configured).map_err(|e| e.to_string())?));
-                Ok(())
+                // One bad file holds back no other: its last tokens stay.
+                let (next, unread) = read(&configured, Some(&accepted.load()));
+                accepted.store(Arc::new(next));
+                let unread: Vec<String> = unread.iter().map(ToString::to_string).collect();
+                if unread.is_empty() {
+                    Ok(())
+                } else {
+                    Err(unread.join("; "))
+                }
             })
             .await;
         let presented = headers
@@ -74,39 +86,69 @@ impl Tokens {
     }
 }
 
-/// Every token `configured` names, its files read.
-fn read(configured: &[ReceiveToken]) -> TransportResult<Accepted> {
-    let refused = |id: &str, what: String| {
-        TransportError::Config(format!("OTLP listen: the token for {id:?}: {what}"))
-    };
-    let mut values = Vec::new();
-    let mut ids = Vec::new();
-    for token in configured {
-        if token.id.is_empty() {
-            return Err(refused(&token.id, "id is empty".to_string()));
-        }
-        let text = match (&token.value, &token.path) {
-            (Some(value), None) => zeroize::Zeroizing::new(value.expose().to_string()),
-            (None, Some(path)) => std::fs::read_to_string(path)
-                .map(zeroize::Zeroizing::new)
-                .map_err(|e| refused(&token.id, format!("{}: {e}", path.display())))?,
-            _ => {
-                return Err(refused(&token.id, "set one of value and path".to_string()));
+/// Every token `configured` names, its files read, and why any wasn't. An entry
+/// that can't be read has the tokens it had in `last`.
+fn read(configured: &[ReceiveToken], last: Option<&Accepted>) -> (Accepted, Vec<TransportError>) {
+    let mut unread = Vec::new();
+    let mut values: Vec<Vec<zeroize::Zeroizing<String>>> = Vec::new();
+    for (place, token) in configured.iter().enumerate() {
+        let earlier = configured.iter().zip(&values);
+        let read = tokens_of(token).and_then(|tokens| {
+            let shared = earlier
+                .filter(|(other, _)| other.id != token.id)
+                .find(|(_, taken)| tokens.iter().any(|token| taken.contains(token)));
+            match shared {
+                None => Ok(tokens),
+                Some((other, _)) => Err(format!("{:?} has the same token", other.id)),
             }
-        };
-        let id: Arc<str> = Arc::from(token.id.as_str());
-        let before = values.len();
-        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            if let Some(weak) = weak_credential(line) {
-                return Err(refused(&token.id, weak));
-            }
-            values.push(zeroize::Zeroizing::new(line.to_string()));
-            ids.push(Arc::clone(&id));
-        }
-        if values.len() == before {
-            return Err(refused(&token.id, "it is empty".to_string()));
-        }
+        });
+        values.push(read.unwrap_or_else(|what| {
+            let id = &token.id;
+            unread.push(TransportError::Config(format!(
+                "OTLP listen: the token for {id:?}: {what}"
+            )));
+            last.and_then(|last| last.values.get(place).cloned())
+                .unwrap_or_default()
+        }));
     }
-    let bearer = BearerTokens::new(values.iter().map(|value| value.as_str()));
-    Ok(Accepted { bearer, ids })
+    let bearer = BearerTokens::new(values.iter().flatten().map(|value| value.as_str()));
+    let ids = configured
+        .iter()
+        .zip(&values)
+        .flat_map(|(token, tokens)| {
+            let id: Arc<str> = Arc::from(token.id.as_str());
+            std::iter::repeat_n(id, tokens.len())
+        })
+        .collect();
+    let accepted = Accepted {
+        values,
+        bearer,
+        ids,
+    };
+    (accepted, unread)
+}
+
+/// The tokens of one configured entry, a line each.
+fn tokens_of(token: &ReceiveToken) -> Result<Vec<zeroize::Zeroizing<String>>, String> {
+    if token.id.is_empty() {
+        return Err("id is empty".to_string());
+    }
+    let text = match (&token.value, &token.path) {
+        (Some(value), None) => zeroize::Zeroizing::new(value.expose().to_string()),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|e| format!("{}: {e}", path.display()))?,
+        _ => return Err("set one of value and path".to_string()),
+    };
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let tokens = lines
+        .map(|line| match weak_bearer(line) {
+            Some(weak) => Err(weak),
+            None => Ok(zeroize::Zeroizing::new(line.to_string())),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if tokens.is_empty() {
+        return Err("it is empty".to_string());
+    }
+    Ok(tokens)
 }

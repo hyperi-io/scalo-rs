@@ -42,13 +42,21 @@ impl PeerCertificate {
             dns_names: Vec::new(),
             uris: Vec::new(),
         };
-        let Ok((_, parsed)) = x509_parser::parse_x509_certificate(leaf) else {
-            return peer;
+        let names = x509_parser::parse_x509_certificate(leaf)
+            .map_err(|e| e.to_string())
+            .and_then(|(_, parsed)| match parsed.subject_alternative_name() {
+                Ok(names) => Ok(names.map(|names| names.value.clone())),
+                Err(e) => Err(e.to_string()),
+            });
+        let names = match names {
+            Ok(Some(names)) => names,
+            Ok(None) => return peer,
+            Err(error) => {
+                tracing::debug!(error, "the client certificate's names can't be read");
+                return peer;
+            }
         };
-        let Ok(Some(names)) = parsed.subject_alternative_name() else {
-            return peer;
-        };
-        for name in &names.value.general_names {
+        for name in &names.general_names {
             match name {
                 GeneralName::DNSName(dns) => peer.dns_names.push((*dns).to_string()),
                 GeneralName::URI(uri) => peer.uris.push((*uri).to_string()),

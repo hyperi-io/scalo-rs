@@ -347,9 +347,11 @@ impl KafkaAdmin {
     }
 
     /// The offsets each partition of `topic` holds, by partition: its first
-    /// record's, up to the one its next record takes. A reader that starts at
-    /// the end reads what is produced from then on, and one that reaches the end
-    /// has read all there was. No consumer group is joined.
+    /// record's, up to the one its next record takes. A reader has read all there
+    /// was once its position, the offset after its last record, reaches the end.
+    /// Markers and compaction can leave no record just before it. While a
+    /// transaction is open the end is where that transaction started. No
+    /// consumer group is joined.
     ///
     /// # Errors
     ///
@@ -357,7 +359,7 @@ impl KafkaAdmin {
     /// doesn't answer.
     pub async fn offset_ranges(&self, topic: &str) -> TransportResult<HashMap<i32, Range<i64>>> {
         let topic = topic.to_owned();
-        self.blocking(move |inner, _| inner.offset_ranges(&topic))
+        self.blocking(move |inner, claim| inner.offset_ranges(&topic, claim))
             .await
     }
 
@@ -660,6 +662,10 @@ fn is_topics_own(entry: &ConfigEntry) -> bool {
 struct Claim(Arc<AtomicBool>);
 
 impl Claim {
+    fn is_taken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     /// Whether this is the first to take it.
     fn take(&self) -> bool {
         !self.0.swap(true, Ordering::AcqRel)
@@ -784,13 +790,19 @@ impl Inner {
         Ok(lag_map)
     }
 
-    fn offset_ranges(&self, topic: &str) -> TransportResult<HashMap<i32, Range<i64>>> {
-        self.partition_list(topic, None)?
-            .elements()
-            .iter()
-            .map(|elem| {
-                let (low, high) = self.watermarks(topic, elem.partition())?;
-                Ok((elem.partition(), low..high))
+    fn offset_ranges(
+        &self,
+        topic: &str,
+        claim: &Claim,
+    ) -> TransportResult<HashMap<i32, Range<i64>>> {
+        self.partitions(topic)?
+            .into_iter()
+            .map(|(partition, _)| {
+                if claim.is_taken() {
+                    return Err(TransportError::Admin("the caller is gone".to_string()));
+                }
+                let (low, high) = self.watermarks(topic, partition)?;
+                Ok((partition, low..high))
             })
             .collect()
     }
@@ -809,6 +821,12 @@ impl Inner {
 
     /// Each partition of `topic` and its replica count.
     fn partitions(&self, topic: &str) -> TransportResult<Vec<(i32, usize)>> {
+        // librdkafka's client panics on a name it can't make a topic from.
+        if topic.is_empty() || topic.len() > 249 || topic.contains('\0') {
+            return Err(TransportError::Admin(format!(
+                "{topic:?} is not a Kafka topic name"
+            )));
+        }
         let metadata = self
             .admin
             .inner()
@@ -1114,6 +1132,21 @@ mod tests {
             super::super::librdkafka_resolves(&consumer, "fetch.message.max.bytes"),
             "2097152"
         );
+    }
+
+    /// A name librdkafka can't make a topic from is an error, not its panic.
+    #[test]
+    fn a_topic_name_that_cannot_exist_is_refused() {
+        let admin = KafkaAdmin::new(&unreachable()).unwrap();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for topic in ["", "a\0b", &"t".repeat(513)] {
+            let got = std::pin::pin!(admin.offset_ranges(topic)).poll(&mut context);
+            std::assert_matches!(
+                got,
+                std::task::Poll::Ready(Err(TransportError::Admin(why)))
+                    if why.contains("not a Kafka topic name")
+            );
+        }
     }
 
     /// Work the caller stopped waiting for can tell, and with no runtime the

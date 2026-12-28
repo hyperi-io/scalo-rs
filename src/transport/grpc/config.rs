@@ -363,7 +363,13 @@ impl GrpcConfig {
                 self.allow_insecure_transport,
                 is_production,
             )
-            .map_err(|e| crate::transport::TransportError::Config(format!("gRPC listen_tls: {e}")))
+            .map_err(|e| match e {
+                crate::transport::TransportError::Config(why) => {
+                    let why = why.replace("set its TLS section", "set listen_tls");
+                    crate::transport::TransportError::Config(format!("gRPC: {why}"))
+                }
+                other => other,
+            })
         })
     }
 

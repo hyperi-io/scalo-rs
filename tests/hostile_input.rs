@@ -323,7 +323,7 @@ fn rules_evaluate_bounds_hostile_json() {
 }
 
 /// OTLP requests that claim many entries or nest deep, in each encoding, on a
-/// limit of 10,000 entries.
+/// limit of 10,000 entries, and how many log records come of each.
 #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
 #[test]
 fn otlp_decode_bounds_hostile_requests() {
@@ -346,34 +346,77 @@ fn otlp_decode_bounds_hostile_requests() {
     let records = |count: usize| nest(1, &nest(2, &repeat(&[], &[0x12, 0], count)));
     let lists = (0..5_000).fold(Vec::new(), |inner, _| nest(5, &nest(1, &inner)));
     let binary = [
-        ("a million blocks", repeat(&[], &[0x0a, 0], 1 << 20)),
-        ("a million records", records(1 << 20)),
-        ("as many records as are allowed", records(MAX_ENTRIES - 2)),
-        ("a length lie", vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f]),
-        ("groups in groups", vec![0x0b; DEEP]),
-        ("deep lists", nest(1, &nest(2, &nest(2, &nest(5, &lists))))),
+        ("a million blocks", repeat(&[], &[0x0a, 0], 1 << 20), None),
+        ("a million records", records(1 << 20), None),
+        ("one record too many", records(MAX_ENTRIES - 1), None),
+        ("the most records", records(MAX_ENTRIES - 2), Some(9_998)),
+        (
+            "a length lie",
+            vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f],
+            None,
+        ),
+        ("groups in groups", vec![0x0b; DEEP], None),
+        (
+            "deep lists",
+            nest(1, &nest(2, &nest(2, &nest(5, &lists)))),
+            None,
+        ),
     ];
+    // `count` records, each `record`.
+    let listed = |record: &str, count: usize| {
+        let list = vec![record; count].join(",");
+        format!("{{\"resourceLogs\":[{{\"scopeLogs\":[{{\"logRecords\":[{list}]}}]}}]}}")
+            .into_bytes()
+    };
+    // A request with a field of no meaning, `levels` deep in all.
+    let levels = |levels: usize| {
+        let (open, close) = ("[".repeat(levels - 1), "]".repeat(levels - 1));
+        format!("{{\"x\":{open}{close}}}").into_bytes()
+    };
+    let deepest = scalo::parse_guard::MAX_PARSE_DEPTH;
     let json = [
         (
             "a million blocks",
-            repeat(b"{\"resourceLogs\":[{}", b",{}", 1 << 20),
+            [
+                &repeat(b"{\"resourceLogs\":[{}", b",{}", 1 << 20)[..],
+                b"]}",
+            ]
+            .concat(),
+            None,
         ),
-        ("deep arrays", repeat(b"{\"resourceLogs\":", b"[", DEEP)),
-        ("deep objects", repeat(b"", b"{\"resourceSpans\":", DEEP)),
+        ("a million records as lists", listed("[]", 1 << 20), None),
+        ("records as lists", listed("[]", 8_000), Some(8_000)),
+        ("records", listed("{}", 8_000), Some(8_000)),
+        ("the deepest", levels(deepest), Some(0)),
+        ("one level deeper", levels(deepest + 1), None),
+        (
+            "deep arrays",
+            repeat(b"{\"resourceLogs\":", b"[", DEEP),
+            None,
+        ),
+        (
+            "deep objects",
+            repeat(b"", b"{\"resourceSpans\":", DEEP),
+            None,
+        ),
     ];
     let cases = binary
         .map(|case| (OtlpEncoding::Protobuf, case))
         .into_iter()
         .chain(json.map(|case| (OtlpEncoding::Json, case)));
-    for (encoding, (name, input)) in cases {
+    for (encoding, (name, input, want)) in cases {
         for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
             let input = input.clone();
             let len = input.len();
             hostile(&format!("{signal:?} {encoding:?} {name}"), len, move || {
-                if let Ok(OtlpExport::Logs(logs)) =
-                    OtlpExport::decode(signal, encoding, &input, MAX_ENTRIES)
-                {
-                    let _ = std::hint::black_box(log_records(logs));
+                let export = OtlpExport::decode(signal, encoding, &input, MAX_ENTRIES);
+                let made = match export.ok() {
+                    Some(OtlpExport::Logs(logs)) => Some(log_records(logs).len()),
+                    Some(_) => return,
+                    None => None,
+                };
+                if signal == OtlpSignal::Logs {
+                    assert_eq!(made, want, "log records");
                 }
             });
         }

@@ -1476,7 +1476,11 @@ impl AnyReceiver {
         #[cfg(feature = "transport-grpc")]
         if config.transport_type == TransportType::Grpc {
             return armed_grpc(&config, key, |builder| {
-                builder.pressure(governor.pressure())
+                let builder = builder.pressure(governor.pressure());
+                match governor.next_hop_deadline() {
+                    Some(_) => builder.max_hold(governor.max_hold()),
+                    None => builder,
+                }
             })
             .await
             .map(Self::Grpc);
@@ -1492,7 +1496,11 @@ impl AnyReceiver {
         #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
         if config.transport_type == TransportType::Otlp {
             return armed_otlp(&config, key, |builder| {
-                builder.pressure(governor.pressure())
+                let builder = builder.pressure(governor.pressure());
+                match governor.next_hop_deadline() {
+                    Some(_) => builder.max_hold(governor.max_hold()),
+                    None => builder,
+                }
             })
             .await
             .map(Self::Otlp);
@@ -2125,6 +2133,7 @@ mod governor_tests {
                 feature = "transport-pipe",
                 feature = "transport-file",
                 feature = "transport-http",
+                all(feature = "transport-otlp", feature = "http-server"),
                 feature = "transport-syslog"
             ))]
             _ => panic!("expected Kafka variant"),
@@ -2145,6 +2154,7 @@ mod governor_tests {
                 feature = "transport-pipe",
                 feature = "transport-file",
                 feature = "transport-http",
+                all(feature = "transport-otlp", feature = "http-server"),
                 feature = "transport-syslog"
             ))]
             _ => panic!("expected Kafka variant"),
@@ -2512,7 +2522,10 @@ mod governor_tests {
                     .await
                     .unwrap();
             };
-            let (got, ()) = tokio::join!(sending, serving);
+            let both = async { tokio::join!(sending, serving) };
+            let (got, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), both)
+                .await
+                .expect("the send is answered");
             assert!(got.is_ok(), "{got:?}");
         }
     }

@@ -518,7 +518,9 @@ impl Drop for Reservation {
 /// it is answered.
 ///
 /// Dropped before [`queued`](Self::queued), it releases the records that
-/// never reached the queue as `Errored`, since nothing else will.
+/// never reached the queue as `Errored`, since nothing else will. Dropped after
+/// it with no answer, as when the client goes away, it expires at once and its
+/// bytes go back to the ceiling.
 pub(crate) struct Held {
     registry: Arc<PendingRegistry>,
     base: u64,
@@ -564,7 +566,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if !self.queued {
+        if self.queued {
+            self.registry.expire(self.base);
+        } else {
             self.registry.refuse_from(self.base, self.progress);
         }
     }
@@ -749,6 +753,18 @@ mod tests {
         drop(admitted);
         assert_eq!(registry.snapshot().bytes, 0);
         assert_eq!(registry.snapshot().count, 0);
+    }
+
+    #[test]
+    fn a_queued_request_whose_client_left_gives_its_bytes_back() {
+        let registry = registry(100);
+        drop(held(&registry, 0, 2, 100));
+        assert_eq!(registry.snapshot().bytes, 0);
+        assert_eq!(registry.snapshot().count, 2, "its records are still out");
+        let _next = registry.reserve(100).expect("the next one is admitted");
+        registry.release([0, 1], DeliveryStatus::Delivered);
+        assert_eq!(registry.snapshot().count, 0);
+        assert_eq!(registry.snapshot().bytes, 100, "the next one's");
     }
 
     #[test]

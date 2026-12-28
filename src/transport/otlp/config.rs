@@ -81,17 +81,52 @@ pub struct StoredCount {
     pub stored_header: String,
 }
 
+/// Headers the protocols and their servers set, which would confirm a send by
+/// accident or break the request.
+const PROTOCOL_HEADERS: [&str; 17] = [
+    "accept",
+    "authorization",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "date",
+    "grpc-accept-encoding",
+    "grpc-encoding",
+    "grpc-message",
+    "grpc-status",
+    "grpc-timeout",
+    "host",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "user-agent",
+];
+
 impl StoredCount {
     /// The header names, lower case.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` for a name that isn't one for text, one of
+    /// [`PROTOCOL_HEADERS`], or the same name twice, which a server that echoes
+    /// headers would confirm.
     pub(super) fn compile(&self) -> TransportResult<CountHeaders> {
+        if self.sent_header.eq_ignore_ascii_case(&self.stored_header) {
+            return Err(TransportError::Config(
+                "OTLP: stored_count needs two different headers".to_string(),
+            ));
+        }
         let name = |key: &str, name: &str| {
             reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .ok()
                 // gRPC reads such a value as base64.
                 .filter(|parsed| !parsed.as_str().ends_with("-bin"))
+                .filter(|parsed| !PROTOCOL_HEADERS.contains(&parsed.as_str()))
                 .ok_or_else(|| {
                     TransportError::Config(format!(
-                        "OTLP: stored_count.{key} {name:?} is not a header name for text"
+                        "OTLP: stored_count.{key} {name:?} is not a header name for text, or \
+                         the protocol uses it"
                     ))
                 })
         };
@@ -407,6 +442,14 @@ impl OtlpConfig {
             return Err(TransportError::Config(
                 "OTLP: timeout_ms must be above 0".to_string(),
             ));
+        }
+        if let Some(count) = &self.stored_count
+            && let Some(name) = (self.headers.keys().chain(self.header_files.keys()))
+                .find(|name| name.eq_ignore_ascii_case(&count.sent_header))
+        {
+            return Err(TransportError::Config(format!(
+                "OTLP: stored_count.sent_header {name:?} is a configured header too"
+            )));
         }
         if let Some(both) = self.header_files.keys().find(|name| {
             self.headers

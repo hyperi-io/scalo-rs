@@ -1,6 +1,6 @@
 # OTLP receiving
 
-One port takes OTLP over gRPC and over HTTP, in protobuf or JSON, with gzip or zstd. It needs `transport-otlp` and `http-server`. Sending is in [otlp.md](otlp.md).
+One port takes OTLP over gRPC and over HTTP, in protobuf or JSON, with gzip, or zstd with the `compression` feature. It needs `transport-otlp` and `http-server`. Sending is in [otlp.md](otlp.md).
 
 - `OtlpReceiver` is a transport: each log record is one record for `recv`.
 - `OtlpService` hands an app whole requests of logs, metrics or traces, on a server of the app's own.
@@ -29,7 +29,9 @@ transport:
           stored_header: x-records-stored
 ```
 
-Built armed (`from_config_armed`, or a `BatchEngine` pipeline), it answers a request once every record in it is released, so the sender's success means the app has delivered them. A record released `Errored`, or none released within the hold, answers 503 or `UNAVAILABLE`, and the sender sends the request again. Not armed, it answers once the records are queued in memory.
+Built armed (`AnyReceiver::from_config_armed`), it answers a request once every record in it is released, so the sender's success means the app has finished with them. A `BatchEngine` pipeline arms a receiver when it starts to run, so build that one with `from_config_armed` too, or a request that comes first is answered while its records are only in memory. A record released `Errored`, or none released within the hold, answers 503 or `UNAVAILABLE`, and the sender sends the request again. Not armed, it answers once the records are queued in memory.
+
+A record the app releases as `Dropped` or `Rejected` is finished with, so it counts as taken. Send one that must not be lost to a dead-letter queue first.
 
 It takes logs alone. A sender's metrics or traces meet a path that isn't there.
 
@@ -37,7 +39,7 @@ It takes logs alone. A sender's metrics or traces meet a path that isn't there.
 
 The payload is the log body: a string or bytes as they came, anything else as JSON. The rest goes the other way round from [what the sender does](otlp.md#records):
 
-- Each attribute is a header, and so is each attribute of the resource whose name the record doesn't use.
+- Each attribute is a header, after the record's own fields below, and so is each attribute of the resource whose name the record doesn't use. `Record::header` finds the first of a name.
 - `severity_text`, else `severity_number`, is the `severity` header.
 - The time, else the observed time, is `timestamp_ms`. A time with a part below a millisecond is in the `time_unix_nano` header as well.
 - `trace_id` and `span_id` are headers in hex, when they are set.
@@ -64,6 +66,17 @@ let routes = tonic::service::Routes::from(otlp.router()).add_service(other);
 tonic::transport::Server::builder().accept_http1(true).add_routes(routes);
 ```
 
+`OtlpListenConfig::from_cascade` reads `transport.otlp.listen`, not the transport's key above, and no section there means no token is asked for. The app's server owns the address and TLS:
+
+```yaml
+transport:
+  otlp:
+    listen:
+      tokens:
+        - {id: site-a, path: /run/secrets/site-a}
+      stored_count: {sent_header: x-records-sent, stored_header: x-records-stored}
+```
+
 The answer goes out when `receive` ends, so return `stored` once the records are where a crash can't lose them.
 
 | Answer | gRPC | HTTP | The sender |
@@ -71,13 +84,15 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 | `stored()` | OK | 200 | is done |
 | `partial(n, why)` | OK | 200 | drops `n` records |
 | `busy(wait)` | `UNAVAILABLE` | 503 | sends the request again |
-| `too_large(why)` | `OUT_OF_RANGE` | 413 | sends fewer records at a time |
+| `too_large(why)` | `RESOURCE_EXHAUSTED` | 413 | sends fewer records at a time, or gives them up |
 | `refused(why)` | `INVALID_ARGUMENT` | 400 | gives the records up |
+
+A sender with `stored_count` set drops nothing on `partial` or `refused`: it holds the whole block and sends it again. Neither answer names a record, so the ones already stored come twice.
 
 - `header(name, value)` adds a response header, or gRPC metadata, to any answer.
 - `signals([OtlpSignal::Logs])` on the builder takes those signals alone. `budget(..)` shares one `InFlightBudget` with the app's other handlers, and `pressure(..)` sheds while a governor holds intake.
 - `request.deadline` is when the sender is told to try again. `receive` is dropped then, so records stored later come twice.
-- `log_records(request)` gives the records an `OtlpReceiver` would. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
+- `log_records(request)` gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
 
 ### Who sent it
 
@@ -93,13 +108,13 @@ With `stored_count`, a request that has `sent_header` is answered with the numbe
 
 ## Limits
 
-A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and 256 bytes for each entry before it's decoded.
+A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded, its size again with 256 bytes for each entry. An `OtlpReceiver` reserves what the records take as well.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `max_body_bytes` | 16 MiB | largest request, as sent and once decompressed |
-| `max_in_flight_bytes` | 256 MiB | bytes of every request being read, decoded or handled |
-| `max_entries` | 1000000 | records, attributes, points and spans in a request |
+| `max_in_flight_bytes` | 256 MiB | bytes of every request read, decoded or handled |
+| `max_entries` | 1000000 | records, attributes, points, spans and list entries |
 | `body_timeout_ms` | 30000 | time a body has to arrive, 0 for ever |
 | `max_hold_ms` | 25000 | longest an answer is held, less for a gRPC deadline |
 | `max_held_bytes` | 256 MiB | bytes of requests held, for `OtlpReceiver` |
@@ -109,15 +124,18 @@ A request reserves its bytes before it takes memory: as the body arrives, before
 | `recv_buffer_size` | 1000 | requests queued for `recv` |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 
+- `max_in_flight_bytes` is at least twice `max_body_bytes`, or the build fails.
+- JSON entries are counted by their brackets and commas.
 - A request with no room now is told to try again in 1 s, and counted in `transport_backpressured_total{transport="otlp"}`.
 - One that needs more than all of `max_in_flight_bytes` is answered as too large, so the sender splits it.
+- A body cut off part way is answered to be sent again.
 - A body that nests more than 100 messages in protobuf, or past the [JSON limit](../../src/parse_guard.rs), is rejected.
 
 ---
 
 ## Tokens and TLS
 
-- `tokens` is a list of `{id, value}` or `{id, path}`. A file has one token a line, and is read again every `reload_interval_secs` (default 30). Two tokens with one `id` both work, for a change with no gap. An empty or weak token fails the build, and a file that turns bad later leaves the last ones in use.
+- `tokens` is a list of `{id, value}` or `{id, path}`. A file has one token a line, and is read again every `reload_interval_secs` (default 30). Two tokens with one `id` both work, for a change with no gap. An empty or weak token fails the build, and so does one token under two ids. A file that turns bad later is logged, leaves its own last tokens in use, and is tried again at every check.
 - `tls` is the `ServerTlsConfig` every listener reads ([../api/tls.md](../api/tls.md)). A production listener off loopback without it fails the build, unless `allow_insecure_transport` is set.
 - An app that receives OTLP returns its address from `ServiceApp::otlp_listeners`, so it doesn't take in its own telemetry.
 
