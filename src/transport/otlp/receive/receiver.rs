@@ -224,9 +224,10 @@ impl OtlpHandler for Queue {
 /// [`OtlpListenConfig`].
 ///
 /// Armed, it answers a request once every record in it is released, so a
-/// sender's `Ok` means the app has delivered them. A sender that sends metrics
-/// or traces is told there is no such path: an app takes those with an
-/// [`OtlpService`].
+/// sender's `Ok` means the app is done with them. That counts one released as
+/// `Dropped` or `Rejected`, so send a record that must not be lost to a
+/// dead-letter queue first. A sender that sends metrics or traces is told there
+/// is no such path: an app takes those with an [`OtlpService`].
 pub struct OtlpReceiver {
     inbox: tokio::sync::Mutex<RequestInbox<OtlpToken>>,
     recv_timeout: Duration,

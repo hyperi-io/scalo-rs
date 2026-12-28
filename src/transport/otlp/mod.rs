@@ -10,8 +10,9 @@
 //!
 //! Sends records to an OpenTelemetry collector as OTLP log records, over gRPC
 //! (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). A block goes as
-//! one export request, and `Ok` means the collector answered that it took every
-//! record. [`OtlpMetricExporter`] sends an OpenTelemetry SDK's metrics over the
+//! one export request, or several when it is over the collector's size limit.
+//! `Ok` means the collector answered that it took every record, and any other
+//! result can cover some it took. [`OtlpMetricExporter`] sends an OpenTelemetry SDK's metrics over the
 //! same client (`MetricsService/Export` or `POST /v1/metrics`).
 //!
 //! With the `http-server` feature it receives too: `OtlpReceiver` takes log
@@ -20,8 +21,9 @@
 //!
 //! Each record's payload is the log body, a string when it is UTF-8 and bytes
 //! otherwise. Its [`TIME_UNIX_NANO_HEADER`] header, else its timestamp, is the
-//! log time, the [`SEVERITY_HEADER`] header its severity, and every other
-//! header an attribute. The resource carries
+//! log time. [`SEVERITY_HEADER`], [`SEVERITY_NUMBER_HEADER`],
+//! [`TRACE_ID_HEADER`] and [`SPAN_ID_HEADER`] set the fields they name, and
+//! every other header is an attribute. The resource carries
 //! `service.name`, the replica identity and the configured attributes. An app
 //! that needs another mapping registers a custom transport.
 //!
@@ -132,7 +134,8 @@ pub struct OtlpTransport {
     dialled: Option<String>,
     /// Closed, or refused by the proxy: each fails readiness.
     lifecycle: Lifecycle,
-    /// Whether the proxy is refusing CONNECT, which lasts until an export goes through.
+    /// Whether the proxy is refusing CONNECT, which lasts until the collector
+    /// answers an export.
     refusals: crate::transport::proxy::Refusals,
     /// The headers that confirm a delivery, and why the last answer didn't.
     stored_count: Option<CountHeaders>,
@@ -1113,7 +1116,8 @@ impl TransportSender for OtlpTransport {
     /// Send the block as one export request and answer each record. A refused
     /// request goes again in halves until the records it is for are found. One
     /// the collector stored in part doesn't, so each of its records is a
-    /// `Reject`, though only the message says how many weren't stored.
+    /// `Reject`, though only the message says how many weren't stored. With
+    /// `stored_count` set each is `Backpressured` instead, to be sent again.
     async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
         if self.lifecycle.is_closed() {
             return vec![SendResult::Fatal(TransportError::Closed); records.len()];
@@ -1147,8 +1151,8 @@ impl TransportSender for OtlpTransport {
         answers
     }
 
-    /// Send the block as one export request, with the time left to `deadline`
-    /// as its limit when that is under `timeout_ms`.
+    /// [`send_batch`](Self::send_batch), with the time left to `deadline` as
+    /// each request's limit when that is under `timeout_ms`.
     async fn send_batch_by(&self, records: &[Record], deadline: Instant) -> SendResult {
         self.export(records, Some(deadline)).await
     }

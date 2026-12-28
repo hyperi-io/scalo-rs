@@ -67,7 +67,7 @@ let routes = tonic::service::Routes::from(otlp.router()).add_service(other);
 tonic::transport::Server::builder().accept_http1(true).add_routes(routes);
 ```
 
-`OtlpListenConfig::from_cascade` reads `transport.otlp.listen`, not the transport's key above, and no section there means no token is asked for. The app's server owns the address and TLS:
+`OtlpListenConfig::from_cascade` reads `transport.otlp.listen`, not the transport's key above. It needs the `config` feature, and `config::setup` to have run. Without either, or with no section there, it gives the defaults, which ask for no token. An app that needs one checks that `tokens` isn't empty. The app's server owns the address and TLS:
 
 ```yaml
 transport:

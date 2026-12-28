@@ -253,7 +253,7 @@ pub trait TransportSender: TransportBase {
     /// The default sends each record individually via
     /// [`send_record`](Self::send_record), awaiting each before the next.
     /// Transports that can do better override this: gRPC sends the block as one
-    /// `RouteBatch` RPC, OTLP as one export request, Kafka queues the whole
+    /// `RouteBatch` RPC, OTLP as one export request unless it is too big, Kafka queues the whole
     /// block before awaiting any delivery report, and HTTP posts each run of
     /// records with the same key as one body. Commit tokens and inline-DLQ
     /// entries are NOT sent -- they are the SENDER's local concern. Fire the commit tokens

@@ -726,8 +726,8 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
     assert!(build_error(&bad).await.contains("success_status 42"));
 }
 
-/// A 2xx left out of `success_status` is a link fault that names the status and
-/// fails readiness, until a send is stored.
+/// A 2xx left out of `success_status` is a link fault that names the status
+/// until a send is stored. Readiness stands.
 #[tokio::test]
 async fn an_unlisted_success_is_a_named_link_fault() {
     use crate::transport::LinkFault;

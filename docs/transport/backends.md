@@ -21,7 +21,7 @@ The last column says whether the backend holds its source acknowledgement. File 
 - OTLP is pure Rust and needs no `protoc`.
 - Syslog sends to receivers over TCP, TLS, UDP and RELP, and listens over TCP, TLS and UDP ([syslog.md](syslog.md)).
 - OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector ([otlp.md](otlp.md)). It receives logs as a transport, and all three signals through a service the app mounts ([otlp-receiving.md](otlp-receiving.md)).
-- One-way UDP confirms nothing, so its sender needs `delivery: none` ([udp.md](udp.md)). Few networks need it.
+- One-way UDP confirms nothing, so its sender needs `delivery: none` ([udp.md](udp.md)).
 
 A source that holds its acknowledgement releases it only once its records are delivered. See [../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it).
 

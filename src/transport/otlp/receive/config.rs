@@ -61,8 +61,9 @@ pub struct OtlpListenConfig {
     /// one is refused as too large. Default 16 MiB.
     pub max_body_bytes: usize,
     /// The bytes of every request being read, decoded or handled, against which
-    /// each reserves before it takes memory. One that doesn't fit is told to
-    /// try again. Default 256 MiB, and at least twice `max_body_bytes`. A
+    /// each reserves before it takes memory. One that doesn't fit for now is
+    /// told to try again, and one that never could is refused as too large.
+    /// Default 256 MiB, and at least twice `max_body_bytes`. A
     /// request's entries take 256 bytes each beside its two copies, and each
     /// list of them 768 more.
     pub max_in_flight_bytes: usize,
@@ -130,8 +131,11 @@ impl Default for OtlpListenConfig {
 impl crate::transport::traits::FromCascade for OtlpListenConfig {}
 
 impl OtlpListenConfig {
-    /// Load from the config cascade under `transport.otlp.listen`, or the
-    /// defaults when it is absent.
+    /// Load from the config cascade under `transport.otlp.listen`.
+    ///
+    /// The defaults, which ask for no token, when that section is absent,
+    /// `config::setup` hasn't run or the `config` feature is off. An app that
+    /// needs a token checks that `tokens` isn't empty.
     ///
     /// # Errors
     ///

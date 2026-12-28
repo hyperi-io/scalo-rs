@@ -529,7 +529,7 @@ sketches-ddsketch = ">=0.4.2, <0.5"
 # Local refs only, so no HTTP resolver.
 jsonschema = { version = ">=0.66.1, <0.67", default-features = false }
 
-# Pins the delivery_path and otlp_wire benches to a CPU, and reads otlp_wire's CPU clock. Already in the graph through tempfile.
+# Pins the delivery_path bench to a CPU set and each otlp_wire process to one CPU, and reads otlp_wire's CPU clock. Already in the graph through tempfile.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = ">=1.1.6, <2", features = ["thread", "time"] }
 # The instr bench's arms, counted loop, teardown checks and Gungraun, which it re-exports.

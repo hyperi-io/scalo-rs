@@ -7,8 +7,8 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! `AnyReceiver::from_config` warns once per backend when
-//! `<key>.<type>.acknowledgements` sits under a memory or pipe source,
-//! neither of which holds its acknowledgement, and builds the receiver
+//! `<key>.<type>.acknowledgements` sits under a memory, pipe, syslog or UDP
+//! source, which has no acknowledgement to hold, and builds the receiver
 //! anyway. Under an HTTP or file source the section is applied, with no
 //! warning.
 //!
@@ -22,7 +22,9 @@
         feature = "transport-memory",
         feature = "transport-pipe",
         feature = "transport-file",
-        feature = "transport-http"
+        feature = "transport-http",
+        feature = "transport-syslog",
+        feature = "transport-udp"
     )
 ))]
 
@@ -108,6 +110,12 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
                  acknowledgements:\n        enabled: true\n  \
                pipe_in:\n    type: pipe\n    pipe:\n      \
                  acknowledgements:\n        enabled: true\n  \
+               syslog_in:\n    type: syslog\n    syslog:\n      \
+                 listen:\n        udp_address: \"127.0.0.1:0\"\n      \
+                 acknowledgements:\n        enabled: true\n  \
+               udp_in:\n    type: udp\n    udp:\n      \
+                 listen:\n        address: \"127.0.0.1:0\"\n      \
+                 acknowledgements:\n        enabled: true\n  \
                file_in:\n    type: file\n    file:\n      path: \"{}\"\n      \
                  acknowledgements:\n        enabled: true\n  \
                file_plain:\n    type: file\n    file:\n      path: \"{}\"\n  \
@@ -142,6 +150,10 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
     build_twice("transport.memory_in").await;
     #[cfg(feature = "transport-pipe")]
     build_twice("transport.pipe_in").await;
+    #[cfg(feature = "transport-syslog")]
+    build_twice("transport.syslog_in").await;
+    #[cfg(feature = "transport-udp")]
+    build_twice("transport.udp_in").await;
     #[cfg(feature = "transport-file")]
     {
         build_twice("transport.file_in").await;
@@ -157,23 +169,21 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
     drop(guard);
     let out = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
 
-    #[cfg(feature = "transport-memory")]
-    {
-        let lines = warnings_for(&out, "transport.memory_in.memory.acknowledgements");
-        assert_eq!(lines.len(), 1, "memory warns once: {out}");
-        assert!(
-            lines[0].contains("this source has no acknowledgement to hold"),
-            "{out}"
-        );
-    }
-    #[cfg(feature = "transport-pipe")]
-    {
-        let lines = warnings_for(&out, "transport.pipe_in.pipe.acknowledgements");
-        assert_eq!(lines.len(), 1, "pipe warns once: {out}");
-        assert!(
-            lines[0].contains("this source has no acknowledgement to hold"),
-            "{out}"
-        );
+    for (backend, is_built) in [
+        ("memory", cfg!(feature = "transport-memory")),
+        ("pipe", cfg!(feature = "transport-pipe")),
+        ("syslog", cfg!(feature = "transport-syslog")),
+        ("udp", cfg!(feature = "transport-udp")),
+    ] {
+        let section = format!("transport.{backend}_in.{backend}.acknowledgements");
+        let lines = warnings_for(&out, &section);
+        assert_eq!(lines.len(), usize::from(is_built), "{backend}: {out}");
+        for line in lines {
+            assert!(
+                line.contains("this source has no acknowledgement to hold"),
+                "{out}"
+            );
+        }
     }
     #[cfg(feature = "transport-file")]
     {

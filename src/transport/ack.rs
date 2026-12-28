@@ -181,8 +181,8 @@ pub trait AckControl: Send + Sync {
 /// A receive transport that can hold its source acknowledgement until every
 /// piece built from a record is delivered.
 ///
-/// Kafka, gRPC, OTLP, HTTP and file implement it. Pipe and memory
-/// cannot: they have no acknowledgement to hold.
+/// Kafka, gRPC, OTLP, HTTP and file implement it. Memory, pipe, syslog and UDP
+/// have no acknowledgement to hold.
 pub trait AcknowledgingReceiver: TransportReceiver {
     /// The `acknowledgements` config this source was built with.
     fn acknowledgements(&self) -> AcknowledgementsConfig;

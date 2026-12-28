@@ -843,8 +843,7 @@ mod tests {
     ///      band, releases on the falling edge, and re-arms cleanly (no
     ///      sticky state).
     ///
-    /// Step 6 proves a third soft source plugs in via `add_source` with
-    /// zero change to the gate API.
+    /// A soft source added later is weighted the same way.
     #[test]
     fn adversarial_combine_and_hysteresis() {
         let hyst = Hysteresis::new(0.80, 0.65).expect("valid band");
@@ -861,10 +860,7 @@ mod tests {
             hyst,
         );
 
-        // Step 1: memory=0.50, cpu=1.0 (saturated SOFT).
-        // soft = 1.0 * 0.5 = 0.50. Hard = 0.50. Level = max(0.50, 0.50) = 0.50.
-        // A saturated SOFT signal at weight 0.5 CANNOT force a hold the HARD
-        // signal would not. level < pause_above -> no hold.
+        // max(hard 0.50, soft 1.0 * 0.5)
         assert!(
             approx(governor.level(), 0.50),
             "level should be 0.50, got {}",
@@ -875,7 +871,6 @@ mod tests {
             "saturated soft signal must not mask/force a hold"
         );
 
-        // Step 2: memory rises to 0.85 -> rising edge latches.
         mem.set(0.85);
         assert!(approx(governor.level(), 0.85), "hard 0.85 dominates");
         assert!(
@@ -883,7 +878,6 @@ mod tests {
             "rising edge above pause_above latches"
         );
 
-        // Step 3: memory falls to 0.70 -> inside band (> resume_below) -> holds.
         mem.set(0.70);
         assert!(approx(governor.level(), 0.70));
         assert!(
@@ -891,7 +885,6 @@ mod tests {
             "0.70 is inside the hysteresis band -> latch stays held"
         );
 
-        // Step 4: memory falls to 0.60 -> below resume_below -> releases.
         mem.set(0.60);
         assert!(approx(governor.level(), 0.60));
         assert!(
@@ -899,28 +892,21 @@ mod tests {
             "falling edge below resume_below releases the latch"
         );
 
-        // Step 5: memory back to 0.85 -> latch re-arms (no sticky state).
         mem.set(0.85);
         assert!(
             governor.should_hold(),
             "latch must re-arm cleanly with no sticky state"
         );
 
-        // Step 6: add a THIRD soft source via add_source -- proves the governor
-        // accepts a new signal kind with zero gate-API change. Release first
-        // so we can observe the new source's effect cleanly.
+        // The latch lets go first, so what the added source does shows.
         mem.set(0.10);
         let mut governor = governor;
         let queue = Arc::new(MockSource::new("queue_depth", 0.0, 0.5, false));
         governor.add_source(Arc::clone(&queue) as Arc<dyn PressureSource>);
 
-        // Drop out of the band first (everything low) so the latch releases.
         cpu.set(0.0);
         assert!(!governor.should_hold(), "all sources low -> released");
 
-        // Now saturate the new SOFT source: 1.0 * 0.5 = 0.50, still under
-        // pause_above. Same gate API, same behaviour -- a weighted soft
-        // source cannot force a hold on its own.
         queue.set(1.0);
         assert!(
             approx(governor.level(), 0.50),
@@ -928,10 +914,9 @@ mod tests {
         );
         assert!(
             !governor.should_hold(),
-            "weighted third soft source still cannot force a hold"
+            "the added soft source must not force a hold either"
         );
 
-        // And the HARD signal still gets through unmasked over the new source.
         mem.set(0.90);
         assert!(approx(governor.level(), 0.90), "hard signal unmasked");
         assert!(

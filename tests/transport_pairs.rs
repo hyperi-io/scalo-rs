@@ -6,8 +6,8 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Every transport that sends and receives, as a pair over a real socket, file
-//! or broker. The two halves come from config through [`AnySender`] and
+//! Kafka, gRPC, OTLP, HTTP, file, syslog and UDP, each as a pair over a real
+//! socket, file or broker. The two halves come from config through [`AnySender`] and
 //! [`AnyReceiver`], as an app builds them.
 //!
 //! [`check`] gives each pair the same cases: a block arrives as sent, records
@@ -25,7 +25,7 @@ use bytes::Bytes;
 use scalo::config::ConfigOptions;
 use scalo::transport::{
     AnyReceiver, AnySender, AnyToken, DeliveryStatus, PayloadFormat, Record, RecordMeta,
-    TransportBase, TransportConfig, TransportReceiver, TransportSender,
+    SendResult, TransportBase, TransportConfig, TransportReceiver, TransportSender,
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout_at};
@@ -165,21 +165,20 @@ async fn take(
     (records, tokens)
 }
 
-/// The records `receiver` gets of `sent`, released as `status`, and whether
-/// their sender was told they are delivered.
+/// The records `receiver` gets of `sent`, released as `status`, and their
+/// sender's answer.
 async fn pass(
     sender: &AnySender,
     receiver: &AnyReceiver,
     sent: &[Record],
     status: DeliveryStatus,
-) -> (Vec<Record>, bool) {
+) -> (Vec<Record>, SendResult) {
     let taking = async {
         let (got, tokens) = take(receiver, sent.len(), PATIENCE).await;
         receiver.release(&tokens, status).await.expect("released");
         got
     };
-    let (got, result) = tokio::join!(taking, sender.send_batch(sent));
-    (got, result.is_ok())
+    tokio::join!(taking, sender.send_batch(sent))
 }
 
 /// `got` is `sent`, in order.
@@ -211,9 +210,10 @@ async fn check_undelivered(
     match pair.undelivered {
         Undelivered::ToldToSender => {
             for status in [Errored, Delivered] {
-                let (got, is_ok) = pass(output, &source, sent, status).await;
+                let (got, result) = pass(output, &source, sent, status).await;
                 assert_same(pair, &got, sent);
-                assert_eq!(is_ok, status == Delivered, "the sender's answer");
+                assert_eq!(result.is_ok(), status == Delivered, "{result:?}");
+                assert_eq!(result.is_retryable(), status == Errored, "{result:?}");
             }
         }
         Undelivered::ReadAgain => {
@@ -232,8 +232,8 @@ async fn check_undelivered(
                 ..sent[0].clone()
             };
             let next = std::slice::from_ref(&next);
-            let (got, is_ok) = pass(output, &source, next, Delivered).await;
-            assert!(is_ok);
+            let (got, result) = pass(output, &source, next, Delivered).await;
+            assert!(result.is_ok(), "{result:?}");
             assert_same(pair, &got, next);
         }
         Undelivered::Gone => assert!(source.ack_control().is_none()),
@@ -248,8 +248,8 @@ async fn check(pair: Pair) {
     let output = sender((pair.output)(&place)).await;
     let sent = records(&pair);
 
-    let (got, is_ok) = pass(&output, &source, &sent, DeliveryStatus::Delivered).await;
-    assert!(is_ok, "a delivered block is confirmed");
+    let (got, result) = pass(&output, &source, &sent, DeliveryStatus::Delivered).await;
+    assert!(result.is_ok(), "a delivered block is confirmed: {result:?}");
     assert_same(&pair, &got, &sent);
 
     let source = Box::pin(check_undelivered(&pair, &output, source, &sent)).await;

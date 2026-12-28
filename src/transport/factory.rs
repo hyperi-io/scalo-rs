@@ -23,7 +23,7 @@
 //! ```
 //!
 //! ```rust,ignore
-//! use scalo::transport::factory::AnySender;
+//! use scalo::transport::{AnySender, TransportSender};
 //!
 //! let sender = AnySender::from_config("transport.output").await?;
 //! sender.send("events.land", payload).await;
@@ -159,7 +159,7 @@ impl TransportSender for AnySender {
 
     /// Forward [`send_batch`](TransportSender::send_batch) to the active
     /// backend. gRPC uses its native single-RPC `RouteBatch` override, OTLP
-    /// sends the block as one export request, and Kafka queues the whole block
+    /// sends it as one export request unless it is too big, and Kafka queues the whole block
     /// before awaiting any delivery report. HTTP posts each run of records with
     /// the same key as one body, framed as configured. Every other backend
     /// uses the trait's per-record default (see the at-least-once
@@ -1143,8 +1143,7 @@ fn read_transport_config(key: &str) -> TransportResult<Box<super::TransportConfi
 
 /// The `<key>.<type>.acknowledgements` section, `None` when it is absent.
 ///
-/// It sits beside the backend's own section rather than inside its config
-/// struct, so adding it changed no public struct.
+/// It sits beside the backend's own section, not inside its config struct.
 ///
 /// # Errors
 ///
@@ -1629,7 +1628,7 @@ impl AnyReceiver {
 
     /// Apply the `<key>.<type>.acknowledgements` section to a Kafka, gRPC,
     /// HTTP, file or OTLP source, and warn once per backend when one sits under a
-    /// memory, pipe or syslog source, which does not hold its acknowledgement.
+    /// memory, pipe, syslog or UDP source, which has none to hold.
     #[cfg(feature = "config")]
     #[cfg_attr(
         not(any(

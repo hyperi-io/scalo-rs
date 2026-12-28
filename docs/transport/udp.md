@@ -56,10 +56,10 @@ On the defaults a message has at least 5 repair packets, so one short record alo
 - Repair packets come to `repair_percent` of a message's data packets, and as many more as it has data packets, up to `burst_packets`, and 3. A message has 65,536 packets at most, which is about 63 MiB on the defaults.
 - Set `rate_bytes_per_sec` under what the slowest hop takes. Above that, packets are lost. Set it high enough to send a block within the caller's deadline too: a block given up part way goes again from the start, so some of it can arrive twice.
 - At a low rate the repair delay grows to twice the time `burst_packets` take. The receiver's `message_idle_ms` must be over 5 times that, because the repair packets of many short messages wait for each other. A sender whose delay reaches 600 ms warns when it's built, as the default covers no more. A delay over 30 seconds is a config error.
-- Repair packets that can't be sent are dropped with a warning and counted in `transport_send_errors_total`, one message's at a time. After 3 failures in a row every message's go.
+- Repair packets that can't be sent are dropped with a warning and counted in `transport_send_errors_total`. A failure costs one message's, and the third in a row costs every waiting message's but still counts once. The warning's `messages` says how many.
 - Any other failure to send is `Backpressured`.
 - A record that doesn't fit in one message is dead-lettered (`FilteredDlq`).
-- `close` says how much was sent, waits to send the repair packets, then says it three times more. Straight after a send it takes twice the repair delay (over 4 seconds at 140,000 bytes a second). Without `close` the receiver can't tell how many messages were lost at the end.
+- `close` says how much was sent, waits to send the repair packets, then says it three times more. Straight after a send it takes twice the repair delay (over 4 seconds at 140,000 bytes a second) and 150 ms more. Without `close` the receiver can't tell how many messages were lost at the end.
 
 ---
 
@@ -110,4 +110,4 @@ What they mean:
 - `kernel` drops mean the receiver's host is too slow or its buffer too small.
 - `late` counts the repair packets of a message that was already whole, so most of it is normal.
 - A sender the receiver never heard counts nowhere. Alert on `udp_sessions`.
-- Records in a message the socket failed on part way count as lost once and arrive when they are sent again. A message whose caller ran out of time still goes out whole, so its records can arrive twice.
+- Records in a message the socket failed on part way count as lost once and arrive when they are sent again. A message that has begun goes out whole after its caller ran out of time, so its records can arrive twice. One that hasn't begun isn't sent.

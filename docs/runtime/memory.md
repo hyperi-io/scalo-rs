@@ -76,12 +76,12 @@ memory:
 
 `pressure_threshold` is the one setting `under_pressure()` uses. The self-regulation latch uses `self_regulation.pause_above` and `resume_below` instead, so moving `pressure_threshold` doesn't move it. `under_pressure()` returns a bool, and `pressure()` returns `Low` (ratio under 0.5), `Medium` or `High` (at or over `pressure_threshold`) for log and metric labels. There's no separate warn, soft or hard tier.
 
-Every call is lock-free atomics, plus the usage file read at most once per 50 ms.
+The pressure reads are atomics, and the usage file is read at most once per 50 ms. A charge or a release takes the ledger's mutex for a few additions.
 
 ```rust
 let guard = Arc::new(MemoryGuard::new(MemoryGuardConfig::from_env("MYAPP")));
 
-// On data arrival -- one atomic check-and-charge, refused if it would exceed:
+// On data arrival -- checked and charged in one step, refused if it would exceed:
 if !guard.try_reserve(payload_len) {
     return Err(BackpressureError::MemoryFull);   // 503 / pause / spill
 }
@@ -95,9 +95,9 @@ if guard.under_pressure() {
 }
 ```
 
-- `try_reserve(n)` is one cached usage read and a compare-exchange that checks and charges the ledger in one step. It rolls back the reservation counter on rung 6 only.
-- `add_bytes(n)` is two `fetch_add` and a threshold update.
-- `release(n)` is two `try_update`. The reservation counter floors at zero, and the ledger discharges oldest-first and never past what's outstanding.
+- `try_reserve(n)` is one cached usage read, then a check and a charge under the ledger's mutex. On rung 6 it uses the reservation counter alone, and rolls that back over the limit.
+- `add_bytes(n)` charges the ledger and the reservation counter, with no check.
+- `release(n)` takes it off both. The reservation counter floors at zero, and the ledger discharges oldest-first and never past what's outstanding.
 - `under_pressure()` is one cached usage read and a compare, with one file read or OS call per 50 ms.
 - `pressure_ratio()` is the same read and one division. Over 1.0 is a burst, retained memory or a limit set too low.
 

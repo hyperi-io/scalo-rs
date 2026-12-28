@@ -87,7 +87,7 @@ fn every_docs_rs_feature_is_a_feature_of_the_crate() {
 }
 
 /// The Windows and macOS CI legs take a list, because `transport-kafka` doesn't
-/// build there. A feature left out of it is never compiled on either.
+/// build there. It names each feature, so none is left to another to turn on.
 #[test]
 fn windows_and_macos_lint_every_feature_they_can_build() {
     // librdkafka, what turns it on, and Docker.

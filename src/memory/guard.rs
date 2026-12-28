@@ -587,8 +587,8 @@ impl MemoryGuard {
         self.drop_reservation(bytes);
     }
 
-    /// Give back what a lease took, from its own window and the counter it
-    /// was added to.
+    /// Give back what a lease took, from each count it is still in: its usage
+    /// reading, the bytes leased ahead or the reservation counter.
     pub(super) fn give_back(&self, bytes: u64, charge: &Charge) {
         if let Some(reading) = charge.reading {
             self.usage.end_lease(bytes, reading);

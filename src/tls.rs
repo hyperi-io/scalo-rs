@@ -264,15 +264,6 @@ pub fn install_default_provider() -> bool {
 
 /// Whether a URL parser reads `url` as `https`. It ignores case, spaces before
 /// the scheme, tabs and newlines anywhere, and how many slashes follow.
-#[cfg(any(
-    feature = "secrets-vault",
-    feature = "transport-http",
-    feature = "transport-grpc",
-    feature = "dlq-http",
-    feature = "version-check",
-    feature = "otel-metrics",
-    feature = "otel-tracing"
-))]
 pub(crate) fn is_https(url: &str) -> bool {
     url.trim_start_matches(|c| c <= ' ')
         .chars()

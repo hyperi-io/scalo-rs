@@ -53,7 +53,7 @@
 //! | **File** | Yes | Yes | Debugging, audit trails, replay |
 //! | **Pipe** | Yes | Yes | Unix pipelines, sidecar pattern |
 //! | **HTTP** | Yes | Yes | Webhook delivery, REST ingest |
-//! | **Syslog** | Yes | Yes | RFC 5424 and 3164 over TCP, TLS, UDP and RELP |
+//! | **Syslog** | Yes | Yes | RFC 5424 and 3164 over TCP, TLS and UDP, and RELP to send |
 //! | **UDP** | Yes | Yes | One way, for a network with no path back |
 //! | **OTLP** | Yes | Yes | Log records over gRPC or HTTP, from and to OpenTelemetry |
 //! | **Custom** | Yes | No | A sender the app registers with [`register_sender`] |

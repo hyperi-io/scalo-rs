@@ -2410,9 +2410,8 @@ mod tests {
         }
     }
 
-    /// A log line of scalo's own has no field the scrubber would mask, such as
-    /// the `certificate` that said which one is about to expire. A plural such
-    /// as `certs` is a count here, which the scrubber leaves alone.
+    /// A log line of scalo's own has no field the scrubber would mask. A plural
+    /// such as `certs` is a count here, which the scrubber leaves alone.
     #[test]
     fn no_log_field_of_our_own_is_masked() {
         fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {

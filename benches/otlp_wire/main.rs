@@ -75,8 +75,6 @@ mod bench {
     /// Asks a receiver for its last request's digest.
     const CHECK: &str = "check";
 
-    // --- the records ---
-
     /// xorshift64, so every run and both protocols send the same bytes.
     struct Random(u64);
 
@@ -220,8 +218,6 @@ mod bench {
             ("one_5mib", single(5 << 20)),
         ]
     }
-
-    // --- the receivers ---
 
     /// What a receiver has taken since it started.
     #[derive(Default)]
@@ -421,8 +417,6 @@ mod bench {
             Ok(())
         })
     }
-
-    // --- the sender and the table ---
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Arm {

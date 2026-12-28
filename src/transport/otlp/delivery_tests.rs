@@ -255,6 +255,7 @@ async fn only_a_full_count_is_a_delivery() {
         (Reply::Fixed("3"), "Ok", HELD, unconfirmed),
         (Reply::Fixed("2, 2"), "Ok", HELD, unconfirmed),
         (Reply::Fixed("true"), "Ok", HELD, unconfirmed),
+        (Reply::Partial, "Reject(Send(", HELD, unconfirmed),
         (UNKNOWN, "Reject(Send(", HELD, refused),
         (BAD, "Reject(Send(", HELD, refused),
         (

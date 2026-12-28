@@ -74,7 +74,9 @@ impl OtlpExport {
     ///
     /// # Errors
     ///
-    /// [`OtlpDecodeError`].
+    /// `TooManyEntries` over `max_entries`, which in JSON counts each object
+    /// and list, and an entry for each 8 commas. `Malformed` for bytes that
+    /// don't parse or nest too deep.
     pub fn decode(
         signal: OtlpSignal,
         encoding: OtlpEncoding,

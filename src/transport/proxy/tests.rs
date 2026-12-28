@@ -370,10 +370,10 @@ fn a_refusal_is_found_in_a_cause_chain() {
     assert_eq!(refusal(&std::io::Error::other("other")), None);
 }
 
-/// A refused CONNECT holds the records and fails readiness until a send goes
-/// through, and every clone of the state sees both.
+/// A refused CONNECT holds the records until the refusal is cleared, and every
+/// clone of the state sees both.
 #[test]
-fn a_refusal_holds_the_records_until_a_send_goes_through() {
+fn a_refusal_holds_the_records_until_it_is_cleared() {
     let refused = ProxyRefused {
         proxy: "p:3128".into(),
         host: "t.example".into(),

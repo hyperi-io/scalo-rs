@@ -12,7 +12,8 @@
 //! label. Every key is built at compile time, so a count costs what a
 //! `metrics::counter!` with literal labels costs: no allocation and no hashing.
 //! Without the `metrics` feature a transport's counts compile away, except
-//! syslog's, which reach a recorder the app installs through `metrics-core`.
+//! where [`Meter::CORE_COUNTS`] is set (syslog and UDP). Those reach a recorder
+//! the app installs through `metrics-core`.
 //!
 //! [`Lifecycle`] holds a transport's closed flag and readiness, and its
 //! `transport:<name>` entry in the health registry, which answers from the same
@@ -55,7 +56,7 @@ pub(crate) trait Meter {
     const LABELS: &'static [Label] = &[Label::from_static_parts("transport", Self::TRANSPORT)];
 
     /// Whether the counts reach a recorder without the `metrics` feature, through
-    /// `metrics-core` alone. Syslog's always have, and the others' never have.
+    /// `metrics-core` alone.
     const CORE_COUNTS: bool = false;
 
     /// Whether this build counts the series at all.
