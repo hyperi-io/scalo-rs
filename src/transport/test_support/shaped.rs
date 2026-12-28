@@ -838,6 +838,10 @@ impl TransportSender for ShapedSender {
         SinkConfirmation::Remote
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        self.inner.config.faults.refuse.is_some()
+    }
+
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         self.refuses(&record.payload)
             .then_some(DeadLetterReason::OutboundFilter)
@@ -974,6 +978,7 @@ mod tests {
         let records = [record(b"a"), record(b"!b")];
         assert!(refusing.dead_letter_reason(&records[1]).is_some());
         assert!(refusing.dead_letter_reason(&records[0]).is_none());
+        assert!(refusing.has_dead_letter_filter());
         assert!(refusing.send_batch(&records).await.is_filtered_dlq());
         assert_eq!(refusing.stats().records_confirmed, 1);
 

@@ -2016,6 +2016,41 @@ mod tests {
     use crate::transport::memory::{MemoryConfig, MemoryTransport};
     use crate::transport::traits::TransportReceiver;
 
+    /// Every built-in sender says whether its `filters_out` has a `dlq` rule, by
+    /// itself and as a route.
+    #[cfg(feature = "transport-all")]
+    #[tokio::test]
+    async fn every_sender_says_whether_it_has_a_dead_letter_filter() {
+        use serde_json::json;
+        crate::tls::install_default_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.ndjson");
+        for (name, section) in [
+            ("memory", json!({})),
+            ("file", json!({"path": path})),
+            ("pipe", json!({})),
+            ("http", json!({"endpoint": "http://127.0.0.1:1"})),
+            ("grpc", json!({"endpoint": "http://127.0.0.1:1"})),
+            ("otlp", json!({"endpoint": "http://127.0.0.1:1"})),
+            ("syslog", json!({"address": "127.0.0.1:1"})),
+            ("udp", json!({"address": "127.0.0.1:1"})),
+            ("kafka", json!({"brokers": ["127.0.0.1:1"]})),
+        ] {
+            for (action, has_one) in [("dlq", true), ("drop", false)] {
+                let mut section = section.clone();
+                section["filters_out"] = json!([{"expression": "has(dead)", "action": action}]);
+                let config = json!({"type": name, "delivery": "none", name: section});
+                let config = serde_json::from_value(config).unwrap();
+                let sender = AnySender::from_transport_config(&config).await;
+                let sender = sender.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(sender.has_dead_letter_filter(), has_one, "{name} {action}");
+                let routes = std::collections::HashMap::from([("a".into(), sender)]);
+                let by_key = crate::transport::RoutedSender::new(routes, None);
+                assert_eq!(by_key.has_dead_letter_filter(), has_one, "routed {name}");
+            }
+        }
+    }
+
     /// End-to-end round-trip: inject a message, recv via `AnyReceiver`,
     /// assert token wrapping, then commit and verify the memory transport's
     /// committed sequence advances.

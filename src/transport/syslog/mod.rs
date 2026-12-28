@@ -777,12 +777,12 @@ impl TransportSender for SyslogTransport {
         }
     }
 
-    /// A record an outbound `dlq` filter matches, or whose message is over
-    /// `max_message_bytes` on a protocol that does not cut it.
     fn has_dead_letter_filter(&self) -> bool {
         self.filter_engine.has_dlq_filters_out()
     }
 
+    /// A record an outbound `dlq` filter matches, or whose message is over
+    /// `max_message_bytes` on a protocol that does not cut it.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         if self.filter_engine.outbound_dead_letter(&record.payload) {
             return Some(DeadLetterReason::OutboundFilter);

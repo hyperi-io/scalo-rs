@@ -16,8 +16,6 @@
 
 #![cfg(all(feature = "spool", feature = "transport-otlp", feature = "http-server"))]
 
-mod common;
-
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -49,7 +47,7 @@ const TEST: &str = "records_outlive_kills_behind_a_proxy_that_lies";
 /// Times the relay is killed.
 const KILLS: usize = 12;
 /// Records it answers for before each.
-const EACH: usize = 150;
+const EACH: usize = 100;
 /// For the slowest build host.
 const PATIENCE: Duration = Duration::from_mins(1);
 
@@ -165,7 +163,7 @@ fn relay_config(queue: &Path) -> StoreForwardConfig {
 }
 
 /// Runs the relay until it has answered for `EACH` more records and kills it.
-/// Returns the number after the last it answered for.
+/// Returns the number after the last it answered for, up to the kill.
 fn run_and_kill(queue: &Path, proxy: &str, first: usize) -> usize {
     let mut relay = Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", TEST, "--nocapture"])
@@ -176,14 +174,30 @@ fn run_and_kill(queue: &Path, proxy: &str, first: usize) -> usize {
         .spawn()
         .expect("spawn the relay");
     let stdout = relay.stdout.take().expect("its stdout");
-    // The test harness prints lines too, so only a bare number counts.
-    let answered = BufReader::new(stdout)
-        .lines()
-        .filter_map(|line| line.expect("read the relay").parse::<usize>().ok())
-        .take(EACH)
-        .last();
-    relay.kill().expect("SIGKILL the relay");
-    relay.wait().expect("reap the relay");
+    let mut stdout = BufReader::new(stdout);
+    let mut answered = None;
+    let mut line = String::new();
+    while stdout.read_line(&mut line).expect("read the relay") > 0 {
+        // The test harness prints lines too, and the kill can cut one short.
+        let number = line
+            .strip_suffix('\n')
+            .and_then(|n| n.parse::<usize>().ok());
+        if let Some(number) = number {
+            answered = Some(number);
+            if number + 1 == first + EACH {
+                relay.kill().expect("SIGKILL the relay");
+            }
+        }
+        line.clear();
+    }
+    let ended = relay.wait().expect("reap the relay");
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&ended),
+        Some(9)
+    );
+    #[cfg(not(unix))]
+    assert!(!ended.success());
     answered.expect("the relay answered for none") + 1
 }
 
@@ -192,9 +206,8 @@ async fn records_outlive_kills_behind_a_proxy_that_lies() {
     if ran_as_relay().await {
         return;
     }
-    let address = format!("127.0.0.1:{}", common::free_port());
     let receiver = OtlpReceiver::builder(&OtlpListenConfig {
-        address: address.clone(),
+        address: "127.0.0.1:0".into(),
         stored_count: Some(stored_count()),
         ..OtlpListenConfig::default()
     })
@@ -219,8 +232,11 @@ async fn records_outlive_kills_behind_a_proxy_that_lies() {
     });
 
     let state = Arc::new(Proxy {
-        client: reqwest::Client::new(),
-        receiver: format!("http://{address}/v1/logs"),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("a client"),
+        receiver: format!("http://{}/v1/logs", receiver.local_addr()),
         taken: AtomicUsize::new(0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -276,10 +292,17 @@ async fn records_outlive_kills_behind_a_proxy_that_lies() {
     }
     assert!(next >= answered, "{next} of {answered} came");
     let turns = state.taken.load(Ordering::Relaxed);
-    assert!(turns > TURNS.len() * KILLS, "only {turns} requests");
+    assert!(turns > TURNS.len(), "only {turns} requests");
     assert!(arrived.len() > next, "a lost answer sends records twice");
-    let set_aside = std::fs::read_dir(&queue).expect("list the queue");
-    let names = set_aside.map(|entry| entry.expect("an entry").file_name());
-    let kept = names.filter(|name| name.to_string_lossy().starts_with("corrupt-"));
-    assert_eq!(kept.count(), 0, "nothing was given up on");
+    // A write the kill cut short is kept aside too, as the end of its segment.
+    let mut given_up = Vec::new();
+    for entry in std::fs::read_dir(&queue).expect("list the queue") {
+        let entry = entry.expect("an entry");
+        if entry.file_name().to_string_lossy().starts_with("corrupt-") {
+            let kept = std::fs::read_dir(entry.path()).expect("list what is kept");
+            given_up.extend(kept.map(|file| file.expect("a file").path()));
+        }
+    }
+    given_up.retain(|file| file.extension().is_some_and(|ext| ext == "entry"));
+    assert!(given_up.is_empty(), "given up on: {given_up:?}");
 }

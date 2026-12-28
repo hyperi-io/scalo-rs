@@ -19,7 +19,7 @@ let relay = StoreForward::open(&config, Arc::new(sender)).await?;
 relay.store(&batch.records).await?;
 ```
 
-`sender` is any `TransportSender` whose `Ok` means stored: Kafka, gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A sender that confirms nothing logs a warning at open.
+`sender` is any `TransportSender` whose `Ok` means stored: Kafka, gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A sender that confirms nothing logs a warning at open. One with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
 
 ---
 
@@ -35,12 +35,13 @@ The sender's answer for a block decides where its records go:
 | `Reject` or `FilteredDlq` of several | stay, and go again in halves until one is left |
 | `Reject` of one as too large, or its `FilteredDlq` | goes to a `corrupt-*` folder in the path, because its size is all that's left |
 | any other `Reject` of one | stays, and holds the queue |
+| nothing, because its own filter picks a record for a dead-letter queue | stays, and holds the queue |
 
 Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records beside one that was rejected are stored as usual, once and in order. If each of them is taken on its own, the block was too large, and later ones are kept to the size that went.
 
 One record that isn't answered in time gets up to 4 times `send_timeout_ms`. 16 blocks stored in a row double the block again.
 
-An entry damaged on disk goes to a `corrupt-*` folder too ([spool-hold.md](spool-hold.md)), and the queue goes on with the next one.
+An entry damaged on disk goes to a `corrupt-*` folder too, and the queue goes on with the next one. Where its length is damaged, the rest of its segment goes with it ([spool-hold.md](spool-hold.md)). A read that fails, such as on a volume that is away, holds the queue for a minute first.
 
 Delivery is at least once. A restart sends again what the far end stored and this side hadn't removed.
 
@@ -48,7 +49,7 @@ Delivery is at least once. A restart sends again what the far end stored and thi
 
 ## Readiness
 
-The `store_forward` health component follows the disk. A full disk or a failed write is an error to the caller and makes the service unready, and it is checked each second until it takes writes again. A link that is down changes nothing here, so a relay stays in its Service through an outage.
+The `store_forward` health component follows the disk. A full disk or a failed write is an error to the caller and makes the service unready, and it is checked each second until it takes writes again. A disk that fails to read the front entry makes it unready until it can. A link that is down changes nothing here, so a relay stays in its Service through an outage.
 
 A record can still be set aside on a full disk. The `reserve` file in the path holds a full block and 64 KiB for it, and fills up again once there is room.
 

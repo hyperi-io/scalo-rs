@@ -175,6 +175,8 @@ Each `SendResult` variant tells the caller what to do with its records.
 | `FilteredDlq` | scalo's filter or size cap took a record | dead-letters what `dead_letter_reason` names |
 | `Fatal(error)` | the sender itself cannot go on | stops, or keeps the records until it is fixed |
 
+A sender whose `dead_letter_reason` can answer `OutboundFilter` answers true to `has_dead_letter_filter` too, and one that wraps another sender passes both on. [`StoreForward`](../pipeline/store-and-forward.md) goes by it.
+
 `SinkStack` waits out a `RetryAfter`, capped at `max_backoff_ms`, and dead-letters a rejected record. A rejected batch names no record, so it sends the batch again one record at a time to find it. A deadline that passes in `send_batch_by` answers `Backpressured`, because the records may or may not have landed.
 
 `scalo::backoff::Backoff` is the schedule the in-tree retry loops use. `next_delay(failures, hint)` takes the destination's wait in place of its own, up to the ceiling, `delays()` yields the waits as an endless iterator for a loop such as `backon`'s, and `parse_retry_after` reads an HTTP `Retry-After` header.

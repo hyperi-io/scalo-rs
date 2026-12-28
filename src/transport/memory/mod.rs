@@ -240,11 +240,11 @@ impl TransportBase for MemoryTransport {
 }
 
 impl TransportSender for MemoryTransport {
-    /// A record an outbound `dlq` filter matches.
     fn has_dead_letter_filter(&self) -> bool {
         self.filter_engine.has_dlq_filters_out()
     }
 
+    /// A record an outbound `dlq` filter matches.
     fn dead_letter_reason(
         &self,
         record: &super::work_batch::Record,

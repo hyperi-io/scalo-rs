@@ -332,42 +332,47 @@ async fn a_filters_dead_letter_never_leaves_the_queue() {
     assert!(relay.takes_records());
 }
 
-/// A segment that can't be read for now is waited for, and its records arrive
-/// once it can.
-#[cfg(unix)]
+/// A disk that fails to read holds the queue and fails readiness, and what it
+/// gives back in time isn't set aside. After that the front entry is, and those
+/// behind it arrive. The first record can go twice, because a sent entry isn't
+/// removed while reads fail.
 #[tokio::test]
-async fn a_segment_away_for_a_moment_keeps_its_records() {
+async fn a_disk_that_fails_to_read_holds_the_queue_for_a_while() {
     use crate::yaque::fault;
 
-    let dir = tempdir().unwrap();
-    let config = StoreForwardConfig {
-        max_block_bytes: encoded_len(&record("second")) as u64,
-        ..quick(dir.path())
-    };
-    let mut spool = Spool::open(config.spool().segment_bytes(1)).await.unwrap();
-    for payload in ["first", "second", "third"] {
-        spool.push(&encode(&[record(payload)])).await.unwrap();
+    let block = encoded_len(&record("second")) as u64;
+    for (unreadable, kept) in [(UNREADABLE, 0), (Duration::from_millis(500), 1)] {
+        let dir = tempdir().unwrap();
+        let config = StoreForwardConfig {
+            max_block_bytes: block,
+            ..quick(dir.path())
+        };
+        // A segment for each, so that each has a read of its own.
+        let mut spool = Spool::open(config.spool().segment_bytes(1)).await.unwrap();
+        for payload in ["first", "second", "third"] {
+            spool.push(&encode(&[record(payload)])).await.unwrap();
+        }
+        spool.close().await.unwrap();
+        let far = FarEnd::new(false);
+        let relay = StoreForward::open_with(&config, Arc::clone(&far), unreadable)
+            .await
+            .unwrap();
+        until(|| far.tries.load(Ordering::Relaxed) > 0).await;
+        fault::fail_reads(true);
+        far.is_up.store(true, Ordering::Relaxed);
+        until(|| fault::failed_reads() > 2).await;
+        assert_eq!(far.stored(1).await, ["first"]);
+        assert!(!relay.takes_records());
+        assert_eq!(set_aside(dir.path()).len(), 0);
+        until(|| set_aside(dir.path()).len() == kept).await;
+        fault::fail_reads(false);
+        until(|| far.stored.lock().iter().any(|p| p == "third")).await;
+        let mut arrived = far.stored.lock().clone();
+        arrived.dedup();
+        assert_eq!(arrived, ["first", "second", "third"]);
+        until(|| relay.takes_records()).await;
+        assert_eq!(set_aside(dir.path()).len(), kept);
     }
-    spool.close().await.unwrap();
-    let far = FarEnd::new(false);
-    let _relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
-    until(|| far.tries.load(Ordering::Relaxed) > 0).await;
-    let (segment, hidden) = (dir.path().join("1.q"), dir.path().join("hidden"));
-    tokio::fs::rename(&segment, &hidden).await.unwrap();
-    // It opens as a file does, then fails to read with EISDIR.
-    tokio::fs::create_dir(&segment).await.unwrap();
-    far.is_up.store(true, Ordering::Relaxed);
-    far.stored(1).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(set_aside(dir.path()).len(), 0);
-    // EIO is what a damaged sector gives, and a volume that went away.
-    fault::fail_reads(true);
-    tokio::fs::remove_dir(&segment).await.unwrap();
-    tokio::fs::rename(&hidden, &segment).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(set_aside(dir.path()).len(), 0);
-    fault::fail_reads(false);
-    assert_eq!(far.stored(3).await, ["first", "second", "third"]);
 }
 
 /// A damaged entry between good ones is set aside, and those behind it arrive.

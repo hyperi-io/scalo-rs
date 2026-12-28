@@ -389,6 +389,11 @@ pub trait TransportSender: TransportBase {
 
     /// Whether an outbound filter of this sender picks records for a dead-letter
     /// queue. Every in-tree sender answers from its `filters_out`.
+    ///
+    /// Answer true where [`dead_letter_reason`](Self::dead_letter_reason) can be
+    /// `OutboundFilter`, and pass the question on where this sender wraps
+    /// another. `StoreForward` has nowhere to put
+    /// such a record, so it opens no sender that says true.
     fn has_dead_letter_filter(&self) -> bool {
         false
     }

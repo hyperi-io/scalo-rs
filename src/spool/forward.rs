@@ -226,6 +226,14 @@ impl StoreForward {
         config: &StoreForwardConfig,
         sender: Arc<S>,
     ) -> Result<Self, SpoolError> {
+        Self::open_with(config, sender, UNREADABLE).await
+    }
+
+    async fn open_with<S: Sender + 'static>(
+        config: &StoreForwardConfig,
+        sender: Arc<S>,
+        unreadable: Duration,
+    ) -> Result<Self, SpoolError> {
         config.validate()?;
         if sender.has_dead_letter_filter() {
             return Err(SpoolError::Queue(format!(
@@ -257,6 +265,7 @@ impl StoreForward {
             loaded: Loaded::default(),
             search: None,
             streak: 0,
+            unreadable,
             unreadable_since: None,
             is_reserve_short,
             spool,
@@ -266,7 +275,11 @@ impl StoreForward {
             send_limit: Duration::from_millis(config.send_timeout_ms),
             unkept: None,
             config: config.clone(),
-            disk: Arc::clone(&disk),
+            disk: Disk {
+                takes: true,
+                gives: true,
+                is_ok: Arc::clone(&disk),
+            },
             closing: closing.clone(),
             sending: JoinSet::new(),
             retry_at: None,
@@ -336,8 +349,8 @@ impl StoreForward {
         answer.await.map_err(closed)?
     }
 
-    /// Whether the disk took the last write. It's what readiness goes by, and a
-    /// link that is down doesn't change it.
+    /// Whether the disk took the last write and gives back what it holds. It's
+    /// what readiness goes by, and a link that is down doesn't change it.
     #[must_use]
     pub fn takes_records(&self) -> bool {
         self.disk.load(Ordering::Relaxed)
@@ -430,6 +443,23 @@ struct Search {
     fits: u64,
 }
 
+/// What the disk last did.
+struct Disk {
+    /// Whether it took a write.
+    takes: bool,
+    /// Whether it gave the front entry back.
+    gives: bool,
+    /// Both, for readiness.
+    is_ok: Arc<AtomicBool>,
+}
+
+impl Disk {
+    fn report(&self) {
+        self.is_ok
+            .store(self.takes && self.gives, Ordering::Relaxed);
+    }
+}
+
 /// Owns the queue. Nothing else reads or writes it.
 struct Task<S> {
     spool: Spool,
@@ -452,11 +482,13 @@ struct Task<S> {
     send_limit: Duration,
     /// The front record, encoded, while it's still to be set aside.
     unkept: Option<Vec<u8>>,
+    /// How long that has to go on for the front entry to be taken as damaged.
+    unreadable: Duration,
     /// Since when the disk fails to read the front entry.
     unreadable_since: Option<Instant>,
     /// Whether the reserve is less than a full block.
     is_reserve_short: bool,
-    disk: Arc<AtomicBool>,
+    disk: Disk,
     closing: CancellationToken,
     /// The one block out, in a task of its own so a sync doesn't hold it up.
     sending: JoinSet<Block>,
@@ -478,7 +510,7 @@ impl<S: Sender + 'static> Task<S> {
             }
             // An entry was set aside or held no records, so the next is due.
             let is_due = self.is_due();
-            let checking = self.is_reserve_short || !self.disk.load(Ordering::Relaxed);
+            let checking = self.is_reserve_short || !self.disk.takes;
             let retry_at = self.retry_at;
             tokio::select! {
                 () = closing.cancelled() => break,
@@ -499,8 +531,8 @@ impl<S: Sender + 'static> Task<S> {
                     if retry_at.is_some() => self.retry_at = None,
                 () = tokio::time::sleep_until(self.check_at), if checking => {
                     self.check_disk().await;
-                    let is_ok = self.disk.load(Ordering::Relaxed);
-                    self.check_at = Instant::now() + if is_ok { RESERVE_CHECK } else { DISK_CHECK };
+                    let next = if self.disk.takes { RESERVE_CHECK } else { DISK_CHECK };
+                    self.check_at = Instant::now() + next;
                 }
                 () = std::future::ready(()), if is_due => {}
             }
@@ -571,7 +603,8 @@ impl<S: Sender + 'static> Task<S> {
 
     /// Whether the disk takes records, logged when that changes.
     fn note_disk(&mut self, error: Option<&SpoolError>) {
-        let was_ok = self.disk.swap(error.is_none(), Ordering::Relaxed);
+        let was_ok = std::mem::replace(&mut self.disk.takes, error.is_none());
+        self.disk.report();
         match error {
             Some(e) if was_ok => {
                 self.check_at = Instant::now() + DISK_CHECK;
@@ -582,11 +615,18 @@ impl<S: Sender + 'static> Task<S> {
         }
     }
 
+    /// Whether the disk gives the front entry back. A failed read is logged where
+    /// it happens.
+    fn note_read(&mut self, gives: bool) {
+        self.disk.gives = gives;
+        self.disk.report();
+    }
+
     /// Whether a disk that stopped taking records takes them again. No caller
     /// comes while the relay isn't ready, so nothing else would find out. Then
     /// the reserve is made whole.
     async fn check_disk(&mut self) {
-        if !self.disk.load(Ordering::Relaxed) && !self.takes_a_block().await {
+        if !self.disk.takes && !self.takes_a_block().await {
             return;
         }
         if self.is_reserve_short {
@@ -684,7 +724,8 @@ impl<S: Sender + 'static> Task<S> {
                 tracing::error!(error = %e, "can't read the store and forward queue");
                 if may_pass(&e) {
                     let since = *self.unreadable_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() < UNREADABLE {
+                    if since.elapsed() < self.unreadable {
+                        self.note_read(false);
                         self.note_link(false);
                         return self.wait(None);
                     }
@@ -693,6 +734,7 @@ impl<S: Sender + 'static> Task<S> {
             }
         };
         self.unreadable_since = None;
+        self.note_read(true);
         if entries.is_empty() {
             self.is_drained = true;
             return;
@@ -890,6 +932,7 @@ impl<S: Sender + 'static> Task<S> {
                     let gave = tokio::task::spawn_blocking(move || reserve::give(&path, 0)).await;
                     self.is_reserve_short |= matches!(gave, Ok(Ok(true)));
                 }
+                self.note_read(false);
                 self.note_link(false);
                 self.wait(None);
             }
