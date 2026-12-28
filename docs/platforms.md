@@ -8,7 +8,7 @@ Linux is scalo's core platform: the DFE services run there, and every feature do
 | Shutdown signals | SIGTERM and SIGINT | SIGTERM and SIGINT | Ctrl+C, a console close and a system shutdown |
 | Config reload | file change, SIGHUP and the periodic timer | the same | file change and the periodic timer, with no SIGHUP |
 | Spool directory fsync | flushed after a segment is created or renamed | the same, skipping the sealed system volume's refusal | none exists, so the segment's own flush is the last step |
-| Spool lock | an OS lock on the lock file, dropped with a dead process | the same | the same |
+| Spool lock | an OS lock on the directory and its lock files, dropped with a dead process | the same | an OS lock on the lock files |
 | Spool directory mode | `0700` | `0700` | the folder's ACL |
 | `disk_aware` free space | `statvfs` | `statvfs` | `GetDiskFreeSpaceExW` |
 | Process metrics | CPU, memory, start time, `process_open_fds` | CPU, memory, start time | CPU, memory, start time, `process_open_handles` |

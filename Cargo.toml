@@ -19,8 +19,8 @@ documentation = "https://docs.rs/scalo"
 # The crates.io page. README.md stays the GitHub front page.
 readme = "docs/crate.md"
 publish = true
-keywords = ["data-plane", "backpressure", "observability", "kafka", "autoscaling"]
-categories = ["asynchronous", "config", "network-programming", "concurrency", "development-tools"]
+keywords = ["config", "devops", "observability", "kubernetes", "post-quantum"]
+categories = ["asynchronous", "config", "network-programming", "command-line-interface", "development-tools"]
 exclude = [".claude/", ".github/", "ci/", "ai/", "docs/", "examples/", "benches/", "scripts/", "charts/", "fuzz/"]
 
 [package.metadata.docs.rs]

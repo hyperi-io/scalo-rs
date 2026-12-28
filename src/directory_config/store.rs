@@ -533,11 +533,8 @@ pub(crate) async fn load_all_tables(
     )
     .await?;
 
-    // Swap cache contents
-    {
-        let mut cache_w = cache.write();
-        *cache_w = new_cache;
-    }
+    // Kept past the lock, which a reader waits on while the old tables are freed.
+    let _old = std::mem::replace(&mut *cache.write(), new_cache);
     {
         let mut ts_w = timestamps.write();
         *ts_w = new_timestamps;
@@ -798,6 +795,40 @@ mod tests {
 
     fn table(text: &str) -> DirectoryConfigResult<serde_json::Value> {
         parse_table(text, Path::new("test.yaml"))
+    }
+
+    /// An edit whose caller goes away while a reader has the cache is committed.
+    #[cfg(feature = "directory-config-git")]
+    #[tokio::test]
+    async fn a_cancelled_edit_is_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let store = DirectoryConfigStore::new(DirectoryConfigStoreConfig {
+            directory: dir.path().to_path_buf(),
+            git_enabled: true,
+            git_push: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        std::thread::scope(|scope| {
+            let (reading, is_reading) = std::sync::mpsc::channel();
+            let cache = &store.cache;
+            scope.spawn(move || {
+                let _cache = cache.read();
+                reading.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
+            is_reading.recv().unwrap();
+            let edit = std::pin::pin!(store.set("limits", "max", 7.into(), None));
+            let mut waiting = std::task::Context::from_waker(std::task::Waker::noop());
+            // Its caller goes away here, the commit running or done.
+            let _ = edit.poll(&mut waiting);
+        });
+        // Free once the commit is done.
+        drop(store.commits.lock().await);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_name("limits.yaml").is_some(), "the edit is in git");
     }
 
     #[test]
