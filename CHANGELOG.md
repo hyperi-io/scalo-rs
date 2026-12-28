@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.0](https://github.com/hyperi-io/scalo-rs/compare/v2.14.92...v2.15.0) (2026-12-28)
+
+### Features
+
+* receive OTLP and send one way over UDP ([c9f8344](https://github.com/hyperi-io/scalo-rs/commit/c9f8344917ed4c9b9bd7138a412030110c0ed173)), closes [#76](https://github.com/hyperi-io/scalo-rs/issues/76) [#782](https://github.com/hyperi-io/scalo-rs/issues/782) [#1020](https://github.com/hyperi-io/scalo-rs/issues/1020)
+
 ## [2.14.92](https://github.com/hyperi-io/scalo-rs/compare/v2.14.91...v2.14.92) (2026-12-28)
 
 ### Bug Fixes
