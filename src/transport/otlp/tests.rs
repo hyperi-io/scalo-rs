@@ -1062,7 +1062,7 @@ const METRIC_CASES: &[MetricCase] = &[
         GRPC,
         Answer::Grpc(Code::Unauthenticated, None),
         false,
-        Some("Unauthenticated: collector says no"),
+        Some("Unauthenticated: its text isn't shown"),
     ),
     (
         "grpc collector down",

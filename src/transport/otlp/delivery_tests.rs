@@ -584,6 +584,8 @@ async fn a_rotated_token_file_is_picked_up() {
         let sender = OtlpTransport::new(&config).unwrap();
         let block = records(&["{}"]);
         let refused = sender.send_batch(&block).await;
+        let text = format!("{refused:?}");
+        assert!(!text.contains("who are you"), "it may be the token: {text}");
         assert_eq!(
             kinds(&[refused]),
             ["Fatal(Config("],
@@ -596,6 +598,119 @@ async fn a_rotated_token_file_is_picked_up() {
         let held = ["Backpressured"; 2];
         assert_eq!(kinds(&[first, second]), held, "{protocol:?}");
         assert!(sender.send_batch(&block).await.is_ok(), "{protocol:?}");
+    }
+}
+
+/// The app's own reader takes the place of a plain read. What it turns down fails
+/// the build, and later leaves the last value in use.
+#[tokio::test]
+async fn an_app_reads_its_header_files_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    for protocol in PROTOCOLS {
+        tokio::fs::write(&path, "old").await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let came = Arc::clone(&seen);
+        let stub = Stub::new(move |_, authorization| {
+            let value = authorization.unwrap_or_default().to_string();
+            came.lock().unwrap().push(value);
+            Reply::Plain
+        });
+        let file = HeaderFile {
+            path: path.clone(),
+            prefix: String::new(),
+        };
+        let config = OtlpConfig {
+            header_files: [("authorization".to_string(), file)].into(),
+            ..config(protocol, stub.serve(protocol).await)
+        };
+        let is_private = Arc::new(AtomicBool::new(false));
+        let build = || {
+            let is_private = Arc::clone(&is_private);
+            let read = move |path: &std::path::Path| {
+                if !is_private.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other("anyone can read it"));
+                }
+                let text = std::fs::read_to_string(path)?; // allow-sync-in-async: a plain function
+                Ok(text.to_uppercase())
+            };
+            OtlpTransport::builder(&config).header_reader(read).build()
+        };
+        let refused = build().err().unwrap().to_string();
+        assert!(refused.contains("anyone can read it"), "{refused}");
+        is_private.store(true, Ordering::Relaxed);
+        let sender = build().unwrap();
+        tokio::fs::write(&path, "new").await.unwrap();
+        for private in [false, true] {
+            is_private.store(private, Ordering::Relaxed);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            assert_eq!(sender.refresh(Check::Now, deadline).await, private);
+            assert!(sender.send_batch(&records(&["{}"])).await.is_ok());
+        }
+        assert_eq!(*seen.lock().unwrap(), ["OLD", "NEW"], "{protocol:?}");
+    }
+}
+
+/// An answer that breaks off may have said that records were refused, so they are
+/// sent again. A whole one that isn't an OTLP answer took them.
+#[tokio::test]
+async fn an_answer_cut_short_is_no_delivery() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    for (declared, want) in [(10, "Backpressured"), (3, "Ok")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let is_whole = |request: &[u8]| {
+                let text = String::from_utf8_lossy(request).to_lowercase();
+                let end = request.windows(4).position(|at| at == b"\r\n\r\n");
+                let len = text.split_once("content-length: ").and_then(|(_, rest)| {
+                    let (len, _) = rest.split_once("\r\n")?;
+                    len.parse::<usize>().ok()
+                });
+                end.zip(len)
+                    .is_some_and(|(end, len)| request.len() == end + 4 + len)
+            };
+            while !is_whole(&request) {
+                assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+            }
+            let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {declared}\r\n\r\n\u{1}ab");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+        let sender = OtlpTransport::new(&config(OtlpProtocol::Http, addr)).unwrap();
+        let sent = sender.send_batch(&records(&["{}"])).await;
+        assert_eq!(kinds(&[sent]), [want], "{declared} bytes declared");
+    }
+}
+
+/// A TLS failure inside the tunnel ends the proxy's refusal: the proxy opened it.
+#[cfg(feature = "transport-http")]
+#[tokio::test]
+async fn a_tls_failure_ends_a_proxys_refusal() {
+    use crate::transport::proxy::test_front::{opening_proxy, tls_front};
+
+    for (protocol, alpn) in PROTOCOLS.into_iter().zip([b"h2".as_slice(), b"http/1.1"]) {
+        let stub = Stub::new(|_, _| Reply::Plain);
+        let (untrusted, _) = tls_front(stub.serve(protocol).await, &[alpn]).await;
+        let (proxy, is_open) = opening_proxy(untrusted).await;
+        let sender = OtlpTransport::new(&OtlpConfig {
+            endpoint: "https://localhost".to_string(),
+            protocol,
+            proxy: ProxyConfig::Url(proxy.into()),
+            ..OtlpConfig::default()
+        })
+        .unwrap();
+        for (opens, want, fault) in [
+            (false, "Backpressured", Some(LinkFault::ProxyRefused)),
+            (true, "Fatal(Config(", None),
+        ] {
+            is_open.store(opens, Ordering::Relaxed);
+            let sent = sender.send_batch(&records(&["{}"])).await;
+            assert_eq!(kinds(&[sent]), [want], "{protocol:?}");
+            assert_eq!(sender.link_fault(), fault, "{protocol:?}");
+        }
     }
 }
 

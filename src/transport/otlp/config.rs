@@ -7,7 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -403,12 +403,16 @@ impl OtlpConfig {
             .map_err(|e| TransportError::Config(format!("OTLP: {e}")))
     }
 
-    /// `headers` with the values of `header_files` as the files are now.
+    /// `headers` with the values of `header_files` as `read` finds them now.
     ///
     /// # Errors
     ///
-    /// `TransportError::Config` for a file that can't be read as text, or holds none.
-    pub(super) fn read_headers(&self) -> TransportResult<BTreeMap<String, SensitiveString>> {
+    /// `TransportError::Config` for a file that `read` fails on, or that holds no
+    /// text.
+    pub(super) fn read_headers(
+        &self,
+        read: &dyn Fn(&Path) -> std::io::Result<String>,
+    ) -> TransportResult<BTreeMap<String, SensitiveString>> {
         let mut headers = self.headers.clone();
         for (name, HeaderFile { path, prefix }) in &self.header_files {
             let refuse = |why: &str| {
@@ -417,7 +421,7 @@ impl OtlpConfig {
                     path.display()
                 ))
             };
-            let text = std::fs::read_to_string(path)
+            let text = read(path)
                 .map(zeroize::Zeroizing::new)
                 .map_err(|e| refuse(&e.to_string()))?;
             if text.trim().is_empty() {

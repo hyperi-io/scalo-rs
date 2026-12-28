@@ -341,7 +341,7 @@ impl SyslogReceiver {
         #[cfg(feature = "governor")] pressure: Option<Arc<crate::governor::UnifiedPressure>>,
     ) -> TransportResult<Self> {
         let addresses = config.addresses()?;
-        let ip_filter = Arc::new(IpFilter::new(&config.ip_filter)?);
+        let ip_filter = Arc::new(IpFilter::new(&config.ip_filter, "syslog listen")?);
         let tls = match &config.tls {
             Some(tls) => Some(
                 ServerTls::load_with(

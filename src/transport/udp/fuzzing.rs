@@ -59,9 +59,13 @@ pub fn take_packets(data: &[u8]) {
         }
         assembler.tick(now);
     }
-    for _ in 0..2 {
-        now += Duration::from_mins(2);
-        assembler.tick(now);
+    if data.len().is_multiple_of(2) {
+        assembler.close(now);
+    } else {
+        for _ in 0..2 {
+            now += Duration::from_mins(2);
+            assembler.tick(now);
+        }
     }
     assert_eq!(budget.available(), BUDGET, "a message kept its room");
 }

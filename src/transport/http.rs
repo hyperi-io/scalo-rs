@@ -804,6 +804,14 @@ impl HttpTransport {
             ));
         }
 
+        // Fail loud on bad filter config -- silently disabling filters
+        // turns a misconfigured `drop` / `dlq` rule into a permanent pass.
+        let filter_engine = super::filter::TransportFilterEngine::new(
+            &config.filters_in,
+            &config.filters_out,
+            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+        )?;
+
         #[cfg(feature = "http-server")]
         let pending = config
             .listen
@@ -894,14 +902,6 @@ impl HttpTransport {
             listen = ?config.listen,
             "HTTP transport opened"
         );
-
-        // Fail loud on bad filter config -- silently disabling filters
-        // turns a misconfigured `drop` / `dlq` rule into a permanent pass.
-        let filter_engine = super::filter::TransportFilterEngine::new(
-            &config.filters_in,
-            &config.filters_out,
-            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
-        )?;
 
         let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
 
@@ -3357,6 +3357,45 @@ pub(in crate::transport) mod tests {
 
         let result = transport.recv(10).await;
         assert!(result.is_err());
+    }
+
+    /// A receiver that can't bind, or whose filter doesn't compile, adds no source
+    /// to the shared governor.
+    #[cfg(all(feature = "governor", feature = "http-server"))]
+    #[tokio::test]
+    async fn only_a_running_receiver_counts_on_the_governor() {
+        use crate::governor::{Hysteresis, UnifiedPressure};
+        use crate::transport::filter::{FilterAction, FilterRule};
+
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = (taken.local_addr().unwrap().to_string(), taken);
+        let bad = FilterRule {
+            expression: "(".to_string(),
+            action: FilterAction::Drop,
+        };
+        for (listen, filters_in, want) in [
+            (taken.0.as_str(), vec![], 0),
+            ("127.0.0.1:0", vec![bad], 0),
+            ("127.0.0.1:0", vec![], 1),
+        ] {
+            let pressure = Arc::new(UnifiedPressure::new(
+                Vec::new(),
+                Hysteresis::new(0.8, 0.6).unwrap(),
+            ));
+            let config = HttpTransportConfig {
+                listen: Some(listen.to_string()),
+                filters_in,
+                ..Default::default()
+            };
+            let started = HttpTransport::builder(&config)
+                .acknowledgements(AcknowledgementsConfig::new(true))
+                .armed(true)
+                .pressure(Arc::clone(&pressure))
+                .start()
+                .await;
+            assert_eq!(started.is_ok(), want == 1, "{listen}");
+            assert_eq!(pressure.source_count(), want, "{listen}");
+        }
     }
 
     /// With a pressure governor pinned HIGH, the ingest handler sheds with

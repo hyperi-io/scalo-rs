@@ -12,7 +12,7 @@
 use scalo::deployment::test_support::shared_service::{self, OwnedContainer};
 use scalo::transport::kafka::test_support::{KAFKA_PORT, kafka_spec, shared_kafka};
 
-use super::SUITE;
+use super::{SUITE, free_port};
 
 /// The run's shared broker's bootstrap address.
 pub async fn shared_bootstrap() -> String {
@@ -113,25 +113,4 @@ async fn docker_on(node: &OwnedContainer, verb: &'static str) {
 /// produce to it is delivered.
 pub async fn restart(node: &OwnedContainer) {
     docker_on(node, "start").await;
-}
-
-/// The ports [`free_port`] gives: below the range outgoing connections and
-/// `:0` binds take theirs from, 20 to a process by its pid.
-const PORT_BASE: u32 = 14_000;
-const PORT_WINDOW: u32 = 20;
-const PORT_WINDOWS: u32 = 300;
-
-/// A loopback port nothing holds, for a broker that starts later or keeps it
-/// across a restart.
-pub fn free_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let window = PORT_BASE + std::process::id() % PORT_WINDOWS * PORT_WINDOW;
-    for _ in 0..PORT_WINDOW {
-        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let port = u16::try_from(window + next % PORT_WINDOW).expect("under 65536");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port from {window}");
 }

@@ -53,15 +53,24 @@ pub(crate) struct IpFilter {
 }
 
 impl IpFilter {
-    /// Compile `config`.
+    /// Compile `config`, whose `cidrs` aren't read while it is disabled.
     ///
     /// # Errors
     ///
-    /// `TransportError::Config` for an entry that is not a CIDR, an address or
-    /// a range name, for a prefix length on an IPv4-mapped IPv6 address, and
-    /// for an allowlist with none, which would take no sender.
-    pub(crate) fn new(config: &IpFilterConfig) -> TransportResult<Self> {
-        let fail = |what: String| TransportError::Config(format!("ip_filter: {what}"));
+    /// `TransportError::Config`, naming `listener`, for an entry that is not a
+    /// CIDR, an address or a range name, for a prefix length on an IPv4-mapped
+    /// IPv6 address, and for an allowlist with none, which would take no sender.
+    pub(crate) fn new(config: &IpFilterConfig, listener: &str) -> TransportResult<Self> {
+        if config.mode == IpFilterMode::Disabled {
+            return Ok(Self { rule: None });
+        }
+        let fail = |what: String| TransportError::Config(format!("{listener}: ip_filter: {what}"));
+        if config.mode == IpFilterMode::Allowlist && config.cidrs.is_empty() {
+            return Err(fail(
+                "an allowlist with no cidrs takes no sender: list them, or set mode: disabled"
+                    .into(),
+            ));
+        }
         let set = IpSet::new(config.cidrs.iter().map(|cidr| cidr.trim())).map_err(|e| {
             let index = match e {
                 IpSetError::Entry { index, .. } | IpSetError::MappedPrefix { index } => index,
@@ -70,17 +79,9 @@ impl IpFilter {
             let cidr = config.cidrs.get(index).map_or("", String::as_str);
             fail(format!("`{cidr}`: {e}"))
         })?;
-        let rule = match config.mode {
-            IpFilterMode::Disabled => None,
-            IpFilterMode::Allowlist if config.cidrs.is_empty() => {
-                return Err(fail(
-                    "an allowlist with no cidrs takes no sender: list them, or set mode: disabled"
-                        .into(),
-                ));
-            }
-            mode => Some((mode, set)),
-        };
-        Ok(Self { rule })
+        Ok(Self {
+            rule: Some((config.mode, set)),
+        })
     }
 
     /// Whether traffic from `ip` is taken. An IPv4-mapped IPv6 address, as a
@@ -99,10 +100,8 @@ mod tests {
     use super::*;
 
     fn filter(mode: IpFilterMode, cidrs: &[&str]) -> TransportResult<IpFilter> {
-        IpFilter::new(&IpFilterConfig {
-            mode,
-            cidrs: cidrs.iter().map(ToString::to_string).collect(),
-        })
+        let cidrs = cidrs.iter().map(ToString::to_string).collect();
+        IpFilter::new(&IpFilterConfig { mode, cidrs }, "a listener")
     }
 
     /// Each mode takes the senders it should, IPv4 and IPv6, an IPv4-mapped
@@ -145,15 +144,15 @@ mod tests {
 
     /// An entry that is no CIDR, address or range name, a prefix on an
     /// IPv4-mapped address, and an allowlist with none, are refused naming the
-    /// fault. A disabled filter with no CIDRs is fine.
+    /// fault. A disabled filter reads none.
     #[test]
     fn a_filter_that_cannot_work_is_refused() {
         // (mode, cidrs, error text, or None when it builds)
-        let cases: [(IpFilterMode, &[&str], Option<&str>); 6] = [
+        let cases: [(IpFilterMode, &[&str], Option<&str>); 7] = [
             (
                 IpFilterMode::Allowlist,
                 &[],
-                Some("an allowlist with no cidrs"),
+                Some("a listener: ip_filter: an allowlist with no cidrs"),
             ),
             (
                 IpFilterMode::Allowlist,
@@ -168,6 +167,7 @@ mod tests {
             (IpFilterMode::Denylist, &["10.0.0.1"], None),
             (IpFilterMode::Denylist, &[], None),
             (IpFilterMode::Disabled, &[], None),
+            (IpFilterMode::Disabled, &["10.0.0/8"], None),
         ];
         for (mode, cidrs, want) in cases {
             let got = filter(mode, cidrs).err().map(|e| e.to_string());

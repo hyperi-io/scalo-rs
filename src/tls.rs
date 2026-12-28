@@ -262,7 +262,8 @@ pub fn install_default_provider() -> bool {
     installed
 }
 
-/// Whether `url` is an `https://` URL, in any case.
+/// Whether a URL parser reads `url` as `https`. It ignores case, spaces before
+/// the scheme, tabs and newlines anywhere, and how many slashes follow.
 #[cfg(any(
     feature = "secrets-vault",
     feature = "transport-http",
@@ -273,10 +274,12 @@ pub fn install_default_provider() -> bool {
     feature = "otel-tracing"
 ))]
 pub(crate) fn is_https(url: &str) -> bool {
-    // The URL parser drops these too.
-    url.trim_start()
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    url.trim_start_matches(|c| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(6)
+        .map(|c| c.to_ascii_lowercase())
+        .eq("https:".chars())
 }
 
 /// The rustls error in `error` or its causes: a certificate, name or key pin
@@ -361,6 +364,26 @@ pub fn warn_if_downgraded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As reqwest reads them, so no `https` URL is taken for plain text.
+    #[cfg(feature = "dlq-http")]
+    #[test]
+    fn https_is_told_as_a_url_parser_tells_it() {
+        for (url, want) in [
+            ("https://a.example", true),
+            (" \u{1}HTTPS://a.example", true),
+            ("ht\ttps://a.example", true),
+            ("\nhttps:\n//a.example", true),
+            ("https:/a.example", true),
+            ("https:a.example", true),
+            ("http://a.example/https://", false),
+            ("httpsx://a.example", false),
+            ("", false),
+        ] {
+            let parsed = reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https");
+            assert_eq!((is_https(url), parsed), (want, want), "{url:?}");
+        }
+    }
 
     /// A rustls error is found bare, inside an `io::Error`, and further down a
     /// chain, and an error with none in it gives `None`.

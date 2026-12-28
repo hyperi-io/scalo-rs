@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
@@ -88,6 +88,10 @@ impl UdpReceiver {
     /// `TransportError::Config` for a setting out of range or an inbound filter
     /// that does not compile, and `TransportError::Connection` for an address
     /// that cannot be bound.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
     pub fn new(config: &UdpListenConfig) -> TransportResult<Self> {
         Self::start(
             config,
@@ -117,7 +121,7 @@ impl UdpReceiver {
         #[cfg(feature = "governor")] pressure: Option<Arc<crate::governor::UnifiedPressure>>,
     ) -> TransportResult<Self> {
         let address = config.validate()?;
-        let filter = IpFilter::new(&config.ip_filter)?;
+        let filter = IpFilter::new(&config.ip_filter, "udp listen")?;
         let filter_engine = TransportFilterEngine::new(
             &config.filters_in,
             &[],
@@ -211,13 +215,9 @@ impl Reader {
         loop {
             let read = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return,
+                () = shutdown.cancelled() => break,
                 Some(done) = self.decoding.join_next() => {
-                    match done {
-                        Ok((finished, records)) => self.finish(finished, records),
-                        Err(e) => tracing::error!(error = %e, "a one-way UDP message wasn't read"),
-                    }
-                    self.decode();
+                    self.decoded(done);
                     Ok(())
                 }
                 _ = ticks.tick() => {
@@ -230,9 +230,25 @@ impl Reader {
                 if errors.due() {
                     tracing::warn!(error = %e, "one-way UDP: receive failed, pausing");
                 }
-                tokio::time::sleep(ERROR_PAUSE).await;
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(ERROR_PAUSE) => {}
+                }
             }
         }
+        while let Some(done) = self.decoding.join_next().await {
+            self.decoded(done);
+        }
+        self.assembler.close(Instant::now());
+    }
+
+    /// Queue a large message that was read, and start on the next.
+    fn decoded(&mut self, done: Result<(Finished, Option<Records>), JoinError>) {
+        match done {
+            Ok((finished, records)) => self.finish(finished, records),
+            Err(e) => tracing::error!(error = %e, "a one-way UDP message wasn't read"),
+        }
+        self.decode();
     }
 
     /// Take the packets that are ready.
@@ -291,6 +307,8 @@ impl Reader {
         let sender = Bytes::copy_from_slice(records.sender.as_bytes());
         let each = records.list.into_iter().map(|mut record| {
             record.headers.retain(|(header, _)| **header != *name);
+            // Not double, which the room it holds doesn't cover.
+            record.headers.reserve_exact(1);
             record.headers.push((Arc::clone(&name), sender.clone()));
             let seq = self.sequence;
             self.sequence += 1;
@@ -313,14 +331,14 @@ impl Meter for UdpReceiver {
 }
 
 impl TransportBase for UdpReceiver {
-    /// Stop taking packets, keeping the records already queued for
-    /// [`recv`](TransportReceiver::recv). The address is free once it returns.
-    /// Idempotent.
+    /// Stop taking packets, keeping every whole message's records for
+    /// [`recv`](TransportReceiver::recv) and counting the rest as lost. The
+    /// address is free once it returns. Idempotent.
     async fn close(&self) -> TransportResult<()> {
         self.lifecycle.close();
         self.shutdown.cancel();
-        self.inbox.lock().await.close();
         self.socket_gone.cancelled().await;
+        self.inbox.lock().await.close();
         Ok(())
     }
 

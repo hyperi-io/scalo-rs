@@ -740,6 +740,7 @@ fn wasm(registry: &MetricRegistry) {
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-proxy",
+    feature = "transport-udp",
     feature = "dlq",
     feature = "dlq-http",
     feature = "io",

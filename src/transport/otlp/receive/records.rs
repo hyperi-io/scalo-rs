@@ -72,6 +72,14 @@ pub fn body_bytes(body: Option<AnyValue>) -> (Bytes, OtlpBodyKind) {
     }
 }
 
+/// Whether `request` has any log record.
+pub(super) fn has_records(request: &ExportLogsServiceRequest) -> bool {
+    let scopes = request.resource_logs.iter().flat_map(|r| &r.scope_logs);
+    scopes
+        .into_iter()
+        .any(|scope| !scope.log_records.is_empty())
+}
+
 /// How many records [`log_records`] makes of `request`, and the bytes they take
 /// beside the decoded request. Each has its own copy of its resource's headers,
 /// and a list or map grows as JSON, so a small request can take a lot.
@@ -100,7 +108,7 @@ fn own_cost(log: &LogRecord) -> usize {
     let fields = [
         !log.severity_text.is_empty() || log.severity_number != 0,
         // At most: the text says the number of most.
-        !log.severity_text.is_empty() && log.severity_number != 0,
+        log.severity_number != 0,
         // At most: whole milliseconds need the header only beside an attribute
         // of its name.
         time_of(log) != 0,
@@ -147,7 +155,9 @@ const fn time_of(log: &LogRecord) -> u64 {
 /// observed time, is the timestamp, with
 /// [`TIME_UNIX_NANO_HEADER`](super::super::TIME_UNIX_NANO_HEADER) beside it when
 /// milliseconds can't hold it, or an attribute has that name and would be read as
-/// the time. The scope, the flags and the dropped counts are left out.
+/// the time. The severity number is the
+/// [`SEVERITY_NUMBER_HEADER`](super::super::SEVERITY_NUMBER_HEADER) likewise, when
+/// the text doesn't say it. The scope, the flags and the dropped counts are left out.
 #[must_use]
 pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
     let logs = request.resource_logs.iter();
@@ -159,29 +169,39 @@ pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
     for logs in request.resource_logs {
         let attributes = logs.resource.unwrap_or_default().attributes;
         let shared: Vec<Header> = attributes.into_iter().map(header).collect();
-        let is_time = |(name, _): &Header| &**name == TIME_UNIX_NANO_HEADER;
-        let names_time = shared.iter().any(is_time);
+        let names = |field: &str| shared.iter().any(|(name, _)| **name == *field);
+        let clashes = Clashes {
+            time: names(TIME_UNIX_NANO_HEADER),
+            severity_number: names(SEVERITY_NUMBER_HEADER),
+        };
         for scope in logs.scope_logs {
             records.extend(
                 scope
                     .log_records
                     .into_iter()
-                    .map(|log| record(log, &shared, names_time)),
+                    .map(|log| record(log, &shared, clashes)),
             );
         }
     }
     records
 }
 
-/// `log` as a record, with the resource's attributes `shared` by its block. One
-/// of them can have the name of the time header (`names_time`).
-fn record(log: LogRecord, shared: &[Header], names_time: bool) -> Record {
+/// The fields a resource has an attribute named after. A record's own header for
+/// one is then never left out, or the attribute would be read as the field.
+#[derive(Clone, Copy)]
+struct Clashes {
+    time: bool,
+    severity_number: bool,
+}
+
+/// `log` as a record, with the resource's attributes `shared` by its block.
+fn record(log: LogRecord, shared: &[Header], clashes: Clashes) -> Record {
     let nanos = time_of(&log);
     let names = |field: &str| log.attributes.iter().any(|a| a.key == field);
     let is_said = log.severity_text.is_empty()
         || i32::from(severity_of(&log.severity_text)) == log.severity_number;
-    let severity_number = if log.severity_number != 0 && (!is_said || names(SEVERITY_NUMBER_HEADER))
-    {
+    let names_number = clashes.severity_number || names(SEVERITY_NUMBER_HEADER);
+    let severity_number = if log.severity_number != 0 && (!is_said || names_number) {
         log.severity_number.to_string()
     } else {
         String::new()
@@ -191,7 +211,7 @@ fn record(log: LogRecord, shared: &[Header], names_time: bool) -> Record {
     } else {
         log.severity_text
     };
-    let names_time = names_time || names(TIME_UNIX_NANO_HEADER);
+    let names_time = clashes.time || names(TIME_UNIX_NANO_HEADER);
     let has_exact_time = if names_time {
         nanos != 0
     } else {

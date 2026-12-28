@@ -576,7 +576,8 @@ pub trait TransportReceiver: TransportBase {
     /// nothing waits on them (a pull source).
     ///
     /// A push source returns its held senders' deadline, so a caller abandons a
-    /// block it cannot deliver in time and releases it `Errored`.
+    /// block it cannot deliver in time and releases it `Errored`. It is a past one
+    /// when every sender has left or been answered.
     fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<tokio::time::Instant> {
         let _ = tokens;
         None

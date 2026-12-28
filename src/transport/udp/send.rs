@@ -17,7 +17,7 @@ use quinn_udp::{Transmit, UdpSocketState};
 use reed_solomon_simd::ReedSolomonEncoder;
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 use super::assemble::write_message;
 use super::config::{UdpConfig, UdpListenConfig};
 use super::packet::{
-    Heartbeat, Layout, MIN_MESSAGE, PIECE_HEAD, Piece, Repair, Session, write_heartbeat,
-    write_piece,
+    Heartbeat, Layout, MIN_MESSAGE, PIECE_HEAD, Piece, Repair, Session, WIRE_BYTES,
+    write_heartbeat, write_piece,
 };
 use crate::transport::ack::DeadLetterReason;
 use crate::transport::core::{Lifecycle, Meter};
@@ -71,7 +71,9 @@ pub struct UdpTransport {
     longest_frame: usize,
     setup: Setup,
     filter_engine: TransportFilterEngine,
-    state: Mutex<State>,
+    /// Held for a whole send, so blocks don't mix.
+    link: Mutex<Option<Link>>,
+    sent: Arc<Mutex<Sent>>,
     lifecycle: Lifecycle,
 }
 
@@ -86,14 +88,15 @@ struct Setup {
     heartbeat: Duration,
 }
 
-/// Held for a whole send, so messages go in the order of their numbers.
+/// What has gone out. Whoever makes or sends a message holds it, whether or not
+/// the caller still waits, so there's one at a time and a number that never left
+/// goes to the next.
 #[derive(Default)]
-struct State {
+struct Sent {
     /// The next message's number.
     next: u64,
     /// The records in every message before it.
     records: u64,
-    link: Option<Link>,
 }
 
 /// The task that owns the socket, started at the first send.
@@ -118,18 +121,10 @@ pub(super) struct Packets {
 
 struct Job {
     packets: Packets,
-    /// What the sender has sent once this is out.
-    next: u64,
-    records: u64,
-    done: oneshot::Sender<Result<(), Broken>>,
-}
-
-/// Why a message's packets didn't all go.
-#[derive(Debug)]
-struct Broken {
-    /// Whether some did.
-    has_begun: bool,
-    error: io::Error,
+    /// How many records are in it.
+    count: u64,
+    sent: OwnedMutexGuard<Sent>,
+    done: oneshot::Sender<io::Result<()>>,
 }
 
 impl UdpTransport {
@@ -148,10 +143,10 @@ impl UdpTransport {
             &TransportFilterTierConfig::from_cascade()?,
         )?;
         let delay = config.repair_delay();
-        if delay >= Duration::from_millis(UdpListenConfig::default().message_idle_ms) {
+        if delay * 2 >= Duration::from_millis(UdpListenConfig::default().message_idle_ms) {
             tracing::warn!(
                 repair_delay = ?delay,
-                "one-way UDP: at this rate the receiver's message_idle_ms must be over the repair delay"
+                "one-way UDP: at this rate the receiver's message_idle_ms must be over twice the repair delay"
             );
         }
         tracing::info!(
@@ -177,7 +172,8 @@ impl UdpTransport {
                 heartbeat: Duration::from_millis(config.heartbeat_ms),
             },
             filter_engine,
-            state: Mutex::new(State::default()),
+            link: Mutex::new(None),
+            sent: Arc::default(),
             lifecycle: Lifecycle::new::<Self>(|| true),
         })
     }
@@ -192,45 +188,38 @@ impl UdpTransport {
     }
 
     /// Send `frames` as one message.
-    async fn send_message(&self, state: &mut State, frames: Vec<Vec<u8>>) -> SendResult {
-        let link = state.link.get_or_insert_with(|| Link::start(&self.setup));
-        // Its room first: a send given up on while it waits has no number yet.
-        let Ok(room) = link.jobs.reserve().await else {
-            return SendResult::Fatal(TransportError::Closed);
-        };
-        let (number, before) = (state.next, state.records);
+    async fn send_message(&self, link: &Link, frames: Vec<Vec<u8>>) -> SendResult {
+        let sent = Arc::clone(&self.sent).lock_owned().await;
         let count = frames.len() as u64;
         let len: usize = frames.iter().map(|frame| 4 + frame.len()).sum();
         let (name, session) = (Arc::clone(&self.setup.name), self.setup.session);
         let (datagram, repair) = (self.datagram, self.repair);
-        let make = move || {
-            let text = write_message(before, &name, &frames);
-            Packets::of(&text, datagram, repair, session, number)
+        let encode = move || {
+            let text = write_message(sent.records, &name, &frames);
+            let packets = Packets::of(&text, datagram, repair, session, sent.next);
+            (packets, sent)
         };
-        let cut = if len > INLINE_BYTES {
-            tokio::task::spawn_blocking(make).await.ok().flatten()
+        let made = if len > INLINE_BYTES {
+            tokio::task::spawn_blocking(encode).await.ok()
         } else {
-            make()
+            Some(encode())
         };
-        let Some(packets) = cut else {
+        let Some((Some(packets), sent)) = made else {
             return self.misfit("a message doesn't fit its packets");
         };
-        let (done, sent) = oneshot::channel();
-        state.next = number + 1;
-        state.records = before + count;
-        room.send(Job {
+        let (done, answer) = oneshot::channel();
+        let job = Job {
             packets,
-            next: state.next,
-            records: state.records,
+            count,
+            sent,
             done,
-        });
-        match sent.await {
+        };
+        if link.jobs.send(job).await.is_err() {
+            return SendResult::Fatal(TransportError::Closed);
+        }
+        match answer.await {
             Ok(Ok(())) => SendResult::Ok,
-            Ok(Err(Broken { has_begun, error })) => {
-                if !has_begun {
-                    // Nothing left with this number, so the next message has it.
-                    (state.next, state.records) = (number, before);
-                }
+            Ok(Err(error)) => {
                 Self::count_send_error();
                 if is_too_long(&error) {
                     return self.misfit("datagram_bytes is over what the path takes");
@@ -241,6 +230,23 @@ impl UdpTransport {
             }
             Err(_) => SendResult::Fatal(TransportError::Closed),
         }
+    }
+
+    /// Send one message of a block, with `bytes` of payload, and count it. `Some`
+    /// when the block ends there.
+    async fn send_one(
+        &self,
+        link: &Link,
+        frames: Vec<Vec<u8>>,
+        bytes: u64,
+        outcome: &mut BlockOutcome,
+    ) -> Option<SendResult> {
+        let count = frames.len() as u64;
+        let result = self.send_message(link, frames).await;
+        if matches!(result, SendResult::Ok) {
+            Self::count_sent(count, bytes);
+        }
+        outcome.add(result)
     }
 
     fn misfit(&self, what: &str) -> SendResult {
@@ -418,10 +424,12 @@ fn is_too_long(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
-/// Half a message's repair packets.
+/// A message's repair packets, or the second half of them.
 struct Waiting {
     size: usize,
     packets: Bytes,
+    /// Goes the repair delay after `packets` did.
+    second: Option<Bytes>,
 }
 
 struct Task {
@@ -431,8 +439,8 @@ struct Task {
     /// None before the first send, and after one that failed.
     socket: Option<Socket>,
     pace: Pace,
-    /// By when they go. The message and the half keep two of a time apart.
-    waiting: BTreeMap<(Instant, u64, bool), Waiting>,
+    /// By when they go. The message's number keeps two of a time apart.
+    waiting: BTreeMap<(Instant, u64), Waiting>,
     waiting_bytes: usize,
     /// What a heartbeat says: the next message's number, and the records in
     /// those before it.
@@ -463,6 +471,8 @@ impl Task {
         while let Some(job) = self.jobs.recv().await {
             self.take(job).await;
         }
+        // At once too, for a process that isn't given the time to wait.
+        self.beat(true).await;
         while let Some(due) = self.next_due() {
             sleep_until(due).await;
             self.repair().await;
@@ -485,36 +495,78 @@ impl Task {
             return;
         }
         let Packets { size, data, repair } = job.packets;
-        let sent = self.send(&data, size).await;
-        if !matches!(sent, Err(Broken { has_begun, .. }) if !has_begun) {
-            (self.next, self.records) = (job.next, job.records);
+        let mut sent = job.sent;
+        let number = sent.next;
+        let mut has_begun = false;
+        let result = self.send_data(&data, size, &mut has_begun).await;
+        if has_begun {
+            sent.next = number + 1;
+            sent.records += job.count;
+            (self.next, self.records) = (sent.next, sent.records);
         }
-        if sent.is_ok() {
+        if result.is_ok() {
             // In halves, so one gap in the link leaves the data or a half.
             self.waiting_bytes += repair.len();
             let half = (repair.len() / size).div_ceil(2) * size;
-            let mut first = Bytes::from(repair);
-            let second = first.split_off(half);
-            let due = Instant::now() + self.setup.repair_delay;
-            for (due, is_second, packets) in [
-                (due, false, first),
-                (due + self.setup.repair_delay, true, second),
-            ] {
-                let key = (due, job.next, is_second);
-                self.waiting.insert(key, Waiting { size, packets });
-            }
+            let mut packets = Bytes::from(repair);
+            let second = Some(packets.split_off(half));
+            let waiting = Waiting {
+                size,
+                packets,
+                second,
+            };
+            self.wait_to_send(number, waiting);
         }
+        drop(sent);
         // A caller that went away has no use for the answer.
-        let _ = job.done.send(sent);
+        let _ = job.done.send(result);
+    }
+
+    /// Send a message's data packets, and among them the repair packets of
+    /// earlier ones as they fall due: at a low rate the receiver would have given
+    /// those messages up by the end.
+    async fn send_data(
+        &mut self,
+        data: &[u8],
+        size: usize,
+        has_begun: &mut bool,
+    ) -> io::Result<()> {
+        for run in data.chunks(size * MOST_SEGMENTS) {
+            while self.next_due().is_some_and(|due| due <= Instant::now()) {
+                self.repair().await;
+            }
+            self.send(run, size, has_begun).await?;
+        }
+        Ok(())
+    }
+
+    fn wait_to_send(&mut self, number: u64, waiting: Waiting) {
+        let due = Instant::now() + self.setup.repair_delay;
+        self.waiting.insert((due, number), waiting);
     }
 
     async fn repair(&mut self) {
-        let Some((_, Waiting { size, packets })) = self.waiting.pop_first() else {
+        let Some(((_, number), waiting)) = self.waiting.pop_first() else {
             return;
         };
+        let Waiting {
+            size,
+            packets,
+            second,
+        } = waiting;
         self.waiting_bytes -= packets.len();
-        if let Err(Broken { error, .. }) = self.send(&packets, size).await {
+        if let Err(error) = self.send(&packets, size, &mut false).await {
+            // Each would try for as long, with sends and a close waiting behind.
             tracing::debug!(error = %error, "one-way UDP repair packets not sent");
+            self.waiting.clear();
+            self.waiting_bytes = 0;
+        } else if let Some(packets) = second.filter(|second| !second.is_empty()) {
+            let waiting = Waiting {
+                size,
+                packets,
+                second: None,
+            };
+            self.wait_to_send(number, waiting);
         }
     }
 
@@ -527,36 +579,28 @@ impl Task {
             is_last,
             name: &self.setup.name,
         });
-        if let Err(Broken { error, .. }) = self.send(&packet, packet.len()).await {
+        if let Err(error) = self.send(&packet, packet.len(), &mut false).await {
             tracing::debug!(error = %error, "one-way UDP heartbeat not sent");
         }
     }
 
-    /// Send `packets` at the rate set. After a failure the address is looked up
-    /// again.
-    async fn send(&mut self, mut packets: &[u8], size: usize) -> Result<(), Broken> {
-        let mut has_begun = false;
-        while !packets.is_empty() {
-            let run = packets.len().min(size * MOST_SEGMENTS);
-            self.pace.wait(run).await;
-            let mut left = &packets[..run];
+    /// Send `packets` at the rate set, noting in `has_begun` once any have gone.
+    /// After a failure the address is looked up again.
+    async fn send(&mut self, packets: &[u8], size: usize, has_begun: &mut bool) -> io::Result<()> {
+        for run in packets.chunks(size * MOST_SEGMENTS) {
+            let count = run.len().div_ceil(size);
+            self.pace.wait(run.len() + count * WIRE_BYTES).await;
+            let mut left = run;
             while !left.is_empty() {
-                let sent = async {
-                    let socket = match self.socket.take() {
-                        Some(socket) => socket,
-                        None => Socket::open(&self.setup.address).await?,
-                    };
-                    let sent = socket.send(left, size).await?;
-                    self.socket = Some(socket);
-                    Ok(sent)
+                let socket = match self.socket.take() {
+                    Some(socket) => socket,
+                    None => Socket::open(&self.setup.address).await?,
                 };
-                match sent.await {
-                    Ok(sent) => left = &left[sent..],
-                    Err(error) => return Err(Broken { has_begun, error }),
-                }
-                has_begun = true;
+                let sent = socket.send(left, size).await?;
+                self.socket = Some(socket);
+                *has_begun = true;
+                left = &left[sent..];
             }
-            packets = &packets[run..];
         }
         Ok(())
     }
@@ -572,13 +616,13 @@ impl TransportBase for UdpTransport {
     /// then a last word on how much was sent. Idempotent.
     async fn close(&self) -> TransportResult<()> {
         self.lifecycle.close();
-        let mut state = self.state.lock().await;
-        if let Some(link) = &mut state.link {
-            link.closing.cancel();
-            if let Err(e) = (&mut link.task).await {
+        let mut link = self.link.lock().await;
+        if let Some(running) = link.as_mut() {
+            running.closing.cancel();
+            if let Err(e) = (&mut running.task).await {
                 tracing::error!(error = %e, "the one-way UDP sender stopped");
             }
-            state.link = None;
+            *link = None;
         }
         Ok(())
     }
@@ -624,57 +668,55 @@ impl TransportSender for UdpTransport {
     /// Send the block, in as many messages as it needs. `Ok` once the kernel has
     /// every data packet.
     async fn send_batch(&self, records: &[Record]) -> SendResult {
+        let timer = Self::send_timer();
+        let mut link = self.link.lock().await;
+        // Looked at with the link held, or a send could start one after a close.
         if self.lifecycle.is_closed() {
             return SendResult::Fatal(TransportError::Closed);
         }
-        let timer = Self::send_timer();
         let mut outcome = BlockOutcome::default();
-        let mut messages: Vec<Vec<Vec<u8>>> = Vec::new();
-        let mut room = 0;
-        let (mut count, mut bytes) = (0_u64, 0_u64);
+        let (mut message, mut bytes) = (Vec::new(), 0_u64);
+        let mut room = self.longest_frame;
         for record in records {
             if let Some(settled) = self.filter_engine.outbound_one(&record.payload) {
                 let _ = outcome.add(settled);
                 continue;
             }
-            let frame = record.encode();
-            let len = 4 + frame.len();
-            if len > self.longest_frame {
+            // The payload alone tells most of them, with nothing copied.
+            let frame = (record.payload.len() < self.longest_frame).then(|| record.encode());
+            let Some(frame) = frame.filter(|frame| 4 + frame.len() <= self.longest_frame) else {
                 Self::count_too_large();
                 tracing::warn!(
-                    bytes = len,
+                    bytes = record.payload.len(),
                     limit = self.longest_frame,
                     "one-way UDP: record over max_message_bytes dead-lettered"
                 );
                 let _ = outcome.add(SendResult::FilteredDlq);
                 continue;
+            };
+            let len = 4 + frame.len();
+            if len > room {
+                let full = std::mem::take(&mut message);
+                let running = link.get_or_insert_with(|| Link::start(&self.setup));
+                if let Some(ended) = self.send_one(running, full, bytes, &mut outcome).await {
+                    return ended;
+                }
+                (room, bytes) = (self.longest_frame, 0);
             }
-            count += 1;
+            room -= len;
             bytes += record.payload.len() as u64;
-            match messages.last_mut() {
-                Some(last) if len <= room => {
-                    room -= len;
-                    last.push(frame);
-                }
-                _ => {
-                    room = self.longest_frame - len;
-                    messages.push(vec![frame]);
-                }
-            }
+            message.push(frame);
         }
-        if messages.is_empty() {
+        if message.is_empty() {
             return outcome.finish();
         }
-        let mut state = self.state.lock().await;
-        for frames in messages {
-            let result = self.send_message(&mut state, frames).await;
-            if let Some(ended) = outcome.add(result) {
-                return ended;
-            }
+        let running = link.get_or_insert_with(|| Link::start(&self.setup));
+        let ended = self.send_one(running, message, bytes, &mut outcome).await;
+        drop(link);
+        if let Some(ended) = ended {
+            return ended;
         }
-        drop(state);
         timer.record();
-        Self::count_sent(count, bytes);
         outcome.finish()
     }
 
@@ -688,5 +730,35 @@ impl TransportSender for UdpTransport {
             bytes,
             limit: self.longest_frame,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message none of which left keeps no number, or the receiver would count
+    /// it as lost.
+    #[tokio::test]
+    async fn a_message_that_never_left_uses_no_number() {
+        // The kernel takes no broadcast from a socket that didn't ask for it.
+        let config = UdpConfig {
+            address: "255.255.255.255:9".into(),
+            ..UdpConfig::default()
+        };
+        let sender = UdpTransport::new(&config).unwrap();
+        let record = Record {
+            payload: Bytes::from_static(b"a"),
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Auto,
+            },
+        };
+        let sent = sender.send_record(&record).await;
+        assert!(!sent.is_ok(), "{sent:?}");
+        let sent = sender.sent.lock().await;
+        assert_eq!((sent.next, sent.records), (0, 0));
     }
 }

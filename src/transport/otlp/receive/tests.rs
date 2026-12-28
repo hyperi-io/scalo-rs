@@ -1971,6 +1971,12 @@ fn a_record_passed_on_keeps_its_fields() {
     };
     let request = |log: LogRecord| ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: [("severity_number", "4"), ("time_unix_nano", "8")]
+                    .map(attribute)
+                    .to_vec(),
+                ..Resource::default()
+            }),
             scope_logs: vec![ScopeLogs {
                 log_records: vec![log],
                 ..ScopeLogs::default()
@@ -1991,12 +1997,17 @@ fn a_record_passed_on_keeps_its_fields() {
             severity_number,
             ..log.clone()
         };
-        let received = log_records(request(log.clone()));
-        if severity_text.is_empty() {
-            // A record has one header for both.
-            log.severity_text = severity_number.to_string();
+        // With its own attributes of those names, then with its resource's alone.
+        for attributes in [log.attributes.clone(), Vec::new()] {
+            log.attributes = attributes;
+            let received = log_records(request(log.clone()));
+            let mut want = log.clone();
+            if severity_text.is_empty() {
+                // The severity header is never left out.
+                want.severity_text = severity_number.to_string();
+            }
+            assert_eq!(super::super::record::log_record(&received[0], 7), want);
         }
-        assert_eq!(super::super::record::log_record(&received[0], 7), log);
     }
 
     let timeless = LogRecord {
@@ -2073,6 +2084,12 @@ async fn a_receiver_with_no_room_is_a_retry() {
         } else {
             assert!(sender.send_batch(&block).await.is_ok());
             assert!(is_retry().await, "the first one is queued");
+            let nothing = reqwest::Client::new()
+                .post(format!("http://{}/v1/logs", receiver.local_addr()))
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .body(empty_logs(0))
+                .send();
+            assert_eq!(nothing.await.unwrap().status(), 200, "it needs no room");
             assert_eq!(receiver.recv(1).await.unwrap().records.len(), 1);
             assert!(sender.send_batch(&block).await.is_ok());
         }

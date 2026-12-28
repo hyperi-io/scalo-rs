@@ -19,7 +19,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use super::super::OFF_WORKER_BYTES;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpExport, OtlpSignal};
-use super::records::{log_records, records_cost};
+use super::records::{has_records, log_records, records_cost};
 use super::service::{OtlpAnswer, OtlpHandler, OtlpRequest, OtlpService};
 use crate::http_server::TlsListener;
 use crate::http_server::serve::{Limits, serve};
@@ -147,7 +147,12 @@ fn into_messages(
 impl OtlpHandler for Queue {
     async fn receive(&self, request: OtlpRequest) -> OtlpAnswer {
         let (bytes, deadline) = (request.bytes, request.deadline);
-        if self.0.is_full() {
+        // One with no records needs no room.
+        let has_records = match &request.export {
+            OtlpExport::Logs(logs) => has_records(logs),
+            OtlpExport::Metrics(_) | OtlpExport::Traces(_) => false,
+        };
+        if has_records && self.0.is_full() {
             OtlpReceiver::count_backpressured();
             return OtlpAnswer::busy(Some(Duration::from_secs(1)));
         }

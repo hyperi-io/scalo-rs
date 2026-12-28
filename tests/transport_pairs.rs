@@ -33,8 +33,10 @@ use tokio::time::{Instant, sleep, timeout_at};
 /// Long enough for a loaded build host and a consumer group's first join.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// Any free port.
-const LOCAL: &str = "127.0.0.1:0";
+/// A port no other test takes while its receiver is away.
+fn local() -> String {
+    format!("127.0.0.1:{}", common::free_port())
+}
 
 /// What becomes of records the app releases as `Errored`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,14 @@ enum Undelivered {
     ReadAgain,
     /// Nothing can be told, so they are gone.
     Gone,
+}
+
+/// What arrives with a record's payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    PayloadAlone,
+    Headers,
+    KeyAndHeaders,
 }
 
 /// A transport's two halves and what they can do.
@@ -58,8 +68,9 @@ struct Pair {
     /// The key each record has, which is its topic on Kafka.
     key: String,
     undelivered: Undelivered,
-    /// A record's headers arrive with it.
-    keeps_headers: bool,
+    kept: Kept,
+    /// Text comes before each payload, as syslog's header does.
+    adds_text: bool,
     /// Payload bytes that aren't UTF-8 arrive as sent.
     is_binary: bool,
     /// Where nothing takes a record once the receiver is gone. `None` where a
@@ -171,13 +182,17 @@ async fn pass(
     (got, result.is_ok())
 }
 
-/// `got` is `sent`, in order. Syslog puts a header before each payload.
+/// `got` is `sent`, in order.
 fn assert_same(pair: &Pair, got: &[Record], sent: &[Record]) {
     assert_eq!(got.len(), sent.len(), "{got:?}");
     for (got, sent) in got.iter().zip(sent) {
         let (came, went) = (&got.payload, &sent.payload);
-        assert!(came.ends_with(went), "{went:?} came as {came:?}");
-        if pair.keeps_headers {
+        let is_same = came == went || pair.adds_text && came.ends_with(went);
+        assert!(is_same, "{went:?} came as {came:?}");
+        if pair.kept == Kept::KeyAndHeaders {
+            assert_eq!(got.key, sent.key);
+        }
+        if pair.kept != Kept::PayloadAlone {
             assert!(got.headers.contains(&sent.headers[0]), "{:?}", got.headers);
         }
     }
@@ -211,8 +226,15 @@ async fn check_undelivered(
                 drop(source);
                 source = receiver().await;
             }
-            let (got, _) = take(&source, 1, Duration::from_secs(5)).await;
-            assert!(got.is_empty(), "delivered records came again: {got:?}");
+            // One more shows what comes first, with nothing to wait out.
+            let next = Record {
+                payload: Bytes::from_static(b"{\"id\":\"next\"}"),
+                ..sent[0].clone()
+            };
+            let next = std::slice::from_ref(&next);
+            let (got, is_ok) = pass(output, &source, next, Delivered).await;
+            assert!(is_ok);
+            assert_same(pair, &got, next);
         }
         Undelivered::Gone => assert!(source.ack_control().is_none()),
     }
@@ -264,10 +286,11 @@ async fn grpc() {
     Box::pin(check(Pair {
         input: |at| json!({"type": "grpc", "grpc": {"listen": at}}),
         output: |at| json!({"type": "grpc", "grpc": {"endpoint": format!("http://{at}")}}),
-        place: LOCAL.to_string(),
+        place: local(),
         key: "events".to_string(),
         undelivered: Undelivered::ToldToSender,
-        keeps_headers: true,
+        kept: Kept::KeyAndHeaders,
+        adds_text: false,
         is_binary: true,
         away: Some(str::to_string),
     }))
@@ -288,10 +311,11 @@ async fn http() {
             let endpoint = format!("http://{at}/ingest");
             json!({"type": "http", "http": {"endpoint": endpoint, "framing": {"type": "ndjson"}}})
         },
-        place: LOCAL.to_string(),
+        place: local(),
         key: String::new(),
         undelivered: Undelivered::ToldToSender,
-        keeps_headers: false,
+        kept: Kept::PayloadAlone,
+        adds_text: false,
         is_binary: false,
         away: Some(str::to_string),
     }))
@@ -303,10 +327,11 @@ async fn otlp() {
     Box::pin(check(Pair {
         input: |at| json!({"type": "otlp", "otlp": {"listen": {"address": at}}}),
         output: |at| json!({"type": "otlp", "otlp": {"endpoint": format!("http://{at}")}}),
-        place: LOCAL.to_string(),
+        place: local(),
         key: "events".to_string(),
         undelivered: Undelivered::ToldToSender,
-        keeps_headers: true,
+        kept: Kept::Headers,
+        adds_text: false,
         is_binary: true,
         away: Some(str::to_string),
     }))
@@ -328,7 +353,8 @@ async fn file() {
         place: path.display().to_string(),
         key: "events".to_string(),
         undelivered: Undelivered::ReadAgain,
-        keeps_headers: false,
+        kept: Kept::PayloadAlone,
+        adds_text: false,
         is_binary: true,
         // A file isn't a folder, so nothing can be written under it.
         away: Some(|at| format!("{at}/events.ndjson")),
@@ -344,10 +370,11 @@ async fn syslog() {
             let syslog = json!({"address": at, "protocol": "tcp"});
             json!({"type": "syslog", "delivery": "flush", "syslog": syslog})
         },
-        place: LOCAL.to_string(),
+        place: local(),
         key: "events".to_string(),
         undelivered: Undelivered::Gone,
-        keeps_headers: false,
+        kept: Kept::PayloadAlone,
+        adds_text: true,
         is_binary: false,
         away: Some(str::to_string),
     }))
@@ -362,10 +389,11 @@ async fn udp() {
             let udp = json!({"address": at, "sender": "site-a"});
             json!({"type": "udp", "delivery": "none", "udp": udp})
         },
-        place: LOCAL.to_string(),
+        place: local(),
         key: "events".to_string(),
         undelivered: Undelivered::Gone,
-        keeps_headers: true,
+        kept: Kept::KeyAndHeaders,
+        adds_text: false,
         is_binary: true,
         away: None,
     }))
@@ -403,7 +431,8 @@ async fn kafka() {
         place: format!("{broker} {topic}"),
         key: topic,
         undelivered: Undelivered::ReadAgain,
-        keeps_headers: true,
+        kept: Kept::KeyAndHeaders,
+        adds_text: false,
         is_binary: true,
         // `kafka_consumer_outage` stops a broker of its own.
         away: None,

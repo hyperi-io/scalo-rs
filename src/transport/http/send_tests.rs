@@ -824,6 +824,32 @@ async fn a_refused_tunnel_outlasts_another_endpoints_answer() {
     }
 }
 
+/// A TLS failure inside the tunnel ends the proxy's refusal: the proxy opened it.
+#[cfg(feature = "transport-otlp")]
+#[tokio::test]
+async fn a_tls_failure_ends_a_proxys_refusal() {
+    use crate::transport::LinkFault;
+    use crate::transport::proxy::test_front::opening_proxy;
+
+    let target = Server::status(200).await;
+    let (untrusted, _) = tls_front(target.addr, &[b"http/1.1"]).await;
+    let (proxy, is_open) = opening_proxy(untrusted).await;
+    let sender = sender(&HttpTransportConfig {
+        proxy: ProxyConfig::Url(secret(&proxy)),
+        ..HttpTransportConfig::sender("https://localhost")
+    })
+    .await;
+    for (opens, want, fault) in [
+        (false, Got::Backpressured, LinkFault::ProxyRefused),
+        (true, Got::Hold, LinkFault::Misconfigured),
+    ] {
+        is_open.store(opens, std::sync::atomic::Ordering::Relaxed);
+        let result = sender.send("ingest", "{}".into()).await;
+        assert_eq!(got(&result), want, "{result:?}");
+        assert_eq!(sender.link_fault(), Some(fault), "{result:?}");
+    }
+}
+
 /// An endpoint that stores nothing is no fault while another stores the body.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failover_that_stores_the_body_leaves_no_link_fault() {

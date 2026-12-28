@@ -66,6 +66,46 @@ pub(crate) async fn tls_front(upstream: SocketAddr, alpn: &[&[u8]]) -> (SocketAd
     (addr, ca.pem())
 }
 
+/// A proxy that refuses every CONNECT with a 403 until the flag is set, and then
+/// tunnels each to `target`, whatever it names.
+#[cfg(all(feature = "transport-http", feature = "transport-otlp"))]
+pub(crate) async fn opening_proxy(
+    target: SocketAddr,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let is_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open = std::sync::Arc::clone(&is_open);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let open = std::sync::Arc::clone(&open);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = stream.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                if !open.load(std::sync::atomic::Ordering::Relaxed) {
+                    let refusal = b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+                    let _ = stream.write_all(refusal).await;
+                    return;
+                }
+                let Ok(mut onward) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_ok() {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut onward).await;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), is_open)
+}
+
 /// A loopback server that echoes every byte back.
 pub(crate) async fn echo() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

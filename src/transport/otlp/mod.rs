@@ -65,6 +65,7 @@ pub use receive::{
 };
 pub use record::{SEVERITY_HEADER, SEVERITY_NUMBER_HEADER, SPAN_ID_HEADER, TRACE_ID_HEADER};
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +96,7 @@ use super::traits::{TransportBase, TransportSender};
 use super::types::{PayloadFormat, SendResult};
 use super::work_batch::{Record, RecordMeta};
 use crate::compression::Compression;
+use crate::response_body::CappedReadError;
 use config::CountHeaders;
 use files::{Check, Files};
 use record::OtlpResource;
@@ -128,7 +130,7 @@ pub struct OtlpTransport {
     /// `None` through a proxy, which looks the endpoint's name up itself.
     #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
     dialled: Option<String>,
-    /// Closed, `refusals` refused or a fault with logs: each fails readiness.
+    /// Closed, or refused by the proxy: each fails readiness.
     lifecycle: Lifecycle,
     /// Whether the proxy is refusing CONNECT, which lasts until an export goes through.
     refusals: crate::transport::proxy::Refusals,
@@ -235,10 +237,14 @@ impl GrpcWire {
     }
 }
 
+/// Reads a header file.
+type HeaderReader = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
+
 /// What a client is built from, kept to build the next one.
 struct Source {
     config: OtlpConfig,
     resolver: Option<Arc<dyn ConnectResolver>>,
+    read_header: HeaderReader,
 }
 
 /// Builds an [`OtlpTransport`].
@@ -246,6 +252,7 @@ struct Source {
 pub struct OtlpTransportBuilder<'a> {
     config: &'a OtlpConfig,
     resolver: Option<Arc<dyn ConnectResolver>>,
+    read_header: HeaderReader,
 }
 
 impl OtlpTransportBuilder<'_> {
@@ -255,6 +262,18 @@ impl OtlpTransportBuilder<'_> {
     /// [`build`](Self::build). See [`ConnectResolver`].
     pub fn resolver(mut self, resolver: Arc<dyn ConnectResolver>) -> Self {
         self.resolver = Some(resolver);
+        self
+    }
+
+    /// Read each of `header_files` with `read`, now and whenever they are read
+    /// again. An app checks there who may read a file, or decodes one that isn't
+    /// UTF-8. An error fails [`build`](Self::build), and later leaves the last
+    /// values in use. It is logged, so it must not hold the value.
+    pub fn header_reader(
+        mut self,
+        read: impl Fn(&Path) -> std::io::Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.read_header = Arc::new(read);
         self
     }
 
@@ -268,6 +287,7 @@ impl OtlpTransportBuilder<'_> {
         OtlpTransport::from_source(Source {
             config: self.config.clone(),
             resolver: self.resolver,
+            read_header: self.read_header,
         })
     }
 }
@@ -443,11 +463,13 @@ impl OtlpTransport {
         Self::builder(config).build()
     }
 
-    /// A builder, for a transport that dials where a [`ConnectResolver`] says.
+    /// A builder, for a transport that dials where a [`ConnectResolver`] says or
+    /// reads its header files its own way.
     pub fn builder(config: &OtlpConfig) -> OtlpTransportBuilder<'_> {
         OtlpTransportBuilder {
             config,
             resolver: None,
+            read_header: Arc::new(|path| std::fs::read_to_string(path)),
         }
     }
 
@@ -970,11 +992,19 @@ impl OtlpTransport {
                         .note(fault, "otlp", &self.endpoint, Some(said));
                     SendResult::Backpressured
                 }
-                // The status took the export, whatever became of the body.
+                // It may have said that some were refused.
+                Err(CappedReadError::Read(e)) => {
+                    tracing::debug!(endpoint = %self.endpoint, error = %e, "OTLP HTTP answer broke off");
+                    SendResult::Backpressured
+                }
+                // The status took the export, whatever its body is.
                 _ => SendResult::Ok,
             };
         }
-        let message = body.map_or_else(|_| String::new(), |b| error_text(&b, protobuf));
+        let message = match status.as_u16() {
+            401 | 403 | 407 => CREDENTIAL_REFUSED.to_string(),
+            _ => body.map_or_else(|_| String::new(), |b| error_text(&b, protobuf)),
+        };
         http_failure(
             status.as_u16(),
             retry_after,
@@ -1215,7 +1245,7 @@ impl Source {
         };
 
         let mut metadata = MetadataMap::new();
-        for (name, value) in &config.read_headers()? {
+        for (name, value) in &config.read_headers(&*self.read_header)? {
             let key = AsciiMetadataKey::from_bytes(name.as_bytes()).map_err(|_| {
                 config_error(format!("header {name:?} is not a gRPC metadata name"))
             })?;
@@ -1292,7 +1322,7 @@ impl Source {
             .and_then(|u| Some((u.host_str()?.to_string(), u.port_or_known_default()?)));
 
         let mut headers = HeaderMap::new();
-        for (name, value) in &config.read_headers()? {
+        for (name, value) in &config.read_headers(&*self.read_header)? {
             let key = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| config_error(format!("header {name:?} is not an HTTP header name")))?;
             let mut value = HeaderValue::from_str(value.expose()).map_err(|_| {
@@ -1408,11 +1438,11 @@ fn grpc_failure(
         .get_details_retry_info()
         .and_then(|info| info.retry_delay);
     let detail = || {
-        format!(
-            "OTLP gRPC {:?}: {}",
-            status.code(),
-            truncated(status.message())
-        )
+        let message = match status.code() {
+            Code::Unauthenticated | Code::PermissionDenied => CREDENTIAL_REFUSED.to_string(),
+            _ => truncated(status.message()),
+        };
+        format!("OTLP gRPC {:?}: {message}", status.code())
     };
     let is_size = match status.code() {
         Code::OutOfRange | Code::ResourceExhausted => names_size(status.message()),
@@ -1492,6 +1522,9 @@ fn retry(hint: Option<Duration>, max: Duration) -> SendResult {
         None => SendResult::Backpressured,
     }
 }
+
+/// Stands for the text of an answer that turned the credential down.
+const CREDENTIAL_REFUSED: &str = "its text isn't shown, as it may quote the credential";
 
 /// The message of an OTLP/HTTP error body: a `google.rpc.Status` when it is
 /// protobuf, the text otherwise.

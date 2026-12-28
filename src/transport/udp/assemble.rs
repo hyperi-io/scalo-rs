@@ -30,7 +30,7 @@ pub(super) const MESSAGE_BYTES: usize = 1024;
 /// Charged for each stored piece beside its bytes.
 const PIECE_BYTES: usize = 16;
 /// Ended sessions whose numbers are kept, so one that comes back goes on.
-const MAX_ENDED: usize = 8192;
+pub(super) const MAX_ENDED: usize = 8192;
 /// The least time between two log lines about one sender's losses.
 const LOG_EVERY: Duration = Duration::from_secs(10);
 
@@ -340,7 +340,7 @@ fn read_message(text: &[u8], cost: usize, mut room: Room) -> Result<(Counts, Rec
         rest = after;
     }
     let records = list.len() as u64;
-    if records != u64::from(count) {
+    if records == 0 || records != u64::from(count) {
         return Err(Outcome::Corrupt);
     }
     if !room.resize(held) {
@@ -459,6 +459,7 @@ impl Assembler {
         if heartbeat.is_last && self.ended.numbers.contains_key(&heartbeat.session) {
             return;
         }
+        // A sender's first says 0, so one that says more was missed until now.
         let Some(live) = self.session(heartbeat.session, heartbeat.next, now) else {
             return;
         };
@@ -473,7 +474,8 @@ impl Assembler {
 
     fn piece(&mut self, piece: &Piece<'_>, is_held: bool, now: Instant) -> Option<Whole> {
         let budget = self.budget.clone();
-        let live = self.session(piece.session, piece.number, now)?;
+        let start = Numbers::start_from(piece.number);
+        let live = self.session(piece.session, start, now)?;
         live.newest = now;
         if live.numbers.is_settled(piece.number) {
             self.tally.dropped("late");
@@ -542,23 +544,11 @@ impl Assembler {
         let limits = self.limits;
         let mut over = Vec::new();
         for (session, live) in &mut self.live {
-            let Live {
-                started, numbers, ..
-            } = live;
-            let mut given_up = 0;
-            started.retain(|&number, message| {
-                let Started::Gathering(gather) = message else {
-                    return true;
-                };
-                let is_late = now.duration_since(gather.newest) >= limits.message_idle
-                    || now.duration_since(gather.first) >= limits.message_max;
-                if is_late {
-                    given_up += 1;
-                    numbers.settle(number, None, now);
-                }
-                !is_late
-            });
-            self.tally.message(Outcome::Incomplete, given_up);
+            let is_late = |gather: &Gather| {
+                now.duration_since(gather.newest) >= limits.message_idle
+                    || now.duration_since(gather.first) >= limits.message_max
+            };
+            live.give_up(is_late, &mut self.tally, now);
             let lost = live.numbers.expire(now);
             live.note_lost(lost, &mut self.tally, now);
             let idle = now.duration_since(live.newest);
@@ -571,6 +561,22 @@ impl Assembler {
         for session in over {
             self.end(session, now);
         }
+        self.gauge();
+    }
+
+    /// Give up every message under way and end every session.
+    pub(super) fn close(&mut self, now: Instant) {
+        let sessions: Vec<Session> = self.live.keys().copied().collect();
+        for session in sessions {
+            if let Some(live) = self.live.get_mut(&session) {
+                live.give_up(|_| true, &mut self.tally, now);
+            }
+            self.end(session, now);
+        }
+        self.gauge();
+    }
+
+    fn gauge(&self) {
         #[allow(
             clippy::cast_precision_loss,
             reason = "a session count is far under 2^52"
@@ -578,16 +584,16 @@ impl Assembler {
         metrics::gauge!("udp_sessions").set(self.live.len() as f64);
     }
 
-    /// The live session, made or brought back for its packet numbered `number`.
-    /// `None` when there is no room for it.
-    fn session(&mut self, session: Session, number: u64, now: Instant) -> Option<&mut Live> {
+    /// The live session, made or brought back for a packet of its own. A new one's
+    /// numbers begin at `start`. `None` when there is no room for it.
+    fn session(&mut self, session: Session, start: u64, now: Instant) -> Option<&mut Live> {
         if !self.live.contains_key(&session) {
             if self.live.len() >= self.limits.max_sessions && !self.make_room(now) {
                 self.tally.dropped("sessions_full");
                 return None;
             }
             let numbers = self.ended.take(&session).unwrap_or_else(|| {
-                let numbers = Numbers::new(number, self.limits.message_idle);
+                let numbers = Numbers::new(start, self.limits.message_idle);
                 if numbers.has_joined_late() {
                     self.tally.add("udp_sessions_joined_late_total", None, 1);
                 }
@@ -646,9 +652,31 @@ impl Assembler {
     pub(super) fn sessions(&self) -> usize {
         self.live.len()
     }
+
+    /// How many ended sessions are kept, in each of the two places.
+    #[cfg(test)]
+    pub(super) fn ended(&self) -> (usize, usize) {
+        (self.ended.order.len(), self.ended.numbers.len())
+    }
 }
 
 impl Live {
+    /// Give up the part messages `is_over` names.
+    fn give_up(&mut self, is_over: impl Fn(&Gather) -> bool, tally: &mut Tally, now: Instant) {
+        let Self {
+            started, numbers, ..
+        } = self;
+        let over = started.extract_if(
+            |_, message| matches!(message, Started::Gathering(gather) if is_over(gather)),
+        );
+        let mut given_up = 0;
+        for (number, _) in over {
+            given_up += 1;
+            numbers.settle(number, None, now);
+        }
+        tally.message(Outcome::Incomplete, given_up);
+    }
+
     /// Count what was lost, and log it now and then.
     fn note_lost(&mut self, lost: Lost, tally: &mut Tally, now: Instant) {
         tally.message(Outcome::Lost, lost.messages);

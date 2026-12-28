@@ -48,6 +48,8 @@ const SPARE: usize = 3;
 pub(super) const MAX_NAME: usize = 255;
 /// The least message: records before it, their count, and the name's length.
 pub(super) const MIN_MESSAGE: usize = 13;
+/// What Ethernet, IPv4 and UDP add to a datagram on the wire.
+pub(super) const WIRE_BYTES: usize = 66;
 
 /// One sender process: a UUIDv7 made at its start.
 pub(super) type Session = [u8; 16];
@@ -203,6 +205,8 @@ impl<'a> Packet<'a> {
         let session = head.get_u128().to_be_bytes();
         let number = head.get_u64();
         match kind {
+            // A heartbeat could never say it was sent.
+            DATA | REPAIR if number == u64::MAX => Err(Bad::Malformed),
             DATA | REPAIR => read_piece(rest, kind == REPAIR, max_message).map(|read| {
                 let (layout, place, bytes) = read;
                 Self::Piece(Piece {
@@ -316,7 +320,7 @@ fn write_head(out: &mut Vec<u8>, kind: u8, session: Session, number: u64) -> usi
 }
 
 /// Write the CRC of the packet that starts at `start`.
-fn seal(out: &mut [u8], start: usize) {
+pub(super) fn seal(out: &mut [u8], start: usize) {
     let packet = &mut out[start..];
     let crc = packet_crc(packet);
     packet[CRC_AT..CRC_AT + 4].copy_from_slice(&crc.to_be_bytes());
@@ -435,6 +439,7 @@ mod tests {
             ("magic", edit(0, b"XU"), Bad::Malformed),
             ("version", edit(2, &[2]), Bad::Version),
             ("kind", edit(3, &[4]), Bad::Malformed),
+            ("the last number", edit(24, &[0xff; 8]), Bad::Malformed),
             (
                 "too short a message",
                 edit(HEAD, &[0, 0, 0, 1]),

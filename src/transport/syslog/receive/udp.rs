@@ -77,7 +77,7 @@ impl Listener {
                 ready = self.socket.readable() => ready,
             };
             if let Err(e) = ready {
-                pause_after_error(&e, &mut errors).await;
+                pause_after_error(&e, &mut errors, &shutdown).await;
                 continue;
             }
             let timestamp_ms = crate::clock::epoch_millis();
@@ -134,7 +134,7 @@ impl Listener {
                 return;
             }
             if let Err(e) = read {
-                pause_after_error(&e, &mut errors).await;
+                pause_after_error(&e, &mut errors, &shutdown).await;
             }
         }
     }
@@ -151,12 +151,15 @@ pub(super) fn count_dropped(reason: &'static str) {
 }
 
 /// Log a receive error, at most once per [`LOG_EVERY`], then wait
-/// [`ERROR_PAUSE`].
-async fn pause_after_error(e: &io::Error, errors: &mut LogEvery) {
+/// [`ERROR_PAUSE`] or for `shutdown`.
+async fn pause_after_error(e: &io::Error, errors: &mut LogEvery, shutdown: &CancellationToken) {
     if errors.due() {
         tracing::warn!(error = %e, "syslog UDP: receive failed, pausing");
     }
-    tokio::time::sleep(ERROR_PAUSE).await;
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = tokio::time::sleep(ERROR_PAUSE) => {}
+    }
 }
 
 #[cfg(test)]

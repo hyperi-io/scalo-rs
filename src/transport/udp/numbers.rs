@@ -19,8 +19,8 @@ use tokio::time::Instant;
 
 /// The most settled stretches kept apart by unseen numbers.
 const MAX_STRETCHES: usize = 4096;
-/// A session whose first number is at most this began at 0: the ones before it
-/// are lost or late, not from before the receiver was there.
+/// A session whose first message has at most this number began at 0: the ones
+/// before it are lost or late, not from before the receiver was there.
 const EARLY: u64 = 64;
 /// The sender's progress is noted this many times in an idle time.
 const MARKS: u32 = 8;
@@ -95,9 +95,13 @@ pub(super) struct Numbers {
 }
 
 impl Numbers {
-    /// The numbers of a session first seen at `first`.
-    pub(super) fn new(first: u64, idle: Duration) -> Self {
-        let start = if first <= EARLY { 0 } else { first };
+    /// Where the numbers of a session first seen at message `first` begin.
+    pub(super) const fn start_from(first: u64) -> u64 {
+        if first <= EARLY { 0 } else { first }
+    }
+
+    /// The numbers of a session from `start` on.
+    pub(super) fn new(start: u64, idle: Duration) -> Self {
         Self {
             idle,
             start,
@@ -146,6 +150,9 @@ impl Numbers {
     /// The sender has sent every number below `next`, with `records` in them.
     pub(super) fn heartbeat(&mut self, next: u64, records: u64, now: Instant) {
         self.mark(next, now);
+        if next == self.start && self.joined_at.is_none() {
+            self.joined_at = Some(records);
+        }
         if self.heartbeat.is_none_or(|(newest, _)| newest <= next) {
             self.heartbeat = Some((next, records));
         }
@@ -368,6 +375,11 @@ mod tests {
                     Got(1000, 5, 700),
                     After(1200, 0, 0),
                 ],
+            ),
+            (
+                "joined late at a heartbeat",
+                1000,
+                &[Beat(1000, 700), Got(1001, 5, 703), After(1200, 1, 3)],
             ),
             (
                 "a false heartbeat",

@@ -12,7 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::assemble::{Limits, message_cost};
-use super::packet::{Layout, MAX_NAME, MIN_MESSAGE, MIN_PIECE, Repair};
+use super::packet::{Layout, MAX_NAME, MIN_MESSAGE, MIN_PIECE, Repair, WIRE_BYTES};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::FilterRule;
 use crate::transport::ip_filter::IpFilterConfig;
@@ -24,6 +24,9 @@ const LARGEST_MESSAGE: usize = 64 * 1024 * 1024;
 
 /// The most a UDP datagram holds inside a 9,000-byte Ethernet frame.
 const LARGEST_DATAGRAM: usize = 8972;
+
+/// The longest repair delay. A close waits for two of them.
+const LONGEST_DELAY: Duration = Duration::from_secs(30);
 
 /// The most datagrams one read takes, `recvmmsg`'s vector limit on Linux.
 const MAX_BATCH: usize = 1024;
@@ -58,8 +61,9 @@ pub struct UdpConfig {
     /// receiver's limit must be at least this. A record that doesn't fit one is
     /// dead-lettered. Default 1048576.
     pub max_message_bytes: usize,
-    /// Bytes sent a second, repair packets included. Above what the link or
-    /// the receiver takes, packets are lost. Default 12500000, 100 Mbit/s.
+    /// Bytes sent a second, repair packets and 66 bytes of Ethernet, IP and UDP
+    /// header a packet included. Above what the link or the receiver takes,
+    /// packets are lost. Default 12500000, 100 Mbit/s.
     pub rate_bytes_per_sec: u64,
     /// Repair packets for each 100 data packets, from 0 to 100, beside those
     /// for `burst_packets`. Default 20, for 5% of packets lost at random.
@@ -70,8 +74,8 @@ pub struct UdpConfig {
     pub burst_packets: u16,
     /// The least time between a message's data, the first half of its repair
     /// packets and the second, in ms. It is twice what `burst_packets` take
-    /// where that is longer, and the receiver's `message_idle_ms` must be over
-    /// it. Default 30.
+    /// where that is longer, 30 seconds at most, and the receiver's
+    /// `message_idle_ms` must be over twice it. Default 30.
     pub repair_delay_ms: u64,
     /// Milliseconds between heartbeats, which tell the receiver how many
     /// messages were sent. Default 1000.
@@ -131,7 +135,7 @@ impl UdpConfig {
     /// How long after a message's data its repair packets go: a gap in the link
     /// that took `burst_packets` of the first has passed by then.
     pub(super) fn repair_delay(&self) -> Duration {
-        let burst = u64::from(self.burst_packets) * self.datagram_bytes as u64;
+        let burst = u64::from(self.burst_packets) * (self.datagram_bytes + WIRE_BYTES) as u64;
         let nanos = (burst * 2)
             .saturating_mul(1_000_000_000)
             .div_ceil(self.rate_bytes_per_sec.max(1));
@@ -141,8 +145,10 @@ impl UdpConfig {
     /// Whether a sender can be built from these.
     pub(super) fn validate(&self) -> TransportResult<()> {
         let fail = |what: &str| Err(TransportError::Config(format!("udp: {what}")));
-        let port = self.address.rsplit_once(':').map(|(_, port)| port);
-        if port.is_none_or(|port| port.parse::<u16>().is_err()) {
+        let is_address = |(host, port): (&str, &str)| {
+            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+        };
+        if !self.address.rsplit_once(':').is_some_and(is_address) {
             return fail("address must be host:port");
         }
         if !(576..=LARGEST_DATAGRAM).contains(&self.datagram_bytes) {
@@ -153,6 +159,12 @@ impl UdpConfig {
         }
         if self.rate_bytes_per_sec == 0 || self.heartbeat_ms == 0 {
             return fail("rate_bytes_per_sec and heartbeat_ms must be above 0");
+        }
+        if self.repair_delay() > LONGEST_DELAY {
+            return fail(
+                "the repair delay, repair_delay_ms or twice what burst_packets take at \
+                 rate_bytes_per_sec, must be at most 30 seconds",
+            );
         }
         if self.sender_name().len() > MAX_NAME {
             return fail("sender must be at most 255 bytes");
@@ -325,10 +337,14 @@ mod tests {
     #[test]
     fn a_setting_out_of_range_is_named() {
         type Change<T> = fn(&mut T);
-        let send: [(&str, Change<UdpConfig>); 10] = [
+        let send: [(&str, Change<UdpConfig>); 14] = [
             ("address", |c| c.address = String::new()),
             ("address", |c| c.address = "host".into()),
             ("address", |c| c.address = "host:70000".into()),
+            ("address", |c| c.address = "host:0".into()),
+            ("address", |c| c.address = ":7400".into()),
+            ("repair_delay_ms", |c| c.repair_delay_ms = 30_001),
+            ("burst_packets", |c| c.rate_bytes_per_sec = 1000),
             ("datagram_bytes", |c| c.datagram_bytes = 575),
             ("datagram_bytes", |c| c.datagram_bytes = 8973),
             ("repair_percent", |c| c.repair_percent = 101),
@@ -376,12 +392,12 @@ mod tests {
     /// Repair packets wait out twice the time a burst takes at the rate set.
     #[test]
     fn the_repair_delay_covers_a_burst() {
-        // (bytes a second, burst packets, milliseconds)
+        // (bytes a second, burst packets, microseconds)
         for (rate, burst, want) in [
-            (12_500_000, 100, 30),
-            (1_250_000, 100, 224),
-            (125_000, 20, 448),
-            (u64::MAX, u16::MAX, 30),
+            (12_500_000, 100, 30_000),
+            (1_250_000, 100, 234_560),
+            (125_000, 20, 469_120),
+            (u64::MAX, u16::MAX, 30_000),
         ] {
             let config = UdpConfig {
                 rate_bytes_per_sec: rate,
@@ -389,7 +405,7 @@ mod tests {
                 ..UdpConfig::default()
             };
             let delay = config.repair_delay();
-            assert_eq!(delay, Duration::from_millis(want), "{rate} {burst}");
+            assert_eq!(delay, Duration::from_micros(want), "{rate} {burst}");
         }
     }
 }

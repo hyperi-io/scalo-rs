@@ -729,7 +729,7 @@ mod broker {
 
     /// A free loopback port, which refuses connections until a broker takes it.
     pub(super) fn free_port() -> u16 {
-        crate::common::kafka::free_port()
+        crate::common::free_port()
     }
 
     /// Create a one-partition `topic` and wait for its metadata.
