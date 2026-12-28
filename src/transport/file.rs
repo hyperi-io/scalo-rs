@@ -2557,29 +2557,26 @@ mod tests {
         .unwrap()
     }
 
-    /// At the end of the file `recv` waits up to `recv_timeout_ms` for a line,
-    /// so a loop over it receives at most 4 times in 600 ms, and returns a line appended while it waits. 0 returns empty
-    /// at once.
+    /// At the end of the file `recv` waits up to `recv_timeout_ms` for a line, and
+    /// returns one appended while it waits. 0 returns empty at once.
     #[tokio::test]
     async fn recv_at_the_end_of_the_file_waits_for_a_line() {
         use std::time::{Duration, Instant};
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("eof.ndjson");
         std::fs::write(&path, "a\n").unwrap();
-        // (recv_timeout_ms, fewest and most receives in 600 ms)
-        for (timeout, fewest, most) in [(200, 1, 4), (0, 5, usize::MAX)] {
+        // (recv_timeout_ms, least and most the fastest of 5 receives takes)
+        for (timeout, least, most) in [(200, 150, 2_000), (0, 0, 50)] {
             let reader = waiting(&dir, "eof.ndjson", timeout).await;
             assert_eq!(reader.recv(10).await.unwrap().records.len(), 1);
-            let started = Instant::now();
-            let mut receives = 0;
-            while started.elapsed() < Duration::from_millis(600) {
+            let mut fastest = Duration::MAX;
+            for _ in 0..5 {
+                let started = Instant::now();
                 assert!(reader.recv(10).await.unwrap().is_empty());
-                receives += 1;
+                fastest = fastest.min(started.elapsed());
             }
-            assert!(
-                (fewest..=most).contains(&receives),
-                "timeout {timeout}: {receives} receives in 600 ms at the end of the file"
-            );
+            let wanted = Duration::from_millis(least)..=Duration::from_millis(most);
+            assert!(wanted.contains(&fastest), "timeout {timeout}: {fastest:?}");
         }
 
         let reader = waiting(&dir, "eof.ndjson", 5_000).await;

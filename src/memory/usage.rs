@@ -76,7 +76,8 @@ pub enum UsageSource {
 
 impl UsageSource {
     /// Resolve the source, preferring the number the OOM killer acts on: a
-    /// container's own cgroup, else this process.
+    /// container's own cgroup, else this process. A guard with no limit set
+    /// reads a systemd service's cgroups instead.
     #[must_use]
     pub fn detect() -> Self {
         Self::detect_in(
@@ -255,9 +256,8 @@ pub(crate) struct Usage {
 /// A [`UsageSource`] plus the short-interval cache that keeps its file read off
 /// the per-payload path.
 pub(crate) struct UsageReader {
-    source: UsageSource,
-    /// Other cgroups with a limit, and how much higher each one's is.
-    beside: Vec<(UsageSource, u64)>,
+    /// The first is the one a log names.
+    levels: Vec<Level>,
     /// How long one reading is reused: [`CACHE_INTERVAL`] outside tests.
     interval: Duration,
     started: Instant,
@@ -279,56 +279,78 @@ pub(crate) struct UsageReader {
     samples: std::sync::atomic::AtomicUsize,
 }
 
+/// Never read, in [`Level::last`].
+const UNREAD: u64 = u64::MAX;
+
+/// A source, and how much higher its limit is than the lowest one.
+struct Level {
+    source: UsageSource,
+    higher: u64,
+    /// Its last good reading, or [`UNREAD`].
+    last: AtomicU64,
+}
+
+impl Level {
+    const fn new(source: UsageSource, higher: u64) -> Self {
+        let last = AtomicU64::new(UNREAD);
+        Self {
+            source,
+            higher,
+            last,
+        }
+    }
+
+    /// Usage against the lowest limit: what it holds past the difference, so
+    /// that the room left is the same. A failed read keeps the last good one,
+    /// because usage that drops out would let in more than there is room for.
+    fn usage(&self) -> Option<u64> {
+        if let Some(bytes) = self.source.read() {
+            self.last.store(bytes, Ordering::Relaxed);
+        }
+        let last = self.last.load(Ordering::Relaxed);
+        (last != UNREAD).then(|| last.saturating_sub(self.higher))
+    }
+}
+
 impl UsageReader {
     pub(crate) fn new(source: UsageSource) -> Self {
         Self::with_interval(source, CACHE_INTERVAL)
     }
 
     /// A reader for a guard with `limit`, the lowest of the limits on `cgroups`
-    /// and the host's memory. It reads every cgroup that has a limit and can be
-    /// read, and answers for the one with the least room. `process` counts
-    /// against a limit none of them has.
+    /// and the host's memory. It reads every cgroup that has a limit, and answers
+    /// for the one with the least room. `process` counts against `limit` where no
+    /// cgroup with that limit can be read.
     pub(crate) fn under(
         cgroups: &Cgroups,
         limit: u64,
         headroom: f64,
         process: UsageSource,
     ) -> Self {
-        let mut read: Vec<(UsageSource, u64)> = cgroups
+        let mut levels: Vec<Level> = cgroups
             .held_under(headroom)
             .into_iter()
             .map(|(most, at)| {
                 let source = UsageSource::CgroupV2(at.to_path_buf());
-                (source, most.saturating_sub(limit))
+                Level::new(source, most.saturating_sub(limit))
             })
-            .filter(|(source, _)| source.read().is_some())
             .collect();
-        if read.first().is_none_or(|&(_, higher)| higher > 0) {
-            read.insert(0, (process, 0));
+        let has_lowest = |level: &Level| level.higher == 0 && level.usage().is_some();
+        if !levels.iter().any(has_lowest) {
+            levels.insert(0, Level::new(process, 0));
         }
-        let (source, _) = read.remove(0);
-        let mut reader = Self::new(source);
-        reader.beside = read;
-        reader.sample();
-        reader
-    }
-
-    /// Usage against the lowest limit. A cgroup with a higher one counts what it
-    /// uses past the difference, so that the room left is the same.
-    fn usage(&self) -> Option<u64> {
-        let beside = self
-            .beside
-            .iter()
-            .filter_map(|(source, higher)| Some(source.read()?.saturating_sub(*higher)));
-        self.source.read().into_iter().chain(beside).max()
+        Self::with_levels(levels, CACHE_INTERVAL)
     }
 
     /// A reader that reuses each reading for `interval`, so a test decides
     /// when the next sample is taken rather than the host's scheduler.
     pub(crate) fn with_interval(source: UsageSource, interval: Duration) -> Self {
+        Self::with_levels(vec![Level::new(source, 0)], interval)
+    }
+
+    fn with_levels(levels: Vec<Level>, interval: Duration) -> Self {
         let reader = Self {
-            source,
-            beside: Vec::new(),
+            levels,
             interval,
             started: Instant::now(),
             cached_bytes: AtomicU64::new(0),
@@ -345,7 +367,12 @@ impl UsageReader {
     }
 
     pub(crate) fn source(&self) -> &UsageSource {
-        &self.source
+        &self.levels[0].source
+    }
+
+    #[cfg(test)]
+    pub(super) fn sources(&self) -> Vec<&UsageSource> {
+        self.levels.iter().map(|level| &level.source).collect()
     }
 
     /// Current usage, re-read at most once per interval.
@@ -493,23 +520,13 @@ impl UsageReader {
             ledger.plain = 0;
             ledger.leased = 0;
         });
-        match self.usage() {
-            Some(bytes) => {
-                self.cached_bytes.store(bytes, Ordering::Relaxed);
-                self.cached_at_nanos
-                    .store(self.elapsed_nanos(), Ordering::Relaxed);
-                // Release: a reader that sees the flag set sees the reading above.
-                self.primed.store(true, Ordering::Release);
-                Some(bytes)
-            }
-            // A read that fails after the source worked keeps serving the last
-            // good figure, rather than disarming the guard onto a counter that
-            // cannot see the process's real usage.
-            None if self.primed.load(Ordering::Acquire) => {
-                Some(self.cached_bytes.load(Ordering::Relaxed))
-            }
-            None => None,
-        }
+        let bytes = self.levels.iter().filter_map(Level::usage).max()?;
+        self.cached_bytes.store(bytes, Ordering::Relaxed);
+        self.cached_at_nanos
+            .store(self.elapsed_nanos(), Ordering::Relaxed);
+        // Release: a reader that sees the flag set sees the reading above.
+        self.primed.store(true, Ordering::Release);
+        Some(bytes)
     }
 
     fn elapsed_nanos(&self) -> u64 {
@@ -616,6 +633,31 @@ mod tests {
             let reader = UsageReader::under(&cgroups, limit, 1.0, process);
             assert_eq!(reader.read(), Some(want), "{limit} {service} {slice}");
         }
+    }
+
+    /// A cgroup that can't be read at the start counts once it can, and one that
+    /// stops keeps its last figure beside the others.
+    #[test]
+    fn each_cgroup_keeps_its_own_last_reading() {
+        let at = "a.slice/app.service";
+        let dir = fixture(&[]);
+        std::fs::create_dir_all(dir.path().join(at)).unwrap();
+        let write = |file: &str, bytes: &str| {
+            std::fs::write(dir.path().join(file), bytes).unwrap();
+        };
+        write("a.slice/app.service/memory.max", "512\n");
+        write("a.slice/app.service/memory.current", "400\n");
+        write("a.slice/memory.max", "600\n");
+        let cgroups = Cgroups::find(dir.path(), &format!("0::/{at}\n"));
+        let reader = UsageReader::under(&cgroups, 512, 1.0, UsageSource::Reservations);
+        assert_eq!(reader.resample(), Some(400));
+
+        write("a.slice/memory.current", "590\n");
+        assert_eq!(reader.resample(), Some(502), "88 less than the slice holds");
+
+        write("a.slice/memory.current", "100\n");
+        std::fs::remove_file(dir.path().join(at).join("memory.current")).unwrap();
+        assert_eq!(reader.resample(), Some(400), "the service's last reading");
     }
 
     /// Each cgroup source reads its usage file less the reclaimable page

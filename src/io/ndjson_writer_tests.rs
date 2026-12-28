@@ -462,12 +462,22 @@ fn max_total_bytes_bounds_every_file_together() {
 }
 
 /// Files stamped in the future, by a clock that was set back since, go before
-/// any written after them.
+/// any written after them, however far back that was.
 #[test]
 fn files_from_a_clock_set_back_go_first() {
+    let soon = jiff::ZonedDateTime::now().datetime() + jiff::SignedDuration::from_mins(90);
+    let soon = soon.strftime("%Y%m%dT%H%M%S").to_string();
+    // How many of the seven are stamped soon, not in 2099.
+    for near in [0, 6, 7] {
+        only_old_files_go(&soon, near);
+    }
+}
+
+fn only_old_files_go(soon: &str, near: usize) {
     let dir = tempfile::tempdir().expect("tempdir");
-    for n in 0..7 {
-        let name = format!("out.ndjson.20990101T00000{n}");
+    for n in 1..=7 {
+        let stamp = if n <= near { soon } else { "20990101T000000" };
+        let name = format!("out.ndjson.{stamp}.{n}");
         std::fs::write(dir.path().join(name), "o".repeat(1_000)).expect("write");
     }
     let write = FileWriteOptions {
@@ -486,7 +496,29 @@ fn files_from_a_clock_set_back_go_first() {
         old += usize::from(text.starts_with('o'));
         lines += text.lines().filter(|line| !line.starts_with('o')).count();
     }
-    assert_eq!((old, lines), (4, 35));
+    assert_eq!((old, lines), (4, 35), "{near} stamped soon");
+}
+
+/// A file the age limit deletes takes no place under `max_files`.
+#[test]
+fn a_file_too_old_is_not_counted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for stamp in ["20200101T000000", "20990101T000000"] {
+        std::fs::write(dir.path().join(format!("out.ndjson.{stamp}")), "old\n").expect("write");
+    }
+    let write = FileWriteOptions {
+        max_bytes: Some(10),
+        max_files: Some(2),
+        ..FileWriteOptions::default()
+    };
+    let config = with_write(dir.path(), RotationPeriod::Never, write);
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("open");
+    for line in [b"12345678\n", b"abcdefgh\n"] {
+        writer.write_line(line).expect("write");
+    }
+    let names = rotated_names(dir.path(), "out.ndjson");
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[1], "out.ndjson.20990101T000000");
 }
 
 /// A crash while compressing leaves a cut copy, and the original is what stays.
@@ -499,7 +531,6 @@ fn a_cut_copy_never_outlives_its_original() {
     std::fs::write(&copy, "cut").expect("write");
     let write = FileWriteOptions {
         max_bytes: Some(10),
-        max_files: Some(2),
         ..FileWriteOptions::default()
     };
     let config = FileWriterConfig {

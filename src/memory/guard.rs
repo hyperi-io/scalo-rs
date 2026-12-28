@@ -377,13 +377,17 @@ impl MemoryGuard {
     /// then applies `cgroup_headroom` factor to leave room for process overhead.
     #[must_use]
     pub fn new(config: MemoryGuardConfig) -> Self {
+        Self::in_cgroups(config, Cgroups::own())
+    }
+
+    fn in_cgroups(config: MemoryGuardConfig, cgroups: &Cgroups) -> Self {
         let is_set = config.limit_bytes > 0;
         Self::build(config, |limit, headroom| {
             let process = UsageSource::detect();
             if is_set {
                 UsageReader::new(process)
             } else {
-                UsageReader::under(Cgroups::own(), limit, headroom, process)
+                UsageReader::under(cgroups, limit, headroom, process)
             }
         })
     }
@@ -1664,8 +1668,27 @@ mod tests {
         };
         let guard = MemoryGuard::new(config);
         assert_eq!(guard.limit_bytes(), 2_147_483_648);
-        // A set limit is the process's, so no slice's usage counts against it.
-        assert_eq!(*guard.usage.source(), UsageSource::detect());
+    }
+
+    /// A set limit is the process's, so no slice's usage counts against it.
+    #[test]
+    fn a_set_limit_reads_no_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = dir.path().join("a.slice");
+        std::fs::create_dir(&slice).unwrap();
+        std::fs::write(slice.join("memory.max"), "1048576\n").unwrap();
+        std::fs::write(slice.join("memory.current"), "4096\n").unwrap();
+        let cgroups = Cgroups::find(dir.path(), "0::/a.slice\n");
+        for (limit_bytes, reads_slice) in [(2_147_483_648, false), (0, true)] {
+            let config = MemoryGuardConfig {
+                limit_bytes,
+                ..MemoryGuardConfig::default()
+            };
+            let guard = MemoryGuard::in_cgroups(config, &cgroups);
+            let slice = UsageSource::CgroupV2(slice.clone());
+            let sources = guard.usage.sources();
+            assert_eq!(sources.contains(&&slice), reads_slice, "{limit_bytes}");
+        }
     }
 
     #[test]

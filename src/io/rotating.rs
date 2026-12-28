@@ -22,7 +22,6 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use tracing::{debug, warn};
@@ -480,25 +479,31 @@ pub(super) fn rename_live(live: &Path, naming: RotatedNaming) -> io::Result<Path
     }
 }
 
-/// The stamp and number of the next rotated file. A reader takes the files in
-/// name order, so a clock that went back keeps the newest file's stamp.
-fn next_stamp(now: &ZonedDateTime, newest: Option<&Rotated>) -> (String, u32) {
+/// The last stamp a rotation at `now` goes on from. A file with a later one is
+/// from a clock or a zone that was set back since, so it's older than the rest.
+fn last_near(now: &ZonedDateTime) -> String {
+    let now = now.datetime();
+    let last = now.checked_add(CLOCK_BACK).unwrap_or(now);
+    last.strftime(STAMP_FORMAT).to_string()
+}
+
+/// The stamp and number of the next rotated file after `existing`, newest first.
+/// A reader takes the files in name order, so a clock that went back keeps the
+/// stamp of the newest file near it.
+fn next_stamp(now: &ZonedDateTime, existing: &[Rotated]) -> (String, u32) {
     let at = stamp(now);
-    let Some(newest) = newest.filter(|newest| newest.stamp >= at) else {
-        return (at, 0);
-    };
-    let is_near = DateTime::strptime(STAMP_FORMAT, &newest.stamp)
-        .is_ok_and(|newest| newest.duration_since(now.datetime()) <= CLOCK_BACK);
-    if is_near {
-        (newest.stamp.clone(), newest.number.saturating_add(1))
-    } else {
-        (at, 0)
+    let last = last_near(now);
+    match existing.iter().find(|file| file.stamp <= last) {
+        Some(newest) if newest.stamp >= at => {
+            (newest.stamp.clone(), newest.number.saturating_add(1))
+        }
+        _ => (at, 0),
     }
 }
 
 fn rename_stamped(live: &Path) -> io::Result<PathBuf> {
     let existing = rotated_files(live)?;
-    let (at, mut number) = next_stamp(&ZonedDateTime::now(), existing.first());
+    let (at, mut number) = next_stamp(&ZonedDateTime::now(), &existing);
     loop {
         let target = rotated_name(live, &at, number);
         let taken = Codec::ALL
@@ -744,14 +749,12 @@ fn retain_stamped(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathB
             && (&copy.stamp, copy.number) == (&original.stamp, original.number);
         is_copy && fs::remove_file(&copy.path).is_ok()
     });
-    // A stamp further ahead than `next_stamp` goes on from is from a clock or a
-    // zone that was set back since, so its file is older than the rest.
-    let ahead = ZonedDateTime::now().checked_add(CLOCK_BACK);
-    if let Ok(ahead) = ahead.map(|at| stamp(&at)) {
-        files.sort_by_key(|file| file.stamp > ahead);
-    }
+    let last = last_near(&ZonedDateTime::now());
+    files.sort_by_key(|file| file.stamp > last);
     let mut kept = Vec::new();
-    for (index, file) in files.into_iter().enumerate() {
+    // Files within the age limit so far.
+    let mut index = 0;
+    for file in files {
         let too_old = cutoff.as_ref().is_some_and(|c| file.stamp < *c);
         if too_old || index >= max_files {
             let by = if too_old { Limit::Age } else { Limit::Count };
@@ -760,8 +763,9 @@ fn retain_stamped(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathB
             }
             continue;
         }
+        index += 1;
         let is_packed = file.compressed || config.compress_rotated.is_none();
-        if index < KEEP_UNCOMPRESSED || is_packed {
+        if index <= KEEP_UNCOMPRESSED || is_packed {
             kept.push(file.path);
             continue;
         }
@@ -934,26 +938,33 @@ mod tests {
 
     #[test]
     fn a_clock_that_goes_back_keeps_the_names_in_order() {
-        // (newest rotated stamp and number, stamp and number of the next)
-        let cases = [
-            (None, ("20260405T021000", 0)),
-            (Some(("20260405T020959", 3)), ("20260405T021000", 0)),
-            (Some(("20260405T021000", 0)), ("20260405T021000", 1)),
-            (Some(("20260405T025000", 4)), ("20260405T025000", 5)),
-            (Some(("20260405T041000", 0)), ("20260405T041000", 1)),
-            (Some(("20260405T041001", 0)), ("20260405T021000", 0)),
-            (Some(("20269999T999999", 0)), ("20260405T021000", 0)),
+        // (rotated stamps and numbers, newest first, stamp and number of the next)
+        let cases: [(&[(&str, u32)], _); 8] = [
+            (&[], ("20260405T021000", 0)),
+            (&[("20260405T020959", 3)], ("20260405T021000", 0)),
+            (&[("20260405T021000", 0)], ("20260405T021000", 1)),
+            (&[("20260405T025000", 4)], ("20260405T025000", 5)),
+            (&[("20260405T041000", 0)], ("20260405T041000", 1)),
+            (&[("20260405T041001", 0)], ("20260405T021000", 0)),
+            (&[("20269999T999999", 0)], ("20260405T021000", 0)),
+            (
+                &[("20260405T090000", 0), ("20260405T025000", 4)],
+                ("20260405T025000", 5),
+            ),
         ];
         let now: ZonedDateTime = "2026-04-05T02:10:00+10:00[+10:00]".parse().unwrap();
-        for (newest, (at, number)) in cases {
-            let newest = newest.map(|(at, number)| Rotated {
-                path: PathBuf::new(),
-                stamp: at.to_owned(),
-                number,
-                compressed: false,
-            });
-            let next = next_stamp(&now, newest.as_ref());
-            assert_eq!(next, (at.to_owned(), number), "{newest:?}");
+        for (rotated, (at, number)) in cases {
+            let existing: Vec<Rotated> = rotated
+                .iter()
+                .map(|&(at, number)| Rotated {
+                    path: PathBuf::new(),
+                    stamp: at.to_owned(),
+                    number,
+                    compressed: false,
+                })
+                .collect();
+            let next = next_stamp(&now, &existing);
+            assert_eq!(next, (at.to_owned(), number), "{rotated:?}");
         }
     }
 }
