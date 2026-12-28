@@ -533,11 +533,8 @@ pub(crate) async fn load_all_tables(
     )
     .await?;
 
-    // Swap cache contents
-    {
-        let mut cache_w = cache.write();
-        *cache_w = new_cache;
-    }
+    // Kept past the lock, which a reader waits on while the old tables are freed.
+    let _old = std::mem::replace(&mut *cache.write(), new_cache);
     {
         let mut ts_w = timestamps.write();
         *ts_w = new_timestamps;

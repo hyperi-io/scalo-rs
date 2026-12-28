@@ -27,7 +27,7 @@ How each platform flushes, and where reading resumes after a restart:
 
 ## Locks after a hard kill
 
-The sending and receiving halves each hold an operating-system lock on a file in the queue directory, `send.lock` and `recv.lock` (`flock` on Linux and macOS, `LockFileEx` on Windows). The OS drops a lock with the process that held it, so a kill -9 leaves no lock behind and a restart opens the queue at once. The files stay and are reused. On Linux and macOS the open queue locks its directory too, so deleting the lock files lets no second open in. A filesystem that can't lock a directory logs a warning, and there the lock files must stay.
+The sending and receiving halves each hold an operating-system lock on a file in the queue directory, `send.lock` and `recv.lock` (`flock` on Linux and macOS, `LockFileEx` on Windows). The OS drops a lock with the process that held it, so a kill -9 leaves no lock behind and a restart opens the queue at once. The files stay and are reused. On Linux and macOS the open queue locks its directory too, so deleting the lock files lets no second open in. Lock that directory with nothing else, such as a `flock` wrapper round the service, or every open fails as held. A filesystem that can't lock a directory logs a warning, and there the lock files must stay. They must stay on a network filesystem too, where the directory lock may hold on one host alone and logs nothing.
 
 A queue another open holds, in this process or another, is refused with `SpoolError::Locked` / `TieredSinkError::SpoolLocked`, and is never quarantined. Each carries the path and the pid the lock file names, `None` where the file can't be read (Windows locks reads too). A caller that waits out an old owner, as on a reload, matches the variant and retries.
 
