@@ -244,7 +244,8 @@ pub(crate) fn weak_credential(credential: &str) -> Option<String> {
 #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 pub(crate) fn weak_bearer(token: &str) -> Option<String> {
     weak_credential(token).or_else(|| {
-        let is_sent = token.trim() == token && token.bytes().all(|b| (b' '..=b'~').contains(&b));
+        let is_text = |b: u8| b == b'\t' || (b' '..=b'~').contains(&b);
+        let is_sent = token.trim() == token && token.bytes().all(is_text);
         (!is_sent).then(|| "has a space at an end, or isn't printable ASCII".to_string())
     })
 }
@@ -788,6 +789,26 @@ mod tests {
                 AuthFailureReason::from(rejection).as_label(),
                 rejection.as_label()
             );
+        }
+    }
+
+    /// A token some `Authorization` header can carry whole is taken.
+    #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+    #[test]
+    fn a_bearer_token_is_one_a_header_can_carry() {
+        for (token, is_good) in [
+            ("0123456789abcdef", true),
+            ("01234567\t9abcdef", true),
+            ("0123456789abcdef\n", false),
+            ("\t0123456789abcdef", false),
+            ("0123456789abcde\u{e9}", false),
+            ("0123456789abcde", false),
+        ] {
+            assert_eq!(weak_bearer(token).is_none(), is_good, "{token:?}");
+            if is_good {
+                let sent = format!("Bearer {token}");
+                assert!(BearerTokens::new([token]).matching(Some(&sent)).is_ok());
+            }
         }
     }
 }

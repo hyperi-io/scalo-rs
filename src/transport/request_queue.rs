@@ -10,7 +10,7 @@
 //! decoders for its body, and a queue that takes a request's records whole or
 //! not at all.
 
-use std::io::{self, Read as _};
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,6 +25,7 @@ use super::pending::{Held, PendingRegistry};
 use super::traits::CommitToken;
 use super::types::Message;
 use crate::compression::Codec;
+use crate::compression::limited::read_limited;
 #[cfg(feature = "compression")]
 use crate::compression::{Compression, CompressorPool};
 
@@ -36,6 +37,10 @@ pub(crate) struct BodyDecoders {
 }
 
 impl BodyDecoders {
+    #[cfg_attr(
+        not(feature = "compression"),
+        allow(clippy::unnecessary_wraps, reason = "gzip needs nothing kept")
+    )]
     pub(crate) fn new() -> TransportResult<Self> {
         Ok(Self {
             #[cfg(feature = "compression")]
@@ -44,17 +49,24 @@ impl BodyDecoders {
         })
     }
 
-    /// `body` decoded, held to `limit` bytes. Call it on the blocking pool.
+    /// `body` decoded, held to `limit` bytes. Its buffer can be larger than the
+    /// text, though never by more than a byte over `limit`. Call it on the
+    /// blocking pool.
+    #[cfg_attr(
+        not(feature = "compression"),
+        allow(clippy::unused_self, reason = "gzip needs nothing kept")
+    )]
     pub(crate) fn decode(&self, codec: Codec, body: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         let mut decoded = Vec::new();
         match codec {
             Codec::Gzip => {
-                let most = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+                // A gzip body ends with its size, and a false one costs copies.
+                let named = body.last_chunk().map_or(0, |size| {
+                    usize::try_from(u32::from_le_bytes(*size)).unwrap_or(limit)
+                });
+                decoded.try_reserve_exact(named.min(limit).saturating_add(1))?;
                 let gzip = flate2::read::MultiGzDecoder::new(body);
-                gzip.take(most).read_to_end(&mut decoded)?;
-                if decoded.len() > limit {
-                    return Err(io::ErrorKind::FileTooLarge.into());
-                }
+                read_limited(gzip, &mut decoded, limit)?;
             }
             #[cfg(feature = "compression")]
             Codec::Zstd => self.zstd.decompress_into(body, &mut decoded, limit)?,

@@ -292,7 +292,7 @@ impl PendingRegistry {
                 let label = if responder.send(answer).is_ok() {
                     outcome_label(answer)
                 } else {
-                    "orphaned"
+                    ORPHANED
                 };
                 Some((label, entry.admitted))
             })
@@ -302,12 +302,12 @@ impl PendingRegistry {
         }
     }
 
-    /// Take the responder of the request at `base` so its handler answers it
-    /// as expired, or false when release answered it first.
+    /// Take the responder of the request at `base`, counted as `label`, or
+    /// false when release answered it first.
     ///
     /// The entry stays for its late releases but gives its bytes back now, so
     /// a token nobody releases cannot hold the ceiling.
-    fn expire(&self, base: u64) -> bool {
+    fn expire(&self, base: u64, label: &'static str) -> bool {
         let expired = {
             let mut entries = self.entries.lock();
             entries.get_mut(&base).and_then(|entry| {
@@ -321,7 +321,7 @@ impl PendingRegistry {
         match expired {
             Some((admitted, bytes)) => {
                 self.return_bytes(bytes);
-                self.count_answer("expired", admitted);
+                self.count_answer(label, admitted);
                 true
             }
             None => false,
@@ -439,6 +439,9 @@ impl AckControl for PendingRegistry {
     }
 }
 
+/// The label of a held request whose sender went away unanswered.
+const ORPHANED: &str = "orphaned";
+
 /// The `outcome` label for an answered request.
 fn outcome_label(outcome: Outcome) -> &'static str {
     match outcome {
@@ -519,8 +522,8 @@ impl Drop for Reservation {
 ///
 /// Dropped before [`queued`](Self::queued), it releases the records that
 /// never reached the queue as `Errored`, since nothing else will. Dropped after
-/// it with no answer, as when the client goes away, it expires at once and its
-/// bytes go back to the ceiling.
+/// it with no answer, as when the client goes away, it is orphaned: its bytes go
+/// back to the ceiling at once.
 pub(crate) struct Held {
     registry: Arc<PendingRegistry>,
     base: u64,
@@ -557,7 +560,13 @@ impl Held {
             Ok(Ok(outcome)) => outcome,
             // The registry drops a responder unanswered only when it goes away.
             Ok(Err(_)) => Outcome::Shutdown,
-            Err(_) if self.registry.expire(self.base) => Outcome::Expired,
+            Err(_)
+                if self
+                    .registry
+                    .expire(self.base, outcome_label(Outcome::Expired)) =>
+            {
+                Outcome::Expired
+            }
             // Release answered between the budget running out and the take.
             Err(_) => self.answer.try_recv().unwrap_or(Outcome::Shutdown),
         }
@@ -567,7 +576,7 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         if self.queued {
-            self.registry.expire(self.base);
+            self.registry.expire(self.base, ORPHANED);
         } else {
             self.registry.refuse_from(self.base, self.progress);
         }
@@ -903,7 +912,7 @@ mod tests {
             scraped
         );
 
-        assert!(registry.expire(10));
+        assert!(registry.expire(10, "expired"));
         assert_eq!(registry.held_now().bytes, 20, "its bytes go back at once");
         registry.release([10, 12, 13, 14], DeliveryStatus::Delivered);
         assert_eq!(registry.held_now(), HeldAcks::default());
@@ -941,5 +950,31 @@ mod tests {
         armed.arm();
         armed.arm();
         assert!(armed.holding());
+    }
+
+    /// A request whose client goes away is counted apart from one whose hold ran
+    /// out, and gives its bytes back.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_client_that_leaves_is_orphaned() {
+        use metrics_util::debugging::DebuggingRecorder;
+
+        let registry = registry(1024);
+        let left = held(&registry, 0, 2, 10);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || drop(left));
+        let outcomes: Vec<String> = snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .map(|(key, ..)| key.key())
+            .filter(|key| key.name() == "transport_ack_released_total")
+            .flat_map(metrics::Key::labels)
+            .filter(|label| label.key() == "outcome")
+            .map(|label| label.value().to_string())
+            .collect();
+        assert_eq!(outcomes, ["orphaned"]);
+        assert_eq!(registry.held_now().bytes, 0);
     }
 }

@@ -18,6 +18,9 @@ use super::config::ReceiveToken;
 use crate::http_server::inbound::{BearerTokens, Rejection, weak_bearer};
 use crate::transport::error::{TransportError, TransportResult};
 
+/// One configured entry's tokens, and whether this load read them.
+type Entry = (Vec<zeroize::Zeroizing<String>>, bool);
+
 /// The accepted tokens, and whose each is.
 struct Accepted {
     /// The tokens of each configured entry, for one that can't be read later.
@@ -87,30 +90,32 @@ impl Tokens {
 }
 
 /// Every token `configured` names, its files read, and why any wasn't. An entry
-/// that can't be read has the tokens it had in `last`.
+/// that can't be read, or that has another's token, has the tokens it had in
+/// `last`.
 fn read(configured: &[ReceiveToken], last: Option<&Accepted>) -> (Accepted, Vec<TransportError>) {
     let mut unread = Vec::new();
-    let mut values: Vec<Vec<zeroize::Zeroizing<String>>> = Vec::new();
-    for (place, token) in configured.iter().enumerate() {
-        let earlier = configured.iter().zip(&values);
-        let read = tokens_of(token).and_then(|tokens| {
-            let shared = earlier
-                .filter(|(other, _)| other.id != token.id)
-                .find(|(_, taken)| tokens.iter().any(|token| taken.contains(token)));
-            match shared {
-                None => Ok(tokens),
-                Some((other, _)) => Err(format!("{:?} has the same token", other.id)),
-            }
-        });
-        values.push(read.unwrap_or_else(|what| {
-            let id = &token.id;
-            unread.push(TransportError::Config(format!(
-                "OTLP listen: the token for {id:?}: {what}"
-            )));
-            last.and_then(|last| last.values.get(place).cloned())
-                .unwrap_or_default()
-        }));
+    let mut turn_down = |place: usize, what: &str| -> Entry {
+        let id = &configured[place].id;
+        unread.push(TransportError::Config(format!(
+            "OTLP listen: the token for {id:?}: {what}"
+        )));
+        let kept = last.and_then(|last| last.values.get(place).cloned());
+        (kept.unwrap_or_default(), false)
+    };
+    let mut entries: Vec<Entry> = configured
+        .iter()
+        .enumerate()
+        .map(|(place, token)| match tokens_of(token) {
+            Ok(tokens) => (tokens, true),
+            Err(what) => turn_down(place, &what),
+        })
+        .collect();
+    // Each pass gives one entry its last tokens back, which no other had.
+    while let Some((place, other)) = shared(configured, &entries) {
+        let what = format!("{:?} has the same token", configured[other].id);
+        entries[place] = turn_down(place, &what);
     }
+    let values: Vec<_> = entries.into_iter().map(|(tokens, _)| tokens).collect();
     let bearer = BearerTokens::new(values.iter().flatten().map(|value| value.as_str()));
     let ids = configured
         .iter()
@@ -126,6 +131,26 @@ fn read(configured: &[ReceiveToken], last: Option<&Accepted>) -> (Accepted, Vec<
         ids,
     };
     (accepted, unread)
+}
+
+/// The place of a newly read entry that has the token of one with another id, and
+/// that one's.
+fn shared(configured: &[ReceiveToken], entries: &[Entry]) -> Option<(usize, usize)> {
+    let is_shared = |a: usize, b: usize| {
+        configured[a].id != configured[b].id
+            && entries[a]
+                .0
+                .iter()
+                .any(|token| entries[b].0.contains(token))
+    };
+    (0..entries.len())
+        .flat_map(|b| (0..b).map(move |a| (a, b)))
+        .filter(|&(a, b)| is_shared(a, b))
+        .find_map(|(a, b)| match (entries[a].1, entries[b].1) {
+            (_, true) => Some((b, a)),
+            (true, false) => Some((a, b)),
+            (false, false) => None,
+        })
 }
 
 /// The tokens of one configured entry, a line each.

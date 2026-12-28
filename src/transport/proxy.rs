@@ -404,7 +404,18 @@ impl Refusals {
     /// refusals.
     pub fn note(&self, refused: &ProxyRefused, transport: &'static str) {
         #[cfg(feature = "metrics")]
+        Self::count(transport);
+        self.start(refused, transport);
+    }
+
+    /// Counts one refused CONNECT.
+    #[cfg(feature = "metrics")]
+    pub(crate) fn count(transport: &'static str) {
         metrics::counter!("transport_proxy_refused_total", "transport" => transport).increment(1);
+    }
+
+    /// Starts a run of refusals, or goes on with one, and logs a start.
+    pub(crate) fn start(&self, refused: &ProxyRefused, transport: &'static str) {
         if !self.refused.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 transport,
@@ -425,7 +436,7 @@ impl Refusals {
         SendResult::Backpressured
     }
 
-    /// Ends a run of refusals. Call it when a send the target took comes back.
+    /// Ends a run of refusals. Call it when the target answers, whatever it says.
     pub fn clear(&self, transport: &'static str) {
         if self.refused.load(Ordering::Relaxed) && self.refused.swap(false, Ordering::Relaxed) {
             tracing::info!(transport, "proxy opened a CONNECT tunnel again");

@@ -1357,6 +1357,10 @@ fn governed_http<'a>(
     if let Some(acknowledgements) = options.acknowledgements {
         builder = builder.acknowledgements(acknowledgements);
     }
+    // Off the ladder the server keeps its configured hold.
+    if governor.next_hop_deadline().is_some() {
+        builder = builder.max_hold(governor.max_hold());
+    }
     builder
 }
 
@@ -1488,7 +1492,11 @@ impl AnyReceiver {
         #[cfg(feature = "transport-http")]
         if config.transport_type == TransportType::Http {
             return armed_http(&config, key, |builder| {
-                builder.pressure(governor.pressure())
+                let builder = builder.pressure(governor.pressure());
+                match governor.next_hop_deadline() {
+                    Some(_) => builder.max_hold(governor.max_hold()),
+                    None => builder,
+                }
             })
             .await
             .map(Self::Http);
@@ -2330,6 +2338,32 @@ mod governor_tests {
         }
     }
 
+    /// The HTTP builder the factory wires holds for the `hop_depth` rung too, and
+    /// for its own `max_hold_ms` with no depth.
+    #[cfg(feature = "transport-http")]
+    #[test]
+    fn governed_http_builder_carries_the_hold_of_its_rung() {
+        let config = crate::transport::http::HttpTransportConfig {
+            max_hold_ms: 7_000,
+            ..Default::default()
+        };
+        let options = ReceiverOptions::default().armed(true);
+        for (hop_depth, hold) in [(None, "7s"), (Some(1), "18s"), (Some(3), "9s")] {
+            let gov = governor_with(
+                false,
+                crate::SelfRegulationConfig {
+                    hop_depth,
+                    ..Default::default()
+                },
+            );
+            let builder = format!("{:?}", governed_http(&config, &gov, &options));
+            assert!(
+                builder.contains(&format!("max_hold: {hold}")),
+                "hop_depth {hop_depth:?}: {builder}"
+            );
+        }
+    }
+
     /// A factory-built HTTP receiver MUST shed with 503 under pressure (governor
     /// pinned HIGH). The shed request never reaches the queue.
     #[cfg(all(feature = "transport-http", feature = "http-server"))]
@@ -2461,6 +2495,10 @@ mod governor_tests {
     /// options say and shedding while the governor holds intake.
     #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
     #[tokio::test]
+    #[allow(
+        irrefutable_let_patterns,
+        reason = "one variant when no other transport is built"
+    )]
     async fn otlp_governed_receiver_holds_a_send_and_sheds_under_pressure() {
         use crate::transport::otlp::{OtlpConfig, OtlpListenConfig, OtlpTransport};
         use crate::transport::{

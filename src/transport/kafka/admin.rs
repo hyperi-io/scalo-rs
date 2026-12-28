@@ -342,7 +342,7 @@ impl KafkaAdmin {
         topic: &str,
     ) -> TransportResult<HashMap<i32, i64>> {
         let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
-        self.blocking(move |inner, _| inner.consumer_lag(&group_id, &topic))
+        self.blocking(move |inner, claim| inner.consumer_lag(&group_id, &topic, claim))
             .await
     }
 
@@ -703,11 +703,11 @@ impl Inner {
         let mut tpl = self.partition_list(topic, partitions)?;
         let (group_consumer, _) = self.group_consumer(group_id, &tpl)?;
         if let ResetTo::Timestamp(timestamp_ms) = to {
-            tpl = self.offsets_at(&group_consumer, topic, tpl, timestamp_ms)?;
+            tpl = self.offsets_at(&group_consumer, topic, tpl, timestamp_ms, claim)?;
         } else {
             for mut elem in tpl.elements() {
                 // librdkafka commits an absolute offset and refuses `Offset::Beginning`.
-                let (low, high) = self.watermarks(topic, elem.partition())?;
+                let (low, high) = self.watermarks(topic, elem.partition(), claim)?;
                 let offset = if matches!(to, ResetTo::Earliest) {
                     low
                 } else {
@@ -733,11 +733,12 @@ impl Inner {
         topic: &str,
         tpl: TopicPartitionList,
         timestamp_ms: i64,
+        claim: &Claim,
     ) -> TransportResult<TopicPartitionList> {
         // Read before the lookup, so a message that arrives during it isn't skipped.
         let mut ends = HashMap::new();
         for mut elem in tpl.elements() {
-            let (_, high) = self.watermarks(topic, elem.partition())?;
+            let (_, high) = self.watermarks(topic, elem.partition(), claim)?;
             ends.insert(elem.partition(), high);
             set_offset(&mut elem, timestamp_ms)?;
         }
@@ -767,7 +768,12 @@ impl Inner {
         Ok(offsets)
     }
 
-    fn consumer_lag(&self, group_id: &str, topic: &str) -> TransportResult<HashMap<i32, i64>> {
+    fn consumer_lag(
+        &self,
+        group_id: &str,
+        topic: &str,
+        claim: &Claim,
+    ) -> TransportResult<HashMap<i32, i64>> {
         let tpl = self.partition_list(topic, None)?;
         let (_, committed) = self.group_consumer(group_id, &tpl)?;
 
@@ -779,7 +785,7 @@ impl Inner {
                     elem.partition()
                 ))
             })?;
-            let (low, high) = self.watermarks(topic, elem.partition())?;
+            let (low, high) = self.watermarks(topic, elem.partition(), claim)?;
             let next = match elem.offset() {
                 Offset::Offset(committed) => committed.max(low),
                 _ => low,
@@ -798,17 +804,23 @@ impl Inner {
         self.partitions(topic)?
             .into_iter()
             .map(|(partition, _)| {
-                if claim.is_taken() {
-                    return Err(TransportError::Admin("the caller is gone".to_string()));
-                }
-                let (low, high) = self.watermarks(topic, partition)?;
+                let (low, high) = self.watermarks(topic, partition, claim)?;
                 Ok((partition, low..high))
             })
             .collect()
     }
 
-    /// The first offset a partition holds and the one after its last.
-    fn watermarks(&self, topic: &str, partition: i32) -> TransportResult<(i64, i64)> {
+    /// The first offset a partition holds and the one after its last, unless the
+    /// caller has gone.
+    fn watermarks(
+        &self,
+        topic: &str,
+        partition: i32,
+        claim: &Claim,
+    ) -> TransportResult<(i64, i64)> {
+        if claim.is_taken() {
+            return Err(TransportError::Admin("the caller is gone".to_string()));
+        }
         self.admin
             .inner()
             .fetch_watermarks(topic, partition, Duration::from_secs(10))
@@ -1139,7 +1151,7 @@ mod tests {
     fn a_topic_name_that_cannot_exist_is_refused() {
         let admin = KafkaAdmin::new(&unreachable()).unwrap();
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        for topic in ["", "a\0b", &"t".repeat(513)] {
+        for topic in ["", "a\0b", &"t".repeat(250), &"t".repeat(513)] {
             let got = std::pin::pin!(admin.offset_ranges(topic)).poll(&mut context);
             std::assert_matches!(
                 got,
@@ -1147,6 +1159,17 @@ mod tests {
                     if why.contains("not a Kafka topic name")
             );
         }
+    }
+
+    /// No broker is asked for a partition once the caller has gone.
+    #[test]
+    fn a_partition_is_not_read_for_a_caller_that_left() {
+        let admin = KafkaAdmin::new(&unreachable()).unwrap();
+        let claim = Claim(Arc::new(AtomicBool::new(true)));
+        std::assert_matches!(
+            admin.inner.watermarks("events", 0, &claim),
+            Err(TransportError::Admin(why)) if why.contains("the caller is gone")
+        );
     }
 
     /// Work the caller stopped waiting for can tell, and with no runtime the

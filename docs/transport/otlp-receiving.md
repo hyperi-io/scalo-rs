@@ -108,7 +108,7 @@ With `stored_count`, a request that has `sent_header` is answered with the numbe
 
 ## Limits
 
-A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded, its size again with 256 bytes for each entry. An `OtlpReceiver` reserves what the records take as well.
+A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded, its size again with 256 bytes for each entry. A body in many parts takes 128 bytes more for each until it's whole. An `OtlpReceiver` reserves what the records take as well: their headers, and the JSON of any list or map.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

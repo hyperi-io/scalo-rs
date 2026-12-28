@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_rustls::server::TlsStream;
 
 use crate::accept::ConnectionCap;
@@ -25,12 +25,20 @@ const HANDSHAKED_BACKLOG: usize = 1024;
 /// A TCP listener whose connections reach axum after their TLS handshake.
 ///
 /// Handshakes run in their own tasks, each bounded by the handshake timeout,
-/// so a slow client holds up nobody else. Dropping the listener stops
-/// accepting.
+/// so a slow client holds up nobody else. It accepts only while axum asks for a
+/// connection, so a server that stops asking piles up none. Dropping it frees
+/// its address.
 pub struct TlsListener {
-    connections: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    listener: TcpListener,
     local_addr: SocketAddr,
-    accept_loop: JoinHandle<()>,
+    tls: ServerTls,
+    cap: ConnectionCap,
+    /// Until when nothing is accepted, after an error that isn't a client's.
+    paused_until: Option<Instant>,
+    finished: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    /// Each handshake has a clone, so `finished` never ends.
+    handshaking: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    server: &'static str,
 }
 
 impl TlsListener {
@@ -67,56 +75,24 @@ impl TlsListener {
         server: &'static str,
     ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
-        let (sender, connections) = mpsc::channel(HANDSHAKED_BACKLOG);
-        let cap = ConnectionCap::new(max_handshakes);
-        let accept_loop = tokio::spawn(accept_loop(listener, tls, cap, sender, server));
+        let (handshaking, finished) = mpsc::channel(HANDSHAKED_BACKLOG);
         Ok(Self {
-            connections,
+            listener,
             local_addr,
-            accept_loop,
+            tls,
+            cap: ConnectionCap::new(max_handshakes),
+            paused_until: None,
+            finished,
+            handshaking,
+            server,
         })
     }
-}
 
-impl Drop for TlsListener {
-    fn drop(&mut self) {
-        self.accept_loop.abort();
-    }
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.connections.recv().await {
-            Some(connection) => connection,
-            // The accept loop holds a sender until it is aborted on drop.
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        Ok(self.local_addr)
-    }
-}
-
-async fn accept_loop(
-    listener: TcpListener,
-    tls: ServerTls,
-    cap: ConnectionCap,
-    sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
-    server: &'static str,
-) {
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(connection) => connection,
-            Err(e) => {
-                crate::accept::pause_after_error("tls", &e).await;
-                continue;
-            }
-        };
-        let Some(slot) = cap.admit() else {
+    /// Start the handshake of a connection from `peer`, or close it over the
+    /// cap.
+    fn handshake(&self, stream: TcpStream, peer: SocketAddr) {
+        let server = self.server;
+        let Some(slot) = self.cap.admit() else {
             #[cfg(feature = "metrics-core")]
             metrics::counter!(
                 "http_server_connections_closed_total",
@@ -125,17 +101,110 @@ async fn accept_loop(
             )
             .increment(1);
             tracing::debug!(%peer, server, "connection closed over the TLS handshake limit");
-            continue;
+            return;
         };
-        let tls = tls.clone();
-        let sender = sender.clone();
+        let tls = self.tls.clone();
+        let handshaking = self.handshaking.clone();
         tokio::spawn(async move {
             // accept counts and logs a failed handshake.
             let handshake = tls.accept(stream, Some(peer)).await;
             drop(slot);
             if let Ok(stream) = handshake {
-                let _ = sender.send((stream, peer)).await;
+                let _ = handshaking.send((stream, peer)).await;
             }
         });
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (listener, paused_until) = (&self.listener, self.paused_until);
+            let next = async move {
+                if let Some(until) = paused_until {
+                    tokio::time::sleep_until(until).await;
+                }
+                listener.accept().await
+            };
+            let accepted = tokio::select! {
+                Some(connection) = self.finished.recv() => return connection,
+                accepted = next => accepted,
+            };
+            self.paused_until = None;
+            match accepted {
+                Ok((stream, peer)) => self.handshake(stream, peer),
+                Err(e) => {
+                    if let Some(pause) = crate::accept::pause_for(e.kind()) {
+                        tracing::error!(error = %e, listener = "tls", "listener accept failed");
+                        self.paused_until = Some(Instant::now() + pause);
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::serve::Listener as _;
+
+    use super::*;
+    use crate::tls::CryptoProfile;
+    use crate::tls::test_pki::{TestCa, connector, server_tls};
+
+    /// The address is free as soon as the listener drops, whatever thread would
+    /// have to run for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_it_frees_the_address() {
+        let ca = TestCa::new("listener ca");
+        let (tls, _files) = server_tls(&ca, CryptoProfile::DEFAULT, &[]).await;
+        let mut address: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        for round in 0..50 {
+            let listener = TcpListener::bind(address)
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: {address}: {e}"));
+            address = listener.local_addr().unwrap();
+            let mut listener = TlsListener::new(listener, tls.clone()).unwrap();
+            let asked = tokio::time::timeout(Duration::from_millis(1), listener.accept());
+            assert!(asked.await.is_err());
+        }
+    }
+
+    /// Nothing is accepted for a server that doesn't ask, so its connections
+    /// wait in the kernel's backlog. One that asks gets each of them.
+    #[tokio::test]
+    async fn a_connection_waits_until_it_is_asked_for() {
+        let ca = TestCa::new("listener ca");
+        let (tls, _files) = server_tls(&ca, CryptoProfile::DEFAULT, &[]).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = TlsListener::new(listener, tls).unwrap();
+        let address = axum::serve::Listener::local_addr(&listener).unwrap();
+        let connector = connector(&ca.pem(), None, &[]);
+        let mut client = tokio::spawn(async move {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let name = "localhost".try_into().unwrap();
+            connector.connect(name, stream).await.unwrap()
+        });
+        let unasked = tokio::time::timeout(Duration::from_millis(200), &mut client).await;
+        assert!(
+            unasked.is_err(),
+            "no handshake for a server that isn't asking"
+        );
+        let asked = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+        let (stream, _) = asked.await.expect("accepted once asked");
+        let client = client.await.unwrap();
+        assert_eq!(
+            client.get_ref().0.local_addr().unwrap(),
+            stream.get_ref().0.peer_addr().unwrap()
+        );
     }
 }

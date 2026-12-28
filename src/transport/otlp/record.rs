@@ -81,7 +81,8 @@ impl OtlpResource {
 /// `record` as a log record: the payload as the body, the
 /// [`TIME_UNIX_NANO_HEADER`] or else the timestamp as the time, the
 /// [`SEVERITY_HEADER`] as the severity and every other header as an
-/// attribute. The key is not sent.
+/// attribute, a second one of either name included, which was an attribute where
+/// the record was received. The key is not sent.
 pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord {
     let mut log = LogRecord {
         time_unix_nano: record.metadata.timestamp_ms.map_or_default(unix_nano),
@@ -89,18 +90,23 @@ pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord 
         body: Some(any_value(&record.payload)),
         ..LogRecord::default()
     };
+    let (mut has_severity, mut has_time) = (false, false);
     for (name, value) in &record.headers {
-        if &**name == SEVERITY_HEADER
+        if !has_severity
+            && &**name == SEVERITY_HEADER
             && let Ok(text) = std::str::from_utf8(value)
         {
             log.severity_number = i32::from(severity(text));
             log.severity_text = text.to_string();
+            has_severity = true;
             continue;
         }
-        if &**name == TIME_UNIX_NANO_HEADER
+        if !has_time
+            && &**name == TIME_UNIX_NANO_HEADER
             && let Some(nanos) = parse_time_unix_nano(value)
         {
             log.time_unix_nano = nanos;
+            has_time = true;
             continue;
         }
         log.attributes.push(KeyValue {
@@ -296,6 +302,23 @@ mod tests {
                 5_000_000,
                 (0, ""),
                 vec![("time_unix_nano", text("-1"))],
+            ),
+            (
+                "a second severity or time is an attribute",
+                record(
+                    b"x",
+                    &[
+                        ("severity", b"error"),
+                        ("time_unix_nano", b"7"),
+                        ("severity", b"mine"),
+                        ("time_unix_nano", b"9"),
+                    ],
+                    None,
+                ),
+                text("x"),
+                7,
+                (17, "error"),
+                vec![("severity", text("mine")), ("time_unix_nano", text("9"))],
             ),
         ];
         for (case, record, body, time, (number, severity_text), attributes) in cases {

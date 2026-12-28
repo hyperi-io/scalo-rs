@@ -62,7 +62,8 @@ pub struct OtlpListenConfig {
     pub max_body_bytes: usize,
     /// The bytes of every request being read, decoded or handled, against which
     /// each reserves before it takes memory. One that doesn't fit is told to
-    /// try again. Default 256 MiB, and at least twice `max_body_bytes`.
+    /// try again. Default 256 MiB, and at least twice `max_body_bytes`. A
+    /// request's entries take 256 bytes each beside its two copies.
     pub max_in_flight_bytes: usize,
     /// The most repeated entries (records, attributes, points, spans) in a
     /// request, counted before it is decoded. Default 1,000,000.
@@ -158,8 +159,8 @@ impl OtlpListenConfig {
         }
         if self.max_in_flight_bytes < self.max_body_bytes.saturating_mul(2) {
             return refused(format!(
-                "max_in_flight_bytes {} is below twice max_body_bytes {}, which the largest \
-                 request takes with its decoded copy",
+                "max_in_flight_bytes {} is below twice max_body_bytes {}: a request is held \
+                 beside its decoded copy, and each entry takes 256 bytes more",
                 self.max_in_flight_bytes, self.max_body_bytes
             ));
         }

@@ -235,9 +235,10 @@ impl<H: OtlpHandler> OtlpServiceBuilder<H> {
         self
     }
 
-    /// The longest an answer is held, in place of `max_hold_ms`.
+    /// The longest an answer is held, in place of `max_hold_ms`. At least a
+    /// millisecond, since a shorter one would turn every request down.
     pub fn max_hold(mut self, max_hold: Duration) -> Self {
-        self.inner.max_hold = max_hold;
+        self.inner.max_hold = max_hold.max(Duration::from_millis(1));
         self
     }
 
@@ -547,7 +548,7 @@ impl<H: OtlpHandler> Inner<H> {
             reserve(in_flight, &self.budget, limit)?;
             match self.decoders.decode(codec, body, limit) {
                 Ok(plain) => {
-                    in_flight.shrink_to(sent + plain.len());
+                    in_flight.shrink_to(sent + plain.capacity());
                     return Ok(plain);
                 }
                 Err(e) if e.kind() == ErrorKind::FileTooLarge => {}

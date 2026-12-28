@@ -44,6 +44,10 @@ const PREFIX: usize = 5;
 /// The most of a refusal's text that is sent, in bytes.
 const MAX_MESSAGE_BYTES: usize = 1024;
 
+/// What a part of a body takes beside its bytes: its handle, in a list that
+/// doubles as it grows, and its framing in the connection's read buffer.
+pub(super) const PART_BYTES: usize = 128;
+
 /// How a request came, and so how it is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Protocol {
@@ -290,27 +294,27 @@ pub(super) async fn read_body(
     // Nothing always fits.
     let mut held = budget.try_reserve(0).ok_or_else(no_room)?;
     let mut parts: Vec<Bytes> = Vec::new();
+    let mut read = 0_usize;
     loop {
         let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
         let data = match frame {
             None => break,
-            Some(Err(_)) => {
-                return Err(Refusal::Busy {
-                    message: "the body broke off: send it again",
-                    after: None,
-                });
-            }
+            Some(Err(e)) => return Err(broken_off(&e)),
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(data) => data,
                 Err(_trailers) => continue,
             },
         };
-        if held.bytes() + data.len() > most {
+        if data.is_empty() {
+            continue;
+        }
+        if read + data.len() > most {
             return Err(Refusal::TooLarge(format!(
                 "too large: a request over max_body_bytes ({max_bytes})"
             )));
         }
-        reserve(&mut held, budget, data.len())?;
+        reserve(&mut held, budget, data.len() + PART_BYTES)?;
+        read += data.len();
         parts.push(data);
     }
     let body = match parts.len() {
@@ -318,17 +322,31 @@ pub(super) async fn read_body(
         1 => parts.swap_remove(0),
         _ => {
             // Joined once, with the copy reserved until the parts go.
-            let read = held.bytes();
             reserve(&mut held, budget, read)?;
             let mut whole = BytesMut::with_capacity(read);
             for part in parts {
                 whole.put(part);
             }
-            held.shrink_to(read);
             whole.freeze()
         }
     };
+    held.shrink_to(read);
     Ok((body, held))
+}
+
+/// The answer to a body that ended in `error`: a limit the app's server put in
+/// front, which fewer records keep to, or a connection that went.
+fn broken_off(error: &axum::Error) -> Refusal {
+    let error: &(dyn std::error::Error + 'static) = error;
+    let mut causes = std::iter::successors(Some(error), |error| error.source());
+    if causes.any(|cause| cause.is::<http_body_util::LengthLimitError>()) {
+        return Refusal::TooLarge("too large: a request over the server's body limit".to_string());
+    }
+    tracing::debug!(%error, "an OTLP request's body broke off");
+    Refusal::Busy {
+        message: "the body broke off: send it again",
+        after: None,
+    }
 }
 
 /// Reserve `bytes` more for a request. One that needs more than the whole

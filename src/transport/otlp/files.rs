@@ -37,18 +37,23 @@ pub(super) struct Files {
 
 #[derive(Debug)]
 struct Seen {
-    /// Of the files the client in use was built from.
-    digest: [u8; 32],
+    /// Of the files the client in use was built from, `None` when that isn't
+    /// known, so the next check builds it again.
+    digest: Option<[u8; 32]>,
     /// Of the files that last failed to build one, so each is logged once.
     failed: Option<[u8; 32]>,
     checked: Instant,
 }
 
 impl Files {
+    /// The longest a send or a request waits for a check. One on a mount that
+    /// hangs goes on without it.
+    pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
     /// The files as they are now. Call it before the client is built from
     /// them, so a change during the build is seen by the next check.
     pub(super) fn new(paths: Vec<PathBuf>, interval: Duration) -> Self {
-        let digest = digest(&paths);
+        let digest = Some(digest(&paths));
         Self {
             paths,
             interval,
@@ -64,8 +69,8 @@ impl Files {
     /// client was last built. `true` when a new client went in.
     ///
     /// A failed rebuild leaves the client as it was, is logged once for each
-    /// change, and is tried again at every check. A caller that goes away
-    /// doesn't stop a check, and a file that never answers holds up one caller.
+    /// change, and is tried again at every check. A caller that goes away, or has
+    /// waited [`LONGEST_WAIT`](Self::LONGEST_WAIT), doesn't stop a check.
     pub(super) async fn check(
         &self,
         when: Check,
@@ -74,6 +79,17 @@ impl Files {
         if self.paths.is_empty() {
             return false;
         }
+        let checked = self.check_files(when, rebuild);
+        tokio::time::timeout(Self::LONGEST_WAIT, checked)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn check_files(
+        &self,
+        when: Check,
+        rebuild: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> bool {
         let seen = Arc::clone(&self.seen);
         let mut seen = match when {
             // Another send is checking: this one goes out on the client there is.
@@ -91,22 +107,21 @@ impl Files {
         let job = move || {
             let now = digest(&paths);
             seen.checked = Instant::now();
-            if now == seen.digest {
+            if seen.digest == Some(now) {
                 seen.failed = None;
                 return false;
             }
             match rebuild() {
                 Ok(()) => {
-                    // Files that changed again under the rebuild are read at
-                    // the next check.
-                    if digest(&paths) == now {
-                        seen.digest = now;
-                    }
+                    // It may be built from either, when they changed under it.
+                    seen.digest = (digest(&paths) == now).then_some(now);
                     seen.failed = None;
                     tracing::info!("OTLP credential files changed and were read again");
                     true
                 }
                 Err(error) => {
+                    // A rebuild can fail with part of it in use.
+                    seen.digest = None;
                     if seen.failed != Some(now) {
                         tracing::warn!(
                             error,
@@ -132,4 +147,41 @@ fn digest(paths: &[PathBuf]) -> [u8; 32] {
         }
     }
     all.finalize().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Files put back while a client was being built from them are read again,
+    /// though they are what the client before it was built from.
+    #[tokio::test]
+    async fn files_that_change_under_a_rebuild_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, "first").await.unwrap();
+        let files = Files::new(vec![path.clone()], Duration::ZERO);
+        let built = Arc::new(Mutex::new("first".to_string()));
+
+        tokio::fs::write(&path, "second").await.unwrap();
+        let (from, into) = (path.clone(), Arc::clone(&built));
+        let rebuild = move || {
+            *into.lock().unwrap() = std::fs::read_to_string(&from).unwrap();
+            std::fs::write(&from, "first").map_err(|e| e.to_string())
+        };
+        assert!(files.check(Check::Now, rebuild).await);
+        assert_eq!(*built.lock().unwrap(), "second");
+
+        for is_new in [true, false] {
+            let (from, into) = (path.clone(), Arc::clone(&built));
+            let rebuild = move || {
+                *into.lock().unwrap() = std::fs::read_to_string(&from).unwrap();
+                Ok(())
+            };
+            assert_eq!(files.check(Check::Now, rebuild).await, is_new);
+            assert_eq!(*built.lock().unwrap(), "first");
+        }
+    }
 }

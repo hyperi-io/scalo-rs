@@ -584,8 +584,7 @@ pub struct HttpTransport {
     #[cfg(feature = "http-server")]
     server_task: parking_lot::Mutex<Option<ServerTask>>,
 
-    /// Closed, or refused by the proxy: either fails readiness, and a refusal
-    /// lasts until a send goes through.
+    /// Closed, a tunnel the proxy refuses or a link fault: each fails readiness.
     lifecycle: Lifecycle,
 
     /// Receive timeout in milliseconds (used by receive side).
@@ -624,6 +623,7 @@ pub struct HttpTransportBuilder<'a> {
     config: &'a HttpTransportConfig,
     acknowledgements: AcknowledgementsConfig,
     armed: bool,
+    max_hold: std::time::Duration,
     #[cfg(feature = "governor")]
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
     resolver: Option<Arc<dyn super::ConnectResolver>>,
@@ -635,6 +635,7 @@ impl std::fmt::Debug for HttpTransportBuilder<'_> {
             .field("config", self.config)
             .field("acknowledgements", &self.acknowledgements)
             .field("armed", &self.armed)
+            .field("max_hold", &self.max_hold)
             .field("resolver", &self.resolver.is_some())
             .finish_non_exhaustive()
     }
@@ -658,6 +659,13 @@ impl HttpTransportBuilder<'_> {
     /// [`AckControl::arm`].
     pub fn armed(mut self, armed: bool) -> Self {
         self.armed = armed;
+        self
+    }
+
+    /// The longest the receive server holds an answer, in place of
+    /// `max_hold_ms`.
+    pub fn max_hold(mut self, max_hold: std::time::Duration) -> Self {
+        self.max_hold = max_hold;
         self
     }
 
@@ -707,15 +715,17 @@ impl HttpTransport {
             config,
             acknowledgements: AcknowledgementsConfig::new(false),
             armed: false,
+            max_hold: std::time::Duration::from_millis(config.max_hold_ms),
             #[cfg(feature = "governor")]
             pressure: None,
             resolver: None,
         }
     }
 
-    /// Why no endpoint stored the last body one answered, or that a proxy refuses
-    /// the tunnel. It stays, and [`is_healthy`](TransportBase::is_healthy) is
-    /// false, until a send lands. A busy or unreachable endpoint sets none.
+    /// Why no endpoint stored the last body one answered, until a send is
+    /// stored, or that a proxy refuses the tunnel to one, until that endpoint
+    /// answers. [`is_healthy`](TransportBase::is_healthy) is false meanwhile. A
+    /// busy or unreachable endpoint sets none.
     #[must_use]
     pub fn link_fault(&self) -> Option<super::LinkFault> {
         self.sender.as_ref()?.link_fault()
@@ -796,7 +806,10 @@ impl HttpTransport {
         let pending = config
             .listen
             .as_ref()
-            .map(|_| hold_registry(config, options.acknowledgements, options.armed))
+            .map(|_| {
+                let max_hold = options.max_hold;
+                hold_registry(config, options.acknowledgements, options.armed, max_hold)
+            })
             .transpose()?;
 
         #[cfg(feature = "http-server")]
@@ -962,15 +975,16 @@ impl HttpTransport {
     }
 }
 
-/// The registry the receive server holds responses in, refusing a
-/// `max_hold_ms` of 0, which would answer every held request 503.
+/// The registry the receive server holds responses in, refusing a hold of 0,
+/// which would answer every held request 503.
 #[cfg(feature = "http-server")]
 fn hold_registry(
     config: &HttpTransportConfig,
     acknowledgements: AcknowledgementsConfig,
     armed: bool,
+    max_hold: std::time::Duration,
 ) -> TransportResult<Arc<PendingRegistry>> {
-    if config.max_hold_ms == 0 {
+    if max_hold.is_zero() {
         return Err(TransportError::Config(
             "max_hold_ms is 0, which answers every held request 503".into(),
         ));
@@ -979,7 +993,7 @@ fn hold_registry(
         enabled: acknowledgements.enabled,
         armed,
         max_held_bytes: config.max_held_bytes,
-        max_hold: std::time::Duration::from_millis(config.max_hold_ms),
+        max_hold,
         label: "http",
         #[cfg(feature = "memory")]
         guard: None,
@@ -1173,7 +1187,7 @@ async fn decode_body(
     tokio::task::spawn_blocking(move || {
         let decoded = decoders.decode(codec, &body, limit)?;
         drop(body);
-        in_flight.shrink_to(decoded.len());
+        in_flight.shrink_to(decoded.capacity());
         Ok((decoded, in_flight))
     })
     .await
@@ -1370,7 +1384,7 @@ async fn ingest(
     };
 
     let body_len = body.len();
-    let parts = split_body(state.split.clone(), body).await;
+    let (parts, in_flight) = split_body(state.split.clone(), body, in_flight).await;
     match queue(&state, in_flight, parts, body_len, addr, &captures) {
         Ok(None) => axum::http::StatusCode::OK.into_response(),
         Ok(Some(held)) => held_answer(held.outcome().await),
@@ -1409,19 +1423,27 @@ enum Split {
 #[cfg(feature = "http-server")]
 const SPLIT_OFF_WORKER_BYTES: usize = 64 * 1024;
 
-/// `body` split by `split`, on the blocking pool for a large body.
+/// `body` split by `split`, on the blocking pool for a large body. The work
+/// holds the body's reservation, because it runs on when the client goes.
 #[cfg(feature = "http-server")]
-async fn split_body(split: split::BodySplit, body: bytes::Bytes) -> Split {
+async fn split_body(
+    split: split::BodySplit,
+    body: bytes::Bytes,
+    in_flight: InFlight,
+) -> (Split, InFlight) {
     let len = body.len();
-    let run = move || match split.parts(&body) {
-        split::BodyParts::Whole => Split::Whole(body.clone()),
-        split::BodyParts::Each(records) => Split::Each(
-            records
-                .iter()
-                .map(|record| split::slice_of(&body, record))
-                .collect(),
-        ),
-        split::BodyParts::TooMany(max) => Split::TooMany(max),
+    let run = move || {
+        let parts = match split.parts(&body) {
+            split::BodyParts::Whole => Split::Whole(body.clone()),
+            split::BodyParts::Each(records) => Split::Each(
+                records
+                    .iter()
+                    .map(|record| split::slice_of(&body, record))
+                    .collect(),
+            ),
+            split::BodyParts::TooMany(max) => Split::TooMany(max),
+        };
+        (parts, in_flight)
     };
     if len < SPLIT_OFF_WORKER_BYTES {
         return run();
@@ -3009,6 +3031,39 @@ pub(in crate::transport) mod tests {
             [Some("a".into()), Some("a".into()), Some("a b".into())]
         );
         receiver.close().await.unwrap();
+    }
+
+    /// A compressed body decodes to `max_body_bytes` and no further, however much
+    /// room the budget has, and a builder's `max_hold` of 0 is refused.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_body_decodes_to_max_body_bytes_and_no_further() {
+        use crate::compression::{Codec, Compression};
+
+        let config = HttpTransportConfig {
+            max_body_bytes: 1024,
+            max_in_flight_bytes: 1024 * 1024,
+            ..receiver_config(100)
+        };
+        let receiver = HttpTransport::new(&config).await.unwrap();
+        let url = format!("http://{}/ingest", receiver.local_addr().unwrap());
+        for (len, want) in [(1024, 200), (1025, 413)] {
+            let body = Compression::new(Codec::Gzip)
+                .compress(&vec![b'x'; len])
+                .unwrap();
+            let answer = reqwest::Client::new()
+                .post(&url)
+                .header(reqwest::header::CONTENT_ENCODING, "gzip")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), want, "{len}");
+        }
+        assert_eq!(receiver.recv(10).await.unwrap().records.len(), 1);
+
+        let no_hold = HttpTransport::builder(&config).max_hold(std::time::Duration::ZERO);
+        assert!(no_hold.start().await.is_err());
     }
 
     /// Only bytes that can't decode are the sender's fault, so a host short of

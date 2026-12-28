@@ -113,8 +113,8 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Sends records as OTLP log records to one collector, and metrics through
 /// [`OtlpMetricExporter`].
 ///
-/// Every send answers within `timeout_ms`, and `send_batch_by` within its
-/// deadline too, whichever comes first.
+/// Each request has `timeout_ms`, and a block over the collector's size limit
+/// takes several. `send_batch_by` answers for the whole block by its deadline.
 pub struct OtlpTransport {
     /// Replaced when a credential file changes.
     wire: Arc<arc_swap::ArcSwap<Wire>>,
@@ -1300,11 +1300,11 @@ const fn is_too_big(result: &SendResult) -> bool {
     )
 }
 
-/// About what `record` takes in a request: its payload, key and headers.
+/// About what `record` takes in a request: its payload and headers, without the
+/// key, which isn't sent.
 fn size_on_wire(record: &Record) -> usize {
     let headers = record.headers.iter().map(|(k, v)| k.len() + v.len());
-    let key = record.key.as_ref().map_or(0, |key| key.len());
-    record.payload.len() + key + headers.sum::<usize>()
+    record.payload.len() + headers.sum::<usize>()
 }
 
 /// The result for a failed gRPC export.
@@ -1340,17 +1340,19 @@ fn grpc_failure(
             truncated(status.message())
         )
     };
+    let is_size = match status.code() {
+        Code::OutOfRange | Code::ResourceExhausted => names_size(status.message()),
+        // tonic's own words for a proxy's 413.
+        Code::Unknown => status.message().contains("HTTP status code 413"),
+        _ => false,
+    };
     match status.code() {
         Code::Unavailable => retry(hint, max_retry_delay),
         Code::ResourceExhausted if hint.is_some() => retry(hint, max_retry_delay),
-        Code::OutOfRange | Code::ResourceExhausted | Code::Unknown
-            if names_size(status.message()) =>
-        {
-            SendResult::Reject(TransportError::MessageTooLarge {
-                bytes: size,
-                detail: detail(),
-            })
-        }
+        _ if is_size => SendResult::Reject(TransportError::MessageTooLarge {
+            bytes: size,
+            detail: detail(),
+        }),
         Code::Cancelled
         | Code::DeadlineExceeded
         | Code::Aborted
@@ -1364,10 +1366,9 @@ fn grpc_failure(
 }
 
 /// Whether a refusal's text is about the message's size, in the words of tonic,
-/// grpc-go or a scalo receiver, or tonic's for a proxy's 413.
+/// grpc-go or a scalo receiver.
 fn names_size(message: &str) -> bool {
     [
-        "HTTP status code 413",
         "too large",
         "larger than",
         "size limit",

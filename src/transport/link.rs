@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 /// Why the link to a destination is down though something on it answers. The
-/// records are held as `Backpressured`, and this is the reason.
+/// send's own result says whether to send the records again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LinkFault {

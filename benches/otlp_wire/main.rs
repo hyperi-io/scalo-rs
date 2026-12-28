@@ -544,7 +544,8 @@ mod bench {
             return Err("the receiver took other records than were sent".into());
         }
         let wire = after.wire - before.wire;
-        if gzip && wire >= blocks * payload as u64 {
+        // One record's frames and headers can outweigh what gzip saves on it.
+        if gzip && records.len() > 1 && wire >= blocks * payload as u64 {
             return Err("the requests were not compressed".into());
         }
         let per_record = 1.0 / count as f64;

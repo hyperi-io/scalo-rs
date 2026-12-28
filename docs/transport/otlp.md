@@ -59,7 +59,7 @@ Each part of a record goes into the OTLP log record like this:
 - The `time_unix_nano` header becomes `time_unix_nano`, decimal nanoseconds since the epoch. Anything else stays an attribute.
 - `metadata.timestamp_ms` becomes `time_unix_nano` when there is no `time_unix_nano` header, and 0 (unknown) when unset. `observed_time_unix_nano` is the send time.
 - The `severity` header becomes `severity_text` as given, and `severity_number`: trace 1, debug 5, info 9, notice 10, warn 13, error 17, crit 18, alert 19, fatal or emerg 21, or a number from 1 to 24 as given. Not UTF-8, it stays an attribute.
-- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise.
+- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise. So does a second `severity` or `time_unix_nano` header.
 - `key`, and `send`'s destination, are not sent.
 
 The header names are `TIME_UNIX_NANO_HEADER` and `SEVERITY_HEADER` in `scalo::transport::otlp`, the first also as `scalo::transport::TIME_UNIX_NANO_HEADER`. A source with the time in nanoseconds sets the header, and the syslog sender reads it too ([syslog.md](syslog.md#messages)). The millisecond timestamp stays for every other transport.
@@ -72,7 +72,7 @@ A collector answer maps to a `SendResult` like this:
 
 - Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0.
 - HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` or `RetryInfo`, else `Backpressured`.
-- HTTP 413, and gRPC `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` whose message names a size: `Reject(MessageTooLarge)`, once the block is down to one record ([Size](#size)).
+- HTTP 413, a proxy's 413 under gRPC (`UNKNOWN`), and gRPC `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` whose message names a size: `Reject(MessageTooLarge)`, once the block is down to one record ([Size](#size)).
 - gRPC `RESOURCE_EXHAUSTED` otherwise: `RetryAfter(wait)` with `RetryInfo`, else `Reject`.
 - gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `ABORTED`, `OUT_OF_RANGE`, `DATA_LOSS`, or no answer (refused, reset, timed out): `Backpressured`.
 - HTTP 401, 403, 404, 405, 407, 410, 421, 1xx and 3xx, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `UNIMPLEMENTED`: `Fatal(Config)`. The credential or endpoint is wrong, which says nothing about the records.

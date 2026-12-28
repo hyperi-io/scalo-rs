@@ -51,10 +51,8 @@ pub enum OtlpExport {
 #[non_exhaustive]
 pub enum OtlpDecodeError {
     /// More repeated entries than the limit.
-    #[error("too large: {entries} repeated entries, over max_entries ({max})")]
+    #[error("too large: more repeated entries than max_entries ({max})")]
     TooManyEntries {
-        /// The entries counted. In JSON, its objects.
-        entries: usize,
         /// The limit.
         max: usize,
     },
@@ -218,7 +216,7 @@ pub(super) fn count_entries(
         None => Err(OtlpDecodeError::Malformed(
             "it doesn't parse, or nests too deep".to_string(),
         )),
-        Some(entries) if entries > max => Err(OtlpDecodeError::TooManyEntries { entries, max }),
+        Some(entries) if entries > max => Err(OtlpDecodeError::TooManyEntries { max }),
         Some(entries) => Ok(entries),
     }
 }

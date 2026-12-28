@@ -436,7 +436,9 @@ impl OtlpConfig {
     /// # Errors
     ///
     /// `TransportError::Config` for a `timeout_ms` of 0, a `compression`
-    /// [`OTLP_ACCEPTS`] refuses, or a header in both header maps.
+    /// [`OTLP_ACCEPTS`] refuses, a header in both header maps, or a configured
+    /// one that `stored_count` names, which a server that echoes headers would
+    /// confirm.
     pub(super) fn validate(&self) -> TransportResult<()> {
         if self.timeout_ms == 0 {
             return Err(TransportError::Config(
@@ -444,11 +446,13 @@ impl OtlpConfig {
             ));
         }
         if let Some(count) = &self.stored_count
-            && let Some(name) = (self.headers.keys().chain(self.header_files.keys()))
-                .find(|name| name.eq_ignore_ascii_case(&count.sent_header))
+            && let Some(name) = (self.headers.keys().chain(self.header_files.keys())).find(|name| {
+                name.eq_ignore_ascii_case(&count.sent_header)
+                    || name.eq_ignore_ascii_case(&count.stored_header)
+            })
         {
             return Err(TransportError::Config(format!(
-                "OTLP: stored_count.sent_header {name:?} is a configured header too"
+                "OTLP: stored_count's {name:?} is a configured header too"
             )));
         }
         if let Some(both) = self.header_files.keys().find(|name| {

@@ -286,7 +286,7 @@ pub(super) fn as_string(value: Option<&AnyValue>) -> String {
         Some(Value::DoubleValue(number)) => float_text(*number),
         Some(Value::BytesValue(bytes)) => STANDARD.encode(bytes),
         Some(nested @ (Value::ArrayValue(_) | Value::KvlistValue(_))) => {
-            let mut json = String::new();
+            let mut json = String::with_capacity(json_size(Some(nested)));
             write_json(&mut json, Some(nested));
             json
         }
@@ -333,7 +333,11 @@ fn write_json(out: &mut String, value: Option<&Value>) {
         }
         Some(Value::DoubleValue(number)) if !number.is_finite() => out.push_str("null"),
         Some(Value::DoubleValue(number)) => out.push_str(&float_text(*number)),
-        Some(Value::BytesValue(bytes)) => write_json_string(out, &STANDARD.encode(bytes)),
+        Some(Value::BytesValue(bytes)) => {
+            out.push('"');
+            STANDARD.encode_string(bytes, out);
+            out.push('"');
+        }
         Some(Value::ArrayValue(array)) => {
             out.push('[');
             for (index, element) in array.values.iter().enumerate() {
@@ -365,6 +369,51 @@ fn write_json(out: &mut String, value: Option<&Value>) {
             out.push('}');
         }
     }
+}
+
+/// The most bytes [`write_json`] writes for `value`.
+pub(super) fn json_size(value: Option<&Value>) -> usize {
+    match value {
+        None | Some(Value::StringValueStrindex(_)) => 4,
+        Some(Value::StringValue(text)) => json_string_size(text),
+        Some(Value::BoolValue(_)) => 5,
+        Some(Value::IntValue(number)) => {
+            let digits = number.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+            digits + usize::from(*number < 0)
+        }
+        // A sign, `0.00000` and 17 digits.
+        Some(Value::DoubleValue(_)) => 25,
+        Some(Value::BytesValue(bytes)) => {
+            let encoded = base64::encoded_len(bytes.len(), true);
+            encoded.unwrap_or(usize::MAX).saturating_add(2)
+        }
+        Some(Value::ArrayValue(array)) => {
+            let elements = array.values.iter();
+            let sizes = elements.map(|e| json_size(e.value.as_ref()).saturating_add(1));
+            sizes.fold(2, usize::saturating_add)
+        }
+        Some(Value::KvlistValue(list)) => {
+            let sizes = list.values.iter().map(|pair| {
+                let element = pair.value.as_ref().and_then(|value| value.value.as_ref());
+                json_string_size(&pair.key)
+                    .saturating_add(json_size(element))
+                    .saturating_add(2)
+            });
+            sizes.fold(2, usize::saturating_add)
+        }
+    }
+}
+
+/// The most bytes [`write_json_string`] writes for `text`.
+fn json_string_size(text: &str) -> usize {
+    let sizes = text.bytes().map(|byte| match byte {
+        b'"' | b'\\' | 8 | 12 | b'\n' | b'\r' | b'\t' => 2,
+        0..=0x1f => 6,
+        // The first byte of U+2028 and U+2029, whose escape has 6 for its 3.
+        0xe2 => 4,
+        _ => 1,
+    });
+    sizes.fold(2, usize::saturating_add)
 }
 
 /// A JSON string with Go's escapes: `\b`, `\f`, `\n`, `\r` and `\t` by name,
@@ -940,5 +989,62 @@ mod tests {
             r#"{"deep":[null],"rate":null,"user":7}"#
         );
         assert_eq!(as_string(None), "");
+    }
+
+    /// The size a nested value is given is never short of its text, and is near
+    /// it but for floats and characters that start as U+2028 does.
+    #[test]
+    fn a_nested_value_is_never_longer_than_its_size() {
+        let whole = |value| json_size(Some(&value));
+        let list = |values: Vec<Value>| {
+            Value::ArrayValue(ArrayValue {
+                values: values
+                    .into_iter()
+                    .map(|value| AnyValue { value: Some(value) })
+                    .collect(),
+            })
+        };
+        let map = Value::KvlistValue(KeyValueList {
+            values: vec![
+                KeyValue {
+                    key: "a\"\u{1}".to_string(),
+                    value: Some(AnyValue {
+                        value: Some(Value::StringValue("\u{2028}\u{2029}\n\\".to_string())),
+                    }),
+                    ..KeyValue::default()
+                },
+                KeyValue::default(),
+            ],
+        });
+        // (value, the most its size is over its text by)
+        for (value, slack) in [
+            (list(vec![]), 0),
+            (list(vec![Value::StringValue("\u{1}".repeat(1000))]), 1),
+            (list(vec![Value::BytesValue(vec![7; 1000])]), 1),
+            (
+                list(vec![
+                    Value::IntValue(i64::MIN),
+                    Value::IntValue(0),
+                    Value::IntValue(10),
+                    Value::BoolValue(false),
+                ]),
+                1,
+            ),
+            (
+                list(vec![
+                    Value::DoubleValue(-1.234_567_890_123_456_7e-6),
+                    Value::DoubleValue(-1.797_693_134_862_315_7e308),
+                    Value::DoubleValue(-2.225_073_858_507_201_4e-308),
+                    Value::DoubleValue(-123_456_789_012_345_680_000.0),
+                ]),
+                12,
+            ),
+            (map, 1),
+        ] {
+            let size = whole(value.clone());
+            let text = as_string(Some(&AnyValue { value: Some(value) }));
+            assert!(text.len() <= size, "{} > {size}: {text}", text.len());
+            assert!(size - text.len() <= slack, "{size} for {}", text.len());
+        }
     }
 }

@@ -356,6 +356,7 @@ fn a_size_is_told_from_a_wait() {
         (Code::ResourceExhausted, "over quota", None, "Reject(Send("),
         (Code::Unknown, by_proxy, None, "Reject(MessageTooLarge"),
         (Code::Unknown, "a panic", None, "Reject(Send("),
+        (Code::Unknown, "over a size limit", None, "Reject(Send("),
     ] {
         let details = ErrorDetails::with_retry_info(retry);
         let status = tonic::Status::with_error_details(code, message, details);
@@ -399,7 +400,7 @@ async fn halves_have_the_timeout_each() {
             if bodies.len() > 1 {
                 return TOO_BIG;
             }
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(400)); // allow-sync-in-async: the stub answers from a plain function
             Reply::Plain
         });
         let mut config = config(protocol, stub.serve(protocol).await);
@@ -411,8 +412,8 @@ async fn halves_have_the_timeout_each() {
     }
 }
 
-/// A size counts headers, so a block refused for its headers doesn't halve
-/// every later one with none.
+/// A size counts headers and not the key, which isn't sent, so a block refused
+/// for its headers doesn't halve every later one with none.
 #[tokio::test]
 async fn headers_count_in_a_size() {
     for protocol in PROTOCOLS {
@@ -429,7 +430,11 @@ async fn headers_count_in_a_size() {
             record.headers = vec![("x".into(), vec![b'x'; 1000].into())];
         }
         assert!(sender.send_batch(&big).await.is_ok());
-        assert!(sender.send_batch(&records(&["small"; 8])).await.is_ok());
+        let mut small = records(&["small"; 8]);
+        for record in &mut small {
+            record.key = Some("k".repeat(1000).into());
+        }
+        assert!(sender.send_batch(&small).await.is_ok());
         let requests = stub.taken.lock().unwrap().len();
         assert_eq!(requests, 3, "{protocol:?}: the small ones went together");
     }
@@ -602,12 +607,42 @@ async fn files_are_checked_once_an_interval() {
     );
     assert_eq!(built(), 3);
 
+    // Files put back while the client was being built, or after a build that
+    // failed, are read again: what is in use may not be built from them.
+    let changed_under_it = |text: &'static str| {
+        let path = path.clone();
+        files.check(Check::Now, move || {
+            crate::tls::test_pki::write(&path, text);
+            Ok(())
+        })
+    };
+    tokio::fs::write(&path, "between").await.unwrap();
+    assert!(changed_under_it("one").await);
+    assert!(check(Check::Now, Ok(())).await, "put back during the build");
+    tokio::fs::write(&path, "bad").await.unwrap();
+    assert!(!check(Check::Now, failed()).await);
+    tokio::fs::write(&path, "one").await.unwrap();
+    assert!(check(Check::Now, Ok(())).await, "put back after a failure");
+    assert!(!check(Check::Now, Ok(())).await, "unchanged since");
+    assert_eq!(built(), 3);
+
+    // A check that hangs is left to it after five seconds.
+    tokio::fs::write(&path, "hangs").await.unwrap();
+    let (hang_up, hung) = std::sync::mpsc::channel::<()>();
+    let hanging = files.check(Check::Now, move || hung.recv().map_err(|e| e.to_string()));
+    let (got, ()) = tokio::join!(hanging, tokio::time::advance(Files::LONGEST_WAIT));
+    assert!(!got, "nobody waits for it any longer");
+    hang_up.send(()).unwrap();
+
     // A caller that goes away leaves its check running, and a send meanwhile
     // goes out without waiting for it.
     tokio::fs::write(&path, "three").await.unwrap();
     let (go, wait) = std::sync::mpsc::channel::<()>();
     let left = files.check(Check::Now, move || wait.recv().map_err(|e| e.to_string()));
-    assert!(futures_util::poll!(std::pin::pin!(left)).is_pending());
+    {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::pin!(left).poll(&mut context).is_pending());
+    }
     tokio::time::advance(EVERY).await;
     assert!(!check(Check::Due, Ok(())).await, "one is running");
     go.send(()).unwrap();
@@ -677,7 +712,7 @@ async fn contradicting_settings_fail_the_build() {
     for protocol in PROTOCOLS {
         let base = || config(protocol, addr);
         // the error, the config, whether a resolver is set
-        let rows: [(&str, OtlpConfig, bool); 11] = [
+        let rows: [(&str, OtlpConfig, bool); 12] = [
             (
                 "the protocol uses it",
                 OtlpConfig {
@@ -704,6 +739,15 @@ async fn contradicting_settings_fail_the_build() {
                 "is a configured header too",
                 OtlpConfig {
                     headers: [(SENT.to_uppercase(), "v".into())].into(),
+                    stored_count: Some(counted()),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "is a configured header too",
+                OtlpConfig {
+                    headers: [(STORED.to_uppercase(), "1".into())].into(),
                     stored_count: Some(counted()),
                     ..base()
                 },

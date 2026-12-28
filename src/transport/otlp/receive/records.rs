@@ -6,7 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -15,7 +15,7 @@ use opentelemetry_proto::tonic::logs::v1::LogRecord;
 
 use std::collections::HashSet;
 
-use super::super::log_table::{as_string, id_hex};
+use super::super::log_table::{as_string, id_hex, json_size};
 use super::super::record::SEVERITY_HEADER;
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Header, Record, RecordMeta, TIME_UNIX_NANO_HEADER};
@@ -28,6 +28,23 @@ pub const SPAN_ID_HEADER: &str = "span_id";
 /// The most name comparisons a record's resource headers are checked by. Past
 /// it a set is quicker.
 const SCANNED: usize = 256;
+
+/// The names of the headers a log record's own fields are in, which every record
+/// shares.
+static FIELD_NAMES: LazyLock<[Arc<str>; 4]> = LazyLock::new(|| {
+    [
+        SEVERITY_HEADER,
+        TIME_UNIX_NANO_HEADER,
+        TRACE_ID_HEADER,
+        SPAN_ID_HEADER,
+    ]
+    .map(Arc::from)
+});
+
+/// What one of them takes in a record: its slot, and at most 32 digits.
+const FIELD_BYTES: usize = size_of::<Header>() + 32;
+
+const NANOS_PER_MILLI: u64 = 1_000_000;
 
 /// What a log record's body was before [`body_bytes`] made bytes of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,25 +83,64 @@ pub fn body_bytes(body: Option<AnyValue>) -> (Bytes, OtlpBodyKind) {
     }
 }
 
-/// How many records [`log_records`] makes of `request`, and the bytes they
-/// take. Each has its own copy of its resource's headers, so a small request
-/// can take a lot.
+/// How many records [`log_records`] makes of `request`, and the bytes they take
+/// beside the decoded request. Each has its own copy of its resource's headers,
+/// and a list or map grows as JSON, so a small request can take a lot.
 pub(super) fn records_cost(request: &ExportLogsServiceRequest) -> (usize, usize) {
     let (mut count, mut bytes) = (0_usize, 0_usize);
-    for resource in &request.resource_logs {
-        let logs = resource.scope_logs.iter();
-        let records: usize = logs.map(|scope| scope.log_records.len()).sum();
-        let shared = resource
+    for logs in &request.resource_logs {
+        let shared = logs
             .resource
             .as_ref()
-            .map_or(0, |resource| resource.attributes.len());
+            .map_or(&[][..], |resource| &resource.attributes);
         let each = shared
+            .len()
             .saturating_mul(size_of::<Header>())
             .saturating_add(size_of::<Record>());
-        count += records;
-        bytes = bytes.saturating_add(records.saturating_mul(each));
+        bytes = bytes.saturating_add(attributes_text(shared));
+        for log in logs.scope_logs.iter().flat_map(|scope| &scope.log_records) {
+            count += 1;
+            bytes = bytes.saturating_add(each).saturating_add(own_cost(log));
+        }
     }
     (count, bytes)
+}
+
+/// What `log` takes for itself: its fields as headers, and what is JSON.
+fn own_cost(log: &LogRecord) -> usize {
+    let fields = [
+        !log.severity_text.is_empty() || log.severity_number != 0,
+        !time_of(log).is_multiple_of(NANOS_PER_MILLI),
+        !log.trace_id.is_empty(),
+        !log.span_id.is_empty(),
+    ];
+    let set = fields.into_iter().filter(|&is_set| is_set).count();
+    (set * FIELD_BYTES)
+        .saturating_add(text_of(log.body.as_ref()))
+        .saturating_add(attributes_text(&log.attributes))
+}
+
+fn attributes_text(attributes: &[KeyValue]) -> usize {
+    let texts = attributes.iter().map(|a| text_of(a.value.as_ref()));
+    texts.fold(0, usize::saturating_add)
+}
+
+/// The most bytes [`body_bytes`] writes for a list or map. Any other value
+/// moves, or is a short number.
+fn text_of(value: Option<&AnyValue>) -> usize {
+    match value.and_then(|value| value.value.as_ref()) {
+        Some(nested @ (Value::ArrayValue(_) | Value::KvlistValue(_))) => json_size(Some(nested)),
+        _ => 0,
+    }
+}
+
+/// The time of `log`, else when it was observed.
+const fn time_of(log: &LogRecord) -> u64 {
+    if log.time_unix_nano == 0 {
+        log.observed_time_unix_nano
+    } else {
+        log.time_unix_nano
+    }
 }
 
 /// The log records in `request` as [`Record`]s, the other way round from what
@@ -124,32 +180,28 @@ pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
 
 /// `log` as a record, with the resource's attributes `shared` by its block.
 fn record(log: LogRecord, shared: &[Header]) -> Record {
-    let nanos = if log.time_unix_nano == 0 {
-        log.observed_time_unix_nano
-    } else {
-        log.time_unix_nano
-    };
+    let nanos = time_of(&log);
     let severity = if log.severity_text.is_empty() && log.severity_number != 0 {
         log.severity_number.to_string()
     } else {
         log.severity_text
     };
-    let sub_millisecond = if nanos % 1_000_000 == 0 {
+    let sub_millisecond = if nanos.is_multiple_of(NANOS_PER_MILLI) {
         String::new()
     } else {
         nanos.to_string()
     };
     let fields = [
-        (SEVERITY_HEADER, severity),
-        (TIME_UNIX_NANO_HEADER, sub_millisecond),
-        (TRACE_ID_HEADER, id_hex(&log.trace_id, 16)),
-        (SPAN_ID_HEADER, id_hex(&log.span_id, 8)),
+        severity,
+        sub_millisecond,
+        id_hex(&log.trace_id, 16),
+        id_hex(&log.span_id, 8),
     ];
-    let set = fields.iter().filter(|(_, value)| !value.is_empty()).count();
+    let set = fields.iter().filter(|value| !value.is_empty()).count();
     let mut headers: Vec<Header> = Vec::with_capacity(log.attributes.len() + shared.len() + set);
-    for (name, value) in fields {
+    for (name, value) in FIELD_NAMES.iter().zip(fields) {
         if !value.is_empty() {
-            headers.push((Arc::from(name), Bytes::from(value)));
+            headers.push((Arc::clone(name), Bytes::from(value)));
         }
     }
     headers.extend(log.attributes.into_iter().map(header));
@@ -172,7 +224,7 @@ fn record(log: LogRecord, shared: &[Header]) -> Record {
         headers,
         metadata: RecordMeta {
             timestamp_ms: (nanos != 0)
-                .then(|| i64::try_from(nanos / 1_000_000).unwrap_or(i64::MAX)),
+                .then(|| i64::try_from(nanos / NANOS_PER_MILLI).unwrap_or(i64::MAX)),
             format: PayloadFormat::detect(&payload),
         },
         payload,

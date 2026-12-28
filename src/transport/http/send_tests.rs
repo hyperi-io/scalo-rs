@@ -692,12 +692,52 @@ async fn an_unlisted_success_is_a_named_link_fault() {
     }
 }
 
-/// An endpoint that stores nothing is no fault while another stores the body.
+/// A tunnel the proxy refuses keeps the sender unready whatever another endpoint
+/// answers, until that one stores a send.
 #[tokio::test]
+async fn a_refused_tunnel_outlasts_another_endpoints_answer() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use crate::transport::LinkFault;
+
+    let status = Arc::new(AtomicU16::new(0));
+    let answers = Arc::clone(&status);
+    // It refuses every tunnel, and answers for the plain endpoint itself.
+    let proxy = Server::start(move |request| {
+        let is_tunnel = request.line.starts_with("CONNECT ");
+        let plain = answers.load(Ordering::Relaxed);
+        reply(if is_tunnel { 403 } else { plain }, &[])
+    })
+    .await;
+    let config = HttpTransportConfig {
+        proxy: ProxyConfig::Url(secret(&proxy.url())),
+        failover: vec![HttpEndpoint {
+            url: "http://second.example".to_string(),
+            auth: None,
+        }],
+        ..HttpTransportConfig::sender("https://first.example")
+    };
+    let sender = sender(&config).await;
+    for (answer, want, fault) in [
+        (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
+        (422, Got::Reject, Some(LinkFault::ProxyRefused)),
+        (200, Got::Ok, None),
+        (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
+    ] {
+        status.store(answer, Ordering::Relaxed);
+        let result = sender.send("ingest", "{}".into()).await;
+        assert_eq!(got(&result), want, "HTTP {answer}: {result:?}");
+        assert_eq!(sender.link_fault(), fault, "HTTP {answer}");
+        assert_eq!(sender.is_healthy(), fault.is_none(), "HTTP {answer}");
+    }
+}
+
+/// An endpoint that stores nothing is no fault while another stores the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failover_that_stores_the_body_leaves_no_link_fault() {
     let first = Server::status(202).await;
     let second = Server::start(|_| {
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(200)); // allow-sync-in-async: the stub answers from a plain function
         reply(200, &[])
     })
     .await;

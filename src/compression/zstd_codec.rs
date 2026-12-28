@@ -10,7 +10,8 @@ use std::io::{self, Write};
 
 use ::zstd::bulk;
 
-use super::engine::{invalid, over_limit, read_limited};
+use super::engine::invalid;
+use super::limited::{over_limit, read_limited};
 
 /// Decoded bytes per input byte a frame's size claim may reserve up front.
 /// A frame claiming more is streamed, so its buffer grows with what it decodes.
