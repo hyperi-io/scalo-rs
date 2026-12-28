@@ -19,8 +19,8 @@ documentation = "https://docs.rs/scalo"
 # The crates.io page. README.md stays the GitHub front page.
 readme = "docs/crate.md"
 publish = true
-keywords = ["data-plane", "backpressure", "observability", "kafka", "autoscaling"]
-categories = ["asynchronous", "config", "network-programming", "concurrency", "development-tools"]
+keywords = ["config", "devops", "observability", "kubernetes", "post-quantum"]
+categories = ["asynchronous", "config", "network-programming", "command-line-interface", "development-tools"]
 exclude = [".claude/", ".github/", "ci/", "ai/", "docs/", "examples/", "benches/", "scripts/", "charts/", "fuzz/"]
 
 [package.metadata.docs.rs]
@@ -129,7 +129,7 @@ otel-tracing = ["otel", "logger", "opentelemetry_sdk/rt-tokio", "tokio", "tracin
 service-metrics = ["metrics"]
 
 # `preserve_order` keeps an operator's file in key order when a table is written back.
-directory-config = ["yaml", "serde_json/preserve_order", "tokio", "tracing"]
+directory-config = ["yaml", "serde_json/preserve_order", "tokio", "tracing", "parking_lot"]
 directory-config-git = ["directory-config", "git2"]
 
 # `base64` encodes Basic auth for the signer, `bytes` holds the body across retries, `tls` builds the client TLS from a profile, and `hyper-util/client-proxy` reads the machine's proxy.

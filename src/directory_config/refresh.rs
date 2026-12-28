@@ -39,7 +39,7 @@ pub(crate) async fn refresh_loop(
             _ = ticker.tick() => {
                 // Snapshot current table names before refresh
                 let old_tables: HashMap<String, std::time::SystemTime> = {
-                    timestamps.read().await.clone()
+                    timestamps.read().clone()
                 };
 
                 // Reload everything from disk
@@ -52,7 +52,7 @@ pub(crate) async fn refresh_loop(
                 }
 
                 // Detect changes by comparing timestamps
-                let new_timestamps = timestamps.read().await.clone();
+                let new_timestamps = timestamps.read().clone();
 
                 for (table, new_ts) in &new_timestamps {
                     let changed = match old_tables.get(table) {

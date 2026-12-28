@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, broadcast};
+use parking_lot::RwLock;
+use tokio::sync::broadcast;
 
 use crate::directory_config::error::{DirectoryConfigError, DirectoryConfigResult};
 use crate::directory_config::refresh::refresh_loop;
@@ -82,7 +83,7 @@ impl DirectoryConfigStore {
         tracing::info!(
             directory = %store.config.directory.display(),
             write_mode = ?store.write_mode,
-            tables = store.cache.read().await.len(),
+            tables = store.cache.read().len(),
             "DirectoryConfigStore initialised"
         );
 
@@ -139,7 +140,7 @@ impl DirectoryConfigStore {
 
     /// List all table names (YAML filenames without extension).
     pub async fn list_tables(&self) -> Vec<String> {
-        let cache = self.cache.read().await;
+        let cache = self.cache.read();
         let mut tables: Vec<String> = cache.keys().cloned().collect();
         tables.sort();
         tables
@@ -154,7 +155,7 @@ impl DirectoryConfigStore {
     pub async fn get(&self, table: &str) -> DirectoryConfigResult<serde_json::Value> {
         validate_table_name(table)?;
         let table = normalize_table_name(table);
-        let cache = self.cache.read().await;
+        let cache = self.cache.read();
         cache
             .get(table)
             .cloned()
@@ -236,7 +237,7 @@ impl DirectoryConfigStore {
         })?;
 
         {
-            let mut cache = self.cache.write().await;
+            let mut cache = self.cache.write();
             cache.insert(table.to_string(), doc);
         }
         drop(editing);
@@ -290,7 +291,7 @@ impl DirectoryConfigStore {
         })?;
 
         {
-            let mut cache = self.cache.write().await;
+            let mut cache = self.cache.write();
             cache.insert(table.to_string(), doc);
         }
         drop(editing);
@@ -532,13 +533,10 @@ pub(crate) async fn load_all_tables(
     )
     .await?;
 
-    // Swap cache contents
+    // Kept past the lock, which a reader waits on while the old tables are freed.
+    let _old = std::mem::replace(&mut *cache.write(), new_cache);
     {
-        let mut cache_w = cache.write().await;
-        *cache_w = new_cache;
-    }
-    {
-        let mut ts_w = timestamps.write().await;
+        let mut ts_w = timestamps.write();
         *ts_w = new_timestamps;
     }
 
@@ -619,11 +617,11 @@ async fn load_tables_recursive(
                     error = %e,
                     "Can't read this table, keeping the last good one"
                 );
-                let existing = cache.read().await;
+                let existing = cache.read();
                 if let Some(existing_value) = existing.get(&table_name) {
                     new_cache.insert(table_name.clone(), existing_value.clone());
                 }
-                if let Some(ts) = timestamps.read().await.get(&table_name) {
+                if let Some(ts) = timestamps.read().get(&table_name) {
                     new_timestamps.insert(table_name, *ts);
                 }
             }
@@ -797,6 +795,40 @@ mod tests {
 
     fn table(text: &str) -> DirectoryConfigResult<serde_json::Value> {
         parse_table(text, Path::new("test.yaml"))
+    }
+
+    /// An edit whose caller goes away while a reader has the cache is committed.
+    #[cfg(feature = "directory-config-git")]
+    #[tokio::test]
+    async fn a_cancelled_edit_is_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let store = DirectoryConfigStore::new(DirectoryConfigStoreConfig {
+            directory: dir.path().to_path_buf(),
+            git_enabled: true,
+            git_push: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        std::thread::scope(|scope| {
+            let (reading, is_reading) = std::sync::mpsc::channel();
+            let cache = &store.cache;
+            scope.spawn(move || {
+                let _cache = cache.read();
+                reading.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
+            is_reading.recv().unwrap();
+            let edit = std::pin::pin!(store.set("limits", "max", 7.into(), None));
+            let mut waiting = std::task::Context::from_waker(std::task::Waker::noop());
+            // Its caller goes away here, the commit running or done.
+            let _ = edit.poll(&mut waiting);
+        });
+        // Free once the commit is done.
+        drop(store.commits.lock().await);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_name("limits.yaml").is_some(), "the edit is in git");
     }
 
     #[test]
