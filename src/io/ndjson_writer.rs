@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use super::config::FileWriterConfig;
-use super::rotating::{self, LiveFile, OpenMode, Trigger};
+use super::rotating::{self, LiveFile, OnDelete, OpenMode, Retention, Trigger};
 use crate::backoff::Backoff;
 
 /// Shortest wait between reopen attempts after a failed write, before jitter.
@@ -75,6 +75,7 @@ pub struct NdjsonWriter {
     lines_written: AtomicU64,
     write_errors: AtomicU64,
     cut_bytes: AtomicU64,
+    on_delete: Option<OnDelete>,
 }
 
 /// The open file plus the schedules that follow a failed write or rotation.
@@ -241,6 +242,7 @@ impl NdjsonWriter {
             lines_written: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             cut_bytes: AtomicU64::new(0),
+            on_delete: None,
         };
         {
             let mut target = writer.target.lock();
@@ -260,12 +262,22 @@ impl NdjsonWriter {
             label,
             path = %writer.file_path.display(),
             rotation = ?config.rotation,
-            max_bytes = ?config.write.max_bytes,
+            max_bytes = ?config.write.rotates_at(),
             max_files = ?config.write.max_files,
+            max_total_bytes = ?config.write.total(),
             durable = config.write.durable,
             "{label} writer opened",
         );
         Ok(writer)
+    }
+
+    /// Tell `on_delete` of each rotated file a limit deletes.
+    #[cfg(feature = "dlq")]
+    pub(crate) fn on_delete(self, on_delete: OnDelete) -> Self {
+        Self {
+            on_delete: Some(on_delete),
+            ..self
+        }
     }
 
     /// Open the live file now if it isn't open, rather than at the next write.
@@ -416,7 +428,12 @@ impl NdjsonWriter {
             "trigger" => trigger.as_str()
         )
         .increment(1);
-        rotating::retain(&self.file_path, &self.config, &self.label);
+        let retention = Retention {
+            config: &self.config,
+            label: &self.label,
+            on_delete: self.on_delete,
+        };
+        retention.apply(&self.file_path);
         Ok(())
     }
 

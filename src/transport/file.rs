@@ -207,7 +207,7 @@ impl FileTransportConfig {
             compress_rotated,
             write: self.write.private_by_default(),
         };
-        config.check_naming().map_err(TransportError::Config)?;
+        config.check_retention().map_err(TransportError::Config)?;
         Ok((config, name.to_owned()))
     }
 

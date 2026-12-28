@@ -23,6 +23,7 @@ transport:
       rotation: never           # never (default) | hourly | daily, by local time
       max_bytes: 104857600      # rotate before a write that would pass this; unset: no size rotation
       max_files: 5              # rotated files kept; unset: no count limit
+      max_total_bytes: 1073741824  # every file together; unset: no limit
       naming: stamped           # stamped (default) | numbered: <path>.1 newest to <path>.<max_files>
       max_age_days: 30          # unset (default): no age limit
       compress_rotated: {codec: none}  # gzip or zstd compresses all but the six newest rotated files
@@ -49,7 +50,7 @@ The DLQ file backend (`dlq.file`) and the file output take `naming` too. Their `
 
 `durable: true` makes a block that returned `Ok` survive power loss, at the cost of a disk flush per block. Without it a block is in the kernel page cache when `send` returns.
 
-Missing folders are created with `dir_mode`, and a new file with `file_mode`, both private by default in this transport. The DLQ file backend and the file output leave them unset, so the process umask decides there and an operator or shipper can read the files. A file or folder that already exists keeps its mode. On Windows the modes are ignored: a file takes its folder's ACL, so set the ACL on the folder.
+Missing folders are created with `dir_mode`, and a new file with `file_mode`, both private by default in this transport and the DLQ file backend. The file output leaves them unset, so the process umask decides there and an operator or shipper can read the files. A file or folder that already exists keeps its mode. On Windows the modes are ignored: a file takes its folder's ACL, so set the ACL on the folder.
 
 ---
 

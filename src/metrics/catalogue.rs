@@ -285,6 +285,11 @@ fn dlq(registry: &MetricRegistry) {
         "platform",
         &[
             Series::counter("dlq_entries_total", "Dead letters the file backend wrote"),
+            Series::counter(
+                "dlq_entries_deleted_total",
+                "Dead letters in rotated files the backend deleted, by the limit that did",
+            )
+            .labels(&["limit"]),
             Series::gauge(
                 "dlq_entries_written",
                 "Lines the file backend's current file holds",

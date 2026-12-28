@@ -387,6 +387,78 @@ fn rotation_renames_a_file_a_reader_holds_open() {
     );
 }
 
+std::thread_local! {
+    /// What the writer under test said of the files it deleted.
+    static DELETED: std::cell::RefCell<Vec<(u64, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `max_total_bytes` bounds the file and its rotated files together, deletes the
+/// oldest first and says how many lines went with each. A compressed file counts
+/// for what it takes.
+#[test]
+fn max_total_bytes_bounds_every_file_together() {
+    use crate::compression::{Codec, Compression};
+    use crate::io::RotatedNaming;
+
+    let gzip = Compression::new(Codec::Gzip);
+    let line = |n: usize| format!("{n:03}{}\n", "x".repeat(96));
+    for (name, naming, compress_rotated) in [
+        ("stamped", RotatedNaming::Stamped, Compression::NONE),
+        ("numbered", RotatedNaming::Numbered, Compression::NONE),
+        ("compressed", RotatedNaming::Stamped, gzip),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = FileWriteOptions {
+            max_total_bytes: Some(8_000),
+            naming,
+            ..FileWriteOptions::default()
+        };
+        let config = FileWriterConfig {
+            max_age_days: crate::io::config::NO_AGE_LIMIT,
+            compress_rotated,
+            ..with_write(dir.path(), RotationPeriod::Never, write)
+        };
+        DELETED.take();
+        let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test")
+            .expect(name)
+            .on_delete(|lines, by| DELETED.with_borrow_mut(|all| all.push((lines, by.as_str()))));
+        let size = || -> u64 {
+            let files = std::fs::read_dir(dir.path()).expect("list");
+            files
+                .map(|file| file.expect("entry").metadata().expect("stat").len())
+                .sum()
+        };
+        for n in 0..300 {
+            writer.write_line(line(n).as_bytes()).expect(name);
+            assert!(size() <= 8_000, "{name}: {} bytes at line {n}", size());
+        }
+        let mut kept = 0;
+        for file in std::fs::read_dir(dir.path()).expect("list") {
+            let path = file.expect("entry").path();
+            let codec = if path.extension().is_some_and(|ext| ext == "gz") {
+                gzip
+            } else {
+                Compression::NONE
+            };
+            let packed = std::fs::read(path).expect("read");
+            let text = codec.decompress(&packed, 1 << 20).expect("decode");
+            kept += text.split_inclusive(|&byte| byte == b'\n').count() as u64;
+        }
+        let deleted = DELETED.take();
+        assert!(
+            deleted.iter().all(|&(_, by)| by == "size"),
+            "{name}: {deleted:?}"
+        );
+        let gone: u64 = deleted.iter().map(|&(lines, _)| lines).sum();
+        assert!(gone > 0, "{name}: nothing was deleted");
+        assert_eq!(kept + gone, 300, "{name}: every line is kept or counted");
+        // Ten lines a file, so 70 rotated and up to ten live fill the 8,000.
+        assert!(kept > 70, "{name}: only {kept} lines kept");
+        let newest = std::fs::read_to_string(dir.path().join("out.ndjson")).expect("read");
+        assert!(newest.ends_with(&line(299)), "{name}");
+    }
+}
+
 /// Retention only touches names of the rotated form, so a sidecar beside the
 /// file survives `max_files: 0`.
 #[test]

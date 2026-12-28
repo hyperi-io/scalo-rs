@@ -18,7 +18,11 @@ The feature that turns each backend on, and where it stores entries.
 | Kafka | `dlq-kafka` (needs `transport-kafka`) | A dedicated DLQ topic |
 | HTTP | `dlq-http` (needs `reqwest`) | POST batched entries as NDJSON |
 
-The file backend writes NDJSON to disk via the shared `io::NdjsonWriter`, rotated by time (`Hourly` default) or size, compressed after rotation (`compress_rotated`, gzip by default), with the modes the process umask gives unless `file_mode` and `dir_mode` set them. The Kafka backend publishes to a dedicated DLQ topic -- per-table (`acme.auth` -> `acme.auth.dlq`) or single common topic (`<service>.dlq` unless `common_topic` names one).
+The file backend writes NDJSON to disk via the shared `io::NdjsonWriter`, rotated by time (`Hourly` default) or size, compressed after rotation (`compress_rotated`, gzip by default). The Kafka backend publishes to a dedicated DLQ topic -- per-table (`acme.auth` -> `acme.auth.dlq`) or single common topic (`<service>.dlq` unless `common_topic` names one).
+
+A dead letter holds the whole record, so its file and folder are private to the service's user (`0600` and `0700`). A log shipper under another user in the same group needs `file_mode: "0640"` and `dir_mode: "0750"`. A file or folder that already exists keeps its mode.
+
+The files take 1 GiB in all by default, or twice `max_bytes` where that's more. At each rotation the oldest go first, and the live file rotates at an eighth of the limit unless `max_bytes` is set. `max_total_bytes` sets another limit, `0` turns it off, and with both `max_bytes` and `max_files` set those are the limit. `dlq_entries_deleted_total{limit}` counts each dead letter deleted with its file, by `age`, `count` or `size`, and a deletion for count or size logs a warning. Alert on `size`: those were never read back.
 
 After a refused write the file backend reopens its file on a later write, waiting 250 ms and doubling up to 30 s while writes keep failing. So a deleted file or a restored directory recovers without a restart. It never recreates a missing directory, because that could put the DLQ on the filesystem under an unmounted volume. While its file is missing, or another file sits at its path, it rejects writes, so none lands in a file nothing reads.
 
@@ -117,10 +121,11 @@ dlq:
     compress_rotated: {codec: gzip}  # none, gzip or zstd for all but the six newest rotated files
     max_bytes: null              # rotate before a write that would pass this many bytes
     max_files: null              # rotated files kept; null: no count limit
+    max_total_bytes: null        # every file together; null: 1 GiB, 0: no limit
     naming: stamped              # stamped | numbered: dlq.ndjson.1 newest, with `compress_rotated: {codec: none}`
     durable: false               # sync each batch and the folder after a rotation
-    file_mode: null              # files created, before the umask; null: 0666. Unix only
-    dir_mode: null               # folders created, before the umask; null: 0777. Unix only
+    file_mode: null              # files created, before the umask; null: 0600. Unix only
+    dir_mode: null               # folders created, before the umask; null: 0700. Unix only
   kafka:                         # dlq-kafka feature
     enabled: true
     routing: per_table           # per_table | common

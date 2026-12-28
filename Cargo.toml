@@ -183,7 +183,7 @@ top = ["cli-service", "ratatui", "serde_json", "dep:http", "grippo/format-promet
 # `bench-memory` and `ServiceApp::bench_pipeline`: docs/deployment/contract.md#memory
 bench-memory = ["cli-service", "deployment", "transport-memory"]
 
-io = ["parking_lot", "dep:jiff", "compression", "tracing", "tokio"]
+io = ["parking_lot", "dep:jiff", "compression", "memchr", "tracing", "tokio"]
 
 # `json-depth` compiles parse_guard, which caps the depth of an original filed under `_json`.
 dlq = ["io", "concurrency", "base64", "serde_json", "serde_json/raw_value", "tokio", "tokio-util", "tracing", "json-depth"]
