@@ -52,6 +52,14 @@ const CATCH_UP: Duration = Duration::from_millis(5);
 /// Times a run of packets is tried, over 62 ms in all.
 const TRIES: u32 = 6;
 
+/// Repair packets that fail this many times in a row take the rest with them, as
+/// each would try for as long, with sends and a close waiting behind.
+const MOST_FAILED: u32 = 3;
+
+/// Parts of a second in the longest run of packets, so a low rate sends few at
+/// once and what falls due in between can go.
+const RUNS_A_SECOND: u64 = 100;
+
 /// The last heartbeats and the time between them.
 const LAST_BEATS: u32 = 3;
 const LAST_BEAT_GAP: Duration = Duration::from_millis(50);
@@ -143,10 +151,10 @@ impl UdpTransport {
             &TransportFilterTierConfig::from_cascade()?,
         )?;
         let delay = config.repair_delay();
-        if delay * 2 >= Duration::from_millis(UdpListenConfig::default().message_idle_ms) {
+        if delay * 5 >= Duration::from_millis(UdpListenConfig::default().message_idle_ms) {
             tracing::warn!(
                 repair_delay = ?delay,
-                "one-way UDP: at this rate the receiver's message_idle_ms must be over twice the repair delay"
+                "one-way UDP: at this rate the receiver's message_idle_ms must be over 5 times the repair delay"
             );
         }
         tracing::info!(
@@ -304,20 +312,7 @@ impl Link {
     fn start(setup: &Setup) -> Self {
         let (jobs, arrivals) = mpsc::channel(1);
         let closing = CancellationToken::new();
-        let task = Task {
-            setup: setup.clone(),
-            jobs: arrivals,
-            closing: closing.clone(),
-            socket: None,
-            pace: Pace {
-                rate: setup.rate,
-                next: Instant::now(),
-            },
-            waiting: BTreeMap::new(),
-            waiting_bytes: 0,
-            next: 0,
-            records: 0,
-        };
+        let task = Task::new(setup.clone(), arrivals, closing.clone());
         Self {
             jobs,
             closing,
@@ -442,6 +437,8 @@ struct Task {
     /// By when they go. The message's number keeps two of a time apart.
     waiting: BTreeMap<(Instant, u64), Waiting>,
     waiting_bytes: usize,
+    /// Repair sends that failed since one that didn't.
+    failed_repairs: u32,
     /// What a heartbeat says: the next message's number, and the records in
     /// those before it.
     next: u64,
@@ -449,6 +446,25 @@ struct Task {
 }
 
 impl Task {
+    fn new(setup: Setup, jobs: mpsc::Receiver<Job>, closing: CancellationToken) -> Self {
+        let pace = Pace {
+            rate: setup.rate,
+            next: Instant::now(),
+        };
+        Self {
+            setup,
+            jobs,
+            closing,
+            socket: None,
+            pace,
+            waiting: BTreeMap::new(),
+            waiting_bytes: 0,
+            failed_repairs: 0,
+            next: 0,
+            records: 0,
+        }
+    }
+
     async fn run(mut self) {
         let mut beats = interval(self.setup.heartbeat);
         beats.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -524,15 +540,21 @@ impl Task {
 
     /// Send a message's data packets, and among them the repair packets of
     /// earlier ones as they fall due: at a low rate the receiver would have given
-    /// those messages up by the end.
+    /// those messages up by the end. Data waits a repair delay for them at most,
+    /// or it would give this one up.
     async fn send_data(
         &mut self,
         data: &[u8],
         size: usize,
         has_begun: &mut bool,
     ) -> io::Result<()> {
-        for run in data.chunks(size * MOST_SEGMENTS) {
-            while self.next_due().is_some_and(|due| due <= Instant::now()) {
+        for run in data.chunks(self.run_bytes(size)) {
+            let until = Instant::now() + self.setup.repair_delay;
+            loop {
+                let now = Instant::now();
+                if now >= until || self.next_due().is_none_or(|due| due > now) {
+                    break;
+                }
                 self.repair().await;
             }
             self.send(run, size, has_begun).await?;
@@ -540,27 +562,43 @@ impl Task {
         Ok(())
     }
 
+    /// The bytes of packets of `size` that go in one run.
+    fn run_bytes(&self, size: usize) -> usize {
+        let most = self.setup.rate / RUNS_A_SECOND / (size + WIRE_BYTES) as u64;
+        size * usize::try_from(most).map_or(MOST_SEGMENTS, |most| most.clamp(1, MOST_SEGMENTS))
+    }
+
     fn wait_to_send(&mut self, number: u64, waiting: Waiting) {
         let due = Instant::now() + self.setup.repair_delay;
         self.waiting.insert((due, number), waiting);
     }
 
+    /// Send a run of the repair packets that are due first.
     async fn repair(&mut self) {
-        let Some(((_, number), waiting)) = self.waiting.pop_first() else {
+        let Some(size) = self.waiting.first_key_value().map(|(_, first)| first.size) else {
             return;
         };
-        let Waiting {
-            size,
-            packets,
-            second,
-        } = waiting;
-        self.waiting_bytes -= packets.len();
-        if let Err(error) = self.send(&packets, size, &mut false).await {
-            // Each would try for as long, with sends and a close waiting behind.
-            tracing::debug!(error = %error, "one-way UDP repair packets not sent");
-            self.waiting.clear();
-            self.waiting_bytes = 0;
-        } else if let Some(packets) = second.filter(|second| !second.is_empty()) {
+        let most = self.run_bytes(size);
+        let Some(mut entry) = self.waiting.first_entry() else {
+            return;
+        };
+        let packets = &mut entry.get_mut().packets;
+        let run = packets.split_to(most.min(packets.len()));
+        self.waiting_bytes -= run.len();
+        let result = self.send(&run, size, &mut false).await;
+        if let Err(error) = result {
+            self.drop_repairs(&error);
+            return;
+        }
+        self.failed_repairs = 0;
+        let Some(entry) = self.waiting.first_entry() else {
+            return;
+        };
+        if !entry.get().packets.is_empty() {
+            return;
+        }
+        let ((_, number), Waiting { size, second, .. }) = entry.remove_entry();
+        if let Some(packets) = second.filter(|second| !second.is_empty()) {
             let waiting = Waiting {
                 size,
                 packets,
@@ -568,6 +606,26 @@ impl Task {
             };
             self.wait_to_send(number, waiting);
         }
+    }
+
+    /// Repair packets of the message due first didn't go, so its others don't
+    /// either, nor anyone's once that has happened a few times running.
+    fn drop_repairs(&mut self, error: &io::Error) {
+        self.failed_repairs += 1;
+        let count = if self.failed_repairs < MOST_FAILED {
+            1
+        } else {
+            self.waiting.len()
+        };
+        for _ in 0..count {
+            let Some((_, waiting)) = self.waiting.pop_first() else {
+                break;
+            };
+            let second = waiting.second.map_or(0, |second| second.len());
+            self.waiting_bytes -= waiting.packets.len() + second;
+        }
+        UdpTransport::count_send_error();
+        tracing::warn!(error = %error, messages = count, "one-way UDP repair packets not sent");
     }
 
     /// Tell the receiver what was sent so far.
@@ -736,6 +794,37 @@ impl TransportSender for UdpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Repair packets that can't go cost their own message's, and everyone's once
+    /// it happens a few times running.
+    #[tokio::test]
+    async fn repair_packets_that_fail_are_dropped_one_message_at_a_time() {
+        let config = UdpConfig {
+            address: "255.255.255.255:9".into(),
+            ..UdpConfig::default()
+        };
+        let sender = UdpTransport::new(&config).unwrap();
+        let mut task = Task::new(
+            sender.setup.clone(),
+            mpsc::channel(1).1,
+            CancellationToken::new(),
+        );
+        for number in 0..10 {
+            let waiting = Waiting {
+                size: 100,
+                packets: Bytes::from(vec![0; 300]),
+                second: Some(Bytes::from(vec![0; 200])),
+            };
+            task.waiting_bytes += 500;
+            task.wait_to_send(number, waiting);
+        }
+        let mut left = Vec::new();
+        while !task.waiting.is_empty() {
+            task.repair().await;
+            left.push((task.waiting.len(), task.waiting_bytes));
+        }
+        assert_eq!(left, [(9, 4500), (8, 4000), (0, 0)]);
+    }
 
     /// A message none of which left keeps no number, or the receiver would count
     /// it as lost.

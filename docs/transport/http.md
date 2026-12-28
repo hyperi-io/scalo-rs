@@ -99,7 +99,7 @@ Each status maps to an answer, and the answer tells the caller what to do with i
 - A refused, reset or timed-out connection is `Backpressured`. A request that can't be built is `Reject`.
 - A failed TLS handshake (an untrusted or misnamed certificate, a key off `tls.pin_sha256`, a client certificate the endpoint turns away, no version, suite or group in common) is not retried. When no other endpoint takes the body or is worth a retry, the answer is `Fatal(Config)` naming the `TlsFailure`.
 - `Retry-After` is taken in seconds or as an HTTP date, capped at `max_retry_after_ms`. A past date waits nothing. A `max_retry_after_ms` of 0 leaves the caller's own schedule in charge.
-- A listed 202 counts as stored. Left out of the list, it is sent again, because accepted isn't stored. When no endpoint stores a body, `link_fault()` answers why the first that turned it down did, such as `StatusNotStored(202)`, or `Misconfigured` for a `Fatal(Config)` status or a failed TLS handshake. A busy endpoint sets no fault. The log names the fault once and a stored send clears it. `is_healthy()` leaves it out, because a service fed by push gets nothing to send once it isn't ready.
+- A listed 202 counts as stored. Left out of the list, it is sent again, because accepted isn't stored. When no endpoint stores a body, `link_fault()` answers `ProxyRefused` if the proxy rejected a tunnel, else why the first endpoint that turned it down did, such as `StatusNotStored(202)`, or `Misconfigured` for a `Fatal(Config)` status or a failed TLS handshake. A busy endpoint sets no fault. The log names the fault once and a stored send clears it. `is_healthy()` leaves it out, because a service fed by push gets nothing to send once it isn't ready.
 
 Each body goes to `endpoint`, then each `failover` endpoint in order, starting from `endpoint` on every send. The first `Ok` or `Reject` is the answer. When every endpoint fails, a busy or unreachable one anywhere makes the answer a retry, with the longest `Retry-After` any gave, and otherwise it is `Fatal(Config)` naming each endpoint and its status. The endpoints are one destination, so a receiver that drops repeats by record id sees the same ids from each.
 
@@ -112,7 +112,8 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 - Redirects are rejected: a 3xx is `Fatal(Config)`, and the `Location` is never requested. `follow_redirects: true` follows up to 5 redirects, 307 and 308 alone because they send the body again, within the endpoint's own scheme, host and port, so a credential never goes to a host the config didn't name. A 301, 302 or 303 is `Fatal(Config)`, because following it would drop the body. A 3xx that isn't followed counts as delivered when `success_status` lists it, though the endpoint stored nothing, so list none.
 
 - `info` once at build: the endpoints, the `auth` kind, the header names, framing, compression, proxy kind and redirect setting.
-- `warn` per endpoint that fails a body, less an unlisted 2xx, which counts in `transport_backpressured_total`, `error` when no endpoint takes it for a reason a retry won't fix, `debug` per body delivered, `trace` per record framed.
+- `warn` per endpoint that fails a body, except an unlisted 2xx, which only counts in `transport_backpressured_total`.
+- `error` when no endpoint takes a body for a reason a retry won't fix, `debug` per body delivered, `trace` per record framed.
 - `transport_sent_total` counts records, `transport_sent_bytes_total` bytes on the wire, `transport_backpressured_total` and `transport_send_errors_total` endpoint answers, and `transport_send_duration_seconds` each request.
 
 ## Connect resolver

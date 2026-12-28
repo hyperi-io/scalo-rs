@@ -264,7 +264,9 @@ const NOT_SHOWN: &str = "<not shown>";
 /// `name`, or its host and port when it is a URL, without credentials or path.
 fn connection_name(name: &str) -> String {
     let Some((_, url)) = name.split_once("://") else {
-        return if name.contains('@') { NOT_SHOWN } else { name }.to_string();
+        // A URL parser takes `https:/host/path` too.
+        let may_hold_one = name.contains('@') || super::is_https(name);
+        return if may_hold_one { NOT_SHOWN } else { name }.to_string();
     };
     let (authority, rest) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
     // A password with an unescaped `/`, `?` or `#` puts an `@` behind the authority.

@@ -55,15 +55,16 @@ const PORT_BASE: u32 = 14_000;
 const PORT_WINDOW: u32 = 20;
 const PORT_WINDOWS: u32 = 300;
 
-/// A loopback port nothing holds, for a listener that starts later or keeps it
-/// across a restart.
+/// A loopback port nothing holds for TCP or UDP, for a listener that starts
+/// later or keeps it across a restart.
 pub fn free_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let window = PORT_BASE + std::process::id() % PORT_WINDOWS * PORT_WINDOW;
     for _ in 0..PORT_WINDOW {
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let port = u16::try_from(window + next % PORT_WINDOW).expect("under 65536");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let at = ("127.0.0.1", port);
+        if std::net::TcpListener::bind(at).is_ok() && std::net::UdpSocket::bind(at).is_ok() {
             return port;
         }
     }

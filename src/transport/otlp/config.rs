@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,7 @@ use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::{FilterAction, FilterRule};
 
 use super::Signal;
+use super::files::{HeaderReader, Watched};
 
 /// How the transport reaches the collector.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,13 +437,18 @@ impl OtlpConfig {
         Ok(headers)
     }
 
-    /// The files the client is built from.
-    pub(super) fn files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = self.header_files.values().map(|f| f.path.clone()).collect();
+    /// The files the client is built from, those of headers as `read` finds them.
+    pub(super) fn files(&self, read: &HeaderReader) -> Vec<Watched> {
+        let headers = self.header_files.values();
+        let mut files: Vec<Watched> = headers
+            .map(|file| Watched::with(file.path.clone(), Arc::clone(read)))
+            .collect();
         if let Some(tls) = &self.tls {
-            files.extend(tls.ca_paths.iter().cloned());
-            files.extend(tls.client_cert_path.iter().cloned());
-            files.extend(tls.client_key_path.iter().cloned());
+            let paths = tls.ca_paths.iter();
+            let paths = paths
+                .chain(&tls.client_cert_path)
+                .chain(&tls.client_key_path);
+            files.extend(paths.cloned().map(Watched::from));
         }
         files
     }

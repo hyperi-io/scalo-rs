@@ -349,6 +349,17 @@ fn a_size_is_told_from_a_wait() {
     let wait = Some(Duration::from_secs(7));
     let by_proxy = "grpc-status header missing, mapped from HTTP status code 413";
     let by_body = "while receiving response with status: 413 Payload Too Large";
+    let page = |status| {
+        format!(
+            "protocol error: received message with invalid compression flag: 60 (valid flags are 0 and 1) while receiving response with status: {status}"
+        )
+    };
+    let (down, denied, odd, fine) = (
+        page("503 Service Unavailable"),
+        page("401 Unauthorized"),
+        page("400 Bad Request"),
+        page("200 OK"),
+    );
     for (code, message, retry, want) in [
         (
             Code::ResourceExhausted,
@@ -371,6 +382,10 @@ fn a_size_is_told_from_a_wait() {
         (Code::ResourceExhausted, "over quota", None, "Reject(Send("),
         (Code::Unknown, by_proxy, None, "Reject(MessageTooLarge"),
         (Code::Internal, by_body, None, "Reject(MessageTooLarge"),
+        (Code::Internal, &down, None, "Backpressured"),
+        (Code::Internal, &denied, None, "Fatal(Config("),
+        (Code::Internal, &odd, None, "Reject(Send("),
+        (Code::Internal, &fine, None, "Reject(Send("),
         (
             Code::ResourceExhausted,
             "queue size limit reached",
@@ -648,6 +663,12 @@ async fn an_app_reads_its_header_files_itself() {
             assert!(sender.send_batch(&records(&["{}"])).await.is_ok());
         }
         assert_eq!(*seen.lock().unwrap(), ["OLD", "NEW"], "{protocol:?}");
+        // The app now refuses the same bytes, so the last value stays in use.
+        assert_eq!(sender.files.seen_failure().await, None, "{protocol:?}");
+        is_private.store(false, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        assert!(!sender.refresh(Check::Now, deadline).await);
+        assert!(sender.files.seen_failure().await.is_some(), "{protocol:?}");
     }
 }
 
@@ -802,7 +823,7 @@ async fn files_are_checked_once_an_interval() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("token");
     tokio::fs::write(&path, "one").await.unwrap();
-    let files = Files::new(vec![path.clone()], EVERY);
+    let files = Files::new(vec![path.clone().into()], EVERY);
     let builds = Arc::new(Mutex::new(0));
     let check = async |when, result: Result<(), String>| {
         let builds = Arc::clone(&builds);

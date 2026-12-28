@@ -46,8 +46,8 @@ impl Tokens {
         if configured.is_empty() {
             return Ok(None);
         }
-        let paths = configured.iter().filter_map(|t| t.path.clone()).collect();
-        let files = Files::new(paths, reload_interval);
+        let paths = configured.iter().filter_map(|t| t.path.clone());
+        let files = Files::new(paths.map(Into::into).collect(), reload_interval);
         let (accepted, unread) = read(configured, None);
         if let Some(refused) = unread.into_iter().next() {
             return Err(refused);

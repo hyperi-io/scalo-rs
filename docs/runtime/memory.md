@@ -63,7 +63,7 @@ A release names no lease, so it discharges the oldest charges first. A lease tak
 
 `lease(n)` and `lease_unchecked(n)` are the same two charges as a `MemoryLease`, which gives its bytes back on drop and discharges the reading window it was charged in, so a newer lease's drop is never spent on an older one. `MemoryLease::carry(bytes)` ties the lease to a `Bytes` block until its last clone or slice drops.
 
-`lease_ahead(n)` is for bytes the caller has yet to allocate. A lease leaves the ledger at the next reading, which can come before the allocation and hold nothing of it. This one stays counted until `mark_allocated()` or its drop. Bytes allocated before that call can count twice.
+`lease_ahead(n)` is for bytes the caller has yet to allocate. A lease leaves the ledger at the next reading, which can come before the allocation and hold nothing of it. This one stays counted until the first reading after `mark_allocated()` or `carry(..)`, or until it drops. Bytes allocated before that call can count twice.
 
 ## Thresholds and the hot path
 

@@ -98,7 +98,7 @@ use super::work_batch::{Record, RecordMeta};
 use crate::compression::Compression;
 use crate::response_body::CappedReadError;
 use config::CountHeaders;
-use files::{Check, Files};
+use files::{Check, Files, HeaderReader};
 use record::OtlpResource;
 
 /// The most characters of a collector's error text a result carries.
@@ -237,9 +237,6 @@ impl GrpcWire {
     }
 }
 
-/// Reads a header file.
-type HeaderReader = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
-
 /// What a client is built from, kept to build the next one.
 struct Source {
     config: OtlpConfig,
@@ -265,8 +262,8 @@ impl OtlpTransportBuilder<'_> {
         self
     }
 
-    /// Read each of `header_files` with `read`, now and whenever they are read
-    /// again. An app checks there who may read a file, or decodes one that isn't
+    /// Read each of `header_files` with `read`, now and at every check for a
+    /// change. An app checks there who may read a file, or decodes one that isn't
     /// UTF-8. An error fails [`build`](Self::build), and later leaves the last
     /// values in use. It is logged, so it must not hold the value.
     pub fn header_reader(
@@ -493,7 +490,7 @@ impl OtlpTransport {
             .transpose()?;
         let unstored = Faults::default();
         let files = Files::new(
-            config.files(),
+            config.files(&source.read_header),
             Duration::from_secs(config.reload_interval_secs),
         );
         let wire = source.wire()?;
@@ -1415,7 +1412,8 @@ fn size_on_wire(record: &Record) -> usize {
 ///
 /// `UNAVAILABLE` and the other transient codes retry, `RESOURCE_EXHAUSTED`
 /// only with `RetryInfo`, as the OTLP specification has it. A request over the
-/// collector's size limit is `Reject(MessageTooLarge)`.
+/// collector's size limit is `Reject(MessageTooLarge)`, and a gateway's answer
+/// goes by its HTTP status.
 fn grpc_failure(
     status: &tonic::Status,
     max_retry_delay: Duration,
@@ -1446,11 +1444,11 @@ fn grpc_failure(
     };
     let is_size = match status.code() {
         Code::OutOfRange | Code::ResourceExhausted => names_size(status.message()),
-        // tonic's own words for a proxy's 413, without a body and with one.
-        Code::Unknown => status.message().contains("HTTP status code 413"),
-        Code::Internal => status.message().contains("with status: 413"),
         _ => false,
     };
+    if let Some(http) = gateway_status(status) {
+        return http_failure(http, hint, max_retry_delay, size, detail());
+    }
     match status.code() {
         Code::Unavailable => retry(hint, max_retry_delay),
         Code::ResourceExhausted if hint.is_some() => retry(hint, max_retry_delay),
@@ -1468,6 +1466,19 @@ fn grpc_failure(
         }
         _ => SendResult::Reject(TransportError::Send(detail())),
     }
+}
+
+/// The HTTP status of an answer that wasn't gRPC, as from a gateway in front of
+/// the collector, in tonic's own words without a body and with one.
+fn gateway_status(status: &tonic::Status) -> Option<u16> {
+    let words = match status.code() {
+        tonic::Code::Unknown => "mapped from HTTP status code ",
+        tonic::Code::Internal => "while receiving response with status: ",
+        _ => return None,
+    };
+    let (_, after) = status.message().split_once(words)?;
+    let http = after.get(..3)?.parse().ok()?;
+    (300..600).contains(&http).then_some(http)
 }
 
 /// Whether a refusal's text is about the message's size, in the words of tonic,

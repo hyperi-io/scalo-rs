@@ -29,7 +29,7 @@ transport:
           stored_header: x-records-stored
 ```
 
-Built armed (`AnyReceiver::from_config_armed`), it answers a request once every record in it is released, so the sender's success means the app has finished with them. A `BatchEngine` pipeline arms a receiver when it starts to run, so build that one with `from_config_armed` too, or a request that comes first is answered while its records are only in memory. A record released `Errored`, or none released within the hold, answers 503 or `UNAVAILABLE`, and the sender sends the request again. Not armed, it answers once the records are queued in memory.
+Built armed (`AnyReceiver::from_config_armed`), it answers a request once every record in it is released, so the sender's success means the app has finished with them. A `BatchEngine` pipeline arms a receiver when it starts to run, so build that one with `from_config_armed` too, or a request that comes first is answered while its records are only in memory. When any record is released `Errored`, or isn't released within the hold, the answer is 503 or `UNAVAILABLE`, and the sender sends the request again. Not armed, it answers once the records are queued in memory.
 
 A record the app releases as `Dropped` or `Rejected` is finished with, so it counts as taken. Send one that must not be lost to a dead-letter queue first.
 
@@ -93,7 +93,7 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 - `header(name, value)` adds a response header, or gRPC metadata, to any answer. One the protocol sets, such as `grpc-status`, is left out.
 - `signals([OtlpSignal::Logs])` on the builder takes those signals alone. `budget(..)` shares one `InFlightBudget` with the app's other handlers, and `pressure(..)` sheds while a governor holds intake.
 - `request.deadline` is when the sender is told to try again. `receive` is dropped then, so records stored later come twice.
-- `log_records(logs)` takes the `ExportLogsServiceRequest` in `OtlpExport::Logs` and gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
+- `log_records(logs)` takes the `ExportLogsServiceRequest` in `OtlpExport::Logs` and gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take an estimate of the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
 
 ### Who sent it
 
@@ -103,7 +103,7 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 
 ## A counted answer
 
-With `stored_count`, a request that has `sent_header` is answered with the number of records stored in `stored_header`. A sender with the [same setting](otlp.md#a-counted-answer) counts nothing else as delivered. An `OtlpReceiver` that isn't armed sends no count, because its records are only in memory.
+With `stored_count`, a request that has `sent_header` is answered with the number of records stored in `stored_header`. A sender with the [same setting](otlp.md#a-counted-answer) counts nothing else as delivered. An `OtlpReceiver` that isn't armed sends no count, because its records are only in memory. Such a sender then sends them again for ever, so build it armed. `stored_count` with `acknowledgements.enabled: false` fails the build.
 
 ---
 
@@ -120,27 +120,27 @@ A request reserves its bytes before it takes memory: as the body arrives, before
 | `max_hold_ms` | 25000 | longest an answer is held |
 | `max_held_bytes` | 256 MiB | bytes of requests held, for `OtlpReceiver` |
 | `max_connections` | 10000 | connections open at once, 0 for no limit |
-| `header_read_timeout_ms` | 30000 | time for headers to arrive, and the longest idle time |
+| `header_read_timeout_ms` | 30000 | time for headers to arrive, and the longest idle time, 0 for no limit |
 | `tcp_recv_buffer_bytes` | unset | `SO_RCVBUF` ([listener-buffers.md](listener-buffers.md)) |
 | `recv_buffer_size` | 1000 | requests queued for `recv` |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 
 A gRPC sender's deadline shortens the hold, and `self_regulation.hop_depth` sets it for a governed receiver.
 
-- An `OtlpService` on an app's own server reads `max_body_bytes`, `max_in_flight_bytes`, `max_entries`, `body_timeout_ms` and `max_hold_ms`. The others are that server's to set.
+- An `OtlpService` on an app's own server reads `max_body_bytes`, `max_in_flight_bytes`, `max_entries`, `body_timeout_ms` and `max_hold_ms` of these. The app's server sets the connection limits, and the other three do nothing there.
 - `max_in_flight_bytes` is at least twice `max_body_bytes`, or the build fails.
 - JSON entries are counted by their brackets and commas.
 - A request with no room now is told to try again in 1 s, and counted in `transport_backpressured_total{transport="otlp"}`.
 - One that needs more than all of `max_in_flight_bytes` is answered as too large, so the sender splits it.
 - A body cut off part way is answered to be sent again. One that ends cleanly with half a gRPC message in it is rejected.
-- JSON with a metric that has no data, or a point with no value, is rejected. That is how `"asDouble": "NaN"` reads.
+- JSON with a metric that has no data is rejected, and so is an exemplar with no value or a point with none, unless its flags say none was recorded. That is how `"asDouble": "NaN"` reads.
 - A body that nests more than 100 messages in protobuf, or past the [JSON limit](../../src/parse_guard.rs), is rejected.
 
 ---
 
 ## Tokens and TLS
 
-- `tokens` is a list of `{id, value}` or `{id, path}`. A file has one token a line, and is read again every `reload_interval_secs` (default 30, 0 for never). Two tokens with one `id` both work, for a change with no gap. An empty or weak token fails the build, and so does one token under two ids. A file that turns bad later is logged, leaves its own last tokens in use, and is tried again at every check.
+- `tokens` is a list of `{id, value}` or `{id, path}`. With none, anyone who can reach the port can send. A file has one token a line, and is read again every `reload_interval_secs` (default 30, 0 for never). Two tokens with one `id` both work, for a change with no gap. An empty or weak token fails the build, and so does one token under two ids. A file that turns bad later is logged, leaves its own last tokens in use, and is tried again at every check.
 - `tls` is the `ServerTlsConfig` every listener reads ([../api/tls.md](../api/tls.md)). A production listener off loopback without it fails the build, unless `allow_insecure_transport` is set.
 - An app that receives OTLP returns its address from `ServiceApp::otlp_listeners`, so it doesn't take in its own telemetry.
 

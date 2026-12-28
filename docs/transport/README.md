@@ -99,7 +99,7 @@ receiver.commit(&batch.commit_tokens).await?;
 
 `AnyReceiver` is the receive-side mirror, with the same `from_config` and `from_transport_config` constructors. `recv` wraps each backend token in the matching `AnyToken` variant, and `commit` routes those tokens back to the backend that issued them. `AnyToken` is `#[non_exhaustive]`, so a `match` on it needs a wildcard arm.
 
-With the `governor` feature, `AnyReceiver::from_config_with_governor(key, &governor)` and `from_transport_config_with_governor(&cfg, &governor)` wire the inbound brake: Kafka pauses assigned partitions, HTTP sheds with 503, gRPC with `unavailable`, OTLP with either as the request came, and syslog stops its TCP and TLS reads and drops datagrams.
+With the `governor` feature, `AnyReceiver::from_config_with_governor(key, &governor)` and `from_transport_config_with_governor(&cfg, &governor)` wire the inbound brake: Kafka pauses assigned partitions, HTTP sheds with 503, gRPC with `unavailable`, OTLP with the one of those its protocol has, syslog stops its TCP and TLS reads and drops datagrams, and UDP rejects new messages.
 
 An input stage that needs the backend's own token type takes a concrete `KafkaTransport` / `GrpcTransport` / etc. directly.
 
@@ -125,12 +125,13 @@ provenance.
 | Backend | `commit()` effect |
 | --- | --- |
 | Kafka | Commits consumer offsets |
-| gRPC | No-op -- no persistence |
+| gRPC | No-op -- `release` answers a held push |
 | File | Persists read position to `.pos` sidecar |
 | Memory | Advances internal sequence |
-| HTTP | No-op -- the server answered when the record was queued |
-| OTLP | No-op -- no persistence |
+| HTTP | No-op -- `release` answers a held POST |
+| OTLP | No-op -- `release` answers a held request |
 | Pipe | No-op -- stdin cannot be read again |
+| UDP | No-op -- nothing goes back to the sender |
 
 ### Releasing and closing
 
@@ -138,11 +139,11 @@ provenance.
 
 A source that can hold its acknowledgement exposes `ack_control()` (`AckControl`: `enabled`, `arm`, `held`) and names a `hold_deadline` where a sender waits on it. Kafka armed commits each partition only up to its lowest offset not yet released, so releases may arrive in any order. The `BatchEngine` pipeline builder drives all of this ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md)), and a hand-rolled loop uses `SourceAck`.
 
-Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka, gRPC, OTLP, HTTP and file are ack-capable, HTTP and file only with the section present. Pipe, memory and syslog have nothing to hold, so under those three the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
+Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka, gRPC, OTLP, HTTP and file are ack-capable, HTTP and file only with the section present. Pipe, memory, syslog and UDP have nothing to hold, so under those four the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
 
 After `close()` on a receiver, `recv` returns the records the source had acknowledged to their senders, then `TransportError::Closed`. A receiving service therefore shuts down with `close()`, then `recv` until `Closed`, then its final flush, and the `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)).
 
-The memory transport, and a gRPC, OTLP or HTTP server that is unarmed or has acknowledgements off, hold acknowledged records until `recv` takes them. An armed gRPC, OTLP or HTTP server has acknowledged nothing it still queues: `recv` returns those records too, and each push is answered once its records are released, or rejected for a retry at the drain deadline (gRPC) or `max_hold_ms` (HTTP, OTLP) ([backends-grpc-receiving.md](backends-grpc-receiving.md#batches-and-shutdown)). Kafka and file report `Closed` at once and re-deliver what was not committed. Pipe acknowledges nothing, and reports `Closed` at once too.
+The memory transport, and a gRPC, OTLP or HTTP server that is unarmed or has acknowledgements off, hold acknowledged records until `recv` takes them. An armed gRPC, OTLP or HTTP server has acknowledged nothing it still queues: `recv` returns those records too, and each push is answered once its records are released, or rejected for a retry at the drain deadline (gRPC) or `max_hold_ms` (HTTP, OTLP) ([backends-grpc-receiving.md](backends-grpc-receiving.md#batches-and-shutdown)). Kafka and file report `Closed` at once and re-deliver what was not committed. Pipe acknowledges nothing and reports `Closed` at once too. Syslog and UDP acknowledge nothing either, and `recv` returns what they had queued first.
 
 ---
 

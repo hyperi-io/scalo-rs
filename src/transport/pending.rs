@@ -235,7 +235,7 @@ impl PendingRegistry {
     }
 
     /// The earliest answer deadline among the requests `seqs` belong to, first
-    /// those that still wait for an answer. Where none does it is a past one.
+    /// those that still wait for an answer, then those whose sender left.
     pub(crate) fn deadline<I>(&self, seqs: I) -> Option<Instant>
     where
         I: IntoIterator<Item = u64>,
@@ -858,12 +858,13 @@ mod tests {
             Duration::from_secs(20),
             DeliveryStatus::Delivered,
         );
-        let early = registry.reserve(1).expect("room").hold(
+        let mut early = registry.reserve(1).expect("room").hold(
             2,
             2,
             Duration::from_secs(2),
             DeliveryStatus::Delivered,
         );
+        early.queued();
         let only_late = registry.deadline([0, 1]).expect("held");
         let both = registry.deadline([1, 3]).expect("held");
         assert!(both < only_late);

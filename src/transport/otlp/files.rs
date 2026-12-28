@@ -6,7 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,12 +22,51 @@ pub(super) enum Check {
     Now,
 }
 
+/// Reads a header file.
+pub(super) type HeaderReader = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
+
+/// A file to watch, and the app's own reader for it if it has one. That one can
+/// refuse a file, or give another text, with not a byte of it changed.
+#[derive(Clone)]
+pub(super) struct Watched {
+    path: PathBuf,
+    read: Option<HeaderReader>,
+}
+
+impl Watched {
+    pub(super) fn with(path: PathBuf, read: HeaderReader) -> Self {
+        let read = Some(read);
+        Self { path, read }
+    }
+
+    fn digest(&self) -> Option<[u8; 32]> {
+        let bytes = match &self.read {
+            Some(read) => read(&self.path).map(String::into_bytes),
+            None => std::fs::read(&self.path),
+        };
+        let bytes = bytes.map(zeroize::Zeroizing::new).ok()?;
+        Some(Sha256::digest(&*bytes).into())
+    }
+}
+
+impl From<PathBuf> for Watched {
+    fn from(path: PathBuf) -> Self {
+        Self { path, read: None }
+    }
+}
+
+impl std::fmt::Debug for Watched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.path.fmt(f)
+    }
+}
+
 /// The files a client or a receiver's tokens are built from. They are polled at
 /// a send or a request, so a rotated Kubernetes secret is seen and nothing runs
 /// in between.
 #[derive(Debug)]
 pub(super) struct Files {
-    paths: Vec<PathBuf>,
+    watched: Vec<Watched>,
     /// 0 reads them on [`Check::Now`] alone.
     interval: Duration,
     /// Held through a check, by the job that makes it, so there is one at a time
@@ -52,10 +91,10 @@ impl Files {
 
     /// The files as they are now. Call it before the client is built from
     /// them, so a change during the build is seen by the next check.
-    pub(super) fn new(paths: Vec<PathBuf>, interval: Duration) -> Self {
-        let digest = Some(digest(&paths));
+    pub(super) fn new(watched: Vec<Watched>, interval: Duration) -> Self {
+        let digest = Some(digest(&watched));
         Self {
-            paths,
+            watched,
             interval,
             seen: Arc::new(tokio::sync::Mutex::new(Seen {
                 digest,
@@ -76,13 +115,19 @@ impl Files {
         when: Check,
         rebuild: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> bool {
-        if self.paths.is_empty() {
+        if self.watched.is_empty() {
             return false;
         }
         let checked = self.check_files(when, rebuild);
         tokio::time::timeout(Self::LONGEST_WAIT, checked)
             .await
             .unwrap_or(false)
+    }
+
+    /// The digest of the files that last failed to build a client.
+    #[cfg(test)]
+    pub(super) async fn seen_failure(&self) -> Option<[u8; 32]> {
+        self.seen.lock().await.failed
     }
 
     /// Whether a check is running, one given up on included.
@@ -108,9 +153,9 @@ impl Files {
         if when == Check::Due && !is_due {
             return false;
         }
-        let paths = self.paths.clone();
+        let files = self.watched.clone();
         let job = move || {
-            let now = digest(&paths);
+            let now = digest(&files);
             seen.checked = Instant::now();
             if seen.digest == Some(now) {
                 seen.failed = None;
@@ -119,7 +164,7 @@ impl Files {
             match rebuild() {
                 Ok(()) => {
                     // It may be built from either, when they changed under it.
-                    seen.digest = (digest(&paths) == now).then_some(now);
+                    seen.digest = (digest(&files) == now).then_some(now);
                     seen.failed = None;
                     tracing::info!("OTLP credential files changed and were read again");
                     true
@@ -143,12 +188,12 @@ impl Files {
 }
 
 /// One digest over every file, a missing or unreadable one included.
-fn digest(paths: &[PathBuf]) -> [u8; 32] {
+fn digest(files: &[Watched]) -> [u8; 32] {
     let mut all = Sha256::new();
-    for path in paths {
-        match std::fs::read(path).map(zeroize::Zeroizing::new) {
-            Ok(bytes) => all.update(Sha256::digest(&*bytes)),
-            Err(_) => all.update(b"unreadable"),
+    for file in files {
+        match file.digest() {
+            Some(digest) => all.update(digest),
+            None => all.update(b"unreadable"),
         }
     }
     all.finalize().into()
@@ -167,7 +212,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         tokio::fs::write(&path, "first").await.unwrap();
-        let files = Files::new(vec![path.clone()], Duration::ZERO);
+        let files = Files::new(vec![path.clone().into()], Duration::ZERO);
         let built = Arc::new(Mutex::new("first".to_string()));
 
         tokio::fs::write(&path, "second").await.unwrap();

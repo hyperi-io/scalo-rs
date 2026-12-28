@@ -33,7 +33,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 /// Long enough for a loaded build host and a consumer group's first join.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// A port no other test takes while its receiver is away.
+/// A port the receiver can come back to.
 fn local() -> String {
     format!("127.0.0.1:{}", common::free_port())
 }

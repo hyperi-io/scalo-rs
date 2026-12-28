@@ -187,7 +187,8 @@ pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
 }
 
 /// The fields a resource has an attribute named after. A record's own header for
-/// one is then never left out, or the attribute would be read as the field.
+/// one that is set is then never left out, or the attribute would be read as the
+/// field.
 #[derive(Clone, Copy)]
 struct Clashes {
     time: bool,

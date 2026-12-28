@@ -1,6 +1,6 @@
 # OTLP -- log records and metrics to a collector
 
-`transport-otlp` sends records to an OpenTelemetry collector as OTLP log records, over gRPC (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). A `listen` section receives OTLP as well: see [otlp-receiving.md](otlp-receiving.md). A block goes out as one export request, and `Ok` means the collector answered that it took every record sent, so its delivery guarantee is `Acknowledged`. A record an outbound `drop` filter matches is never sent. The same transport carries metrics on the same connection ([Metrics](#metrics)). The protobuf types come from `opentelemetry-proto`, so it needs no `protoc` to build.
+`transport-otlp` sends records to an OpenTelemetry collector as OTLP log records, over gRPC (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). A `listen` section receives OTLP as well: see [otlp-receiving.md](otlp-receiving.md). A block goes out as one export request, or several when it is over the collector's [size limit](#size). `Ok` means the collector answered that it took every record sent, so its delivery guarantee is `Acknowledged`. A record an outbound `drop` filter matches is never sent. The same transport carries metrics on the same connection ([Metrics](#metrics)). The protobuf types come from `opentelemetry-proto`, so it needs no `protoc` to build.
 
 ```yaml
 transport:
@@ -46,7 +46,7 @@ transport:
 - Rotation: a send reads the token and TLS files again every `reload_interval_secs` (default 30) and rebuilds the client when one changed. It also reads them when the collector turns the credential down, and a changed file makes that send `Backpressured`, so it goes again on the new one. A changed file no client can be built from is logged once, the last client stays in use, and each check tries again. A gRPC collector that turns a client certificate away ends the connection without saying why, so a rotated certificate needs an interval above 0.
 - Resolver: `OtlpTransport::builder(&config).resolver(..)` dials where a `ConnectResolver` says, over a connection for each export, as the HTTP and gRPC transports do. It is rejected beside a `proxy` or `connect_to`.
 - Deadline: `timeout_ms` (default 10 s, 0 rejected) bounds each request, connect and TLS handshake included. A block sent in halves has that long for each. `send_batch_by` answers by its deadline when that comes first. Either one running out is `Backpressured`: the records may have arrived, so the retry can duplicate them. gRPC sends the limit as `grpc-timeout` too.
-- Proxy: `proxy` is `none`, `system` or an `http://` proxy URL, as for the HTTP transport ([http.md](http.md#proxy-redirects-and-logs)). gRPC and an `https` collector go through an HTTP CONNECT tunnel. A rejected CONNECT is `Backpressured`, so the records are held and sent again. It is counted in `transport_proxy_refused_total`, logged once per run with the proxy's status and the collector's port, and fails `is_healthy()` and the `transport:otlp` health check until the collector answers one.
+- Proxy: `proxy` is `none`, `system` or an `http://` proxy URL, as for the HTTP transport ([http.md](http.md#proxy-redirects-and-logs)). gRPC and an `https` collector go through an HTTP CONNECT tunnel. A rejected CONNECT is `Backpressured`, so the records are held and sent again. It is counted in `transport_proxy_refused_total`, logged once per run with the proxy's status and the collector's port, and fails `is_healthy()` and the `transport:otlp` health check until the collector answers an export.
 - Connect-to: `connect_to` is an IP address, or `IP:port` (`[v6]:port`), dialled in place of the endpoint's host and port. TLS still checks the endpoint's host name, and requests carry the endpoint's host and port as `Host` (HTTP) or `:authority` (gRPC). The endpoint must name its host, and `connect_to` beside a `proxy` is rejected at build, since the proxy looks the name up itself. Only the OTLP transport takes it.
 - Redirects: not followed.
 - Filters: `filters_out` runs on each payload before the request is built. A `dlq` match makes the block's result `FilteredDlq`, and `dead_letter_reason` names the record.
@@ -60,7 +60,7 @@ Each part of a record goes into the OTLP log record like this:
 - The `trace_id` and `span_id` headers become those fields, from 32 and 16 hex digits. So a record an `OtlpReceiver` took keeps its ids when it is sent on.
 - `metadata.timestamp_ms` becomes `time_unix_nano` when there is no `time_unix_nano` header, and 0 (unknown) when unset. `observed_time_unix_nano` is the send time.
 - The `severity` header becomes `severity_text` as given, and `severity_number`: trace 1, debug 5, info 9, notice 10, warn 13, error 17, crit 18, alert 19, fatal or emerg 21, or a number from 1 to 24 as given. A `severity_number` header, 1 to 24, wins over the text's number.
-- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise. So does one of the five above whose value can't be read, and each after the first that can.
+- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise. So does one of the five above whose value can't be read, and every later header of that name.
 - `key`, and `send`'s destination, are not sent.
 
 The header names are `TIME_UNIX_NANO_HEADER`, `SEVERITY_HEADER`, `SEVERITY_NUMBER_HEADER`, `TRACE_ID_HEADER` and `SPAN_ID_HEADER` in `scalo::transport::otlp`, the first also as `scalo::transport::TIME_UNIX_NANO_HEADER`. A source with the time in nanoseconds sets the header, and the syslog sender reads it too ([syslog.md](syslog.md#messages)). The millisecond timestamp stays for every other transport.
@@ -87,15 +87,15 @@ The split is the OTLP specification's. `Backpressured` and `RetryAfter` hold the
 - A `Reject` from `send_batch` names no record. `send_batch_each` sends a rejected block again in halves until it finds the records at fault, so the collector can take a good record twice. A partial success names no record either, and OTLP forbids sending one again, so each record of that request has the same `Reject`.
 - Logs: the build at info, with the endpoint (user name and password left out), `connect_to`, protocol, trust and header count. Each export at debug, a retry or `Reject` at warn, `Fatal` at error. During a link fault a retry is at debug, so alert on `transport_backpressured_total`.
 - Counters: `transport_sent_total` and `transport_sent_bytes_total` (payload bytes) for each record taken, `transport_backpressured_total` and `transport_send_errors_total` for each failed export, and `transport_send_duration_seconds`, all with `transport="otlp"`.
-- `is_healthy()`: `false` after `close()`, which refuses further sends with `Fatal(Closed)`, and while a proxy refuses the tunnel. A link fault leaves it alone, because only another send can end one. It doesn't probe the collector.
+- `is_healthy()`: `false` after `close()`, which rejects further sends with `Fatal(Closed)`, and while a proxy rejects the tunnel. A link fault leaves it alone, because only another send can end one. It doesn't probe the collector.
 
 ### Size
 
-A block over the collector's size limit goes again in halves, down to single records. The transport remembers the smallest block that was too big for ten minutes, headers included, and halves the next one of that size without asking. Each request has `timeout_ms`, and `send_batch_by`'s deadline bounds the whole block.
+A block over the collector's size limit goes again in halves, down to single records. For ten minutes the transport remembers the smallest block that was too big (headers included), and halves any that size or larger without asking. Each request has `timeout_ms`, and `send_batch_by`'s deadline bounds the whole block.
 
 ### A counted answer
 
-A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many records it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. Neither can be a header the protocol sets, such as `content-length`, or one in `headers`. With it set:
+A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many records it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. The two names must differ and can't end in `-bin`. Neither can be in `headers` or `header_files`, or be one the protocol sets, such as `content-length`. With it set:
 
 - every other answer is `Backpressured`, or `RetryAfter` when the collector named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
 - a size still halves the block, and a record too big by itself is the one `Reject`

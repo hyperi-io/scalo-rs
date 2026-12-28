@@ -179,7 +179,10 @@ impl Sink {
 }
 
 fn limits() -> Limits {
-    UdpListenConfig::default().limits()
+    Limits {
+        message_idle: IDLE,
+        ..UdpListenConfig::default().limits()
+    }
 }
 
 /// Every message is made whole through random loss, a gap, and both at once. A
@@ -330,6 +333,15 @@ fn sessions_come_and_go() {
     assert_eq!(sink.count("udp_sessions_joined_late_total"), 1);
     assert_eq!((sink.count("lost"), sink.got.len()), (1, 1));
     assert_eq!(sink.count("udp_records_lost_total"), 2);
+    // All that comes of one that closed at once is its last heartbeat, then the
+    // repair packets of its only message.
+    let mut sink = Sink::new(limits(), BUDGET);
+    let mut brief = Source::new(4);
+    let (_, repair) = brief.message(&[Bytes::from_static(b"i")]);
+    sink.packet(&brief.beat(true), false);
+    sink.take(&repair);
+    assert_eq!(sink.got, ["i"]);
+    assert_eq!(sink.count("udp_sessions_joined_late_total"), 0);
 }
 
 /// A receiver that closes gives up its part messages and ends every session, and
@@ -694,6 +706,9 @@ async fn a_sender_keeps_to_its_rate() {
     assert!(nowhere.is_healthy());
 }
 
+/// Long enough for a loaded build host.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 /// A packet that came: its message, whether it has data, and when. A last
 /// heartbeat has the number the next message would.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -703,12 +718,12 @@ enum Came {
 }
 
 /// A sender of 1 MB a second whose repair packets go after `delay` and twice
-/// that, the packet that came last, and all of them once the sender has closed.
+/// that, the packets so far, and all of them once the sender has closed.
 async fn watched_sender(
     delay: Duration,
 ) -> (
     UdpTransport,
-    watch::Receiver<Option<Came>>,
+    watch::Receiver<Vec<Came>>,
     tokio::task::JoinHandle<Vec<Came>>,
 ) {
     let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -721,12 +736,13 @@ async fn watched_sender(
         ..UdpConfig::default()
     })
     .unwrap();
-    let (newest, seen) = watch::channel(None);
+    let (all, seen) = watch::channel(Vec::new());
     let reading = tokio::spawn(async move {
-        let (mut buf, mut all) = (vec![0; 2048], Vec::new());
+        let mut buf = vec![0; 2048];
         let mut last_beats = 0;
         while last_beats < 4 {
-            let len = far.recv(&mut buf).await.unwrap();
+            let next = tokio::time::timeout(PATIENCE, far.recv(&mut buf)).await;
+            let len = next.expect("a packet").unwrap();
             let came = match Packet::read(&buf[..len], 1 << 20).unwrap() {
                 Packet::Piece(piece) => {
                     let is_data = piece.place < piece.layout.data;
@@ -738,25 +754,27 @@ async fn watched_sender(
                 }
                 Packet::Heartbeat(_) => continue,
             };
-            all.push(came);
-            newest.send_replace(Some(came));
+            all.send_modify(|all| all.push(came));
         }
-        all
+        all.borrow().clone()
     });
     (sender, seen, reading)
 }
 
 /// Wait for a packet of message `number`, one with data or a repair one.
-async fn seen(newest: &mut watch::Receiver<Option<Came>>, number: u64, is_data: bool) {
-    let is_it = |came: &Option<Came>| matches!(came, Some(Came::Piece(at, data, _)) if (*at, *data) == (number, is_data));
-    newest.wait_for(is_it).await.unwrap();
+async fn seen(all: &mut watch::Receiver<Vec<Came>>, number: u64, is_data: bool) {
+    let is_it =
+        |came: &Came| matches!(came, Came::Piece(at, data, _) if (*at, *data) == (number, is_data));
+    let came = all.wait_for(|all| all.iter().any(is_it));
+    tokio::time::timeout(PATIENCE, came).await.unwrap().unwrap();
 }
 
 /// A large message at a low rate doesn't hold back the repair packets of the one
 /// before it, which the receiver would have given up by then.
 #[tokio::test]
 async fn repair_packets_go_among_a_later_messages_data() {
-    let (sender, _, reading) = watched_sender(Duration::from_millis(10)).await;
+    // Longer than the second message takes to encode.
+    let (sender, _, reading) = watched_sender(Duration::from_millis(60)).await;
     for record in [record("a"), record(vec![0; 200_000])] {
         std::assert_matches!(sender.send_record(&record).await, SendResult::Ok);
     }
@@ -767,6 +785,33 @@ async fn repair_packets_go_among_a_later_messages_data() {
         came.iter().rposition(is_it).unwrap()
     };
     assert!(last(0, false) < last(1, true), "{came:?}");
+}
+
+/// Many short messages leave more repair packets than data. Those fall due while a
+/// large message goes out, for twice as long as its receiver waits, and it still
+/// arrives whole.
+#[tokio::test]
+async fn a_backlog_of_repair_packets_does_not_starve_a_large_message() {
+    let receiver = UdpReceiver::new(&UdpListenConfig {
+        message_idle_ms: 1000,
+        ..listen()
+    })
+    .unwrap();
+    let sender = UdpTransport::new(&UdpConfig {
+        rate_bytes_per_sec: 700_000,
+        ..to(&receiver)
+    })
+    .unwrap();
+    let (short, large) = (record(vec![1; 1200]), record(vec![2; 300_000]));
+    let sending = async {
+        for _ in 0..200 {
+            std::assert_matches!(sender.send_record(&short).await, SendResult::Ok);
+        }
+        std::assert_matches!(sender.send_record(&large).await, SendResult::Ok);
+        sender.close().await.unwrap();
+    };
+    let (got, ()) = tokio::join!(receive(&receiver, 201), sending);
+    assert_eq!(got.iter().filter(|r| r.payload == large.payload).count(), 1);
 }
 
 /// Each half of the repair packets waits its time, so a gap in the link that took
@@ -798,11 +843,11 @@ async fn repair_packets_wait_their_time() {
 /// goes to the next. One under way goes out whole.
 #[tokio::test]
 async fn a_message_given_up_before_it_began_is_not_sent() {
-    let (sender, mut newest, reading) = watched_sender(Duration::from_millis(10)).await;
+    let (sender, mut all, reading) = watched_sender(Duration::from_millis(10)).await;
     let large = record(vec![0; 200_000]);
     tokio::select! {
         sent = sender.send_record(&large) => panic!("it takes 200 ms: {sent:?}"),
-        () = seen(&mut newest, 0, true) => {}
+        () = seen(&mut all, 0, true) => {}
     }
     let give_up = async |payload: &'static str| {
         let record = record(payload);
@@ -812,7 +857,7 @@ async fn a_message_given_up_before_it_began_is_not_sent() {
     };
     give_up("while the first is sent").await;
     // Over 100 ms of these.
-    seen(&mut newest, 0, false).await;
+    seen(&mut all, 0, false).await;
     give_up("while its repair packets are").await;
     std::assert_matches!(sender.send_record(&record("c")).await, SendResult::Ok);
     sender.close().await.unwrap();
@@ -844,16 +889,25 @@ async fn a_close_keeps_the_messages_that_were_whole() {
         for packet in source.message(std::slice::from_ref(&payload)).0 {
             socket.send_to(&packet, to).await.unwrap();
         }
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
+    }
+    // A short message is made at once, so when it's out the rest have been read.
+    for packet in source.message(&[Bytes::from_static(b"after")]).0 {
+        socket.send_to(&packet, to).await.unwrap();
+    }
+    let mut got = 0;
+    let is_after = |record: &Record| record.payload == b"after"[..];
+    loop {
+        let records = receive(&receiver, 1).await;
+        got += records.len();
+        if records.iter().any(is_after) {
+            break;
         }
     }
     receiver.close().await.unwrap();
-    let mut got = 0;
     while let Ok(batch) = receiver.recv(10).await {
         got += batch.records.len();
     }
-    assert_eq!(got, 3);
+    assert_eq!(got, 4);
 }
 
 /// The factory builds both ends, and a sender only where the config says that

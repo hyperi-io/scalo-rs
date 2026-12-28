@@ -48,8 +48,8 @@ const SPARE: usize = 3;
 pub(super) const MAX_NAME: usize = 255;
 /// The least message: records before it, their count, and the name's length.
 pub(super) const MIN_MESSAGE: usize = 13;
-/// What Ethernet, IPv4 and UDP add to a datagram on the wire.
-pub(super) const WIRE_BYTES: usize = 66;
+/// What Ethernet, IPv6 and UDP add to a datagram on the wire. IPv4 adds 20 less.
+pub(super) const WIRE_BYTES: usize = 86;
 
 /// One sender process: a UUIDv7 made at its start.
 pub(super) type Session = [u8; 16];

@@ -4,7 +4,7 @@ Two cascade keys gate filter behaviour, and operators have to set both because t
 
 ## `<backend>.filters_{in,out}` -- the rules themselves
 
-Per-transport rule lists, carried on each backend's config struct (`KafkaConfig`, `GrpcConfig`, `MemoryConfig`, `FileTransportConfig`, `PipeTransportConfig`, `HttpTransportConfig`). Each rule has an `expression` (CEL text) and an `action` (`drop`, the default, or `dlq`). Rules apply at the named transport, in the named direction. OTLP's `filters_in` is in `otlp.listen`. The others sit in the backend section under whatever cascade key the app reads -- here, a receiver built by `AnyReceiver::from_config("transport.input")`:
+Per-transport rule lists, carried on each backend's config struct (`KafkaConfig`, `GrpcConfig`, `MemoryConfig`, `FileTransportConfig`, `PipeTransportConfig`, `HttpTransportConfig`, `SyslogConfig`, `OtlpConfig`, `UdpConfig`). Each rule has an `expression` (CEL text) and an `action` (`drop`, the default, or `dlq`). Rules apply at the named transport, in the named direction. For syslog, OTLP and UDP `filters_in` goes in the `listen` section, and anywhere else it does nothing. The others sit in the backend section under whatever cascade key the app reads -- here, a receiver built by `AnyReceiver::from_config("transport.input")`:
 
 ```yaml
 transport:

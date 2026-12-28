@@ -16,10 +16,10 @@ The test profile in `Cargo.toml` sets `debug = "line-tables-only"`: panic backtr
 Core holds:
 
 - the unit tests in `src/`, the smoke test and the integration tests that need no server
-- `transport_pairs`: each transport's sender against its own receiver, both built from config, Kafka on the shared broker
+- `transport_pairs`: the gRPC, HTTP, OTLP, file, syslog, UDP and Kafka senders, each against its own receiver and both built from config, Kafka on the shared broker
 - `secrets_vault_resolve`: a `vault:` spec resolving a real secret, a missing path and a refused token, on the shared OpenBao
 
-Those four share two containers per run. `kafka_tls_floor` is in core too and starts a TLS broker of its own.
+The last two share one Kafka and one OpenBao container per run. `kafka_tls_floor` is in core too and starts a TLS broker of its own.
 
 Full adds the rest of the real-broker tests (`kafka_send_batch`, `kafka_recv_runtime`, `kafka_pause_gate`, `kafka_consumer_outage`, `dlq_kafka_durable`, `kafka_tls`, the `e2e::kafka` modules), the OpenBao rotation tests in `secrets_refresh`, the `e2e::contract_artefacts` docker builds, and the ignored OTLP collector, Prometheus and operational tests.
 
@@ -39,6 +39,6 @@ The Kafka pin is `transport::kafka::test_support::KAFKA_IMAGE`, the line the tes
 - Containers carry `io.hyperi.test.suite=scalo-rs-integration`, `io.hyperi.test.run`, and the owner: `owner-host`, `owner-pidns`, `owner-pid`, `owner-start` and `lease-until`. Each create sweeps the suite's containers whose owner has gone on this host, and another host's only once their 4-hour lease has lapsed.
 - Ports bind 127.0.0.1 on the daemon host. An `ssh://` daemon gets an `ssh -L` tunnel per port, and a remote `tcp://` daemon is refused unless `HYPERI_TEST_DOCKER_BIND` names a private address on it.
 
-Tests on the shared instances keep to their own topics, consumer groups and secret paths, unique to the test as well as the process because `cargo test` runs a whole file in one process (`common::unique`, `common::openbao::kv_path(scalo::test_name!())`). A test that stops or pauses its broker holds one alone (`common::kafka::broker_alone`, `shared_service::start_alone`), on a host port kept across the restart: the outage tests, the DLQ tests that take the broker away, and the broker-down-at-start tests. `broker_alone` names it `<prefix>-integration-<test>-kafka-<attempt>-p<pid>`, and the broker-down-at-start tests leave out the attempt. nextest runs at most three of those at once (`own-broker`). `TlsBroker` is one of its own too, with the certificates from a named openssl container.
+Tests on the shared instances keep to their own topics (four `test_kafka_*` ones share `scalo-test`), consumer groups and secret paths, unique to the test as well as the process because `cargo test` runs a whole file in one process (`common::unique`, `common::openbao::kv_path(scalo::test_name!())`). A test that stops or pauses its broker holds one alone (`common::kafka::broker_alone`, `shared_service::start_alone`), on a host port kept across the restart: the outage tests and the DLQ tests that take the broker away. A broker-down-at-start test starts its own on a port its client was given first. `broker_alone` names it `<prefix>-integration-<test>-kafka-<attempt>-p<pid>`, and the broker-down-at-start tests leave out the attempt. nextest runs at most three of those at once (`own-broker`). `TlsBroker` is one of its own too, with the certificates from a named openssl container.
 
 The OTLP collector and Prometheus tests start their containers through testcontainers, and the operational tests through `docker run` in their scripts. Each pauses, configures or builds a container for one test, so none can share, and none is yet named for the suite.

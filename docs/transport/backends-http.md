@@ -68,7 +68,7 @@ transport:
 - `close()`: answers new POSTs with 503, which senders retry, and keeps every queued record: `recv` returns them, then `TransportError::Closed`. A held answer is given as its records are released, or 503 at `max_hold_ms`. Open connections finish their in-flight requests on their own, the listener is free when `close()` returns, and a client that never finishes its request does not hold it open. Dropping the transport stops the server and answers every held POST 503.
 - Shutdown order: `close()`, then `recv` until `Closed`, then flush. The `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)). Flushing first loses the records still queued.
 - Counters: receipts count in `transport_received_*`, never in `transport_sent_total`.
-- `is_healthy()`: false once closed, and while a proxy refuses the tunnel to an endpoint, until that endpoint answers or a send is stored. A [link fault](http.md#answers-failover-and-the-deadline) leaves it alone, and it doesn't probe the endpoint.
+- `is_healthy()`: false once closed, and while a proxy rejects the tunnel to an endpoint, until that endpoint answers or a send is stored. A [link fault](http.md#answers-failover-and-the-deadline) leaves it alone, and it doesn't probe the endpoint.
 
 ---
 

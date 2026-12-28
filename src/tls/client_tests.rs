@@ -661,6 +661,9 @@ fn a_connection_name_drops_credentials_and_path() {
         ("https://svc:a@b/cd@collector:4317/v1", "<not shown>"),
         ("https:///collector/v1?token=x", "<not shown>"),
         ("user:secret@collector:4317", "<not shown>"),
+        ("https:/hooks.example/secret?token=x", "<not shown>"),
+        ("HTTPS:hooks.example/secret", "<not shown>"),
+        (r"https:\\hooks.example\secret", "<not shown>"),
     ];
     for (name, want) in cases {
         let tls = ClientTls::default().with_connection(name);

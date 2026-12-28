@@ -107,7 +107,7 @@ Source: [../../src/transport/pipe.rs](../../src/transport/pipe.rs).
 
 ## Filter wiring
 
-Every backend reads `filters_in` and `filters_out` from its own config section (OTLP's `filters_in` is in `otlp.listen`) and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
+Every backend reads `filters_in` and `filters_out` from its own config section (for syslog, OTLP and UDP `filters_in` goes in the `listen` section) and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
 
 ---
 

@@ -61,7 +61,7 @@ pub struct UdpConfig {
     /// receiver's limit must be at least this. A record that doesn't fit one is
     /// dead-lettered. Default 1048576.
     pub max_message_bytes: usize,
-    /// Bytes sent a second, repair packets and 66 bytes of Ethernet, IP and UDP
+    /// Bytes sent a second, repair packets and 86 bytes of Ethernet, IP and UDP
     /// header a packet included. Above what the link or the receiver takes,
     /// packets are lost. Default 12500000, 100 Mbit/s.
     pub rate_bytes_per_sec: u64,
@@ -75,7 +75,8 @@ pub struct UdpConfig {
     /// The least time between a message's data, the first half of its repair
     /// packets and the second, in ms. It is twice what `burst_packets` take
     /// where that is longer, 30 seconds at most, and the receiver's
-    /// `message_idle_ms` must be over twice it. Default 30.
+    /// `message_idle_ms` must be over 5 times it, because the repair packets of
+    /// many short messages wait for each other. Default 30.
     pub repair_delay_ms: u64,
     /// Milliseconds between heartbeats, which tell the receiver how many
     /// messages were sent. Default 1000.
@@ -211,12 +212,12 @@ pub struct UdpListenConfig {
     /// Default 256 MiB.
     pub max_in_flight_bytes: usize,
     /// The same for one sender, so it can't use up what the rest need.
-    /// Default 16 MiB.
+    /// Default 32 MiB.
     pub max_session_bytes: usize,
     /// Most senders at once. Default 2000.
     pub max_sessions: usize,
     /// A message with no new packet for this long, in ms, is given up, and one
-    /// never seen is lost once a later one has been here this long. Default 1000.
+    /// never seen is lost once a later one has been here this long. Default 3000.
     pub message_idle_ms: u64,
     /// A message is given up this long after its first packet, in ms.
     /// Default 30000.
@@ -241,9 +242,9 @@ impl Default for UdpListenConfig {
             batch_size: 64,
             max_message_bytes: 1024 * 1024,
             max_in_flight_bytes: 256 * 1024 * 1024,
-            max_session_bytes: 16 * 1024 * 1024,
+            max_session_bytes: 32 * 1024 * 1024,
             max_sessions: 2000,
-            message_idle_ms: 1000,
+            message_idle_ms: 3000,
             message_max_ms: 30_000,
             session_idle_ms: 60_000,
             decoders: 2,
@@ -395,8 +396,8 @@ mod tests {
         // (bytes a second, burst packets, microseconds)
         for (rate, burst, want) in [
             (12_500_000, 100, 30_000),
-            (1_250_000, 100, 234_560),
-            (125_000, 20, 469_120),
+            (1_250_000, 100, 237_760),
+            (125_000, 20, 475_520),
             (u64::MAX, u16::MAX, 30_000),
         ] {
             let config = UdpConfig {

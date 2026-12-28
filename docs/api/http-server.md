@@ -159,7 +159,7 @@ The three `serve` methods differ in what stops the server: a signal, a future or
 
 `scalo::http_server::inbound` checks the credential an inbound request carries, in constant time. `BearerTokens::verify` takes the `Authorization` value. `SignedRequest::verify` takes the signature header, the timestamp header, the method, the path as received and the body, for an HMAC-SHA256 over `<timestamp>.<METHOD> <path>.<body>`, and `pre_check` runs its header and timestamp checks before the body is read. Both return a `Rejection` labelled as `auth_failures_total{reason}`, and `record_rejection` counts one and logs the `auth.failure` event, the first of each reason in 10 s.
 
-`require_signature` does all of that as axum middleware, for a route that takes signed POSTs. It reads the body once and hands the verified bytes to the handler:
+`require_signature` runs the `SignedRequest` checks as axum middleware, for a route that takes signed POSTs. It reads the body once and hands the verified bytes to the handler:
 
 ```rust
 let intake = SignedIntake::new(SignedRequest::new(secret, Duration::from_secs(300)), "hook");
@@ -168,9 +168,9 @@ let app = Router::new()
     .layer(axum::middleware::from_fn_with_state(intake, require_signature));
 ```
 
-The headers are `X-Signature` and `X-Timestamp` unless `SignedIntake::headers` names others. A request it turns down is a 401. A body over `SignedIntake::max_body_bytes` is a 413, and that is 2 MiB unless you set it, whatever the server's own `max_body_bytes` is.
+The headers are `X-Signature` and `X-Timestamp` unless `SignedIntake::headers` names others. A request it turns down is a 401. A body over `SignedIntake::max_body_bytes` is a 413. Unset, the limit is that of a `DefaultBodyLimit` outside the middleware, else 2 MiB. The server's own `max_body_bytes` applies as well, so the lower one decides.
 
-The query and the other headers aren't signed, so the handler can't trust them. Use it on a fixed path. On one with a capture, someone who holds a signed request can move bytes between the end of the path and the start of the body.
+A signed request can be sent again until its timestamp is too old, so check the sender's own request id where a repeat does harm. The query and the other headers aren't signed, so the handler can't trust them. Use it on a fixed path. On one with a capture, someone who holds a signed request can move bytes between the end of the path and the start of the body.
 
 The HTTP transport's `recv_auth` uses the same checks, see [../transport/backends-http.md](../transport/backends-http.md#receive-credentials-and-path-captures).
 
