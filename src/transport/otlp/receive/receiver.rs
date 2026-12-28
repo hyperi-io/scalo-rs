@@ -1,0 +1,416 @@
+// Project:   scalo
+// File:      src/transport/otlp/receive/receiver.rs
+// Purpose:   OTLP log records as a transport's records
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+use super::config::OtlpListenConfig;
+use super::decode::{OtlpExport, OtlpSignal};
+use super::records::log_records;
+use super::service::{OtlpAnswer, OtlpHandler, OtlpRequest, OtlpService};
+use crate::http_server::TlsListener;
+use crate::http_server::serve::{Limits, serve};
+use crate::tls::{ServerTls, ServerTlsOptions};
+use crate::transport::ack::{AckControl, AcknowledgementsConfig, AcknowledgingReceiver};
+use crate::transport::core::{Lifecycle, Meter};
+use crate::transport::delivery::DeliveryGuarantee;
+use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
+use crate::transport::finalizer::DeliveryStatus;
+use crate::transport::pending::{HoldSettings, Outcome, PendingRegistry};
+use crate::transport::request_queue::{NotQueued, RequestInbox, RequestIntake, channel};
+use crate::transport::traits::{CommitToken, RecvBatch, TransportBase, TransportReceiver};
+use crate::transport::types::Message;
+use crate::transport::work_batch::WorkBatch;
+
+/// The time a held answer keeps below its request's deadline, so the registry
+/// that counts it ends it first.
+const ANSWER_MARGIN: Duration = Duration::from_millis(20);
+
+/// Finds the held request a record came in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OtlpToken {
+    /// The record's sequence number in this receiver.
+    pub seq: u64,
+    /// The address it came from.
+    pub peer: Option<SocketAddr>,
+}
+
+impl CommitToken for OtlpToken {}
+
+impl std::fmt::Display for OtlpToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "otlp:{}", self.seq)
+    }
+}
+
+/// Queues each request's log records for `recv`.
+struct Queue(RequestIntake<OtlpToken>);
+
+impl OtlpHandler for Queue {
+    async fn receive(&self, request: OtlpRequest) -> OtlpAnswer {
+        let OtlpExport::Logs(logs) = request.export else {
+            return OtlpAnswer::refused("this receiver takes logs alone");
+        };
+        let records = log_records(logs);
+        if records.is_empty() {
+            return OtlpAnswer::stored();
+        }
+        let count = records.len();
+        let peer = request.peer.addr;
+        let left = request.deadline.saturating_duration_since(Instant::now());
+        let queued = self.0.queue_for(
+            count,
+            request.bytes as u64,
+            left.saturating_sub(ANSWER_MARGIN),
+            request.in_flight,
+            |first| {
+                records
+                    .into_iter()
+                    .zip(first..)
+                    .map(|(record, seq)| Message {
+                        key: record.key,
+                        payload: record.payload,
+                        token: OtlpToken { seq, peer },
+                        timestamp_ms: record.metadata.timestamp_ms,
+                        format: record.metadata.format,
+                        headers: record.headers,
+                    })
+                    .collect()
+            },
+        );
+        let held = match queued {
+            Ok(held) => held,
+            Err(refused) => {
+                match refused {
+                    NotQueued::Ceiling | NotQueued::Full => OtlpReceiver::count_backpressured(),
+                    NotQueued::Closed => OtlpReceiver::count_refused(),
+                }
+                return OtlpAnswer::busy(Some(Duration::from_secs(1)));
+            }
+        };
+        OtlpReceiver::count_received(count as u64, request.bytes as u64);
+        let Some(held) = held else {
+            return OtlpAnswer::queued();
+        };
+        match held.outcome().await {
+            Outcome::Released(
+                DeliveryStatus::Delivered | DeliveryStatus::Dropped | DeliveryStatus::Rejected,
+            ) => OtlpAnswer::stored(),
+            Outcome::Released(DeliveryStatus::Errored) | Outcome::Expired | Outcome::Shutdown => {
+                OtlpAnswer::busy(None)
+            }
+        }
+    }
+}
+
+/// Receives OTLP log records over gRPC and HTTP on one port. Build it from an
+/// [`OtlpListenConfig`].
+///
+/// Armed, it answers a request once every record in it is released, so a
+/// sender's `Ok` means the app has delivered them. A sender that sends metrics
+/// or traces is told there is no such path: an app takes those with an
+/// [`OtlpService`].
+pub struct OtlpReceiver {
+    inbox: tokio::sync::Mutex<RequestInbox<OtlpToken>>,
+    recv_timeout: Duration,
+    local_addr: SocketAddr,
+    pending: Arc<PendingRegistry>,
+    acknowledgements: AcknowledgementsConfig,
+    filter_engine: TransportFilterEngine,
+    shutdown: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
+    task: tokio::task::AbortHandle,
+    lifecycle: Lifecycle,
+}
+
+/// Builds an [`OtlpReceiver`].
+#[must_use = "the receiver starts only when `start` is awaited"]
+pub struct OtlpReceiverBuilder<'a> {
+    config: &'a OtlpListenConfig,
+    acknowledgements: AcknowledgementsConfig,
+    armed: bool,
+    max_hold: Duration,
+    #[cfg(feature = "governor")]
+    pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+}
+
+impl OtlpReceiverBuilder<'_> {
+    /// The longest an answer is held, in place of `max_hold_ms`.
+    pub fn max_hold(mut self, max_hold: Duration) -> Self {
+        self.max_hold = max_hold;
+        self
+    }
+
+    /// The `acknowledgements` section. Default on, as for gRPC.
+    pub fn acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+        self.acknowledgements = acknowledgements;
+        self
+    }
+
+    /// Hold answers from the first request, for an app that releases every
+    /// token it takes.
+    pub fn armed(mut self, armed: bool) -> Self {
+        self.armed = armed;
+        self
+    }
+
+    /// Tell senders to try again while `pressure` holds intake.
+    #[cfg(feature = "governor")]
+    pub fn pressure(mut self, pressure: Arc<crate::governor::UnifiedPressure>) -> Self {
+        self.pressure = Some(pressure);
+        self
+    }
+
+    /// Bind the listener and take requests.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` for a setting out of range, a token or TLS file
+    /// that can't be read, a filter that doesn't compile, or a production
+    /// listener off loopback without TLS. `TransportError::Connection` for an
+    /// address that can't be bound.
+    pub async fn start(self) -> TransportResult<OtlpReceiver> {
+        let config = self.config;
+        let address = config.listen_address(crate::env::is_production())?;
+        let capacity =
+            crate::transport::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
+        let pending = PendingRegistry::new(HoldSettings {
+            enabled: self.acknowledgements.enabled,
+            armed: self.armed,
+            max_held_bytes: config.max_held_bytes,
+            max_hold: self.max_hold,
+            label: OtlpReceiver::TRANSPORT,
+            #[cfg(feature = "memory")]
+            guard: None,
+        });
+        let filter_engine = TransportFilterEngine::new(
+            &config.filters_in,
+            &[],
+            &TransportFilterTierConfig::from_cascade()?,
+        )?;
+        let (intake, inbox) = channel(capacity, Some(Arc::clone(&pending)));
+        let service = OtlpService::builder(config, Queue(intake))?
+            .signals([OtlpSignal::Logs])
+            .max_hold(self.max_hold);
+        #[cfg(feature = "governor")]
+        let service = match &self.pressure {
+            None => service,
+            Some(pressure) => {
+                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                    pending.held_bytes(),
+                    pending.max_held_bytes(),
+                )));
+                service.pressure(Arc::clone(pressure))
+            }
+        };
+        let router = service.build().router();
+
+        let tls = match &config.tls {
+            None => None,
+            Some(tls) => {
+                let options =
+                    ServerTlsOptions::http().with_connection(format!("otlp listener {address}"));
+                let tls = ServerTls::load_with(tls, options).await;
+                Some(tls.map_err(|e| TransportError::Config(format!("OTLP listen: TLS: {e}")))?)
+            }
+        };
+        if tls.is_none() && !config.tokens.is_empty() {
+            tracing::warn!(
+                %address,
+                "OTLP tokens are set with no tls: they cross the network in clear unless TLS ends in front of this listener"
+            );
+        }
+        #[cfg(feature = "governor")]
+        let guarded = self.pressure.is_some();
+        #[cfg(not(feature = "governor"))]
+        let guarded = false;
+        let buffer = crate::transport::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded);
+        let cannot_bind =
+            |e: io::Error| TransportError::Connection(format!("OTLP listen: {address}: {e}"));
+        let listener = crate::transport::bind_tcp(address, buffer)
+            .await
+            .map_err(cannot_bind)?;
+        let local_addr = listener.local_addr().map_err(cannot_bind)?;
+        let limits = Limits {
+            max_open_connections: config.max_connections,
+            header_read_timeout: (config.header_read_timeout_ms > 0)
+                .then(|| Duration::from_millis(config.header_read_timeout_ms)),
+            http2: true,
+        };
+        let (shutdown, stopped) = oneshot::channel::<()>();
+        let stopped = async move {
+            stopped.await.ok();
+        };
+        let has_tls = tls.is_some();
+        let task = match tls {
+            None => tokio::spawn(serve(listener, router, limits, "otlp", stopped)),
+            Some(tls) => {
+                let max = config.max_connections;
+                let listener =
+                    TlsListener::with_max_handshakes(listener, tls, max).map_err(cannot_bind)?;
+                tokio::spawn(serve(listener, router, limits, "otlp", stopped))
+            }
+        }
+        .abort_handle();
+        tracing::info!(
+            address = %local_addr,
+            tls = has_tls,
+            tokens = config.tokens.len(),
+            stored_count = config.stored_count.is_some(),
+            max_body_bytes = config.max_body_bytes,
+            max_in_flight_bytes = config.max_in_flight_bytes,
+            max_hold = ?self.max_hold,
+            "OTLP receiver listening"
+        );
+        let serving = task.clone();
+        Ok(OtlpReceiver {
+            inbox: tokio::sync::Mutex::new(inbox),
+            recv_timeout: Duration::from_millis(config.recv_timeout_ms),
+            local_addr,
+            pending,
+            acknowledgements: self.acknowledgements,
+            filter_engine,
+            shutdown: parking_lot::Mutex::new(Some(shutdown)),
+            task,
+            lifecycle: Lifecycle::new::<OtlpReceiver>(move || !serving.is_finished()),
+        })
+    }
+}
+
+impl OtlpReceiver {
+    /// Bind the listener `config` names and take requests.
+    ///
+    /// # Errors
+    ///
+    /// As [`OtlpReceiverBuilder::start`].
+    pub async fn new(config: &OtlpListenConfig) -> TransportResult<Self> {
+        Self::builder(config).start().await
+    }
+
+    /// A builder, for acknowledgements and the pressure governor.
+    pub fn builder(config: &OtlpListenConfig) -> OtlpReceiverBuilder<'_> {
+        OtlpReceiverBuilder {
+            config,
+            acknowledgements: AcknowledgementsConfig::default(),
+            armed: false,
+            max_hold: Duration::from_millis(config.max_hold_ms),
+            #[cfg(feature = "governor")]
+            pressure: None,
+        }
+    }
+
+    /// Set the `acknowledgements` section after the receiver is built, for
+    /// requests from then on.
+    #[must_use]
+    pub fn with_acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+        self.acknowledgements = acknowledgements;
+        self.pending.set_enabled(acknowledgements.enabled);
+        self
+    }
+
+    /// The address it listens on, with any port 0 resolved.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+}
+
+impl Meter for OtlpReceiver {
+    const TRANSPORT: &'static str = "otlp";
+}
+
+impl TransportBase for OtlpReceiver {
+    /// Stop taking requests and free the listener. Records already queued stay
+    /// for `recv` until it returns `Closed`, and held answers go out as their
+    /// records are released. Idempotent.
+    async fn close(&self) -> TransportResult<()> {
+        self.lifecycle.close();
+        self.inbox.lock().await.close();
+        if let Some(shutdown) = self.shutdown.lock().take() {
+            let _ = shutdown.send(());
+        }
+        Ok(())
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.lifecycle.is_healthy()
+    }
+
+    fn name(&self) -> &'static str {
+        Self::TRANSPORT
+    }
+
+    fn delivery_guarantee(&self) -> DeliveryGuarantee {
+        DeliveryGuarantee::Acknowledged
+    }
+}
+
+impl TransportReceiver for OtlpReceiver {
+    type Token = OtlpToken;
+
+    /// Up to `max` log records. Cancel-safe.
+    async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
+        let messages = self.inbox.lock().await.take(max, self.recv_timeout).await?;
+        let batch = self.filter_engine.partition_batch(
+            messages,
+            |m| m.payload.as_ref(),
+            |m| m.key.clone(),
+            |m| m.token,
+        );
+        Ok(RecvBatch {
+            messages: batch.messages,
+            dlq_entries: batch.dlq_entries,
+            filtered_tokens: batch.filtered_tokens,
+        }
+        .into())
+    }
+
+    /// The answer is the acknowledgement, so there is nothing to commit.
+    async fn commit(&self, _tokens: &[Self::Token]) -> TransportResult<()> {
+        Ok(())
+    }
+
+    fn ack_control(&self) -> Option<&dyn AckControl> {
+        Some(self.pending.as_ref())
+    }
+
+    /// Answer the held requests whose last records these are: stored for
+    /// `Delivered`, `Dropped` and `Rejected`, and try again for `Errored`.
+    async fn release(
+        &self,
+        tokens: &[Self::Token],
+        outcome: DeliveryStatus,
+    ) -> TransportResult<()> {
+        self.pending.release(tokens.iter().map(|t| t.seq), outcome);
+        Ok(())
+    }
+
+    fn hold_deadline(&self, tokens: &[Self::Token]) -> Option<Instant> {
+        self.pending.deadline(tokens.iter().map(|t| t.seq))
+    }
+}
+
+impl AcknowledgingReceiver for OtlpReceiver {
+    fn acknowledgements(&self) -> AcknowledgementsConfig {
+        self.acknowledgements
+    }
+}
+
+impl Drop for OtlpReceiver {
+    fn drop(&mut self) {
+        self.task.abort();
+        // Nothing can release a held record once the receiver is gone.
+        self.pending.shutdown();
+    }
+}

@@ -9,11 +9,14 @@
 //! # OTLP transport
 //!
 //! Sends records to an OpenTelemetry collector as OTLP log records, over gRPC
-//! (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). Send only. A
-//! block goes as one export request, and `Ok` means the collector answered
-//! that it took every record. [`OtlpMetricExporter`] sends an OpenTelemetry
-//! SDK's metrics over the same client (`MetricsService/Export` or
-//! `POST /v1/metrics`).
+//! (`LogsService/Export`) or HTTP/protobuf (`POST /v1/logs`). A block goes as
+//! one export request, and `Ok` means the collector answered that it took every
+//! record. [`OtlpMetricExporter`] sends an OpenTelemetry SDK's metrics over the
+//! same client (`MetricsService/Export` or `POST /v1/metrics`).
+//!
+//! With the `http-server` feature it receives too: `OtlpReceiver` takes log
+//! records as a transport, and `OtlpService` hands an app logs, metrics and
+//! traces on a server of the app's own.
 //!
 //! Each record's payload is the log body, a string when it is UTF-8 and bytes
 //! otherwise. Its [`TIME_UNIX_NANO_HEADER`] header, else its timestamp, is the
@@ -33,14 +36,19 @@
 //! ```
 
 mod config;
+#[cfg(test)]
+mod delivery_tests;
+mod files;
 mod log_table;
 mod metrics;
+#[cfg(feature = "http-server")]
+mod receive;
 mod record;
 #[cfg(test)]
 mod tests;
 
 pub use crate::transport::TIME_UNIX_NANO_HEADER;
-pub use config::{OTLP_ACCEPTS, OtlpConfig, OtlpProtocol};
+pub use config::{HeaderFile, OTLP_ACCEPTS, OtlpConfig, OtlpProtocol, StoredCount};
 pub use log_table::{LogRow, iter_log_rows, log_rows};
 pub use metrics::OtlpMetricExporter;
 /// The request [`log_rows`] reads. It decodes from protobuf with `prost` and
@@ -48,8 +56,17 @@ pub use metrics::OtlpMetricExporter;
 pub use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 /// The request [`OtlpTransport::export_metrics`] sends.
 pub use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+#[cfg(feature = "http-server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
+pub use receive::{
+    OtlpAnswer, OtlpBodyKind, OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpHandler,
+    OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpReceiverBuilder, OtlpRequest, OtlpService,
+    OtlpServiceBuilder, OtlpSignal, OtlpToken, ReceiveToken, SPAN_ID_HEADER, TRACE_ID_HEADER,
+    body_bytes, log_records,
+};
 pub use record::SEVERITY_HEADER;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
@@ -61,19 +78,26 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
 };
 use prost::Message as _;
+use reqwest::header::HeaderValue;
 use tokio::time::Instant;
 use tonic_types::StatusExt as _;
 
 use super::ack::{DeadLetterReason, SinkConfirmation};
+use super::connect_to::ConnectTo;
 use super::core::{Lifecycle, Meter};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::filter::{TransportFilterEngine, TransportFilterTierConfig};
+use super::link::{LinkFault, Unstored};
 use super::proxy::Scheme;
+use super::resolver::ConnectResolver;
+use super::tonic_channel::Channels;
 use super::traits::{TransportBase, TransportSender};
 use super::types::{PayloadFormat, SendResult};
 use super::work_batch::{Record, RecordMeta};
 use crate::compression::Compression;
+use config::CountHeaders;
+use files::{Check, Files};
 use record::OtlpResource;
 
 /// The most characters of a collector's error text a result carries.
@@ -89,7 +113,10 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Every send answers within `timeout_ms`, and `send_batch_by` within its
 /// deadline too, whichever comes first.
 pub struct OtlpTransport {
-    wire: Wire,
+    /// Replaced when a credential file changes.
+    wire: Arc<arc_swap::ArcSwap<Wire>>,
+    source: Arc<Source>,
+    files: Files,
     resource: OtlpResource,
     timeout: Duration,
     max_retry_delay: Duration,
@@ -99,14 +126,44 @@ pub struct OtlpTransport {
     /// `None` through a proxy, which looks the endpoint's name up itself.
     #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
     dialled: Option<String>,
-    /// Closed, or `refusals` refused: either fails readiness.
+    /// Closed, `refusals` refused or `unstored`: each fails readiness.
     lifecycle: Lifecycle,
     /// Whether the proxy is refusing CONNECT, which lasts until an export goes through.
     refusals: crate::transport::proxy::Refusals,
+    /// The headers that confirm a delivery, and why the last answer didn't.
+    stored_count: Option<CountHeaders>,
+    unstored: Unstored,
+    too_big: TooBig,
     filter_engine: TransportFilterEngine,
     /// The TLS settings of an `https://` collector, which names a handshake
     /// failure. `None` in plain text.
     settings: Option<crate::tls::ProfileSettings>,
+}
+
+/// The fewest payload bytes a request of several records was refused for as too
+/// big, and when the first refusal was. A block of as many is halved unasked,
+/// until [`TooBig::KEPT`] has passed and the collector may take more.
+#[derive(Default)]
+struct TooBig(parking_lot::Mutex<Option<(usize, Instant)>>);
+
+impl TooBig {
+    const KEPT: Duration = Duration::from_mins(10);
+
+    fn note(&self, bytes: usize) {
+        let mut least = self.0.lock();
+        *least = match *least {
+            Some((least, since)) => Some((least.min(bytes), since)),
+            None => Some((bytes, Instant::now())),
+        };
+    }
+
+    fn covers(&self, bytes: usize) -> bool {
+        let mut least = self.0.lock();
+        if least.is_some_and(|(_, since)| since.elapsed() >= Self::KEPT) {
+            *least = None;
+        }
+        least.is_some_and(|(least, _)| bytes >= least)
+    }
 }
 
 /// The client for the configured protocol and what every request carries.
@@ -127,9 +184,70 @@ enum Wire {
 /// The gRPC logs and metrics clients, on one channel, and the metadata every
 /// call carries.
 struct GrpcWire {
-    logs: LogsServiceClient<tonic::transport::Channel>,
-    metrics: MetricsServiceClient<tonic::transport::Channel>,
+    channels: Channels,
+    encoding: Option<tonic::codec::CompressionEncoding>,
     metadata: tonic::metadata::MetadataMap,
+}
+
+impl GrpcWire {
+    fn logs(&self) -> LogsServiceClient<tonic::transport::Channel> {
+        let mut client = LogsServiceClient::new(self.channels.channel());
+        for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
+            client = client.accept_compressed(accepted);
+        }
+        match self.encoding {
+            Some(encoding) => client.send_compressed(encoding),
+            None => client,
+        }
+    }
+
+    fn metrics(&self) -> MetricsServiceClient<tonic::transport::Channel> {
+        let mut client = MetricsServiceClient::new(self.channels.channel());
+        for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
+            client = client.accept_compressed(accepted);
+        }
+        match self.encoding {
+            Some(encoding) => client.send_compressed(encoding),
+            None => client,
+        }
+    }
+}
+
+/// What a client is built from, kept to build the next one.
+struct Source {
+    config: OtlpConfig,
+    resolver: Option<Arc<dyn ConnectResolver>>,
+}
+
+/// Builds an [`OtlpTransport`].
+#[must_use]
+pub struct OtlpTransportBuilder<'a> {
+    config: &'a OtlpConfig,
+    resolver: Option<Arc<dyn ConnectResolver>>,
+}
+
+impl OtlpTransportBuilder<'_> {
+    /// Dial the endpoint where `resolver` says. Each export then goes out on a
+    /// connection of its own, closed after, so a changed answer takes the next
+    /// one. A `proxy` other than `none`, or a `connect_to`, fails
+    /// [`build`](Self::build). See [`ConnectResolver`].
+    pub fn resolver(mut self, resolver: Arc<dyn ConnectResolver>) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Build the transport. Nothing is dialled until the first send.
+    ///
+    /// # Errors
+    ///
+    /// As [`OtlpTransport::new`], or for a resolver beside a proxy or a
+    /// `connect_to`.
+    pub fn build(self) -> TransportResult<OtlpTransport> {
+        OtlpTransport::from_source(Source {
+            config: self.config.clone(),
+            resolver: self.resolver,
+        })
+    }
 }
 
 /// The OTLP signals the transport sends.
@@ -149,17 +267,15 @@ impl Signal {
     }
 
     /// What the collector refused, from the body of an HTTP response that took the export.
-    fn refused(self, body: &[u8]) -> Option<Refused> {
-        match self {
-            Self::Logs => ExportLogsServiceResponse::decode(body)
-                .ok()?
+    fn refused(self, body: &[u8]) -> Result<Option<Refused>, prost::DecodeError> {
+        Ok(match self {
+            Self::Logs => ExportLogsServiceResponse::decode(body)?
                 .partial_success
                 .map(Refused::from),
-            Self::Metrics => ExportMetricsServiceResponse::decode(body)
-                .ok()?
+            Self::Metrics => ExportMetricsServiceResponse::decode(body)?
                 .partial_success
                 .map(Refused::from),
-        }
+        })
     }
 }
 
@@ -184,7 +300,14 @@ impl Export {
     fn counted(&self) -> Counted {
         match self {
             Self::Logs { records, .. } => Counted::LogRecords(*records),
-            Self::Metrics(_) => Counted::DataPoints,
+            Self::Metrics(request) => Counted::DataPoints(metrics::data_points(request)),
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::Logs { request, .. } => request.encoded_len(),
+            Self::Metrics(request) => request.encoded_len(),
         }
     }
 
@@ -196,19 +319,35 @@ impl Export {
     }
 }
 
+/// Which refused requests of several records go again in halves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Halve {
+    /// One over the collector's size limit.
+    TooBig,
+    /// Any refusal, which finds the records it is for.
+    Refused,
+}
+
 /// What a refusal's count is of, for its message.
 #[derive(Debug, Clone, Copy)]
 enum Counted {
-    /// The records the export carried.
     LogRecords(usize),
-    DataPoints,
+    DataPoints(usize),
+}
+
+impl Counted {
+    const fn count(self) -> usize {
+        match self {
+            Self::LogRecords(count) | Self::DataPoints(count) => count,
+        }
+    }
 }
 
 impl std::fmt::Display for Counted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LogRecords(records) => write!(f, "of {records} log records"),
-            Self::DataPoints => f.write_str("data points"),
+            Self::DataPoints(points) => write!(f, "of {points} data points"),
         }
     }
 }
@@ -247,6 +386,19 @@ impl OtlpTransport {
     /// valid HTTP header or gRPC metadata, a `timeout_ms` of 0, a filter that
     /// does not compile, or a gRPC transport built outside a Tokio runtime.
     pub fn new(config: &OtlpConfig) -> TransportResult<Self> {
+        Self::builder(config).build()
+    }
+
+    /// A builder, for a transport that dials where a [`ConnectResolver`] says.
+    pub fn builder(config: &OtlpConfig) -> OtlpTransportBuilder<'_> {
+        OtlpTransportBuilder {
+            config,
+            resolver: None,
+        }
+    }
+
+    fn from_source(source: Source) -> TransportResult<Self> {
+        let config = &source.config;
         config.validate()?;
         let url = config.url(Signal::Logs)?;
         let parsed = reqwest::Url::parse(&url)
@@ -258,16 +410,17 @@ impl OtlpTransport {
             .transpose()
             .map_err(|e| config_error(e.to_string()))?;
         let connect_to = config.connect_to()?;
-        let wire = match config.protocol {
-            OtlpProtocol::Grpc => grpc_wire(config, &url, tls.as_ref(), connect_to)?,
-            OtlpProtocol::Http => http_wire(
-                config,
-                url,
-                config.url(Signal::Metrics)?,
-                tls.as_ref(),
-                connect_to,
-            )?,
-        };
+        let stored_count = config
+            .stored_count
+            .as_ref()
+            .map(config::StoredCount::compile)
+            .transpose()?;
+        let unstored = Unstored::default();
+        let files = Files::new(
+            config.files(),
+            Duration::from_secs(config.reload_interval_secs),
+        );
+        let wire = source.wire()?;
         let filter_engine = TransportFilterEngine::new(
             &[],
             &config.filters_out,
@@ -275,8 +428,8 @@ impl OtlpTransport {
         )?;
         let refusals = crate::transport::proxy::Refusals::default();
         let lifecycle = {
-            let refusals = refusals.clone();
-            Lifecycle::new::<Self>(move || !refusals.is_refused())
+            let (refusals, unstored) = (refusals.clone(), unstored.clone());
+            Lifecycle::new::<Self>(move || !refusals.is_refused() && unstored.is_clear())
         };
 
         #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
@@ -297,23 +450,101 @@ impl OtlpTransport {
             mutual_tls = tls
                 .as_ref()
                 .is_some_and(crate::tls::ClientTls::presents_identity),
-            headers = config.headers.len(),
+            headers = config.headers.len() + config.header_files.len(),
+            stored_count = stored_count.is_some(),
+            resolver = source.resolver.is_some(),
             guarantee = %DeliveryGuarantee::Acknowledged,
             "OTLP transport built"
         );
         Ok(Self {
-            wire,
+            wire: Arc::new(arc_swap::ArcSwap::from_pointee(wire)),
+            files,
             resource: OtlpResource::new(config),
             timeout: Duration::from_millis(config.timeout_ms),
             max_retry_delay: Duration::from_millis(config.max_retry_delay_ms),
+            source: Arc::new(source),
             endpoint,
             #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
             dialled,
             lifecycle,
             refusals,
+            stored_count,
+            unstored,
+            too_big: TooBig::default(),
             filter_engine,
             settings,
         })
+    }
+
+    /// Why the collector, or a proxy before it, answers and yet takes nothing.
+    /// `None` while the last answer was neither. The records are held, and
+    /// [`is_healthy`](TransportBase::is_healthy) is false, until a send lands.
+    #[must_use]
+    pub fn link_fault(&self) -> Option<LinkFault> {
+        if self.refusals.is_refused() {
+            Some(LinkFault::ProxyRefused)
+        } else {
+            self.unstored.fault()
+        }
+    }
+
+    /// Whether a success with these headers leaves any of `sent` records
+    /// unconfirmed.
+    fn is_unconfirmed(&self, answer: &reqwest::header::HeaderMap, sent: usize) -> bool {
+        let Some(count) = &self.stored_count else {
+            return false;
+        };
+        if count.confirms(answer, sent) {
+            return false;
+        }
+        let said = answer
+            .get(&count.stored)
+            .map(|v| format!("{v:?} records stored of {sent}"));
+        self.unstored.note(
+            LinkFault::Unconfirmed,
+            "otlp",
+            &self.endpoint,
+            said.as_deref(),
+        );
+        true
+    }
+
+    /// `result` where only a confirmed count ends a record: a refusal is held,
+    /// with its reason as the link fault. A size stays a `Reject`, which halving
+    /// answers.
+    fn held_until_stored(&self, result: SendResult) -> SendResult {
+        if self.stored_count.is_none() {
+            return result;
+        }
+        let (fault, error) = match &result {
+            SendResult::Ok => {
+                self.unstored.clear("otlp");
+                return result;
+            }
+            SendResult::Reject(TransportError::MessageTooLarge { .. }) => return result,
+            SendResult::Reject(error) => (LinkFault::Refused, error),
+            SendResult::Fatal(error @ TransportError::Config(_)) => {
+                (LinkFault::Misconfigured, error)
+            }
+            _ => return result,
+        };
+        let detail = error.to_string();
+        self.unstored
+            .note(fault, "otlp", &self.endpoint, Some(&detail));
+        SendResult::Backpressured
+    }
+
+    /// Read the credential files when `check` says, and build the client again
+    /// when one changed. `true` when it was.
+    async fn refresh(&self, check: Check) -> bool {
+        let (wire, source) = (Arc::clone(&self.wire), Arc::clone(&self.source));
+        self.files
+            .check(check, move || {
+                let next = source.wire().map_err(|e| e.to_string())?;
+                wire.store(Arc::new(next));
+                Ok(())
+            })
+            .await
     }
 
     /// Why the TLS handshake behind `error` failed, named on this transport's
@@ -325,8 +556,8 @@ impl OtlpTransport {
         }
     }
 
-    /// Send the records no outbound filter takes out as one export request,
-    /// answering by `deadline` when there is one.
+    /// Send the records no outbound filter takes out, answering by `deadline`
+    /// when there is one.
     async fn export(&self, records: &[Record], deadline: Option<Instant>) -> SendResult {
         if self.lifecycle.is_closed() {
             return SendResult::Fatal(TransportError::Closed);
@@ -337,34 +568,89 @@ impl OtlpTransport {
         if to_send.is_empty() {
             return handled;
         }
+        let mut refused = None;
+        for (_, result) in self.export_runs(&to_send, Halve::TooBig, deadline).await {
+            match result {
+                SendResult::Ok => {}
+                SendResult::Reject(_) => refused = refused.or(Some(result)),
+                stopped => return stopped,
+            }
+        }
+        refused.unwrap_or(handled)
+    }
+
+    /// Send `records` as one request, and in halves where `halve` says, down to
+    /// single records. Answers runs of records in order. The first failure that
+    /// can clear ends the block, and the records after it take that answer.
+    async fn export_runs(
+        &self,
+        records: &[&Record],
+        halve: Halve,
+        deadline: Option<Instant>,
+    ) -> Vec<(usize, SendResult)> {
+        let limit = Instant::now() + self.timeout;
+        let deadline = deadline.map_or(limit, |d| d.min(limit));
+        let mut waiting = vec![records];
+        let mut answers = Vec::new();
+        while let Some(run) = waiting.pop() {
+            let bytes: usize = run.iter().map(|r| r.payload.len()).sum();
+            let halves = || {
+                let (first, second) = run.split_at(run.len() / 2);
+                [second, first]
+            };
+            if run.len() > 1 && self.too_big.covers(bytes) {
+                waiting.extend(halves());
+                continue;
+            }
+            let result = self.export_one(run, bytes, deadline).await;
+            if run.len() > 1
+                && let SendResult::Reject(error) = &result
+            {
+                let is_too_big = matches!(error, TransportError::MessageTooLarge { .. });
+                if is_too_big {
+                    self.too_big.note(bytes);
+                }
+                if is_too_big || halve == Halve::Refused {
+                    waiting.extend(halves());
+                    continue;
+                }
+            }
+            if result.stops_block() {
+                let rest = waiting.drain(..).rev();
+                answers.extend(
+                    std::iter::once(run)
+                        .chain(rest)
+                        .map(|run| (run.len(), result.clone())),
+                );
+            } else {
+                answers.push((run.len(), result));
+            }
+        }
+        answers
+    }
+
+    /// Send `records` as one request, answering by `deadline`.
+    async fn export_one(&self, records: &[&Record], bytes: usize, deadline: Instant) -> SendResult {
         let started = Instant::now();
         let timer = Self::send_timer();
-        let budget = deadline.map_or(self.timeout, |d| {
-            self.timeout.min(d.saturating_duration_since(started))
-        });
-        let request = self
-            .resource
-            .request(to_send.iter().copied(), record::now_unix_nano());
-        let sent = to_send.len();
-        let bytes: usize = to_send.iter().map(|r| r.payload.len()).sum();
-
+        let budget = deadline.saturating_duration_since(started);
         let request = Export::Logs {
-            request,
-            records: sent,
+            request: self
+                .resource
+                .request(records.iter().copied(), record::now_unix_nano()),
+            records: records.len(),
         };
         // tokio's timeout polls the export once before it looks at the clock,
         // so a deadline already past still takes an answer that is ready.
         let result = tokio::time::timeout(budget, self.export_on_wire(request, budget))
             .await
             .unwrap_or(SendResult::Backpressured);
-        self.observe(&result, sent, bytes, started, budget);
+        self.observe(&result, records.len(), bytes, started, budget);
         timer.record();
         if result.is_ok() {
             self.refusals.clear("otlp");
-            handled
-        } else {
-            result
         }
+        result
     }
 
     /// Send one metric export request, answering within `timeout_ms`.
@@ -396,34 +682,62 @@ impl OtlpTransport {
         result
     }
 
+    /// Send `request`. When the collector turns the credential down, its files
+    /// are read again, and a changed one makes the failure one that clears.
     async fn export_on_wire(&self, request: Export, budget: Duration) -> SendResult {
+        self.refresh(Check::Due).await;
+        let wire = self.wire.load_full();
+        let result = self.export_with(&wire, request, budget).await;
+        if matches!(result, SendResult::Fatal(TransportError::Config(_)))
+            && self.refresh(Check::Now).await
+        {
+            return SendResult::Backpressured;
+        }
+        self.held_until_stored(result)
+    }
+
+    async fn export_with(&self, wire: &Wire, request: Export, budget: Duration) -> SendResult {
         let counted = request.counted();
-        match &self.wire {
+        let count = self
+            .stored_count
+            .as_ref()
+            .map(|headers| (headers.sent.clone(), HeaderValue::from(counted.count())));
+        match wire {
             Wire::Grpc(grpc) => {
-                let GrpcWire {
-                    logs,
-                    metrics,
-                    metadata,
-                } = grpc.as_ref();
+                let mut metadata = grpc.metadata.clone();
+                if let Some((name, value)) = count {
+                    let mut headers = metadata.into_headers();
+                    headers.insert(name, value);
+                    metadata = tonic::metadata::MetadataMap::from_headers(headers);
+                }
+                let encoded_len = request.encoded_len();
                 let answer = match request {
-                    Export::Logs { request, .. } => logs
-                        .clone()
-                        .export(grpc_call(request, metadata, budget))
+                    Export::Logs { request, .. } => grpc
+                        .logs()
+                        .export(grpc_call(request, &metadata, budget))
                         .await
-                        .map(|response| response.into_inner().partial_success.map(Refused::from)),
-                    Export::Metrics(request) => metrics
-                        .clone()
-                        .export(grpc_call(request, metadata, budget))
+                        .map(|response| response.map(|r| r.partial_success.map(Refused::from))),
+                    Export::Metrics(request) => grpc
+                        .metrics()
+                        .export(grpc_call(request, &metadata, budget))
                         .await
-                        .map(|response| response.into_inner().partial_success.map(Refused::from)),
+                        .map(|response| response.map(|r| r.partial_success.map(Refused::from))),
                 };
                 match answer {
-                    Ok(refused) => accepted(refused, counted),
+                    Ok(response) => {
+                        if self.is_unconfirmed(response.metadata().as_ref(), counted.count()) {
+                            return SendResult::Backpressured;
+                        }
+                        accepted(response.into_inner(), counted)
+                    }
                     Err(status) => match crate::transport::proxy::refusal(&status) {
                         Some(refused) => self.refusals.hold(refused, "otlp"),
-                        None => {
-                            grpc_failure(&status, self.max_retry_delay, self.tls_failure(&status))
-                        }
+                        None => grpc_failure(
+                            &status,
+                            self.max_retry_delay,
+                            self.tls_failure(&status),
+                            encoded_len,
+                        ),
                     },
                 }
             }
@@ -455,9 +769,13 @@ impl OtlpTransport {
                         }
                     }
                 };
+                let mut headers = headers.clone();
+                if let Some((name, value)) = count {
+                    headers.insert(name, value);
+                }
                 let response = client
                     .post(url)
-                    .headers(headers.clone())
+                    .headers(headers)
                     .timeout(budget)
                     .body(body)
                     .send()
@@ -515,11 +833,17 @@ impl OtlpTransport {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("protobuf"));
+        if status.is_success() && self.is_unconfirmed(response.headers(), counted.count()) {
+            return SendResult::Backpressured;
+        }
         let body = crate::response_body::read_capped(response, MAX_RESPONSE_BYTES).await;
         if status.is_success() {
-            // A body that cannot be read or decoded still follows a status that took the export.
-            let refused = body.ok().and_then(|b| signal.refused(&b));
-            return accepted(refused, counted);
+            return match body.map(|b| signal.refused(&b)) {
+                Ok(Ok(refused)) => accepted(refused, counted),
+                _ if self.stored_count.is_some() => SendResult::Backpressured,
+                // The status took the export, whatever became of the body.
+                _ => SendResult::Ok,
+            };
         }
         let message = body.map_or_else(|_| String::new(), |b| error_text(&b, protobuf));
         http_failure(
@@ -547,9 +871,9 @@ impl OtlpTransport {
                 Self::count_sent(records as u64, bytes as u64);
             }
             SendResult::Backpressured | SendResult::RetryAfter(_) => {
-                // A refused tunnel is logged once per run, so each retry stays at debug.
-                if self.refusals.is_refused() {
-                    tracing::debug!(endpoint = %self.endpoint, records, "OTLP export held behind a refused proxy");
+                // A link fault is logged once per run, so each retry stays at debug.
+                if let Some(fault) = self.link_fault() {
+                    tracing::debug!(endpoint = %self.endpoint, records, fault = %fault, "OTLP export held");
                 } else {
                     tracing::warn!(
                         endpoint = %self.endpoint,
@@ -622,9 +946,41 @@ impl TransportSender for OtlpTransport {
         self.export(std::slice::from_ref(record), None).await
     }
 
-    /// Send the block as one export request.
+    /// Send the block as one export request, or in halves when the collector
+    /// finds it too big.
     async fn send_batch(&self, records: &[Record]) -> SendResult {
         self.export(records, None).await
+    }
+
+    /// Send the block as one export request and answer each record. A refused
+    /// request goes again in halves until the records it is for are found, so
+    /// the collector can take a good record twice.
+    async fn send_batch_each(&self, records: &[Record]) -> Vec<SendResult> {
+        if self.lifecycle.is_closed() {
+            return vec![SendResult::Fatal(TransportError::Closed); records.len()];
+        }
+        let mut kept = Vec::with_capacity(records.len());
+        let mut answers = Vec::with_capacity(records.len());
+        for (index, record) in records.iter().enumerate() {
+            let filtered = self.filter_engine.outbound_one(&record.payload);
+            answers.push(filtered.unwrap_or_else(|| {
+                kept.push(index);
+                SendResult::Ok
+            }));
+        }
+        if kept.is_empty() {
+            return answers;
+        }
+        let to_send: Vec<&Record> = kept.iter().map(|&index| &records[index]).collect();
+        let each = self
+            .export_runs(&to_send, Halve::Refused, None)
+            .await
+            .into_iter()
+            .flat_map(|(count, result)| std::iter::repeat_n(result, count));
+        for (index, result) in kept.into_iter().zip(each) {
+            answers[index] = result;
+        }
+        answers
     }
 
     /// Send the block as one export request, with the time left to `deadline`
@@ -646,149 +1002,188 @@ impl TransportSender for OtlpTransport {
     }
 }
 
-/// The gRPC logs and metrics clients for `url` on one channel, dialling
-/// `connect_to` when set, with every header as metadata.
-fn grpc_wire(
-    config: &OtlpConfig,
-    url: &str,
-    tls: Option<&crate::tls::ClientTls>,
-    connect_to: Option<crate::transport::connect_to::ConnectTo>,
-) -> TransportResult<Wire> {
-    use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, MetadataMap};
-
-    // The lazy channel spawns its connection task on the current runtime.
-    if tokio::runtime::Handle::try_current().is_err() {
-        return Err(config_error(
-            "a gRPC transport is built inside a Tokio runtime".to_string(),
-        ));
-    }
-    let channel_tls = tls
-        .map(|tls| super::tonic_channel::ChannelTls::for_origin(tls, url))
-        .transpose()
-        .map_err(config_error)?;
-    let dial = connect_to
-        .map(|to| {
-            let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid endpoint: {e}"))?;
-            to.dial_url(&parsed)
-        })
-        .transpose()
-        .map_err(config_error)?;
-    let endpoint = super::tonic_channel::endpoint(url, dial.as_deref(), channel_tls.is_some())
-        .map_err(config_error)?;
-    let channel = super::tonic_channel::lazy_channel(
-        endpoint,
-        config.timeout_ms,
-        config.proxy.dialer()?,
-        channel_tls,
-    );
-    let mut logs = LogsServiceClient::new(channel.clone());
-    let mut metrics = MetricsServiceClient::new(channel);
-    for &accepted in super::tonic_channel::ACCEPTED_ENCODINGS {
-        logs = logs.accept_compressed(accepted);
-        metrics = metrics.accept_compressed(accepted);
-    }
-    if let Some(encoding) = super::tonic_channel::encoding(config.compression.codec) {
-        logs = logs.send_compressed(encoding);
-        metrics = metrics.send_compressed(encoding);
+impl Source {
+    /// A client from the config and the files it names, as they are now.
+    fn wire(&self) -> TransportResult<Wire> {
+        let config = &self.config;
+        let url = config.url(Signal::Logs)?;
+        let tls = config.client_tls(&url)?;
+        let connect_to = config.connect_to()?;
+        if self.resolver.is_some() {
+            super::resolver::refuse_proxy(&config.proxy, "OTLP")?;
+            if connect_to.is_some() {
+                return Err(config_error(
+                    "connect_to and a connect resolver both name the address to dial",
+                ));
+            }
+        }
+        match config.protocol {
+            OtlpProtocol::Grpc => self.grpc(&url, tls.as_ref(), connect_to),
+            OtlpProtocol::Http => {
+                self.http(url, config.url(Signal::Metrics)?, tls.as_ref(), connect_to)
+            }
+        }
     }
 
-    let mut metadata = MetadataMap::new();
-    for (name, value) in &config.headers {
-        let key = AsciiMetadataKey::from_bytes(name.as_bytes())
-            .map_err(|_| config_error(format!("header {name:?} is not a gRPC metadata name")))?;
-        // The value is never shown: it is commonly a credential.
-        let mut value = AsciiMetadataValue::try_from(value.expose())
-            .map_err(|_| config_error(format!("header {name:?} has a value gRPC cannot send")))?;
-        value.set_sensitive(true);
-        metadata.insert(key, value);
-    }
-    Ok(Wire::Grpc(Box::new(GrpcWire {
-        logs,
-        metrics,
-        metadata,
-    })))
-}
+    /// The gRPC channel to `url`, dialling `connect_to` or where the resolver says
+    /// when set, with every header as metadata.
+    fn grpc(
+        &self,
+        url: &str,
+        tls: Option<&crate::tls::ClientTls>,
+        connect_to: Option<ConnectTo>,
+    ) -> TransportResult<Wire> {
+        use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, MetadataMap};
 
-/// The HTTP client for the logs and metrics URLs, redirects off, dialling
-/// `connect_to` when set, and the headers every request carries.
-fn http_wire(
-    config: &OtlpConfig,
-    mut logs_url: String,
-    mut metrics_url: String,
-    tls: Option<&crate::tls::ClientTls>,
-    connect_to: Option<crate::transport::connect_to::ConnectTo>,
-) -> TransportResult<Wire> {
-    use reqwest::header::{
-        CONTENT_ENCODING, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
-    };
-
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(config.timeout_ms))
-        .redirect(reqwest::redirect::Policy::none());
-    if let Some(tls) = tls {
-        let tls = crate::tls::build_client_tls(tls).map_err(|e| config_error(e.to_string()))?;
-        builder = builder.use_preconfigured_tls((*tls).clone());
-    }
-    let mut host = None;
-    if let Some(to) = connect_to {
-        let parse = |url: &str| {
-            reqwest::Url::parse(url).map_err(|e| config_error(format!("invalid endpoint: {e}")))
-        };
-        let logs = parse(&logs_url)?;
-        builder = to.resolve(builder, &logs).map_err(config_error)?;
-        host = Some(
-            crate::transport::connect_to::ConnectTo::host_header(&logs).map_err(config_error)?,
-        );
-        logs_url = to.request_url(&logs).map_err(config_error)?;
-        metrics_url = to
-            .request_url(&parse(&metrics_url)?)
+        // The lazy channel spawns its connection task on the current runtime.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(config_error(
+                "a gRPC transport is built inside a Tokio runtime".to_string(),
+            ));
+        }
+        let channel_tls = tls
+            .map(|tls| super::tonic_channel::ChannelTls::for_origin(tls, url))
+            .transpose()
             .map_err(config_error)?;
-    }
-    let dialer = config.proxy.dialer()?;
-    let client = crate::transport::proxy::reqwest_proxy(builder, &config.proxy, &dialer)
-        .build()
-        .map_err(|e| config_error(format!("HTTP client: {e}")))?;
-    // reqwest's tunnel error carries no status, so a refused CONNECT is read
-    // by one CONNECT of the transport's own to an https collector.
-    let tunnel = reqwest::Url::parse(&logs_url)
-        .ok()
-        .filter(|u| u.scheme() == "https")
-        .and_then(|u| Some((u.host_str()?.to_string(), u.port_or_known_default()?)));
+        let dial = connect_to
+            .map(|to| {
+                let parsed =
+                    reqwest::Url::parse(url).map_err(|e| format!("invalid endpoint: {e}"))?;
+                to.dial_url(&parsed)
+            })
+            .transpose()
+            .map_err(config_error)?;
+        let endpoint = super::tonic_channel::endpoint(url, dial.as_deref(), channel_tls.is_some())
+            .map_err(config_error)?;
+        let config = &self.config;
+        let channels = match &self.resolver {
+            None => Channels::Kept(super::tonic_channel::lazy_channel(
+                endpoint,
+                config.timeout_ms,
+                config.proxy.dialer()?,
+                channel_tls,
+            )),
+            Some(resolver) => {
+                let origin = url
+                    .parse()
+                    .map_err(|e| config_error(format!("invalid endpoint: {e}")))?;
+                Channels::resolved(
+                    endpoint,
+                    &origin,
+                    config.timeout_ms,
+                    Arc::clone(resolver),
+                    channel_tls,
+                )
+            }
+        };
 
-    let mut headers = HeaderMap::new();
-    for (name, value) in &config.headers {
-        let key = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| config_error(format!("header {name:?} is not an HTTP header name")))?;
-        let mut value = HeaderValue::from_str(value.expose())
-            .map_err(|_| config_error(format!("header {name:?} has a value HTTP cannot send")))?;
-        value.set_sensitive(true);
-        headers.insert(key, value);
+        let mut metadata = MetadataMap::new();
+        for (name, value) in &config.read_headers()? {
+            let key = AsciiMetadataKey::from_bytes(name.as_bytes()).map_err(|_| {
+                config_error(format!("header {name:?} is not a gRPC metadata name"))
+            })?;
+            // The value is never shown: it is commonly a credential.
+            let mut value = AsciiMetadataValue::try_from(value.expose()).map_err(|_| {
+                config_error(format!("header {name:?} has a value gRPC cannot send"))
+            })?;
+            value.set_sensitive(true);
+            metadata.insert(key, value);
+        }
+        Ok(Wire::Grpc(Box::new(GrpcWire {
+            channels,
+            encoding: super::tonic_channel::encoding(config.compression.codec),
+            metadata,
+        })))
     }
-    // Set after the configured headers, so the body is always described truly.
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-protobuf"),
-    );
-    if let Some(host) = host {
-        headers.insert(HOST, host);
-    }
-    if config.compression.is_none() {
-        headers.remove(CONTENT_ENCODING);
-    } else {
+
+    /// The HTTP client for the logs and metrics URLs, redirects off, dialling
+    /// `connect_to` or where the resolver says when set, and the headers every
+    /// request carries.
+    fn http(
+        &self,
+        mut logs_url: String,
+        mut metrics_url: String,
+        tls: Option<&crate::tls::ClientTls>,
+        connect_to: Option<ConnectTo>,
+    ) -> TransportResult<Wire> {
+        use reqwest::header::{
+            CONTENT_ENCODING, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue,
+        };
+
+        let config = &self.config;
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(config.timeout_ms))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(tls) = tls {
+            let tls = crate::tls::build_client_tls(tls).map_err(|e| config_error(e.to_string()))?;
+            builder = builder.use_preconfigured_tls((*tls).clone());
+        }
+        // A kept connection would outlive a moved answer.
+        if let Some(resolver) = &self.resolver {
+            builder = builder
+                .dns_resolver(super::resolver::ReqwestResolver(Arc::clone(resolver)))
+                .pool_max_idle_per_host(0);
+        }
+        let mut host = None;
+        if let Some(to) = connect_to {
+            let parse = |url: &str| {
+                reqwest::Url::parse(url).map_err(|e| config_error(format!("invalid endpoint: {e}")))
+            };
+            let logs = parse(&logs_url)?;
+            builder = to.resolve(builder, &logs).map_err(config_error)?;
+            host = Some(ConnectTo::host_header(&logs).map_err(config_error)?);
+            logs_url = to.request_url(&logs).map_err(config_error)?;
+            metrics_url = to
+                .request_url(&parse(&metrics_url)?)
+                .map_err(config_error)?;
+        }
+        let dialer = config.proxy.dialer()?;
+        let client = crate::transport::proxy::reqwest_proxy(builder, &config.proxy, &dialer)
+            .build()
+            .map_err(|e| config_error(format!("HTTP client: {e}")))?;
+        // reqwest's tunnel error carries no status, so a refused CONNECT is read
+        // by one CONNECT of the transport's own to an https collector.
+        let tunnel = reqwest::Url::parse(&logs_url)
+            .ok()
+            .filter(|u| u.scheme() == "https")
+            .and_then(|u| Some((u.host_str()?.to_string(), u.port_or_known_default()?)));
+
+        let mut headers = HeaderMap::new();
+        for (name, value) in &config.read_headers()? {
+            let key = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| config_error(format!("header {name:?} is not an HTTP header name")))?;
+            let mut value = HeaderValue::from_str(value.expose()).map_err(|_| {
+                config_error(format!("header {name:?} has a value HTTP cannot send"))
+            })?;
+            value.set_sensitive(true);
+            headers.insert(key, value);
+        }
+        // Set after the configured headers, so the body is always described truly.
         headers.insert(
-            CONTENT_ENCODING,
-            HeaderValue::from_static(config.compression.codec.name()),
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-protobuf"),
         );
+        if let Some(host) = host {
+            headers.insert(HOST, host);
+        }
+        if config.compression.is_none() {
+            headers.remove(CONTENT_ENCODING);
+        } else {
+            headers.insert(
+                CONTENT_ENCODING,
+                HeaderValue::from_static(config.compression.codec.name()),
+            );
+        }
+        Ok(Wire::Http {
+            client,
+            logs_url,
+            metrics_url,
+            headers,
+            compression: config.compression,
+            dialer,
+            tunnel,
+        })
     }
-    Ok(Wire::Http {
-        client,
-        logs_url,
-        metrics_url,
-        headers,
-        compression: config.compression,
-        dialer,
-        tunnel,
-    })
 }
 
 /// `message` as a gRPC call carrying `metadata`, limited to `budget`.
@@ -827,13 +1222,13 @@ fn accepted(refused: Option<Refused>, counted: Counted) -> SendResult {
 /// The result for a failed gRPC export.
 ///
 /// `UNAVAILABLE` and the other transient codes retry, `RESOURCE_EXHAUSTED`
-/// only with `RetryInfo`, as the OTLP specification has it: without one it is
-/// most often a request over the collector's size limit, which the same
-/// request meets every time.
+/// only with `RetryInfo`, as the OTLP specification has it. A request over the
+/// collector's size limit is `Reject(MessageTooLarge)`.
 fn grpc_failure(
     status: &tonic::Status,
     max_retry_delay: Duration,
     tls: Option<String>,
+    encoded_len: usize,
 ) -> SendResult {
     use tonic::Code;
 
@@ -858,6 +1253,12 @@ fn grpc_failure(
         )
     };
     match status.code() {
+        Code::OutOfRange | Code::ResourceExhausted if names_size(status.message()) => {
+            SendResult::Reject(TransportError::MessageTooLarge {
+                bytes: encoded_len,
+                detail: detail(),
+            })
+        }
         Code::Unavailable => retry(hint, max_retry_delay),
         Code::ResourceExhausted if hint.is_some() => retry(hint, max_retry_delay),
         Code::Cancelled
@@ -870,6 +1271,19 @@ fn grpc_failure(
         }
         _ => SendResult::Reject(TransportError::Send(detail())),
     }
+}
+
+/// Whether a refusal's text is about the message's size, in the words of tonic,
+/// grpc-go or a scalo receiver.
+fn names_size(message: &str) -> bool {
+    [
+        "too large",
+        "larger than",
+        "size limit",
+        "over max_batch_records",
+    ]
+    .iter()
+    .any(|words| message.contains(words))
 }
 
 /// The result for an HTTP status outside 2xx, for a request of `encoded_len`

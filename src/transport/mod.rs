@@ -54,7 +54,7 @@
 //! | **Pipe** | Yes | Yes | Unix pipelines, sidecar pattern |
 //! | **HTTP** | Yes | Yes | Webhook delivery, REST ingest |
 //! | **Syslog** | Yes | No | RFC 5424 and 3164 over TCP, TLS, UDP and RELP |
-//! | **OTLP** | Yes | No | Log records to an OpenTelemetry collector |
+//! | **OTLP** | Yes | Yes | Log records over gRPC or HTTP, from and to OpenTelemetry |
 //! | **Custom** | Yes | No | A sender the app registers with [`register_sender`] |
 //!
 //! ## Example
@@ -87,18 +87,34 @@ pub mod factory;
 pub mod filter;
 pub mod finalizer;
 pub mod hold;
+mod in_flight;
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+mod link;
 mod listener;
 #[cfg(any(
     feature = "transport-grpc",
-    all(feature = "transport-http", feature = "http-server")
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    )
 ))]
 pub(crate) mod pending;
 pub mod propagation;
 #[cfg(any(feature = "transport-grpc", feature = "transport-syslog"))]
 pub(crate) mod queue_bytes;
+#[cfg(all(
+    any(feature = "transport-http", feature = "transport-otlp"),
+    feature = "http-server"
+))]
+mod request_queue;
 mod resolver;
 mod traits;
 mod types;
+#[cfg(any(
+    feature = "transport-grpc",
+    all(feature = "transport-otlp", feature = "http-server")
+))]
+mod wire_entries;
 mod work_batch;
 
 pub use types::PayloadFormat;
@@ -171,7 +187,10 @@ pub use error::{TransportError, TransportResult};
 pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
-pub use listener::{GUARDED_RECV_BUFFER_BYTES, bind_tcp};
+pub use in_flight::{InFlight, InFlightBudget};
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub use link::LinkFault;
+pub use listener::{GUARDED_RECV_BUFFER_BYTES, bind_tcp, check_listen};
 pub use resolver::ConnectResolver;
 pub use routed::RoutedSender;
 pub use traits::{
@@ -216,4 +235,8 @@ pub use http::{
 pub use syslog::{SyslogConfig, SyslogTransport, SyslogTransportBuilder};
 
 #[cfg(feature = "transport-otlp")]
-pub use otlp::{OTLP_ACCEPTS, OtlpConfig, OtlpMetricExporter, OtlpProtocol, OtlpTransport};
+pub use otlp::{
+    OTLP_ACCEPTS, OtlpConfig, OtlpMetricExporter, OtlpProtocol, OtlpTransport, OtlpTransportBuilder,
+};
+#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+pub use otlp::{OtlpListenConfig, OtlpReceiver, OtlpReceiverBuilder, OtlpToken};

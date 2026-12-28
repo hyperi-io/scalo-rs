@@ -1,6 +1,6 @@
 # Receive buffer
 
-`tcp_recv_buffer_bytes` sets the receive buffer (`SO_RCVBUF`) of each TCP connection the gRPC, HTTP and syslog receivers accept. Unset, it's 128 KiB when a guard is attached: a pressure governor, or on gRPC a memory guard.
+`tcp_recv_buffer_bytes` sets the receive buffer (`SO_RCVBUF`) of each TCP connection the gRPC, HTTP, OTLP and syslog receivers accept. Unset, it's 128 KiB when a guard is attached: a pressure governor, or on gRPC a memory guard.
 
 | `tcp_recv_buffer_bytes` | With a guard | Without |
 | --- | --- | --- |

@@ -644,7 +644,7 @@ pub(crate) struct Connector {
     dialer: ProxyDialer,
     direct: hyper_util::client::legacy::connect::HttpConnector,
     tls: bool,
-    #[cfg(feature = "transport-grpc")]
+    #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
     resolved: Option<crate::transport::resolver::ResolvedDial>,
 }
 
@@ -663,13 +663,13 @@ impl Connector {
             dialer,
             direct,
             tls: false,
-            #[cfg(feature = "transport-grpc")]
+            #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
             resolved: None,
         }
     }
 
     /// Dial every host where `resolved` says, ahead of the proxy and DNS.
-    #[cfg(feature = "transport-grpc")]
+    #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
     pub(crate) fn resolved_by(
         mut self,
         resolved: crate::transport::resolver::ResolvedDial,
@@ -707,7 +707,7 @@ impl Service<http::Uri> for Connector {
     }
 
     fn call(&mut self, uri: http::Uri) -> Self::Future {
-        #[cfg(feature = "transport-grpc")]
+        #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
         if let Some(resolved) = self.resolved.clone() {
             return Box::pin(async move {
                 let stream = resolved.connect(&uri).await?;

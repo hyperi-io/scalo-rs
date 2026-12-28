@@ -70,7 +70,6 @@ pub(crate) fn lazy_channel(
 }
 
 /// The channel a send goes out on.
-#[cfg(feature = "transport-grpc")]
 #[derive(Clone)]
 pub(crate) enum Channels {
     /// One lazily dialled channel for the client's life.
@@ -81,7 +80,6 @@ pub(crate) enum Channels {
     Fresh(std::sync::Arc<dyn Fn() -> tonic::transport::Channel + Send + Sync>),
 }
 
-#[cfg(feature = "transport-grpc")]
 impl Channels {
     /// A [`lazy_channel`] per send, dialled where `resolver` says for
     /// `origin`, with no proxy. With no `send_timeout_ms` the dial still ends

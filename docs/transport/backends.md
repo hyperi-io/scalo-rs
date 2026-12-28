@@ -13,13 +13,13 @@ The last column says whether the backend holds its source acknowledgement. File 
 | Pipe | `transport-pipe` | - | Unix pipeline composition | No, none to hold |
 | HTTP | `transport-http` | - | Webhook delivery, REST ingest | With an `acknowledgements` section |
 | Syslog | `transport-syslog` | - | Syslog send and receive | No, none to hold |
-| OTLP | `transport-otlp` | - | Logs and metrics to an OpenTelemetry collector | No, sends only |
+| OTLP | `transport-otlp` | - | OpenTelemetry logs and metrics, both ways | Yes, with `http-server` |
 
 - Kafka needs no native dep at runtime (static), and `librdkafka-dev` for a dev build.
 - gRPC needs no native dep at runtime (pure Rust, `tonic`), and `protoc` to build.
 - OTLP is pure Rust and needs no `protoc`.
 - Syslog sends to receivers over TCP, TLS, UDP and RELP, and listens over TCP, TLS and UDP ([syslog.md](syslog.md)).
-- OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector. It never receives ([otlp.md](otlp.md)).
+- OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector ([otlp.md](otlp.md)). It receives logs as a transport, and all three signals through a service the app mounts ([otlp-receiving.md](otlp-receiving.md)).
 
 A source that holds its acknowledgement releases it only once its records are delivered. See [../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it).
 
@@ -34,7 +34,7 @@ The Vector-compat shim lives behind `transport-grpc-vector-compat`, a wire-proto
 - File: [backends-file.md](backends-file.md).
 - HTTP: [backends-http.md](backends-http.md), with sending in depth in [http.md](http.md).
 - Syslog: [syslog.md](syslog.md), [syslog-receiving.md](syslog-receiving.md) and [syslog-failures.md](syslog-failures.md).
-- OTLP: [otlp.md](otlp.md).
+- OTLP: [otlp.md](otlp.md) and [otlp-receiving.md](otlp-receiving.md).
 
 Memory and Pipe are short enough to sit below.
 

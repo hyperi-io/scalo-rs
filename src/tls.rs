@@ -84,6 +84,7 @@ mod openssl_interop_tests;
     feature = "secrets-vault"
 ))]
 pub mod origins;
+mod peer;
 mod pin;
 mod profile;
 mod refusal;
@@ -98,6 +99,7 @@ pub use connector::{ConnectorOptions, HttpsConnector};
 #[cfg(feature = "transport-kafka-config")]
 pub(crate) use exception::OpenSslAdditions;
 pub use exception::names_report;
+pub use peer::PeerCertificate;
 pub use profile::{ProfileSettings, is_post_quantum};
 pub use server::{CertResolver, HandshakeError, Reloaded, ServerTls, ServerTlsOptions};
 

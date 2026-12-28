@@ -62,7 +62,10 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
-        all(feature = "transport-http", feature = "http-server")
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        )
     ))]
     fn count_received(records: u64, bytes: u64) {
         count::<Self>(
@@ -138,7 +141,10 @@ pub(crate) trait Meter {
     /// A push the receiver refused because it is closed.
     #[cfg(any(
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server")
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        )
     ))]
     fn count_refused() {
         count::<Self>(

@@ -229,22 +229,7 @@ pub(crate) fn note_refusal(pending: Option<&PendingRegistry>, reason: &'static s
 /// ```
 #[must_use]
 pub fn sender_deadline(metadata: &tonic::metadata::MetadataMap) -> Option<Duration> {
-    let value = metadata.get("grpc-timeout")?.to_str().ok()?;
-    let split = value.len().checked_sub(1)?;
-    let (digits, unit) = value.split_at(split);
-    if digits.is_empty() || digits.len() > 8 {
-        return None;
-    }
-    let n: u64 = digits.parse().ok()?;
-    Some(match unit {
-        "H" => Duration::from_secs(n * 3_600),
-        "M" => Duration::from_secs(n * 60),
-        "S" => Duration::from_secs(n),
-        "m" => Duration::from_millis(n),
-        "u" => Duration::from_micros(n),
-        "n" => Duration::from_nanos(n),
-        _ => return None,
-    })
+    super::hold::grpc_timeout(metadata.get("grpc-timeout")?.to_str().ok()?)
 }
 
 /// The answer to a push the held-byte ceiling has no room for:

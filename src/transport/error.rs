@@ -19,7 +19,10 @@ pub type TransportResult<T> = Result<T, TransportError>;
 #[cfg(any(
     feature = "transport-grpc",
     feature = "transport-memory",
-    all(feature = "transport-http", feature = "http-server")
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    )
 ))]
 pub(crate) fn queue_capacity(field: &str, size: usize) -> TransportResult<usize> {
     if size == 0 {

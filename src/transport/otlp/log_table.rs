@@ -215,7 +215,7 @@ fn timestamp_text(time_unix_nano: u64, observed_time_unix_nano: u64) -> String {
 }
 
 /// Lowercase hex of an id, empty unless it is `len` bytes and not all zero.
-fn id_hex(id: &[u8], len: usize) -> String {
+pub(super) fn id_hex(id: &[u8], len: usize) -> String {
     if id.len() != len || id.iter().all(|byte| *byte == 0) {
         return String::new();
     }
@@ -277,7 +277,7 @@ fn pairs_as_object<S: Serializer>(
 }
 
 /// A value as the exporter writes it into a string column.
-fn as_string(value: Option<&AnyValue>) -> String {
+pub(super) fn as_string(value: Option<&AnyValue>) -> String {
     match value.and_then(|value| value.value.as_ref()) {
         None | Some(Value::StringValueStrindex(_)) => String::new(),
         Some(Value::StringValue(text)) => text.clone(),

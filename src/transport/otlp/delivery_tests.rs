@@ -1,0 +1,649 @@
+// Project:   scalo
+// File:      src/transport/otlp/delivery_tests.rs
+// Purpose:   When an OTLP export counts as delivered, splits, and takes new credentials
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
+    LogsService, LogsServiceServer,
+};
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use prost::Message as _;
+use tonic::Code;
+
+use super::files::{Check, Files};
+use super::{HeaderFile, OtlpConfig, OtlpProtocol, OtlpTransport, StoredCount, TooBig};
+use crate::tls::test_pki::TestCa;
+use crate::tls::{ClientTlsConfig, TrustChoice};
+use crate::transport::filter::{FilterAction, FilterRule};
+use crate::transport::{
+    ConnectResolver, LinkFault, PayloadFormat, ProxyConfig, Record, RecordMeta, SendResult,
+    TransportBase, TransportSender,
+};
+
+const SENT: &str = "x-sent";
+const STORED: &str = "x-stored";
+const PROTOCOLS: [OtlpProtocol; 2] = [OtlpProtocol::Grpc, OtlpProtocol::Http];
+
+/// What the stub collector answers one request with.
+#[derive(Debug, Clone, Copy)]
+enum Reply {
+    /// Success, with the count of records the request says it has as the count
+    /// stored.
+    Stored,
+    /// Success with this in the stored header, whatever was sent.
+    Fixed(&'static str),
+    /// Success with no stored header.
+    Plain,
+    /// The right count, over a body that is no OTLP response. HTTP alone.
+    Garbled,
+    /// The HTTP status or the gRPC code, by protocol.
+    Fail(u16, Code, &'static str),
+}
+
+const TOO_BIG: Reply = Reply::Fail(413, Code::OutOfRange, "message length too large: 9 bytes");
+const BAD: Reply = Reply::Fail(400, Code::InvalidArgument, "a bad record");
+const DENIED: Reply = Reply::Fail(401, Code::Unauthenticated, "who are you");
+
+type Rule = Arc<dyn Fn(&[String], Option<&str>) -> Reply + Send + Sync>;
+
+/// A collector on localhost that answers by a rule on the bodies and the
+/// `authorization` header, and keeps the bodies of each request it took.
+#[derive(Clone)]
+struct Stub {
+    rule: Rule,
+    taken: Arc<Mutex<Vec<Vec<String>>>>,
+    refused: Arc<Mutex<usize>>,
+}
+
+impl Stub {
+    fn new(rule: impl Fn(&[String], Option<&str>) -> Reply + Send + Sync + 'static) -> Self {
+        Self {
+            rule: Arc::new(rule),
+            taken: Arc::default(),
+            refused: Arc::default(),
+        }
+    }
+
+    fn answer(&self, request: &ExportLogsServiceRequest, authorization: Option<&str>) -> Reply {
+        let bodies: Vec<String> = request
+            .resource_logs
+            .iter()
+            .flat_map(|r| &r.scope_logs)
+            .flat_map(|s| &s.log_records)
+            .map(
+                |log| match log.body.as_ref().and_then(|b| b.value.as_ref()) {
+                    Some(Value::StringValue(text)) => text.clone(),
+                    other => format!("{other:?}"),
+                },
+            )
+            .collect();
+        let reply = (self.rule)(&bodies, authorization);
+        if let Reply::Fail(..) = reply {
+            *self.refused.lock().unwrap() += 1;
+        } else {
+            self.taken.lock().unwrap().push(bodies);
+        }
+        reply
+    }
+
+    /// Every body taken, in the order they came.
+    fn bodies(&self) -> Vec<String> {
+        self.taken.lock().unwrap().concat()
+    }
+
+    /// How many requests were refused since the last call.
+    fn refusals(&self) -> usize {
+        std::mem::take(&mut *self.refused.lock().unwrap())
+    }
+
+    async fn serve(&self, protocol: OtlpProtocol) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        match protocol {
+            OtlpProtocol::Grpc => {
+                let incoming = tonic::transport::server::TcpIncoming::from(listener);
+                tokio::spawn(
+                    tonic::transport::Server::builder()
+                        .add_service(LogsServiceServer::new(self.clone()))
+                        .serve_with_incoming(incoming),
+                );
+            }
+            OtlpProtocol::Http => {
+                let stub = self.clone();
+                let logs = move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    std::future::ready(stub.http(&headers, &body))
+                };
+                let app = axum::Router::new().route("/v1/logs", axum::routing::post(logs));
+                tokio::spawn(async move { axum::serve(listener, app).await });
+            }
+        }
+        addr
+    }
+
+    fn http(&self, headers: &axum::http::HeaderMap, body: &[u8]) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+
+        let authorization = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let request = ExportLogsServiceRequest::decode(body).unwrap();
+        match self.answer(&request, authorization) {
+            Reply::Stored => ([(STORED, sent(headers))], Vec::new()).into_response(),
+            Reply::Fixed(count) => ([(STORED, count)], Vec::new()).into_response(),
+            Reply::Plain => StatusCode::OK.into_response(),
+            Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
+            Reply::Fail(status, _, text) => {
+                (StatusCode::from_u16(status).unwrap(), text).into_response()
+            }
+        }
+    }
+}
+
+/// The record count a request says it has, empty when it says none.
+fn sent(headers: &axum::http::HeaderMap) -> String {
+    let count = headers.get(SENT).and_then(|v| v.to_str().ok());
+    count.unwrap_or_default().to_string()
+}
+
+fn counted() -> StoredCount {
+    StoredCount {
+        sent_header: SENT.to_string(),
+        stored_header: STORED.to_string(),
+    }
+}
+
+#[tonic::async_trait]
+impl LogsService for Stub {
+    async fn export(
+        &self,
+        request: tonic::Request<ExportLogsServiceRequest>,
+    ) -> Result<tonic::Response<ExportLogsServiceResponse>, tonic::Status> {
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        let mut response = tonic::Response::new(ExportLogsServiceResponse::default());
+        match self.answer(request.get_ref(), authorization) {
+            Reply::Stored | Reply::Garbled => {
+                let count = sent(request.metadata().as_ref());
+                let metadata = response.metadata_mut();
+                metadata.insert(STORED, count.parse().unwrap());
+            }
+            Reply::Fixed(count) => {
+                let metadata = response.metadata_mut();
+                metadata.insert(STORED, count.parse().unwrap());
+            }
+            Reply::Plain => {}
+            Reply::Fail(_, code, text) => return Err(tonic::Status::new(code, text)),
+        }
+        Ok(response)
+    }
+}
+
+fn config(protocol: OtlpProtocol, addr: SocketAddr) -> OtlpConfig {
+    OtlpConfig {
+        endpoint: format!("http://{addr}"),
+        protocol,
+        ..OtlpConfig::default()
+    }
+}
+
+fn records(payloads: &[&str]) -> Vec<Record> {
+    payloads
+        .iter()
+        .map(|payload| Record {
+            payload: bytes::Bytes::copy_from_slice(payload.as_bytes()),
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Json,
+            },
+        })
+        .collect()
+}
+
+/// Each result as its `Debug` text up to the first detail.
+fn kinds(results: &[SendResult]) -> Vec<String> {
+    results
+        .iter()
+        .map(|r| {
+            let text = format!("{r:?}");
+            text.split(['{', '"']).next().unwrap().trim().to_string()
+        })
+        .collect()
+}
+
+/// With `stored_count`, only an answer that counts every record is a delivery,
+/// and a size is the one refusal that ends a record. Without it, the OTLP
+/// specification's list stands.
+#[tokio::test]
+async fn only_a_full_count_is_a_delivery() {
+    const UNKNOWN: Reply = Reply::Fail(500, Code::Unknown, "a proxy broke");
+    const HELD: &str = "Backpressured";
+    let unconfirmed = Some(LinkFault::Unconfirmed);
+    let refused = Some(LinkFault::Refused);
+    let rows = [
+        // reply, result without the setting, then with it and the link fault
+        (Reply::Stored, "Ok", "Ok", None),
+        (Reply::Plain, "Ok", HELD, unconfirmed),
+        (Reply::Fixed("1"), "Ok", HELD, unconfirmed),
+        (Reply::Fixed("3"), "Ok", HELD, unconfirmed),
+        (Reply::Fixed("2, 2"), "Ok", HELD, unconfirmed),
+        (Reply::Fixed("true"), "Ok", HELD, unconfirmed),
+        (UNKNOWN, "Reject(Send(", HELD, refused),
+        (BAD, "Reject(Send(", HELD, refused),
+        (
+            TOO_BIG,
+            "Reject(MessageTooLarge",
+            "Reject(MessageTooLarge",
+            None,
+        ),
+        (
+            DENIED,
+            "Fatal(Config(",
+            HELD,
+            Some(LinkFault::Misconfigured),
+        ),
+    ];
+    let garbled = (Reply::Garbled, "Ok", HELD, None);
+    for protocol in PROTOCOLS {
+        let http_only = (protocol == OtlpProtocol::Http).then_some(garbled);
+        for (reply, lax, strict, fault) in rows.into_iter().chain(http_only) {
+            let stub = Stub::new(move |_, _| reply);
+            let mut config = config(protocol, stub.serve(protocol).await);
+            for (count, want, fault) in [(None, lax, None), (Some(counted()), strict, fault)] {
+                config.stored_count = count;
+                let sender = OtlpTransport::new(&config).unwrap();
+                let got = sender.send_batch(&records(&["{}", "[]"])).await;
+                let case = format!("{protocol:?} {reply:?} {:?}", config.stored_count);
+                assert_eq!(kinds(&[got]), [want], "{case}");
+                assert_eq!(sender.link_fault(), fault, "{case}");
+                assert_eq!(sender.is_healthy(), fault.is_none(), "{case}");
+            }
+        }
+    }
+}
+
+/// A link fault fails readiness until a block is confirmed, and each half of a
+/// block that was too big is counted by itself.
+#[tokio::test]
+async fn a_link_fault_lasts_until_a_block_is_confirmed() {
+    for protocol in PROTOCOLS {
+        let stores = Arc::new(AtomicBool::new(false));
+        let is_storing = Arc::clone(&stores);
+        let stub = Stub::new(move |bodies, _| {
+            if !is_storing.load(Ordering::Relaxed) {
+                Reply::Plain
+            } else if bodies.len() > 2 {
+                TOO_BIG
+            } else {
+                Reply::Stored
+            }
+        });
+        let mut config = config(protocol, stub.serve(protocol).await);
+        config.stored_count = Some(counted());
+        let sender = OtlpTransport::new(&config).unwrap();
+        assert_eq!(sender.link_fault(), None, "{protocol:?}: before a send");
+
+        let block = records(&["a", "b", "c", "d", "e"]);
+        let held = sender.send_batch(&block).await;
+        assert!(matches!(held, SendResult::Backpressured), "{held:?}");
+        assert_eq!(sender.link_fault(), Some(LinkFault::Unconfirmed));
+        assert!(!sender.is_healthy(), "{protocol:?}");
+
+        stores.store(true, Ordering::Relaxed);
+        assert!(sender.send_batch(&block).await.is_ok());
+        assert_eq!(sender.link_fault(), None, "{protocol:?}: confirmed again");
+        assert!(sender.is_healthy(), "{protocol:?}");
+    }
+}
+
+/// A block over the collector's size limit goes in halves, each record once
+/// and in order, and the next block is halved without asking.
+#[tokio::test]
+async fn a_block_too_big_is_halved_and_the_next_one_unasked() {
+    let sent = ["a", "b", "c", "d", "e", "f", "g"];
+    for protocol in PROTOCOLS {
+        let stub = Stub::new(|bodies, _| {
+            if bodies.len() > 2 {
+                TOO_BIG
+            } else {
+                Reply::Plain
+            }
+        });
+        let sender = OtlpTransport::new(&config(protocol, stub.serve(protocol).await)).unwrap();
+
+        assert!(sender.send_batch(&records(&sent)).await.is_ok());
+        assert_eq!(stub.bodies(), sent, "{protocol:?}");
+        assert!(stub.refusals() > 0, "{protocol:?}: the limit was met");
+
+        assert!(sender.send_batch(&records(&sent)).await.is_ok());
+        assert_eq!(stub.bodies(), [sent, sent].concat(), "{protocol:?}");
+        assert_eq!(stub.refusals(), 0, "{protocol:?}: halved unasked");
+    }
+}
+
+/// The smallest refused size counts, and is forgotten so that a raised limit is
+/// found.
+#[tokio::test(start_paused = true)]
+async fn a_refused_size_is_kept_for_ten_minutes() {
+    let too_big = TooBig::default();
+    assert!(!too_big.covers(usize::MAX));
+    too_big.note(100);
+    tokio::time::advance(TooBig::KEPT / 2).await;
+    too_big.note(50);
+    too_big.note(80);
+    assert!(too_big.covers(50));
+    assert!(!too_big.covers(49));
+    tokio::time::advance(TooBig::KEPT / 2).await;
+    assert!(!too_big.covers(usize::MAX));
+}
+
+/// `send_batch_each` finds the record a refusal is for, by size or by content,
+/// and a failure that can clear stops the block there.
+#[tokio::test]
+async fn each_record_gets_its_own_answer() {
+    let sent = ["a", "b", "bad", "c", "d"];
+    // how a request holding "bad" is answered, then each record's result
+    let rows: [(Reply, [&str; 5]); 3] = [
+        (BAD, ["Ok", "Ok", "Reject(Send(", "Ok", "Ok"]),
+        (TOO_BIG, ["Ok", "Ok", "Reject(MessageTooLarge", "Ok", "Ok"]),
+        (
+            Reply::Fail(503, Code::Unavailable, "busy"),
+            ["Backpressured"; 5],
+        ),
+    ];
+    for protocol in PROTOCOLS {
+        for (reply, want) in rows {
+            let stub = Stub::new(move |bodies, _| {
+                if bodies.iter().any(|b| b == "bad") {
+                    reply
+                } else {
+                    Reply::Plain
+                }
+            });
+            let sender = OtlpTransport::new(&config(protocol, stub.serve(protocol).await)).unwrap();
+            let got = sender.send_batch_each(&records(&sent)).await;
+            assert_eq!(kinds(&got), want, "{protocol:?} {reply:?}");
+        }
+    }
+}
+
+/// A token file is read again when the collector turns the old token down: that
+/// send is held, and the next goes out on the new one.
+#[tokio::test]
+async fn a_rotated_token_file_is_picked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    for protocol in PROTOCOLS {
+        tokio::fs::write(&path, "old\n").await.unwrap();
+        let stub = Stub::new(|_, authorization| match authorization {
+            Some("Bearer new") => Reply::Plain,
+            _ => DENIED,
+        });
+        let config = OtlpConfig {
+            header_files: [(
+                "authorization".to_string(),
+                HeaderFile {
+                    path: path.clone(),
+                    prefix: "Bearer ".to_string(),
+                },
+            )]
+            .into(),
+            reload_interval_secs: 0,
+            ..config(protocol, stub.serve(protocol).await)
+        };
+        let sender = OtlpTransport::new(&config).unwrap();
+        let block = records(&["{}"]);
+        let refused = sender.send_batch(&block).await;
+        assert_eq!(
+            kinds(&[refused]),
+            ["Fatal(Config("],
+            "{protocol:?}: an unchanged file leaves the refusal"
+        );
+
+        tokio::fs::write(&path, "new\n").await.unwrap();
+        let held = sender.send_batch(&block).await;
+        assert_eq!(kinds(&[held]), ["Backpressured"], "{protocol:?}");
+        assert!(sender.send_batch(&block).await.is_ok(), "{protocol:?}");
+    }
+}
+
+/// A client certificate file is read again as a token file is.
+#[tokio::test]
+async fn a_rotated_client_certificate_is_picked_up() {
+    let ca = TestCa::new("otlp rotation CA");
+    let dir = tempfile::tempdir().unwrap();
+    let write = async |name: &str, text: String| {
+        let path = dir.path().join(name);
+        tokio::fs::write(&path, text).await.unwrap();
+        path
+    };
+    let stranger = TestCa::new("otlp stranger CA").client("stranger");
+    let leaf = ca.server("otlp collector");
+    let addr = crate::tls::test_pki::mtls_ok_server(&ca, &leaf).await;
+    let config = OtlpConfig {
+        endpoint: format!("https://localhost:{}", addr.port()),
+        protocol: OtlpProtocol::Http,
+        reload_interval_secs: 0,
+        tls: Some(ClientTlsConfig {
+            trust: TrustChoice::Bundle,
+            ca_paths: vec![write("ca.pem", ca.pem()).await],
+            client_cert_path: Some(write("client.pem", stranger.cert_pem.clone()).await),
+            client_key_path: Some(write("client.key", stranger.key_pem.clone()).await),
+            ..ClientTlsConfig::default()
+        }),
+        ..OtlpConfig::default()
+    };
+    let sender = OtlpTransport::new(&config).unwrap();
+    let block = records(&["{}"]);
+    let refused = sender.send_batch(&block).await;
+    assert_eq!(kinds(&[refused]), ["Fatal(Config("]);
+
+    let known = ca.client("otlp client");
+    write("client.pem", known.cert_pem.clone()).await;
+    write("client.key", known.key_pem.clone()).await;
+    let held = sender.send_batch(&block).await;
+    assert_eq!(kinds(&[held]), ["Backpressured"]);
+    assert!(sender.send_batch(&block).await.is_ok());
+}
+
+/// The files are read once an interval, a change rebuilds once, and a failed
+/// rebuild isn't tried again until the next change.
+#[tokio::test(start_paused = true)]
+async fn files_are_checked_once_an_interval() {
+    const EVERY: Duration = Duration::from_secs(30);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    tokio::fs::write(&path, "one").await.unwrap();
+    let files = Files::new(vec![path.clone()], EVERY);
+    let builds = Arc::new(Mutex::new(0));
+    let check = async |when, result: Result<(), String>| {
+        let builds = Arc::clone(&builds);
+        files
+            .check(when, move || {
+                *builds.lock().unwrap() += 1;
+                result
+            })
+            .await
+    };
+    let built = || std::mem::take(&mut *builds.lock().unwrap());
+
+    tokio::fs::write(&path, "two").await.unwrap();
+    assert!(!check(Check::Due, Ok(())).await, "not due");
+    assert_eq!(built(), 0);
+    tokio::time::advance(EVERY).await;
+    assert!(check(Check::Due, Ok(())).await, "due, and changed");
+    assert_eq!(built(), 1);
+    assert!(!check(Check::Now, Ok(())).await, "unchanged");
+    assert_eq!(built(), 0);
+
+    tokio::fs::remove_file(&path).await.unwrap();
+    assert!(!check(Check::Now, Err("no file".to_string())).await);
+    assert!(!check(Check::Now, Ok(())).await, "the same missing file");
+    assert_eq!(built(), 1, "a failed rebuild is tried once a change");
+    tokio::fs::write(&path, "two").await.unwrap();
+    assert!(check(Check::Now, Ok(())).await, "the file is back");
+}
+
+/// Where one name dials, moved by the test.
+struct Slot(Mutex<Option<SocketAddr>>);
+
+impl ConnectResolver for Slot {
+    fn resolve(&self, host: &str) -> Option<SocketAddr> {
+        (host == "collector.test")
+            .then(|| *self.0.lock().unwrap())
+            .flatten()
+    }
+}
+
+/// Each export dials where the resolver says at the time, and is held while it
+/// has no answer.
+#[tokio::test]
+async fn exports_dial_where_the_resolver_says() {
+    for protocol in PROTOCOLS {
+        let first = Stub::new(|_, _| Reply::Plain);
+        let second = Stub::new(|_, _| Reply::Plain);
+        let slot = Arc::new(Slot(Mutex::new(Some(first.serve(protocol).await))));
+        let config = OtlpConfig {
+            // Port 80 is http's own, so the resolver's port is the one dialled.
+            endpoint: "http://collector.test:80".to_string(),
+            protocol,
+            ..OtlpConfig::default()
+        };
+        let sender = OtlpTransport::builder(&config)
+            .resolver(Arc::clone(&slot) as Arc<dyn ConnectResolver>)
+            .build()
+            .unwrap();
+
+        assert!(sender.send_batch(&records(&["a"])).await.is_ok());
+        let moved = second.serve(protocol).await;
+        *slot.0.lock().unwrap() = Some(moved);
+        assert!(sender.send_batch(&records(&["b"])).await.is_ok());
+        *slot.0.lock().unwrap() = None;
+        let held = sender.send_batch(&records(&["c"])).await;
+        assert_eq!(kinds(&[held]), ["Backpressured"], "{protocol:?}");
+        assert_eq!(first.bodies(), ["a"], "{protocol:?}");
+        assert_eq!(second.bodies(), ["b"], "{protocol:?}");
+    }
+}
+
+/// Settings that contradict each other fail the build, naming what is wrong.
+#[tokio::test]
+async fn contradicting_settings_fail_the_build() {
+    let addr: SocketAddr = "127.0.0.1:4317".parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    tokio::fs::write(&empty, " \n").await.unwrap();
+    let from_file = |path: &std::path::Path| {
+        let file = HeaderFile {
+            path: path.to_path_buf(),
+            prefix: String::new(),
+        };
+        std::collections::BTreeMap::from([("x-key".to_string(), file)])
+    };
+    for protocol in PROTOCOLS {
+        let base = || config(protocol, addr);
+        // the error, the config, whether a resolver is set
+        let rows: [(&str, OtlpConfig, bool); 8] = [
+            (
+                "in headers and in header_files",
+                OtlpConfig {
+                    headers: [("X-Key".to_string(), "v".into())].into(),
+                    header_files: from_file(&empty),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "the file is empty",
+                OtlpConfig {
+                    header_files: from_file(&empty),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "missing-token",
+                OtlpConfig {
+                    header_files: from_file(&dir.path().join("missing-token")),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "stored_count.stored_header",
+                OtlpConfig {
+                    stored_count: Some(StoredCount {
+                        stored_header: "no spaces".to_string(),
+                        ..counted()
+                    }),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "stored_count.sent_header",
+                OtlpConfig {
+                    stored_count: Some(StoredCount {
+                        sent_header: "x-sent-bin".to_string(),
+                        ..counted()
+                    }),
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "beside an outbound drop filter",
+                OtlpConfig {
+                    stored_count: Some(counted()),
+                    filters_out: vec![FilterRule {
+                        expression: "has(debug)".to_string(),
+                        action: FilterAction::Drop,
+                    }],
+                    ..base()
+                },
+                false,
+            ),
+            (
+                "both name the address",
+                OtlpConfig {
+                    endpoint: "http://collector.test:4317".to_string(),
+                    connect_to: Some(addr.to_string()),
+                    ..base()
+                },
+                true,
+            ),
+            (
+                "resolver is set beside proxy",
+                OtlpConfig {
+                    proxy: ProxyConfig::System,
+                    ..base()
+                },
+                true,
+            ),
+        ];
+        for (want, config, with_resolver) in rows {
+            let mut builder = OtlpTransport::builder(&config);
+            if with_resolver {
+                builder = builder.resolver(Arc::new(Slot(Mutex::new(Some(addr)))));
+            }
+            let error = builder.build().err().map(|e| e.to_string());
+            assert!(
+                error.as_deref().is_some_and(|e| e.contains(want)),
+                "{protocol:?} {want}: {error:?}"
+            );
+        }
+    }
+}

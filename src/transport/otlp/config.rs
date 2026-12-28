@@ -7,6 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,7 +19,7 @@ use crate::sensitive::SensitiveString;
 use crate::tls::{ClientTls, ClientTlsConfig};
 use crate::transport::connect_to::ConnectTo;
 use crate::transport::error::{TransportError, TransportResult};
-use crate::transport::filter::FilterRule;
+use crate::transport::filter::{FilterAction, FilterRule};
 
 use super::Signal;
 
@@ -55,6 +56,70 @@ pub const OTLP_ACCEPTS: Accepts =
         .without_level()
         .external();
 
+/// A header whose value is read from a file: a token that a secret store
+/// rewrites.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HeaderFile {
+    /// The file. White space round its content is left out.
+    pub path: PathBuf,
+    /// Text put before the content, such as `"Bearer "`.
+    pub prefix: String,
+}
+
+/// The two headers that make an answer say how many records it stored.
+///
+/// The request carries its record count in `sent_header`, and only an answer
+/// with the same number in `stored_header` is a delivery. A proxy that answers
+/// by itself, or adds a fixed header, never confirms a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredCount {
+    /// Request header: the records in it.
+    pub sent_header: String,
+    /// Response header: the records stored.
+    pub stored_header: String,
+}
+
+impl StoredCount {
+    /// The header names, lower case.
+    pub(super) fn compile(&self) -> TransportResult<CountHeaders> {
+        let name = |key: &str, name: &str| {
+            reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .ok()
+                // gRPC reads such a value as base64.
+                .filter(|parsed| !parsed.as_str().ends_with("-bin"))
+                .ok_or_else(|| {
+                    TransportError::Config(format!(
+                        "OTLP: stored_count.{key} {name:?} is not a header name for text"
+                    ))
+                })
+        };
+        Ok(CountHeaders {
+            sent: name("sent_header", &self.sent_header)?,
+            stored: name("stored_header", &self.stored_header)?,
+        })
+    }
+}
+
+/// [`StoredCount`], checked.
+#[derive(Debug, Clone)]
+pub(super) struct CountHeaders {
+    pub(super) sent: reqwest::header::HeaderName,
+    pub(super) stored: reqwest::header::HeaderName,
+}
+
+impl CountHeaders {
+    /// Whether `answer` says that all `sent` records are stored.
+    pub(super) fn confirms(&self, answer: &reqwest::header::HeaderMap, sent: usize) -> bool {
+        let mut counts = answer.get_all(&self.stored).iter();
+        let stored = counts
+            .next()
+            .and_then(|count| count.to_str().ok()?.trim().parse::<usize>().ok());
+        stored == Some(sent) && counts.next().is_none()
+    }
+}
+
 /// OTLP transport configuration, read from `transport.otlp` or from the
 /// `otlp` section of a [`TransportConfig`](crate::transport::TransportConfig).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +140,24 @@ pub struct OtlpConfig {
     /// and logs show it redacted, and the map is never serialised back out.
     #[serde(skip_serializing)]
     pub headers: BTreeMap<String, SensitiveString>,
+
+    /// Headers whose values come from files, by header name. A name is in this
+    /// map or in `headers`, never both.
+    pub header_files: BTreeMap<String, HeaderFile>,
+
+    /// How often a send reads the files behind `header_files` and `tls` again,
+    /// in seconds, and rebuilds the client when one changed. Default 30. They
+    /// are also read when the collector turns the credential down, which is
+    /// the one time under `0`.
+    pub reload_interval_secs: u64,
+
+    /// The headers that make each answer say how many records it stored. Unset
+    /// by default, when the collector's success is enough. Set, the records go
+    /// again after any answer that doesn't confirm them all, a refusal
+    /// included. Only a record too big by itself is a `Reject`. An outbound
+    /// `drop` filter beside it is refused, because it answers `Ok` for a record
+    /// that was never sent.
+    pub stored_count: Option<StoredCount>,
 
     /// Limit on each export, connect and TLS handshake included, in
     /// milliseconds. Default 10000. A send past it is `Backpressured`.
@@ -117,6 +200,11 @@ pub struct OtlpConfig {
     /// Outbound message filters, applied to each record's payload before the
     /// request is built.
     pub filters_out: Vec<FilterRule>,
+
+    /// The listener an [`OtlpReceiver`](super::OtlpReceiver) takes log records
+    /// on. It shares nothing with the sending keys above.
+    #[cfg(feature = "http-server")]
+    pub listen: Option<super::OtlpListenConfig>,
 }
 
 impl Default for OtlpConfig {
@@ -125,6 +213,9 @@ impl Default for OtlpConfig {
             endpoint: DEFAULT_ENDPOINT.to_string(),
             protocol: OtlpProtocol::Grpc,
             headers: BTreeMap::new(),
+            header_files: BTreeMap::new(),
+            reload_interval_secs: 30,
+            stored_count: None,
             timeout_ms: 10_000,
             compression: Compression::NONE,
             max_retry_delay_ms: 300_000,
@@ -134,6 +225,8 @@ impl Default for OtlpConfig {
             proxy: crate::transport::ProxyConfig::None,
             connect_to: None,
             filters_out: Vec::new(),
+            #[cfg(feature = "http-server")]
+            listen: None,
         }
     }
 }
@@ -264,16 +357,76 @@ impl OtlpConfig {
             .map_err(|e| TransportError::Config(format!("OTLP: {e}")))
     }
 
+    /// `headers` with the values of `header_files` as the files are now.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` for a file that can't be read as text, or holds none.
+    pub(super) fn read_headers(&self) -> TransportResult<BTreeMap<String, SensitiveString>> {
+        let mut headers = self.headers.clone();
+        for (name, HeaderFile { path, prefix }) in &self.header_files {
+            let refuse = |why: &str| {
+                TransportError::Config(format!(
+                    "OTLP: header {name:?} from {}: {why}",
+                    path.display()
+                ))
+            };
+            let text = std::fs::read_to_string(path)
+                .map(zeroize::Zeroizing::new)
+                .map_err(|e| refuse(&e.to_string()))?;
+            if text.trim().is_empty() {
+                return Err(refuse("the file is empty"));
+            }
+            headers.insert(
+                name.clone(),
+                SensitiveString::from(format!("{prefix}{}", text.trim())),
+            );
+        }
+        Ok(headers)
+    }
+
+    /// The files the client is built from.
+    pub(super) fn files(&self) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = self.header_files.values().map(|f| f.path.clone()).collect();
+        if let Some(tls) = &self.tls {
+            files.extend(tls.ca_paths.iter().cloned());
+            files.extend(tls.client_cert_path.iter().cloned());
+            files.extend(tls.client_key_path.iter().cloned());
+        }
+        files
+    }
+
     /// Refuse a config no transport can be built from.
     ///
     /// # Errors
     ///
-    /// `TransportError::Config` for a `timeout_ms` of 0, or a `compression`
-    /// [`OTLP_ACCEPTS`] refuses.
+    /// `TransportError::Config` for a `timeout_ms` of 0, a `compression`
+    /// [`OTLP_ACCEPTS`] refuses, or a header in both header maps.
     pub(super) fn validate(&self) -> TransportResult<()> {
         if self.timeout_ms == 0 {
             return Err(TransportError::Config(
                 "OTLP: timeout_ms must be above 0".to_string(),
+            ));
+        }
+        if let Some(both) = self.header_files.keys().find(|name| {
+            self.headers
+                .keys()
+                .any(|other| other.eq_ignore_ascii_case(name))
+        }) {
+            return Err(TransportError::Config(format!(
+                "OTLP: header {both:?} is in headers and in header_files"
+            )));
+        }
+        if self.stored_count.is_some()
+            && self
+                .filters_out
+                .iter()
+                .any(|filter| filter.action == FilterAction::Drop)
+        {
+            return Err(TransportError::Config(
+                "OTLP: stored_count is set beside an outbound drop filter, which answers Ok \
+                 for a record it never sends"
+                    .to_string(),
             ));
         }
         OTLP_ACCEPTS

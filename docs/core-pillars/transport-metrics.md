@@ -6,7 +6,7 @@ The transport layer counts events and bytes in both directions, and counts the o
 
 ## Throughput
 
-The transport layer counts both events and bytes in both directions. All carry the `transport` label (backend kind: `kafka` / `grpc` / `http` / `file` / `pipe` / `syslog` / `otlp`) and the memory transport counts none. `otlp` sends only and has no ingress series. A record sent through a `RoutedSender` counts once under the transport that sent it, and only once it has landed.
+The transport layer counts both events and bytes in both directions. All carry the `transport` label (backend kind: `kafka` / `grpc` / `http` / `file` / `pipe` / `syslog` / `otlp`) and the memory transport counts none. A record sent through a `RoutedSender` counts once under the transport that sent it, and only once it has landed.
 
 Bytes are payload bytes, summed `payload.len()`. HTTP counts the body as sent, framed and compressed. Syslog counts the formatted message bytes. A gRPC `RouteBatch` send also labels `transport_sent_total` with `path="batch"`.
 

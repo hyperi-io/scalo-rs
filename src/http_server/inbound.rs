@@ -193,18 +193,22 @@ impl BearerTokens {
     /// it is not `Bearer <token>`, and [`Rejection::InvalidToken`] when no
     /// token in the set matches.
     pub fn verify(&self, authorization: Option<&str>) -> Result<(), Rejection> {
+        self.matching(authorization).map(drop)
+    }
+
+    /// The place in the set of the token `authorization` carries, checked as
+    /// [`verify`](Self::verify) does.
+    pub(crate) fn matching(&self, authorization: Option<&str>) -> Result<usize, Rejection> {
         let value = authorization.ok_or(Rejection::Missing)?;
         let token = bearer_token(value).ok_or(Rejection::Malformed)?;
         let presented = digest::digest(&digest::SHA256, token.as_bytes());
-        let mut matched = false;
-        for stored in &self.digests {
-            matched |= verify_slices_are_equal(presented.as_ref(), stored.as_ref()).is_ok();
+        let mut matched = None;
+        for (place, stored) in self.digests.iter().enumerate() {
+            if verify_slices_are_equal(presented.as_ref(), stored.as_ref()).is_ok() {
+                matched = Some(place);
+            }
         }
-        if matched {
-            Ok(())
-        } else {
-            Err(Rejection::InvalidToken)
-        }
+        matched.ok_or(Rejection::InvalidToken)
     }
 }
 
@@ -213,6 +217,25 @@ impl std::fmt::Debug for BearerTokens {
         f.debug_struct("BearerTokens")
             .field("tokens", &self.digests.len())
             .finish()
+    }
+}
+
+/// Shortest token or secret a receiver's config may hold.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+const MIN_CREDENTIAL_BYTES: usize = 16;
+
+/// Why `credential` is no use as a receiver's token or secret, `None` when it
+/// will do.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub(crate) fn weak_credential(credential: &str) -> Option<String> {
+    if credential == crate::sensitive::REDACTED {
+        Some("is the redacted placeholder, not a credential".to_string())
+    } else if credential.len() < MIN_CREDENTIAL_BYTES {
+        Some(format!(
+            "is under {MIN_CREDENTIAL_BYTES} bytes, too short to resist guessing"
+        ))
+    } else {
+        None
     }
 }
 

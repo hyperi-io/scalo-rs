@@ -83,7 +83,11 @@ use super::error::{TransportError, TransportResult};
 #[cfg(feature = "http-server")]
 use super::finalizer::DeliveryStatus;
 #[cfg(feature = "http-server")]
+use super::in_flight::{InFlight, InFlightBudget};
+#[cfg(feature = "http-server")]
 use super::pending::{Held, HoldSettings, Outcome, PendingRegistry};
+#[cfg(feature = "http-server")]
+use super::request_queue::{BodyDecoders, NotQueued, RequestInbox, RequestIntake, body_codec};
 #[cfg(feature = "http-server")]
 use super::traits::RecvBatch;
 use super::traits::{CommitToken, TransportBase, TransportReceiver, TransportSender};
@@ -97,8 +101,6 @@ use crate::compression::{Accepts, Codec, Compression};
 use crate::tls_config::Removed;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-#[cfg(feature = "http-server")]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The spawned axum serve loop.
 #[cfg(feature = "http-server")]
@@ -562,16 +564,15 @@ pub struct HttpTransport {
     /// Receiver channel populated by the embedded HTTP server.
     /// Only available when `http-server` feature is enabled AND `listen` is configured.
     #[cfg(feature = "http-server")]
-    receiver: Option<tokio::sync::Mutex<Inbox>>,
+    receiver: Option<tokio::sync::Mutex<RequestInbox<HttpToken>>>,
 
     /// Address the embedded server bound, with any port-0 request resolved.
     #[cfg(feature = "http-server")]
     local_addr: Option<std::net::SocketAddr>,
 
-    /// One permit per body byte read or queued. `recv` returns a record's
-    /// permits as it hands the record over.
-    #[cfg(feature = "http-server")]
-    in_flight: Option<Arc<tokio::sync::Semaphore>>,
+    /// The body bytes read or queued, for the tests to read.
+    #[cfg(all(test, feature = "http-server"))]
+    in_flight: Option<InFlightBudget>,
 
     /// Graceful-shutdown signal for the server task. Behind a
     /// `Mutex<Option<..>>` so `close(&self)` can take and fire it.
@@ -712,6 +713,14 @@ impl HttpTransport {
         }
     }
 
+    /// Why the endpoint, or a proxy before it, answers and yet stores nothing.
+    /// `None` while the last answer was neither. The records are held, and
+    /// [`is_healthy`](TransportBase::is_healthy) is false, until a send lands.
+    #[must_use]
+    pub fn link_fault(&self) -> Option<super::LinkFault> {
+        self.sender.as_ref()?.link_fault()
+    }
+
     /// Create an HTTP transport bound to a pressure governor (`governor`
     /// feature).
     ///
@@ -805,7 +814,7 @@ impl HttpTransport {
                 let addr: std::net::SocketAddr = listen
                     .parse()
                     .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
-                let in_flight = Arc::new(in_flight_budget(config)?);
+                let in_flight = in_flight_budget(config)?;
                 let capacity =
                     super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
                 let split = split::BodySplit::new(&config.framing)?;
@@ -820,20 +829,18 @@ impl HttpTransport {
                     )));
                 }
 
-                let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+                let (intake, inbox) = super::request_queue::channel(capacity, pending.clone());
                 let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
 
                 let app = build_receiver_router(
                     ReceiverState {
                         auth: config.recv_auth.compile()?,
                         key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
-                        sender: tx,
-                        sequence: Arc::new(AtomicU64::new(0)),
-                        in_flight: Arc::clone(&in_flight),
+                        intake,
+                        in_flight: in_flight.clone(),
                         max_body_bytes: config.max_body_bytes,
                         split,
                         decoders: Arc::new(BodyDecoders::new()?),
-                        pending: pending.clone(),
                         #[cfg(feature = "governor")]
                         pressure: pressure.clone(),
                     },
@@ -845,10 +852,7 @@ impl HttpTransport {
                     Box::pin(serve_receiver(config, addr, recv_buffer, app, sd_rx)).await?;
 
                 (
-                    Some(tokio::sync::Mutex::new(Inbox {
-                        queue: rx,
-                        partial: None,
-                    })),
+                    Some(tokio::sync::Mutex::new(inbox)),
                     Some(bound),
                     Some(in_flight),
                     Some(sd_tx),
@@ -865,6 +869,8 @@ impl HttpTransport {
         let _ = pressure;
         #[cfg(not(feature = "http-server"))]
         let _ = options.armed;
+        #[cfg(all(not(test), feature = "http-server"))]
+        drop(in_flight);
 
         #[cfg(feature = "logger")]
         tracing::info!(
@@ -882,6 +888,7 @@ impl HttpTransport {
         )?;
 
         let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
+        let unstored = sender.as_ref().map_or_default(send::Sender::unstored);
 
         Ok(Self {
             sender,
@@ -889,13 +896,15 @@ impl HttpTransport {
             receiver,
             #[cfg(feature = "http-server")]
             local_addr,
-            #[cfg(feature = "http-server")]
+            #[cfg(all(test, feature = "http-server"))]
             in_flight,
             #[cfg(feature = "http-server")]
             shutdown_tx: parking_lot::Mutex::new(shutdown_tx),
             #[cfg(feature = "http-server")]
             server_task: parking_lot::Mutex::new(server_handle),
-            lifecycle: Lifecycle::new::<Self>(move || !refusals.is_refused()),
+            lifecycle: Lifecycle::new::<Self>(move || {
+                !refusals.is_refused() && unstored.is_clear()
+            }),
             #[cfg(feature = "http-server")]
             recv_timeout_ms: config.recv_timeout_ms,
             acknowledgements: options.acknowledgements,
@@ -980,7 +989,7 @@ fn hold_registry(
 /// The receive side's body-byte budget, refusing a `max_in_flight_bytes` that
 /// could never admit a `max_body_bytes` request.
 #[cfg(feature = "http-server")]
-fn in_flight_budget(config: &HttpTransportConfig) -> TransportResult<tokio::sync::Semaphore> {
+fn in_flight_budget(config: &HttpTransportConfig) -> TransportResult<InFlightBudget> {
     if u32::try_from(config.max_body_bytes).is_err() {
         return Err(TransportError::Config(format!(
             "max_body_bytes {} is over the {} a request can reserve",
@@ -995,14 +1004,7 @@ fn in_flight_budget(config: &HttpTransportConfig) -> TransportResult<tokio::sync
             config.max_in_flight_bytes, config.max_body_bytes
         )));
     }
-    if config.max_in_flight_bytes > tokio::sync::Semaphore::MAX_PERMITS {
-        return Err(TransportError::Config(format!(
-            "max_in_flight_bytes {} is over {}",
-            config.max_in_flight_bytes,
-            tokio::sync::Semaphore::MAX_PERMITS
-        )));
-    }
-    Ok(tokio::sync::Semaphore::new(config.max_in_flight_bytes))
+    InFlightBudget::new(config.max_in_flight_bytes)
 }
 
 /// Build the axum router for the receive side.
@@ -1134,21 +1136,6 @@ fn key_param(path: &str, param: Option<&str>) -> TransportResult<Option<Arc<str>
     }
 }
 
-/// The receive queue, and the rest of the request `recv` last took part of.
-#[cfg(feature = "http-server")]
-struct Inbox {
-    queue: tokio::sync::mpsc::Receiver<Queued>,
-    partial: Option<Queued>,
-}
-
-/// One request's records, queued as one so a body is taken whole or not at all.
-#[cfg(feature = "http-server")]
-struct Queued {
-    messages: std::vec::IntoIter<Message<HttpToken>>,
-    /// In-flight bytes the request holds, returned as `recv` takes its last record.
-    held: usize,
-}
-
 /// Shared state for the receive handler.
 #[cfg(feature = "http-server")]
 #[derive(Clone)]
@@ -1157,72 +1144,21 @@ struct ReceiverState {
     auth: Option<Arc<receive_auth::ReceiveCheck>>,
     /// The `recv_path` capture that is each record's routing key.
     key_param: Option<Arc<str>>,
-    sender: tokio::sync::mpsc::Sender<Queued>,
-    sequence: Arc<AtomicU64>,
+    /// Where a request's records wait for `recv`, and its answer for them.
+    intake: RequestIntake<HttpToken>,
     /// Body bytes read or queued, see [`HttpTransportConfig::max_in_flight_bytes`].
-    in_flight: Arc<tokio::sync::Semaphore>,
+    in_flight: InFlightBudget,
     max_body_bytes: usize,
     /// How a body splits into records, from `framing`.
     split: split::BodySplit,
     /// Decoding contexts for a compressed request body, kept between requests.
     decoders: Arc<BodyDecoders>,
-    /// Responses held until their records are released.
-    pending: Option<Arc<PendingRegistry>>,
     /// Optional pressure governor (`governor` feature). `None` by default
     /// -> the handler never consults it. When `Some`, the handler rejects with
     /// 503 while `UnifiedPressure::should_hold` holds -- pressure-driven
     /// shedding ON TOP of the channel-full and byte-budget 503s.
     #[cfg(feature = "governor")]
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
-}
-
-/// One decoder pool per `Content-Encoding` the receive side reads.
-#[cfg(feature = "http-server")]
-struct BodyDecoders {
-    gzip: crate::compression::CompressorPool,
-    zstd: crate::compression::CompressorPool,
-}
-
-#[cfg(feature = "http-server")]
-impl BodyDecoders {
-    fn new() -> TransportResult<Self> {
-        let pool = |codec| {
-            crate::compression::CompressorPool::new(Compression::new(codec))
-                .map_err(|e| TransportError::Config(e.to_string()))
-        };
-        Ok(Self {
-            gzip: pool(Codec::Gzip)?,
-            zstd: pool(Codec::Zstd)?,
-        })
-    }
-
-    fn get(&self, codec: Codec) -> Option<&crate::compression::CompressorPool> {
-        match codec {
-            Codec::Gzip => Some(&self.gzip),
-            Codec::Zstd => Some(&self.zstd),
-            _ => None,
-        }
-    }
-}
-
-/// The codec a request's `Content-Encoding` names: none when absent or
-/// `identity`, gzip or zstd. Anything else, a list of codings included, is
-/// `None`, answered 415.
-#[cfg(feature = "http-server")]
-fn body_codec(headers: &axum::http::HeaderMap) -> Option<Codec> {
-    let mut values = headers.get_all(axum::http::header::CONTENT_ENCODING).iter();
-    let Some(value) = values.next() else {
-        return Some(Codec::None);
-    };
-    if values.next().is_some() {
-        return None;
-    }
-    match value.to_str().ok()?.trim().to_ascii_lowercase().as_str() {
-        "" | "identity" => Some(Codec::None),
-        "gzip" | "x-gzip" => Some(Codec::Gzip),
-        "zstd" => Some(Codec::Zstd),
-        _ => None,
-    }
 }
 
 /// `body` decoded, held to `limit` bytes, on the blocking pool.
@@ -1233,16 +1169,9 @@ async fn decode_body(
     body: bytes::Bytes,
     limit: usize,
 ) -> std::io::Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        let pool = decoders
-            .get(codec)
-            .ok_or_else(|| std::io::Error::other(format!("no decoder for {codec}")))?;
-        let mut decoded = Vec::new();
-        pool.decompress_into(&body, &mut decoded, limit)?;
-        Ok(decoded)
-    })
-    .await
-    .map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || decoders.decode(codec, &body, limit))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// POST handler that accepts raw bytes and queues their records into the mpsc channel.
@@ -1344,11 +1273,11 @@ async fn ingest(
         #[cfg(feature = "metrics")]
         metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "pressure")
             .increment(1);
-        note_refusal(&state, "pressure");
+        state.intake.note_refusal("pressure");
         return shed_503();
     }
 
-    let Some(codec) = body_codec(request.headers()) else {
+    let Some(codec) = body_codec(request.headers(), &axum::http::header::CONTENT_ENCODING) else {
         return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
 
@@ -1366,7 +1295,7 @@ async fn ingest(
     }
     // A body with no Content-Length can run to max_body_bytes.
     let reserved = declared.unwrap_or(state.max_body_bytes);
-    let Some(mut permit) = reserve(&state.in_flight, reserved) else {
+    let Some(mut in_flight) = state.in_flight.try_reserve(reserved) else {
         return budget_spent();
     };
 
@@ -1407,16 +1336,15 @@ async fn ingest(
         return axum::http::StatusCode::BAD_REQUEST.into_response();
     }
     // Keep exactly the bytes read. A short body returns the rest of its reservation.
-    drop(permit.split(permit.num_permits().saturating_sub(body.len())));
+    in_flight.shrink_to(body.len());
 
     let body = if codec == Codec::None {
         body
     } else {
         // Decoding holds the body and up to `max_body_bytes` decoded at once.
-        let Some(decoding) = reserve(&state.in_flight, state.max_body_bytes) else {
+        if !in_flight.try_grow(state.max_body_bytes) {
             return budget_spent();
-        };
-        permit.merge(decoding);
+        }
         let decoded = match decode_body(
             Arc::clone(&state.decoders),
             codec,
@@ -1432,13 +1360,13 @@ async fn ingest(
             return axum::http::StatusCode::BAD_REQUEST.into_response();
         }
         // The compressed body is gone: keep exactly the decoded bytes.
-        drop(permit.split(permit.num_permits().saturating_sub(decoded.len())));
+        in_flight.shrink_to(decoded.len());
         bytes::Bytes::from(decoded)
     };
 
     let body_len = body.len();
     let parts = split_body(state.split.clone(), body).await;
-    match queue(&state, permit, parts, body_len, addr, &captures) {
+    match queue(&state, in_flight, parts, body_len, addr, &captures) {
         Ok(None) => axum::http::StatusCode::OK.into_response(),
         Ok(Some(held)) => held_answer(held.outcome().await),
         Err(refused) => refused,
@@ -1458,37 +1386,6 @@ fn held_answer(outcome: Outcome) -> axum::response::Response {
             shed_503()
         }
     }
-}
-
-/// Count a request refused before it was held, while responses are held.
-#[cfg(feature = "http-server")]
-fn note_refusal(state: &ReceiverState, reason: &'static str) {
-    if let Some(pending) = state.pending.as_ref().filter(|p| p.holding()) {
-        pending.count_refused(reason);
-    }
-}
-
-/// Take the sequence range for a request of `len` records carrying `bytes`
-/// and, while responses are held, reserve its bytes and hold it.
-#[cfg(feature = "http-server")]
-fn admit(
-    state: &ReceiverState,
-    len: u64,
-    bytes: u64,
-) -> Result<(u64, Option<Held>), axum::response::Response> {
-    let Some(pending) = state.pending.as_ref().filter(|p| p.holding()) else {
-        return Ok((state.sequence.fetch_add(len, Ordering::Relaxed), None));
-    };
-    let Some(reservation) = pending.reserve(bytes) else {
-        pending.count_refused("ceiling");
-        #[cfg(feature = "metrics")]
-        metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "ceiling")
-            .increment(1);
-        return Err(shed_503());
-    };
-    let base = state.sequence.fetch_add(len, Ordering::Relaxed);
-    let held = reservation.hold(base, len, pending.budget(None), DeliveryStatus::Delivered);
-    Ok((base, Some(held)))
 }
 
 /// A body split into its records, each a slice of the body.
@@ -1530,7 +1427,7 @@ async fn split_body(split: split::BodySplit, body: bytes::Bytes) -> Split {
 }
 
 /// Split the records of `parts` into messages and queue them together.
-/// `permit` holds the body's bytes of the in-flight budget.
+/// `in_flight` is the body's bytes of the budget.
 ///
 /// `Ok(None)` is answered 200 now, and `Ok(Some(held))` once its records are
 /// released. A body over the record cap is 413, naming the cap, and nothing
@@ -1538,7 +1435,7 @@ async fn split_body(split: split::BodySplit, body: bytes::Bytes) -> Split {
 #[cfg(feature = "http-server")]
 fn queue(
     state: &ReceiverState,
-    mut permit: tokio::sync::OwnedSemaphorePermit,
+    mut in_flight: InFlight,
     parts: Split,
     body_len: usize,
     addr: std::net::SocketAddr,
@@ -1556,17 +1453,9 @@ fn queue(
         timestamp_ms,
         headers: captures.headers.clone(),
     };
-    let (messages, held): (Vec<Message<HttpToken>>, _) = match parts {
-        Split::Whole(body) => {
-            if let Some(more) = reserve(&state.in_flight, capture_cost(captures, 1)) {
-                permit.merge(more);
-            } else {
-                return Err(budget_spent());
-            }
-            let (seq, held) = admit(state, 1, body_len as u64)?;
-            (vec![message(body, seq)], held)
-        }
-        // An empty array: nothing to queue, and its bytes return as the permit drops.
+    let (records, overhead): (Vec<bytes::Bytes>, _) = match parts {
+        Split::Whole(body) => (vec![body], capture_cost(captures, 1)),
+        // An empty array: nothing to queue, and its bytes go back here.
         Split::Each(records) if records.is_empty() => return Ok(None),
         Split::Each(records) => {
             // Each record's message and source address are memory the body's bytes do not count.
@@ -1574,51 +1463,42 @@ fn queue(
                 .len()
                 .saturating_mul(size_of::<Message<HttpToken>>() + source.len())
                 .saturating_add(capture_cost(captures, records.len()));
-            let Some(more) = reserve(&state.in_flight, overhead) else {
-                return Err(budget_spent());
-            };
-            permit.merge(more);
-            // One contiguous sequence range per request, so a held request is
-            // found from any of its tokens.
-            let (first, held) = admit(state, records.len() as u64, body_len as u64)?;
-            let messages = records
-                .into_iter()
-                .zip(first..)
-                .map(|(record, seq)| message(record, seq))
-                .collect();
-            (messages, held)
+            (records, overhead)
         }
         Split::TooMany(max) => {
             let answer = format!("the body holds more than {max} records: send fewer per request");
             return Err((axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response());
         }
     };
-
-    let records = messages.len();
-    let queued = Queued {
-        messages: messages.into_iter(),
-        held: permit.num_permits(),
-    };
-    // A held request dropped unqueued on a refusal below releases its records Errored.
-    match state.sender.try_send(queued) {
-        Ok(()) => {
-            // The queued records hold their bytes until `recv` takes the last of them.
-            permit.forget();
-            HttpTransport::count_received(records as u64, body_len as u64);
-            Ok(held.map(|mut held| {
-                held.queued();
-                held
-            }))
+    if !in_flight.try_grow(overhead) {
+        return Err(budget_spent());
+    }
+    let count = records.len();
+    let queued = state
+        .intake
+        .queue(count, body_len as u64, in_flight, |first| {
+            records
+                .into_iter()
+                .zip(first..)
+                .map(|(record, seq)| message(record, seq))
+                .collect()
+        });
+    match queued {
+        Ok(held) => {
+            HttpTransport::count_received(count as u64, body_len as u64);
+            Ok(held)
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-            HttpTransport::count_backpressured();
-            note_refusal(state, "full");
-            Err(shed_503())
-        }
-        // A closed receiver is shutting down: 503 so the sender retries, not drops.
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            HttpTransport::count_refused();
-            note_refusal(state, "closed");
+        Err(refused) => {
+            match refused {
+                NotQueued::Ceiling => {
+                    #[cfg(feature = "metrics")]
+                    metrics::counter!("transport_backpressured_total", "transport" => "http", "reason" => "ceiling")
+                        .increment(1);
+                }
+                NotQueued::Full => HttpTransport::count_backpressured(),
+                // A closed receiver is shutting down: 503 so the sender retries, not drops.
+                NotQueued::Closed => HttpTransport::count_refused(),
+            }
             Err(shed_503())
         }
     }
@@ -1635,17 +1515,6 @@ fn capture_cost(captures: &Captures, records: usize) -> usize {
         .sum();
     let vector = captures.headers.len() * size_of::<super::work_batch::Header>();
     records.saturating_mul(vector).saturating_add(held_once)
-}
-
-/// `bytes` more of the in-flight budget, or `None` when they do not fit.
-#[cfg(feature = "http-server")]
-fn reserve(
-    in_flight: &Arc<tokio::sync::Semaphore>,
-    bytes: usize,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    u32::try_from(bytes)
-        .ok()
-        .and_then(|n| Arc::clone(in_flight).try_acquire_many_owned(n).ok())
 }
 
 /// The answer for a body that wasn't decoded: too large, a host short of
@@ -1700,7 +1569,7 @@ impl TransportBase for HttpTransport {
         #[cfg(feature = "http-server")]
         {
             if let Some(receiver) = &self.receiver {
-                receiver.lock().await.queue.close();
+                receiver.lock().await.close();
             }
             self.stop_server().await;
         }
@@ -1813,8 +1682,6 @@ impl TransportReceiver for HttpTransport {
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
         #[cfg(feature = "http-server")]
         {
-            use tokio::sync::mpsc::error::TryRecvError;
-
             let Some(receiver) = &self.receiver else {
                 if self.lifecycle.is_closed() {
                     return Err(TransportError::Closed);
@@ -1824,42 +1691,8 @@ impl TransportReceiver for HttpTransport {
                 ));
             };
 
-            let mut inbox = receiver.lock().await;
-            let inbox = &mut *inbox;
-            let mut messages = Vec::with_capacity(max.min(100));
-
-            while messages.len() < max {
-                let mut queued = match inbox.partial.take() {
-                    Some(queued) => queued,
-                    // The first record waits up to recv_timeout_ms. The rest only
-                    // take what is already queued.
-                    None if self.recv_timeout_ms == 0 || !messages.is_empty() => {
-                        match inbox.queue.try_recv() {
-                            Ok(queued) => queued,
-                            Err(TryRecvError::Disconnected) if messages.is_empty() => {
-                                return Err(TransportError::Closed);
-                            }
-                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                        }
-                    }
-                    None => match tokio::time::timeout(
-                        std::time::Duration::from_millis(self.recv_timeout_ms),
-                        inbox.queue.recv(),
-                    )
-                    .await
-                    {
-                        Ok(Some(queued)) => queued,
-                        Ok(None) => return Err(TransportError::Closed),
-                        Err(_elapsed) => break,
-                    },
-                };
-                messages.extend(queued.messages.by_ref().take(max - messages.len()));
-                if !queued.messages.as_slice().is_empty() {
-                    inbox.partial = Some(queued);
-                } else if let Some(in_flight) = &self.in_flight {
-                    in_flight.add_permits(queued.held);
-                }
-            }
+            let wait = std::time::Duration::from_millis(self.recv_timeout_ms);
+            let messages = receiver.lock().await.take(max, wait).await?;
 
             // Apply inbound filters via the shared partition helper. DLQ
             // entries are returned in the RecvBatch for the caller to route.
@@ -1963,7 +1796,7 @@ impl super::traits::FromCascade for HttpTransportConfig {}
 pub(in crate::transport) mod tests {
     use super::*;
     #[cfg(feature = "http-server")]
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn http_token_display() {
@@ -2858,7 +2691,7 @@ pub(in crate::transport) mod tests {
             got.extend(batch.records.into_iter().map(|r| r.payload));
         }
         let in_flight = receiver.in_flight.as_ref().expect("receiving");
-        let budget_whole = in_flight.available_permits() == config.max_in_flight_bytes;
+        let budget_whole = in_flight.available() == config.max_in_flight_bytes;
         receiver.close().await.unwrap();
         (status, answer, got, budget_whole)
     }
@@ -2955,7 +2788,7 @@ pub(in crate::transport) mod tests {
         );
         let in_flight = receiver.in_flight.as_ref().expect("receiving");
         assert_eq!(
-            in_flight.available_permits(),
+            in_flight.available(),
             receiver_config(0).max_in_flight_bytes
         );
         receiver.close().await.unwrap();
@@ -3265,6 +3098,110 @@ pub(in crate::transport) mod tests {
             String::from_utf8_lossy(&text)
         );
         receiver.close().await.unwrap();
+    }
+
+    /// scalo's own sender and receiver agree on every framing and codec, over
+    /// TLS with a token, and a send ends as the app releases its records.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_sender_and_a_receiver_agree_on_every_framing_and_codec() {
+        use crate::compression::Codec;
+        use crate::tls::test_pki::{TestCa, write};
+        use crate::tls::{ClientTlsConfig, ServerTlsConfig, TrustChoice};
+        use crate::transport::{Record, RecordMeta};
+
+        let ca = TestCa::new("http pair ca");
+        let leaf = ca.server("http");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            write(&path, text);
+            path
+        };
+        let trusted = path("ca.pem", &ca.pem());
+        let cert = path("cert.pem", &leaf.cert_pem);
+        let key = path("key.pem", &leaf.key_pem);
+        let token = "alpha-token-0123456";
+        let records = |payloads: [&'static str; 3]| {
+            payloads.map(|payload| Record {
+                payload: payload.into(),
+                key: None,
+                headers: Vec::new(),
+                metadata: RecordMeta {
+                    timestamp_ms: None,
+                    format: PayloadFormat::Json,
+                },
+            })
+        };
+        let json = records(["{\"n\":0}", "{\"n\":1}", "{\"n\":2}"]);
+        let syslog = records(["<14>zero", "<14>one", "<14>two"]);
+        for framing in crate::framing::BUILT_IN {
+            let mut receiving = HttpTransportConfig {
+                recv_tls: Some(Box::new(ServerTlsConfig {
+                    reload_interval_secs: 0,
+                    ..ServerTlsConfig::from_files(cert.clone(), key.clone())
+                })),
+                recv_auth: HttpReceiveAuth::Bearer {
+                    tokens: vec![token.into()],
+                },
+                ..receiver_config(100)
+            };
+            receiving.framing.framing_type = (*framing).to_string();
+            let receiver = HttpTransport::builder(&receiving)
+                .acknowledgements(AcknowledgementsConfig::new(true))
+                .armed(true)
+                .start()
+                .await
+                .expect("receiver");
+            let port = receiver.local_addr().expect("bound").port();
+            for codec in [Codec::None, Codec::Gzip, Codec::Zstd] {
+                let mut sending =
+                    HttpTransportConfig::sender(&format!("https://localhost:{port}/ingest"));
+                sending.framing = receiving.framing.clone();
+                sending.compression = Compression::new(codec);
+                sending.auth = HttpAuth::Bearer {
+                    token: token.into(),
+                };
+                sending.tls = ClientTlsConfig {
+                    trust: TrustChoice::Bundle,
+                    ca_paths: vec![trusted.clone()],
+                    ..ClientTlsConfig::default()
+                };
+                let sender = HttpTransport::new(&sending).await.expect("sender");
+                let block = match *framing {
+                    // One record a request.
+                    "single" => &json[..1],
+                    // It counts syslog lines alone.
+                    "octet_counting" => &syslog[..],
+                    _ => &json[..],
+                };
+                for (status, is_stored) in [
+                    (DeliveryStatus::Errored, false),
+                    (DeliveryStatus::Delivered, true),
+                ] {
+                    let case = format!("{framing} {codec} {status:?}");
+                    let serving = async {
+                        let batch = recv_n(&receiver, block.len()).await;
+                        receiver
+                            .release(&batch.commit_tokens, status)
+                            .await
+                            .unwrap();
+                        batch.records
+                    };
+                    let both = async { tokio::join!(sender.send_batch(block), serving) };
+                    let (got, records) =
+                        tokio::time::timeout(std::time::Duration::from_secs(20), both)
+                            .await
+                            .unwrap_or_else(|_| panic!("{case}: no answer"));
+                    assert_eq!(got.is_ok(), is_stored, "{case}: {got:?}");
+                    assert!(is_stored || !matches!(got, SendResult::Reject(_)), "{case}");
+                    let payloads = |records: &[Record]| -> Vec<bytes::Bytes> {
+                        records.iter().map(|r| r.payload.clone()).collect()
+                    };
+                    assert_eq!(payloads(&records), payloads(block), "{case}");
+                }
+            }
+        }
     }
 
     /// A `recv_key_param` that no capture carries, and a `recv_auth` that
@@ -3680,18 +3617,16 @@ pub(in crate::transport) mod tests {
     #[cfg(feature = "http-server")]
     #[tokio::test]
     async fn a_closed_queue_answers_retryable_503() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        rx.close();
+        let (intake, mut inbox) = super::super::request_queue::channel(4, None);
+        inbox.close();
         let state = ReceiverState {
             auth: None,
             key_param: None,
-            sender: tx,
-            sequence: Arc::new(AtomicU64::new(0)),
-            in_flight: Arc::new(tokio::sync::Semaphore::new(1024)),
+            intake,
+            in_flight: InFlightBudget::new(1024).unwrap(),
             max_body_bytes: 1024,
             split: split::BodySplit::Single,
             decoders: Arc::new(BodyDecoders::new().expect("decoders")),
-            pending: None,
             #[cfg(feature = "governor")]
             pressure: None,
         };
@@ -3874,7 +3809,7 @@ pub(in crate::transport) mod tests {
         // The handler reserves when it reads the head, which a busy host can delay.
         let in_flight = receiver.in_flight.as_ref().expect("receiving");
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while in_flight.available_permits() == 64 {
+            while in_flight.available() == 64 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })

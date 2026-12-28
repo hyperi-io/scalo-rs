@@ -13,9 +13,47 @@ use std::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpSocket};
 
+use super::error::{TransportError, TransportResult};
+
 /// The receive buffer a scalo receiver asks for when a pressure governor or a
 /// memory guard is attached and its config sets none: 128 KiB.
 pub const GUARDED_RECV_BUFFER_BYTES: u32 = 128 * 1024;
+
+/// The rule every scalo listener has on plaintext: in production, a listener
+/// off loopback has TLS or says that it goes without.
+///
+/// `is_production` is [`crate::env::is_production`]'s answer, passed in so a
+/// caller can test both. An app that binds its own listener calls this with
+/// its own config.
+///
+/// # Errors
+///
+/// `TransportError::Config` when `listen` would take data unencrypted.
+pub fn check_listen(
+    listen: &str,
+    has_tls: bool,
+    allow_insecure_transport: bool,
+    is_production: bool,
+) -> TransportResult<()> {
+    if !is_production || has_tls || allow_insecure_transport || is_loopback(listen) {
+        return Ok(());
+    }
+    Err(TransportError::Config(
+        "a listener with no TLS receives data unencrypted and is not permitted in production \
+         -- set its TLS section, or set allow_insecure_transport=true to deliberately opt in \
+         (e.g. mesh-encrypted in-cluster traffic)"
+            .to_string(),
+    ))
+}
+
+/// Whether `listen` names loopback, so its traffic never leaves the host: an IP
+/// in 127.0.0.0/8, `::1` or `localhost`. The bind rejects `localhost`, which isn't
+/// an IP.
+fn is_loopback(listen: &str) -> bool {
+    listen
+        .rsplit_once(':')
+        .is_some_and(|(host, _)| crate::loopback::is_loopback(host))
+}
 
 /// The pending connections `TcpListener::bind` asks for.
 const BACKLOG: u32 = 128;
@@ -80,7 +118,10 @@ pub(super) fn cut_short(asked: u64, reported: u64) -> Option<u64> {
 /// [`GUARDED_RECV_BUFFER_BYTES`] when `guarded`.
 #[cfg(any(
     feature = "transport-grpc",
-    all(feature = "transport-http", feature = "http-server"),
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    ),
     feature = "transport-syslog"
 ))]
 pub(crate) fn recv_buffer(configured: Option<u32>, guarded: bool) -> Option<u32> {

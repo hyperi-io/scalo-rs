@@ -303,15 +303,16 @@ fn block() -> Vec<Record> {
     ]
 }
 
-/// Check the records, the header and the resource the collector got.
-fn check_seen(case: &str, seen: &Seen, records: usize, gzip: bool) {
-    assert_eq!(seen.requests.len(), 1, "{case}: one request per block");
+/// Check the header and compression of the `requests` the collector got, and
+/// the records and the resource in the first.
+fn check_seen(case: &str, seen: &Seen, requests: usize, records: usize, gzip: bool) {
+    assert_eq!(seen.requests.len(), requests, "{case}: requests");
     assert_eq!(
         seen.tenant,
-        vec![Some("blue".to_string())],
+        vec![Some("blue".to_string()); requests],
         "{case}: header"
     );
-    assert_eq!(seen.gzip, vec![gzip], "{case}: compression");
+    assert_eq!(seen.gzip, vec![gzip; requests], "{case}: compression");
     let logs = &seen.requests[0].resource_logs[0];
     let service = logs.resource.as_ref().and_then(|r| {
         r.attributes
@@ -398,8 +399,10 @@ struct Case {
     want: &'static str,
     /// Text the result's error carries.
     detail: &'static str,
-    /// Records the collector gets, 0 when it records nothing.
+    /// Records in the first request, 0 when the collector gets none.
     records: usize,
+    /// Requests the block goes out as.
+    requests: usize,
 }
 
 const fn case(
@@ -422,6 +425,7 @@ const fn case(
         want,
         detail: "",
         records,
+        requests: 1,
     }
 }
 
@@ -608,12 +612,16 @@ const CASES: &[Case] = &[
         detail: "400 Bad Request: bad record",
         ..case("http 400", HTTP, Answer::Http(400, None), "Reject(Send")
     },
-    case(
-        "http 413",
-        HTTP,
-        Answer::Http(413, None),
-        "Reject(MessageTooLarge",
-    ),
+    Case {
+        // 3 records, then 1 and 2, then the 2 on their own.
+        requests: 5,
+        ..case(
+            "http 413",
+            HTTP,
+            Answer::Http(413, None),
+            "Reject(MessageTooLarge",
+        )
+    },
     case("http 500", HTTP, Answer::Http(500, None), "Reject(Send"),
     case("http 401", HTTP, Answer::Http(401, None), "Fatal(Config"),
     case("http 302", HTTP, Answer::Http(302, None), "Fatal(Config"),
@@ -742,7 +750,8 @@ async fn endpoint(case: &Case, seen: &Shared, ca: &TestCa, pinned: &Leaf) -> Str
 }
 
 /// Every answer a collector gives, per protocol, maps onto the result the
-/// caller acts on, and the collector gets the block as one request.
+/// caller acts on, and the collector gets the block as one request, or in
+/// halves when it finds it too big.
 #[tokio::test]
 async fn each_collector_answer_maps_onto_a_send_result() {
     let ca = TestCa::new("otlp test CA");
@@ -815,7 +824,7 @@ async fn each_collector_answer_maps_onto_a_send_result() {
         );
         if case.records > 0 {
             let seen = seen.lock().unwrap();
-            check_seen(case.name, &seen, case.records, gzip);
+            check_seen(case.name, &seen, case.requests, case.records, gzip);
         }
     }
 }
@@ -1030,7 +1039,7 @@ const METRIC_CASES: &[MetricCase] = &[
         GRPC,
         Answer::Partial(2),
         false,
-        Some("rejected 2 data points: two were bad"),
+        Some("data points: two were bad"),
     ),
     (
         "grpc unavailable",
@@ -1067,7 +1076,7 @@ const METRIC_CASES: &[MetricCase] = &[
         HTTP,
         Answer::Partial(2),
         false,
-        Some("rejected 2 data points: two were bad"),
+        Some("data points: two were bad"),
     ),
     (
         "http 503 with Retry-After",

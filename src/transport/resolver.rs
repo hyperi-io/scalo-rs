@@ -7,7 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! [`ConnectResolver`]: the address a transport dials for an endpoint's host,
-//! asked at every connect in place of DNS. The HTTP, gRPC and syslog
+//! asked at every connect in place of DNS. The HTTP, gRPC, OTLP and syslog
 //! transports take one through their builders, and the Vector client through
 //! `with_resolver`.
 
@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 /// default when the answer's port is 0. An endpoint whose host is an IP address
 /// is dialled as written, without asking.
 ///
-/// The HTTP, gRPC and Vector clients keep no connection between sends when given a
+/// The HTTP, gRPC, OTLP and Vector clients keep no connection between sends when given a
 /// resolver, so a changed answer takes effect at the next send rather than
 /// whenever a kept connection drops. Each send pays a TCP and TLS handshake
 /// for that. The syslog sender asks before every batch instead, and keeps its
@@ -36,13 +36,18 @@ pub trait ConnectResolver: Send + Sync {
     fn resolve(&self, host: &str) -> Option<SocketAddr>;
 }
 
-#[cfg(any(feature = "transport-http", feature = "transport-grpc"))]
+#[cfg(any(
+    feature = "transport-http",
+    feature = "transport-grpc",
+    feature = "transport-otlp"
+))]
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The connect error for a host the resolver has no answer for.
 #[cfg(any(
     feature = "transport-http",
     feature = "transport-grpc",
+    feature = "transport-otlp",
     feature = "transport-syslog"
 ))]
 fn unanswered(host: &str) -> String {
@@ -57,7 +62,11 @@ fn unanswered(host: &str) -> String {
 /// # Errors
 ///
 /// When `resolver` has no answer for `host`.
-#[cfg(any(feature = "transport-grpc", feature = "transport-syslog"))]
+#[cfg(any(
+    feature = "transport-grpc",
+    feature = "transport-otlp",
+    feature = "transport-syslog"
+))]
 pub(crate) fn dial_address(
     resolver: &dyn ConnectResolver,
     host: &str,
@@ -86,6 +95,7 @@ pub(crate) fn dial_address(
 #[cfg(any(
     feature = "transport-http",
     feature = "transport-grpc",
+    feature = "transport-otlp",
     feature = "transport-syslog"
 ))]
 pub(crate) fn refuse_proxy(
@@ -103,10 +113,10 @@ pub(crate) fn refuse_proxy(
 }
 
 /// A [`ConnectResolver`] as reqwest's resolver, which applies the port rule.
-#[cfg(feature = "transport-http")]
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 pub(crate) struct ReqwestResolver(pub(crate) std::sync::Arc<dyn ConnectResolver>);
 
-#[cfg(feature = "transport-http")]
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 impl reqwest::dns::Resolve for ReqwestResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let answer = self
@@ -120,7 +130,7 @@ impl reqwest::dns::Resolve for ReqwestResolver {
 
 /// A [`ConnectResolver`] where a gRPC channel dials, with the port rule
 /// applied.
-#[cfg(feature = "transport-grpc")]
+#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
 #[derive(Clone)]
 pub(crate) struct ResolvedDial {
     resolver: std::sync::Arc<dyn ConnectResolver>,
@@ -128,7 +138,7 @@ pub(crate) struct ResolvedDial {
     named_port: Option<u16>,
 }
 
-#[cfg(feature = "transport-grpc")]
+#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
 impl ResolvedDial {
     /// Dials for `endpoint`, the URL calls name.
     pub(crate) fn new(resolver: std::sync::Arc<dyn ConnectResolver>, endpoint: &http::Uri) -> Self {
@@ -159,7 +169,7 @@ impl ResolvedDial {
     }
 }
 
-#[cfg(feature = "transport-grpc")]
+#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
 fn default_port(uri: &http::Uri) -> u16 {
     if uri.scheme_str() == Some("https") {
         443

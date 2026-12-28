@@ -23,7 +23,7 @@ use crate::transport::proxy::ProxyConfig;
 #[cfg(all(feature = "transport-proxy-test-support", unix))]
 use crate::transport::proxy::squid::{Squid, TARGET_HOST, USER};
 use crate::transport::proxy::test_front::tls_front;
-use crate::transport::traits::TransportSender;
+use crate::transport::traits::{TransportBase as _, TransportSender};
 use crate::transport::types::{PayloadFormat, SendResult};
 use crate::transport::{Record, RecordMeta};
 
@@ -643,6 +643,51 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
         ..HttpTransportConfig::sender("http://127.0.0.1:9")
     };
     assert!(build_error(&bad).await.contains("success_status 42"));
+}
+
+/// A 2xx left out of `success_status` is a link fault that names the status and
+/// fails readiness, until a send is stored.
+#[tokio::test]
+async fn an_unlisted_success_is_a_named_link_fault() {
+    use crate::transport::LinkFault;
+
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(202));
+    let answers = Arc::clone(&status);
+    let server =
+        Server::start(move |_| reply(answers.load(std::sync::atomic::Ordering::Relaxed), &[]))
+            .await;
+    let config = HttpTransportConfig {
+        success_status: vec![200],
+        ..HttpTransportConfig::sender(&server.url())
+    };
+    let sender = sender(&config).await;
+    // (status, wanted, the fault after it)
+    let rows = [
+        (
+            202,
+            Got::Backpressured,
+            Some(LinkFault::StatusNotStored(202)),
+        ),
+        (
+            503,
+            Got::Backpressured,
+            Some(LinkFault::StatusNotStored(202)),
+        ),
+        (
+            204,
+            Got::Backpressured,
+            Some(LinkFault::StatusNotStored(204)),
+        ),
+        (200, Got::Ok, None),
+        (503, Got::Backpressured, None),
+    ];
+    for (answer, want, fault) in rows {
+        status.store(answer, std::sync::atomic::Ordering::Relaxed);
+        let result = sender.send("ingest", "{}".into()).await;
+        assert_eq!(got(&result), want, "HTTP {answer}: {result:?}");
+        assert_eq!(sender.link_fault(), fault, "HTTP {answer}");
+        assert_eq!(sender.is_healthy(), fault.is_none(), "HTTP {answer}");
+    }
 }
 
 /// Endpoints are tried in order, from the first on every send, until one

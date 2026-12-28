@@ -1,0 +1,1161 @@
+// Project:   scalo
+// File:      src/transport/otlp/receive/tests.rs
+// Purpose:   OTLP received from scalo's own sender and from hostile ones
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::io::Write as _;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use bytes::{BufMut as _, Bytes, BytesMut};
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+use http::{HeaderMap, HeaderName, HeaderValue, Request};
+use hyper::body::Body as _;
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::{
+    AnyValue, ArrayValue, InstrumentationScope, KeyValue, KeyValueList, any_value::Value,
+};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+use opentelemetry_proto::tonic::metrics::v1 as metrics;
+use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1 as trace;
+use prost::Message as _;
+use tower::ServiceExt as _;
+
+use super::super::{OtlpConfig, OtlpProtocol, OtlpTransport, SEVERITY_HEADER, StoredCount};
+use super::decode::count_entries;
+use super::tokens::Tokens;
+use super::{
+    OtlpAnswer, OtlpBodyKind, OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpHandler,
+    OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpRequest, OtlpService, OtlpSignal, ReceiveToken,
+    TRACE_ID_HEADER, body_bytes, log_records,
+};
+use crate::compression::{Codec, Compression};
+use crate::tls::PeerCertificate;
+use crate::tls::test_pki::TestCa;
+use crate::transport::{
+    DeliveryStatus, InFlightBudget, LinkFault, PayloadFormat, Record, RecordMeta, SendResult,
+    TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError, TransportReceiver as _,
+    TransportSender as _,
+};
+
+const PROTOCOLS: [OtlpProtocol; 2] = [OtlpProtocol::Grpc, OtlpProtocol::Http];
+const GRPC_LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+
+fn counted() -> StoredCount {
+    StoredCount {
+        sent_header: "x-sent".to_string(),
+        stored_header: "x-stored".to_string(),
+    }
+}
+
+fn listening() -> OtlpListenConfig {
+    OtlpListenConfig {
+        address: "127.0.0.1:0".to_string(),
+        ..OtlpListenConfig::default()
+    }
+}
+
+fn sender(protocol: OtlpProtocol, receiver: &OtlpReceiver, codec: Codec) -> OtlpTransport {
+    OtlpTransport::new(&OtlpConfig {
+        endpoint: format!("http://{}", receiver.local_addr()),
+        protocol,
+        compression: Compression::new(codec),
+        stored_count: Some(counted()),
+        ..OtlpConfig::default()
+    })
+    .unwrap()
+}
+
+fn text(payload: &str) -> Record {
+    Record {
+        payload: Bytes::copy_from_slice(payload.as_bytes()),
+        key: None,
+        headers: Vec::new(),
+        metadata: RecordMeta {
+            timestamp_ms: None,
+            format: PayloadFormat::Json,
+        },
+    }
+}
+
+/// An app that answers each request from a function.
+struct App<F>(F);
+
+impl<F: Fn(OtlpRequest) -> OtlpAnswer + Send + Sync + 'static> OtlpHandler for App<F> {
+    async fn receive(&self, request: OtlpRequest) -> OtlpAnswer {
+        (self.0)(request)
+    }
+}
+
+/// What a request was answered with, its code the HTTP status or `grpc-status`.
+#[derive(Debug)]
+struct Answered {
+    code: u16,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+async fn call(router: Router, request: Request<Body>) -> Answered {
+    let is_grpc = request.uri().path() == GRPC_LOGS;
+    let response = router.oneshot(request).await.unwrap();
+    let (parts, mut body) = response.into_parts();
+    let (mut whole, mut trailers) = (BytesMut::new(), HeaderMap::new());
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        match frame.unwrap().into_data() {
+            Ok(data) => whole.put(data),
+            Err(last) => trailers = last.into_trailers().unwrap(),
+        }
+    }
+    let status = trailers
+        .get("grpc-status")
+        .or_else(|| parts.headers.get("grpc-status"));
+    let code = match status {
+        Some(status) if is_grpc => status.to_str().unwrap().parse().unwrap(),
+        _ => parts.status.as_u16(),
+    };
+    Answered {
+        code,
+        headers: parts.headers,
+        body: whole.freeze(),
+    }
+}
+
+/// `message` framed as one gRPC message.
+fn framed(message: &[u8], is_compressed: bool) -> Bytes {
+    let mut body = BytesMut::new();
+    body.put_u8(u8::from(is_compressed));
+    body.put_u32(u32::try_from(message.len()).unwrap());
+    body.put_slice(message);
+    body.freeze()
+}
+
+/// A logs request holding `message`, compressed by `coding` already.
+fn logs_request(protocol: OtlpProtocol, message: &[u8], coding: Option<&str>) -> Request<Body> {
+    let (path, content_type, coding_header, body) = match protocol {
+        OtlpProtocol::Grpc => (
+            GRPC_LOGS,
+            "application/grpc",
+            HeaderName::from_static("grpc-encoding"),
+            framed(message, coding.is_some()),
+        ),
+        OtlpProtocol::Http => (
+            "/v1/logs",
+            "application/x-protobuf",
+            CONTENT_ENCODING,
+            Bytes::copy_from_slice(message),
+        ),
+    };
+    let mut request = Request::post(path).header(CONTENT_TYPE, content_type);
+    if let Some(coding) = coding {
+        request = request.header(coding_header, coding);
+    }
+    request.body(Body::from(body)).unwrap()
+}
+
+fn gzip(plain: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(plain).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// A logs request of `count` records, the shortest there is.
+fn empty_logs(count: usize) -> Vec<u8> {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord::default(); count],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+/// A logs request whose one body nests `levels` lists.
+fn nested_logs(levels: usize) -> Vec<u8> {
+    let field = |tag: u8, body: &[u8]| {
+        let mut out = vec![tag << 3 | 2];
+        prost::encoding::encode_varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    };
+    // AnyValue.array_value is field 5 and ArrayValue.values field 1.
+    let value = (0..levels).fold(Vec::new(), |inner, _| field(5, &field(1, &inner)));
+    field(1, &field(2, &field(2, &field(5, &value))))
+}
+
+/// Records sent by the transport arrive as they left, and the send is `Ok`
+/// only once the app has released them.
+#[tokio::test]
+async fn a_send_ends_when_the_receivers_app_releases_it() {
+    for protocol in PROTOCOLS {
+        for codec in [Codec::None, Codec::Gzip] {
+            let case = format!("{protocol:?} {codec}");
+            let config = OtlpListenConfig {
+                stored_count: Some(counted()),
+                ..listening()
+            };
+            let receiver = OtlpReceiver::builder(&config)
+                .armed(true)
+                .start()
+                .await
+                .unwrap();
+            let sender = sender(protocol, &receiver, codec);
+            let sent = vec![
+                Record {
+                    headers: vec![
+                        (Arc::from(SEVERITY_HEADER), Bytes::from("WARN")),
+                        (Arc::from("site"), Bytes::from("north")),
+                        (
+                            Arc::from(TIME_UNIX_NANO_HEADER),
+                            Bytes::from("1766880000123456789"),
+                        ),
+                    ],
+                    ..text("{\"a\":1}")
+                },
+                Record {
+                    payload: Bytes::from_static(&[0xff, 0x00, 0x01]),
+                    metadata: RecordMeta {
+                        timestamp_ms: Some(1_766_880_000_123),
+                        ..text("").metadata
+                    },
+                    ..text("")
+                },
+            ];
+            for (outcome, want) in [
+                (DeliveryStatus::Errored, "Backpressured"),
+                (DeliveryStatus::Delivered, "Ok"),
+                (DeliveryStatus::Rejected, "Ok"),
+            ] {
+                let sending = sender.send_batch(&sent);
+                let serving = async {
+                    let mut tokens = Vec::new();
+                    let mut records = Vec::new();
+                    while records.len() < sent.len() {
+                        let batch = receiver.recv(1).await.unwrap();
+                        records.extend(batch.records);
+                        tokens.extend(batch.commit_tokens);
+                    }
+                    receiver.release(&tokens[..1], outcome).await.unwrap();
+                    assert!(receiver.hold_deadline(&tokens).is_some(), "{case}: held");
+                    receiver.release(&tokens[1..], outcome).await.unwrap();
+                    records
+                };
+                let (got, records) = tokio::join!(sending, serving);
+                assert_eq!(format!("{got:?}"), want, "{case} {outcome:?}");
+
+                assert_eq!(records[0].payload, sent[0].payload, "{case}");
+                for (name, value) in &sent[0].headers {
+                    assert_eq!(records[0].header(name), Some(value), "{case} {name}");
+                }
+                assert_eq!(records[0].metadata.timestamp_ms, Some(1_766_880_000_123));
+                assert!(records[0].header("service.name").is_some(), "{case}");
+                assert_eq!(records[1].payload, sent[1].payload, "{case}");
+                assert_eq!(records[1].metadata.timestamp_ms, Some(1_766_880_000_123));
+                assert_eq!(records[1].header(TIME_UNIX_NANO_HEADER), None, "{case}");
+            }
+            assert_eq!(sender.link_fault(), None, "{case}");
+        }
+    }
+}
+
+/// Records taken into memory are answered with no count, so a sender that
+/// wants one holds its records. An app that never releases them gets the same.
+#[tokio::test]
+async fn records_in_memory_are_never_counted_as_stored() {
+    for protocol in PROTOCOLS {
+        let config = OtlpListenConfig {
+            stored_count: Some(counted()),
+            max_hold_ms: 100,
+            ..listening()
+        };
+        for (is_armed, fault) in [(false, Some(LinkFault::Unconfirmed)), (true, None)] {
+            let receiver = OtlpReceiver::builder(&config)
+                .armed(is_armed)
+                .start()
+                .await
+                .unwrap();
+            let sender = sender(protocol, &receiver, Codec::None);
+            let got = sender.send_batch(&[text("{}")]).await;
+            assert!(matches!(got, SendResult::Backpressured), "{got:?}");
+            assert_eq!(sender.link_fault(), fault, "{protocol:?} armed {is_armed}");
+            assert_eq!(receiver.recv(10).await.unwrap().records.len(), 1);
+        }
+    }
+}
+
+/// A held answer goes out after `close`, and `recv` then ends.
+#[tokio::test]
+async fn a_closed_receiver_answers_what_it_took() {
+    for protocol in PROTOCOLS {
+        let config = OtlpListenConfig {
+            stored_count: Some(counted()),
+            ..listening()
+        };
+        let receiver = OtlpReceiver::builder(&config)
+            .armed(true)
+            .start()
+            .await
+            .unwrap();
+        let sender = sender(protocol, &receiver, Codec::None);
+        let block = [text("1"), text("2")];
+        let serving = async {
+            let mut tokens = receiver.recv(1).await.unwrap().commit_tokens;
+            while tokens.is_empty() {
+                tokens = receiver.recv(1).await.unwrap().commit_tokens;
+            }
+            receiver.close().await.unwrap();
+            assert!(!receiver.is_healthy());
+            tokens.extend(receiver.recv(10).await.unwrap().commit_tokens);
+            assert_eq!(tokens.len(), 2, "{protocol:?}: the rest stays for recv");
+            receiver
+                .release(&tokens, DeliveryStatus::Delivered)
+                .await
+                .unwrap();
+        };
+        let (got, ()) = tokio::join!(sender.send_batch(&block), serving);
+        assert!(got.is_ok(), "{protocol:?}: {got:?}");
+        assert!(matches!(
+            receiver.recv(1).await,
+            Err(TransportError::Closed)
+        ));
+    }
+}
+
+/// What a hostile or a broken request is answered, with every reserved byte
+/// given back, on a 64 KiB body limit and 100 entries.
+#[tokio::test]
+async fn a_bad_request_is_refused_and_holds_no_memory() {
+    const LIMIT: usize = 64 * 1024;
+    let good = empty_logs(3);
+    let mut not_utf8 = ExportLogsServiceRequest::decode(&*good).unwrap();
+    not_utf8.resource_logs[0].schema_url = "abcd".to_string();
+    let mut not_utf8 = not_utf8.encode_to_vec();
+    let at = not_utf8.windows(4).position(|w| w == b"abcd").unwrap();
+    not_utf8[at] = 0xff;
+    let rows: [(&str, Vec<u8>, Option<&str>, (u16, u16)); 13] = [
+        ("whole", good.clone(), None, (200, 0)),
+        ("empty", Vec::new(), None, (200, 0)),
+        ("gzip", gzip(&good), Some("gzip"), (200, 0)),
+        ("cut short", good[..good.len() - 1].to_vec(), None, (400, 3)),
+        ("not UTF-8", not_utf8, None, (400, 3)),
+        ("nested in reach", nested_logs(40), None, (200, 0)),
+        ("nested too deep", nested_logs(200), None, (400, 3)),
+        ("too many entries", empty_logs(99), None, (413, 11)),
+        ("too long", vec![0; LIMIT + 1], None, (413, 11)),
+        (
+            "a gzip bomb",
+            gzip(&vec![0; 32 * LIMIT]),
+            Some("gzip"),
+            (413, 11),
+        ),
+        ("not gzip", good.clone(), Some("gzip"), (400, 3)),
+        (
+            "half a gzip",
+            gzip(&good)[..12].to_vec(),
+            Some("gzip"),
+            (400, 3),
+        ),
+        ("an unknown coding", good, Some("br"), (415, 12)),
+    ];
+    let config = OtlpListenConfig {
+        max_body_bytes: LIMIT,
+        max_in_flight_bytes: 4 * LIMIT,
+        max_entries: 100,
+        ..OtlpListenConfig::default()
+    };
+    let budget = InFlightBudget::new(4 * LIMIT).unwrap();
+    let router = OtlpService::builder(&config, App(|_| OtlpAnswer::stored()))
+        .unwrap()
+        .budget(budget.clone())
+        .build()
+        .router();
+    for (name, body, coding, (http, grpc)) in rows {
+        for (protocol, want) in [(OtlpProtocol::Http, http), (OtlpProtocol::Grpc, grpc)] {
+            let request = logs_request(protocol, &body, coding);
+            let got = call(router.clone(), request).await;
+            assert_eq!(got.code, want, "{name} over {protocol:?}: {got:?}");
+            assert_eq!(budget.available(), 4 * LIMIT, "{name} over {protocol:?}");
+        }
+    }
+}
+
+/// A gRPC body that isn't one message is refused.
+#[tokio::test]
+async fn a_grpc_body_holds_one_message() {
+    let router = OtlpService::new(&OtlpListenConfig::default(), App(|_| OtlpAnswer::stored()))
+        .unwrap()
+        .router();
+    let good = framed(&empty_logs(1), false);
+    let mut false_length = good.to_vec();
+    false_length[4] += 1;
+    let mut unknown_flag = good.to_vec();
+    unknown_flag[0] = 2;
+    for (name, body) in [
+        ("nothing", Vec::new()),
+        ("half a prefix", good[..3].to_vec()),
+        ("a false length", false_length),
+        ("two messages", [&good[..], &good[..]].concat()),
+        ("an unknown flag", unknown_flag),
+        ("no coding named", framed(&gzip(b""), true).to_vec()),
+    ] {
+        let request = Request::post(GRPC_LOGS).body(Body::from(body)).unwrap();
+        assert_eq!(call(router.clone(), request).await.code, 3, "{name}");
+    }
+}
+
+/// A request with no room now is told to try again, and one that would never
+/// fit is told it is too large, so its sender splits it.
+#[tokio::test]
+async fn a_full_budget_is_a_retry_and_a_budget_too_small_is_a_size() {
+    let config = OtlpListenConfig {
+        max_body_bytes: 1024,
+        max_in_flight_bytes: 64 * 1024,
+        ..OtlpListenConfig::default()
+    };
+    let budget = InFlightBudget::new(64 * 1024).unwrap();
+    let router = OtlpService::builder(&config, App(|_| OtlpAnswer::stored()))
+        .unwrap()
+        .budget(budget.clone())
+        .build()
+        .router();
+    for protocol in PROTOCOLS {
+        let (busy, too_large) = match protocol {
+            OtlpProtocol::Grpc => (14, 11),
+            OtlpProtocol::Http => (503, 413),
+        };
+        for (body, coding) in [
+            (empty_logs(20), None),
+            (gzip(&empty_logs(20)), Some("gzip")),
+        ] {
+            for left in [0, 100, 2000] {
+                let held = budget.try_reserve(64 * 1024 - left).unwrap();
+                let got = call(router.clone(), logs_request(protocol, &body, coding)).await;
+                assert_eq!(got.code, busy, "{protocol:?} {left} left: {got:?}");
+                if protocol == OtlpProtocol::Http {
+                    assert_eq!(got.headers[RETRY_AFTER], "1", "{left} left");
+                }
+                drop(held);
+            }
+            let got = call(router.clone(), logs_request(protocol, &body, coding)).await;
+            assert!(matches!(got.code, 0 | 200), "{protocol:?}: {got:?}");
+        }
+        let got = call(
+            router.clone(),
+            logs_request(protocol, &empty_logs(400), None),
+        )
+        .await;
+        assert_eq!(got.code, too_large, "{protocol:?}: {got:?}");
+        assert_eq!(budget.available(), 64 * 1024, "{protocol:?}");
+    }
+}
+
+/// Each answer an app gives, as the sender reads it.
+#[tokio::test]
+async fn each_answer_reaches_the_sender() {
+    type Say = fn() -> OtlpAnswer;
+    // the answer, its HTTP status, its gRPC code, and the count stored of 3
+    let rows: [(Say, u16, u16, Option<&str>); 5] = [
+        (OtlpAnswer::stored, 200, 0, Some("3")),
+        (|| OtlpAnswer::partial(1, "one is bad"), 200, 0, Some("2")),
+        (
+            || OtlpAnswer::busy(Some(Duration::from_millis(1500))),
+            503,
+            14,
+            None,
+        ),
+        (|| OtlpAnswer::too_large("by half"), 413, 11, None),
+        (|| OtlpAnswer::refused("no such site"), 400, 3, None),
+    ];
+    let config = OtlpListenConfig {
+        stored_count: Some(counted()),
+        ..OtlpListenConfig::default()
+    };
+    let name = HeaderName::from_static("x-seen");
+    for (say, http, grpc, stored) in rows {
+        let header = name.clone();
+        let app = App(move |request: OtlpRequest| {
+            let seen = request.headers["x-ask"].clone();
+            say().header(header.clone(), seen)
+        });
+        let router = OtlpService::new(&config, app).unwrap().router();
+        for (protocol, want) in [(OtlpProtocol::Http, http), (OtlpProtocol::Grpc, grpc)] {
+            for is_counted in [true, false] {
+                let mut request = logs_request(protocol, &empty_logs(3), None);
+                let headers = request.headers_mut();
+                headers.insert("x-ask", HeaderValue::from_static("why"));
+                if is_counted {
+                    headers.insert("x-sent", HeaderValue::from_static("3"));
+                }
+                let got = call(router.clone(), request).await;
+                let case = format!("{:?} over {protocol:?}: {got:?}", say());
+                assert_eq!(got.code, want, "{case}");
+                assert_eq!(got.headers["x-seen"], "why", "{case}");
+                let count = got.headers.get("x-stored").map(|c| c.to_str().unwrap());
+                assert_eq!(count, stored.filter(|_| is_counted), "{case}");
+                if http == 503 && protocol == OtlpProtocol::Http {
+                    assert_eq!(got.headers[RETRY_AFTER], "2", "1.5 s rounds up");
+                }
+                if http == 200 {
+                    let body = match protocol {
+                        OtlpProtocol::Grpc => got.body.slice(5..),
+                        OtlpProtocol::Http => got.body.clone(),
+                    };
+                    let partial = ExportLogsServiceResponse::decode(body)
+                        .unwrap()
+                        .partial_success
+                        .map(|p| (p.rejected_log_records, p.error_message));
+                    let want = (stored == Some("2")).then(|| (1, "one is bad".to_string()));
+                    assert_eq!(partial, want, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// OTLP/JSON is read and answered in JSON, for each signal.
+#[tokio::test]
+async fn json_is_read_and_answered_in_json() {
+    let seen: Arc<Mutex<Vec<OtlpExport>>> = Arc::default();
+    let taken = Arc::clone(&seen);
+    let app = App(move |request: OtlpRequest| {
+        taken.lock().unwrap().push(request.export);
+        OtlpAnswer::partial(1, "bad")
+    });
+    let router = OtlpService::new(&OtlpListenConfig::default(), app)
+        .unwrap()
+        .router();
+    let attributes = r#""attributes":[{"key":"k","value":{"stringValue":"v {"}}]"#;
+    for (path, body, signal, field) in [
+        (
+            "/v1/logs",
+            format!(
+                r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{{{attributes}}}]}}]}}]}}"#
+            ),
+            OtlpSignal::Logs,
+            "rejectedLogRecords",
+        ),
+        (
+            "/v1/metrics",
+            format!(
+                r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"m","gauge":{{"dataPoints":[{{"asDouble":1.5,{attributes}}}]}}}}]}}]}}]}}"#
+            ),
+            OtlpSignal::Metrics,
+            "rejectedDataPoints",
+        ),
+        (
+            "/v1/traces",
+            format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"name":"s",{attributes}}}]}}]}}]}}"#
+            ),
+            OtlpSignal::Traces,
+            "rejectedSpans",
+        ),
+    ] {
+        let request = Request::post(path)
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(Body::from(body))
+            .unwrap();
+        let got = call(router.clone(), request).await;
+        assert_eq!(got.code, 200, "{path}: {got:?}");
+        let answer: serde_json::Value = serde_json::from_slice(&got.body).unwrap();
+        let partial = &answer["partialSuccess"];
+        assert_eq!(partial["errorMessage"], "bad", "{answer}");
+        assert!(!partial[field].is_null(), "{answer}");
+        let export = seen.lock().unwrap().pop().unwrap();
+        assert_eq!((export.signal(), export.len()), (signal, 1), "{path}");
+    }
+    for content_type in [None, Some("text/plain")] {
+        let mut request = Request::post("/v1/logs");
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        let got = call(router.clone(), request.body(Body::from("{}")).unwrap()).await;
+        assert_eq!(got.code, 415, "{content_type:?}");
+    }
+}
+
+/// Every message that decodes into a `Vec` entry is counted, whichever signal
+/// it is in, and nesting is stopped before the decoder.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one request of each signal, with every field"
+)]
+fn every_repeated_entry_is_counted() {
+    // The attribute, the key in its map, and that key's two values.
+    const ATTRIBUTE: usize = 4;
+    // The resource's block, the scope's block, and an attribute on each.
+    const AROUND: usize = 2 + 2 * ATTRIBUTE;
+    // A point, its attribute, its exemplar and that one's attribute.
+    const POINT: usize = 2 + 2 * ATTRIBUTE;
+    let attribute = || KeyValue {
+        key: "k".to_string(),
+        value: Some(AnyValue {
+            value: Some(Value::KvlistValue(KeyValueList {
+                values: vec![KeyValue {
+                    key: "list".to_string(),
+                    value: Some(AnyValue {
+                        value: Some(Value::ArrayValue(ArrayValue {
+                            values: vec![AnyValue::default(); 2],
+                        })),
+                    }),
+                    ..KeyValue::default()
+                }],
+            })),
+        }),
+        ..KeyValue::default()
+    };
+    let resource = Some(Resource {
+        attributes: vec![attribute()],
+        ..Resource::default()
+    });
+    let scope = Some(InstrumentationScope {
+        attributes: vec![attribute()],
+        ..InstrumentationScope::default()
+    });
+
+    let logs = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: resource.clone(),
+            scope_logs: vec![ScopeLogs {
+                scope: scope.clone(),
+                log_records: vec![LogRecord {
+                    body: attribute().value,
+                    attributes: vec![attribute()],
+                    ..LogRecord::default()
+                }],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let exemplars = vec![metrics::Exemplar {
+        filtered_attributes: vec![attribute()],
+        ..metrics::Exemplar::default()
+    }];
+    let numbers = vec![metrics::NumberDataPoint {
+        attributes: vec![attribute()],
+        exemplars: exemplars.clone(),
+        ..metrics::NumberDataPoint::default()
+    }];
+    let metric = |data| metrics::Metric {
+        metadata: vec![attribute()],
+        data: Some(data),
+        ..metrics::Metric::default()
+    };
+    let points = ExportMetricsServiceRequest {
+        resource_metrics: vec![metrics::ResourceMetrics {
+            resource: resource.clone(),
+            scope_metrics: vec![metrics::ScopeMetrics {
+                scope: scope.clone(),
+                metrics: vec![
+                    metric(metrics::metric::Data::Gauge(metrics::Gauge {
+                        data_points: numbers.clone(),
+                    })),
+                    metric(metrics::metric::Data::Sum(metrics::Sum {
+                        data_points: numbers,
+                        ..metrics::Sum::default()
+                    })),
+                    metric(metrics::metric::Data::Histogram(metrics::Histogram {
+                        data_points: vec![metrics::HistogramDataPoint {
+                            attributes: vec![attribute()],
+                            exemplars: exemplars.clone(),
+                            ..metrics::HistogramDataPoint::default()
+                        }],
+                        ..metrics::Histogram::default()
+                    })),
+                    metric(metrics::metric::Data::ExponentialHistogram(
+                        metrics::ExponentialHistogram {
+                            data_points: vec![metrics::ExponentialHistogramDataPoint {
+                                attributes: vec![attribute()],
+                                exemplars,
+                                ..metrics::ExponentialHistogramDataPoint::default()
+                            }],
+                            ..metrics::ExponentialHistogram::default()
+                        },
+                    )),
+                    metric(metrics::metric::Data::Summary(metrics::Summary {
+                        data_points: vec![metrics::SummaryDataPoint {
+                            attributes: vec![attribute()],
+                            quantile_values: vec![
+                                metrics::summary_data_point::ValueAtQuantile::default();
+                                3
+                            ],
+                            ..metrics::SummaryDataPoint::default()
+                        }],
+                    })),
+                ],
+                ..metrics::ScopeMetrics::default()
+            }],
+            ..metrics::ResourceMetrics::default()
+        }],
+    };
+    let spans = ExportTraceServiceRequest {
+        resource_spans: vec![trace::ResourceSpans {
+            resource,
+            scope_spans: vec![trace::ScopeSpans {
+                scope,
+                spans: vec![trace::Span {
+                    attributes: vec![attribute()],
+                    events: vec![trace::span::Event {
+                        attributes: vec![attribute()],
+                        ..trace::span::Event::default()
+                    }],
+                    links: vec![trace::span::Link {
+                        attributes: vec![attribute()],
+                        ..trace::span::Link::default()
+                    }],
+                    ..trace::Span::default()
+                }],
+                ..trace::ScopeSpans::default()
+            }],
+            ..trace::ResourceSpans::default()
+        }],
+    };
+    let metric_entries = 1 + ATTRIBUTE;
+    for (signal, body, want) in [
+        // The body's map has its key and two values.
+        (
+            OtlpSignal::Logs,
+            logs.encode_to_vec(),
+            AROUND + 1 + ATTRIBUTE + (ATTRIBUTE - 1),
+        ),
+        (
+            OtlpSignal::Metrics,
+            points.encode_to_vec(),
+            AROUND + 5 * metric_entries + 4 * POINT + (1 + ATTRIBUTE + 3),
+        ),
+        (
+            OtlpSignal::Traces,
+            spans.encode_to_vec(),
+            AROUND + 3 + 3 * ATTRIBUTE,
+        ),
+    ] {
+        let count = |max| count_entries(signal, OtlpEncoding::Protobuf, &body, max);
+        assert_eq!(count(want), Ok(want), "{signal:?}");
+        let over = OtlpDecodeError::TooManyEntries {
+            entries: want,
+            max: want - 1,
+        };
+        assert_eq!(count(want - 1), Err(over), "{signal:?}");
+        let export = OtlpExport::decode(signal, OtlpEncoding::Protobuf, &body, want).unwrap();
+        assert_eq!(export.signal(), signal);
+    }
+
+    let json = "[".repeat(100_000);
+    let refused = OtlpExport::decode(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 10);
+    assert!(matches!(refused, Err(OtlpDecodeError::Malformed(_))));
+}
+
+/// The tokens a request may come with, and whose each is, across a change of
+/// the file.
+#[tokio::test]
+async fn a_token_is_matched_and_its_file_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokens");
+    let (old, new) = ("o".repeat(40), "n".repeat(40));
+    crate::tls::test_pki::write(&path, &format!("{old}\n"));
+    let own = "f".repeat(40);
+    let configured = [
+        ReceiveToken {
+            id: "edge".to_string(),
+            path: Some(path.clone()),
+            ..ReceiveToken::default()
+        },
+        ReceiveToken {
+            id: "hub".to_string(),
+            value: Some(own.clone().into()),
+            ..ReceiveToken::default()
+        },
+    ];
+    let tokens = Tokens::new(&configured, Duration::from_nanos(1))
+        .unwrap()
+        .unwrap();
+    let whose = async |token: &str| {
+        let mut headers = HeaderMap::new();
+        let value = format!("Bearer {token}");
+        headers.insert(AUTHORIZATION, value.parse().unwrap());
+        tokens.check(&headers).await.ok()
+    };
+    assert_eq!(whose(&old).await.as_deref(), Some("edge"));
+    assert_eq!(whose(&own).await.as_deref(), Some("hub"));
+    assert_eq!(whose(&new).await, None);
+    assert!(tokens.check(&HeaderMap::new()).await.is_err());
+
+    crate::tls::test_pki::write(&path, &format!("{new}\n\n {old} \n"));
+    for token in [&old, &new] {
+        assert_eq!(whose(token).await.as_deref(), Some("edge"), "both live");
+    }
+    crate::tls::test_pki::write(&path, "short");
+    assert_eq!(whose(&new).await.as_deref(), Some("edge"), "a weak file");
+    crate::tls::test_pki::write(&path, &new);
+    assert_eq!(whose(&old).await, None, "the old one ends");
+    assert_eq!(whose(&new).await.as_deref(), Some("edge"));
+}
+
+/// A request without a good token is turned down before its body is read.
+#[tokio::test]
+async fn a_request_needs_a_token_when_one_is_set() {
+    let config = OtlpListenConfig {
+        tokens: vec![ReceiveToken {
+            id: "edge".to_string(),
+            value: Some("t".repeat(40).into()),
+            path: None,
+        }],
+        ..OtlpListenConfig::default()
+    };
+    let app = App(|request: OtlpRequest| {
+        assert_eq!(request.token_id.as_deref(), Some("edge"));
+        OtlpAnswer::stored()
+    });
+    let router = OtlpService::new(&config, app).unwrap().router();
+    for (protocol, denied) in [(OtlpProtocol::Http, 401), (OtlpProtocol::Grpc, 16)] {
+        for (token, is_good) in [(None, false), (Some("wrong"), false), (Some("good"), true)] {
+            let mut request = logs_request(protocol, &empty_logs(1), None);
+            if let Some(token) = token {
+                let token = token.replace("good", &"t".repeat(40));
+                let value = format!("Bearer {token}").parse().unwrap();
+                request.headers_mut().insert(AUTHORIZATION, value);
+            }
+            let got = call(router.clone(), request).await;
+            let is_taken = matches!(got.code, 0 | 200);
+            assert_eq!(is_taken, is_good, "{protocol:?} {token:?}: {got:?}");
+            assert!(is_taken || got.code == denied, "{protocol:?}: {got:?}");
+        }
+    }
+}
+
+/// The service sits beside another gRPC service on tonic's server, under the
+/// app's own TLS, and hands over the certificate each client proved.
+#[tokio::test]
+async fn an_apps_own_server_mounts_it_and_says_who_the_client_is() {
+    use opentelemetry_proto::tonic::collector::trace::v1::trace_service_client::TraceServiceClient;
+    use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::{
+        TraceService, TraceServiceServer,
+    };
+
+    struct Beside;
+
+    #[tonic::async_trait]
+    impl TraceService for Beside {
+        async fn export(
+            &self,
+            _: tonic::Request<ExportTraceServiceRequest>,
+        ) -> Result<
+            tonic::Response<
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse,
+            >,
+            tonic::Status,
+        > {
+            Err(tonic::Status::data_loss("the other service"))
+        }
+    }
+
+    let seen: Arc<Mutex<Vec<OtlpPeer>>> = Arc::default();
+    let taken = Arc::clone(&seen);
+    let app = App(move |request: OtlpRequest| {
+        taken.lock().unwrap().push(request.peer);
+        OtlpAnswer::stored()
+    });
+    let config = OtlpListenConfig {
+        stored_count: Some(counted()),
+        ..OtlpListenConfig::default()
+    };
+    let service = OtlpService::builder(&config, app)
+        .unwrap()
+        .signals([OtlpSignal::Logs])
+        .build();
+    let routes =
+        tonic::service::Routes::from(service.router()).add_service(TraceServiceServer::new(Beside));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .accept_http1(true)
+            .add_routes(routes)
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
+    for protocol in PROTOCOLS {
+        let sender = OtlpTransport::new(&OtlpConfig {
+            endpoint: format!("http://{addr}"),
+            protocol,
+            stored_count: Some(counted()),
+            ..OtlpConfig::default()
+        })
+        .unwrap();
+        let got = sender.send_batch(&[text("{}")]).await;
+        assert!(got.is_ok(), "{protocol:?}: {got:?}");
+    }
+    let mut other = TraceServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+    let answer = other.export(ExportTraceServiceRequest::default()).await;
+    assert_eq!(answer.unwrap_err().code(), tonic::Code::DataLoss);
+
+    // The certificate a request's server leaves in its extensions.
+    seen.lock().unwrap().clear();
+    let leaf = TestCa::new("otlp clients").client("agent");
+    let certificate = Arc::new(PeerCertificate::read(&leaf.der));
+    let mut request = logs_request(OtlpProtocol::Http, &empty_logs(1), None);
+    request.extensions_mut().insert(OtlpPeer {
+        addr: None,
+        certificate: Some(Arc::clone(&certificate)),
+    });
+    assert_eq!(call(service.router(), request).await.code, 200);
+    let peer = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(peer.certificate, Some(certificate));
+}
+
+/// A receiver with TLS takes a sender on its CA, over both protocols.
+#[tokio::test]
+async fn a_receiver_with_tls_takes_a_sender_on_its_ca() {
+    use crate::tls::{ClientTlsConfig, ServerTlsConfig, TrustChoice};
+
+    let ca = TestCa::new("otlp receiver");
+    let leaf = ca.server("receiver");
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str, contents: &str| {
+        let path = dir.path().join(name);
+        crate::tls::test_pki::write(&path, contents);
+        path
+    };
+    let cert = path("cert.pem", &leaf.cert_pem);
+    let key = path("key.pem", &leaf.key_pem);
+    let trusted = path("ca.pem", &ca.pem());
+    let receiver = OtlpReceiver::new(&OtlpListenConfig {
+        tls: Some(ServerTlsConfig {
+            reload_interval_secs: 0,
+            ..ServerTlsConfig::from_files(cert, key)
+        }),
+        ..listening()
+    })
+    .await
+    .unwrap();
+    for protocol in PROTOCOLS {
+        let sender = OtlpTransport::new(&OtlpConfig {
+            endpoint: format!("https://localhost:{}", receiver.local_addr().port()),
+            protocol,
+            tls: Some(ClientTlsConfig {
+                trust: TrustChoice::Bundle,
+                ca_paths: vec![trusted.clone()],
+                ..ClientTlsConfig::default()
+            }),
+            connect_to: Some("127.0.0.1".to_string()),
+            ..OtlpConfig::default()
+        })
+        .unwrap();
+        let got = sender.send_batch(&[text("{}")]).await;
+        assert!(got.is_ok(), "{protocol:?}: {got:?}");
+        assert_eq!(receiver.recv(10).await.unwrap().records.len(), 1);
+    }
+}
+
+/// A receiver whose governor holds intake sheds, and takes nothing.
+#[cfg(feature = "governor")]
+#[tokio::test]
+async fn a_receiver_under_pressure_sheds() {
+    use crate::governor::{Hysteresis, Pressure, PressureSource, UnifiedPressure};
+
+    struct Full;
+
+    impl PressureSource for Full {
+        fn name(&self) -> &'static str {
+            "full"
+        }
+
+        fn sample(&self) -> Pressure {
+            Pressure::new(1.0)
+        }
+
+        fn is_hard(&self) -> bool {
+            true
+        }
+    }
+
+    let band = Hysteresis::new(0.8, 0.7).unwrap();
+    let receiver = OtlpReceiver::builder(&listening())
+        .pressure(Arc::new(UnifiedPressure::new(vec![Arc::new(Full)], band)))
+        .start()
+        .await
+        .unwrap();
+    for protocol in PROTOCOLS {
+        let got = sender(protocol, &receiver, Codec::None)
+            .send_batch(&[text("{}")])
+            .await;
+        let wait = Duration::from_secs(1);
+        assert!(
+            matches!(got, SendResult::RetryAfter(after) if after == wait),
+            "{protocol:?}: {got:?}"
+        );
+    }
+    assert_eq!(receiver.recv(10).await.unwrap().records.len(), 0);
+}
+
+/// How each kind of body and attribute becomes a payload or a header.
+#[test]
+fn a_log_record_becomes_a_record() {
+    let value = |value| Some(AnyValue { value: Some(value) });
+    let map = value(Value::KvlistValue(KeyValueList {
+        values: vec![KeyValue {
+            key: "a".to_string(),
+            value: value(Value::IntValue(1)),
+            ..KeyValue::default()
+        }],
+    }));
+    for (body, bytes, kind) in [
+        (None, &b""[..], OtlpBodyKind::Empty),
+        (
+            value(Value::StringValue("<13>x".to_string())),
+            b"<13>x",
+            OtlpBodyKind::Text,
+        ),
+        (
+            value(Value::BytesValue(vec![0, 0xff])),
+            &[0, 0xff],
+            OtlpBodyKind::Bytes,
+        ),
+        (map, b"{\"a\":1}", OtlpBodyKind::Structured),
+        (
+            value(Value::BoolValue(true)),
+            b"true",
+            OtlpBodyKind::Structured,
+        ),
+    ] {
+        assert_eq!(body_bytes(body), (Bytes::copy_from_slice(bytes), kind));
+    }
+
+    let attribute = |key: &str, text: &str| KeyValue {
+        key: key.to_string(),
+        value: value(Value::StringValue(text.to_string())),
+        ..KeyValue::default()
+    };
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![attribute("site", "north"), attribute("hop", "1")],
+                ..Resource::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![
+                    LogRecord {
+                        observed_time_unix_nano: 5_000_000,
+                        severity_number: 9,
+                        attributes: vec![attribute("hop", "2")],
+                        trace_id: vec![0xab; 16],
+                        ..LogRecord::default()
+                    },
+                    LogRecord::default(),
+                ],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let records = log_records(request);
+    let headers = |record: &Record| -> Vec<String> {
+        let pairs = record.headers.iter();
+        pairs
+            .map(|(name, value)| format!("{name}={}", String::from_utf8_lossy(value)))
+            .collect()
+    };
+    assert_eq!(
+        headers(&records[0]),
+        [
+            "hop=2".to_string(),
+            "site=north".to_string(),
+            format!("{SEVERITY_HEADER}=9"),
+            format!("{TRACE_ID_HEADER}={}", "ab".repeat(16)),
+        ],
+        "the record's own attribute wins"
+    );
+    assert_eq!(records[0].metadata.timestamp_ms, Some(5));
+    assert_eq!(headers(&records[1]), ["site=north", "hop=1"]);
+    assert_eq!(records[1].metadata.timestamp_ms, None);
+}
+
+/// A config that could never work is refused when the listener is built.
+#[tokio::test]
+async fn a_config_that_cannot_work_is_refused() {
+    let token = |id: &str, value: Option<&str>, path: Option<&str>| ReceiveToken {
+        id: id.to_string(),
+        value: value.map(|v| v.to_string().into()),
+        path: path.map(Into::into),
+    };
+    let long = "t".repeat(40);
+    let with = |change: &dyn Fn(&mut OtlpListenConfig)| {
+        let mut config = listening();
+        change(&mut config);
+        config
+    };
+    for (config, says) in [
+        (with(&|c| c.address = "nowhere".to_string()), "nowhere"),
+        (with(&|c| c.max_body_bytes = 0), "max_body_bytes"),
+        (with(&|c| c.max_entries = 0), "max_entries"),
+        (with(&|c| c.max_hold_ms = 0), "max_hold_ms"),
+        (with(&|c| c.max_body_bytes = 5 << 30), "gRPC message"),
+        (
+            with(&|c| c.max_in_flight_bytes = 1024),
+            "max_in_flight_bytes",
+        ),
+        (with(&|c| c.recv_buffer_size = 0), "recv_buffer_size"),
+        (
+            with(&|c| c.tokens = vec![token("", Some(&long), None)]),
+            "id is empty",
+        ),
+        (
+            with(&|c| c.tokens = vec![token("a", None, None)]),
+            "one of value and path",
+        ),
+        (
+            with(&|c| c.tokens = vec![token("a", Some(&long), Some("/x"))]),
+            "one of value and path",
+        ),
+        (
+            with(&|c| c.tokens = vec![token("a", Some(" \n"), None)]),
+            "it is empty",
+        ),
+        (
+            with(&|c| c.tokens = vec![token("a", None, Some("/no/such/file"))]),
+            "/no/such/file",
+        ),
+        (
+            with(&|c| {
+                c.stored_count = Some(StoredCount {
+                    sent_header: "a b".to_string(),
+                    ..counted()
+                });
+            }),
+            "sent_header",
+        ),
+    ] {
+        let error = OtlpReceiver::new(&config)
+            .await
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(says)),
+            "{says}: {error:?}"
+        );
+    }
+
+    let open = OtlpListenConfig {
+        address: "0.0.0.0:4317".to_string(),
+        ..OtlpListenConfig::default()
+    };
+    assert!(open.listen_address(false).is_ok());
+    let refused = open.listen_address(true).unwrap_err().to_string();
+    assert!(refused.contains("allow_insecure_transport"), "{refused}");
+}

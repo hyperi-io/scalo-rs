@@ -271,7 +271,8 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 - [syslog-receiving.md](syslog-receiving.md) -- the syslog listeners, who they let in, UDP loss
 - [grpc.md](grpc.md) -- gRPC `send_batch` blocks joined into one call
 - [http.md](http.md) -- HTTP sending: credentials, framing, failover, proxy, status answers
-- [otlp.md](otlp.md) -- OTLP log records and metrics to a collector, send only
+- [otlp.md](otlp.md) -- OTLP log records and metrics to a collector
+- [otlp-receiving.md](otlp-receiving.md) -- OTLP over gRPC and HTTP on one port, as a transport or a service
 - [filter-engine.md](filter-engine.md) -- tiered [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filtering
 - [filter-config.md](filter-config.md) -- filter rules, tier gates, the budget, reload
 - [filter-engine-api.md](filter-engine-api.md) -- the filter API, where each backend embeds it, tests

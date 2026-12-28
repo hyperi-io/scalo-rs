@@ -23,6 +23,8 @@ scalo = { path = "..", default-features = false, features = [
     "compression-snappy",
     "rules",
     "dlq",
+    "transport-otlp",
+    "http-server",
 ] }
 bytes = ">=1.12.2, <2"
 libfuzzer-sys = ">=0.4.13, <0.5"

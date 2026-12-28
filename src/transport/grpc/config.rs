@@ -356,23 +356,15 @@ impl GrpcConfig {
                 "gRPC: listen_tls needs listen".to_string(),
             ));
         }
-        if is_production
-            && !self.allow_insecure_transport
-            && self.listen_tls.is_none()
-            && self
-                .listen
-                .as_deref()
-                .is_some_and(|listen| !is_loopback(listen))
-        {
-            return Err(crate::transport::TransportError::Config(
-                "gRPC: listen with no listen_tls receives data unencrypted and is not \
-                 permitted in production -- set listen_tls, or set \
-                 allow_insecure_transport=true to deliberately opt in (e.g. mesh-encrypted \
-                 in-cluster traffic)"
-                    .to_string(),
-            ));
-        }
-        Ok(())
+        self.listen.as_deref().map_or(Ok(()), |listen| {
+            crate::transport::check_listen(
+                listen,
+                self.listen_tls.is_some(),
+                self.allow_insecure_transport,
+                is_production,
+            )
+            .map_err(|e| crate::transport::TransportError::Config(format!("gRPC listen_tls: {e}")))
+        })
     }
 
     /// Set max message size.
@@ -392,15 +384,6 @@ impl GrpcConfig {
 }
 
 impl crate::transport::traits::FromCascade for GrpcConfig {}
-
-/// Whether `listen` names loopback, so its traffic never leaves the host: an IP
-/// in 127.0.0.0/8, `::1` or `localhost`. The bind rejects `localhost`, which isn't
-/// an IP.
-fn is_loopback(listen: &str) -> bool {
-    listen
-        .rsplit_once(':')
-        .is_some_and(|(host, _)| crate::loopback::is_loopback(host))
-}
 
 #[cfg(all(test, feature = "yaml", feature = "figment"))]
 mod tests {

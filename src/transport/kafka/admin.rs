@@ -43,6 +43,7 @@ use rdkafka::error::KafkaError;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList, TopicPartitionListElem};
 use rdkafka::types::RDKafkaErrorCode;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -342,6 +343,21 @@ impl KafkaAdmin {
     ) -> TransportResult<HashMap<i32, i64>> {
         let (group_id, topic) = (group_id.to_owned(), topic.to_owned());
         self.blocking(move |inner, _| inner.consumer_lag(&group_id, &topic))
+            .await
+    }
+
+    /// The offsets each partition of `topic` holds, by partition: its first
+    /// record's, up to the one its next record takes. A reader that starts at
+    /// the end reads what is produced from then on, and one that reaches the end
+    /// has read all there was. No consumer group is joined.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Admin` for a topic that doesn't exist, or a broker that
+    /// doesn't answer.
+    pub async fn offset_ranges(&self, topic: &str) -> TransportResult<HashMap<i32, Range<i64>>> {
+        let topic = topic.to_owned();
+        self.blocking(move |inner, _| inner.offset_ranges(&topic))
             .await
     }
 
@@ -766,6 +782,17 @@ impl Inner {
         }
 
         Ok(lag_map)
+    }
+
+    fn offset_ranges(&self, topic: &str) -> TransportResult<HashMap<i32, Range<i64>>> {
+        self.partition_list(topic, None)?
+            .elements()
+            .iter()
+            .map(|elem| {
+                let (low, high) = self.watermarks(topic, elem.partition())?;
+                Ok((elem.partition(), low..high))
+            })
+            .collect()
     }
 
     /// The first offset a partition holds and the one after its last.
@@ -1255,6 +1282,13 @@ mod tests {
             std::assert_matches!(described, Err(TransportError::Admin(_)), "look {look}");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        let ranges = admin.offset_ranges(&absent).await;
+        std::assert_matches!(ranges, Err(TransportError::Admin(_)));
+        assert_eq!(
+            admin.offset_ranges(&topic).await.unwrap(),
+            HashMap::from([(0, 1..3), (1, 0..1), (2, 0..0)]),
+            "partition 0's first record is deleted"
+        );
         let lag = admin.get_consumer_lag(&group, &absent).await;
         std::assert_matches!(lag, Err(TransportError::Admin(_)));
         assert_eq!(

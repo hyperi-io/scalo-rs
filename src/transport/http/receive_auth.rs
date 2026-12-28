@@ -20,10 +20,6 @@ fn default_timestamp_header() -> String {
     "X-Timestamp".to_string()
 }
 
-/// Shortest token or secret `compile` accepts.
-#[cfg(feature = "http-server")]
-const MIN_CREDENTIAL_BYTES: usize = 16;
-
 fn default_tolerance_secs() -> u64 {
     300
 }
@@ -78,23 +74,14 @@ impl HttpReceiveAuth {
     /// The check for this setting, `None` for [`HttpReceiveAuth::None`].
     pub(super) fn compile(&self) -> super::TransportResult<Option<std::sync::Arc<ReceiveCheck>>> {
         use super::TransportError;
-        use crate::http_server::inbound::{BearerTokens, SignedRequest};
+        use crate::http_server::inbound::{BearerTokens, SignedRequest, weak_credential};
 
         let refused = |what: &str| TransportError::Config(format!("HTTP recv_auth: {what}"));
-        let strong = |credential: &SensitiveString, what: &str| {
-            let text = credential.expose();
-            if text == crate::sensitive::REDACTED {
-                Err(refused(&format!(
-                    "{what} is the redacted placeholder, not a credential"
-                )))
-            } else if text.len() < MIN_CREDENTIAL_BYTES {
-                Err(refused(&format!(
-                    "{what} is under {MIN_CREDENTIAL_BYTES} bytes, too short to resist guessing"
-                )))
-            } else {
-                Ok(())
-            }
-        };
+        let strong =
+            |credential: &SensitiveString, what: &str| match weak_credential(credential.expose()) {
+                Some(weak) => Err(refused(&format!("{what} {weak}"))),
+                None => Ok(()),
+            };
         let check = match self {
             Self::None => return Ok(None),
             Self::Bearer { tokens } => {

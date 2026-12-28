@@ -46,7 +46,7 @@ The value MUST be unique per replica -- two replicas sharing one `group.instance
 
 ## Consumer groups and broker ACLs
 
-A receiving transport joins `group`, which is `scalo-consumer` when unset. Topic auto-discovery and `KafkaAdmin` read topics, partitions and watermarks through a client with no group. `KafkaAdmin::get_consumer_lag` and the offset resets build a consumer in the `group_id` you pass, so a broker that grants groups by prefix has to grant that one.
+A receiving transport joins `group`, which is `scalo-consumer` when unset. Topic auto-discovery and `KafkaAdmin` read topics, partitions and watermarks through a client with no group. `KafkaAdmin::offset_ranges` gives each partition's first and end offset that way. `KafkaAdmin::get_consumer_lag` and the offset resets build a consumer in the `group_id` you pass, so a broker that grants groups by prefix has to grant that one.
 
 ## Partition-limited diagnostic
 

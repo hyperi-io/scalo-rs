@@ -431,6 +431,9 @@ pub enum AnyToken {
     #[cfg(feature = "transport-syslog")]
     /// Syslog sequence and sender token.
     Syslog(super::syslog::SyslogToken),
+    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    /// OTLP sequence and sender token.
+    Otlp(super::otlp::OtlpToken),
 }
 
 impl std::fmt::Display for AnyToken {
@@ -450,6 +453,8 @@ impl std::fmt::Display for AnyToken {
             Self::Http(t) => std::fmt::Display::fmt(t, f),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => std::fmt::Display::fmt(t, f),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => std::fmt::Display::fmt(t, f),
             _ => write!(f, "none"),
         }
     }
@@ -494,6 +499,8 @@ pub enum AnyReceiver {
 
     #[cfg(feature = "transport-syslog")]
     Syslog(super::syslog::SyslogReceiver),
+    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    Otlp(super::otlp::OtlpReceiver),
 }
 
 impl TransportBase for AnyReceiver {
@@ -513,6 +520,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.close().await,
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.close().await,
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.close().await,
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -535,6 +544,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.is_healthy(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.is_healthy(),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.is_healthy(),
             _ => false,
         }
     }
@@ -555,6 +566,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.name(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.name(),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.name(),
             _ => "none",
         }
     }
@@ -575,6 +588,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.delivery_guarantee(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.delivery_guarantee(),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.delivery_guarantee(),
             _ => DeliveryGuarantee::Acknowledged,
         }
     }
@@ -595,6 +610,8 @@ impl TransportBase for AnyReceiver {
             Self::Http(t) => t.healthcheck().await,
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.healthcheck().await,
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.healthcheck().await,
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -613,7 +630,8 @@ impl TransportBase for AnyReceiver {
     feature = "transport-pipe",
     feature = "transport-file",
     feature = "transport-http",
-    feature = "transport-syslog"
+    feature = "transport-syslog",
+    all(feature = "transport-otlp", feature = "http-server")
 ))]
 fn wrap_batch<B: CommitToken>(
     batch: WorkBatch<B>,
@@ -634,7 +652,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-pipe",
             feature = "transport-file",
             feature = "transport-http",
-            feature = "transport-syslog"
+            feature = "transport-syslog",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -675,6 +694,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::Syslog))
             }
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => {
+                let batch = t.recv(max).await?;
+                Ok(wrap_batch(batch, AnyToken::Otlp))
+            }
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -694,7 +718,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-pipe",
             feature = "transport-file",
             feature = "transport-http",
-            feature = "transport-syslog"
+            feature = "transport-syslog",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -738,6 +763,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::Syslog))
             }
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => {
+                let batch = t.recv_limited(limits).await?;
+                Ok(wrap_batch(batch, AnyToken::Otlp))
+            }
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -752,7 +782,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-pipe",
             feature = "transport-file",
             feature = "transport-http",
-            feature = "transport-syslog"
+            feature = "transport-syslog",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -820,6 +851,14 @@ impl TransportReceiver for AnyReceiver {
                 }))
                 .await
             }
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => {
+                t.commit(&extract_tokens(tokens, |tok| match tok {
+                    AnyToken::Otlp(s) => Some(*s),
+                    _ => None,
+                }))
+                .await
+            }
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -842,6 +881,8 @@ impl TransportReceiver for AnyReceiver {
             Self::Http(t) => t.ack_control(),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => t.ack_control(),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.ack_control(),
             _ => None,
         }
     }
@@ -854,7 +895,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-pipe",
             feature = "transport-file",
             feature = "transport-http",
-            feature = "transport-syslog"
+            feature = "transport-syslog",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -937,6 +979,17 @@ impl TransportReceiver for AnyReceiver {
                 )
                 .await
             }
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => {
+                t.release(
+                    &extract_tokens(tokens, |tok| match tok {
+                        AnyToken::Otlp(s) => Some(*s),
+                        _ => None,
+                    }),
+                    outcome,
+                )
+                .await
+            }
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
             )),
@@ -951,7 +1004,8 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-pipe",
             feature = "transport-file",
             feature = "transport-http",
-            feature = "transport-syslog"
+            feature = "transport-syslog",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -992,18 +1046,25 @@ impl TransportReceiver for AnyReceiver {
                 AnyToken::Syslog(s) => Some(*s),
                 _ => None,
             })),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
+                AnyToken::Otlp(s) => Some(*s),
+                _ => None,
+            })),
             _ => None,
         }
     }
 }
 
 /// Read a [`TransportConfig`](super::TransportConfig) from the global cascade
-/// under `key`. Shared by the `from_config*` constructors.
+/// under `key`. Shared by the `from_config*` constructors, whose futures hold it
+/// boxed because it has every backend's section.
 #[cfg(feature = "config")]
-fn read_transport_config(key: &str) -> TransportResult<super::TransportConfig> {
+fn read_transport_config(key: &str) -> TransportResult<Box<super::TransportConfig>> {
     let cfg = crate::config::try_get()
         .ok_or_else(|| TransportError::Config("config not initialised".into()))?;
     cfg.unmarshal_key::<super::TransportConfig>(key)
+        .map(Box::new)
         .map_err(|e| TransportError::Config(format!("failed to read {key}: {e}")))
 }
 
@@ -1085,6 +1146,25 @@ async fn armed_http(
     .await
 }
 
+/// An OTLP receive server built from `config`, with its
+/// `<key>.otlp.acknowledgements` section, armed before it listens.
+#[cfg(all(
+    feature = "config",
+    feature = "transport-otlp",
+    feature = "http-server"
+))]
+async fn armed_otlp(
+    config: &super::TransportConfig,
+    key: &str,
+    wire: impl FnOnce(super::otlp::OtlpReceiverBuilder<'_>) -> super::otlp::OtlpReceiverBuilder<'_>,
+) -> TransportResult<super::otlp::OtlpReceiver> {
+    let acknowledgements = acknowledgements_section(key, "otlp")?.unwrap_or_default();
+    let builder = super::otlp::OtlpReceiver::builder(otlp_listen(config)?)
+        .acknowledgements(acknowledgements)
+        .armed(true);
+    Box::pin(wire(builder).start()).await
+}
+
 /// Why a section under a memory or pipe source has no effect.
 #[cfg(all(
     feature = "config",
@@ -1133,6 +1213,7 @@ fn warn_acknowledgements_ignored(
     feature = "transport-file",
     feature = "transport-http",
     feature = "transport-syslog",
+    all(feature = "transport-otlp", feature = "http-server")
 ))]
 fn extract_tokens<T>(tokens: &[AnyToken], pick: impl Fn(&AnyToken) -> Option<T>) -> Vec<T> {
     tokens.iter().filter_map(pick).collect()
@@ -1154,13 +1235,25 @@ fn syslog_listen(
         })
 }
 
+/// The `otlp.listen` section an OTLP receiver is built from.
+#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+fn otlp_listen(config: &super::TransportConfig) -> TransportResult<&super::otlp::OtlpListenConfig> {
+    config
+        .otlp
+        .as_ref()
+        .and_then(|otlp| otlp.listen.as_ref())
+        .ok_or_else(|| {
+            TransportError::Config("otlp listen config missing: set otlp.listen to receive".into())
+        })
+}
+
 /// What a governed receiver takes beyond its config and its governor
 /// (`governor` feature), for
 /// [`AnyReceiver::from_transport_config_governed`].
 ///
 /// A gRPC receive server reads `armed`, `acknowledgements` and `memory_guard`.
-/// An HTTP receive server reads `armed` and `acknowledgements`, and leases no
-/// held bytes on a memory guard. Other backends build as
+/// An HTTP or OTLP receive server reads `armed` and `acknowledgements`, and
+/// leases no held bytes on a memory guard. Other backends build as
 /// [`AnyReceiver::from_transport_config_with_governor`] builds them.
 ///
 /// ```rust,ignore
@@ -1207,7 +1300,7 @@ impl ReceiverOptions {
     }
 
     /// The `acknowledgements` section. Unset, each backend keeps its own
-    /// default: enabled for gRPC, off for HTTP, so an armed HTTP receiver holds
+    /// default: enabled for gRPC and OTLP, off for HTTP, so an armed HTTP receiver holds
     /// only once this enables it.
     #[must_use]
     pub fn acknowledgements(
@@ -1267,6 +1360,30 @@ fn governed_http<'a>(
     builder
 }
 
+/// An OTLP receive server wired to `governor` and built as `options` say.
+#[cfg(all(
+    feature = "governor",
+    feature = "transport-otlp",
+    feature = "http-server"
+))]
+fn governed_otlp<'a>(
+    config: &'a super::otlp::OtlpListenConfig,
+    governor: &crate::SelfRegulationGovernor,
+    options: &ReceiverOptions,
+) -> super::otlp::OtlpReceiverBuilder<'a> {
+    let mut builder = super::otlp::OtlpReceiver::builder(config)
+        .armed(options.armed)
+        .pressure(governor.pressure());
+    if let Some(acknowledgements) = options.acknowledgements {
+        builder = builder.acknowledgements(acknowledgements);
+    }
+    // Off the ladder the server keeps its configured hold.
+    if governor.next_hop_deadline().is_some() {
+        builder = builder.max_hold(governor.max_hold());
+    }
+    builder
+}
+
 impl AnyReceiver {
     /// Create a receiver from the config cascade.
     ///
@@ -1307,7 +1424,7 @@ impl AnyReceiver {
     /// every token it takes (the `BatchEngine` pipeline builder or
     /// `SourceAck`): the source is armed before it can take a record.
     ///
-    /// A gRPC or HTTP receive server is built armed, before it listens, so no
+    /// A gRPC, HTTP or OTLP receive server is built armed, before it listens, so no
     /// push is answered at enqueue in the gap before the caller's own `arm`.
     /// Other sources are armed straight after construction, before any
     /// `recv`. A source with `acknowledgements.enabled: false` is left
@@ -1330,6 +1447,12 @@ impl AnyReceiver {
             return armed_http(&config, key, |builder| builder)
                 .await
                 .map(Self::Http);
+        }
+        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        if config.transport_type == TransportType::Otlp {
+            return armed_otlp(&config, key, |builder| builder)
+                .await
+                .map(Self::Otlp);
         }
         Ok(Self::from_transport_config(&config)
             .await?
@@ -1366,6 +1489,14 @@ impl AnyReceiver {
             .await
             .map(Self::Http);
         }
+        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        if config.transport_type == TransportType::Otlp {
+            return armed_otlp(&config, key, |builder| {
+                builder.pressure(governor.pressure())
+            })
+            .await
+            .map(Self::Otlp);
+        }
         Ok(Self::from_transport_config_with_governor(&config, governor)
             .await?
             .apply_acknowledgements(key)?
@@ -1394,7 +1525,7 @@ impl AnyReceiver {
     }
 
     /// Apply the `<key>.<type>.acknowledgements` section to a Kafka, gRPC,
-    /// HTTP or file source, and warn once per backend when one sits under a
+    /// HTTP, file or OTLP source, and warn once per backend when one sits under a
     /// memory, pipe or syslog source, which does not hold its acknowledgement.
     #[cfg(feature = "config")]
     #[cfg_attr(
@@ -1405,7 +1536,8 @@ impl AnyReceiver {
             feature = "transport-pipe",
             feature = "transport-file",
             feature = "transport-http",
-            feature = "transport-syslog"
+            feature = "transport-syslog",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -1414,11 +1546,12 @@ impl AnyReceiver {
             feature = "transport-kafka",
             feature = "transport-grpc",
             feature = "transport-http",
-            feature = "transport-file"
+            feature = "transport-file",
+            all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(
             clippy::unnecessary_wraps,
-            reason = "only the Kafka, gRPC, HTTP and file arms can fail"
+            reason = "only the Kafka, gRPC, HTTP, file and OTLP arms can fail"
         )
     )]
     fn apply_acknowledgements(self, key: &str) -> TransportResult<Self> {
@@ -1457,6 +1590,11 @@ impl AnyReceiver {
             Self::Http(t) => Ok(match acknowledgements_section(key, "http")? {
                 Some(acks) => Self::Http(t.with_acknowledgements(acks)),
                 None => Self::Http(t),
+            }),
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            Self::Otlp(t) => Ok(match acknowledgements_section(key, "otlp")? {
+                Some(acks) => Self::Otlp(t.with_acknowledgements(acks)),
+                None => Self::Otlp(t),
             }),
             #[cfg(feature = "transport-syslog")]
             Self::Syslog(t) => {
@@ -1535,8 +1673,15 @@ impl AnyReceiver {
                 let transport = super::syslog::SyslogReceiver::new(syslog_listen(config)?).await?;
                 Ok(Self::Syslog(transport))
             }
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            TransportType::Otlp => {
+                let transport =
+                    Box::pin(super::otlp::OtlpReceiver::new(otlp_listen(config)?)).await?;
+                Ok(Self::Otlp(transport))
+            }
+            #[cfg(all(feature = "transport-otlp", not(feature = "http-server")))]
             TransportType::Otlp => Err(TransportError::Config(
-                "transport type 'otlp' sends only: use a built-in type to receive".into(),
+                "transport type 'otlp' needs the `http-server` feature to receive".into(),
             )),
 
             // Built-in types whose feature is off.
@@ -1594,8 +1739,8 @@ impl AnyReceiver {
     ///   are paused/resumed via `attach_kafka_gate` on
     ///   [`SelfRegulationGovernor`](crate::SelfRegulationGovernor) (the full
     ///   `gate_actuator -> InboundGate -> with_inbound_gate` dance).
-    /// - **HTTP / gRPC**: the embedded receive server is built with
-    ///   `with_pressure(Some(governor.pressure()))`, so it sheds with 503 /
+    /// - **HTTP / gRPC / OTLP**: the embedded receive server is built with
+    ///   the governor's pressure, so it sheds with 503 /
     ///   `Status::unavailable` while the pressure latch holds.
     /// - **Syslog**: the receiver is built with
     ///   `with_pressure(Some(governor.pressure()))`, so its TCP and TLS
@@ -1642,13 +1787,18 @@ impl AnyReceiver {
                 feature = "transport-kafka",
                 feature = "transport-grpc",
                 feature = "transport-http",
-                feature = "transport-syslog"
+                feature = "transport-syslog",
+                all(feature = "transport-otlp", feature = "http-server")
             )),
             allow(unused_variables, reason = "no transport that reads it is built")
         )]
         governor: &crate::SelfRegulationGovernor,
         #[cfg_attr(
-            not(any(feature = "transport-grpc", feature = "transport-http")),
+            not(any(
+                feature = "transport-grpc",
+                feature = "transport-http",
+                all(feature = "transport-otlp", feature = "http-server")
+            )),
             allow(unused_variables, reason = "no transport that reads it is built")
         )]
         options: &ReceiverOptions,
@@ -1700,6 +1850,13 @@ impl AnyReceiver {
                 )
                 .await?;
                 Ok(Self::Syslog(transport))
+            }
+
+            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            TransportType::Otlp => {
+                let builder = governed_otlp(otlp_listen(config)?, governor, options);
+                let transport = Box::pin(builder.start()).await?;
+                Ok(Self::Otlp(transport))
             }
 
             // Backends with no inbound brake: construct identically to the
@@ -1876,7 +2033,10 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        ),
         feature = "transport-memory",
         feature = "transport-syslog"
     ))]
@@ -1887,7 +2047,10 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        ),
         feature = "transport-memory",
         feature = "transport-syslog"
     ))]
@@ -1899,7 +2062,10 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
+        all(
+            any(feature = "transport-http", feature = "transport-otlp"),
+            feature = "http-server"
+        ),
         feature = "transport-memory",
         feature = "transport-syslog"
     ))]
@@ -2278,6 +2444,76 @@ mod governor_tests {
             assert_eq!(code, 200, "{name}");
 
             receiver.close().await.expect("receiver close");
+        }
+    }
+
+    /// The factory builds an OTLP receiver from `otlp.listen`, armed as the
+    /// options say and shedding while the governor holds intake.
+    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    #[tokio::test]
+    async fn otlp_governed_receiver_holds_a_send_and_sheds_under_pressure() {
+        use crate::transport::otlp::{OtlpConfig, OtlpListenConfig, OtlpTransport};
+        use crate::transport::{
+            PayloadFormat, Record, RecordMeta, SendResult, TransportSender as _,
+        };
+
+        let mut config = crate::transport::TransportConfig {
+            transport_type: TransportType::Otlp,
+            otlp: Some(OtlpConfig::default()),
+            ..Default::default()
+        };
+        let refused = AnyReceiver::from_transport_config(&config).await.err();
+        let refused = refused.expect("there is no listen section").to_string();
+        assert!(refused.contains("set otlp.listen"), "{refused}");
+
+        config.otlp = Some(OtlpConfig {
+            listen: Some(OtlpListenConfig {
+                address: "127.0.0.1:0".to_string(),
+                ..OtlpListenConfig::default()
+            }),
+            ..OtlpConfig::default()
+        });
+        let options = ReceiverOptions::default().armed(true);
+        for is_pinned_high in [false, true] {
+            let governor = governor(is_pinned_high);
+            let receiver =
+                AnyReceiver::from_transport_config_governed(&config, &governor, &options)
+                    .await
+                    .unwrap();
+            let AnyReceiver::Otlp(ref otlp) = receiver else {
+                panic!("must be Otlp variant");
+            };
+            let sender =
+                OtlpTransport::new(&OtlpConfig::grpc(&format!("http://{}", otlp.local_addr())))
+                    .unwrap();
+            let block = [Record {
+                payload: "{}".into(),
+                key: None,
+                headers: Vec::new(),
+                metadata: RecordMeta {
+                    timestamp_ms: None,
+                    format: PayloadFormat::Json,
+                },
+            }];
+            let sending = sender.send_batch(&block);
+            if is_pinned_high {
+                let got = sending.await;
+                assert!(matches!(got, SendResult::RetryAfter(_)), "{got:?}");
+                continue;
+            }
+            let serving = async {
+                let mut batch = receiver.recv(10).await.unwrap();
+                while batch.is_empty() {
+                    batch = receiver.recv(10).await.unwrap();
+                }
+                assert!(receiver.hold_deadline(&batch.commit_tokens).is_some());
+                receiver
+                    .release(&batch.commit_tokens, DeliveryStatus::Delivered)
+                    .await
+                    .unwrap();
+            };
+            let (got, ()) = tokio::join!(sending, serving);
+            assert!(got.is_ok(), "{got:?}");
         }
     }
 

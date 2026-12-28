@@ -21,6 +21,7 @@ use scalo::framing::{BUILT_IN, DecodeLimits, FramingConfig, StreamDecoder};
 use scalo::rules::{JsonPayload, MatchConfig, RuleConfig, RuleSet, RuleSetConfig, SetAction};
 use scalo::transport::filter::compiled::CompiledFilter;
 use scalo::transport::filter::{FilterAction, FilterDirection, TransportFilterTierConfig};
+use scalo::transport::otlp::{OtlpEncoding, OtlpExport, OtlpSignal, log_records, log_rows};
 use scalo::transport::{PayloadFormat, Record};
 use scalo::worker::engine::parse::parse_payload;
 
@@ -36,6 +37,7 @@ pub enum Feed {
     Compressed(Codec),
     Framed(Codec),
     Units,
+    Otlp,
 }
 
 /// One entry point, called with the input after the pick byte.
@@ -90,6 +92,31 @@ pub fn entries() -> Vec<Entry> {
     entries.push(entry(Feed::Json, |input| {
         let _ = serde_json::from_slice::<DlqEntry>(input);
     }));
+    entries.extend(otlp());
+    entries
+}
+
+/// An OTLP request of each signal in each encoding, and what a log request
+/// becomes.
+fn otlp() -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+        for (feed, encoding) in [
+            (Feed::Otlp, OtlpEncoding::Protobuf),
+            (Feed::Json, OtlpEncoding::Json),
+        ] {
+            entries.push(entry(feed, move |input| {
+                let Ok(export) = OtlpExport::decode(signal, encoding, input, 1000) else {
+                    return;
+                };
+                assert!(export.len() <= 1000, "more records than entries counted");
+                if let OtlpExport::Logs(logs) = export {
+                    let _ = log_rows(&logs);
+                    let _ = log_records(logs);
+                }
+            }));
+        }
+    }
     entries
 }
 
@@ -190,6 +217,15 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
             vec![0xdf, 0xff, 0xff, 0xff, 0xff],
             vec![0xc6, 0xff, 0xff, 0xff, 0xff, 1, 2, 3],
             vec![0x82, 0xa1, b'a', 0x01, 0xa1, b'b', 0x92, 0xc0, 0xc3],
+        ],
+        // A block, a scope and a record whose body and attribute are "a", then lies.
+        Feed::Otlp => vec![
+            vec![
+                0x0a, 0x14, 0x12, 0x12, 0x12, 0x10, 0x2a, 0x03, 0x0a, 0x01, b'a', 0x32, 0x09, 0x0a,
+                0x02, b'i', b'd', 0x12, 0x03, 0x0a, 0x01, b'a',
+            ],
+            [0x0a, 0].repeat(64),
+            vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f],
         ],
         Feed::RecordFrame => vec![
             vec![1, 0, 0, 0, 0, 0],

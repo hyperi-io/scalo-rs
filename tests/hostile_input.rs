@@ -1,6 +1,6 @@
 // Project:   scalo
 // File:      tests/hostile_input.rs
-// Purpose:   Hostile-input tables for the payload codecs, record frames and decompressors
+// Purpose:   Hostile-input tables for the payload codecs, record frames, OTLP and decompressors
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -319,6 +319,64 @@ fn rules_evaluate_bounds_hostile_json() {
                 std::hint::black_box(set.evaluate(&value));
             }
         });
+    }
+}
+
+/// OTLP requests that claim many entries or nest deep, in each encoding, on a
+/// limit of 10,000 entries.
+#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#[test]
+fn otlp_decode_bounds_hostile_requests() {
+    use scalo::transport::otlp::{OtlpEncoding, OtlpExport, OtlpSignal, log_records};
+
+    const MAX_ENTRIES: usize = 10_000;
+    // `field` holds `body`, length-delimited.
+    let nest = |field: u8, body: &[u8]| {
+        let mut len = body.len();
+        let mut out = vec![field << 3 | 2];
+        while len > 0x7f {
+            out.push(u8::try_from(len & 0x7f).expect("7 bits") | 0x80);
+            len >>= 7;
+        }
+        out.push(u8::try_from(len).expect("7 bits"));
+        out.extend_from_slice(body);
+        out
+    };
+    // The block and the scope round `count` empty records of the scope's field 2.
+    let records = |count: usize| nest(1, &nest(2, &repeat(&[], &[0x12, 0], count)));
+    let lists = (0..5_000).fold(Vec::new(), |inner, _| nest(5, &nest(1, &inner)));
+    let binary = [
+        ("a million blocks", repeat(&[], &[0x0a, 0], 1 << 20)),
+        ("a million records", records(1 << 20)),
+        ("as many records as are allowed", records(MAX_ENTRIES - 2)),
+        ("a length lie", vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f]),
+        ("groups in groups", vec![0x0b; DEEP]),
+        ("deep lists", nest(1, &nest(2, &nest(2, &nest(5, &lists))))),
+    ];
+    let json = [
+        (
+            "a million blocks",
+            repeat(b"{\"resourceLogs\":[{}", b",{}", 1 << 20),
+        ),
+        ("deep arrays", repeat(b"{\"resourceLogs\":", b"[", DEEP)),
+        ("deep objects", repeat(b"", b"{\"resourceSpans\":", DEEP)),
+    ];
+    let cases = binary
+        .map(|case| (OtlpEncoding::Protobuf, case))
+        .into_iter()
+        .chain(json.map(|case| (OtlpEncoding::Json, case)));
+    for (encoding, (name, input)) in cases {
+        for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
+            let input = input.clone();
+            let len = input.len();
+            hostile(&format!("{signal:?} {encoding:?} {name}"), len, move || {
+                if let Ok(OtlpExport::Logs(logs)) =
+                    OtlpExport::decode(signal, encoding, &input, MAX_ENTRIES)
+                {
+                    let _ = std::hint::black_box(log_records(logs));
+                }
+            });
+        }
     }
 }
 

@@ -31,6 +31,7 @@ use crate::framing::Framing;
 use crate::sensitive::SensitiveString;
 use crate::transport::core::Meter;
 use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::link::{LinkFault, Unstored};
 use crate::transport::proxy::{self, ProxyDialer, ProxyRefused, Refusals, Scheme};
 use crate::transport::types::SendResult;
 
@@ -221,8 +222,10 @@ fn describe(error: reqwest::Error) -> String {
 pub(super) enum Answer {
     /// Stored.
     Delivered,
-    /// The endpoint is busy or failing, or took the body without storing it.
+    /// The endpoint is busy or failing.
     Retry,
+    /// The endpoint took the body with a success `success_status` doesn't list.
+    Unstored,
     /// The endpoint or its credentials are wrong, which says nothing about the body.
     Hold,
     /// The body can never be accepted.
@@ -243,7 +246,8 @@ pub(super) fn classify(status: StatusCode, success: &[StatusCode]) -> Answer {
         400 | 413 | 422 => Answer::Reject,
         408 | 429 | 500..=599 => Answer::Retry,
         300..=499 => Answer::Hold,
-        // 1xx, and a 2xx not listed: accepted is not stored.
+        200..=299 => Answer::Unstored,
+        // 1xx.
         _ => Answer::Retry,
     }
 }
@@ -306,6 +310,8 @@ pub(super) struct Sender {
     dialer: ProxyDialer,
     /// Whether the proxy is refusing CONNECT, shared with the transport's readiness.
     refusals: Refusals,
+    /// Whether an endpoint answers with a success that isn't counted as stored.
+    unstored: Unstored,
     targets: Vec<Target>,
     framing: Arc<dyn Framing>,
     /// One body codec context per send compressing at once, kept between
@@ -395,6 +401,7 @@ impl Sender {
             client,
             dialer,
             refusals: Refusals::default(),
+            unstored: Unstored::default(),
             targets,
             framing,
             compressors,
@@ -409,6 +416,18 @@ impl Sender {
     /// Whether the proxy is refusing CONNECT, for the transport's readiness.
     pub(super) fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    pub(super) fn unstored(&self) -> Unstored {
+        self.unstored.clone()
+    }
+
+    pub(super) fn link_fault(&self) -> Option<LinkFault> {
+        if self.refusals.is_refused() {
+            Some(LinkFault::ProxyRefused)
+        } else {
+            self.unstored.fault()
+        }
     }
 
     /// Send `(destination, payload)` pairs, one body per run of the same
@@ -555,6 +574,7 @@ impl Sender {
             match classify(status, &self.success) {
                 Answer::Delivered => {
                     self.refusals.clear("http");
+                    self.unstored.clear("http");
                     tracing::debug!(
                         endpoint = %shown,
                         records,
@@ -591,6 +611,15 @@ impl Sender {
                     retry = true;
                     wait = wait.max(after);
                     reasons.push(format!("{shown}: HTTP {status}"));
+                }
+                Answer::Unstored => {
+                    let fault = LinkFault::StatusNotStored(status.as_u16());
+                    self.unstored.note(fault, "http", shown.as_str(), None);
+                    HttpTransport::count_backpressured();
+                    retry = true;
+                    reasons.push(format!(
+                        "{shown} {fault}; list it in success_status if it is"
+                    ));
                 }
                 Answer::Hold => {
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");

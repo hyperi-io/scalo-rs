@@ -1,0 +1,53 @@
+// Project:   scalo
+// File:      src/transport/wire_entries.rs
+// Purpose:   Count a protobuf message's repeated entries before it is decoded
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! A repeated entry costs two bytes on the wire and a whole struct once prost
+//! decodes it, so a size limit alone doesn't bound what a message takes in
+//! memory. The entries are counted from the wire bytes first.
+
+use prost::bytes::Buf;
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+
+/// Per message, `(field number, counted, nested message)` sorted by number.
+pub(crate) type Schema = [&'static [(u32, bool, Option<usize>)]];
+
+/// prost's nesting limit below the root, past which it refuses a message anyway.
+pub(crate) const MAX_DEPTH: u32 = 100;
+
+/// The repeated entries in the `wire` bytes of `schema[message]`, nested
+/// messages included. `None` when the bytes don't parse or nest more than
+/// `depth` levels below it.
+pub(crate) fn entries(
+    schema: &Schema,
+    message: usize,
+    mut wire: &[u8],
+    depth: u32,
+) -> Option<usize> {
+    let fields = schema.get(message)?;
+    let mut total = 0usize;
+    while wire.has_remaining() {
+        let (tag, wire_type) = decode_key(&mut wire).ok()?;
+        let field = fields
+            .binary_search_by_key(&tag, |&(number, _, _)| number)
+            .ok()
+            .and_then(|at| fields.get(at))
+            .filter(|_| wire_type == WireType::LengthDelimited);
+        let Some(&(_, counted, nested)) = field else {
+            skip_field(wire_type, tag, &mut wire, DecodeContext::default()).ok()?;
+            continue;
+        };
+        let len = usize::try_from(decode_varint(&mut wire).ok()?).ok()?;
+        let body = wire.get(..len)?;
+        wire.advance(len);
+        total = total.checked_add(usize::from(counted))?;
+        if let Some(nested) = nested {
+            total = total.checked_add(entries(schema, nested, body, depth.checked_sub(1)?)?)?;
+        }
+    }
+    Some(total)
+}
