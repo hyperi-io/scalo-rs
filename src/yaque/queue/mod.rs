@@ -176,11 +176,12 @@ fn retried<T>(mut attempt: impl FnMut() -> io::Result<Option<T>>) -> io::Result<
 
 fn lock(base: &Path, name: &str, side: &str) -> io::Result<FileGuard> {
     let path = base.join(name);
-    retried(|| FileGuard::try_lock(&path))?.ok_or_else(|| held(base, name, side))
+    retried(|| FileGuard::try_lock(&path))?
+        .ok_or_else(|| held(base, &[name], &format!("{side} side is held")))
 }
 
 /// Locks the directory itself, so a queue whose lock files were deleted is
-/// still held. `None` where the system or the filesystem locks no directory,
+/// still held. `None`, with a warning, where the filesystem locks no directory,
 /// and the lock files alone decide.
 #[cfg(unix)]
 fn lock_dir(base: &Path) -> io::Result<Option<File>> {
@@ -188,9 +189,17 @@ fn lock_dir(base: &Path) -> io::Result<Option<File>> {
     let locks = retried(|| match dir.try_lock() {
         Ok(()) => Ok(Some(true)),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(_)) => Ok(Some(false)),
+        Err(TryLockError::Error(e)) => {
+            tracing::warn!(
+                directory = %base.display(),
+                error = %e,
+                "cannot lock the spool's directory, so keep its lock files in place"
+            );
+            Ok(Some(false))
+        }
     })?
-    .ok_or_else(|| held(base, "send.lock", "sender"))?;
+    // Either file can be the one that was deleted.
+    .ok_or_else(|| held(base, &["send.lock", "recv.lock"], "is held"))?;
     Ok(locks.then_some(dir))
 }
 
@@ -200,21 +209,20 @@ fn lock_dir(_base: &Path) -> io::Result<Option<File>> {
     Ok(None)
 }
 
-/// The error for a queue whose `side` another open holds, by the lock file `name`.
-fn held(base: &Path, name: &str, side: &str) -> io::Error {
-    let pid: Option<u32> = std::fs::read_to_string(base.join(name))
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("pid="))
-                .and_then(|pid| pid.trim().parse().ok())
-        });
+/// The error for a queue another open holds, with the pid from the first of the
+/// lock files `names` that has one.
+fn held(base: &Path, names: &[&str], state: &str) -> io::Error {
+    let pid: Option<u32> = names.iter().find_map(|name| {
+        let text = std::fs::read_to_string(base.join(name)).ok()?;
+        let pid = text.lines().find_map(|line| line.strip_prefix("pid="))?;
+        pid.trim().parse().ok()
+    });
     io::Error::new(
         io::ErrorKind::WouldBlock,
         Held {
             pid,
             message: format!(
-                "queue {} {side} side is held by another open{}",
+                "queue {} {state} by another open{}",
                 base.display(),
                 crate::spool_codec::owner_pid(pid)
             ),
@@ -1009,15 +1017,26 @@ mod tests {
             for name in deleted {
                 std::fs::remove_file(path.join(name)).unwrap();
             }
-            let second = channel(&path, options(16)).map(|_| ()).unwrap_err();
-            assert_eq!(second.kind(), io::ErrorKind::WouldBlock, "{deleted:?}");
+            // The owner's pid, while a lock file is left to name it.
+            let owner = (deleted.len() == 1).then(std::process::id);
+            let refused = || {
+                let second = channel(&path, options(16)).map(|_| ()).unwrap_err();
+                assert_eq!(second.kind(), io::ErrorKind::WouldBlock, "{deleted:?}");
+                let inner = second.get_ref().and_then(|e| e.downcast_ref::<Held>());
+                assert_eq!(inner.expect("a Held").pid, owner, "{deleted:?}");
+            };
+            refused();
             sender.roll().unwrap();
-            drop(sender);
-            assert!(
-                channel(&path, options(16)).is_err(),
-                "{deleted:?}: one half"
-            );
-            drop(receiver);
+            // The half left holds it, whichever that is.
+            if deleted == ["recv.lock"] {
+                drop(receiver);
+                refused();
+                drop(sender);
+            } else {
+                drop(sender);
+                refused();
+                drop(receiver);
+            }
             channel(&path, options(16)).unwrap();
         }
     }
