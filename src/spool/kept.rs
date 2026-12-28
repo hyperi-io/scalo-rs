@@ -104,7 +104,9 @@ impl Kept {
         };
         let filled = fill(&kept.path);
         #[cfg(test)]
-        let filled = filled.and_then(|()| fault::check(fault::Fault::Full));
+        let filled = filled
+            .and_then(|()| fault::check(fault::Fault::Full))
+            .and_then(|()| fault::check(fault::Fault::FullOnce));
         let filled = filled
             .and_then(|()| sync_directory(&dir))
             .and_then(|()| sync_directory(base));
@@ -206,6 +208,8 @@ pub(crate) mod fault {
         NoLinks,
         /// The disk fills once the copy is made.
         Full,
+        /// As `Full`, for one copy.
+        FullOnce,
     }
 
     thread_local! {
@@ -220,8 +224,11 @@ pub(crate) mod fault {
         if SET.get() != fault {
             return Ok(());
         }
+        if fault == Fault::FullOnce {
+            set(Fault::None);
+        }
         Err(match fault {
-            Fault::Full => io::ErrorKind::StorageFull.into(),
+            Fault::Full | Fault::FullOnce => io::ErrorKind::StorageFull.into(),
             _ => io::ErrorKind::PermissionDenied.into(),
         })
     }

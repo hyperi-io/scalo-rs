@@ -76,6 +76,7 @@ Delivering it:
 | [spool.md](spool.md) | disk-backed async FIFO |
 | [spool-durability.md](spool-durability.md) | recovery, locks, quarantine, full disk, format upgrades |
 | [spool-hold.md](spool-hold.md) | hold a record that can't be read until it's set aside |
+| [store-and-forward.md](store-and-forward.md) | sync records to disk before answering, then send them on |
 | [spool-compression.md](spool-compression.md) | codecs and how to choose one |
 | [dlq.md](dlq.md) | file, Kafka and HTTP backends |
 | [dlq-delivery.md](dlq-delivery.md) | queue admission, `flush`, confirmed writes, shutdown |

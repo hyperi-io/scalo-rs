@@ -1,0 +1,723 @@
+// Project:   scalo
+// File:      src/spool/forward/tests.rs
+// Purpose:   Store and forward over a link and a disk that fail
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+use bytes::Bytes;
+use parking_lot::Mutex;
+use tempfile::tempdir;
+
+use super::*;
+use crate::transport::{
+    DeadLetterReason, DeliveryGuarantee, PayloadFormat, RecordMeta, TransportBase, TransportResult,
+};
+
+/// The longest payload the far end takes.
+const LONGEST: usize = 64;
+
+/// A far end that is up or down.
+struct FarEnd {
+    is_up: AtomicBool,
+    stored: Mutex<Vec<Bytes>>,
+    tries: AtomicUsize,
+    /// Milliseconds each block takes.
+    takes_ms: AtomicU64,
+    /// Whether it's each record that takes them.
+    takes_ms_each: AtomicBool,
+    /// Milliseconds after which the sender gives up by itself.
+    gives_up_ms: AtomicU64,
+    /// The most records it takes at once.
+    most: AtomicUsize,
+    /// A record it has no permission for, which isn't a matter of size.
+    forbids: Mutex<Option<Bytes>>,
+}
+
+/// A record [`FarEnd`]'s own filter gives to a dead-letter queue.
+const DEAD: &str = "dead";
+
+impl FarEnd {
+    fn new(is_up: bool) -> Arc<Self> {
+        Arc::new(Self {
+            is_up: AtomicBool::new(is_up),
+            stored: Mutex::default(),
+            tries: AtomicUsize::new(0),
+            takes_ms: AtomicU64::new(0),
+            takes_ms_each: AtomicBool::new(false),
+            gives_up_ms: AtomicU64::new(u64::MAX),
+            most: AtomicUsize::new(usize::MAX),
+            forbids: Mutex::default(),
+        })
+    }
+
+    /// Waits for `count` stored records and returns them.
+    async fn stored(&self, count: usize) -> Vec<Bytes> {
+        until(|| self.stored.lock().len() >= count).await;
+        self.stored.lock().clone()
+    }
+
+    /// The whole of `payloads` or none of it.
+    fn take(&self, payloads: Vec<Bytes>) -> SendResult {
+        self.tries.fetch_add(1, Ordering::Relaxed);
+        if !self.is_up.load(Ordering::Relaxed) {
+            return SendResult::Backpressured;
+        }
+        let too_large = |bytes: usize| {
+            SendResult::Reject(TransportError::MessageTooLarge {
+                bytes,
+                detail: "over the limit".into(),
+            })
+        };
+        if payloads.len() > self.most.load(Ordering::Relaxed) {
+            return too_large(payloads.len() * LONGEST);
+        }
+        if let Some(long) = payloads.iter().find(|p| p.len() > LONGEST) {
+            return too_large(long.len());
+        }
+        if let Some(record) = &*self.forbids.lock()
+            && payloads.contains(record)
+        {
+            return SendResult::Reject(TransportError::Send("forbidden".into()));
+        }
+        self.stored.lock().extend(payloads);
+        SendResult::Ok
+    }
+}
+
+async fn until(met: impl Fn() -> bool) {
+    let waited = async {
+        while !met() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), waited)
+        .await
+        .expect("not met in 20 seconds");
+}
+
+impl TransportBase for FarEnd {
+    async fn close(&self) -> TransportResult<()> {
+        Ok(())
+    }
+
+    fn is_healthy(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &'static str {
+        "far_end"
+    }
+
+    fn delivery_guarantee(&self) -> DeliveryGuarantee {
+        DeliveryGuarantee::Acknowledged
+    }
+}
+
+impl Sender for FarEnd {
+    async fn send(&self, _destination: &str, payload: Bytes) -> SendResult {
+        self.take(vec![payload])
+    }
+
+    async fn send_batch(&self, records: &[Record]) -> SendResult {
+        let mut takes = self.takes_ms.load(Ordering::Relaxed);
+        if self.takes_ms_each.load(Ordering::Relaxed) {
+            takes *= records.len() as u64;
+        }
+        let gives_up = self.gives_up_ms.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(takes.min(gives_up))).await;
+        if takes > gives_up {
+            return SendResult::Backpressured;
+        }
+        self.take(records.iter().map(|r| r.payload.clone()).collect())
+    }
+
+    fn confirms_delivery(&self) -> SinkConfirmation {
+        SinkConfirmation::Remote
+    }
+
+    fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
+        (record.payload == DEAD).then_some(DeadLetterReason::OutboundFilter)
+    }
+}
+
+fn record(payload: &str) -> Record {
+    Record {
+        payload: Bytes::copy_from_slice(payload.as_bytes()),
+        key: Some("route".into()),
+        headers: vec![("site".into(), Bytes::from_static(b"a"))],
+        metadata: RecordMeta {
+            timestamp_ms: Some(7),
+            format: PayloadFormat::Json,
+        },
+    }
+}
+
+fn quick(path: &Path) -> StoreForwardConfig {
+    StoreForwardConfig {
+        // A test damages the payload where it lies.
+        compress: false,
+        retry_ms: 5,
+        max_retry_ms: 20,
+        ..StoreForwardConfig::new(path)
+    }
+}
+
+/// The files in the set-aside folders under `path`.
+fn set_aside(path: &Path) -> Vec<Vec<u8>> {
+    let mut files = Vec::new();
+    for dir in std::fs::read_dir(path).unwrap() {
+        let dir = dir.unwrap();
+        if !dir.file_name().to_string_lossy().starts_with("corrupt-") {
+            continue;
+        }
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            files.push(std::fs::read(file.unwrap().path()).unwrap());
+        }
+    }
+    files
+}
+
+/// Records stored while the link is down leave it ready to take more, outlive a
+/// restart, and arrive in order.
+#[tokio::test]
+async fn an_outage_is_held_on_disk_and_never_fails_readiness() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    let down = FarEnd::new(false);
+    let relay = StoreForward::open(&config, Arc::clone(&down))
+        .await
+        .unwrap();
+    let payloads: Vec<String> = (0..40).map(|n| format!("record-{n:02}")).collect();
+    for pair in payloads.chunks(2) {
+        let pair: Vec<Record> = pair.iter().map(|p| record(p)).collect();
+        relay.store(&pair).await.unwrap();
+    }
+    until(|| down.tries.load(Ordering::Relaxed) > 2).await;
+    assert!(relay.takes_records());
+    relay.close().await.unwrap();
+    assert!(matches!(
+        relay.store(&[record("late")]).await,
+        Err(StoreForwardError::Closed)
+    ));
+    drop(relay);
+
+    let up = FarEnd::new(true);
+    let relay = StoreForward::open(&config, Arc::clone(&up)).await.unwrap();
+    assert_eq!(up.stored(payloads.len()).await, payloads);
+    // Everything before it has left the disk by the time it's sent.
+    relay.store(&[record("last")]).await.unwrap();
+    up.stored(payloads.len() + 1).await;
+    relay.close().await.unwrap();
+    drop(relay);
+    let spool = Spool::open(config.spool()).await.unwrap();
+    assert!(spool.len() <= 1, "stored records leave the disk");
+}
+
+/// Everything a record has comes back from its entry, and a cut entry is an
+/// error.
+#[test]
+fn an_entry_gives_its_records_back() {
+    let records = [record("a"), record(""), record("ccc")];
+    let entry = encode(&records);
+    let len: usize = records.iter().map(encoded_len).sum();
+    assert_eq!(entry.len(), len);
+    let mut got = Vec::new();
+    decode(&entry, &mut got).unwrap();
+    let frames = |records: &[Record]| records.iter().map(Record::encode).collect::<Vec<_>>();
+    assert_eq!(frames(&got), frames(&records));
+    let whole: Vec<usize> = (0..=entry.len())
+        .filter(|len| decode(&entry[..*len], &mut Vec::new()).is_ok())
+        .collect();
+    assert_eq!(whole.len(), 4, "whole after each record alone: {whole:?}");
+}
+
+/// A record the far end can never take goes to the set-aside folder, and the
+/// rest of its block is stored. It says nothing of how much fits at once.
+#[tokio::test]
+async fn a_record_too_large_is_kept_aside_alone() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let long = "x".repeat(LONGEST + 1);
+    let block = [record("before"), record(&long), record("after")];
+    relay.store(&block).await.unwrap();
+    assert_eq!(far.stored(2).await, ["before", "after"]);
+    let tries = far.tries.load(Ordering::Relaxed);
+    relay.store(&["next", "last"].map(record)).await.unwrap();
+    assert_eq!(far.stored(4).await[2..], ["next", "last"]);
+    assert_eq!(far.tries.load(Ordering::Relaxed) - tries, 1);
+    let kept = set_aside(dir.path());
+    let mut records = Vec::new();
+    decode(&kept[0], &mut records).unwrap();
+    assert_eq!((kept.len(), records.len()), (1, 1));
+    assert_eq!(records[0].payload, long);
+}
+
+/// A record the sender would give to a dead-letter queue is set aside unsent,
+/// between those before and after it.
+#[tokio::test]
+async fn a_dead_letter_is_set_aside_unsent() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let block = ["a", "b", DEAD, "c"].map(record);
+    relay.store(&block).await.unwrap();
+    assert_eq!(far.stored(3).await, ["a", "b", "c"]);
+    assert_eq!(far.tries.load(Ordering::Relaxed), 2);
+    let mut records = Vec::new();
+    decode(&set_aside(dir.path())[0], &mut records).unwrap();
+    assert_eq!(
+        (records.len(), &records[0].payload[..]),
+        (1, DEAD.as_bytes())
+    );
+}
+
+/// A segment that can't be read for now is waited for, and its records arrive
+/// once it can.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_segment_away_for_a_moment_keeps_its_records() {
+    let dir = tempdir().unwrap();
+    let config = StoreForwardConfig {
+        max_block_bytes: encoded_len(&record("second")) as u64,
+        ..quick(dir.path())
+    };
+    let mut spool = Spool::open(config.spool().segment_bytes(1)).await.unwrap();
+    for payload in ["first", "second", "third"] {
+        spool.push(&encode(&[record(payload)])).await.unwrap();
+    }
+    spool.close().await.unwrap();
+    let far = FarEnd::new(false);
+    let _relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    until(|| far.tries.load(Ordering::Relaxed) > 0).await;
+    // A directory opens as a file does, and then fails to read.
+    let (segment, hidden) = (dir.path().join("1.q"), dir.path().join("hidden"));
+    tokio::fs::rename(&segment, &hidden).await.unwrap();
+    tokio::fs::create_dir(&segment).await.unwrap();
+    far.is_up.store(true, Ordering::Relaxed);
+    far.stored(1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(set_aside(dir.path()).len(), 0);
+    tokio::fs::remove_dir(&segment).await.unwrap();
+    tokio::fs::rename(&hidden, &segment).await.unwrap();
+    assert_eq!(far.stored(3).await, ["first", "second", "third"]);
+}
+
+/// A damaged entry between good ones is set aside, and those behind it arrive.
+#[tokio::test]
+async fn a_damaged_entry_does_not_stop_the_queue() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    let relay = StoreForward::open(&config, FarEnd::new(false))
+        .await
+        .unwrap();
+    for payload in ["first", "second", "third"] {
+        relay.store(&[record(payload)]).await.unwrap();
+    }
+    relay.close().await.unwrap();
+    drop(relay);
+    let segment = dir.path().join("0.q");
+    let mut bytes = tokio::fs::read(&segment).await.unwrap();
+    let at = bytes.windows(6).position(|w| w == b"second").unwrap();
+    bytes[at] ^= 1;
+    tokio::fs::write(&segment, &bytes).await.unwrap();
+
+    let far = FarEnd::new(true);
+    let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    assert_eq!(far.stored(2).await, ["first", "third"]);
+    assert!(relay.takes_records());
+    assert_eq!(set_aside(dir.path()).len(), 1);
+}
+
+/// Damage to an entry's length hides the count of what follows it, and a
+/// restart still finds it and goes on.
+#[tokio::test]
+async fn a_damaged_length_does_not_leave_the_queue_idle() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    let relay = StoreForward::open(&config, FarEnd::new(false))
+        .await
+        .unwrap();
+    relay.store(&[record("hidden")]).await.unwrap();
+    relay.close().await.unwrap();
+    drop(relay);
+    let segment = dir.path().join("0.q");
+    let mut bytes = tokio::fs::read(&segment).await.unwrap();
+    bytes[0] ^= 0xff;
+    tokio::fs::write(&segment, &bytes).await.unwrap();
+
+    let far = FarEnd::new(true);
+    let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    until(|| set_aside(dir.path()).len() == 1).await;
+    relay.store(&[record("next")]).await.unwrap();
+    assert_eq!(far.stored(1).await, ["next"]);
+}
+
+/// A segment cut short on disk goes aside, and those behind it arrive.
+#[tokio::test]
+async fn a_cut_segment_does_not_stop_the_queue() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    let mut spool = Spool::open(config.spool().segment_bytes(1)).await.unwrap();
+    for payload in ["first", "second", "third"] {
+        spool.push(&encode(&[record(payload)])).await.unwrap();
+    }
+    spool.close().await.unwrap();
+    let segment = dir.path().join("0.q");
+    let bytes = tokio::fs::read(&segment).await.unwrap();
+    tokio::fs::write(&segment, &bytes[..bytes.len() / 2])
+        .await
+        .unwrap();
+
+    let far = FarEnd::new(true);
+    let _relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    assert_eq!(far.stored(2).await, ["second", "third"]);
+}
+
+/// A block too slow for the timeout, or for the sender's own, goes again in
+/// halves, and one record by itself with longer.
+#[tokio::test]
+async fn a_slow_link_gets_smaller_blocks_then_more_time() {
+    // (timeout, the sender's own, each record's time)
+    for (send_timeout_ms, gives_up, each) in [(60, u64::MAX, 15), (600, 50, 15), (60, u64::MAX, 80)]
+    {
+        let dir = tempdir().unwrap();
+        let config = StoreForwardConfig {
+            send_timeout_ms,
+            ..quick(dir.path())
+        };
+        let far = FarEnd::new(false);
+        let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+        let payloads: Vec<String> = (0..14).map(|n| format!("n{n:02}")).collect();
+        let records: Vec<Record> = payloads.iter().map(|p| record(p)).collect();
+        relay.store(&records[..8]).await.unwrap();
+        for one in &records[8..] {
+            relay.store(std::slice::from_ref(one)).await.unwrap();
+        }
+        // With all of it queued, the first block is too much for the time.
+        far.gives_up_ms.store(gives_up, Ordering::Relaxed);
+        far.takes_ms.store(each, Ordering::Relaxed);
+        far.takes_ms_each.store(true, Ordering::Relaxed);
+        far.is_up.store(true, Ordering::Relaxed);
+        assert_eq!(far.stored(14).await, payloads, "{each} ms a record");
+        assert_eq!(set_aside(dir.path()).len(), 0);
+    }
+}
+
+/// Records the far end takes only a few of at once are all stored, once each,
+/// and the next ones go in blocks of the size it took, then larger ones.
+#[tokio::test]
+async fn a_block_refused_for_its_size_goes_in_pieces() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    far.most.store(3, Ordering::Relaxed);
+    let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let payloads: Vec<String> = (0..55).map(|n| format!("n{n:02}")).collect();
+    let records: Vec<Record> = payloads.iter().map(|p| record(p)).collect();
+    relay.store(&records[..25]).await.unwrap();
+    assert_eq!(far.stored(25).await, payloads[..25]);
+    let tries = far.tries.load(Ordering::Relaxed);
+    relay.store(&records[25..37]).await.unwrap();
+    assert_eq!(far.stored(37).await, payloads[..37]);
+    assert_eq!(far.tries.load(Ordering::Relaxed) - tries, 4, "12 in threes");
+    far.most.store(usize::MAX, Ordering::Relaxed);
+    // With those four, enough blocks in a row for a larger one.
+    for (n, one) in records[37..49].iter().enumerate() {
+        relay.store(std::slice::from_ref(one)).await.unwrap();
+        far.stored(38 + n).await;
+    }
+    let tries = far.tries.load(Ordering::Relaxed);
+    relay.store(&records[49..]).await.unwrap();
+    assert_eq!(far.stored(55).await, payloads);
+    assert_eq!(far.tries.load(Ordering::Relaxed) - tries, 1, "six at once");
+    relay.close().await.unwrap();
+    assert_eq!(set_aside(dir.path()).len(), 0);
+}
+
+/// No record passes one that holds the queue, and none stored before it goes
+/// again. It says nothing of how much fits at once.
+#[tokio::test]
+async fn a_record_that_holds_the_queue_keeps_its_place() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    *far.forbids.lock() = Some("held".into());
+    let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let payloads = ["a", "b", "c", "held", "d", "e", "f"];
+    relay.store(&payloads.map(record)).await.unwrap();
+    assert_eq!(far.stored(3).await, payloads[..3]);
+    let tries = far.tries.load(Ordering::Relaxed);
+    until(|| far.tries.load(Ordering::Relaxed) > tries + 3).await;
+    assert_eq!(far.stored(3).await, payloads[..3]);
+    assert!(relay.takes_records());
+    *far.forbids.lock() = None;
+    assert_eq!(far.stored(7).await, payloads);
+    let tries = far.tries.load(Ordering::Relaxed);
+    relay
+        .store(&["g", "h", "i", "j"].map(record))
+        .await
+        .unwrap();
+    assert_eq!(far.stored(11).await[7..], ["g", "h", "i", "j"]);
+    assert_eq!(far.tries.load(Ordering::Relaxed) - tries, 1);
+    assert_eq!(set_aside(dir.path()).len(), 0);
+}
+
+/// A full disk still has room to set a record aside, once the reserve is used.
+#[test]
+fn a_record_is_kept_on_a_full_disk() {
+    use crate::spool::kept::fault::{self, Fault};
+    let dir = tempdir().unwrap();
+    fault::set(Fault::FullOnce);
+    let none_held = keep_copy(dir.path(), b"first");
+    assert!(none_held.is_err_and(|e| is_full(&e)));
+    reserve::fill(dir.path(), 10).unwrap();
+    for used in [true, false] {
+        fault::set(if used { Fault::FullOnce } else { Fault::None });
+        let (kept, used_reserve) = keep_copy(dir.path(), b"second").unwrap();
+        assert_eq!(std::fs::read(kept.path).unwrap(), b"second");
+        assert_eq!(used_reserve, used);
+    }
+}
+
+/// A failed read is taken as damage at once only where waiting can't help.
+#[test]
+fn a_read_that_may_pass_is_waited_for() {
+    let io = |code| SpoolError::Io(std::io::Error::from_raw_os_error(code));
+    let cut = SpoolError::Io(std::io::ErrorKind::UnexpectedEof.into());
+    // EIO, EACCES, ENOENT.
+    assert!(may_pass(&io(5)) && may_pass(&io(13)));
+    assert!(!may_pass(&io(2)) && !may_pass(&cut));
+    assert!(!may_pass(&SpoolError::Corrupted("crc".into())));
+}
+
+/// Callers that try again at once on a full queue don't keep it from closing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_queue_with_eager_callers_still_closes() {
+    let dir = tempdir().unwrap();
+    let config = StoreForwardConfig {
+        max_size_bytes: Some(1000),
+        max_block_bytes: 500,
+        ..quick(dir.path())
+    };
+    let relay = StoreForward::open(&config, FarEnd::new(false)).await;
+    let relay = Arc::new(relay.unwrap());
+    let callers: Vec<_> = (0..32)
+        .map(|_| {
+            let relay = Arc::clone(&relay);
+            tokio::spawn(async move {
+                let records = vec![record("again"); 5];
+                while !matches!(relay.store(&records).await, Err(StoreForwardError::Closed)) {}
+            })
+        })
+        .collect();
+    until(|| !relay.takes_records()).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), relay.close()).await;
+    closed.expect("still writing").unwrap();
+    for caller in callers {
+        caller.await.unwrap();
+    }
+}
+
+/// Records that can't be set aside yet are tried again without a second send of
+/// those stored beside them.
+#[tokio::test]
+async fn a_failed_copy_sends_nothing_again() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    let path = dir.path().join("queue");
+    let relay = StoreForward::open(&quick(&path), Arc::clone(&far))
+        .await
+        .unwrap();
+    far.takes_ms.store(100, Ordering::Relaxed);
+    let long = "x".repeat(LONGEST + 1);
+    let block = [record("beside"), record(&long)];
+    relay.store(&block).await.unwrap();
+    // A file in place of the directory fails every new folder in it.
+    let hidden = dir.path().join("hidden");
+    tokio::fs::rename(&path, &hidden).await.unwrap();
+    tokio::fs::write(&path, "").await.unwrap();
+    far.stored(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let tries = far.tries.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(far.tries.load(Ordering::Relaxed), tries);
+    tokio::fs::remove_file(&path).await.unwrap();
+    tokio::fs::rename(&hidden, &path).await.unwrap();
+    until(|| set_aside(&path).len() == 1).await;
+    assert_eq!(far.stored(1).await, ["beside"]);
+}
+
+#[tokio::test]
+async fn settings_out_of_range_do_not_open() {
+    let dir = tempdir().unwrap();
+    let with = |change: &dyn Fn(&mut StoreForwardConfig)| {
+        let mut config = quick(dir.path());
+        change(&mut config);
+        config
+    };
+    for config in [
+        with(&|c| c.max_block_bytes = 0),
+        with(&|c| c.max_block_bytes = LARGEST_BLOCK + 1),
+        with(&|c| c.send_timeout_ms = 0),
+        with(&|c| c.retry_ms = 0),
+        with(&|c| c.max_size_bytes = Some(2 * c.max_block_bytes - 1)),
+    ] {
+        let opened = StoreForward::open(&config, FarEnd::new(true)).await;
+        assert!(matches!(opened, Err(SpoolError::Queue(_))), "{config:?}");
+    }
+}
+
+/// A small block that is stored in one go with a larger one that doesn't fit
+/// says nothing of the room for the next.
+#[tokio::test]
+async fn a_stored_block_does_not_hide_one_that_was_not() {
+    let dir = tempdir().unwrap();
+    let config = StoreForwardConfig {
+        max_size_bytes: Some(1500),
+        max_block_bytes: 700,
+        ..quick(dir.path())
+    };
+    let relay = StoreForward::open(&config, FarEnd::new(false))
+        .await
+        .unwrap();
+    let large = vec![record(&"y".repeat(LONGEST)); 6];
+    relay.store(&large).await.unwrap();
+    relay.store(&large).await.unwrap();
+    let small = [record("small")];
+    let (over, fits) = tokio::join!(relay.store(&large), relay.store(&small));
+    assert!(matches!(over, Err(StoreForwardError::Disk(_))), "{over:?}");
+    fits.unwrap();
+    assert!(!relay.takes_records());
+}
+
+/// Calls over the bytes that may wait hold nothing encoded, and go on once
+/// there is room.
+#[tokio::test]
+async fn a_call_waits_for_room_to_encode() {
+    let dir = tempdir().unwrap();
+    let relay = StoreForward::open(&quick(dir.path()), FarEnd::new(false))
+        .await
+        .unwrap();
+    let all = u32::try_from(relay.room.available_permits()).unwrap();
+    let held = Arc::clone(&relay.room).acquire_many_owned(all).await;
+    let records = [record("waits")];
+    let mut storing = std::pin::pin!(relay.store(&records));
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut storing).await;
+    assert!(early.is_err());
+    drop(held);
+    storing.await.unwrap();
+    until(|| relay.room.available_permits() == all as usize).await;
+}
+
+/// A caller that gives up on `close` can call it again, and the queue opens
+/// once that returns.
+#[tokio::test]
+async fn a_close_given_up_on_can_be_waited_for_again() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    for _ in 0..5 {
+        let relay = StoreForward::open(&config, FarEnd::new(false))
+            .await
+            .unwrap();
+        relay.store(&[record("kept")]).await.unwrap();
+        tokio::select! {
+            biased;
+            closed = relay.close() => panic!("closed at the first poll: {closed:?}"),
+            () = std::future::ready(()) => {}
+        }
+        relay.close().await.unwrap();
+        assert!(
+            relay.waiting.is_closed(),
+            "it came back with the queue open"
+        );
+        relay.close().await.unwrap();
+    }
+}
+
+/// A full queue is the caller's error and fails readiness until there is room,
+/// well before a slow link has drained it. A block over the limit is an error that says nothing of the disk.
+#[tokio::test]
+async fn a_full_disk_is_the_callers_error_until_it_drains() {
+    let dir = tempdir().unwrap();
+    let config = StoreForwardConfig {
+        max_size_bytes: Some(20_000),
+        max_block_bytes: 500,
+        ..quick(dir.path())
+    };
+    let far = FarEnd::new(false);
+    let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    let block: Vec<Record> = (0..5).map(|n| record(&format!("n{n}"))).collect();
+    let mut stored = 0;
+    let full = loop {
+        match relay.store(&block).await {
+            Ok(()) => stored += block.len(),
+            Err(e) => break e,
+        }
+    };
+    let StoreForwardError::Disk(cause) = &full else {
+        panic!("{full:?}");
+    };
+    assert!(
+        matches!(**cause, SpoolError::MaxSizeReached { .. }),
+        "{full}"
+    );
+    assert!(stored > 0 && !relay.takes_records());
+
+    far.takes_ms.store(100, Ordering::Relaxed);
+    far.is_up.store(true, Ordering::Relaxed);
+    until(|| relay.takes_records()).await;
+    assert!(far.stored.lock().len() < stored, "ready while it drains");
+    far.takes_ms.store(0, Ordering::Relaxed);
+    assert_eq!(far.stored(stored).await.len(), stored);
+    relay.store(&block).await.unwrap();
+
+    let large = vec![record(&"y".repeat(LONGEST)); 6];
+    let refused = relay.store(&large).await.unwrap_err();
+    assert!(matches!(
+        refused,
+        StoreForwardError::TooLarge { max: 500, .. }
+    ));
+    assert!(relay.takes_records());
+}
+
+/// Records whose sync fails are the caller's error, never an answer that they
+/// are stored, and aren't sent until a sync has covered them. The relay is ready
+/// again once the disk syncs.
+#[tokio::test]
+async fn a_failed_sync_is_the_callers_error() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(false);
+    let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    relay.store(&[record("kept")]).await.unwrap();
+    // The sync opens the segment by its path.
+    tokio::fs::remove_file(dir.path().join("0.q"))
+        .await
+        .unwrap();
+    let failed = relay.store(&[record("lost")]).await.unwrap_err();
+    assert!(matches!(failed, StoreForwardError::Disk(_)), "{failed}");
+    assert!(!relay.takes_records());
+    far.is_up.store(true, Ordering::Relaxed);
+    far.stored(1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent = far.stored.lock().clone();
+    // The disk check syncs a second later.
+    if !relay.takes_records() {
+        assert_eq!(sent, ["kept"]);
+    }
+    until(|| relay.takes_records()).await;
+    relay.store(&[record("after")]).await.unwrap();
+}

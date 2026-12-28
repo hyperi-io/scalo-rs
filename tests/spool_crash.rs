@@ -49,11 +49,17 @@ fn ran_as_writer() -> bool {
         return false;
     };
     let sync = std::env::var_os(WRITER_SYNC).is_some();
+    #[cfg(feature = "transport")]
+    let forwards = std::env::var_os(forward::WRITER).is_some();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("runtime");
     runtime.block_on(async {
+        #[cfg(feature = "transport")]
+        if forwards {
+            return forward::write(&path).await;
+        }
         let mut spool = Spool::open(SpoolConfig::new(path).sync_on_push(sync))
             .await
             .expect("open the spool");
@@ -69,15 +75,15 @@ fn ran_as_writer() -> bool {
 
 /// Run the writer until `ACKED` pushes are acknowledged, kill it, and return
 /// how many it reported.
-fn run_and_kill_writer(path: &std::path::Path, sync: bool) -> usize {
+fn run_and_kill_writer(path: &std::path::Path, env: &[&str]) -> usize {
     let mut writer = Command::new(std::env::current_exe().expect("test binary"));
     writer
         .args(["--exact", TEST, "--nocapture"])
         .env(WRITER, path)
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if sync {
-        writer.env(WRITER_SYNC, "1");
+    for name in env {
+        writer.env(name, "1");
     }
     let mut child = writer.spawn().expect("spawn the writer");
     let stdout = child.stdout.take().expect("the writer's stdout");
@@ -105,7 +111,8 @@ fn acknowledged_records_survive_a_killed_process() {
     for sync in [false, true] {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("spool");
-        let acked = run_and_kill_writer(&path, sync);
+        let env: &[&str] = if sync { &[WRITER_SYNC] } else { &[] };
+        let acked = run_and_kill_writer(&path, env);
         assert_eq!(acked, ACKED, "sync_on_push {sync}: the writer ended early");
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -129,5 +136,121 @@ fn acknowledged_records_survive_a_killed_process() {
                 assert_eq!(data, &record(seq), "sync_on_push {sync}: record {seq}");
             }
         });
+    }
+}
+
+/// Records `StoreForward::store` answered for are sent after the process is
+/// killed between the sync and the send.
+#[cfg(feature = "transport")]
+mod forward {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use scalo::spool::{StoreForward, StoreForwardConfig};
+    use scalo::transport::{
+        DeliveryGuarantee, PayloadFormat, Record, RecordMeta, SendResult, SinkConfirmation,
+        TransportBase, TransportResult, TransportSender,
+    };
+
+    use super::*;
+
+    /// Set in the re-run to store through a `StoreForward`.
+    pub(super) const WRITER: &str = "SPOOL_CRASH_WRITER_FORWARD";
+
+    /// Takes nothing, or keeps every payload.
+    struct FarEnd(Option<Mutex<Vec<Bytes>>>);
+
+    impl TransportBase for FarEnd {
+        fn close(&self) -> impl Future<Output = TransportResult<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        fn is_healthy(&self) -> bool {
+            true
+        }
+
+        fn name(&self) -> &'static str {
+            "far_end"
+        }
+
+        fn delivery_guarantee(&self) -> DeliveryGuarantee {
+            DeliveryGuarantee::Acknowledged
+        }
+    }
+
+    impl TransportSender for FarEnd {
+        fn send(&self, _: &str, payload: Bytes) -> impl Future<Output = SendResult> + Send {
+            std::future::ready(match &self.0 {
+                None => SendResult::Backpressured,
+                Some(stored) => {
+                    stored.lock().expect("not poisoned").push(payload);
+                    SendResult::Ok
+                }
+            })
+        }
+
+        fn confirms_delivery(&self) -> SinkConfirmation {
+            SinkConfirmation::Remote
+        }
+    }
+
+    /// Stores records one call at a time with the link down, printing each
+    /// sequence number once it is answered.
+    pub(super) async fn write(path: &str) {
+        let config = StoreForwardConfig::new(path);
+        let relay = StoreForward::open(&config, Arc::new(FarEnd(None)))
+            .await
+            .expect("open the queue");
+        for seq in 0..WRITER_LIMIT {
+            let sent = Record {
+                payload: record(seq).into(),
+                key: None,
+                headers: Vec::new(),
+                metadata: RecordMeta {
+                    timestamp_ms: None,
+                    format: PayloadFormat::Auto,
+                },
+            };
+            relay.store(&[sent]).await.expect("store");
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{seq}").expect("report the store");
+            out.flush().expect("flush the report");
+        }
+    }
+
+    async fn sent_after_restart(path: &Path, acked: usize) -> Vec<Bytes> {
+        let far = Arc::new(FarEnd(Some(Mutex::default())));
+        let relay = StoreForward::open(&StoreForwardConfig::new(path), Arc::clone(&far))
+            .await
+            .expect("a killed relay's queue opens");
+        let kept = far.0.as_ref().expect("up");
+        let stored = || kept.lock().expect("not poisoned").clone();
+        for _ in 0..2_000 {
+            if stored().len() >= acked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        relay.close().await.expect("close");
+        stored()
+    }
+
+    #[test]
+    fn answered_records_are_sent_after_a_kill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("relay");
+        let acked = run_and_kill_writer(&path, &[WRITER]);
+        assert_eq!(acked, ACKED, "the writer ended early");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let sent = runtime.block_on(sent_after_restart(&path, acked));
+        assert!(sent.len() >= acked, "{} of {acked} were sent", sent.len());
+        for (seq, payload) in sent.iter().enumerate() {
+            assert_eq!(payload, &record(seq), "record {seq}");
+        }
     }
 }

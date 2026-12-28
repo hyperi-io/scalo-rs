@@ -925,6 +925,30 @@ async fn a_pop_takes_the_record_a_peek_returned() {
     }
 }
 
+/// A read ahead ends before the item that would take it past its size once
+/// decoded, and removes no more than it gave. The first comes whatever its size.
+#[tokio::test]
+async fn a_read_ahead_keeps_to_its_size() {
+    for compress in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut config = SpoolConfig::new(dir.path().join("ahead"));
+        config.compress = compress;
+        let mut spool = Spool::open(config).await.unwrap();
+        for i in 0..5_u8 {
+            spool.push(&[i; 1000]).await.unwrap();
+        }
+        for (items, bytes, want) in [(5, 10, 1), (5, 2_999, 2), (5, 3_100, 3), (2, 10_000, 2)] {
+            let ahead = spool.peek_many(items, bytes).await.unwrap();
+            assert_eq!(ahead.len(), want, "{items} in {bytes}, compress {compress}");
+        }
+        assert_eq!(spool.peek_many(5, 3_100).await.unwrap().len(), 3);
+        assert!(spool.pop_many(4).await.is_err(), "more than it gave");
+        assert_eq!(spool.peek_many(5, 3_100).await.unwrap().len(), 3);
+        spool.pop_many(3).await.unwrap();
+        assert_eq!(spool.pop_front().await.unwrap(), Some(vec![3; 1000]));
+    }
+}
+
 /// `pop` checks a record again when the last `peek` failed on it, or was of the
 /// record before. Record 3 starts a segment, so it isn't read ahead of its damage.
 #[tokio::test]

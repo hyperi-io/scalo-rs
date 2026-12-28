@@ -47,6 +47,9 @@ pub struct Spool {
     decoders: Decoders,
     /// Where the front record starts, once a peek has decoded it.
     peeked: Option<yaque::QueueState>,
+    /// Where the front record starts and how many of them, once a
+    /// [`peek_many`](Self::peek_many) has decoded them.
+    peeked_many: Option<(yaque::QueueState, usize)>,
     full: FullDisk,
     metrics: StoreMetrics,
     /// The open queue's shared half, for the timed sync.
@@ -147,6 +150,7 @@ impl Spool {
             packed: Vec::new(),
             decoders: Decoders::default(),
             peeked: None,
+            peeked_many: None,
             full,
             metrics,
             cell,
@@ -182,6 +186,7 @@ impl Spool {
         self.len = 0;
         self.bytes = 0;
         self.peeked = None;
+        self.peeked_many = None;
         report_depth(self.len);
         spool_codec::quarantine(&self.config.path, trigger, reason)?;
         let (sender, receiver) = open_queue(
@@ -392,12 +397,18 @@ impl Spool {
 
     /// Ends the open transaction: commits the record read, or returns it.
     fn finish(&mut self, commit: bool) {
+        self.finish_many(usize::from(commit));
+    }
+
+    /// Ends the open transaction: commits its first `entries` records and
+    /// returns the rest.
+    fn finish_many(&mut self, entries: usize) {
         #[cfg(feature = "memory")]
         let guard = self.memory.as_deref();
         #[cfg(not(feature = "memory"))]
         let guard: Option<&MemoryGuard> = None;
         if let Some(queue) = self.queue.as_mut() {
-            queue.receiver.commit(usize::from(commit), guard);
+            queue.receiver.commit(entries, guard);
             self.metrics
                 .reserved(queue.receiver.reserved_bytes(), false);
             // A commit deletes the segment it ends.
@@ -495,6 +506,100 @@ impl Spool {
             self.taken(written);
             self.release_drained();
         }
+        Ok(())
+    }
+
+    /// Read up to `max_items` items from the front without removing them, the
+    /// first whatever its size and the rest up to `max_bytes` decoded in all.
+    /// Empty when the queue is. [`pop_many`](Self::pop_many) removes them.
+    ///
+    /// # Errors
+    ///
+    /// As [`peek`](Self::peek), for the first item. The read stops before any
+    /// other that can't be returned.
+    pub async fn peek_many(&mut self, max_items: usize, max_bytes: u64) -> Result<Vec<Vec<u8>>> {
+        self.peeked_many = None;
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(first) = self.peek().await? else {
+            return Ok(Vec::new());
+        };
+        let mut decoded = first.len() as u64;
+        let mut items = vec![first];
+        if max_items > 1 && decoded < max_bytes {
+            #[cfg(feature = "memory")]
+            let guard = self.memory.as_deref();
+            #[cfg(not(feature = "memory"))]
+            let guard: Option<&MemoryGuard> = None;
+            let receiver = &mut live(&mut self.queue)?.receiver;
+            // An error is at the first item, which `peek` has just read.
+            let read = receiver.read(max_items, max_bytes, guard);
+            for raw in receiver.taken().iter().skip(1) {
+                let Ok(entry) = spool_codec::unframe(raw) else {
+                    break;
+                };
+                let named = entry.counted.map(|counted| u64::from(counted.decoded));
+                let mut item = Vec::new();
+                let fits = |len: u64| decoded.saturating_add(len) <= max_bytes;
+                if !named.is_none_or(fits)
+                    || self
+                        .decoders
+                        .decode_into(&entry, &mut item, spool_codec::PREVIOUS_DECODE_CAP)
+                        .is_err()
+                    || !fits(item.len() as u64)
+                {
+                    break;
+                }
+                decoded += item.len() as u64;
+                items.push(item);
+            }
+            self.finish(false);
+            read.map_err(SpoolError::Io)?;
+        }
+        self.peeked_many = self.front().map(|front| (front, items.len()));
+        Ok(items)
+    }
+
+    /// Remove the first `items` of what the last
+    /// [`peek_many`](Self::peek_many) returned. Call it again for the ones after
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`SpoolError::Queue`], with nothing removed, for more items than that or
+    /// once the front has moved. An I/O error leaves the rest in the queue.
+    pub async fn pop_many(&mut self, items: usize) -> Result<()> {
+        let peeked = self.peeked_many.take();
+        let peeked =
+            peeked.filter(|(front, count)| Some(*front) == self.front() && items <= *count);
+        let Some((_, count)) = peeked else {
+            return Err(SpoolError::Queue(format!(
+                "the front {items} items aren't the ones peek_many returned"
+            )));
+        };
+        let mut left = items;
+        while left > 0 {
+            #[cfg(feature = "memory")]
+            let guard = self.memory.as_deref();
+            #[cfg(not(feature = "memory"))]
+            let guard: Option<&MemoryGuard> = None;
+            let receiver = &mut live(&mut self.queue)?.receiver;
+            receiver
+                .read(left, u64::MAX, guard)
+                .map_err(SpoolError::Io)?;
+            let written: Vec<usize> = receiver.taken().iter().map(Vec::len).collect();
+            if written.is_empty() {
+                return Err(SpoolError::Queue("the queue ended early".into()));
+            }
+            self.finish_many(written.len());
+            left = left.saturating_sub(written.len());
+            for bytes in written {
+                self.taken(bytes);
+            }
+        }
+        self.release_drained();
+        self.peeked_many = self.front().map(|front| (front, count - items));
         Ok(())
     }
 
