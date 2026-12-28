@@ -300,8 +300,8 @@ impl UdpListenConfig {
         let needed = most_held(self.max_message_bytes);
         if self.max_session_bytes < needed || self.max_in_flight_bytes < self.max_session_bytes {
             return fail(format!(
-                "max_session_bytes must be at least {needed}, which the largest message takes, \
-                 and max_in_flight_bytes at least max_session_bytes"
+                "max_session_bytes must be at least {needed}, which the largest message takes \
+                 before its records are read, and max_in_flight_bytes at least max_session_bytes"
             ));
         }
         Ok(address)

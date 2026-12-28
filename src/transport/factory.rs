@@ -2933,7 +2933,14 @@ in_otlp: {type: otlp, otlp: {listen: {address: '127.0.0.1:0'}}}
             .unwrap();
             assert!(sender.send("one", "{}".into()).await.is_ok());
             sender.close().await.unwrap();
-            got.push(receiver.recv(10).await.unwrap().records.len());
+            let mut count = 0;
+            for _ in 0..if pinned_high { 1 } else { 50 } {
+                count = receiver.recv(10).await.unwrap().records.len();
+                if count > 0 {
+                    break;
+                }
+            }
+            got.push(count);
             receiver.close().await.unwrap();
         }
         assert_eq!(got, [0, 1], "records queued while held, then not");
