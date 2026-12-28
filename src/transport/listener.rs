@@ -19,23 +19,33 @@ use super::error::{TransportError, TransportResult};
 /// memory guard is attached and its config sets none: 128 KiB.
 pub const GUARDED_RECV_BUFFER_BYTES: u32 = 128 * 1024;
 
+/// A listener's settings, for [`check_listen`].
+#[derive(Debug, Clone, Copy)]
+pub struct Listening<'a> {
+    /// The address it binds, `host:port`.
+    pub address: &'a str,
+    /// Whether it has TLS.
+    pub has_tls: bool,
+    /// Whether its config lets it go without.
+    pub allow_insecure_transport: bool,
+    /// [`crate::env::is_production`]'s answer, passed in so a caller can test
+    /// both.
+    pub is_production: bool,
+}
+
 /// The rule the gRPC and OTLP receivers have on plaintext: in production, a
-/// listener off loopback has TLS or says that it goes without.
-///
-/// `is_production` is [`crate::env::is_production`]'s answer, passed in so a
-/// caller can test both. An app that binds its own listener calls this with
-/// its own config.
+/// listener off loopback has TLS or says that it goes without. An app that
+/// binds its own listener calls this with its own config.
 ///
 /// # Errors
 ///
-/// `TransportError::Config` when `listen` would take data unencrypted.
-pub fn check_listen(
-    listen: &str,
-    has_tls: bool,
-    allow_insecure_transport: bool,
-    is_production: bool,
-) -> TransportResult<()> {
-    if !is_production || has_tls || allow_insecure_transport || is_loopback(listen) {
+/// `TransportError::Config` when it would take data unencrypted.
+pub fn check_listen(listener: &Listening<'_>) -> TransportResult<()> {
+    if !listener.is_production
+        || listener.has_tls
+        || listener.allow_insecure_transport
+        || is_loopback(listener.address)
+    {
         return Ok(());
     }
     Err(TransportError::Config(
@@ -252,6 +262,7 @@ mod tests {
         feature = "transport-grpc",
         feature = "transport-http",
         feature = "http-server",
+        feature = "transport-otlp",
         feature = "transport-syslog"
     ))]
     #[tokio::test]
@@ -265,6 +276,7 @@ mod tests {
         use crate::transport::TransportBase;
         use crate::transport::grpc::{GrpcConfig, GrpcTransport};
         use crate::transport::http::{HttpTransport, HttpTransportConfig};
+        use crate::transport::otlp::{OtlpListenConfig, OtlpReceiver};
         use crate::transport::syslog::{SyslogListenConfig, SyslogReceiver};
 
         let of = |addr: SocketAddr| test_sizes::BOUND.lock().as_ref().unwrap()[&addr];
@@ -318,6 +330,19 @@ mod tests {
                 .unwrap();
             assert_eq!(of(http.local_addr().unwrap()), want, "http {case}");
             http.close().await.unwrap();
+
+            let config = OtlpListenConfig {
+                address: "127.0.0.1:0".to_string(),
+                tcp_recv_buffer_bytes: configured,
+                ..OtlpListenConfig::default()
+            };
+            let mut builder = OtlpReceiver::builder(&config);
+            if let Some(pressure) = &pressure {
+                builder = builder.pressure(Arc::clone(pressure));
+            }
+            let otlp = builder.start().await.unwrap();
+            assert_eq!(of(otlp.local_addr()), want, "otlp {case}");
+            otlp.close().await.unwrap();
 
             let config = SyslogListenConfig {
                 tcp_address: listen.clone(),

@@ -55,7 +55,7 @@ async fn build_twice(key: &str) {
 }
 
 /// The section reaches an HTTP receive server built armed: on by default and
-/// armed before it listens, off where the section says so.
+/// armed before it listens, off and unarmed where the section says so.
 #[cfg(all(feature = "transport-http", feature = "http-server"))]
 async fn http_section_applies() {
     for (key, enabled) in [("transport.http_in", true), ("transport.http_off", false)] {
@@ -66,7 +66,7 @@ async fn http_section_applies() {
             .expect("an HTTP server can hold");
         assert_eq!(
             (control.enabled(), control.is_armed()),
-            (enabled, true),
+            (enabled, enabled),
             "{key}"
         );
         let _ = receiver.close().await;

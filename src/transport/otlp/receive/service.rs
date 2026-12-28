@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::response::Response;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use tokio::time::Instant;
 
 use super::super::OFF_WORKER_BYTES;
@@ -24,7 +24,7 @@ use super::super::config::CountHeaders;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
 use super::tokens::Tokens;
-use super::wire::{Protocol, Refusal, Taken, no_room, read_body, reserve};
+use super::wire::{Protocol, Refusal, Taken, is_grpc, no_room, read_body, reserve};
 use crate::compression::Codec;
 use crate::tls::PeerCertificate;
 use crate::transport::error::TransportResult;
@@ -35,6 +35,10 @@ use crate::transport::request_queue::{BodyDecoders, body_codec};
 /// What a repeated entry is taken to cost once decoded, in bytes: about a
 /// `LogRecord` or a `Span`. An attribute costs less.
 const ENTRY_BYTES: usize = 256;
+
+/// The entries a list is charged beside those in it: a `Vec`'s first one makes
+/// room for four.
+const LIST_ENTRIES: usize = 3;
 
 /// How many times its size a zstd body is first taken to be, where a gzip one
 /// ends with its size. One that is larger is decompressed again with the whole
@@ -128,8 +132,9 @@ impl OtlpAnswer {
         Self::new(Outcome::Stored(Taken::default()))
     }
 
-    /// All but `rejected` records are safe, and the sender must not send those
-    /// again: OTLP's partial success, with `message` saying why.
+    /// All but `rejected` records are safe, and the sender must not send the
+    /// request again: OTLP's partial success, which names no record. `message`
+    /// says why, its first 1024 bytes sent.
     pub fn partial(rejected: usize, message: impl Into<String>) -> Self {
         Self::new(Outcome::Stored(Taken {
             rejected,
@@ -163,7 +168,8 @@ impl OtlpAnswer {
         Self::new(Outcome::Refused(Refusal::Invalid(message.into())))
     }
 
-    /// Send `name` with the answer: a header, or gRPC metadata.
+    /// Send `name` with the answer: a header, or gRPC metadata. One the protocol
+    /// sets itself, such as `grpc-status` or `content-type`, is left out.
     pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.headers.insert(name, value);
         self
@@ -184,7 +190,11 @@ pub trait OtlpHandler: Send + Sync + 'static {
 /// OTLP receiving for an app's own server: gRPC and HTTP, protobuf and JSON,
 /// logs, metrics and traces.
 ///
+/// With no `tokens` in its config it takes a request from anyone who can reach
+/// it.
+///
 /// ```rust,ignore
+/// // The `config` feature, once `config::setup` has run.
 /// let otlp = OtlpService::new(&OtlpListenConfig::from_cascade()?, handler)?;
 /// // Beside another gRPC service, on one port:
 /// let routes = tonic::service::Routes::from(otlp.router()).add_service(vector);
@@ -331,6 +341,10 @@ impl<H: OtlpHandler> OtlpService<H> {
                 ),
             };
             let by_grpc = move |State(service): State<Self>, request: Request| async move {
+                if !is_grpc(request.headers()) {
+                    // A plain HTTP client would read a gRPC error as a success.
+                    return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+                }
                 service.inner.answer(signal, Protocol::Grpc, request).await
             };
             let by_http = move |State(service): State<Self>, request: Request| async move {
@@ -435,7 +449,9 @@ impl<H: OtlpHandler> Inner<H> {
         let records = export.len();
         // The sender's clock started with the request, ours once it was here.
         let arrived = Instant::now();
-        let sender = sender_deadline(&parts.headers)
+        let sender = (protocol == Protocol::Grpc)
+            .then(|| sender_deadline(&parts.headers))
+            .flatten()
             .map(|whole| whole.saturating_sub(arrived.duration_since(started)));
         let hold = hold_budget(self.max_hold, sender);
         if hold.is_zero() {
@@ -507,8 +523,12 @@ impl<H: OtlpHandler> Inner<H> {
             OtlpDecodeError::TooManyEntries { .. } => Refusal::TooLarge(e.to_string()),
             OtlpDecodeError::Malformed(_) => Refusal::Invalid(e.to_string()),
         };
-        let entries =
+        let counted =
             count_entries(signal, encoding, &message, self.max_entries).map_err(refused)?;
+        let entries = counted
+            .lists
+            .saturating_mul(LIST_ENTRIES)
+            .saturating_add(counted.entries);
         // The decoder copies every string and byte field out of the message.
         let bytes = message.len();
         let decoded = entries.saturating_mul(ENTRY_BYTES).saturating_add(bytes);

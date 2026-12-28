@@ -392,7 +392,7 @@ impl Sender {
 
         tracing::info!(
             endpoints = ?targets.iter().map(|t| t.shown.as_str()).collect::<Vec<&str>>(),
-            auth = config.auth.kind(),
+            auth_kind = config.auth.kind(),
             headers = ?config.headers.keys().collect::<Vec<&String>>(),
             framing = %config.framing.framing_type,
             compression = %compression,
@@ -420,10 +420,6 @@ impl Sender {
     /// Whether the proxy is refusing CONNECT, for the transport's readiness.
     pub(super) fn refusals(&self) -> Refusals {
         self.refusals.clone()
-    }
-
-    pub(super) fn unstored(&self) -> Unstored {
-        self.unstored.clone()
     }
 
     pub(super) fn link_fault(&self) -> Option<LinkFault> {
@@ -509,7 +505,7 @@ impl Sender {
         let mut retry = false;
         let mut wait: Option<Duration> = None;
         // Why the first endpoint that answered stored nothing, noted when none did.
-        let mut unstored = None;
+        let mut unstored: Option<(LinkFault, reqwest::Url)> = None;
         // The first refused tunnel, noted when no endpoint stored the body.
         let mut tunnel: Option<ProxyRefused> = None;
         let mut reasons = Vec::new();
@@ -529,12 +525,12 @@ impl Sender {
                 Err(e) if e.is_builder() => {
                     let detail =
                         format!("HTTP request to {shown} cannot be built: {}", describe(e));
+                    self.note_faults(tunnel.as_ref(), unstored.as_ref());
                     tracing::warn!(endpoint = %shown, records, "{detail}");
                     HttpTransport::count_send_error();
                     return SendResult::Reject(TransportError::Send(detail));
                 }
                 Err(e) => {
-                    let held = e.is_redirect();
                     let timed_out = e.is_timeout();
                     let tls = crate::tls::describe_failure(&e, &self.settings);
                     let detail = describe(e);
@@ -543,13 +539,12 @@ impl Sender {
                     // A refused certificate, name or key pin is the config's to fix, so it
                     // holds the batch unless another endpoint takes it or can be retried.
                     if let Some(tls) = tls {
+                        unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
                         reasons.push(format!("{shown}: TLS: {tls}"));
                         continue;
                     }
-                    if !held
-                        && !timed_out
-                        && let Some(refused) = self.refused(target, deadline).await
-                    {
+                    retry = true;
+                    if !timed_out && let Some(refused) = self.refused(target, deadline).await {
                         // A refused tunnel holds the batch: the proxy's policy is the
                         // operator's to fix, and the records are fine.
                         #[cfg(feature = "metrics")]
@@ -557,10 +552,8 @@ impl Sender {
                         target.is_refused.store(true, Ordering::Relaxed);
                         reasons.push(format!("{shown}: {refused}"));
                         tunnel.get_or_insert(refused);
-                        retry = true;
                         continue;
                     }
-                    retry |= !held;
                     reasons.push(format!("{shown}: {detail}"));
                     continue;
                 }
@@ -586,7 +579,7 @@ impl Sender {
                     return SendResult::Ok;
                 }
                 Answer::Reject => {
-                    self.note_tunnels(tunnel.as_ref());
+                    self.note_faults(tunnel.as_ref(), unstored.as_ref());
                     let detail = format!("HTTP {status} from {shown}");
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP batch rejected");
                     HttpTransport::count_send_error();
@@ -632,10 +625,7 @@ impl Sender {
             }
         }
 
-        self.note_tunnels(tunnel.as_ref());
-        if let Some((fault, shown)) = unstored {
-            self.unstored.note(fault, "http", shown.as_str(), None);
-        }
+        self.note_faults(tunnel.as_ref(), unstored.as_ref());
         let reason = reasons.join("; ");
         if retry {
             tracing::debug!(records, reason = %reason, "HTTP batch to be sent again");
@@ -689,6 +679,18 @@ impl Sender {
             request = request.header(crate::transport::propagation::TRACEPARENT_HEADER, tp);
         }
         request
+    }
+
+    /// Record why a send that no endpoint stored came to nothing.
+    fn note_faults(
+        &self,
+        tunnel: Option<&ProxyRefused>,
+        unstored: Option<&(LinkFault, reqwest::Url)>,
+    ) {
+        self.note_tunnels(tunnel);
+        if let Some((fault, shown)) = unstored {
+            self.unstored.note(*fault, "http", shown.as_str(), None);
+        }
     }
 
     /// Start a run of proxy refusals for `refused`, or end one once no endpoint

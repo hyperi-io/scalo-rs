@@ -974,7 +974,9 @@ fn collected_metrics() -> opentelemetry_sdk::metrics::data::ResourceMetrics {
         )
         .build();
     let meter = provider.meter("otlp-test");
-    meter.u64_counter("requests_total").build().add(3, &[]);
+    let requests = meter.u64_counter("requests_total").build();
+    requests.add(3, &[]);
+    requests.add(1, &[opentelemetry::KeyValue::new("code", "500")]);
     meter.f64_gauge("queue_depth").build().record(7.0, &[]);
     provider.force_flush().unwrap();
     exporter.get_finished_metrics().unwrap().remove(0)
@@ -1039,7 +1041,7 @@ const METRIC_CASES: &[MetricCase] = &[
         GRPC,
         Answer::Partial(2),
         false,
-        Some("data points: two were bad"),
+        Some("rejected 2 of 3 data points: two were bad"),
     ),
     (
         "grpc unavailable",
@@ -1076,7 +1078,7 @@ const METRIC_CASES: &[MetricCase] = &[
         HTTP,
         Answer::Partial(2),
         false,
-        Some("data points: two were bad"),
+        Some("rejected 2 of 3 data points: two were bad"),
     ),
     (
         "http 503 with Retry-After",

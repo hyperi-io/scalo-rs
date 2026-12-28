@@ -111,7 +111,7 @@ fn read(configured: &[ReceiveToken], last: Option<&Accepted>) -> (Accepted, Vec<
         })
         .collect();
     // Each pass gives one entry its last tokens back, which no other had.
-    while let Some((place, other)) = shared(configured, &entries) {
+    while let Some((place, other)) = shared(configured, &entries, last) {
         let what = format!("{:?} has the same token", configured[other].id);
         entries[place] = turn_down(place, &what);
     }
@@ -134,19 +134,27 @@ fn read(configured: &[ReceiveToken], last: Option<&Accepted>) -> (Accepted, Vec<
 }
 
 /// The place of a newly read entry that has the token of one with another id, and
-/// that one's.
-fn shared(configured: &[ReceiveToken], entries: &[Entry]) -> Option<(usize, usize)> {
-    let is_shared = |a: usize, b: usize| {
-        configured[a].id != configured[b].id
-            && entries[a]
-                .0
-                .iter()
-                .any(|token| entries[b].0.contains(token))
+/// that one's. Of two new ones, the one that had the token in `last` keeps it.
+fn shared(
+    configured: &[ReceiveToken],
+    entries: &[Entry],
+    last: Option<&Accepted>,
+) -> Option<(usize, usize)> {
+    let shared_by = |a: usize, b: usize| {
+        let mut tokens = entries[a].0.iter();
+        tokens
+            .find(|token| entries[b].0.contains(token))
+            .filter(|_| configured[a].id != configured[b].id)
+    };
+    let had = |place: usize, token| {
+        let values = last.and_then(|last| last.values.get(place));
+        values.is_some_and(|values| values.contains(token))
     };
     (0..entries.len())
         .flat_map(|b| (0..b).map(move |a| (a, b)))
-        .filter(|&(a, b)| is_shared(a, b))
-        .find_map(|(a, b)| match (entries[a].1, entries[b].1) {
+        .filter_map(|(a, b)| Some((a, b, shared_by(a, b)?)))
+        .find_map(|(a, b, token)| match (entries[a].1, entries[b].1) {
+            (true, true) if had(b, token) && !had(a, token) => Some((a, b)),
             (_, true) => Some((b, a)),
             (true, false) => Some((a, b)),
             (false, false) => None,

@@ -322,8 +322,9 @@ fn rules_evaluate_bounds_hostile_json() {
     }
 }
 
-/// OTLP requests that claim many entries or nest deep, in each encoding, on a
-/// limit of 10,000 entries, and how many log records come of each.
+/// OTLP requests that claim many entries or nest deep, for each signal in each
+/// encoding, on a limit of 10,000 entries, and how many log records, metrics or
+/// spans come of each.
 #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
 #[test]
 fn otlp_decode_bounds_hostile_requests() {
@@ -345,79 +346,111 @@ fn otlp_decode_bounds_hostile_requests() {
     // The block and the scope round `count` empty records of the scope's field 2.
     let records = |count: usize| nest(1, &nest(2, &repeat(&[], &[0x12, 0], count)));
     let lists = (0..5_000).fold(Vec::new(), |inner, _| nest(5, &nest(1, &inner)));
-    let binary = [
-        ("a million blocks", repeat(&[], &[0x0a, 0], 1 << 20), None),
-        ("a million records", records(1 << 20), None),
-        ("one record too many", records(MAX_ENTRIES - 1), None),
-        ("the most records", records(MAX_ENTRIES - 2), Some(9_998)),
-        (
-            "a length lie",
-            vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f],
-            None,
-        ),
-        ("groups in groups", vec![0x0b; DEEP], None),
-        (
-            "deep lists",
-            nest(1, &nest(2, &nest(2, &nest(5, &lists)))),
-            None,
-        ),
-    ];
-    // `count` records, each `record`.
-    let listed = |record: &str, count: usize| {
-        let list = vec![record; count].join(",");
-        format!("{{\"resourceLogs\":[{{\"scopeLogs\":[{{\"logRecords\":[{list}]}}]}}]}}")
-            .into_bytes()
-    };
+    let deepest = scalo::parse_guard::MAX_PARSE_DEPTH;
     // A request with a field of no meaning, `levels` deep in all.
     let levels = |levels: usize| {
         let (open, close) = ("[".repeat(levels - 1), "]".repeat(levels - 1));
         format!("{{\"x\":{open}{close}}}").into_bytes()
     };
-    let deepest = scalo::parse_guard::MAX_PARSE_DEPTH;
-    let json = [
+    // The signal, its lists' names, a record and how many of those fit, and
+    // whether a list stands for a record.
+    for (signal, [blocks, scopes, items], record, fits, as_list) in [
         (
-            "a million blocks",
-            [
-                &repeat(b"{\"resourceLogs\":[{}", b",{}", 1 << 20)[..],
-                b"]}",
-            ]
-            .concat(),
-            None,
-        ),
-        ("a million records as lists", listed("[]", 1 << 20), None),
-        ("records as lists", listed("[]", 8_000), Some(8_000)),
-        ("records", listed("{}", 8_000), Some(8_000)),
-        ("the deepest", levels(deepest), Some(0)),
-        ("one level deeper", levels(deepest + 1), None),
-        (
-            "deep arrays",
-            repeat(b"{\"resourceLogs\":", b"[", DEEP),
-            None,
+            OtlpSignal::Logs,
+            ["resourceLogs", "scopeLogs", "logRecords"],
+            "{}",
+            8_000,
+            true,
         ),
         (
-            "deep objects",
-            repeat(b"", b"{\"resourceSpans\":", DEEP),
-            None,
+            OtlpSignal::Metrics,
+            ["resourceMetrics", "scopeMetrics", "metrics"],
+            r#"{"gauge":{"dataPoints":[]}}"#,
+            3_000,
+            false,
         ),
-    ];
-    let cases = binary
-        .map(|case| (OtlpEncoding::Protobuf, case))
-        .into_iter()
-        .chain(json.map(|case| (OtlpEncoding::Json, case)));
-    for (encoding, (name, input, want)) in cases {
-        for signal in [OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces] {
-            let input = input.clone();
+        (
+            OtlpSignal::Traces,
+            ["resourceSpans", "scopeSpans", "spans"],
+            "{}",
+            8_000,
+            true,
+        ),
+    ] {
+        // `count` records, each `record`.
+        let listed = |record: &str, count: usize| {
+            let list = vec![record; count].join(",");
+            format!("{{\"{blocks}\":[{{\"{scopes}\":[{{\"{items}\":[{list}]}}]}}]}}").into_bytes()
+        };
+        let open = format!("{{\"{blocks}\":").into_bytes();
+        let binary = [
+            ("a million blocks", repeat(&[], &[0x0a, 0], 1 << 20), None),
+            ("a million records", records(1 << 20), None),
+            ("one record too many", records(MAX_ENTRIES - 1), None),
+            ("the most records", records(MAX_ENTRIES - 2), Some(9_998)),
+            (
+                "a length lie",
+                vec![0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f],
+                None,
+            ),
+            ("groups in groups", vec![0x0b; DEEP], None),
+            (
+                // Lists of lists in a log's body. A gauge's exemplars have no
+                // field 1, so nothing in a metric nests, and a span's name is no
+                // message.
+                "deep lists",
+                nest(1, &nest(2, &nest(2, &nest(5, &lists)))),
+                (signal == OtlpSignal::Metrics).then_some(1),
+            ),
+        ];
+        let json = [
+            (
+                "a million blocks",
+                [
+                    &repeat(&[&open[..], b"[{}"].concat(), b",{}", 1 << 20)[..],
+                    b"]}",
+                ]
+                .concat(),
+                None,
+            ),
+            ("a million records as lists", listed("[]", 1 << 20), None),
+            (
+                "records as lists",
+                listed("[]", 8_000),
+                as_list.then_some(8_000),
+            ),
+            ("records", listed(record, fits), Some(fits)),
+            ("too many records", listed(record, 10_000), None),
+            ("the deepest", levels(deepest), Some(0)),
+            ("one level deeper", levels(deepest + 1), None),
+            ("deep arrays", repeat(&open, b"[", DEEP), None),
+            ("deep objects", repeat(b"", &open, DEEP), None),
+        ];
+        let cases = binary
+            .map(|case| (OtlpEncoding::Protobuf, case))
+            .into_iter()
+            .chain(json.map(|case| (OtlpEncoding::Json, case)));
+        for (encoding, (name, input, want)) in cases {
             let len = input.len();
             hostile(&format!("{signal:?} {encoding:?} {name}"), len, move || {
                 let export = OtlpExport::decode(signal, encoding, &input, MAX_ENTRIES);
-                let made = match export.ok() {
-                    Some(OtlpExport::Logs(logs)) => Some(log_records(logs).len()),
-                    Some(_) => return,
-                    None => None,
-                };
-                if signal == OtlpSignal::Logs {
-                    assert_eq!(made, want, "log records");
-                }
+                let made = export.ok().map(|export| match export {
+                    OtlpExport::Logs(logs) => log_records(logs).len(),
+                    OtlpExport::Metrics(request) => request
+                        .resource_metrics
+                        .iter()
+                        .flat_map(|resource| &resource.scope_metrics)
+                        .map(|scope| scope.metrics.len())
+                        .sum(),
+                    OtlpExport::Traces(request) => request
+                        .resource_spans
+                        .iter()
+                        .flat_map(|resource| &resource.scope_spans)
+                        .map(|scope| scope.spans.len())
+                        .sum(),
+                    other => panic!("no such signal: {other:?}"),
+                });
+                assert_eq!(made, want);
             });
         }
     }

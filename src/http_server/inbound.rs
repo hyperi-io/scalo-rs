@@ -802,6 +802,8 @@ mod tests {
             ("0123456789abcdef\n", false),
             ("\t0123456789abcdef", false),
             ("0123456789abcde\u{e9}", false),
+            ("01234567\n9abcdef", false),
+            ("01234567\u{7f}9abcdef", false),
             ("0123456789abcde", false),
         ] {
             assert_eq!(weak_bearer(token).is_none(), is_good, "{token:?}");

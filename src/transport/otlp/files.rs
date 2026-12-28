@@ -85,6 +85,11 @@ impl Files {
             .unwrap_or(false)
     }
 
+    /// Whether a check is running, one given up on included.
+    pub(super) fn is_checking(&self) -> bool {
+        self.seen.try_lock().is_err()
+    }
+
     async fn check_files(
         &self,
         when: Check,

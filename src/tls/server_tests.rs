@@ -817,4 +817,5 @@ async fn a_renewal_moves_the_expiry_gauge() {
     let warned: Vec<&str> = log.lines().filter(|l| l.contains("has expired")).collect();
     assert_eq!(warned.len(), 1, "{log}");
     assert!(warned[0].contains("CN=old"), "{log}");
+    assert!(warned[0].contains("role=\"server\""), "{log}");
 }

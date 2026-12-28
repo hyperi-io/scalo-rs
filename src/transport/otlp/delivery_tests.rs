@@ -15,7 +15,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::{
     LogsService, LogsServiceServer,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::{
-    ExportLogsServiceRequest, ExportLogsServiceResponse,
+    ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
@@ -26,6 +26,7 @@ use super::files::{Check, Files};
 use super::{
     HeaderFile, OtlpConfig, OtlpProtocol, OtlpTransport, StoredCount, TooBig, grpc_failure,
 };
+use crate::compression::Codec;
 use crate::tls::test_pki::TestCa;
 use crate::tls::{ClientTlsConfig, TrustChoice};
 use crate::transport::filter::{FilterAction, FilterRule};
@@ -48,6 +49,8 @@ enum Reply {
     Fixed(&'static str),
     /// Success with no stored header.
     Plain,
+    /// OTLP's partial success, with one record turned down.
+    Partial,
     /// The right count, over a body that is no OTLP response. HTTP alone.
     Garbled,
     /// The HTTP status or the gRPC code, by protocol.
@@ -144,6 +147,7 @@ impl Stub {
             Reply::Stored => ([(STORED, sent(headers))], Vec::new()).into_response(),
             Reply::Fixed(count) => ([(STORED, count)], Vec::new()).into_response(),
             Reply::Plain => StatusCode::OK.into_response(),
+            Reply::Partial => partial().encode_to_vec().into_response(),
             Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
             Reply::Fail(status, _, text) => {
                 (StatusCode::from_u16(status).unwrap(), text).into_response()
@@ -158,11 +162,17 @@ fn sent(headers: &axum::http::HeaderMap) -> String {
     count.unwrap_or_default().to_string()
 }
 
-fn counted() -> StoredCount {
-    StoredCount {
-        sent_header: SENT.to_string(),
-        stored_header: STORED.to_string(),
+fn partial() -> ExportLogsServiceResponse {
+    ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 1,
+            error_message: "one is bad".to_string(),
+        }),
     }
+}
+
+fn counted() -> StoredCount {
+    StoredCount::new(SENT, STORED)
 }
 
 #[tonic::async_trait]
@@ -187,6 +197,7 @@ impl LogsService for Stub {
                 metadata.insert(STORED, count.parse().unwrap());
             }
             Reply::Plain => {}
+            Reply::Partial => *response.get_mut() = partial(),
             Reply::Fail(_, code, text) => return Err(tonic::Status::new(code, text)),
         }
         Ok(response)
@@ -340,6 +351,7 @@ fn a_size_is_told_from_a_wait() {
     let max = Duration::from_secs(60);
     let wait = Some(Duration::from_secs(7));
     let by_proxy = "grpc-status header missing, mapped from HTTP status code 413";
+    let by_body = "while receiving response with status: 413 Payload Too Large";
     for (code, message, retry, want) in [
         (
             Code::ResourceExhausted,
@@ -355,6 +367,13 @@ fn a_size_is_told_from_a_wait() {
         ),
         (Code::ResourceExhausted, "over quota", None, "Reject(Send("),
         (Code::Unknown, by_proxy, None, "Reject(MessageTooLarge"),
+        (Code::Internal, by_body, None, "Reject(MessageTooLarge"),
+        (
+            Code::ResourceExhausted,
+            "queue size limit reached",
+            None,
+            "Reject(Send(",
+        ),
         (Code::Unknown, "a panic", None, "Reject(Send("),
         (Code::Unknown, "over a size limit", None, "Reject(Send("),
     ] {
@@ -394,17 +413,17 @@ async fn a_block_too_big_is_halved_and_the_next_one_unasked() {
 /// than that together still gets through.
 #[tokio::test]
 async fn halves_have_the_timeout_each() {
-    let sent = ["a", "b", "c", "d"];
+    let sent = ["a", "b", "c", "d", "e", "f", "g", "h"];
     for protocol in PROTOCOLS {
         let stub = Stub::new(|bodies, _| {
             if bodies.len() > 1 {
                 return TOO_BIG;
             }
-            std::thread::sleep(Duration::from_millis(400)); // allow-sync-in-async: the stub answers from a plain function
+            std::thread::sleep(Duration::from_millis(300)); // allow-sync-in-async: the stub answers from a plain function
             Reply::Plain
         });
         let mut config = config(protocol, stub.serve(protocol).await);
-        config.timeout_ms = 1000;
+        config.timeout_ms = 2000;
         let sender = OtlpTransport::new(&config).unwrap();
         let got = sender.send_batch(&records(&sent)).await;
         assert!(got.is_ok(), "{protocol:?}: {got:?}");
@@ -462,7 +481,9 @@ async fn a_refused_size_is_kept_for_ten_minutes() {
 async fn each_record_gets_its_own_answer() {
     let sent = ["a", "b", "bad", "c", "d"];
     // how a request holding "bad" is answered, then each record's result
-    let rows: [(Reply, [&str; 5]); 3] = [
+    let rows: [(Reply, [&str; 5]); 4] = [
+        // It took the others, so none may be sent again.
+        (Reply::Partial, ["Reject(Send("; 5]),
         (BAD, ["Ok", "Ok", "Reject(Send(", "Ok", "Ok"]),
         (TOO_BIG, ["Ok", "Ok", "Reject(MessageTooLarge", "Ok", "Ok"]),
         (
@@ -482,8 +503,54 @@ async fn each_record_gets_its_own_answer() {
             let sender = OtlpTransport::new(&config(protocol, stub.serve(protocol).await)).unwrap();
             let got = sender.send_batch_each(&records(&sent)).await;
             assert_eq!(kinds(&got), want, "{protocol:?} {reply:?}");
+            if matches!(reply, Reply::Partial) {
+                assert_eq!(stub.taken.lock().unwrap().len(), 1, "{protocol:?}");
+            }
         }
     }
+}
+
+/// A failure that can clear is the answer for a filtered record after it too,
+/// so a caller that sends the rest again sends them in order.
+#[tokio::test]
+async fn a_failure_that_can_clear_covers_the_filtered_records_after_it() {
+    let block = records(&[r#"{"a":1}"#, r#"{"poison":1}"#]);
+    for protocol in PROTOCOLS {
+        for (reply, want) in [
+            (Reply::Plain, ["Ok", "FilteredDlq"]),
+            (
+                Reply::Fail(503, Code::Unavailable, "busy"),
+                ["Backpressured"; 2],
+            ),
+        ] {
+            let stub = Stub::new(move |_, _| reply);
+            let config = OtlpConfig {
+                filters_out: vec![FilterRule {
+                    expression: "has(poison)".to_string(),
+                    action: FilterAction::Dlq,
+                }],
+                ..config(protocol, stub.serve(protocol).await)
+            };
+            let got = OtlpTransport::new(&config).unwrap();
+            let got = got.send_batch_each(&block).await;
+            assert_eq!(kinds(&got), want, "{protocol:?} {reply:?}");
+        }
+    }
+}
+
+/// An `http://` collector is reached from a host with no root certificates.
+#[test]
+fn a_plain_endpoint_needs_no_root_store() {
+    let nothing = Some("/nonexistent");
+    temp_env::with_vars(
+        [("SSL_CERT_FILE", nothing), ("SSL_CERT_DIR", nothing)],
+        || {
+            assert!(reqwest::Client::builder().build().is_err(), "none here");
+            let addr = "127.0.0.1:4318".parse().unwrap();
+            let built = OtlpTransport::new(&config(OtlpProtocol::Http, addr));
+            assert!(built.is_ok(), "{:?}", built.err());
+        },
+    );
 }
 
 /// A token file is read again when the collector turns the old token down: that
@@ -526,6 +593,47 @@ async fn a_rotated_token_file_is_picked_up() {
         assert_eq!(kinds(&[first, second]), held, "{protocol:?}");
         assert!(sender.send_batch(&block).await.is_ok(), "{protocol:?}");
     }
+}
+
+/// A send goes out on the client there is when its files take too long to read.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_credential_mount_leaves_a_send_time_to_go_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    tokio::fs::write(&path, "old").await.unwrap();
+    let stub = Stub::new(|_, _| Reply::Plain);
+    let protocol = OtlpProtocol::Grpc;
+    let sender = OtlpTransport::new(&OtlpConfig {
+        header_files: [(
+            "x-token".to_string(),
+            HeaderFile {
+                path: path.clone(),
+                prefix: String::new(),
+            },
+        )]
+        .into(),
+        reload_interval_secs: 1,
+        timeout_ms: 2_000,
+        ..config(protocol, stub.serve(protocol).await)
+    })
+    .unwrap();
+    // A pipe with nobody writing to it reads as a mount that hangs.
+    let pipe = dir.path().join("pipe");
+    let mut mkfifo = tokio::process::Command::new("mkfifo");
+    assert!(mkfifo.arg(&pipe).status().await.unwrap().success());
+    tokio::fs::remove_file(&path).await.unwrap();
+    tokio::fs::hard_link(&pipe, &path).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let sent = sender.send_batch(&records(&["{}"])).await;
+    let is_checking = sender.files.is_checking();
+    // Ends the read, which the runtime waits for. What reads next finds a file.
+    let next = dir.path().join("next");
+    tokio::fs::write(&next, "new").await.unwrap();
+    tokio::fs::rename(&next, &path).await.unwrap();
+    tokio::fs::write(&pipe, "new").await.unwrap();
+    assert!(sent.is_ok(), "{sent:?}");
+    assert!(is_checking, "the read was still going");
 }
 
 /// A client certificate file is read again as a token file is.
@@ -632,10 +740,12 @@ async fn files_are_checked_once_an_interval() {
     let hanging = files.check(Check::Now, move || hung.recv().map_err(|e| e.to_string()));
     let (got, ()) = tokio::join!(hanging, tokio::time::advance(Files::LONGEST_WAIT));
     assert!(!got, "nobody waits for it any longer");
+    assert!(files.is_checking());
     hang_up.send(()).unwrap();
     // Waits for the check that hung to let go of the files.
     assert!(!check(Check::Now, Ok(())).await, "it read them as they are");
     assert_eq!(built(), 0, "so nothing is built again");
+    assert!(!files.is_checking());
 
     // A caller that goes away leaves its check running, and a send meanwhile
     // goes out without waiting for it.
@@ -701,6 +811,9 @@ async fn exports_dial_where_the_resolver_says() {
 /// Settings that contradict each other fail the build, naming what is wrong.
 #[tokio::test]
 async fn contradicting_settings_fail_the_build() {
+    /// The error, what is set, and whether a resolver is.
+    type Row<'a> = (&'a str, &'a dyn Fn(&mut OtlpConfig), bool);
+
     let addr: SocketAddr = "127.0.0.1:4317".parse().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let empty = dir.path().join("empty");
@@ -712,128 +825,108 @@ async fn contradicting_settings_fail_the_build() {
         };
         std::collections::BTreeMap::from([("x-key".to_string(), file)])
     };
+    let headers = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| ((*n).to_string(), "v".into()))
+            .collect()
+    };
+    let (sent, stored) = (SENT.to_uppercase(), STORED.to_uppercase());
+    let missing = dir.path().join("missing-token");
+    let rows: [Row<'_>; 14] = [
+        (
+            "the protocol uses it",
+            &|c| c.stored_count = Some(StoredCount::new(SENT, "grpc-message-type")),
+            false,
+        ),
+        (
+            "the protocol uses it",
+            &|c| c.stored_count = Some(StoredCount::new(SENT, "Content-Length")),
+            false,
+        ),
+        (
+            "two different headers",
+            &|c| c.stored_count = Some(StoredCount::new(&stored, STORED)),
+            false,
+        ),
+        (
+            "stored_count.stored_header",
+            &|c| c.stored_count = Some(StoredCount::new(SENT, "no spaces")),
+            false,
+        ),
+        (
+            "stored_count.sent_header",
+            &|c| c.stored_count = Some(StoredCount::new("x-sent-bin", STORED)),
+            false,
+        ),
+        (
+            "is a configured header too",
+            &|c| {
+                c.headers = headers(&[&sent]);
+                c.stored_count = Some(counted());
+            },
+            false,
+        ),
+        (
+            "is a configured header too",
+            &|c| {
+                c.headers = headers(&[&stored]);
+                c.stored_count = Some(counted());
+            },
+            false,
+        ),
+        (
+            "is set twice in headers and header_files",
+            &|c| c.headers = headers(&["X-Key", "x-key"]),
+            false,
+        ),
+        (
+            "is set twice in headers and header_files",
+            &|c| {
+                c.headers = headers(&["X-Key"]);
+                c.header_files = from_file(&empty);
+            },
+            false,
+        ),
+        (
+            "the file is empty",
+            &|c| c.header_files = from_file(&empty),
+            false,
+        ),
+        (
+            "missing-token",
+            &|c| c.header_files = from_file(&missing),
+            false,
+        ),
+        (
+            "beside an outbound drop filter",
+            &|c| {
+                c.stored_count = Some(counted());
+                c.filters_out = vec![FilterRule {
+                    expression: "has(debug)".to_string(),
+                    action: FilterAction::Drop,
+                }];
+            },
+            false,
+        ),
+        (
+            "both name the address",
+            &|c| {
+                c.endpoint = "http://collector.test:4317".to_string();
+                c.connect_to = Some(addr.to_string());
+            },
+            true,
+        ),
+        (
+            "resolver is set beside proxy",
+            &|c| c.proxy = ProxyConfig::System,
+            true,
+        ),
+    ];
     for protocol in PROTOCOLS {
-        let base = || config(protocol, addr);
-        // the error, the config, whether a resolver is set
-        let rows: [(&str, OtlpConfig, bool); 12] = [
-            (
-                "the protocol uses it",
-                OtlpConfig {
-                    stored_count: Some(StoredCount {
-                        stored_header: "Content-Length".to_string(),
-                        ..counted()
-                    }),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "two different headers",
-                OtlpConfig {
-                    stored_count: Some(StoredCount {
-                        sent_header: STORED.to_uppercase(),
-                        ..counted()
-                    }),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "is a configured header too",
-                OtlpConfig {
-                    headers: [(SENT.to_uppercase(), "v".into())].into(),
-                    stored_count: Some(counted()),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "is a configured header too",
-                OtlpConfig {
-                    headers: [(STORED.to_uppercase(), "1".into())].into(),
-                    stored_count: Some(counted()),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "in headers and in header_files",
-                OtlpConfig {
-                    headers: [("X-Key".to_string(), "v".into())].into(),
-                    header_files: from_file(&empty),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "the file is empty",
-                OtlpConfig {
-                    header_files: from_file(&empty),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "missing-token",
-                OtlpConfig {
-                    header_files: from_file(&dir.path().join("missing-token")),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "stored_count.stored_header",
-                OtlpConfig {
-                    stored_count: Some(StoredCount {
-                        stored_header: "no spaces".to_string(),
-                        ..counted()
-                    }),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "stored_count.sent_header",
-                OtlpConfig {
-                    stored_count: Some(StoredCount {
-                        sent_header: "x-sent-bin".to_string(),
-                        ..counted()
-                    }),
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "beside an outbound drop filter",
-                OtlpConfig {
-                    stored_count: Some(counted()),
-                    filters_out: vec![FilterRule {
-                        expression: "has(debug)".to_string(),
-                        action: FilterAction::Drop,
-                    }],
-                    ..base()
-                },
-                false,
-            ),
-            (
-                "both name the address",
-                OtlpConfig {
-                    endpoint: "http://collector.test:4317".to_string(),
-                    connect_to: Some(addr.to_string()),
-                    ..base()
-                },
-                true,
-            ),
-            (
-                "resolver is set beside proxy",
-                OtlpConfig {
-                    proxy: ProxyConfig::System,
-                    ..base()
-                },
-                true,
-            ),
-        ];
-        for (want, config, with_resolver) in rows {
+        for (want, change, with_resolver) in rows {
+            let mut config = config(protocol, addr);
+            change(&mut config);
             let mut builder = OtlpTransport::builder(&config);
             if with_resolver {
                 builder = builder.resolver(Arc::new(Slot(Mutex::new(Some(addr)))));
@@ -845,4 +938,34 @@ async fn contradicting_settings_fail_the_build() {
             );
         }
     }
+}
+
+/// A send given up on while its body compresses keeps its place until the
+/// compression ends, so abandoned sends can't pile up more work than there are
+/// cores.
+#[tokio::test]
+async fn an_abandoned_compression_keeps_its_place() {
+    let mut config = config(OtlpProtocol::Http, SocketAddr::from(([127, 0, 0, 1], 9)));
+    config.compression.codec = Codec::Gzip;
+    let sender = OtlpTransport::new(&config).unwrap();
+    let places = sender.compressing.available_permits();
+    // Digits that don't repeat, so the compression is still going at the check.
+    let payload: String = (0..16_000_000_u64)
+        .map(|n| char::from(b'0' + (n.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as u8 % 10))
+        .collect();
+    let block = records(&[&payload]);
+    {
+        let mut sending = std::pin::pin!(sender.send_batch(&block));
+        let started = tokio::time::timeout(Duration::from_millis(50), &mut sending).await;
+        assert!(started.is_err(), "the body is still compressing");
+    }
+    assert_eq!(sender.compressing.available_permits(), places - 1);
+    let ended = async {
+        while sender.compressing.available_permits() < places {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), ended)
+        .await
+        .expect("the place comes back once the compression ends");
 }

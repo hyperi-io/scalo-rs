@@ -18,6 +18,18 @@ use crate::transport::work_batch::{Record, TIME_UNIX_NANO_HEADER, parse_time_uni
 /// The record header whose value becomes the log record's severity, instead
 /// of an attribute.
 pub const SEVERITY_HEADER: &str = "severity";
+/// The record header with the log record's trace id, as 32 hex digits.
+pub const TRACE_ID_HEADER: &str = "trace_id";
+/// The record header with the log record's span id, as 16 hex digits.
+pub const SPAN_ID_HEADER: &str = "span_id";
+
+/// The headers that are fields of a log record.
+pub(super) const FIELD_HEADERS: [&str; 4] = [
+    SEVERITY_HEADER,
+    TIME_UNIX_NANO_HEADER,
+    TRACE_ID_HEADER,
+    SPAN_ID_HEADER,
+];
 
 /// The resource every log export carries, and its schema URL.
 #[derive(Debug, Clone)]
@@ -80,9 +92,10 @@ impl OtlpResource {
 
 /// `record` as a log record: the payload as the body, the
 /// [`TIME_UNIX_NANO_HEADER`] or else the timestamp as the time, the
-/// [`SEVERITY_HEADER`] as the severity and every other header as an
-/// attribute, a second one of either name included, which was an attribute where
-/// the record was received. The key is not sent.
+/// [`SEVERITY_HEADER`] as the severity, the [`TRACE_ID_HEADER`] and
+/// [`SPAN_ID_HEADER`] as the ids, and every other header as an attribute. A
+/// second one of a field's name was an attribute where the record was received,
+/// so it is one here. The key is not sent.
 pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord {
     let mut log = LogRecord {
         time_unix_nano: record.metadata.timestamp_ms.map_or_default(unix_nano),
@@ -90,23 +103,14 @@ pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord 
         body: Some(any_value(&record.payload)),
         ..LogRecord::default()
     };
-    let (mut has_severity, mut has_time) = (false, false);
+    let mut is_used = [false; FIELD_HEADERS.len()];
     for (name, value) in &record.headers {
-        if !has_severity
-            && &**name == SEVERITY_HEADER
-            && let Ok(text) = std::str::from_utf8(value)
+        // The first of a name is the field, or an attribute when it's no value
+        // for one.
+        if let Some(field) = FIELD_HEADERS.iter().position(|field| *field == &**name)
+            && !std::mem::replace(&mut is_used[field], true)
+            && set_field(&mut log, name, value)
         {
-            log.severity_number = i32::from(severity(text));
-            log.severity_text = text.to_string();
-            has_severity = true;
-            continue;
-        }
-        if !has_time
-            && &**name == TIME_UNIX_NANO_HEADER
-            && let Some(nanos) = parse_time_unix_nano(value)
-        {
-            log.time_unix_nano = nanos;
-            has_time = true;
             continue;
         }
         log.attributes.push(KeyValue {
@@ -122,6 +126,51 @@ pub(super) fn log_record(record: &Record, observed_unix_nano: u64) -> LogRecord 
         "OTLP log record built"
     );
     log
+}
+
+/// Set the field of `log` that the header `name` is for. `false` when `value`
+/// is no value for it.
+fn set_field(log: &mut LogRecord, name: &str, value: &[u8]) -> bool {
+    match name {
+        SEVERITY_HEADER => {
+            let Ok(text) = std::str::from_utf8(value) else {
+                return false;
+            };
+            log.severity_number = i32::from(severity(text));
+            log.severity_text = text.to_string();
+        }
+        TIME_UNIX_NANO_HEADER => {
+            let Some(nanos) = parse_time_unix_nano(value) else {
+                return false;
+            };
+            log.time_unix_nano = nanos;
+        }
+        TRACE_ID_HEADER | SPAN_ID_HEADER => {
+            let len = if name == TRACE_ID_HEADER { 16 } else { 8 };
+            let Some(id) = id_of_hex(value, len) else {
+                return false;
+            };
+            if len == 16 {
+                log.trace_id = id;
+            } else {
+                log.span_id = id;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The id of `len` bytes that `hex` spells. An id of zeros is none.
+fn id_of_hex(hex: &[u8], len: usize) -> Option<Vec<u8>> {
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    if hex.len() != len * 2 {
+        return None;
+    }
+    let byte = |[high, low]: &[u8; 2]| u8::try_from(digit(*high)? * 16 + digit(*low)?).ok();
+    let (pairs, _) = hex.as_chunks::<2>();
+    let id: Vec<u8> = pairs.iter().map(byte).collect::<Option<_>>()?;
+    id.iter().any(|&byte| byte != 0).then_some(id)
 }
 
 /// A string value for UTF-8, bytes otherwise.
@@ -212,6 +261,7 @@ mod tests {
     );
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one row for each way a record maps")]
     fn a_record_maps_onto_a_log_record() {
         let observed = 42;
         let cases: Vec<Case> = vec![
@@ -302,6 +352,46 @@ mod tests {
                 5_000_000,
                 (0, ""),
                 vec![("time_unix_nano", text("-1"))],
+            ),
+            (
+                "a first header of a field's name uses the name up",
+                record(
+                    b"x",
+                    &[
+                        ("time_unix_nano", b"-1"),
+                        ("time_unix_nano", b"9"),
+                        ("severity", &[0xff]),
+                        ("severity", b"error"),
+                    ],
+                    Some(5),
+                ),
+                text("x"),
+                5_000_000,
+                (0, ""),
+                vec![
+                    ("time_unix_nano", text("-1")),
+                    ("time_unix_nano", text("9")),
+                    ("severity", raw(&[0xff])),
+                    ("severity", text("error")),
+                ],
+            ),
+            (
+                "ids that aren't ids are attributes",
+                record(
+                    b"x",
+                    &[
+                        ("trace_id", b"00000000000000000000000000000000"),
+                        ("span_id", b"+123456789abcdef"),
+                    ],
+                    None,
+                ),
+                text("x"),
+                0,
+                (0, ""),
+                vec![
+                    ("trace_id", text("00000000000000000000000000000000")),
+                    ("span_id", text("+123456789abcdef")),
+                ],
             ),
             (
                 "a second severity or time is an attribute",

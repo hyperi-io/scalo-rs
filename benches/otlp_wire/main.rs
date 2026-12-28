@@ -38,12 +38,13 @@ mod bench {
     use std::io::{BufRead, BufReader, Write};
     use std::pin::Pin;
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
+    use parking_lot::Mutex;
     use scalo::compression::{Codec, Compression};
     use scalo::transport::grpc::batch::proto_batch_to_records;
     use scalo::transport::grpc::{GrpcConfig, GrpcTransport, proto};
@@ -70,6 +71,9 @@ mod bench {
         ("relay.site", "sydney-plant-02"),
         ("relay.path", "sydney-plant-02,melbourne-hub-01"),
     ];
+
+    /// Asks a receiver for its last request's digest.
+    const CHECK: &str = "check";
 
     // --- the records ---
 
@@ -144,7 +148,8 @@ mod bench {
         Bytes::from(line)
     }
 
-    /// One in twenty records at a cell's tail size, one in a hundred at its longest.
+    /// One in twenty of its records is at the tail size, one in a hundred at the
+    /// longest.
     struct Shape {
         usual: usize,
         tail: usize,
@@ -178,8 +183,9 @@ mod bench {
     };
 
     impl Shape {
-        fn payload(&self, random: &mut Random, index: usize) -> Bytes {
-            let size = match index % 100 {
+        /// The record at `index` of a block, the `nth` of this shape in it.
+        fn payload(&self, random: &mut Random, nth: usize, index: usize) -> Bytes {
+            let size = match nth % 100 {
                 99 => self.longest,
                 n if n % 20 == 10 => self.tail,
                 _ => self.usual,
@@ -191,7 +197,7 @@ mod bench {
     fn block(shapes: &[&Shape], records: usize) -> Vec<Bytes> {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         (0..records)
-            .map(|i| shapes[i % shapes.len()].payload(&mut random, i))
+            .map(|i| shapes[i % shapes.len()].payload(&mut random, i / shapes.len(), i))
             .collect()
     }
 
@@ -223,8 +229,8 @@ mod bench {
         records: AtomicU64,
         payload: AtomicU64,
         wire: AtomicU64,
-        /// [`digest`] of the first request, which the warm-up sends.
-        first: OnceLock<u64>,
+        /// The last request's records, for the check once the clock has stopped.
+        last: Mutex<Vec<Record>>,
     }
 
     /// The payloads, times and [`MARKS`] of `records`, in order.
@@ -242,20 +248,22 @@ mod bench {
 
     impl Taken {
         fn count(&self, records: Vec<Record>) -> u64 {
-            self.first.get_or_init(|| {
-                digest(&records, |record, name| {
-                    let mut headers = record.headers.iter();
-                    headers
-                        .find(|(header, _)| &**header == name)
-                        .map(|(_, value)| value.clone())
-                })
-            });
             let bytes: usize = records.iter().map(|r| r.payload.len()).sum();
             let count = records.len() as u64;
-            black_box(records);
+            *self.last.lock() = black_box(records);
             self.records.fetch_add(count, Ordering::Relaxed);
             self.payload.fetch_add(bytes as u64, Ordering::Relaxed);
             count
+        }
+
+        /// [`digest`] of the last request.
+        fn last_digest(&self) -> u64 {
+            digest(&self.last.lock(), |record, name| {
+                let mut headers = record.headers.iter();
+                headers
+                    .find(|(header, _)| &**header == name)
+                    .map(|(_, value)| value.clone())
+            })
         }
     }
 
@@ -369,7 +377,8 @@ mod bench {
             .build()
     }
 
-    /// The child: serve both protocols, and print a line of totals for each line read.
+    /// The child: serve both protocols, and print a line of totals for each line
+    /// read. One that says [`CHECK`] adds the last request's digest.
     fn serve(options: &Options) -> Result<(), Error> {
         pin(options.server_cpu)?;
         let taken = Arc::new(Taken::default());
@@ -378,14 +387,16 @@ mod bench {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             println!("{}", listener.local_addr()?.port());
             std::thread::spawn(move || {
-                for _ in std::io::stdin().lock().lines() {
+                for asked in std::io::stdin().lock().lines() {
+                    // Read before the digest, which is no part of the cost.
+                    let spent = cpu().as_nanos();
+                    let is_check = asked.is_ok_and(|line| line == CHECK);
                     println!(
-                        "{} {} {} {} {}",
-                        cpu().as_nanos(),
+                        "{spent} {} {} {} {}",
                         totals.wire.load(Ordering::Relaxed),
                         totals.records.load(Ordering::Relaxed),
                         totals.payload.load(Ordering::Relaxed),
-                        totals.first.get().copied().unwrap_or_default()
+                        if is_check { totals.last_digest() } else { 0 }
                     );
                 }
                 std::process::exit(0);
@@ -446,7 +457,8 @@ mod bench {
         wire: u64,
         records: u64,
         payload: u64,
-        first: u64,
+        /// The last request's digest, 0 when not asked for.
+        digest: u64,
     }
 
     impl Server {
@@ -473,8 +485,9 @@ mod bench {
             })
         }
 
-        fn totals(&mut self) -> Result<Totals, Error> {
-            self.ask.write_all(b"\n")?;
+        /// The totals so far, `ask` being empty or [`CHECK`].
+        fn totals(&mut self, ask: &str) -> Result<Totals, Error> {
+            self.ask.write_all(format!("{ask}\n").as_bytes())?;
             let mut line = String::new();
             self.answer.read_line(&mut line)?;
             let mut numbers = line.split_whitespace().map(str::parse::<u64>);
@@ -484,7 +497,7 @@ mod bench {
                 wire: next()?,
                 records: next()?,
                 payload: next()?,
-                first: next()?,
+                digest: next()?,
             })
         }
     }
@@ -519,7 +532,7 @@ mod bench {
         while warm.elapsed() < time / 5 {
             send().await?;
         }
-        let before = server.totals()?;
+        let before = server.totals("")?;
         let cpu_before = cpu();
         let started = Instant::now();
         let mut blocks = 0_u64;
@@ -528,7 +541,7 @@ mod bench {
             blocks += 1;
         }
         let spent_ns = cpu().saturating_sub(cpu_before).as_nanos() as f64;
-        let after = server.totals()?;
+        let after = server.totals(CHECK)?;
         let count = blocks * records.len() as u64;
         let payload: usize = records.iter().map(|r| r.payload.len()).sum();
         if after.records - before.records != count
@@ -540,7 +553,7 @@ mod bench {
             let mark = MARKS.iter().find(|(mark, _)| *mark == name);
             mark.map(|(_, value)| Bytes::from_static(value.as_bytes()))
         });
-        if after.first != expected {
+        if after.digest != expected {
             return Err("the receiver took other records than were sent".into());
         }
         let wire = after.wire - before.wire;
@@ -605,14 +618,20 @@ mod bench {
 
     fn median(mut values: Vec<f64>) -> f64 {
         values.sort_by(f64::total_cmp);
-        values[values.len() / 2]
+        let mid = values.len() / 2;
+        if values.len().is_multiple_of(2) {
+            f64::midpoint(values[mid - 1], values[mid])
+        } else {
+            values[mid]
+        }
     }
 
+    /// How far apart `values` are, as a percentage of their median.
     fn spread(values: &[f64]) -> f64 {
         let (low, high) = values.iter().fold((f64::MAX, f64::MIN), |(low, high), v| {
             (low.min(*v), high.max(*v))
         });
-        (high / low - 1.0) * 100.0
+        (high - low) / median(values.to_vec()) * 100.0
     }
 
     struct Options {

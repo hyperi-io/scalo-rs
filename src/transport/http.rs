@@ -90,7 +90,7 @@ use super::pending::{Held, HoldSettings, Outcome, PendingRegistry};
 use super::request_queue::{BodyDecoders, NotQueued, RequestInbox, RequestIntake, body_codec};
 #[cfg(feature = "http-server")]
 use super::traits::RecvBatch;
-use super::traits::{CommitToken, TransportBase, TransportReceiver, TransportSender};
+use super::traits::{CommitToken, RecvLimits, TransportBase, TransportReceiver, TransportSender};
 #[cfg(feature = "http-server")]
 use super::types::Message;
 #[cfg(feature = "http-server")]
@@ -724,8 +724,8 @@ impl HttpTransport {
 
     /// Why no endpoint stored the last body one answered, until a send is
     /// stored, or that a proxy refuses the tunnel to one, until that endpoint
-    /// answers. [`is_healthy`](TransportBase::is_healthy) is false meanwhile. A
-    /// busy or unreachable endpoint sets none.
+    /// answers. [`is_healthy`](TransportBase::is_healthy) is false for a refused
+    /// tunnel alone. A busy or unreachable endpoint sets none.
     #[must_use]
     pub fn link_fault(&self) -> Option<super::LinkFault> {
         self.sender.as_ref()?.link_fault()
@@ -786,6 +786,8 @@ impl HttpTransport {
                     let tls_cfg = crate::tls::build_client_tls(&tls)
                         .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
                     client_builder = client_builder.use_preconfigured_tls((*tls_cfg).clone());
+                } else {
+                    client_builder = client_builder.tls_certs_only([]);
                 }
                 Some(send::Sender::new(
                     config,
@@ -859,7 +861,7 @@ impl HttpTransport {
                     },
                     &config.recv_path,
                     config.body_timeout_ms,
-                );
+                )?;
 
                 let (bound, handle) =
                     Box::pin(serve_receiver(config, addr, recv_buffer, app, sd_rx)).await?;
@@ -901,7 +903,6 @@ impl HttpTransport {
         )?;
 
         let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
-        let unstored = sender.as_ref().map_or_default(send::Sender::unstored);
 
         Ok(Self {
             sender,
@@ -915,9 +916,9 @@ impl HttpTransport {
             shutdown_tx: parking_lot::Mutex::new(shutdown_tx),
             #[cfg(feature = "http-server")]
             server_task: parking_lot::Mutex::new(server_handle),
-            lifecycle: Lifecycle::new::<Self>(move || {
-                !refusals.is_refused() && unstored.is_clear()
-            }),
+            // Not by a link fault, which only another send can end: a service
+            // fed by push would get none once it isn't ready.
+            lifecycle: Lifecycle::new::<Self>(move || !refusals.is_refused()),
             #[cfg(feature = "http-server")]
             recv_timeout_ms: config.recv_timeout_ms,
             acknowledgements: options.acknowledgements,
@@ -1027,9 +1028,15 @@ fn build_receiver_router(
     state: ReceiverState,
     recv_path: &str,
     body_timeout_ms: u64,
-) -> axum::Router {
+) -> TransportResult<axum::Router> {
     use axum::routing::post;
 
+    // axum panics on it.
+    if !recv_path.starts_with('/') {
+        return Err(TransportError::Config(format!(
+            "recv_path {recv_path:?} doesn't start with a /"
+        )));
+    }
     let max_body_bytes = state.max_body_bytes;
     let route = if recv_path.contains('{') {
         post(ingest_with_captures)
@@ -1048,7 +1055,7 @@ fn build_receiver_router(
     } else {
         router
     };
-    router.with_state(state)
+    Ok(router.with_state(state))
 }
 
 /// Bind `addr` and serve `app` until `shutdown`, behind TLS when `recv_tls` is set.
@@ -1712,6 +1719,16 @@ impl TransportReceiver for HttpTransport {
     /// After [`close`](TransportBase::close) this keeps returning the records
     /// still queued, then [`TransportError::Closed`] once none are left.
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
+        self.recv_limited(RecvLimits {
+            max_records: max,
+            max_bytes: u64::MAX,
+        })
+        .await
+    }
+
+    /// [`recv`](Self::recv), ending at the record that takes the payloads to
+    /// `max_bytes`. Cancel-safe.
+    async fn recv_limited(&self, limits: RecvLimits) -> TransportResult<WorkBatch<Self::Token>> {
         #[cfg(feature = "http-server")]
         {
             let Some(receiver) = &self.receiver else {
@@ -1724,7 +1741,7 @@ impl TransportReceiver for HttpTransport {
             };
 
             let wait = std::time::Duration::from_millis(self.recv_timeout_ms);
-            let messages = receiver.lock().await.take(max, wait).await?;
+            let messages = receiver.lock().await.take(limits, wait).await?;
 
             // Apply inbound filters via the shared partition helper. DLQ
             // entries are returned in the RecvBatch for the caller to route.
@@ -1753,7 +1770,7 @@ impl TransportReceiver for HttpTransport {
 
         #[cfg(not(feature = "http-server"))]
         {
-            let _ = max;
+            let _ = limits;
             if self.lifecycle.is_closed() {
                 return Err(TransportError::Closed);
             }

@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -29,9 +30,12 @@ use crate::transport::delivery::DeliveryGuarantee;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
 use crate::transport::finalizer::DeliveryStatus;
+use crate::transport::in_flight::InFlight;
 use crate::transport::pending::{HoldSettings, Outcome, PendingRegistry};
 use crate::transport::request_queue::{NotQueued, RequestInbox, RequestIntake, channel};
-use crate::transport::traits::{CommitToken, RecvBatch, TransportBase, TransportReceiver};
+use crate::transport::traits::{
+    CommitToken, RecvBatch, RecvLimits, TransportBase, TransportReceiver,
+};
 use crate::transport::types::Message;
 use crate::transport::work_batch::WorkBatch;
 
@@ -86,58 +90,86 @@ impl<L: axum::serve::Listener> axum::serve::Listener for Noted<L> {
 }
 
 /// Queues each request's log records for `recv`.
-struct Queue(RequestIntake<OtlpToken>);
+pub(super) struct Queue(pub(super) RequestIntake<OtlpToken>);
+
+/// The records and the bytes [`into_messages`] takes for `logs`.
+fn cost_of(logs: &ExportLogsServiceRequest) -> (usize, usize) {
+    let (count, bytes) = records_cost(logs);
+    let messages = count.saturating_mul(size_of::<Message<OtlpToken>>());
+    (count, messages.saturating_add(bytes))
+}
+
+/// The records of `request` as messages numbered from 0, with what they take
+/// reserved first. `cost` is [`cost_of`] them, when it is known.
+fn into_messages(
+    mut request: OtlpRequest,
+    cost: Option<(usize, usize)>,
+) -> Result<(Vec<Message<OtlpToken>>, InFlight), OtlpAnswer> {
+    const LOGS_ALONE: &str = "this receiver takes logs alone";
+    let OtlpExport::Logs(logs) = &request.export else {
+        return Err(OtlpAnswer::refused(LOGS_ALONE));
+    };
+    let (_, bytes) = cost.unwrap_or_else(|| cost_of(logs));
+    request.reserve(bytes)?;
+    let OtlpExport::Logs(logs) = request.export else {
+        return Err(OtlpAnswer::refused(LOGS_ALONE));
+    };
+    let peer = request.peer.addr;
+    let messages = log_records(logs)
+        .into_iter()
+        .zip(0..)
+        .map(|(record, seq)| Message {
+            key: record.key,
+            payload: record.payload,
+            token: OtlpToken { seq, peer },
+            timestamp_ms: record.metadata.timestamp_ms,
+            format: record.metadata.format,
+            headers: record.headers,
+        })
+        .collect();
+    Ok((messages, request.in_flight))
+}
 
 impl OtlpHandler for Queue {
-    async fn receive(&self, mut request: OtlpRequest) -> OtlpAnswer {
-        const LOGS_ALONE: &str = "this receiver takes logs alone";
-        let OtlpExport::Logs(logs) = &request.export else {
-            return OtlpAnswer::refused(LOGS_ALONE);
+    async fn receive(&self, request: OtlpRequest) -> OtlpAnswer {
+        let (bytes, deadline) = (request.bytes, request.deadline);
+        let cost = match &request.export {
+            OtlpExport::Logs(logs) if bytes < OFF_WORKER_BYTES => Some(cost_of(logs)),
+            _ => None,
         };
-        let (count, bytes) = records_cost(logs);
+        let is_small = cost.is_some_and(|(_, cost)| cost < OFF_WORKER_BYTES);
+        let made = if is_small {
+            into_messages(request, cost)
+        } else {
+            // The reservation goes with the work, which a client that leaves
+            // doesn't stop.
+            tokio::task::spawn_blocking(move || into_messages(request, cost))
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        };
+        let (mut messages, in_flight) = match made {
+            Ok(made) => made,
+            Err(answer) => return answer,
+        };
+        let count = messages.len();
         if count == 0 {
             return OtlpAnswer::stored();
         }
-        let cost = count
-            .saturating_mul(size_of::<Message<OtlpToken>>())
-            .saturating_add(bytes);
-        if let Err(answer) = request.reserve(cost) {
-            return answer;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // The sender has been told to send them again.
+            return OtlpAnswer::busy(None);
         }
-        let OtlpExport::Logs(logs) = request.export else {
-            return OtlpAnswer::refused(LOGS_ALONE);
-        };
-        let in_flight = request.in_flight;
-        let is_large = request.bytes.saturating_add(cost) >= OFF_WORKER_BYTES;
-        let (records, in_flight) = if is_large {
-            // The reservation goes with the work, which a client that leaves
-            // doesn't stop.
-            tokio::task::spawn_blocking(move || (log_records(logs), in_flight))
-                .await
-                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-        } else {
-            (log_records(logs), in_flight)
-        };
-        let peer = request.peer.addr;
-        let left = request.deadline.saturating_duration_since(Instant::now());
         let queued = self.0.queue_for(
             count,
-            request.bytes as u64,
+            bytes as u64,
             left.saturating_sub(ANSWER_MARGIN.min(left / 4)),
             in_flight,
             |first| {
-                records
-                    .into_iter()
-                    .zip(first..)
-                    .map(|(record, seq)| Message {
-                        key: record.key,
-                        payload: record.payload,
-                        token: OtlpToken { seq, peer },
-                        timestamp_ms: record.metadata.timestamp_ms,
-                        format: record.metadata.format,
-                        headers: record.headers,
-                    })
-                    .collect()
+                for message in &mut messages {
+                    message.token.seq += first;
+                }
+                messages
             },
         );
         let held = match queued {
@@ -150,7 +182,7 @@ impl OtlpHandler for Queue {
                 return OtlpAnswer::busy(Some(Duration::from_secs(1)));
             }
         };
-        OtlpReceiver::count_received(count as u64, request.bytes as u64);
+        OtlpReceiver::count_received(count as u64, bytes as u64);
         let Some(held) = held else {
             return OtlpAnswer::queued();
         };
@@ -300,14 +332,6 @@ impl OtlpReceiverBuilder<'_> {
                 .then(|| Duration::from_millis(config.header_read_timeout_ms)),
             http2: true,
         };
-        // Nothing after this fails, so a start tried again adds no source twice.
-        #[cfg(feature = "governor")]
-        if let Some(pressure) = &self.pressure {
-            pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                pending.held_bytes(),
-                pending.max_held_bytes(),
-            )));
-        }
         let listener_gone = CancellationToken::new();
         let (shutdown, stopped) = oneshot::channel::<()>();
         let stopped = async move {
@@ -328,6 +352,14 @@ impl OtlpReceiverBuilder<'_> {
             }
         }
         .abort_handle();
+        // Nothing from here on fails, so a start tried again adds no source twice.
+        #[cfg(feature = "governor")]
+        if let Some(pressure) = &self.pressure {
+            pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                pending.held_bytes(),
+                pending.max_held_bytes(),
+            )));
+        }
         tracing::info!(
             address = %local_addr,
             tls = has_tls,
@@ -430,14 +462,24 @@ impl TransportReceiver for OtlpReceiver {
 
     /// Up to `max` log records. Cancel-safe.
     async fn recv(&self, max: usize) -> TransportResult<WorkBatch<Self::Token>> {
+        self.recv_limited(RecvLimits {
+            max_records: max,
+            max_bytes: u64::MAX,
+        })
+        .await
+    }
+
+    /// [`recv`](Self::recv), ending at the record that takes the payloads to
+    /// `max_bytes`. Cancel-safe.
+    async fn recv_limited(&self, limits: RecvLimits) -> TransportResult<WorkBatch<Self::Token>> {
         let mut inbox = self.inbox.lock().await;
         let messages = tokio::select! {
             biased;
             () = self.closing.cancelled() => {
                 inbox.close();
-                inbox.take(max, self.recv_timeout).await?
+                inbox.take(limits, self.recv_timeout).await?
             }
-            messages = inbox.take(max, self.recv_timeout) => messages?,
+            messages = inbox.take(limits, self.recv_timeout) => messages?,
         };
         drop(inbox);
         let batch = self.filter_engine.partition_batch(

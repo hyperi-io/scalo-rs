@@ -18,6 +18,7 @@ use std::sync::Arc;
 /// the factory looks up among the senders registered with
 /// [`register_sender`](super::register_sender).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum TransportType {
     /// Apache Kafka (production default).
     #[default]

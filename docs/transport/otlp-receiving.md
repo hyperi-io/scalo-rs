@@ -33,7 +33,7 @@ Built armed (`AnyReceiver::from_config_armed`), it answers a request once every 
 
 A record the app releases as `Dropped` or `Rejected` is finished with, so it counts as taken. Send one that must not be lost to a dead-letter queue first.
 
-It takes logs alone. A sender's metrics or traces meet a path that isn't there.
+It takes logs alone. A sender's metrics or traces meet a path that isn't there. Inbound filters go in `listen.filters_in`, beside the address.
 
 ### Each record
 
@@ -41,7 +41,7 @@ The payload is the log body: a string or bytes as they came, anything else as JS
 
 - Each attribute is a header, after the record's own fields below, and so is each attribute of the resource whose name the record doesn't use. `Record::header` finds the first of a name.
 - `severity_text`, else `severity_number`, is the `severity` header.
-- The time, else the observed time, is `timestamp_ms`. A time with a part below a millisecond is in the `time_unix_nano` header as well.
+- The time, else the observed time, is `timestamp_ms`. A time with a part below a millisecond is in the `time_unix_nano` header as well, and so is any time on a record with an attribute of that name.
 - `trace_id` and `span_id` are headers in hex, when they are set.
 - The scope, the flags and the dropped counts are left out.
 
@@ -82,17 +82,17 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 | Answer | gRPC | HTTP | The sender |
 | --- | --- | ---: | --- |
 | `stored()` | OK | 200 | is done |
-| `partial(n, why)` | OK | 200 | drops `n` records |
+| `partial(n, why)` | OK | 200 | must not send the request again |
 | `busy(wait)` | `UNAVAILABLE` | 503 | sends the request again |
 | `too_large(why)` | `RESOURCE_EXHAUSTED` | 413 | sends fewer records at a time, or gives them up |
 | `refused(why)` | `INVALID_ARGUMENT` | 400 | gives the records up |
 
-A sender with `stored_count` set drops nothing on `partial` or `refused`: it holds the whole block and sends it again. Neither answer names a record, so the ones already stored come twice.
+`partial` says how many records were lost and never which, so a scalo sender answers `Reject` for the whole block. One with `stored_count` set holds the block instead, on `partial` or `refused`, and sends it again. The records already stored then come twice.
 
-- `header(name, value)` adds a response header, or gRPC metadata, to any answer.
+- `header(name, value)` adds a response header, or gRPC metadata, to any answer. One the protocol sets, such as `grpc-status`, is left out.
 - `signals([OtlpSignal::Logs])` on the builder takes those signals alone. `budget(..)` shares one `InFlightBudget` with the app's other handlers, and `pressure(..)` sheds while a governor holds intake.
 - `request.deadline` is when the sender is told to try again. `receive` is dropped then, so records stored later come twice.
-- `log_records(request)` gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
+- `log_records(logs)` takes the `ExportLogsServiceRequest` in `OtlpExport::Logs` and gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
 
 ### Who sent it
 
@@ -108,7 +108,7 @@ With `stored_count`, a request that has `sent_header` is answered with the numbe
 
 ## Limits
 
-A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded, its size again with 256 bytes for each entry. A body in many parts takes 128 bytes more for each until it's whole. An `OtlpReceiver` reserves what the records take as well: their headers, and the JSON of any list or map.
+A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded, its size again with 256 bytes for each entry and 768 for each list. A body in many parts takes 128 bytes more for each until it's whole. An `OtlpReceiver` reserves what the records take as well: their headers, and the JSON of any list or map.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ A request reserves its bytes before it takes memory: as the body arrives, before
 | `max_in_flight_bytes` | 256 MiB | bytes of every request read, decoded or handled |
 | `max_entries` | 1000000 | records, attributes, points, spans and list entries |
 | `body_timeout_ms` | 30000 | time a body has to arrive, 0 for ever |
-| `max_hold_ms` | 25000 | longest an answer is held, less for a gRPC deadline |
+| `max_hold_ms` | 25000 | longest an answer is held |
 | `max_held_bytes` | 256 MiB | bytes of requests held, for `OtlpReceiver` |
 | `max_connections` | 10000 | connections open at once, 0 for no limit |
 | `header_read_timeout_ms` | 30000 | time for headers to arrive, and the longest idle time |
@@ -124,18 +124,22 @@ A request reserves its bytes before it takes memory: as the body arrives, before
 | `recv_buffer_size` | 1000 | requests queued for `recv` |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 
+A gRPC sender's deadline shortens the hold, and `self_regulation.hop_depth` sets it for a governed receiver.
+
+- An `OtlpService` on an app's own server reads `max_body_bytes`, `max_in_flight_bytes`, `max_entries`, `body_timeout_ms` and `max_hold_ms`. The others are that server's to set.
 - `max_in_flight_bytes` is at least twice `max_body_bytes`, or the build fails.
 - JSON entries are counted by their brackets and commas.
 - A request with no room now is told to try again in 1 s, and counted in `transport_backpressured_total{transport="otlp"}`.
 - One that needs more than all of `max_in_flight_bytes` is answered as too large, so the sender splits it.
-- A body cut off part way is answered to be sent again.
+- A body cut off part way is answered to be sent again. One that ends cleanly with half a gRPC message in it is rejected.
+- JSON with a metric that has no data, or a point with no value, is rejected. That is how `"asDouble": "NaN"` reads.
 - A body that nests more than 100 messages in protobuf, or past the [JSON limit](../../src/parse_guard.rs), is rejected.
 
 ---
 
 ## Tokens and TLS
 
-- `tokens` is a list of `{id, value}` or `{id, path}`. A file has one token a line, and is read again every `reload_interval_secs` (default 30). Two tokens with one `id` both work, for a change with no gap. An empty or weak token fails the build, and so does one token under two ids. A file that turns bad later is logged, leaves its own last tokens in use, and is tried again at every check.
+- `tokens` is a list of `{id, value}` or `{id, path}`. A file has one token a line, and is read again every `reload_interval_secs` (default 30, 0 for never). Two tokens with one `id` both work, for a change with no gap. An empty or weak token fails the build, and so does one token under two ids. A file that turns bad later is logged, leaves its own last tokens in use, and is tried again at every check.
 - `tls` is the `ServerTlsConfig` every listener reads ([../api/tls.md](../api/tls.md)). A production listener off loopback without it fails the build, unless `allow_insecure_transport` is set.
 - An app that receives OTLP returns its address from `ServiceApp::otlp_listeners`, so it doesn't take in its own telemetry.
 

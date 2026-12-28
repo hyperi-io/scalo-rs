@@ -69,6 +69,8 @@ impl PeerCertificate {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rcgen::{CertificateParams, KeyPair, SanType};
 
     use super::*;
@@ -89,5 +91,58 @@ mod tests {
 
         let junk = PeerCertificate::read(&CertificateDer::from(b"not a certificate".to_vec()));
         assert_eq!((junk.dns_names.len(), junk.uris.len()), (0, 0));
+    }
+
+    /// A client is its leaf whatever chain it sends, and nobody with none.
+    #[test]
+    fn a_connection_gives_the_clients_leaf() {
+        use rustls::server::WebPkiClientVerifier;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConnection};
+        use rustls_pki_types::PrivateKeyDer;
+        use rustls_pki_types::pem::PemObject as _;
+
+        use crate::crypto::{CryptoProfile, KeyShare};
+        use crate::tls::profile::ProfileSettings;
+        use crate::tls::test_pki::{Leaf, TestCa, pump};
+
+        let ca = TestCa::new("peer ca");
+        let ca_der = CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap();
+        let (server, client) = (ca.server("server"), ca.client("client"));
+        let key = |leaf: &Leaf| PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der.clone()).unwrap();
+        let settings = ProfileSettings::new(CryptoProfile::DEFAULT, KeyShare::Profile);
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            settings.provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(settings.provider())
+            .with_protocol_versions(&settings.versions())
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server.der.clone()], key(&server))
+            .unwrap();
+        let config = Arc::new(config);
+
+        for chain in [Some(vec![client.der.clone(), ca_der]), None] {
+            let wanted = chain.as_ref().map(|_| client.der.clone());
+            let builder = ClientConfig::builder_with_provider(settings.provider())
+                .with_protocol_versions(&settings.versions())
+                .unwrap()
+                .with_root_certificates(roots.clone());
+            let dialling = match chain {
+                Some(chain) => builder.with_client_auth_cert(chain, key(&client)).unwrap(),
+                None => builder.with_no_client_auth(),
+            };
+            let name = "localhost".try_into().unwrap();
+            let mut client = ClientConnection::new(Arc::new(dialling), name).unwrap();
+            let mut server = ServerConnection::new(Arc::clone(&config)).unwrap();
+            assert_eq!(PeerCertificate::of(&server), None, "before the handshake");
+            pump(&mut client, &mut server).unwrap();
+            assert_eq!(PeerCertificate::of(&server).map(|peer| peer.der), wanted);
+        }
     }
 }

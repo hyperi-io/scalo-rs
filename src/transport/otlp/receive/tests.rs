@@ -35,21 +35,23 @@ use prost::Message as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tower::ServiceExt as _;
 
-use super::super::{OtlpConfig, OtlpProtocol, OtlpTransport, SEVERITY_HEADER, StoredCount};
+use super::super::{
+    OtlpConfig, OtlpProtocol, OtlpTransport, SEVERITY_HEADER, StoredCount, TRACE_ID_HEADER,
+};
 use super::decode::count_entries;
 use super::tokens::Tokens;
 use super::wire::PART_BYTES;
 use super::{
     OtlpAnswer, OtlpBodyKind, OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpHandler,
     OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpRequest, OtlpService, OtlpSignal, ReceiveToken,
-    TRACE_ID_HEADER, body_bytes, log_records,
+    body_bytes, log_records,
 };
 use crate::compression::{Codec, Compression};
 use crate::tls::PeerCertificate;
 use crate::tls::test_pki::TestCa;
 use crate::transport::{
-    DeliveryStatus, InFlightBudget, LinkFault, PayloadFormat, Record, RecordMeta, SendResult,
-    TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError, TransportReceiver as _,
+    DeliveryStatus, InFlightBudget, LinkFault, PayloadFormat, Record, RecordMeta, RecvLimits,
+    SendResult, TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError, TransportReceiver as _,
     TransportSender as _,
 };
 
@@ -187,6 +189,20 @@ fn empty_logs(count: usize) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// A logs request of `len` bytes, between 16 KB and 2 MB, with no records.
+fn padded_logs(len: usize) -> Vec<u8> {
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            // Two tags, and two lengths of three bytes each.
+            schema_url: "x".repeat(len - 8),
+            ..ResourceLogs::default()
+        }],
+    };
+    let body = request.encode_to_vec();
+    assert_eq!(body.len(), len);
+    body
+}
+
 /// A logs request whose one body nests `levels` lists.
 fn nested_logs(levels: usize) -> Vec<u8> {
     let field = |tag: u8, body: &[u8]| {
@@ -271,6 +287,40 @@ async fn a_send_ends_when_the_receivers_app_releases_it() {
                 assert_eq!(records[1].header(TIME_UNIX_NANO_HEADER), None, "{case}");
             }
             assert_eq!(sender.link_fault(), None, "{case}");
+        }
+    }
+}
+
+/// A block over the receiver's limits goes in halves until each part fits, and
+/// every record arrives once and in order.
+#[tokio::test]
+async fn a_block_over_the_receivers_limit_arrives_in_parts() {
+    let config = OtlpListenConfig {
+        max_entries: 64,
+        ..listening()
+    };
+    for protocol in PROTOCOLS {
+        for codec in [Codec::None, Codec::Gzip] {
+            let receiver = OtlpReceiver::new(&config).await.unwrap();
+            let sender = OtlpTransport::new(&OtlpConfig {
+                endpoint: format!("http://{}", receiver.local_addr()),
+                protocol,
+                compression: Compression::new(codec),
+                ..OtlpConfig::default()
+            })
+            .unwrap();
+            // Over 64 KB, so it is compressed off the runtime's threads.
+            let block: Vec<Record> = (0..100).map(|n| text(&format!("{n:04096}"))).collect();
+            let got = sender.send_batch(&block).await;
+            assert!(got.is_ok(), "{protocol:?} {codec}: {got:?}");
+            let mut arrived = Vec::new();
+            while arrived.len() < block.len() {
+                let batch = receiver.recv(1000).await.unwrap();
+                assert!(!batch.records.is_empty(), "{protocol:?} {codec}");
+                arrived.extend(batch.records.into_iter().map(|r| r.payload));
+            }
+            let sent: Vec<Bytes> = block.into_iter().map(|r| r.payload).collect();
+            assert!(arrived == sent, "{protocol:?} {codec}");
         }
     }
 }
@@ -380,8 +430,27 @@ async fn a_bad_request_is_refused_and_holds_no_memory() {
     let mut not_utf8 = not_utf8.encode_to_vec();
     let at = not_utf8.windows(4).position(|w| w == b"abcd").unwrap();
     not_utf8[at] = 0xff;
-    let rows: [(&str, Vec<u8>, Option<&str>, (u16, u16)); 13] = [
+    let mut rows: Vec<(&str, Vec<u8>, Option<&str>, (u16, u16))> = Vec::new();
+    #[cfg(feature = "compression")]
+    {
+        let zstd = |plain: &[u8]| ::zstd::bulk::compress(plain, 3).unwrap();
+        let bomb = zstd(&vec![0; 32 * LIMIT]);
+        rows.extend([
+            ("zstd", zstd(&good), Some("zstd"), (200, 0)),
+            (
+                "zstd to the limit",
+                zstd(&padded_logs(LIMIT)),
+                Some("zstd"),
+                (200, 0),
+            ),
+            ("a zstd bomb", bomb, Some("zstd"), (413, 8)),
+            ("not zstd", good.clone(), Some("zstd"), (400, 3)),
+        ]);
+    }
+    rows.extend([
         ("whole", good.clone(), None, (200, 0)),
+        ("at the limit", padded_logs(LIMIT), None, (200, 0)),
+        ("past the limit", padded_logs(LIMIT + 1), None, (413, 8)),
         ("empty", Vec::new(), None, (200, 0)),
         ("gzip", gzip(&good), Some("gzip"), (200, 0)),
         ("cut short", good[..good.len() - 1].to_vec(), None, (400, 3)),
@@ -404,7 +473,7 @@ async fn a_bad_request_is_refused_and_holds_no_memory() {
             (400, 3),
         ),
         ("an unknown coding", good, Some("br"), (415, 12)),
-    ];
+    ]);
     let config = OtlpListenConfig {
         max_body_bytes: LIMIT,
         max_in_flight_bytes: 4 * LIMIT,
@@ -499,6 +568,124 @@ async fn a_body_in_parts_is_joined_or_given_back() {
         });
         assert!(waited.await.is_err(), "{protocol:?}");
         assert_eq!(budget.available(), BUDGET, "{protocol:?}: left");
+    }
+}
+
+/// A body that hasn't come within `body_timeout_ms` is a retry, and what it sent
+/// is given back.
+#[tokio::test(start_paused = true)]
+async fn a_body_that_stalls_past_its_time_is_a_retry() {
+    let config = OtlpListenConfig {
+        body_timeout_ms: 2000,
+        ..OtlpListenConfig::default()
+    };
+    let budget = InFlightBudget::new(config.max_in_flight_bytes).unwrap();
+    let service = OtlpService::builder(&config, App(|_| OtlpAnswer::stored())).unwrap();
+    let router = service.budget(budget.clone()).build().router();
+    for (protocol, busy) in [(OtlpProtocol::Grpc, 14), (OtlpProtocol::Http, 503)] {
+        let request = logs_request(protocol, b"", None).map(|_| {
+            let parts = VecDeque::from([Ok(Bytes::from_static(&[0, 0]))]);
+            Body::new(Parts { parts, ends: false })
+        });
+        let started = tokio::time::Instant::now();
+        let got = call(router.clone(), request).await;
+        assert_eq!(got.code, busy, "{protocol:?}: {got:?}");
+        assert_eq!(started.elapsed().as_secs(), 2, "{protocol:?}");
+        assert_eq!(budget.available(), budget.max_bytes(), "{protocol:?}");
+    }
+}
+
+/// `grpc-timeout` is gRPC's, so an HTTP request is held as long as any other.
+#[tokio::test]
+async fn only_a_grpc_call_shortens_its_hold() {
+    let left: Arc<Mutex<Duration>> = Arc::default();
+    let seen = Arc::clone(&left);
+    let app = App(move |request: OtlpRequest| {
+        *seen.lock().unwrap() = request.deadline - tokio::time::Instant::now();
+        OtlpAnswer::stored()
+    });
+    let router = OtlpService::new(&OtlpListenConfig::default(), app)
+        .unwrap()
+        .router();
+    for (protocol, is_short) in [(OtlpProtocol::Grpc, true), (OtlpProtocol::Http, false)] {
+        let mut request = logs_request(protocol, b"", None);
+        let two_seconds = HeaderValue::from_static("2S");
+        request.headers_mut().insert("grpc-timeout", two_seconds);
+        call(router.clone(), request).await;
+        let left = *left.lock().unwrap();
+        assert_eq!(
+            left < Duration::from_secs(2),
+            is_short,
+            "{protocol:?}: {left:?}"
+        );
+    }
+}
+
+/// Records whose sender has been told to send them again aren't queued as well.
+#[tokio::test]
+async fn a_request_past_its_deadline_is_not_queued() {
+    use super::receiver::Queue;
+    use crate::transport::RecvLimits;
+
+    for (timeout, code, queued) in [("1n", 14, 0), ("10S", 0, 1)] {
+        let (intake, mut inbox) = crate::transport::request_queue::channel(8, None);
+        let router = OtlpService::new(&OtlpListenConfig::default(), Queue(intake))
+            .unwrap()
+            .router();
+        let mut request = logs_request(OtlpProtocol::Grpc, &empty_logs(1), None);
+        let headers = request.headers_mut();
+        headers.insert("grpc-timeout", HeaderValue::from_static(timeout));
+        assert_eq!(call(router, request).await.code, code, "{timeout}");
+        let limits = RecvLimits {
+            max_records: 10,
+            max_bytes: u64::MAX,
+        };
+        let taken = inbox.take(limits, Duration::ZERO).await;
+        assert_eq!(
+            taken.map_or(0, |records| records.len()),
+            queued,
+            "{timeout}"
+        );
+    }
+}
+
+/// The first entry of a list makes room for four, so a request of many short
+/// lists is charged for that.
+#[tokio::test]
+async fn a_list_of_one_is_charged_as_four() {
+    let config = OtlpListenConfig {
+        max_body_bytes: 64 * 1024,
+        max_in_flight_bytes: 1024 * 1024,
+        ..OtlpListenConfig::default()
+    };
+    let router = OtlpService::new(&config, App(|_| OtlpAnswer::stored()))
+        .unwrap()
+        .router();
+    for (lists, want) in [(500, 200), (1000, 413)] {
+        let attribute = KeyValue {
+            key: "k".to_string(),
+            value: Some(AnyValue {
+                value: Some(Value::ArrayValue(ArrayValue {
+                    values: vec![AnyValue::default()],
+                })),
+            }),
+            ..KeyValue::default()
+        };
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        attributes: vec![attribute; lists],
+                        ..LogRecord::default()
+                    }],
+                    ..ScopeLogs::default()
+                }],
+                ..ResourceLogs::default()
+            }],
+        };
+        let request = logs_request(OtlpProtocol::Http, &request.encode_to_vec(), None);
+        let got = call(router.clone(), request).await;
+        assert_eq!(got.code, want, "{lists} lists: {got:?}");
     }
 }
 
@@ -692,21 +879,17 @@ async fn close_ends_a_waiting_recv_and_frees_the_address() {
 }
 
 async fn close_while_receiving(config: OtlpListenConfig) {
-    let receiver = Arc::new(OtlpReceiver::new(&config).await.unwrap());
+    let receiver = OtlpReceiver::new(&config).await.unwrap();
     let address = receiver.local_addr();
-    let waiting = {
-        let receiver = Arc::clone(&receiver);
-        tokio::spawn(async move { receiver.recv(10).await.map(|batch| batch.records.len()) })
-    };
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    tokio::time::timeout(Duration::from_secs(10), receiver.close())
+    let mut waiting = std::pin::pin!(receiver.recv(10));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    let both = async { tokio::join!(waiting, receiver.close()) };
+    let (got, closed) = tokio::time::timeout(Duration::from_secs(10), both)
         .await
-        .expect("close doesn't wait for the recv")
-        .unwrap();
-    assert!(matches!(
-        waiting.await.unwrap(),
-        Err(TransportError::Closed)
-    ));
+        .expect("close ends the recv");
+    closed.unwrap();
+    assert!(matches!(got, Err(TransportError::Closed)));
     std::net::TcpListener::bind(address).expect("the address is free");
 }
 
@@ -754,8 +937,36 @@ async fn a_grpc_body_holds_one_message() {
         ("an unknown flag", unknown_flag),
         ("no coding named", framed(&gzip(b""), true).to_vec()),
     ] {
-        let request = Request::post(GRPC_LOGS).body(Body::from(body)).unwrap();
+        let request = Request::post(GRPC_LOGS)
+            .header("content-type", "application/grpc")
+            .body(Body::from(body))
+            .unwrap();
         assert_eq!(call(router.clone(), request).await.code, 3, "{name}");
+    }
+}
+
+/// A gRPC path answers a request that isn't gRPC in HTTP, which a plain client
+/// would otherwise read as a success.
+#[tokio::test]
+async fn a_grpc_path_takes_grpc_alone() {
+    let router = OtlpService::new(&OtlpListenConfig::default(), App(|_| OtlpAnswer::stored()))
+        .unwrap()
+        .router();
+    for (content_type, is_taken) in [
+        (Some("application/grpc"), true),
+        (Some("application/grpc+proto; x=1"), true),
+        (Some("application/grpc+json"), false),
+        (Some("application/grpc-web"), false),
+        (Some("application/x-protobuf"), false),
+        (None, false),
+    ] {
+        let mut request = Request::post(GRPC_LOGS);
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        let body = Body::from(framed(&empty_logs(1), false));
+        let got = call(router.clone(), request.body(body).unwrap()).await;
+        assert_eq!(got.code, if is_taken { 0 } else { 415 }, "{content_type:?}");
     }
 }
 
@@ -831,7 +1042,11 @@ async fn each_answer_reaches_the_sender() {
         let header = name.clone();
         let app = App(move |request: OtlpRequest| {
             let seen = request.headers["x-ask"].clone();
-            say().header(header.clone(), seen)
+            let own = HeaderValue::from_static("13");
+            say()
+                .header(header.clone(), seen)
+                .header(CONTENT_TYPE, own.clone())
+                .header(HeaderName::from_static("grpc-status"), own)
         });
         let router = OtlpService::new(&config, app).unwrap().router();
         for (protocol, want) in [(OtlpProtocol::Http, http), (OtlpProtocol::Grpc, grpc)] {
@@ -846,6 +1061,9 @@ async fn each_answer_reaches_the_sender() {
                 let case = format!("{:?} over {protocol:?}: {got:?}", say());
                 assert_eq!(got.code, want, "{case}");
                 assert_eq!(got.headers["x-seen"], "why", "{case}");
+                assert_ne!(got.headers[CONTENT_TYPE], "13", "{case}");
+                let status = got.headers.get("grpc-status");
+                assert!(status.is_none_or(|status| status != "13"), "{case}");
                 let count = got.headers.get("x-stored").map(|c| c.to_str().unwrap());
                 assert_eq!(count, stored.filter(|_| is_counted), "{case}");
                 if http == 503 && protocol == OtlpProtocol::Http {
@@ -868,6 +1086,19 @@ async fn each_answer_reaches_the_sender() {
     }
 }
 
+/// What an app says of a partial success is cut between two characters.
+#[tokio::test]
+async fn a_long_explanation_is_cut() {
+    let app = App(|_| OtlpAnswer::partial(1, format!("a{}", "\u{e9}".repeat(600))));
+    let router = OtlpService::new(&OtlpListenConfig::default(), app)
+        .unwrap()
+        .router();
+    let got = call(router, logs_request(OtlpProtocol::Http, b"", None)).await;
+    let answer = ExportLogsServiceResponse::decode(got.body).unwrap();
+    let said = answer.partial_success.unwrap().error_message;
+    assert_eq!(said, format!("a{}", "\u{e9}".repeat(511)));
+}
+
 /// OTLP/JSON is read and answered in JSON, for each signal.
 #[tokio::test]
 async fn json_is_read_and_answered_in_json() {
@@ -875,7 +1106,11 @@ async fn json_is_read_and_answered_in_json() {
     let taken = Arc::clone(&seen);
     let app = App(move |request: OtlpRequest| {
         taken.lock().unwrap().push(request.export);
-        OtlpAnswer::partial(1, "bad")
+        if request.headers.contains_key("x-whole") {
+            OtlpAnswer::stored()
+        } else {
+            OtlpAnswer::partial(1, "bad")
+        }
     });
     let router = OtlpService::new(&OtlpListenConfig::default(), app)
         .unwrap()
@@ -907,18 +1142,21 @@ async fn json_is_read_and_answered_in_json() {
             "rejectedSpans",
         ),
     ] {
-        let request = Request::post(path)
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(Body::from(body))
-            .unwrap();
-        let got = call(router.clone(), request).await;
-        assert_eq!(got.code, 200, "{path}: {got:?}");
-        let answer: serde_json::Value = serde_json::from_slice(&got.body).unwrap();
-        let partial = &answer["partialSuccess"];
-        assert_eq!(partial["errorMessage"], "bad", "{answer}");
-        assert!(!partial[field].is_null(), "{answer}");
-        let export = seen.lock().unwrap().pop().unwrap();
-        assert_eq!((export.signal(), export.len()), (signal, 1), "{path}");
+        let partial = serde_json::json!({"partialSuccess": {field: "1", "errorMessage": "bad"}});
+        for (header, want) in [("x-part", partial), ("x-whole", serde_json::json!({}))] {
+            let request = Request::post(path)
+                .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header, "")
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let got = call(router.clone(), request).await;
+            assert_eq!(got.code, 200, "{path}: {got:?}");
+            assert_eq!(got.headers[CONTENT_TYPE], "application/json", "{path}");
+            let answer: serde_json::Value = serde_json::from_slice(&got.body).unwrap();
+            assert_eq!(answer, want, "{path}");
+            let export = seen.lock().unwrap().pop().unwrap();
+            assert_eq!((export.signal(), export.len()), (signal, 1), "{path}");
+        }
     }
     for content_type in [None, Some("text/plain")] {
         let mut request = Request::post("/v1/logs");
@@ -927,6 +1165,64 @@ async fn json_is_read_and_answered_in_json() {
         }
         let got = call(router.clone(), request.body(Body::from("{}")).unwrap()).await;
         assert_eq!(got.code, 415, "{content_type:?}");
+    }
+}
+
+/// A JSON metric whose number can't be read is rejected, where the decoder would
+/// drop the number and say nothing.
+#[test]
+fn a_json_metric_without_its_number_is_rejected() {
+    for (name, data, is_read) in [
+        (
+            "a number",
+            r#","gauge":{"dataPoints":[{"asDouble":1.5}]}"#,
+            true,
+        ),
+        (
+            "a whole number",
+            r#","sum":{"dataPoints":[{"asInt":"1"}]}"#,
+            true,
+        ),
+        (
+            "flagged as none",
+            r#","gauge":{"dataPoints":[{"flags":1}]}"#,
+            true,
+        ),
+        (
+            "a histogram",
+            r#","histogram":{"dataPoints":[{"count":"1"}]}"#,
+            true,
+        ),
+        (
+            "NaN",
+            r#","gauge":{"dataPoints":[{"asDouble":"NaN"}]}"#,
+            false,
+        ),
+        ("no number", r#","sum":{"dataPoints":[{}]}"#, false),
+        (
+            "an exemplar with none",
+            r#","sum":{"dataPoints":[{"asInt":"1","exemplars":[{}]}]}"#,
+            false,
+        ),
+        ("no data", "", false),
+        ("an unknown kind", r#","gage":{"dataPoints":[]}"#, false),
+    ] {
+        let json = format!(
+            r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"m"{data}}}]}}]}}]}}"#
+        );
+        let got = OtlpExport::decode(
+            OtlpSignal::Metrics,
+            OtlpEncoding::Json,
+            json.as_bytes(),
+            1000,
+        );
+        match got {
+            Ok(_) => assert!(is_read, "{name}"),
+            Err(e) => {
+                assert!(!is_read, "{name}: {e}");
+                assert!(matches!(e, OtlpDecodeError::Malformed(_)), "{name}: {e}");
+            }
+        }
     }
 }
 
@@ -1087,7 +1383,8 @@ fn every_repeated_entry_is_counted() {
             AROUND + 3 + 3 * ATTRIBUTE,
         ),
     ] {
-        let count = |max| count_entries(signal, OtlpEncoding::Protobuf, &body, max);
+        let count =
+            |max| count_entries(signal, OtlpEncoding::Protobuf, &body, max).map(|e| e.entries);
         assert_eq!(count(want), Ok(want), "{signal:?}");
         let over = OtlpDecodeError::TooManyEntries { max: want - 1 };
         assert_eq!(count(want - 1), Err(over), "{signal:?}");
@@ -1121,7 +1418,23 @@ fn every_repeated_entry_is_counted() {
     }
     .encode_to_vec();
     let got = count_entries(OtlpSignal::Metrics, OtlpEncoding::Protobuf, &buckets, 1000);
-    assert_eq!(got, Ok(4 + 640 / 32));
+    assert_eq!(got.map(|e| e.entries), Ok(4 + 640 / 32));
+
+    // The same list with each number in a field of its own: tag 2, a varint.
+    let nest = |field: u8, body: &[u8]| {
+        let mut out = vec![field << 3 | 2];
+        prost::encoding::encode_varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    };
+    let numbers = [0x10, 1].repeat(640);
+    // The request, the resource, the scope, the metric, the histogram, the
+    // point, then its positive buckets.
+    let unpacked = [8, 1, 10, 2, 2, 1]
+        .into_iter()
+        .fold(numbers, |inner, field| nest(field, &inner));
+    let got = count_entries(OtlpSignal::Metrics, OtlpEncoding::Protobuf, &unpacked, 1000);
+    assert_eq!(got.map(|e| e.entries), Ok(4 + 640));
 
     // Objects, lists and each 8 commas, but nothing inside a string.
     for (json, want) in [
@@ -1131,12 +1444,61 @@ fn every_repeated_entry_is_counted() {
         (&format!(r#"{{"x":[0{}]}}"#, ",0".repeat(80)), 12),
     ] {
         let got = count_entries(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 1000);
-        assert_eq!(got, Ok(want), "{json}");
+        assert_eq!(got.map(|e| e.entries), Ok(want), "{json}");
     }
 
     let json = "[".repeat(100_000);
     let refused = OtlpExport::decode(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 10);
     assert!(matches!(refused, Err(OtlpDecodeError::Malformed(_))));
+}
+
+/// A metrics request is as long as its data points, whatever kind they are and
+/// however many metrics and scopes hold them.
+#[test]
+fn a_metrics_request_is_as_long_as_its_points() {
+    use metrics::metric::Data;
+
+    let metric = |data| metrics::Metric {
+        data,
+        ..metrics::Metric::default()
+    };
+    let scope = |metrics| metrics::ScopeMetrics {
+        metrics,
+        ..metrics::ScopeMetrics::default()
+    };
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![metrics::ResourceMetrics {
+            scope_metrics: vec![
+                scope(vec![
+                    metric(None),
+                    metric(Some(Data::Gauge(metrics::Gauge {
+                        data_points: vec![metrics::NumberDataPoint::default()],
+                    }))),
+                    metric(Some(Data::Sum(metrics::Sum {
+                        data_points: vec![metrics::NumberDataPoint::default(); 2],
+                        ..metrics::Sum::default()
+                    }))),
+                    metric(Some(Data::Histogram(metrics::Histogram {
+                        data_points: vec![metrics::HistogramDataPoint::default(); 4],
+                        ..metrics::Histogram::default()
+                    }))),
+                ]),
+                scope(vec![
+                    metric(Some(Data::ExponentialHistogram(
+                        metrics::ExponentialHistogram {
+                            data_points: vec![metrics::ExponentialHistogramDataPoint::default(); 8],
+                            ..metrics::ExponentialHistogram::default()
+                        },
+                    ))),
+                    metric(Some(Data::Summary(metrics::Summary {
+                        data_points: vec![metrics::SummaryDataPoint::default(); 16],
+                    }))),
+                ]),
+            ],
+            ..metrics::ResourceMetrics::default()
+        }],
+    };
+    assert_eq!(OtlpExport::Metrics(request).len(), 1 + 2 + 4 + 8 + 16);
 }
 
 /// The tokens a request may come with, and whose each is, across a change of
@@ -1243,6 +1605,22 @@ async fn a_rotation_put_back_ends_what_it_let_in() {
         "once it is given up"
     );
     assert_eq!(whose('1').await, None);
+
+    // Both files change to one token, and the sender that had it keeps it, with
+    // another its file has now.
+    for (shared, owner, other, kept) in [('4', "b", "a", '2'), ('2', "a", "b", '4')] {
+        let both = format!("{}\n{}", token(shared), token('5'));
+        for (id, path) in [("a", &a), ("b", &b)] {
+            let text = if id == owner { &both } else { &token(shared) };
+            put(path, text);
+        }
+        assert_eq!(whose('5').await.as_deref(), Some(owner), "{shared}");
+        assert_eq!(whose(shared).await.as_deref(), Some(owner), "{shared}");
+        assert_eq!(whose(kept).await.as_deref(), Some(other), "{shared}");
+        put(&a, &token('2'));
+        put(&b, &token('4'));
+        assert_eq!(whose('4').await.as_deref(), Some("b"), "put back");
+    }
 }
 
 /// A request without a good token is turned down before its body is read.
@@ -1268,6 +1646,10 @@ async fn a_request_needs_a_token_when_one_is_set() {
                 let token = token.replace("good", &"t".repeat(40));
                 let value = format!("Bearer {token}").parse().unwrap();
                 request.headers_mut().insert(AUTHORIZATION, value);
+            }
+            if !is_good {
+                let (parts, ends) = (VecDeque::new(), false);
+                request = request.map(|_| Body::new(Parts { parts, ends }));
             }
             let got = call(router.clone(), request).await;
             let is_taken = matches!(got.code, 0 | 200);
@@ -1457,6 +1839,11 @@ fn a_log_record_becomes_a_record() {
     for (body, bytes, kind) in [
         (None, &b""[..], OtlpBodyKind::Empty),
         (
+            value(Value::StringValueStrindex(3)),
+            b"",
+            OtlpBodyKind::Empty,
+        ),
+        (
             value(Value::StringValue("<13>x".to_string())),
             b"<13>x",
             OtlpBodyKind::Text,
@@ -1531,6 +1918,132 @@ fn a_log_record_becomes_a_record() {
     assert_eq!(records[1].metadata.timestamp_ms, None);
 }
 
+/// A record received and sent on keeps its fields, and the attributes that have
+/// a field's name.
+#[test]
+fn a_record_passed_on_keeps_its_fields() {
+    let text = |text: &str| {
+        Some(AnyValue {
+            value: Some(Value::StringValue(text.to_string())),
+        })
+    };
+    // Each value would do for the field.
+    let attribute = |(key, value): (&str, &str)| KeyValue {
+        key: key.to_string(),
+        value: text(value),
+        ..KeyValue::default()
+    };
+    let (other_trace, other_span) = ("12".repeat(16), "34".repeat(8));
+    let log = LogRecord {
+        time_unix_nano: 5_000_000,
+        observed_time_unix_nano: 7,
+        severity_number: 13,
+        severity_text: "WARN".to_string(),
+        body: text("x"),
+        attributes: [
+            ("severity", "ERROR"),
+            ("time_unix_nano", "9"),
+            ("trace_id", &other_trace),
+            ("span_id", &other_span),
+        ]
+        .map(attribute)
+        .to_vec(),
+        trace_id: vec![0xab; 16],
+        span_id: vec![0xcd; 8],
+        ..LogRecord::default()
+    };
+    let request = |log: LogRecord| ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![log],
+                ..ScopeLogs::default()
+            }],
+            ..ResourceLogs::default()
+        }],
+    };
+    let received = log_records(request(log.clone()));
+    assert_eq!(super::super::record::log_record(&received[0], 7), log);
+
+    let timeless = LogRecord {
+        time_unix_nano: 0,
+        observed_time_unix_nano: 0,
+        ..log.clone()
+    };
+    let cost = |log| super::records::records_cost(&request(log)).1;
+    assert!(cost(log) > cost(timeless), "the time's header is paid for");
+}
+
+/// `recv_limited` ends at the record that takes the payloads to `max_bytes`, and
+/// the rest of the request stays for the next.
+#[tokio::test]
+async fn a_byte_limit_ends_a_recv() {
+    let receiver = OtlpReceiver::new(&listening()).await.unwrap();
+    let sender = OtlpTransport::new(&OtlpConfig {
+        endpoint: format!("http://{}", receiver.local_addr()),
+        ..OtlpConfig::default()
+    })
+    .unwrap();
+    let block = vec![text("0123456789"); 5];
+    assert!(sender.send_batch(&block).await.is_ok());
+    let limits = RecvLimits {
+        max_records: 10,
+        max_bytes: 25,
+    };
+    for want in [3, 2, 0] {
+        let got = receiver.recv_limited(limits).await.unwrap();
+        assert_eq!(got.records.len(), want);
+    }
+}
+
+/// A full queue, and a request past `max_held_bytes`, are told to try again,
+/// and there is room once the app has taken or released what was there.
+#[tokio::test]
+async fn a_receiver_with_no_room_is_a_retry() {
+    let queue = OtlpListenConfig {
+        recv_buffer_size: 1,
+        ..listening()
+    };
+    let ceiling = OtlpListenConfig {
+        max_held_bytes: 1,
+        ..listening()
+    };
+    for (config, is_armed) in [(queue, false), (ceiling, true)] {
+        let receiver = OtlpReceiver::builder(&config)
+            .armed(is_armed)
+            .start()
+            .await
+            .unwrap();
+        let sender = OtlpTransport::new(&OtlpConfig {
+            endpoint: format!("http://{}", receiver.local_addr()),
+            ..OtlpConfig::default()
+        })
+        .unwrap();
+        let block = [text("{}")];
+        let is_retry = async || {
+            let got = sender.send_batch(&block).await;
+            matches!(got, SendResult::RetryAfter(wait) if wait == Duration::from_secs(1))
+        };
+        if is_armed {
+            let serving = async {
+                let mut tokens = Vec::new();
+                while tokens.is_empty() {
+                    tokens = receiver.recv(1).await.unwrap().commit_tokens;
+                }
+                assert!(is_retry().await, "the first one is held");
+                let stored = DeliveryStatus::Delivered;
+                receiver.release(&tokens, stored).await.unwrap();
+            };
+            let (first, ()) = tokio::join!(sender.send_batch(&block), serving);
+            assert!(first.is_ok(), "{first:?}");
+        } else {
+            assert!(sender.send_batch(&block).await.is_ok());
+            assert!(is_retry().await, "the first one is queued");
+            assert_eq!(receiver.recv(1).await.unwrap().records.len(), 1);
+            assert!(sender.send_batch(&block).await.is_ok());
+        }
+    }
+}
+
 /// A config that could never work is refused when the listener is built.
 #[tokio::test]
 async fn a_config_that_cannot_work_is_refused() {
@@ -1551,10 +2064,6 @@ async fn a_config_that_cannot_work_is_refused() {
         (with(&|c| c.max_entries = 0), "max_entries"),
         (with(&|c| c.max_hold_ms = 0), "max_hold_ms"),
         (with(&|c| c.max_body_bytes = 5 << 30), "gRPC message"),
-        (
-            with(&|c| c.max_in_flight_bytes = 1024),
-            "max_in_flight_bytes",
-        ),
         (
             with(&|c| c.max_in_flight_bytes = 2 * c.max_body_bytes - 1),
             "max_in_flight_bytes",
@@ -1610,6 +2119,9 @@ async fn a_config_that_cannot_work_is_refused() {
         );
     }
 
+    let least = with(&|c| c.max_in_flight_bytes = 2 * c.max_body_bytes);
+    assert!(OtlpReceiver::new(&least).await.is_ok());
+
     let open = OtlpListenConfig {
         address: "0.0.0.0:4317".to_string(),
         ..OtlpListenConfig::default()
@@ -1617,4 +2129,49 @@ async fn a_config_that_cannot_work_is_refused() {
     assert!(open.listen_address(false).is_ok());
     let refused = open.listen_address(true).unwrap_err().to_string();
     assert!(refused.contains("allow_insecure_transport"), "{refused}");
+}
+
+/// An inbound filter keeps a record from the app, and what it dropped still
+/// ends the sender's send once released.
+#[tokio::test]
+async fn a_filtered_record_is_released_with_the_rest() {
+    use crate::transport::filter::{FilterAction, FilterRule};
+
+    let rule = |status: &str, action| FilterRule {
+        expression: format!(r#"status == "{status}""#),
+        action,
+    };
+    let receiver = OtlpReceiver::builder(&OtlpListenConfig {
+        filters_in: vec![
+            rule("drop", FilterAction::Drop),
+            rule("dead", FilterAction::Dlq),
+        ],
+        stored_count: Some(counted()),
+        ..listening()
+    })
+    .armed(true)
+    .start()
+    .await
+    .unwrap();
+    let sender = sender(OtlpProtocol::Grpc, &receiver, Codec::None);
+    let block = ["keep", "drop", "dead"].map(|s| text(&format!(r#"{{"status":"{s}"}}"#)));
+    let taking = async {
+        let mut batch = receiver.recv(10).await.unwrap();
+        while batch.is_empty() {
+            batch = receiver.recv(10).await.unwrap();
+        }
+        let kept: Vec<Bytes> = batch.records.iter().map(|r| r.payload.clone()).collect();
+        assert_eq!(kept, [&br#"{"status":"keep"}"#[..]]);
+        assert_eq!(batch.dlq_entries.len(), 1);
+        assert_eq!(batch.commit_tokens.len(), 3, "every record's token");
+        receiver
+            .release(&batch.commit_tokens, DeliveryStatus::Delivered)
+            .await
+            .unwrap();
+    };
+    let both = async { tokio::join!(sender.send_batch(&block), taking) };
+    let (sent, ()) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("the send is answered");
+    assert!(sent.is_ok(), "{sent:?}");
 }

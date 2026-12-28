@@ -13,7 +13,7 @@ The last column says whether the backend holds its source acknowledgement. File 
 | Pipe | `transport-pipe` | - | Unix pipeline composition | No, none to hold |
 | HTTP | `transport-http` | - | Webhook delivery, REST ingest | With an `acknowledgements` section |
 | Syslog | `transport-syslog` | - | Syslog send and receive | No, none to hold |
-| OTLP | `transport-otlp` | - | OpenTelemetry logs and metrics, both ways | Yes, with `http-server` |
+| OTLP | `transport-otlp` | - | Send OpenTelemetry logs and metrics, receive logs | Yes, with `http-server` |
 
 - Kafka needs no native dep at runtime (static), and `librdkafka-dev` for a dev build.
 - gRPC needs no native dep at runtime (pure Rust, `tonic`), and `protoc` to build.
@@ -104,7 +104,7 @@ Source: [../../src/transport/pipe.rs](../../src/transport/pipe.rs).
 
 ## Filter wiring
 
-Every backend reads `filters_in` and `filters_out` from its own config section and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
+Every backend reads `filters_in` and `filters_out` from its own config section (OTLP's `filters_in` is in `otlp.listen`) and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
 
 ---
 

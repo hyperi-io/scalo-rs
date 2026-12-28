@@ -26,7 +26,7 @@ mod wire;
 pub use config::{OtlpListenConfig, ReceiveToken};
 pub use decode::{OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpSignal};
 pub use receiver::{OtlpReceiver, OtlpReceiverBuilder, OtlpToken};
-pub use records::{OtlpBodyKind, SPAN_ID_HEADER, TRACE_ID_HEADER, body_bytes, log_records};
+pub use records::{OtlpBodyKind, body_bytes, log_records};
 pub use service::{
     OtlpAnswer, OtlpHandler, OtlpPeer, OtlpRequest, OtlpService, OtlpServiceBuilder,
 };

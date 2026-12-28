@@ -71,9 +71,11 @@ pub struct HeaderFile {
 ///
 /// The request carries its record count in `sent_header`, and only an answer
 /// with the same number in `stored_header` is a delivery. A proxy that answers
-/// by itself, or adds a fixed header, never confirms a request.
+/// by itself never confirms a request, and one that adds a fixed number confirms
+/// only a request of that many records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct StoredCount {
     /// Request header: the records in it.
     pub sent_header: String,
@@ -83,7 +85,7 @@ pub struct StoredCount {
 
 /// Headers the protocols and their servers set, which would confirm a send by
 /// accident or break the request.
-const PROTOCOL_HEADERS: [&str; 17] = [
+const PROTOCOL_HEADERS: [&str; 18] = [
     "accept",
     "authorization",
     "connection",
@@ -94,6 +96,7 @@ const PROTOCOL_HEADERS: [&str; 17] = [
     "grpc-accept-encoding",
     "grpc-encoding",
     "grpc-message",
+    "grpc-message-type",
     "grpc-status",
     "grpc-timeout",
     "host",
@@ -104,6 +107,14 @@ const PROTOCOL_HEADERS: [&str; 17] = [
 ];
 
 impl StoredCount {
+    /// The count sent in `sent_header` and answered in `stored_header`.
+    pub fn new(sent_header: impl Into<String>, stored_header: impl Into<String>) -> Self {
+        Self {
+            sent_header: sent_header.into(),
+            stored_header: stored_header.into(),
+        }
+    }
+
     /// The header names, lower case.
     ///
     /// # Errors
@@ -436,9 +447,9 @@ impl OtlpConfig {
     /// # Errors
     ///
     /// `TransportError::Config` for a `timeout_ms` of 0, a `compression`
-    /// [`OTLP_ACCEPTS`] refuses, a header in both header maps, or a configured
-    /// one that `stored_count` names, which a server that echoes headers would
-    /// confirm.
+    /// [`OTLP_ACCEPTS`] refuses, a header set twice in the header maps, or a
+    /// configured one that `stored_count` names, which a server that echoes
+    /// headers would confirm.
     pub(super) fn validate(&self) -> TransportResult<()> {
         if self.timeout_ms == 0 {
             return Err(TransportError::Config(
@@ -455,13 +466,11 @@ impl OtlpConfig {
                 "OTLP: stored_count's {name:?} is a configured header too"
             )));
         }
-        if let Some(both) = self.header_files.keys().find(|name| {
-            self.headers
-                .keys()
-                .any(|other| other.eq_ignore_ascii_case(name))
-        }) {
+        let mut names = std::collections::HashSet::new();
+        let mut all = self.headers.keys().chain(self.header_files.keys());
+        if let Some(twice) = all.find(|name| !names.insert(name.to_ascii_lowercase())) {
             return Err(TransportError::Config(format!(
-                "OTLP: header {both:?} is in headers and in header_files"
+                "OTLP: header {twice:?} is set twice in headers and header_files"
             )));
         }
         if self.stored_count.is_some()

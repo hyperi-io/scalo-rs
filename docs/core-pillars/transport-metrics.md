@@ -30,7 +30,7 @@ The coalesced series work as follows.
 - `transport_coalesced_records_total` over the calls gives the records per call.
 - `transport_coalesced_timeouts_total` counts `send_batch` blocks answered `Backpressured` at `send_timeout_ms` before their joined call answered. A failed call counts once in `transport_backpressured_total` or `transport_send_errors_total`, however many blocks it carried.
 
-Transport-level ingress counts raw wire receipt (post-filter, pre-decode) and is
+Transport-level ingress counts raw wire receipt (post-filter and pre-decode, but pre-filter for OTLP) and is
 distinct from the pipeline-level `records_received_total` (post-decode records).
 scalo's transports record these series themselves, so an app using one does not
 call the matching `ServiceMetrics::transport_*` method as well.
@@ -59,7 +59,7 @@ A source or sink that goes away is waited out rather than ending the app, and th
 
 These series count what a listener, a proxy or a full queue cost.
 
-- `transport_proxy_refused_total` (`transport`) counts CONNECT requests the egress proxy refused, which hold the records as `Backpressured` and fail readiness until a send goes through, or for HTTP and OTLP until the target answers one. gRPC, HTTP, OTLP and syslog emit it.
+- `transport_proxy_refused_total` (`transport`) counts CONNECT requests the egress proxy rejected, which hold the records as `Backpressured` and fail readiness until a send goes through, or for HTTP and OTLP until the target answers one. gRPC, HTTP, OTLP and syslog emit it.
 - `transport_connections_closed_total` (`transport`, `reason`) counts connections a listener closed. The syslog receiver emits it, and the gRPC receiver emits `over_limit` and `no_preface`.
 - `http_server_connections_closed_total` (`server`, `reason`) counts HTTP connections closed at accept. `reason="over_limit"` is past the open-connection cap, and `reason="handshakes_over_limit"` past the TLS handshake cap. `server` is `http` for `HttpServer`, `transport` for the HTTP transport receiver, `otlp` for the OTLP one, and `metrics` for the metrics server under `start_server_with_routes`, while `start_server` counts its refusals in `metrics_server_connections_refused_total`.
 - `transport_dropped_total` (`transport`, `reason`) counts what a transport dropped: datagrams, frames, record headers or header bytes. The syslog receiver and sender emit it, and Kafka emits `reason="headers_over_cap"` and `reason="header_key_not_utf8"`.
@@ -143,4 +143,4 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 - `transport_ack_refused_total` (`transport`, `reason`) counts requests refused before their acknowledgement was held.
 - `transport_redelivered_total` counts sends retried after a held response ran out of budget. See [Retries and redelivery](#retries-and-redelivery).
 
-Kafka emits the `transport_ack_*` series once armed. An armed gRPC, HTTP or OTLP receiver emits them with `transport="grpc"`, `transport="http"` or `transport="otlp"`, from admission to answer. `transport_ack_held` counts their records, and the counters one a request. Their outcomes and refusal reasons are in [backends-grpc-holds.md](../transport/backends-grpc-holds.md#tokens-and-counters). A file source with acknowledgements on has the held gauges, as `transport="file"`. `Tickets` emits them for an app's own listener, under the name it was given.
+Kafka emits the `transport_ack_*` series once armed. An armed gRPC, HTTP or OTLP receiver emits them with `transport="grpc"`, `transport="http"` or `transport="otlp"`, from admission to release. The bytes go back when the answer goes out, so records still out after `max_hold_ms` count in `transport_ack_held` with no bytes. `transport_ack_held` counts their records, and the counters one a request. Their outcomes and refusal reasons are in [backends-grpc-holds.md](../transport/backends-grpc-holds.md#tokens-and-counters). An OTLP receiver has no `pressure` reason there: a request shed under pressure counts in `transport_backpressured_total` with `reason="pressure"`. A file source with acknowledgements on has the held gauges, as `transport="file"`. `Tickets` emits them for an app's own listener, under the name it was given.

@@ -350,8 +350,9 @@ impl KafkaAdmin {
     /// record's, up to the one its next record takes. A reader has read all there
     /// was once its position, the offset after its last record, reaches the end.
     /// Markers and compaction can leave no record just before it. While a
-    /// transaction is open the end is where that transaction started. No
-    /// consumer group is joined.
+    /// transaction is open the end is where that transaction started, unless the
+    /// client's `isolation.level` is `read_uncommitted`. No consumer group is
+    /// joined.
     ///
     /// # Errors
     ///
@@ -716,13 +717,23 @@ impl Inner {
                 set_offset(&mut elem, offset)?;
             }
         }
-        // The group may have been restarted since the caller gave up.
+        Self::commit_reset(&group_consumer, group_id, &tpl, claim)
+    }
+
+    /// Commit a reset's offsets, unless its caller has gone: the group may have
+    /// been restarted since.
+    fn commit_reset(
+        group_consumer: &BaseConsumer,
+        group_id: &str,
+        offsets: &TopicPartitionList,
+        claim: &Claim,
+    ) -> TransportResult<()> {
         if !claim.take() {
             return Err(TransportError::Admin(
                 "the reset was dropped before its commit".into(),
             ));
         }
-        commit_offsets(&group_consumer, group_id, &tpl)
+        commit_offsets(group_consumer, group_id, offsets)
     }
 
     /// Each partition's first offset at or after `timestamp_ms`, or its end when
@@ -1295,12 +1306,18 @@ mod tests {
             .blocking({
                 let (group, topic) = (group.clone(), topic.clone());
                 move |inner, claim| {
+                    let offsets = inner.partition_list(&topic, None)?;
+                    for mut offset in offsets.elements() {
+                        set_offset(&mut offset, 0)?;
+                    }
+                    let (consumer, _) = inner.group_consumer(&group, &offsets)?;
                     claim.take();
-                    inner.reset(&group, &topic, None, ResetTo::Earliest, claim)
+                    Inner::commit_reset(&consumer, &group, &offsets, claim)
                 }
             })
             .await;
-        std::assert_matches!(dropped, Err(TransportError::Admin(_)));
+        let why = dropped.unwrap_err().to_string();
+        assert!(why.contains("dropped before its commit"), "{why}");
         assert_eq!(committed(), at([2, 1, 0]), "a dropped reset moves none");
         let after_all = admin
             .reset_offsets_to_timestamp(&group, &topic, start + 50_000, None)

@@ -41,7 +41,7 @@ use crate::transport::in_flight::{InFlight, InFlightBudget};
 /// The compressed flag and the length before a gRPC message.
 const PREFIX: usize = 5;
 
-/// The most of a refusal's text that is sent, in bytes.
+/// The most of an answer's text that is sent, in bytes.
 const MAX_MESSAGE_BYTES: usize = 1024;
 
 /// What a part of a body takes beside its bytes: its handle, in a list that
@@ -81,11 +81,50 @@ pub(super) struct Taken {
     pub(super) message: String,
 }
 
+/// The media type `headers` name, without its parameters.
+fn content_type(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    Some(value.split(';').next()?.trim())
+}
+
+/// Whether `headers` are a gRPC call's with protobuf messages.
+pub(super) fn is_grpc(headers: &HeaderMap) -> bool {
+    content_type(headers).is_some_and(|media| {
+        media.eq_ignore_ascii_case("application/grpc")
+            || media.eq_ignore_ascii_case("application/grpc+proto")
+    })
+}
+
+/// `text` cut to [`MAX_MESSAGE_BYTES`].
+fn cut(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_MESSAGE_BYTES)]
+}
+
+/// Add an app's `headers` to `response`, less those that are the protocol's.
+fn add_headers(response: &mut Response, mut headers: HeaderMap) {
+    for name in [
+        "connection",
+        "content-encoding",
+        "content-length",
+        "grpc-encoding",
+        "grpc-message",
+        "grpc-status",
+        "grpc-status-details-bin",
+        "trailer",
+        "transfer-encoding",
+    ] {
+        headers.remove(name);
+    }
+    for name in response.headers().keys() {
+        headers.remove(name);
+    }
+    response.headers_mut().extend(headers);
+}
+
 impl Protocol {
     /// The protocol of an HTTP request with `headers`, by its content type.
     pub(super) fn of_http(headers: &HeaderMap) -> Option<Self> {
-        let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
-        let media = value.split(';').next()?.trim();
+        let media = content_type(headers)?;
         if media.eq_ignore_ascii_case("application/x-protobuf") {
             Some(Self::Http(OtlpEncoding::Protobuf))
         } else if media.eq_ignore_ascii_case("application/json") {
@@ -163,7 +202,7 @@ impl Protocol {
                 ([(CONTENT_TYPE, content_type)], body).into_response()
             }
         };
-        response.headers_mut().extend(headers);
+        add_headers(&mut response, headers);
         response
     }
 
@@ -183,7 +222,7 @@ impl Protocol {
             Refusal::TooLarge(text) | Refusal::Invalid(text) | Refusal::Unsupported(text) => text,
             Refusal::Unauthenticated => "a bearer token this receiver takes is needed",
         };
-        let message = &message[..message.floor_char_boundary(MAX_MESSAGE_BYTES)];
+        let message = cut(message);
         let after = match refusal {
             Refusal::Busy { after, .. } => *after,
             _ => None,
@@ -233,7 +272,7 @@ impl Protocol {
                 .headers_mut()
                 .insert("grpc-accept-encoding", codings);
         }
-        response.headers_mut().extend(headers);
+        add_headers(&mut response, headers);
         response
     }
 }
@@ -247,37 +286,46 @@ const fn media_type(encoding: OtlpEncoding) -> &'static str {
 
 /// The export response for `signal`: empty, or naming what was turned down.
 fn encode(signal: OtlpSignal, taken: &Taken, encoding: OtlpEncoding) -> Vec<u8> {
-    fn write<M: prost::Message + serde::Serialize>(message: &M, encoding: OtlpEncoding) -> Vec<u8> {
-        match encoding {
-            OtlpEncoding::Protobuf => message.encode_to_vec(),
-            // A response of a number and a string always serialises.
-            OtlpEncoding::Json => serde_json::to_vec(message).unwrap_or_default(),
-        }
-    }
     let is_partial = *taken != Taken::default();
     let rejected = i64::try_from(taken.rejected).unwrap_or(i64::MAX);
-    let error_message = taken.message.clone();
+    let error_message = cut(&taken.message).to_string();
+    if encoding == OtlpEncoding::Json {
+        let count = match signal {
+            OtlpSignal::Logs => "rejectedLogRecords",
+            OtlpSignal::Metrics => "rejectedDataPoints",
+            OtlpSignal::Traces => "rejectedSpans",
+        };
+        // Protobuf's JSON has a 64-bit number as a string.
+        let answer = if is_partial {
+            serde_json::json!({
+                "partialSuccess": {count: rejected.to_string(), "errorMessage": error_message}
+            })
+        } else {
+            serde_json::json!({})
+        };
+        return answer.to_string().into_bytes();
+    }
     match signal {
         OtlpSignal::Logs => {
             let partial_success = is_partial.then_some(ExportLogsPartialSuccess {
                 rejected_log_records: rejected,
                 error_message,
             });
-            write(&ExportLogsServiceResponse { partial_success }, encoding)
+            ExportLogsServiceResponse { partial_success }.encode_to_vec()
         }
         OtlpSignal::Metrics => {
             let partial_success = is_partial.then_some(ExportMetricsPartialSuccess {
                 rejected_data_points: rejected,
                 error_message,
             });
-            write(&ExportMetricsServiceResponse { partial_success }, encoding)
+            ExportMetricsServiceResponse { partial_success }.encode_to_vec()
         }
         OtlpSignal::Traces => {
             let partial_success = is_partial.then_some(ExportTracePartialSuccess {
                 rejected_spans: rejected,
                 error_message,
             });
-            write(&ExportTraceServiceResponse { partial_success }, encoding)
+            ExportTraceServiceResponse { partial_success }.encode_to_vec()
         }
     }
 }
@@ -323,11 +371,12 @@ pub(super) async fn read_body(
         _ => {
             // Joined once, with the copy reserved until the parts go.
             reserve(&mut held, budget, read)?;
-            let mut whole = BytesMut::with_capacity(read);
+            let mut whole = Vec::new();
+            whole.try_reserve_exact(read).map_err(|_| no_room())?;
             for part in parts {
-                whole.put(part);
+                whole.extend_from_slice(&part);
             }
-            whole.freeze()
+            Bytes::from(whole)
         }
     };
     held.shrink_to(read);

@@ -748,7 +748,7 @@ mod tests {
     use std::fmt::Write as _;
 
     use super::super::{MAX_LINE_BYTES, ScrubAllowRules, ScrubPii, ScrubSecrets};
-    use grippo::scrub::field::{is_credential_name, mask_url_userinfo};
+    use grippo::scrub::field::{Spellings, is_credential_name, mask_url_userinfo};
     use std::borrow::Cow;
     use std::sync::Mutex;
 
@@ -2408,5 +2408,57 @@ mod tests {
                 assert!(holds, "{}: {name} should be {want}: {got}", row["name"]);
             }
         }
+    }
+
+    /// A log line of scalo's own has no field the scrubber would mask, such as
+    /// the `certificate` that said which one is about to expire. A plural such
+    /// as `certs` is a count here, which the scrubber leaves alone.
+    #[test]
+    fn no_log_field_of_our_own_is_masked() {
+        fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("src").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+
+        let mut files = Vec::new();
+        sources(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let (mut calls, mut masked) = (0, Vec::new());
+        let (terms, mut spelled) = (CredentialMatcher::default_terms(), Spellings::default());
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            let code = text
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .unwrap_or_default();
+            for call in code.split("tracing::").skip(1) {
+                let Some((level, rest)) = call.split_once("!(") else {
+                    continue;
+                };
+                if !level.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                    continue;
+                }
+                calls += 1;
+                let fields = rest.split_once(");").map_or(rest, |(fields, _)| fields);
+                for field in fields.split([',', '\n']) {
+                    let name = field.split(" = ").next().unwrap_or_default().trim();
+                    let name = name.trim_start_matches(['%', '?']);
+                    let is_name = name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+                    if is_name && terms.matches_value(name, "", b"1", &mut spelled) {
+                        masked.push(format!("{}: {name}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(calls > 300, "{calls} log calls found");
+        assert_eq!(masked, Vec::<String>::new());
     }
 }

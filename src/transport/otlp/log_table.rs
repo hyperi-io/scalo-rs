@@ -406,12 +406,10 @@ pub(super) fn json_size(value: Option<&Value>) -> usize {
 
 /// The most bytes [`write_json_string`] writes for `text`.
 fn json_string_size(text: &str) -> usize {
-    let sizes = text.bytes().map(|byte| match byte {
-        b'"' | b'\\' | 8 | 12 | b'\n' | b'\r' | b'\t' => 2,
-        0..=0x1f => 6,
-        // The first byte of U+2028 and U+2029, whose escape has 6 for its 3.
-        0xe2 => 4,
-        _ => 1,
+    let sizes = text.chars().map(|c| match c {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        '\0'..='\u{1f}' | '\u{2028}' | '\u{2029}' => 6,
+        _ => c.len_utf8(),
     });
     sizes.fold(2, usize::saturating_add)
 }

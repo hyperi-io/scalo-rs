@@ -9,7 +9,10 @@
 use std::io::{self, Read};
 
 /// The first buffer for a body whose size isn't known.
-const FIRST_BYTES: usize = 4096;
+const FIRST_BYTES: usize = 256;
+
+/// What is read past a full buffer to see whether there is more, before it grows.
+const PROBE_BYTES: usize = 32;
 
 /// The error for output past a decompression limit, `FileTooLarge` so a
 /// caller can tell it from bytes that are not the codec's.
@@ -32,9 +35,25 @@ pub(crate) fn read_limited(
     loop {
         let left = most.saturating_sub(dst.len());
         if dst.len() == dst.capacity() {
+            let mut probe = [0; PROBE_BYTES];
+            let probe = &mut probe[..PROBE_BYTES.min(left)];
+            let read = match reader.read(probe) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             dst.try_reserve_exact(dst.len().max(FIRST_BYTES).min(left))?;
+            dst.extend_from_slice(&probe[..read]);
+            if dst.len() > limit {
+                return Err(over_limit(limit));
+            }
         }
+        let left = most - dst.len();
         let room = left.min(dst.capacity() - dst.len());
+        if room == 0 {
+            continue;
+        }
         let up_to = u64::try_from(room).unwrap_or(u64::MAX);
         let read = reader.by_ref().take(up_to).read_to_end(dst)?;
         if dst.len() > limit {
@@ -69,6 +88,13 @@ mod tests {
                     assert_eq!(error.kind(), io::ErrorKind::FileTooLarge, "{len}");
                 }
                 assert!(dst.capacity() <= LIMIT + 1, "{len}: {}", dst.capacity());
+                if reserved == 0 && len <= LIMIT {
+                    let most = (2 * len).max(FIRST_BYTES);
+                    assert!(dst.capacity() <= most, "{len}: {}", dst.capacity());
+                }
+                if len == FIRST_BYTES && reserved == 0 {
+                    assert_eq!(dst.capacity(), len, "a buffer it fills doesn't grow");
+                }
             }
         }
     }

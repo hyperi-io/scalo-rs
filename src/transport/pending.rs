@@ -81,6 +81,11 @@ struct Entry {
 }
 
 impl Entry {
+    /// Its deadline, `None` once it has been answered or its client has left.
+    fn waits_until(&self) -> Option<Instant> {
+        self.responder.is_some().then_some(self.deadline)
+    }
+
     /// Whether `index` is one of this entry's records.
     fn covers(&self, index: u64) -> bool {
         index < self.len
@@ -229,7 +234,8 @@ impl PendingRegistry {
         }
     }
 
-    /// The earliest answer deadline among the requests `seqs` belong to.
+    /// The earliest answer deadline among the requests `seqs` belong to that
+    /// still wait for one.
     pub(crate) fn deadline<I>(&self, seqs: I) -> Option<Instant>
     where
         I: IntoIterator<Item = u64>,
@@ -241,7 +247,7 @@ impl PendingRegistry {
         seqs.into_iter()
             .filter_map(|seq| {
                 let (&base, entry) = entries.range(..=seq).next_back()?;
-                entry.covers(seq - base).then_some(entry.deadline)
+                entry.covers(seq - base).then(|| entry.waits_until())?
             })
             .min()
     }
@@ -259,7 +265,7 @@ impl PendingRegistry {
                 .map(|e| e.admitted)
                 .min()
                 .map(|t| now.saturating_duration_since(t)),
-            entries.values().map(|e| e.deadline).min(),
+            entries.values().filter_map(Entry::waits_until).min(),
         )
     }
 
@@ -567,8 +573,8 @@ impl Held {
             {
                 Outcome::Expired
             }
-            // Release answered between the budget running out and the take.
-            Err(_) => self.answer.try_recv().unwrap_or(Outcome::Shutdown),
+            // A release took the responder as the budget ran out, and answers next.
+            Err(_) => (&mut self.answer).await.unwrap_or(Outcome::Shutdown),
         }
     }
 }
@@ -751,6 +757,8 @@ mod tests {
         }
         assert_eq!(registry.snapshot().bytes, 0, "expiry returned the bytes");
         assert_eq!(registry.snapshot().count, 2, "the records are still out");
+        assert_eq!(registry.deadline([0, 1]), None, "nobody waits for them");
+        assert_eq!(registry.snapshot().earliest_deadline, None);
         let admitted = registry.reserve(100).expect("a new request is admitted");
 
         registry.release([0, 1], DeliveryStatus::Delivered);
@@ -762,6 +770,22 @@ mod tests {
         drop(admitted);
         assert_eq!(registry.snapshot().bytes, 0);
         assert_eq!(registry.snapshot().count, 0);
+    }
+
+    /// A release that has taken the sender's place as the budget runs out is the
+    /// answer, however late it comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_as_the_budget_runs_out_is_the_answer() {
+        let registry = registry(100);
+        let held = held(&registry, 0, 1, 10);
+        let taken = registry.entries.lock().remove(&0).expect("held");
+        let released = Outcome::Released(DeliveryStatus::Delivered);
+        let releasing = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            taken.responder.expect("waiting").send(released).unwrap();
+        };
+        let (got, ()) = tokio::join!(held.outcome(), releasing);
+        assert_eq!(got, released);
     }
 
     #[test]

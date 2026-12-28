@@ -688,7 +688,10 @@ async fn an_unlisted_success_is_a_named_link_fault() {
         let result = sender.send("ingest", "{}".into()).await;
         assert_eq!(got(&result), want, "HTTP {answer}: {result:?}");
         assert_eq!(sender.link_fault(), fault, "HTTP {answer}");
-        assert_eq!(sender.is_healthy(), fault.is_none(), "HTTP {answer}");
+        assert!(
+            sender.is_healthy(),
+            "HTTP {answer}: another send can end it"
+        );
     }
 }
 
@@ -709,26 +712,35 @@ async fn a_refused_tunnel_outlasts_another_endpoints_answer() {
         reply(if is_tunnel { 403 } else { plain }, &[])
     })
     .await;
-    let config = HttpTransportConfig {
-        proxy: ProxyConfig::Url(secret(&proxy.url())),
-        failover: vec![HttpEndpoint {
-            url: "http://second.example".to_string(),
-            auth: None,
-        }],
-        ..HttpTransportConfig::sender("https://first.example")
-    };
-    let sender = sender(&config).await;
-    for (answer, want, fault) in [
-        (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
-        (422, Got::Reject, Some(LinkFault::ProxyRefused)),
-        (200, Got::Ok, None),
-        (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
-    ] {
-        status.store(answer, Ordering::Relaxed);
-        let result = sender.send("ingest", "{}".into()).await;
-        assert_eq!(got(&result), want, "HTTP {answer}: {result:?}");
-        assert_eq!(sender.link_fault(), fault, "HTTP {answer}");
-        assert_eq!(sender.is_healthy(), fault.is_none(), "HTTP {answer}");
+    let (tunnelled, plain) = ("https://first.example", "http://second.example");
+    for (first, second) in [(tunnelled, plain), (plain, tunnelled)] {
+        let config = HttpTransportConfig {
+            proxy: ProxyConfig::Url(secret(&proxy.url())),
+            failover: vec![HttpEndpoint {
+                url: second.to_string(),
+                auth: None,
+            }],
+            ..HttpTransportConfig::sender(first)
+        };
+        let sender = sender(&config).await;
+        // A 422 from the plain endpoint ends a send, so with it first the tunnel
+        // isn't tried again.
+        for (answer, want, fault) in [
+            (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
+            (422, Got::Reject, Some(LinkFault::ProxyRefused)),
+            (200, Got::Ok, None),
+            (503, Got::Backpressured, Some(LinkFault::ProxyRefused)),
+        ] {
+            status.store(answer, Ordering::Relaxed);
+            let result = sender.send("ingest", "{}".into()).await;
+            assert_eq!(got(&result), want, "{first}, HTTP {answer}: {result:?}");
+            assert_eq!(sender.link_fault(), fault, "{first}, HTTP {answer}");
+            assert_eq!(
+                sender.is_healthy(),
+                fault.is_none(),
+                "{first}, HTTP {answer}"
+            );
+        }
     }
 }
 
@@ -761,6 +773,73 @@ async fn a_failover_that_stores_the_body_leaves_no_link_fault() {
     assert!(sending.await.unwrap().is_ok());
     assert_eq!(first.seen().len(), 1);
     assert!(sender.is_healthy());
+}
+
+/// A later endpoint's rejection doesn't hide that the first one stores nothing.
+#[tokio::test]
+async fn a_rejection_keeps_the_fault_before_it() {
+    let first = Server::status(202).await;
+    let second = Server::status(422).await;
+    let config = HttpTransportConfig {
+        success_status: vec![200],
+        failover: vec![HttpEndpoint {
+            url: second.url(),
+            auth: None,
+        }],
+        ..HttpTransportConfig::sender(&first.url())
+    };
+    let sender = sender(&config).await;
+    let result = sender.send("ingest", "{}".into()).await;
+    assert_eq!(got(&result), Got::Reject, "{result:?}");
+    let fault = crate::transport::LinkFault::StatusNotStored(202);
+    assert_eq!(sender.link_fault(), Some(fault));
+}
+
+/// An `http://` endpoint is reached from a host with no root certificates.
+#[test]
+fn a_plain_endpoint_needs_no_root_store() {
+    let nothing = Some("/nonexistent");
+    temp_env::with_vars(
+        [("SSL_CERT_FILE", nothing), ("SSL_CERT_DIR", nothing)],
+        || {
+            assert!(reqwest::Client::builder().build().is_err(), "none here");
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let config = HttpTransportConfig::sender("http://127.0.0.1:9");
+            let built = runtime.block_on(HttpTransport::new(&config));
+            assert!(built.is_ok(), "{:?}", built.err());
+        },
+    );
+}
+
+/// A receiver's path without its `/` is a config error, and `recv_limited` ends
+/// at the record that takes the bodies to `max_bytes`.
+#[cfg(feature = "http-server")]
+#[tokio::test]
+async fn a_receiver_checks_its_path_and_keeps_to_a_byte_limit() {
+    use crate::transport::{RecvLimits, TransportReceiver as _};
+
+    let listening = |recv_path: &str| HttpTransportConfig {
+        listen: Some("127.0.0.1:0".to_string()),
+        recv_path: recv_path.to_string(),
+        ..HttpTransportConfig::default()
+    };
+    let error = build_error(&listening("ingest")).await;
+    assert!(error.contains("recv_path"), "{error}");
+
+    let receiver = sender(&listening("/ingest")).await;
+    let url = format!("http://{}", receiver.local_addr().unwrap());
+    let client = sender(&HttpTransportConfig::sender(&url)).await;
+    for _ in 0..3 {
+        assert!(client.send("ingest", "0123456789".into()).await.is_ok());
+    }
+    let limits = RecvLimits {
+        max_records: 10,
+        max_bytes: 15,
+    };
+    for want in [2, 1, 0] {
+        let got = receiver.recv_limited(limits).await.unwrap();
+        assert_eq!(got.records.len(), want);
+    }
 }
 
 /// Endpoints are tried in order, from the first on every send, until one
@@ -889,9 +968,12 @@ async fn redirects_are_refused_unless_followed_within_the_origin() {
             },
             ..HttpTransportConfig::sender(&server.url())
         };
-        let result = sender(&config).await.send("ingest", "{}".into()).await;
+        let sender = sender(&config).await;
+        let result = sender.send("ingest", "{}".into()).await;
         let name = format!("follow={follow} same_origin={same_origin} {status}");
         assert_eq!(got(&result), want, "{name}: {result:?}");
+        let fault = (want != Got::Ok).then_some(crate::transport::LinkFault::Misconfigured);
+        assert_eq!(sender.link_fault(), fault, "{name}");
         let seen = server.seen();
         if want == Got::Ok {
             assert_eq!(seen.len(), 2, "{name}");
@@ -1092,8 +1174,11 @@ async fn a_tls_refusal_holds_the_batch_once_no_endpoint_takes_it() {
             },
             ..HttpTransportConfig::sender(&urls[0])
         };
-        let result = sender(&config).await.send("ingest", "{}".into()).await;
+        let sender = sender(&config).await;
+        let result = sender.send("ingest", "{}".into()).await;
         assert_eq!(got(&result), want, "{ends:?}: {result:?}");
+        let fault = (want != Got::Ok).then_some(crate::transport::LinkFault::Misconfigured);
+        assert_eq!(sender.link_fault(), fault, "{ends:?}");
         if want == Got::Hold {
             let text = format!("{result:?}");
             assert!(text.contains(named), "{ends:?}: {text}");

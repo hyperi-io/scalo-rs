@@ -27,27 +27,37 @@ const PACKED: usize = usize::MAX;
 /// prost's nesting limit below the root, past which it refuses a message anyway.
 pub(crate) const MAX_DEPTH: u32 = 100;
 
-/// The repeated entries in the `wire` bytes of `schema[message]`, nested
-/// messages included. `None` when the bytes don't parse or nest more than
-/// `depth` levels below it.
+/// What a message holds, nested messages included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Entries {
+    /// Its repeated entries.
+    pub(crate) entries: usize,
+    /// The lists they are in, each a `Vec` once decoded.
+    pub(crate) lists: usize,
+}
+
+/// The repeated entries in the `wire` bytes of `schema[message]`. `None` when
+/// the bytes don't parse or nest more than `depth` levels below it.
 pub(crate) fn entries(
     schema: &Schema,
     message: usize,
     mut wire: &[u8],
     depth: u32,
-) -> Option<usize> {
+) -> Option<Entries> {
     let fields = schema.get(message)?;
-    let mut total = 0usize;
+    let (mut total, mut lists) = (0_usize, 0_usize);
+    // A bit for each field whose list has begun.
+    let mut begun = 0_u32;
     while wire.has_remaining() {
         let (tag, wire_type) = decode_key(&mut wire).ok()?;
-        let field = fields
+        let place = fields
             .binary_search_by_key(&tag, |&(number, _, _)| number)
-            .ok()
-            .and_then(|at| fields.get(at));
+            .ok();
+        let field = place.and_then(|at| Some((at, *fields.get(at)?)));
         let nesting = field.filter(|_| wire_type == WireType::LengthDelimited);
-        let Some(&(_, counted, nested)) = nesting else {
+        let Some((at, (_, counted, nested))) = nesting else {
             // A packed field's number can come by itself.
-            let is_number = field.is_some_and(|&(_, _, nested)| nested == Some(PACKED));
+            let is_number = field.is_some_and(|(_, (_, _, nested))| nested == Some(PACKED));
             total = total.checked_add(usize::from(is_number))?;
             skip_field(wire_type, tag, &mut wire, DecodeContext::default()).ok()?;
             continue;
@@ -56,11 +66,21 @@ pub(crate) fn entries(
         let body = wire.get(..len)?;
         wire.advance(len);
         total = total.checked_add(usize::from(counted))?;
+        let bit = 1_u32.checked_shl(u32::try_from(at).ok()?)?;
+        if counted && begun & bit == 0 {
+            begun |= bit;
+            lists = lists.checked_add(1)?;
+        }
         if nested == Some(PACKED) {
             total = total.checked_add(len.div_ceil(32))?;
         } else if let Some(nested) = nested {
-            total = total.checked_add(entries(schema, nested, body, depth.checked_sub(1)?)?)?;
+            let inner = entries(schema, nested, body, depth.checked_sub(1)?)?;
+            total = total.checked_add(inner.entries)?;
+            lists = lists.checked_add(inner.lists)?;
         }
     }
-    Some(total)
+    Some(Entries {
+        entries: total,
+        lists,
+    })
 }

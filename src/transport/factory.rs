@@ -55,6 +55,7 @@ use super::work_batch::{Record, WorkBatch};
     clippy::large_enum_variant,
     reason = "a backend is held inline so a send makes no extra pointer hop; only Custom is small"
 )]
+#[non_exhaustive]
 pub enum AnySender {
     #[cfg(feature = "transport-kafka")]
     Kafka(super::kafka::KafkaTransport),
@@ -478,6 +479,7 @@ impl CommitToken for AnyToken {}
     clippy::large_enum_variant,
     reason = "a backend is held inline so a recv makes no extra pointer hop"
 )]
+#[non_exhaustive]
 pub enum AnyReceiver {
     #[cfg(feature = "transport-kafka")]
     Kafka(super::kafka::KafkaTransport),
@@ -1116,7 +1118,7 @@ async fn armed_grpc(
     wire(
         super::grpc::GrpcTransport::builder(grpc_config)
             .acknowledgements(acknowledgements)
-            .armed(true),
+            .armed(acknowledgements.enabled),
     )
     .start()
     .await
@@ -1140,7 +1142,7 @@ async fn armed_http(
     wire(
         super::http::HttpTransport::builder(http_config)
             .acknowledgements(acknowledgements)
-            .armed(true),
+            .armed(acknowledgements.enabled),
     )
     .start()
     .await
@@ -1161,7 +1163,7 @@ async fn armed_otlp(
     let acknowledgements = acknowledgements_section(key, "otlp")?.unwrap_or_default();
     let builder = super::otlp::OtlpReceiver::builder(otlp_listen(config)?)
         .acknowledgements(acknowledgements)
-        .armed(true);
+        .armed(acknowledgements.enabled);
     Box::pin(wire(builder).start()).await
 }
 
@@ -1783,11 +1785,11 @@ impl AnyReceiver {
     /// `options` say (`governor` feature).
     ///
     /// As [`from_transport_config_with_governor`](Self::from_transport_config_with_governor),
-    /// which is this with [`ReceiverOptions::default`]. A gRPC or HTTP receive
-    /// server is built through its transport's `builder` with the options, so
-    /// it listens already armed when `options` say so. With
-    /// `self_regulation.hop_depth` set a gRPC server's held responses are
-    /// bounded at the governor's
+    /// which is this with [`ReceiverOptions::default`]. A gRPC, HTTP or OTLP
+    /// receive server is built through its transport's `builder` with the
+    /// options, so it listens already armed when `options` say so. With
+    /// `self_regulation.hop_depth` set its held responses are bounded at the
+    /// governor's
     /// [`max_hold`](crate::SelfRegulationGovernor::max_hold), and the app gives
     /// the next hop
     /// [`next_hop_deadline`](crate::SelfRegulationGovernor::next_hop_deadline).
@@ -2340,7 +2342,7 @@ mod governor_tests {
 
     /// The HTTP builder the factory wires holds for the `hop_depth` rung too, and
     /// for its own `max_hold_ms` with no depth.
-    #[cfg(feature = "transport-http")]
+    #[cfg(all(feature = "transport-http", feature = "http-server"))]
     #[test]
     fn governed_http_builder_carries_the_hold_of_its_rung() {
         let config = crate::transport::http::HttpTransportConfig {
@@ -2491,9 +2493,113 @@ mod governor_tests {
         }
     }
 
+    /// Built from the cascade and armed, each source with an answer to hold
+    /// holds it for the governor's `hop_depth` rung, over its own default.
+    #[cfg(all(
+        feature = "config",
+        feature = "transport-grpc",
+        feature = "transport-http",
+        feature = "transport-otlp",
+        feature = "http-server"
+    ))]
+    #[tokio::test]
+    async fn an_armed_governed_source_holds_for_its_rung() {
+        use std::time::Duration;
+
+        use tokio::time::Instant;
+
+        use crate::transport::grpc::{GrpcConfig, GrpcTransport};
+        use crate::transport::http::{HttpTransport, HttpTransportConfig};
+        use crate::transport::otlp::{OtlpConfig, OtlpTransport};
+        use crate::transport::{TransportReceiver as _, TransportSender as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = "\
+in_grpc: {type: grpc, grpc: {listen: '127.0.0.1:0'}}
+in_http:
+  type: http
+  http: {listen: '127.0.0.1:0', acknowledgements: {enabled: true}}
+in_otlp: {type: otlp, otlp: {listen: {address: '127.0.0.1:0'}}}
+";
+        tokio::fs::write(dir.path().join("settings.yaml"), settings)
+            .await
+            .unwrap();
+        crate::config::setup(crate::config::ConfigOptions {
+            config_paths: vec![dir.path().to_path_buf()],
+            ..crate::config::ConfigOptions::default()
+        })
+        .unwrap();
+        let governor = governor_with(
+            false,
+            crate::SelfRegulationConfig {
+                hop_depth: Some(1),
+                ..Default::default()
+            },
+        );
+        for key in ["in_grpc", "in_http", "in_otlp"] {
+            let receiver = AnyReceiver::from_config_with_governor_armed(key, &governor)
+                .await
+                .unwrap();
+            let before = Instant::now();
+            let sending = match &receiver {
+                AnyReceiver::Grpc(grpc) => {
+                    let url = format!("http://{}", grpc.local_addr().unwrap());
+                    let sender = GrpcTransport::new(&GrpcConfig::client(&url)).await.unwrap();
+                    tokio::spawn(async move { sender.send("events", "{}".into()).await })
+                }
+                AnyReceiver::Http(http) => {
+                    let url = format!("http://{}/ingest", http.local_addr().unwrap());
+                    let sender = HttpTransport::new(&HttpTransportConfig::sender(&url)).await;
+                    let sender = sender.unwrap();
+                    tokio::spawn(async move { sender.send("", "{}".into()).await })
+                }
+                AnyReceiver::Otlp(otlp) => {
+                    let url = format!("http://{}", otlp.local_addr());
+                    // The sender's own deadline would shorten the hold.
+                    let config = OtlpConfig {
+                        timeout_ms: 60_000,
+                        ..OtlpConfig::grpc(&url)
+                    };
+                    let sender = OtlpTransport::new(&config).unwrap();
+                    tokio::spawn(async move { sender.send("", "{}".into()).await })
+                }
+                _ => panic!("{key} is another transport"),
+            };
+            let taking = async {
+                loop {
+                    let batch = receiver.recv(1).await.unwrap();
+                    if !batch.records.is_empty() {
+                        break batch;
+                    }
+                }
+            };
+            let batch = tokio::time::timeout(Duration::from_secs(10), taking)
+                .await
+                .expect("the record arrives");
+            let deadline = receiver.hold_deadline(&batch.commit_tokens);
+            let held = deadline.expect("the answer is held") - before;
+            // The rung, less the moment OTLP keeps to answer in, and however long
+            // the record took to arrive.
+            assert!(
+                (17.5..28.0).contains(&held.as_secs_f64()),
+                "{key}: {held:?}"
+            );
+            receiver
+                .release(&batch.commit_tokens, DeliveryStatus::Delivered)
+                .await
+                .unwrap();
+            let sent = sending.await.unwrap();
+            assert!(sent.is_ok(), "{key}: {sent:?}");
+        }
+    }
+
     /// The factory builds an OTLP receiver from `otlp.listen`, armed as the
-    /// options say and shedding while the governor holds intake.
-    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    /// options say, shedding while the governor holds intake and counting it.
+    #[cfg(all(
+        feature = "transport-otlp",
+        feature = "http-server",
+        feature = "metrics"
+    ))]
     #[tokio::test]
     #[allow(
         irrefutable_let_patterns,
@@ -2522,6 +2628,19 @@ mod governor_tests {
             ..OtlpConfig::default()
         });
         let options = ReceiverOptions::default().armed(true);
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // The test's runtime has one thread, so the server's tasks count here too.
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let sheds = || {
+            let counters = snapshotter.snapshot().into_vec();
+            let ours = counters.into_iter().find(|(key, ..)| {
+                let labels: Vec<&str> = key.key().labels().map(metrics::Label::value).collect();
+                key.key().name() == "transport_backpressured_total"
+                    && labels == ["otlp", "pressure"]
+            });
+            ours.map(|(.., value)| value)
+        };
         for is_pinned_high in [false, true] {
             let governor = governor(is_pinned_high);
             let receiver =
@@ -2547,6 +2666,8 @@ mod governor_tests {
             if is_pinned_high {
                 let got = sending.await;
                 assert!(matches!(got, SendResult::RetryAfter(_)), "{got:?}");
+                let once = metrics_util::debugging::DebugValue::Counter(1);
+                assert_eq!(sheds(), Some(once));
                 continue;
             }
             let serving = async {

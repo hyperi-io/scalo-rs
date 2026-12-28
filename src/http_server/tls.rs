@@ -106,8 +106,11 @@ impl TlsListener {
         let tls = self.tls.clone();
         let handshaking = self.handshaking.clone();
         tokio::spawn(async move {
-            // accept counts and logs a failed handshake.
-            let handshake = tls.accept(stream, Some(peer)).await;
+            let handshake = tokio::select! {
+                // accept counts and logs a failed handshake.
+                handshake = tls.accept(stream, Some(peer)) => handshake,
+                () = handshaking.closed() => return,
+            };
             drop(slot);
             if let Ok(stream) = handshake {
                 let _ = handshaking.send((stream, peer)).await;
@@ -177,6 +180,80 @@ mod tests {
             let asked = tokio::time::timeout(Duration::from_millis(1), listener.accept());
             assert!(asked.await.is_err());
         }
+    }
+
+    /// A client part way through its handshake is let go when the listener drops.
+    #[tokio::test]
+    async fn a_handshake_ends_with_its_listener() {
+        use tokio::io::AsyncReadExt as _;
+
+        let ca = TestCa::new("listener ca");
+        let (tls, _files) = server_tls(&ca, CryptoProfile::DEFAULT, &[]).await;
+        assert!(tls.handshake_timeout() > Duration::from_secs(5));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut listener = TlsListener::new(listener, tls).unwrap();
+        let address = axum::serve::Listener::local_addr(&listener).unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let asked = tokio::time::timeout(Duration::from_millis(200), listener.accept());
+        assert!(asked.await.is_err(), "the client sends nothing");
+        drop(listener);
+        let mut byte = [0];
+        let ended = tokio::time::timeout(Duration::from_secs(5), client.read(&mut byte));
+        let ended = ended.await.expect("the connection is closed");
+        assert!(!matches!(ended, Ok(1)), "{ended:?}");
+    }
+
+    /// A connection past the handshake cap is closed, counted under the server's
+    /// own label.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_handshake_past_the_cap_is_closed_and_counted() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use tokio::io::AsyncReadExt as _;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let ca = TestCa::new("listener ca");
+                let (tls, _files) = server_tls(&ca, CryptoProfile::DEFAULT, &[]).await;
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut listener = TlsListener::serving(listener, tls, 1, "otlp").unwrap();
+                let address = axum::serve::Listener::local_addr(&listener).unwrap();
+                let mut stalled = TcpStream::connect(address).await.unwrap();
+                let mut over = TcpStream::connect(address).await.unwrap();
+                let (mut first, mut second) = ([0], [0]);
+                let closed = tokio::select! {
+                    _ = listener.accept() => panic!("neither client finished a handshake"),
+                    ended = over.read(&mut first) => ended,
+                    () = tokio::time::sleep(Duration::from_secs(5)) => panic!("both are open"),
+                };
+                assert!(!matches!(closed, Ok(1)), "{closed:?}");
+                let open = tokio::time::timeout(Duration::from_millis(100), async {
+                    tokio::select! {
+                        _ = listener.accept() => {}
+                        _ = stalled.read(&mut second) => {}
+                    }
+                });
+                assert!(open.await.is_err(), "the first keeps its slot");
+            });
+        });
+        let closed: Vec<(Vec<String>, DebugValue)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "http_server_connections_closed_total")
+            .map(|(key, _, _, value)| {
+                let labels = key.key().labels().map(|label| label.value().to_string());
+                (labels.collect(), value)
+            })
+            .collect();
+        let labels = vec!["otlp".to_string(), "handshakes_over_limit".to_string()];
+        assert_eq!(closed, [(labels, DebugValue::Counter(1))]);
     }
 
     /// Nothing is accepted for a server that doesn't ask, so its connections

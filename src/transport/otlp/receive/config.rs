@@ -63,7 +63,8 @@ pub struct OtlpListenConfig {
     /// The bytes of every request being read, decoded or handled, against which
     /// each reserves before it takes memory. One that doesn't fit is told to
     /// try again. Default 256 MiB, and at least twice `max_body_bytes`. A
-    /// request's entries take 256 bytes each beside its two copies.
+    /// request's entries take 256 bytes each beside its two copies, and each
+    /// list of them 768 more.
     pub max_in_flight_bytes: usize,
     /// The most repeated entries (records, attributes, points, spans) in a
     /// request, counted before it is decoded. Default 1,000,000.
@@ -72,7 +73,8 @@ pub struct OtlpListenConfig {
     /// and 0 waits for ever.
     pub body_timeout_ms: u64,
     /// The longest an answer is held for the app, in milliseconds. A gRPC
-    /// sender's own deadline shortens it. Default 25000.
+    /// sender's own deadline shortens it, and a governor with a `hop_depth` sets
+    /// its own. Default 25000.
     pub max_hold_ms: u64,
     /// Bytes of requests whose answers are held, past which a request is told
     /// to try again. Read by [`OtlpReceiver`](super::OtlpReceiver).
@@ -173,12 +175,12 @@ impl OtlpListenConfig {
         let address = self.address.parse().map_err(|e| {
             TransportError::Config(format!("OTLP listen: address {:?}: {e}", self.address))
         })?;
-        crate::transport::listener::check_listen(
-            &self.address,
-            self.tls.is_some(),
-            self.allow_insecure_transport,
+        crate::transport::check_listen(&crate::transport::Listening {
+            address: &self.address,
+            has_tls: self.tls.is_some(),
+            allow_insecure_transport: self.allow_insecure_transport,
             is_production,
-        )
+        })
         .map_err(|e| TransportError::Config(format!("OTLP listen: {e}")))?;
         Ok(address)
     }

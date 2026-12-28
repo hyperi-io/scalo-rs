@@ -22,7 +22,7 @@ use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::in_flight::InFlight;
 use super::pending::{Held, PendingRegistry};
-use super::traits::CommitToken;
+use super::traits::{CommitToken, RecvLimits};
 use super::types::Message;
 use crate::compression::Codec;
 use crate::compression::limited::read_limited;
@@ -233,18 +233,22 @@ impl<T: CommitToken> RequestIntake<T> {
 }
 
 impl<T: CommitToken> RequestInbox<T> {
-    /// Up to `max` records. Only the first is waited for, for `wait`, and the
-    /// rest are what is queued already. `Closed` once the queue is closed and
-    /// empty.
+    /// Records up to `limits`, the last being the one that takes the payloads to
+    /// `max_bytes`. Only the first is waited for, for `wait`, and the rest are
+    /// what is queued already. `Closed` once the queue is closed and empty.
     ///
     /// Cancel-safe: the one wait runs before any record is taken.
     pub(crate) async fn take(
         &mut self,
-        max: usize,
+        limits: RecvLimits,
         wait: Duration,
     ) -> TransportResult<Vec<Message<T>>> {
-        let mut messages = Vec::with_capacity(max.min(100));
-        while messages.len() < max {
+        let mut messages = Vec::new();
+        let mut bytes = 0_u64;
+        let has_room = |taken: usize, bytes: u64| {
+            taken < limits.max_records && (taken == 0 || bytes < limits.max_bytes)
+        };
+        while has_room(messages.len(), bytes) {
             let mut queued = match self.partial.take() {
                 Some(queued) => queued,
                 None if wait.is_zero() || !messages.is_empty() => match self.queue.try_recv() {
@@ -260,7 +264,14 @@ impl<T: CommitToken> RequestInbox<T> {
                     Err(_elapsed) => break,
                 },
             };
-            messages.extend(queued.messages.by_ref().take(max - messages.len()));
+            let left = limits.max_records - messages.len();
+            messages.reserve(left.min(queued.messages.len()));
+            while has_room(messages.len(), bytes)
+                && let Some(message) = queued.messages.next()
+            {
+                bytes = bytes.saturating_add(message.payload.len() as u64);
+                messages.push(message);
+            }
             if !queued.messages.as_slice().is_empty() {
                 self.partial = Some(queued);
             }

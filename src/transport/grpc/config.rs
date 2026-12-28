@@ -356,13 +356,13 @@ impl GrpcConfig {
                 "gRPC: listen_tls needs listen".to_string(),
             ));
         }
-        self.listen.as_deref().map_or(Ok(()), |listen| {
-            crate::transport::check_listen(
-                listen,
-                self.listen_tls.is_some(),
-                self.allow_insecure_transport,
+        self.listen.as_deref().map_or(Ok(()), |address| {
+            crate::transport::check_listen(&crate::transport::Listening {
+                address,
+                has_tls: self.listen_tls.is_some(),
+                allow_insecure_transport: self.allow_insecure_transport,
                 is_production,
-            )
+            })
             .map_err(|e| match e {
                 crate::transport::TransportError::Config(why) => {
                     let why = why.replace("set its TLS section", "set listen_tls");

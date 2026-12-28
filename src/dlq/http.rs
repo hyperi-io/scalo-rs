@@ -137,6 +137,9 @@ impl HttpDlqInner {
                     .map_err(|e| refused(&e))?;
                 builder = builder.redirect(origins.redirects(redirects_with_the_body()));
             }
+        } else {
+            // Plain text needs no root store, which a scratch image may lack.
+            builder = builder.tls_certs_only([]);
         }
         let client = builder
             .build()
@@ -393,6 +396,23 @@ pub(super) async fn limited(limit: usize) -> (String, Arc<Mutex<Vec<u8>>>, Arc<A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An `http://` endpoint is reached from a host with no root certificates.
+    #[test]
+    fn a_plain_endpoint_needs_no_root_store() {
+        let nothing = Some("/nonexistent");
+        temp_env::with_vars(
+            [("SSL_CERT_FILE", nothing), ("SSL_CERT_DIR", nothing)],
+            || {
+                assert!(reqwest::Client::builder().build().is_err(), "none here");
+                let built = HttpDlqInner::new(&HttpDlqConfig {
+                    endpoint: "http://127.0.0.1:9/dlq".to_string(),
+                    ..HttpDlqConfig::default()
+                });
+                assert!(built.is_ok(), "{:?}", built.err());
+            },
+        );
+    }
 
     /// An `https://` endpoint builds its TLS from the `tls` section, so a
     /// mistake in it fails the build, and an `http://` one builds none.

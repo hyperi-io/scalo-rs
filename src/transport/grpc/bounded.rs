@@ -68,7 +68,7 @@ fn max_entries() -> usize {
 #[cfg(test)]
 pub(crate) fn entries_of<M: Name>(wire: &[u8]) -> Option<usize> {
     let message = schema::message_index(M::PACKAGE, M::NAME)?;
-    entries(schema::MESSAGES, message, wire, MAX_DEPTH)
+    entries(schema::MESSAGES, message, wire, MAX_DEPTH).map(|counted| counted.entries)
 }
 
 /// prost's codec, decoding through [`BoundedDecoder`].
@@ -155,7 +155,7 @@ fn refuse_over(
     if chunk.len() < len {
         return Err(Status::internal("gRPC message split across buffers"));
     }
-    match entries(schema::MESSAGES, message, chunk, MAX_DEPTH) {
+    match entries(schema::MESSAGES, message, chunk, MAX_DEPTH).map(|counted| counted.entries) {
         None => Err(Status::internal("failed to decode gRPC message")),
         Some(n) if n > max => Err(Status::new(
             over_cap,

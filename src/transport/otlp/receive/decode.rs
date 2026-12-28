@@ -9,14 +9,16 @@
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::metrics::v1::{Exemplar, NumberDataPoint, metric::Data};
 use prost::Message as _;
 
 use super::super::metrics::data_points;
 use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
-use crate::transport::wire_entries::{MAX_DEPTH, PACKED, Schema, entries};
+use crate::transport::wire_entries::{Entries, MAX_DEPTH, PACKED, Schema, entries};
 
 /// The three kinds of export request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum OtlpSignal {
     /// `LogsService/Export` and `/v1/logs`.
     Logs,
@@ -28,6 +30,7 @@ pub enum OtlpSignal {
 
 /// How an export request is encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum OtlpEncoding {
     /// Protobuf, on gRPC and `application/x-protobuf`.
     Protobuf,
@@ -37,6 +40,7 @@ pub enum OtlpEncoding {
 
 /// A decoded export request.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum OtlpExport {
     /// Log records.
     Logs(ExportLogsServiceRequest),
@@ -96,7 +100,13 @@ impl OtlpExport {
             .map_err(malformed),
             OtlpEncoding::Json => match signal {
                 OtlpSignal::Logs => serde_json::from_slice(body).map(Self::Logs),
-                OtlpSignal::Metrics => serde_json::from_slice(body).map(Self::Metrics),
+                OtlpSignal::Metrics => {
+                    let request = serde_json::from_slice(body).map_err(malformed)?;
+                    if let Some(lost) = unread_value(&request) {
+                        return Err(malformed(lost));
+                    }
+                    Ok(Self::Metrics(request))
+                }
                 OtlpSignal::Traces => serde_json::from_slice(body).map(Self::Traces),
             }
             .map_err(malformed),
@@ -141,6 +151,44 @@ impl OtlpExport {
     }
 }
 
+/// Why `request` lost a value on its way from JSON. The decoder leaves out one it
+/// can't read, such as `"asDouble":"NaN"`, and gives no error.
+fn unread_value(request: &ExportMetricsServiceRequest) -> Option<&'static str> {
+    // DataPointFlags' "no recorded value".
+    const NO_VALUE: u32 = 1;
+    fn exemplars(exemplars: &[Exemplar]) -> Option<&'static str> {
+        let is_unread = exemplars.iter().any(|exemplar| exemplar.value.is_none());
+        is_unread.then_some("an exemplar has no value, or not a JSON number")
+    }
+
+    let points = |points: &[NumberDataPoint]| {
+        points.iter().find_map(|point| {
+            if point.value.is_none() && point.flags & NO_VALUE == 0 {
+                Some("a data point has no value, or not a JSON number")
+            } else {
+                exemplars(&point.exemplars)
+            }
+        })
+    };
+    let resources = request.resource_metrics.iter();
+    let scopes = resources.flat_map(|resource| &resource.scope_metrics);
+    let mut metrics = scopes.flat_map(|scope| &scope.metrics);
+    metrics.find_map(|metric| match &metric.data {
+        None => Some("a metric has no data, or none that can be read"),
+        Some(Data::Gauge(data)) => points(&data.data_points),
+        Some(Data::Sum(data)) => points(&data.data_points),
+        Some(Data::Histogram(data)) => {
+            let mut each = data.data_points.iter();
+            each.find_map(|point| exemplars(&point.exemplars))
+        }
+        Some(Data::ExponentialHistogram(data)) => {
+            let mut each = data.data_points.iter();
+            each.find_map(|point| exemplars(&point.exemplars))
+        }
+        Some(Data::Summary(_)) => None,
+    })
+}
+
 /// The longest a decoder's error is kept, in bytes. It can quote the request.
 const MAX_ERROR_BYTES: usize = 512;
 
@@ -169,13 +217,14 @@ fn malformed(error: impl std::fmt::Display) -> OtlpDecodeError {
 /// The objects and lists in the JSON `body`, and an entry for each 8 commas,
 /// which part a list's numbers and strings. Text inside a string counts for
 /// nothing.
-fn json_entries(body: &[u8]) -> usize {
-    let (mut opened, mut commas) = (0_usize, 0_usize);
+fn json_entries(body: &[u8]) -> Entries {
+    let (mut objects, mut lists, mut commas) = (0_usize, 0_usize, 0_usize);
     let mut at = 0;
     while let Some(byte) = body.get(at) {
         at += 1;
         match byte {
-            b'{' | b'[' => opened += 1,
+            b'{' => objects += 1,
+            b'[' => lists += 1,
             b',' => commas += 1,
             b'"' => {
                 while let Some(next) = memchr::memchr2(b'"', b'\\', &body[at..]) {
@@ -190,7 +239,10 @@ fn json_entries(body: &[u8]) -> usize {
             _ => {}
         }
     }
-    opened + commas.div_ceil(8)
+    Entries {
+        entries: objects + lists + commas.div_ceil(8),
+        lists,
+    }
 }
 
 /// The repeated entries in `body`, refusing more than `max` and a nesting the
@@ -200,7 +252,7 @@ pub(super) fn count_entries(
     encoding: OtlpEncoding,
     body: &[u8],
     max: usize,
-) -> Result<usize, OtlpDecodeError> {
+) -> Result<Entries, OtlpDecodeError> {
     let counted = match encoding {
         OtlpEncoding::Protobuf => {
             let root = match signal {
@@ -216,8 +268,8 @@ pub(super) fn count_entries(
         None => Err(OtlpDecodeError::Malformed(
             "it doesn't parse, or nests too deep".to_string(),
         )),
-        Some(entries) if entries > max => Err(OtlpDecodeError::TooManyEntries { max }),
-        Some(entries) => Ok(entries),
+        Some(counted) if counted.entries > max => Err(OtlpDecodeError::TooManyEntries { max }),
+        Some(counted) => Ok(counted),
     }
 }
 

@@ -16,14 +16,9 @@ use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use std::collections::HashSet;
 
 use super::super::log_table::{as_string, id_hex, json_size};
-use super::super::record::SEVERITY_HEADER;
+use super::super::record::FIELD_HEADERS;
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Header, Record, RecordMeta, TIME_UNIX_NANO_HEADER};
-
-/// The header a log record's trace id is in, as 32 hex digits.
-pub const TRACE_ID_HEADER: &str = "trace_id";
-/// The header a log record's span id is in, as 16 hex digits.
-pub const SPAN_ID_HEADER: &str = "span_id";
 
 /// The most name comparisons a record's resource headers are checked by. Past
 /// it a set is quicker.
@@ -31,15 +26,8 @@ const SCANNED: usize = 256;
 
 /// The names of the headers a log record's own fields are in, which every record
 /// shares.
-static FIELD_NAMES: LazyLock<[Arc<str>; 4]> = LazyLock::new(|| {
-    [
-        SEVERITY_HEADER,
-        TIME_UNIX_NANO_HEADER,
-        TRACE_ID_HEADER,
-        SPAN_ID_HEADER,
-    ]
-    .map(Arc::from)
-});
+static FIELD_NAMES: LazyLock<[Arc<str>; FIELD_HEADERS.len()]> =
+    LazyLock::new(|| FIELD_HEADERS.map(Arc::from));
 
 /// What one of them takes in a record: its slot, and at most 32 digits.
 const FIELD_BYTES: usize = size_of::<Header>() + 32;
@@ -65,7 +53,8 @@ pub enum OtlpBodyKind {
 #[must_use]
 pub fn body_bytes(body: Option<AnyValue>) -> (Bytes, OtlpBodyKind) {
     match body.and_then(|body| body.value) {
-        None => (Bytes::new(), OtlpBodyKind::Empty),
+        // An index names a string of a table that log records don't have.
+        None | Some(Value::StringValueStrindex(_)) => (Bytes::new(), OtlpBodyKind::Empty),
         Some(Value::StringValue(text)) => (Bytes::from(text), OtlpBodyKind::Text),
         Some(Value::BytesValue(bytes)) => (Bytes::from(bytes), OtlpBodyKind::Bytes),
         Some(value) => {
@@ -110,7 +99,9 @@ pub(super) fn records_cost(request: &ExportLogsServiceRequest) -> (usize, usize)
 fn own_cost(log: &LogRecord) -> usize {
     let fields = [
         !log.severity_text.is_empty() || log.severity_number != 0,
-        !time_of(log).is_multiple_of(NANOS_PER_MILLI),
+        // At most: whole milliseconds need the header only beside an attribute
+        // of its name.
+        time_of(log) != 0,
         !log.trace_id.is_empty(),
         !log.span_id.is_empty(),
     ];
@@ -153,8 +144,8 @@ const fn time_of(log: &LogRecord) -> u64 {
 /// [`SEVERITY_HEADER`](super::super::SEVERITY_HEADER). The time, else the
 /// observed time, is the timestamp, with
 /// [`TIME_UNIX_NANO_HEADER`](super::super::TIME_UNIX_NANO_HEADER) beside it when
-/// milliseconds can't hold it. The scope, the flags and the dropped counts are
-/// left out.
+/// milliseconds can't hold it, or an attribute has that name and would be read as
+/// the time. The scope, the flags and the dropped counts are left out.
 #[must_use]
 pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
     let logs = request.resource_logs.iter();
@@ -166,34 +157,47 @@ pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
     for logs in request.resource_logs {
         let attributes = logs.resource.unwrap_or_default().attributes;
         let shared: Vec<Header> = attributes.into_iter().map(header).collect();
+        let is_time = |(name, _): &Header| &**name == TIME_UNIX_NANO_HEADER;
+        let names_time = shared.iter().any(is_time);
         for scope in logs.scope_logs {
             records.extend(
                 scope
                     .log_records
                     .into_iter()
-                    .map(|log| record(log, &shared)),
+                    .map(|log| record(log, &shared, names_time)),
             );
         }
     }
     records
 }
 
-/// `log` as a record, with the resource's attributes `shared` by its block.
-fn record(log: LogRecord, shared: &[Header]) -> Record {
+/// `log` as a record, with the resource's attributes `shared` by its block. One
+/// of them can have the name of the time header (`names_time`).
+fn record(log: LogRecord, shared: &[Header], names_time: bool) -> Record {
     let nanos = time_of(&log);
     let severity = if log.severity_text.is_empty() && log.severity_number != 0 {
         log.severity_number.to_string()
     } else {
         log.severity_text
     };
-    let sub_millisecond = if nanos.is_multiple_of(NANOS_PER_MILLI) {
-        String::new()
+    let names_time = names_time
+        || log
+            .attributes
+            .iter()
+            .any(|a| a.key == TIME_UNIX_NANO_HEADER);
+    let has_exact_time = if names_time {
+        nanos != 0
     } else {
+        !nanos.is_multiple_of(NANOS_PER_MILLI)
+    };
+    let exact_time = if has_exact_time {
         nanos.to_string()
+    } else {
+        String::new()
     };
     let fields = [
         severity,
-        sub_millisecond,
+        exact_time,
         id_hex(&log.trace_id, 16),
         id_hex(&log.span_id, 8),
     ];
