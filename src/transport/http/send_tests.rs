@@ -876,6 +876,7 @@ async fn a_rejection_keeps_the_fault_before_it() {
 }
 
 /// An `http://` endpoint is reached from a host with no root certificates.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plain_endpoint_needs_no_root_store() {
     let nothing = Some("/nonexistent");

@@ -21,6 +21,7 @@ pub const GUARDED_RECV_BUFFER_BYTES: u32 = 128 * 1024;
 
 /// A listener's settings, for [`check_listen`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct Listening<'a> {
     /// The address it binds, `host:port`.
     pub address: &'a str,
@@ -31,6 +32,20 @@ pub struct Listening<'a> {
     /// [`crate::env::is_production`]'s answer, passed in so a caller can test
     /// both.
     pub is_production: bool,
+}
+
+impl<'a> Listening<'a> {
+    /// A listener on `address` with no TLS and no leave to go without, judged
+    /// by [`crate::env::is_production`]. Set the fields that differ.
+    #[must_use]
+    pub fn new(address: &'a str) -> Self {
+        Self {
+            address,
+            has_tls: false,
+            allow_insecure_transport: false,
+            is_production: crate::env::is_production(),
+        }
+    }
 }
 
 /// The rule the gRPC and OTLP receivers have on plaintext: in production, a

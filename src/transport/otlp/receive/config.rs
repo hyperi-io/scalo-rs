@@ -181,7 +181,10 @@ impl OtlpListenConfig {
             allow_insecure_transport: self.allow_insecure_transport,
             is_production,
         })
-        .map_err(|e| TransportError::Config(format!("OTLP listen: {e}")))?;
+        .map_err(|e| match e {
+            TransportError::Config(why) => TransportError::Config(format!("OTLP listen: {why}")),
+            other => other,
+        })?;
         Ok(address)
     }
 }

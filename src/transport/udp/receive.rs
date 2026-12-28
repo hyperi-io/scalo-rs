@@ -15,13 +15,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
 use super::assemble::{Assembler, Finished, MESSAGE_BYTES, Records, Room, Whole};
 use super::config::UdpListenConfig;
-use crate::transport::core::{Lifecycle, Meter};
+use crate::transport::core::{Lifecycle, Meter, spawn_socket};
 use crate::transport::delivery::DeliveryGuarantee;
 use crate::transport::error::{TransportError, TransportResult, queue_capacity};
 use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
@@ -75,6 +75,8 @@ pub struct UdpReceiver {
     recv_timeout: Duration,
     filter_engine: TransportFilterEngine,
     shutdown: CancellationToken,
+    /// Cancelled once the socket is closed.
+    socket_gone: CancellationToken,
     lifecycle: Lifecycle,
 }
 
@@ -147,7 +149,7 @@ impl UdpReceiver {
             #[cfg(feature = "governor")]
             pressure,
         };
-        let task: AbortHandle = tokio::spawn(reader.run(shutdown.clone())).abort_handle();
+        let (task, socket_gone) = spawn_socket(reader.run(shutdown.clone()));
         tracing::info!(
             address = ?bound,
             max_message_bytes = config.max_message_bytes,
@@ -162,6 +164,7 @@ impl UdpReceiver {
             recv_timeout: Duration::from_millis(config.recv_timeout_ms),
             filter_engine,
             shutdown,
+            socket_gone,
             lifecycle: Lifecycle::new::<Self>(move || !task.is_finished()),
         })
     }
@@ -311,11 +314,13 @@ impl Meter for UdpReceiver {
 
 impl TransportBase for UdpReceiver {
     /// Stop taking packets, keeping the records already queued for
-    /// [`recv`](TransportReceiver::recv). Idempotent.
+    /// [`recv`](TransportReceiver::recv). The address is free once it returns.
+    /// Idempotent.
     async fn close(&self) -> TransportResult<()> {
         self.lifecycle.close();
         self.shutdown.cancel();
         self.inbox.lock().await.close();
+        self.socket_gone.cancelled().await;
         Ok(())
     }
 

@@ -92,6 +92,20 @@ impl<L: axum::serve::Listener> axum::serve::Listener for Noted<L> {
 /// Queues each request's log records for `recv`.
 pub(super) struct Queue(pub(super) RequestIntake<OtlpToken>);
 
+/// A receiver that never holds an answer never says how many records are
+/// stored, so a sender that asks would send them again for ever.
+fn check_stored_count(
+    counts_stored: bool,
+    acknowledgements: AcknowledgementsConfig,
+) -> TransportResult<()> {
+    if counts_stored && !acknowledgements.enabled {
+        return Err(TransportError::Config(
+            "OTLP listen: stored_count needs acknowledgements.enabled".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The records and the bytes [`into_messages`] takes for `logs`.
 fn cost_of(logs: &ExportLogsServiceRequest) -> (usize, usize) {
     let (count, bytes) = records_cost(logs);
@@ -133,6 +147,10 @@ fn into_messages(
 impl OtlpHandler for Queue {
     async fn receive(&self, request: OtlpRequest) -> OtlpAnswer {
         let (bytes, deadline) = (request.bytes, request.deadline);
+        if self.0.is_full() {
+            OtlpReceiver::count_backpressured();
+            return OtlpAnswer::busy(Some(Duration::from_secs(1)));
+        }
         let cost = match &request.export {
             OtlpExport::Logs(logs) if bytes < OFF_WORKER_BYTES => Some(cost_of(logs)),
             _ => None,
@@ -218,6 +236,8 @@ pub struct OtlpReceiver {
     listener_gone: CancellationToken,
     task: tokio::task::AbortHandle,
     lifecycle: Lifecycle,
+    /// Its answers say how many records are stored.
+    counts_stored: bool,
 }
 
 /// Builds an [`OtlpReceiver`].
@@ -273,6 +293,8 @@ impl OtlpReceiverBuilder<'_> {
             let what = "OTLP listen: max_hold_ms must be above 0";
             return Err(TransportError::Config(what.to_string()));
         }
+        let counts_stored = config.stored_count.is_some();
+        check_stored_count(counts_stored, self.acknowledgements)?;
         let capacity =
             crate::transport::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
         let pending = PendingRegistry::new(HoldSettings {
@@ -372,6 +394,7 @@ impl OtlpReceiverBuilder<'_> {
         );
         let serving = task.clone();
         Ok(OtlpReceiver {
+            counts_stored,
             inbox: tokio::sync::Mutex::new(inbox),
             recv_timeout: Duration::from_millis(config.recv_timeout_ms),
             local_addr,
@@ -411,11 +434,18 @@ impl OtlpReceiver {
 
     /// Set the `acknowledgements` section after the receiver is built, for
     /// requests from then on.
-    #[must_use]
-    pub fn with_acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` when it is off beside `stored_count`.
+    pub fn with_acknowledgements(
+        mut self,
+        acknowledgements: AcknowledgementsConfig,
+    ) -> TransportResult<Self> {
+        check_stored_count(self.counts_stored, acknowledgements)?;
         self.acknowledgements = acknowledgements;
         self.pending.set_enabled(acknowledgements.enabled);
-        self
+        Ok(self)
     }
 
     /// The address it listens on, with any port 0 resolved.

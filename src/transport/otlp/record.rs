@@ -18,13 +18,17 @@ use crate::transport::work_batch::{Record, TIME_UNIX_NANO_HEADER, parse_time_uni
 /// The record header whose value becomes the log record's severity, instead
 /// of an attribute.
 pub const SEVERITY_HEADER: &str = "severity";
+/// The record header with the log record's severity number, 1 to 24, where
+/// [`SEVERITY_HEADER`]'s text gives another.
+pub const SEVERITY_NUMBER_HEADER: &str = "severity_number";
 /// The record header with the log record's trace id, as 32 hex digits.
 pub const TRACE_ID_HEADER: &str = "trace_id";
 /// The record header with the log record's span id, as 16 hex digits.
 pub const SPAN_ID_HEADER: &str = "span_id";
 
 /// The headers that are fields of a log record.
-pub(super) const FIELD_HEADERS: [&str; 4] = [
+pub(super) const FIELD_HEADERS: [&str; 5] = [
+    SEVERITY_NUMBER_HEADER,
     SEVERITY_HEADER,
     TIME_UNIX_NANO_HEADER,
     TRACE_ID_HEADER,
@@ -136,8 +140,18 @@ fn set_field(log: &mut LogRecord, name: &str, value: &[u8]) -> bool {
             let Ok(text) = std::str::from_utf8(value) else {
                 return false;
             };
-            log.severity_number = i32::from(severity(text));
+            // A number of its own wins over the one the text stands for.
+            if log.severity_number == 0 {
+                log.severity_number = i32::from(severity(text));
+            }
             log.severity_text = text.to_string();
+        }
+        SEVERITY_NUMBER_HEADER => {
+            let number = std::str::from_utf8(value).ok().and_then(|n| n.parse().ok());
+            let Some(number @ 1..=24) = number else {
+                return false;
+            };
+            log.severity_number = number;
         }
         TIME_UNIX_NANO_HEADER => {
             let Some(nanos) = parse_time_unix_nano(value) else {
@@ -196,7 +210,7 @@ pub(super) fn now_unix_nano() -> u64 {
 
 /// The severity number for a level name, as the OpenTelemetry log data
 /// model maps syslog levels, or for a number from 1 to 24 as given.
-fn severity(text: &str) -> SeverityNumber {
+pub(super) fn severity(text: &str) -> SeverityNumber {
     let text = text.trim();
     if let Ok(number) = text.parse::<i32>() {
         return SeverityNumber::try_from(number)

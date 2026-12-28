@@ -63,7 +63,7 @@ pub use receive::{
     OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpReceiverBuilder, OtlpRequest, OtlpService,
     OtlpServiceBuilder, OtlpSignal, OtlpToken, ReceiveToken, body_bytes, log_records,
 };
-pub use record::{SEVERITY_HEADER, SPAN_ID_HEADER, TRACE_ID_HEADER};
+pub use record::{SEVERITY_HEADER, SEVERITY_NUMBER_HEADER, SPAN_ID_HEADER, TRACE_ID_HEADER};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -481,9 +481,11 @@ impl OtlpTransport {
             &TransportFilterTierConfig::from_cascade()?,
         )?;
         let refusals = crate::transport::proxy::Refusals::default();
+        // Not by a link fault, which only another send can end: a service fed by
+        // push would get none once it isn't ready.
         let lifecycle = {
-            let (refusals, logs) = (refusals.clone(), unstored.logs.clone());
-            Lifecycle::new::<Self>(move || !refusals.is_refused() && logs.is_clear())
+            let refusals = refusals.clone();
+            Lifecycle::new::<Self>(move || !refusals.is_refused())
         };
 
         #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
@@ -534,11 +536,11 @@ impl OtlpTransport {
     }
 
     /// Why the collector, or a proxy before it, answers and yet takes nothing.
-    /// `None` while the last answer was neither. The records are held, and
-    /// [`is_healthy`](TransportBase::is_healthy) is false, until a send lands.
+    /// `None` while the last answer was neither. The records are held until a
+    /// send lands. A fault with metrics alone is reported while logs have none.
     ///
-    /// A fault with metrics alone is reported while logs have none, and leaves
-    /// the transport healthy.
+    /// Only [`ProxyRefused`](LinkFault::ProxyRefused) makes
+    /// [`is_healthy`](TransportBase::is_healthy) false.
     #[must_use]
     pub fn link_fault(&self) -> Option<LinkFault> {
         if self.refusals.is_refused() {
@@ -836,6 +838,10 @@ impl OtlpTransport {
                             self.refusals.clear("otlp");
                         }
                         let tls = self.tls_failure(&status);
+                        if tls.is_some() {
+                            // A handshake began, so the proxy opened the tunnel.
+                            self.refusals.clear("otlp");
+                        }
                         grpc_failure(&status, self.max_retry_delay, tls, size)
                     }
                 }
@@ -904,6 +910,8 @@ impl OtlpTransport {
                     // reset and timed-out connections clear when the collector is back.
                     Err(e) => {
                         if let Some(tls) = self.tls_failure(&e) {
+                            // A handshake began, so the proxy opened the tunnel.
+                            self.refusals.clear("otlp");
                             return SendResult::Fatal(TransportError::Config(format!(
                                 "OTLP HTTP: TLS with the collector failed: {tls}"
                             )));
@@ -1435,9 +1443,14 @@ fn grpc_failure(
 /// Whether a refusal's text is about the message's size, in the words of tonic,
 /// grpc-go or a scalo receiver.
 fn names_size(message: &str) -> bool {
-    ["too large", "larger than", "over max_batch_records"]
-        .iter()
-        .any(|words| message.contains(words))
+    [
+        "too large",
+        "larger than",
+        "over max_batch_records",
+        "exceeded while decompressing",
+    ]
+    .iter()
+    .any(|words| message.contains(words))
 }
 
 /// The result for an HTTP status outside 2xx, for a request of `encoded_len`

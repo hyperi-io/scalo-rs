@@ -480,6 +480,10 @@ impl Task {
 
     /// Send a message's data packets, and keep its repair packets for later.
     async fn take(&mut self, job: Job) {
+        // Its caller gave up before it began, and sends the records again.
+        if job.done.is_closed() {
+            return;
+        }
         let Packets { size, data, repair } = job.packets;
         let sent = self.send(&data, size).await;
         if !matches!(sent, Err(Broken { has_begun, .. }) if !has_begun) {

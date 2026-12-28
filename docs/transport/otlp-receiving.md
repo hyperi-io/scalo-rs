@@ -40,10 +40,11 @@ It takes logs alone. A sender's metrics or traces meet a path that isn't there. 
 The payload is the log body: a string or bytes as they came, anything else as JSON. The rest goes the other way round from [what the sender does](otlp.md#records):
 
 - Each attribute is a header, after the record's own fields below, and so is each attribute of the resource whose name the record doesn't use. `Record::header` finds the first of a name.
-- `severity_text`, else `severity_number`, is the `severity` header.
+- `severity_text`, else `severity_number`, is the `severity` header. A number the text doesn't stand for is in the `severity_number` header as well.
 - The time, else the observed time, is `timestamp_ms`. A time with a part below a millisecond is in the `time_unix_nano` header as well, and so is any time on a record with an attribute of that name.
 - `trace_id` and `span_id` are headers in hex, when they are set.
 - The scope, the flags and the dropped counts are left out.
+- An `OtlpTransport` that sends the record on puts its own resource on it, so the origin's `service.name` arrives as an attribute.
 
 ---
 

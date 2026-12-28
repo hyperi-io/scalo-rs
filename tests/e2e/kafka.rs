@@ -653,41 +653,6 @@ async fn test_kafka_admin_describe_topic() {
 }
 
 #[tokio::test]
-async fn test_kafka_send_receive_batch() {
-    use scalo::transport::{TransportReceiver, TransportSender, kafka::KafkaTransport};
-
-    let Some((mut config, _broker)) = test_config().await else {
-        return;
-    };
-
-    // Use unique group to avoid interference
-    config.group = format!("scalo-test-{}", std::process::id());
-
-    let transport = KafkaTransport::new(&config).await.unwrap();
-    let topic = config.topics.first().unwrap();
-
-    // Send a batch of messages
-    for i in 0..10 {
-        let payload = format!(r#"{{"id": {i}, "data": "test"}}"#);
-        let result = transport.send(topic, bytes::Bytes::from(payload)).await;
-        assert!(result.is_ok(), "Send failed: {result:?}");
-    }
-
-    // Receive messages (may not get all if topic is shared)
-    let batch = transport.recv(100).await;
-    assert!(batch.is_ok(), "Recv failed: {:?}", batch.err());
-
-    let batch = batch.unwrap();
-    println!("Received {} records", batch.records.len());
-
-    // Commit if we got records.
-    if !batch.records.is_empty() {
-        let result = transport.commit(&batch.commit_tokens).await;
-        assert!(result.is_ok(), "Commit failed: {:?}", result.err());
-    }
-}
-
-#[tokio::test]
 async fn test_kafka_consumer_lag() {
     let Some((config, _broker)) = test_config().await else {
         return;

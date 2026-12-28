@@ -247,9 +247,13 @@ impl PendingRegistry {
         seqs.into_iter()
             .filter_map(|seq| {
                 let (&base, entry) = entries.range(..=seq).next_back()?;
-                entry.covers(seq - base).then(|| entry.waits_until())?
+                let has_left = entry.responder.is_none();
+                entry
+                    .covers(seq - base)
+                    .then_some((has_left, entry.deadline))
             })
             .min()
+            .map(|(_, deadline)| deadline)
     }
 
     /// What is held now: records not yet released, and the bytes, age and
@@ -757,7 +761,8 @@ mod tests {
         }
         assert_eq!(registry.snapshot().bytes, 0, "expiry returned the bytes");
         assert_eq!(registry.snapshot().count, 2, "the records are still out");
-        assert_eq!(registry.deadline([0, 1]), None, "nobody waits for them");
+        let past = registry.deadline([0, 1]).expect("the records are out");
+        assert!(past <= Instant::now(), "they are given up on at once");
         assert_eq!(registry.snapshot().earliest_deadline, None);
         let admitted = registry.reserve(100).expect("a new request is admitted");
 

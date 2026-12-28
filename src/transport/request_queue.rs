@@ -154,6 +154,17 @@ impl<T: CommitToken> RequestIntake<T> {
         }
     }
 
+    /// Whether the queue has no room, counting the request it turns away. A
+    /// request is spared the work of making its messages.
+    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    pub(crate) fn is_full(&self) -> bool {
+        let is_full = self.sender.capacity() == 0 && !self.sender.is_closed();
+        if is_full {
+            self.note_refusal("full");
+        }
+        is_full
+    }
+
     /// Queue a request of `records` records carrying `bytes`, which `messages`
     /// makes from the first of their sequence numbers. One contiguous range per
     /// request lets any of its tokens find the held answer.

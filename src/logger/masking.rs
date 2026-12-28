@@ -2439,13 +2439,8 @@ mod tests {
                 .split("#[cfg(test)]\nmod tests")
                 .next()
                 .unwrap_or_default();
-            for call in code.split("tracing::").skip(1) {
-                let Some((level, rest)) = call.split_once("!(") else {
-                    continue;
-                };
-                if !level.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
-                    continue;
-                }
+            let levels = ["trace!(", "debug!(", "info!(", "warn!(", "error!("];
+            for rest in levels.iter().flat_map(|level| code.split(level).skip(1)) {
                 calls += 1;
                 let fields = rest.split_once(");").map_or(rest, |(fields, _)| fields);
                 for field in fields.split([',', '\n']) {

@@ -59,11 +59,11 @@ Each part of a record goes into the OTLP log record like this:
 - The `time_unix_nano` header becomes `time_unix_nano`, decimal nanoseconds since the epoch.
 - The `trace_id` and `span_id` headers become those fields, from 32 and 16 hex digits. So a record an `OtlpReceiver` took keeps its ids when it is sent on.
 - `metadata.timestamp_ms` becomes `time_unix_nano` when there is no `time_unix_nano` header, and 0 (unknown) when unset. `observed_time_unix_nano` is the send time.
-- The `severity` header becomes `severity_text` as given, and `severity_number`: trace 1, debug 5, info 9, notice 10, warn 13, error 17, crit 18, alert 19, fatal or emerg 21, or a number from 1 to 24 as given.
-- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise. So does one of the four above whose value can't be read, and each after the first that can.
+- The `severity` header becomes `severity_text` as given, and `severity_number`: trace 1, debug 5, info 9, notice 10, warn 13, error 17, crit 18, alert 19, fatal or emerg 21, or a number from 1 to 24 as given. A `severity_number` header, 1 to 24, wins over the text's number.
+- Every other header becomes an attribute, a string when it is UTF-8, bytes otherwise. So does one of the five above whose value can't be read, and each after the first that can.
 - `key`, and `send`'s destination, are not sent.
 
-The header names are `TIME_UNIX_NANO_HEADER`, `SEVERITY_HEADER`, `TRACE_ID_HEADER` and `SPAN_ID_HEADER` in `scalo::transport::otlp`, the first also as `scalo::transport::TIME_UNIX_NANO_HEADER`. A source with the time in nanoseconds sets the header, and the syslog sender reads it too ([syslog.md](syslog.md#messages)). The millisecond timestamp stays for every other transport.
+The header names are `TIME_UNIX_NANO_HEADER`, `SEVERITY_HEADER`, `SEVERITY_NUMBER_HEADER`, `TRACE_ID_HEADER` and `SPAN_ID_HEADER` in `scalo::transport::otlp`, the first also as `scalo::transport::TIME_UNIX_NANO_HEADER`. A source with the time in nanoseconds sets the header, and the syslog sender reads it too ([syslog.md](syslog.md#messages)). The millisecond timestamp stays for every other transport.
 
 The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, else `unknown_service`), `deployment.environment.name` from the resolved app env as the metrics resource has it ([../runtime/app-env.md](../runtime/app-env.md)), the replica identity metrics and spans carry (`service.instance.id`, `k8s.pod.name`), `service.version` from `SERVICE_VERSION`, the host's `host.name`, `host.id` (the machine id on Linux and macOS, left off when empty) and `host.arch`, `os.type`, `OTEL_RESOURCE_ATTRIBUTES`, and `resource_attributes`, which win over the rest. A key `OTEL_RESOURCE_ATTRIBUTES` sets is never replaced by a detected one. An app that needs another mapping registers its own sender ([custom.md](custom.md)).
 
@@ -87,7 +87,7 @@ The split is the OTLP specification's. `Backpressured` and `RetryAfter` hold the
 - A `Reject` from `send_batch` names no record. `send_batch_each` sends a rejected block again in halves until it finds the records at fault, so the collector can take a good record twice. A partial success names no record either, and OTLP forbids sending one again, so each record of that request has the same `Reject`.
 - Logs: the build at info, with the endpoint (user name and password left out), `connect_to`, protocol, trust and header count. Each export at debug, a retry or `Reject` at warn, `Fatal` at error. During a link fault a retry is at debug, so alert on `transport_backpressured_total`.
 - Counters: `transport_sent_total` and `transport_sent_bytes_total` (payload bytes) for each record taken, `transport_backpressured_total` and `transport_send_errors_total` for each failed export, and `transport_send_duration_seconds`, all with `transport="otlp"`.
-- `is_healthy()`: `false` after `close()`, which refuses further sends with `Fatal(Closed)`, and during a link fault. It doesn't probe the collector.
+- `is_healthy()`: `false` after `close()`, which refuses further sends with `Fatal(Closed)`, and while a proxy refuses the tunnel. A link fault leaves it alone, because only another send can end one. It doesn't probe the collector.
 
 ### Size
 
@@ -101,7 +101,7 @@ A collector's success often means "in memory", and a proxy can answer success by
 - a size still halves the block, and a record too big by itself is the one `Reject`
 - an outbound `drop` filter is rejected at build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
 
-`link_fault()` says why the last answer took nothing: `Unconfirmed`, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. `is_healthy()` is `false` until a block is confirmed, and each start and end is logged once. Logs and metrics have a fault each: `link_fault()` gives the logs' first, and a metrics one leaves `is_healthy()` alone. A collector that refuses one block for good holds everything behind it, so alert on it.
+`link_fault()` says why the last answer took nothing: `Unconfirmed`, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
 
 ## Metrics
 

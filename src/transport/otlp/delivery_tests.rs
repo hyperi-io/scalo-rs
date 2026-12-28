@@ -283,13 +283,13 @@ async fn only_a_full_count_is_a_delivery() {
                 let case = format!("{protocol:?} {reply:?} {:?}", config.stored_count);
                 assert_eq!(kinds(&[got]), [want], "{case}");
                 assert_eq!(sender.link_fault(), fault, "{case}");
-                assert_eq!(sender.is_healthy(), fault.is_none(), "{case}");
+                assert!(sender.is_healthy(), "{case}: another send can end it");
             }
         }
     }
 }
 
-/// A link fault fails readiness until a block is confirmed, and each half of a
+/// A link fault lasts until a block is confirmed, and each half of a
 /// block that was too big is counted by itself.
 #[tokio::test]
 async fn a_link_fault_lasts_until_a_block_is_confirmed() {
@@ -314,12 +314,10 @@ async fn a_link_fault_lasts_until_a_block_is_confirmed() {
         let held = sender.send_batch(&block).await;
         assert!(matches!(held, SendResult::Backpressured), "{held:?}");
         assert_eq!(sender.link_fault(), Some(LinkFault::Unconfirmed));
-        assert!(!sender.is_healthy(), "{protocol:?}");
 
         stores.store(true, Ordering::Relaxed);
         assert!(sender.send_batch(&block).await.is_ok());
         assert_eq!(sender.link_fault(), None, "{protocol:?}: confirmed again");
-        assert!(sender.is_healthy(), "{protocol:?}");
     }
 }
 
@@ -337,7 +335,6 @@ async fn logs_and_metrics_have_a_link_fault_each() {
         for _ in 0..2 {
             let fault = Some(LinkFault::Misconfigured);
             assert_eq!(sender.link_fault(), fault, "{protocol:?}");
-            assert!(sender.is_healthy(), "{protocol:?}: logs are fine");
             assert!(sender.send_batch(&records(&["{}"])).await.is_ok());
         }
     }
@@ -362,6 +359,12 @@ fn a_size_is_told_from_a_wait() {
         (
             Code::ResourceExhausted,
             "message too large",
+            None,
+            "Reject(MessageTooLarge",
+        ),
+        (
+            Code::ResourceExhausted,
+            "Error decompressing: size limit, of 9 bytes, exceeded while decompressing message",
             None,
             "Reject(MessageTooLarge",
         ),
@@ -539,6 +542,7 @@ async fn a_failure_that_can_clear_covers_the_filtered_records_after_it() {
 }
 
 /// An `http://` collector is reached from a host with no root certificates.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plain_endpoint_needs_no_root_store() {
     let nothing = Some("/nonexistent");

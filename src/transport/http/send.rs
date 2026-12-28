@@ -558,6 +558,8 @@ impl Sender {
                     // A refused certificate, name or key pin is the config's to fix, so it
                     // holds the batch unless another endpoint takes it or can be retried.
                     if let Some(tls) = tls {
+                        // A handshake began, so the proxy opened the tunnel.
+                        target.is_refused.store(false, Ordering::Relaxed);
                         unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
                         reasons.push(format!("{shown}: TLS: {tls}"));
                         continue;

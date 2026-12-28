@@ -52,11 +52,11 @@ A message has at least 5 repair packets, so one short record alone takes 6 packe
 | `filters_out` | - | outbound filters |
 
 - The address is looked up again after a send fails.
-- Set `rate_bytes_per_sec` under what the slowest hop takes. Above it, every packet over is lost.
+- Set `rate_bytes_per_sec` under what the slowest hop takes. Above it, every packet over is lost. Set it high enough to send a block within the caller's deadline too: a block given up part way goes again from the start.
 - At a low rate the repair delay grows to twice the time `burst_packets` take. The receiver's `message_idle_ms` must be over it, and a sender whose delay reaches a second warns when it's built.
 - A datagram larger than the path takes is a `Fatal` config error. Any other failure to send is `Backpressured`.
 - A record that doesn't fit in one message is dead-lettered (`FilteredDlq`).
-- `close` sends the repair packets still waiting and three last heartbeats. Without it the receiver can't tell how many messages were lost at the end.
+- `close` sends the repair packets still waiting and three last heartbeats, so it takes twice the repair delay, about 4 seconds at 140,000 bytes a second. Without it the receiver can't tell how many messages were lost at the end.
 
 ---
 

@@ -52,7 +52,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::tcp::{Connection, Gate};
 use crate::tls::ServerTls;
-use crate::transport::core::{Lifecycle, Meter};
+use crate::transport::core::{Lifecycle, Meter, spawn_socket};
 use crate::transport::delivery::DeliveryGuarantee;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::{TransportFilterEngine, TransportFilterTierConfig};
@@ -286,6 +286,8 @@ pub struct SyslogReceiver {
     filter_engine: TransportFilterEngine,
     /// Stops the listeners and every connection.
     shutdown: CancellationToken,
+    /// Each cancelled once a listening socket is closed.
+    sockets_gone: Vec<CancellationToken>,
     lifecycle: Lifecycle,
     /// A listener whose task has ended reads as not ready.
     #[cfg_attr(
@@ -388,10 +390,10 @@ impl SyslogReceiver {
         let inbox = Arc::new(inbox);
         let connection = Arc::new(Connection::new(config));
         let shutdown = CancellationToken::new();
-        let mut listeners = Vec::new();
+        let (mut listeners, mut sockets_gone) = (Vec::new(), Vec::new());
         for (name, listener, tls) in [("tcp", tcp, None), ("tls", secure, tls)] {
             if let Some(listener) = listener {
-                let task = tokio::spawn(tcp::accept(
+                let (task, gone) = spawn_socket(tcp::accept(
                     listener,
                     tls,
                     Arc::clone(&connection),
@@ -399,13 +401,16 @@ impl SyslogReceiver {
                     Arc::clone(&inbox),
                     shutdown.clone(),
                 ));
-                listeners.push(Listener::new(name, task.abort_handle()));
+                listeners.push(Listener::new(name, task));
+                sockets_gone.push(gone);
             }
         }
         if let Some(udp) = udp {
             kernel_drops::watch(udp.socket(), SyslogReceiver::TRANSPORT, shutdown.clone());
-            let task = tokio::spawn(udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone()));
-            listeners.push(Listener::new("udp", task.abort_handle()));
+            let reading = udp.read(ip_filter, Arc::clone(&inbox), shutdown.clone());
+            let (task, gone) = spawn_socket(reading);
+            listeners.push(Listener::new("udp", task));
+            sockets_gone.push(gone);
         }
         let tasks: Vec<AbortHandle> = listeners.iter().map(|l| l.task.clone()).collect();
         let guarantee = if bound.udp.is_some() {
@@ -432,6 +437,7 @@ impl SyslogReceiver {
             guarantee,
             filter_engine,
             shutdown,
+            sockets_gone,
             lifecycle: Lifecycle::new::<Self>(move || tasks.iter().all(|t| !t.is_finished())),
             listeners,
         })
@@ -491,6 +497,9 @@ impl TransportBase for SyslogReceiver {
         self.lifecycle.close();
         self.shutdown.cancel();
         self.receiver.lock().await.close();
+        for gone in &self.sockets_gone {
+            gone.cancelled().await;
+        }
         Ok(())
     }
 

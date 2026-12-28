@@ -50,9 +50,9 @@ use crate::compression::{Codec, Compression};
 use crate::tls::PeerCertificate;
 use crate::tls::test_pki::TestCa;
 use crate::transport::{
-    DeliveryStatus, InFlightBudget, LinkFault, PayloadFormat, Record, RecordMeta, RecvLimits,
-    SendResult, TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError, TransportReceiver as _,
-    TransportSender as _,
+    AcknowledgementsConfig, DeliveryStatus, InFlightBudget, LinkFault, PayloadFormat, Record,
+    RecordMeta, RecvLimits, SendResult, TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError,
+    TransportReceiver as _, TransportSender as _,
 };
 
 const PROTOCOLS: [OtlpProtocol; 2] = [OtlpProtocol::Grpc, OtlpProtocol::Http];
@@ -627,15 +627,31 @@ async fn a_request_past_its_deadline_is_not_queued() {
     use super::receiver::Queue;
     use crate::transport::RecvLimits;
 
-    for (timeout, code, queued) in [("1n", 14, 0), ("10S", 0, 1)] {
+    /// A queue handed each request with this long left.
+    struct Late(Queue, Duration);
+
+    impl OtlpHandler for Late {
+        async fn receive(&self, mut request: OtlpRequest) -> OtlpAnswer {
+            request.deadline = tokio::time::Instant::now() + self.1;
+            self.0.receive(request).await
+        }
+    }
+
+    let long = Duration::from_secs(10);
+    for (timeout, left, code, queued) in [
+        ("1n", long, 14, 0),
+        ("10S", Duration::ZERO, 14, 0),
+        ("10S", long, 0, 1),
+    ] {
         let (intake, mut inbox) = crate::transport::request_queue::channel(8, None);
-        let router = OtlpService::new(&OtlpListenConfig::default(), Queue(intake))
+        let handler = Late(Queue(intake), left);
+        let router = OtlpService::new(&OtlpListenConfig::default(), handler)
             .unwrap()
             .router();
         let mut request = logs_request(OtlpProtocol::Grpc, &empty_logs(1), None);
         let headers = request.headers_mut();
         headers.insert("grpc-timeout", HeaderValue::from_static(timeout));
-        assert_eq!(call(router, request).await.code, code, "{timeout}");
+        assert_eq!(call(router, request).await.code, code, "{timeout} {left:?}");
         let limits = RecvLimits {
             max_records: 10,
             max_bytes: u64::MAX,
@@ -644,7 +660,7 @@ async fn a_request_past_its_deadline_is_not_queued() {
         assert_eq!(
             taken.map_or(0, |records| records.len()),
             queued,
-            "{timeout}"
+            "{timeout} {left:?}"
         );
     }
 }
@@ -1942,6 +1958,7 @@ fn a_record_passed_on_keeps_its_fields() {
         body: text("x"),
         attributes: [
             ("severity", "ERROR"),
+            ("severity_number", "3"),
             ("time_unix_nano", "9"),
             ("trace_id", &other_trace),
             ("span_id", &other_span),
@@ -1961,8 +1978,26 @@ fn a_record_passed_on_keeps_its_fields() {
             ..ResourceLogs::default()
         }],
     };
-    let received = log_records(request(log.clone()));
-    assert_eq!(super::super::record::log_record(&received[0], 7), log);
+    // The number as given, where the text says it, says another, or says none.
+    for (severity_text, severity_number) in [
+        ("WARN", 13),
+        ("SEVERE", 17),
+        ("CRITICAL", 21),
+        ("9", 9),
+        ("", 5),
+    ] {
+        let mut log = LogRecord {
+            severity_text: severity_text.to_string(),
+            severity_number,
+            ..log.clone()
+        };
+        let received = log_records(request(log.clone()));
+        if severity_text.is_empty() {
+            // A record has one header for both.
+            log.severity_text = severity_number.to_string();
+        }
+        assert_eq!(super::super::record::log_record(&received[0], 7), log);
+    }
 
     let timeless = LogRecord {
         time_unix_nano: 0,
@@ -2047,6 +2082,24 @@ async fn a_receiver_with_no_room_is_a_retry() {
 /// A config that could never work is refused when the listener is built.
 #[tokio::test]
 async fn a_config_that_cannot_work_is_refused() {
+    let counting = OtlpListenConfig {
+        stored_count: Some(counted()),
+        ..listening()
+    };
+    let off = AcknowledgementsConfig::new(false);
+    let built = OtlpReceiver::builder(&counting).acknowledgements(off);
+    let receiver = OtlpReceiver::new(&counting).await.unwrap();
+    for refused in [
+        built.start().await.err(),
+        receiver.with_acknowledgements(off).err(),
+    ] {
+        let refused = refused.expect("no answer would have a count").to_string();
+        assert!(
+            refused.contains("needs acknowledgements.enabled"),
+            "{refused}"
+        );
+    }
+
     let token = |id: &str, value: Option<&str>, path: Option<&str>| ReceiveToken {
         id: id.to_string(),
         value: value.map(|v| v.to_string().into()),

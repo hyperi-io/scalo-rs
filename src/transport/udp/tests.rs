@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -490,6 +491,49 @@ async fn records_cross_a_link_that_loses_packets() {
     }
     receiver.close().await.unwrap();
     std::assert_matches!(receiver.recv(1).await, Err(TransportError::Closed));
+}
+
+/// A sender whose link is cut is dropped once it has been quiet for
+/// `session_idle_ms`, with no other packet to prompt it, and a closed receiver's
+/// address is free.
+#[tokio::test]
+async fn a_session_ends_by_itself() {
+    let capture = crate::transport::core::capture::Capture::default();
+    let _recording = metrics::set_default_local_recorder(&capture);
+    let config = UdpListenConfig {
+        message_idle_ms: 100,
+        session_idle_ms: 1500,
+        ..listen()
+    };
+    let receiver = UdpReceiver::new(&config).unwrap();
+    let is_cut = Arc::new(AtomicBool::new(false));
+    let cut = is_cut.clone();
+    let lose = move || cut.load(Ordering::Relaxed);
+    let through = relay(receiver.local_addr().unwrap(), lose).await;
+    let sender = UdpTransport::new(&UdpConfig {
+        address: through.to_string(),
+        heartbeat_ms: 100,
+        ..UdpConfig::default()
+    })
+    .unwrap();
+    std::assert_matches!(sender.send_record(&record("a")).await, SendResult::Ok);
+    assert_eq!(receive(&receiver, 1).await.len(), 1);
+    let ended = "udp_sessions_ended_total{tail=\"known\"}";
+    // Its heartbeats alone keep it, and say how much it sent.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!capture.series().contains(ended), "it is still in use");
+    is_cut.store(true, Ordering::Relaxed);
+    let ending = async {
+        while !capture.series().contains(ended) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ending = tokio::time::timeout(Duration::from_secs(10), ending).await;
+    ending.expect("the session ends");
+
+    let address = receiver.local_addr().unwrap().to_string();
+    receiver.close().await.unwrap();
+    UdpReceiver::new(&UdpListenConfig { address, ..config }).expect("the address is free");
 }
 
 /// A record no message can hold is dead-lettered, and the rest of its block goes.

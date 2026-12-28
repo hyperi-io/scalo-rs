@@ -273,7 +273,9 @@ pub fn install_default_provider() -> bool {
     feature = "otel-tracing"
 ))]
 pub(crate) fn is_https(url: &str) -> bool {
-    url.get(..8)
+    // The URL parser drops these too.
+    url.trim_start()
+        .get(..8)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
 }
 

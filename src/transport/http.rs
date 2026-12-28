@@ -584,7 +584,7 @@ pub struct HttpTransport {
     #[cfg(feature = "http-server")]
     server_task: parking_lot::Mutex<Option<ServerTask>>,
 
-    /// Closed, a tunnel the proxy refuses or a link fault: each fails readiness.
+    /// Closed, or a tunnel the proxy refuses: either fails readiness.
     lifecycle: Lifecycle,
 
     /// Receive timeout in milliseconds (used by receive side).
@@ -834,16 +834,6 @@ impl HttpTransport {
                     super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
                 let split = split::BodySplit::new(&config.framing)?;
 
-                // Held bytes near the ceiling hold the same latch the governor's
-                // other sources do. Nothing is held while unarmed or disabled.
-                #[cfg(feature = "governor")]
-                if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
-                    pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                        pending.held_bytes(),
-                        pending.max_held_bytes(),
-                    )));
-                }
-
                 let (intake, inbox) = super::request_queue::channel(capacity, pending.clone());
                 let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -865,6 +855,17 @@ impl HttpTransport {
 
                 let (bound, handle) =
                     Box::pin(serve_receiver(config, addr, recv_buffer, app, sd_rx)).await?;
+
+                // Held bytes near the ceiling hold the same latch the governor's
+                // other sources do. Nothing is held while unarmed or disabled. A start
+                // that failed adds no source.
+                #[cfg(feature = "governor")]
+                if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
+                    pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+                        pending.held_bytes(),
+                        pending.max_held_bytes(),
+                    )));
+                }
 
                 (
                     Some(tokio::sync::Mutex::new(inbox)),

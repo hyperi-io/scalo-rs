@@ -19,6 +19,24 @@
 //! readiness.
 
 use metrics::{Key, Label};
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+use tokio_util::sync::CancellationToken;
+
+/// Spawn `task`, which owns a socket, with a token cancelled once the task and
+/// the socket are gone.
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+pub(crate) fn spawn_socket(
+    task: impl Future<Output = ()> + Send + 'static,
+) -> (tokio::task::AbortHandle, CancellationToken) {
+    let gone = CancellationToken::new();
+    // In this order, so a task aborted unpolled drops its socket first too.
+    let held = (task, gone.clone().drop_guard());
+    let task = tokio::spawn(async move {
+        let (task, _guard) = held;
+        task.await;
+    });
+    (task.abort_handle(), gone)
+}
 
 static METADATA: metrics::Metadata<'static> =
     metrics::Metadata::new(module_path!(), metrics::Level::INFO, Some(module_path!()));
@@ -327,7 +345,14 @@ fn count<M: Meter + ?Sized>(key: &Key, n: u64) {
 }
 
 /// A recorder that keeps each series registered on it, as `name{labels}`.
-#[cfg(all(test, any(feature = "transport-grpc", feature = "transport-syslog")))]
+#[cfg(all(
+    test,
+    any(
+        feature = "transport-grpc",
+        feature = "transport-syslog",
+        feature = "transport-udp"
+    )
+))]
 pub(crate) mod capture {
     use metrics::{
         Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,

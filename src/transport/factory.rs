@@ -1697,7 +1697,7 @@ impl AnyReceiver {
             }),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => Ok(match acknowledgements_section(key, "otlp")? {
-                Some(acks) => Self::Otlp(t.with_acknowledgements(acks)),
+                Some(acks) => Self::Otlp(t.with_acknowledgements(acks)?),
                 None => Self::Otlp(t),
             }),
             #[cfg(feature = "transport-syslog")]
@@ -2695,7 +2695,7 @@ in_otlp: {type: otlp, otlp: {listen: {address: '127.0.0.1:0'}}}
             // The rung, less the moment OTLP keeps to answer in, and however long
             // the record took to arrive.
             assert!(
-                (17.5..28.0).contains(&held.as_secs_f64()),
+                (17.5..23.0).contains(&held.as_secs_f64()),
                 "{key}: {held:?}"
             );
             receiver

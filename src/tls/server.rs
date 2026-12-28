@@ -503,7 +503,7 @@ impl ServerTls {
         tracing::info!(
             connection = inner.options.connection.as_deref().unwrap_or(""),
             client_verification = %mode,
-            certificates = cas.len(),
+            ca_count = cas.len(),
             "TLS client CA set by the app"
         );
         Ok(())

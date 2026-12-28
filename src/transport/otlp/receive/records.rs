@@ -16,7 +16,7 @@ use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use std::collections::HashSet;
 
 use super::super::log_table::{as_string, id_hex, json_size};
-use super::super::record::FIELD_HEADERS;
+use super::super::record::{FIELD_HEADERS, SEVERITY_NUMBER_HEADER, severity as severity_of};
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Header, Record, RecordMeta, TIME_UNIX_NANO_HEADER};
 
@@ -99,6 +99,8 @@ pub(super) fn records_cost(request: &ExportLogsServiceRequest) -> (usize, usize)
 fn own_cost(log: &LogRecord) -> usize {
     let fields = [
         !log.severity_text.is_empty() || log.severity_number != 0,
+        // At most: the text says the number of most.
+        !log.severity_text.is_empty() && log.severity_number != 0,
         // At most: whole milliseconds need the header only beside an attribute
         // of its name.
         time_of(log) != 0,
@@ -175,16 +177,21 @@ pub fn log_records(request: ExportLogsServiceRequest) -> Vec<Record> {
 /// of them can have the name of the time header (`names_time`).
 fn record(log: LogRecord, shared: &[Header], names_time: bool) -> Record {
     let nanos = time_of(&log);
+    let names = |field: &str| log.attributes.iter().any(|a| a.key == field);
+    let is_said = log.severity_text.is_empty()
+        || i32::from(severity_of(&log.severity_text)) == log.severity_number;
+    let severity_number = if log.severity_number != 0 && (!is_said || names(SEVERITY_NUMBER_HEADER))
+    {
+        log.severity_number.to_string()
+    } else {
+        String::new()
+    };
     let severity = if log.severity_text.is_empty() && log.severity_number != 0 {
         log.severity_number.to_string()
     } else {
         log.severity_text
     };
-    let names_time = names_time
-        || log
-            .attributes
-            .iter()
-            .any(|a| a.key == TIME_UNIX_NANO_HEADER);
+    let names_time = names_time || names(TIME_UNIX_NANO_HEADER);
     let has_exact_time = if names_time {
         nanos != 0
     } else {
@@ -196,6 +203,7 @@ fn record(log: LogRecord, shared: &[Header], names_time: bool) -> Record {
         String::new()
     };
     let fields = [
+        severity_number,
         severity,
         exact_time,
         id_hex(&log.trace_id, 16),
