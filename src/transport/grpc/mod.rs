@@ -1508,6 +1508,10 @@ impl TransportSender for GrpcTransport {
 
     /// A record over `max_message_size` on its own, as a field of a
     /// `RouteBatch`, or one an outbound `dlq` filter matches.
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
+    }
+
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         // Measured as `send_batch` measures it: encoded, as a field of a batch.
         let framed = batch::record_field_len(record);

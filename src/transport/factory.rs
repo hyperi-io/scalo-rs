@@ -201,6 +201,10 @@ impl TransportSender for AnySender {
         each_sender!(self, t => t.confirms_delivery(), c => c.dyn_confirms_delivery())
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        each_sender!(self, t => t.has_dead_letter_filter(), c => c.dyn_has_dead_letter_filter())
+    }
+
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         each_sender!(
             self,

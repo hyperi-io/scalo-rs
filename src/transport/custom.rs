@@ -126,6 +126,8 @@ pub trait DynTransportSender: Send + Sync {
     fn dyn_confirms_delivery(&self) -> SinkConfirmation;
     /// [`TransportSender::dead_letter_reason`].
     fn dyn_dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason>;
+    /// [`TransportSender::has_dead_letter_filter`].
+    fn dyn_has_dead_letter_filter(&self) -> bool;
     /// [`TransportSender::needs_refresh`].
     fn dyn_needs_refresh(&self, cause: &TransportError) -> bool;
     /// [`TransportSender::refresh`].
@@ -179,6 +181,9 @@ impl<T: TransportSender> DynTransportSender for T {
     }
     fn dyn_dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         self.dead_letter_reason(record)
+    }
+    fn dyn_has_dead_letter_filter(&self) -> bool {
+        self.has_dead_letter_filter()
     }
     fn dyn_needs_refresh(&self, cause: &TransportError) -> bool {
         self.needs_refresh(cause)

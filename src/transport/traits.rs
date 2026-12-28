@@ -387,6 +387,12 @@ pub trait TransportSender: TransportBase {
         None
     }
 
+    /// Whether an outbound filter of this sender picks records for a dead-letter
+    /// queue. Every in-tree sender answers from its `filters_out`.
+    fn has_dead_letter_filter(&self) -> bool {
+        false
+    }
+
     /// Whether `cause`, the error of a `Fatal` answer from this sender, means
     /// its connection or credential has gone stale and
     /// [`refresh`](Self::refresh) can mend it.

@@ -361,6 +361,8 @@ impl Follower {
     /// `unreadable` range returns before it fails.
     #[cfg(test)]
     fn readable(&self, wanted: usize) -> io::Result<usize> {
+        #[cfg(feature = "spool")]
+        super::fault::check_read()?;
         let (bad, code) = &self.unreadable;
         if bad.is_empty() || self.offset >= bad.end {
             return Ok(wanted);

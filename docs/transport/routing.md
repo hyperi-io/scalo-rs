@@ -197,6 +197,7 @@ That holds for `send` and `send_to`. The block and fan-out forms (`send_batch`, 
 | `RoutedSender::send_batch(records).await` | A block grouped by destination, one call per group |
 | `RoutedSender::send_batch_fanout(&[dest], records).await` | The whole block to every named destination |
 | `RoutedSender::dead_letter_reason(record)` | The screen of the route the record's key selects |
+| `RoutedSender::has_dead_letter_filter()` | Whether any route or the default dead-letters by filter |
 | `RoutedSender::confirms_delivery()` | The weakest confirmation across every route and the default |
 | `SinkConfirmation::weakest(other)` | The weaker of two, ordered `None`, `Local`, `Remote` |
 | `RoutedSender::route_keys() -> Vec<&str>` | List configured route keys |

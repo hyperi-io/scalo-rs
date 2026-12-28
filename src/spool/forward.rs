@@ -37,7 +37,8 @@ use crate::spool::kept::{Kept, SetAside};
 use crate::spool::{CorruptionPolicy, Spool, SpoolConfig, SpoolError};
 use crate::spool_codec::is_full;
 use crate::transport::{
-    Record, SendResult, SinkConfirmation, TransportError, TransportSender as Sender,
+    DeadLetterReason, Record, SendResult, SinkConfirmation, TransportError,
+    TransportSender as Sender,
 };
 
 mod reserve;
@@ -193,9 +194,9 @@ struct Waiting {
 /// end stored and this side hadn't removed.
 ///
 /// A rejected block goes again in halves until one record is left. One the
-/// sender rejects as too large, or hands back for a dead-letter queue, goes to a
-/// `corrupt-*` subdirectory of the path, and so does an entry that is damaged on
-/// disk. Any other refusal holds the queue where it is.
+/// sender finds too large goes to a `corrupt-*` subdirectory of the path, and so
+/// does an entry that is damaged on disk. Any other refusal holds the queue where
+/// it is.
 pub struct StoreForward {
     waiting: mpsc::Sender<Waiting>,
     /// Bytes that calls may still encode.
@@ -220,12 +221,19 @@ impl StoreForward {
     /// # Errors
     ///
     /// As [`Spool::open`], or the first sync's error. `SpoolError::Queue` for a
-    /// setting out of range.
+    /// setting out of range, or a sender whose filters pick dead letters.
     pub async fn open<S: Sender + 'static>(
         config: &StoreForwardConfig,
         sender: Arc<S>,
     ) -> Result<Self, SpoolError> {
         config.validate()?;
+        if sender.has_dead_letter_filter() {
+            return Err(SpoolError::Queue(format!(
+                "store and forward has no dead-letter queue: take the `dlq` rules out of the \
+                 {} sender's filters_out",
+                sender.name()
+            )));
+        }
         // 128 MiB at most, as `validate` says.
         let room = usize::try_from(config.max_block_bytes).unwrap_or(0) * WAITING_BLOCKS;
         if sender.confirms_delivery() == SinkConfirmation::None {
@@ -367,7 +375,8 @@ enum Sent {
     /// Send it again, after this long where the far end said.
     Held(Option<Duration>),
     /// One of its records can't be taken, or all of them are too much at once.
-    /// The error of a record by itself, `None` when it's for a dead-letter queue.
+    /// The error of a record by itself, `None` for a `FilteredDlq`, which is over
+    /// a size limit the sender can't name.
     Refused(Option<TransportError>),
 }
 
@@ -618,10 +627,18 @@ impl<S: Sender + 'static> Task<S> {
         let Some(front) = self.loaded.records.front() else {
             return;
         };
-        if self.sender.dead_letter_reason(front).is_some() {
-            let record = encode(std::slice::from_ref(front));
-            self.loaded.records.pop_front();
-            return self.leave(record).await;
+        match self.sender.dead_letter_reason(front) {
+            None => {}
+            Some(DeadLetterReason::OutboundFilter) => {
+                tracing::error!("the sender's filter picks a record, which holds the queue");
+                self.note_link(false);
+                return self.wait(None);
+            }
+            Some(_) => {
+                let record = encode(std::slice::from_ref(front));
+                self.loaded.records.pop_front();
+                return self.leave(record).await;
+            }
         }
         let (count, bytes) = self.next_block();
         let records: Vec<Record> = self.loaded.records.drain(..count).collect();

@@ -36,10 +36,16 @@ struct FarEnd {
     most: AtomicUsize,
     /// A record it has no permission for, which isn't a matter of size.
     forbids: Mutex<Option<Bytes>>,
+    /// Whether it says that it has a filter for [`DEAD`].
+    says_it_filters: AtomicBool,
 }
 
 /// A record [`FarEnd`]'s own filter gives to a dead-letter queue.
 const DEAD: &str = "dead";
+/// One the sender knows is over its size limit.
+const KNOWN: &str = "known";
+/// One over a size limit that only shows when it's sent.
+const OVER: &str = "over";
 
 impl FarEnd {
     fn new(is_up: bool) -> Arc<Self> {
@@ -52,6 +58,7 @@ impl FarEnd {
             gives_up_ms: AtomicU64::new(u64::MAX),
             most: AtomicUsize::new(usize::MAX),
             forbids: Mutex::default(),
+            says_it_filters: AtomicBool::new(false),
         })
     }
 
@@ -78,6 +85,9 @@ impl FarEnd {
         }
         if let Some(long) = payloads.iter().find(|p| p.len() > LONGEST) {
             return too_large(long.len());
+        }
+        if payloads.iter().any(|p| p == OVER) {
+            return SendResult::FilteredDlq;
         }
         if let Some(record) = &*self.forbids.lock()
             && payloads.contains(record)
@@ -140,7 +150,14 @@ impl Sender for FarEnd {
         SinkConfirmation::Remote
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        self.says_it_filters.load(Ordering::Relaxed)
+    }
+
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
+        if record.payload == KNOWN {
+            return Some(DeadLetterReason::TooLarge { bytes: 5, limit: 4 });
+        }
         (record.payload == DEAD).then_some(DeadLetterReason::OutboundFilter)
     }
 }
@@ -260,25 +277,59 @@ async fn a_record_too_large_is_kept_aside_alone() {
     assert_eq!(records[0].payload, long);
 }
 
-/// A record the sender would give to a dead-letter queue is set aside unsent,
-/// between those before and after it.
+/// A record the sender knows is over its limit is set aside unsent, and one it
+/// only finds out about by sending is set aside after. Those around them are
+/// stored.
 #[tokio::test]
-async fn a_dead_letter_is_set_aside_unsent() {
+async fn a_record_over_a_limit_is_set_aside() {
+    // (the record, sends it takes to store the others)
+    for (over, sends) in [(KNOWN, 2), (OVER, 4)] {
+        let dir = tempdir().unwrap();
+        let far = FarEnd::new(true);
+        let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
+            .await
+            .unwrap();
+        let block = ["a", "b", over, "c"].map(record);
+        relay.store(&block).await.unwrap();
+        assert_eq!(far.stored(3).await, ["a", "b", "c"]);
+        assert_eq!(far.tries.load(Ordering::Relaxed), sends, "{over}");
+        let mut records = Vec::new();
+        decode(&set_aside(dir.path())[0], &mut records).unwrap();
+        assert_eq!(
+            (records.len(), &records[0].payload[..]),
+            (1, over.as_bytes())
+        );
+    }
+}
+
+/// A filter that picks dead letters has nowhere to put them here. A sender that
+/// says it has one isn't opened, and one that didn't say so holds the queue at
+/// the record, with nothing set aside.
+#[tokio::test]
+async fn a_filters_dead_letter_never_leaves_the_queue() {
     let dir = tempdir().unwrap();
     let far = FarEnd::new(true);
+    far.says_it_filters.store(true, Ordering::Relaxed);
+    let opened = StoreForward::open(&quick(dir.path()), Arc::clone(&far)).await;
+    let refused = opened
+        .err()
+        .expect("it has no dead-letter queue")
+        .to_string();
+    assert!(
+        refused.contains("far_end sender's filters_out"),
+        "{refused}"
+    );
+    far.says_it_filters.store(false, Ordering::Relaxed);
     let relay = StoreForward::open(&quick(dir.path()), Arc::clone(&far))
         .await
         .unwrap();
     let block = ["a", "b", DEAD, "c"].map(record);
     relay.store(&block).await.unwrap();
-    assert_eq!(far.stored(3).await, ["a", "b", "c"]);
-    assert_eq!(far.tries.load(Ordering::Relaxed), 2);
-    let mut records = Vec::new();
-    decode(&set_aside(dir.path())[0], &mut records).unwrap();
-    assert_eq!(
-        (records.len(), &records[0].payload[..]),
-        (1, DEAD.as_bytes())
-    );
+    assert_eq!(far.stored(2).await, ["a", "b"]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(far.stored.lock().len(), 2, "none passes it");
+    assert_eq!(set_aside(dir.path()).len(), 0);
+    assert!(relay.takes_records());
 }
 
 /// A segment that can't be read for now is waited for, and its records arrive
@@ -286,6 +337,8 @@ async fn a_dead_letter_is_set_aside_unsent() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_segment_away_for_a_moment_keeps_its_records() {
+    use crate::yaque::fault;
+
     let dir = tempdir().unwrap();
     let config = StoreForwardConfig {
         max_block_bytes: encoded_len(&record("second")) as u64,
@@ -299,16 +352,21 @@ async fn a_segment_away_for_a_moment_keeps_its_records() {
     let far = FarEnd::new(false);
     let _relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
     until(|| far.tries.load(Ordering::Relaxed) > 0).await;
-    // A directory opens as a file does, and then fails to read.
     let (segment, hidden) = (dir.path().join("1.q"), dir.path().join("hidden"));
     tokio::fs::rename(&segment, &hidden).await.unwrap();
+    // It opens as a file does, then fails to read with EISDIR.
     tokio::fs::create_dir(&segment).await.unwrap();
     far.is_up.store(true, Ordering::Relaxed);
     far.stored(1).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(set_aside(dir.path()).len(), 0);
+    // EIO is what a damaged sector gives, and a volume that went away.
+    fault::fail_reads(true);
     tokio::fs::remove_dir(&segment).await.unwrap();
     tokio::fs::rename(&hidden, &segment).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(set_aside(dir.path()).len(), 0);
+    fault::fail_reads(false);
     assert_eq!(far.stored(3).await, ["first", "second", "third"]);
 }
 
@@ -507,13 +565,13 @@ fn a_read_that_may_pass_is_waited_for() {
 async fn a_full_queue_with_eager_callers_still_closes() {
     let dir = tempdir().unwrap();
     let config = StoreForwardConfig {
-        max_size_bytes: Some(1000),
-        max_block_bytes: 500,
+        max_size_bytes: Some(200_000),
+        max_block_bytes: 100_000,
         ..quick(dir.path())
     };
     let relay = StoreForward::open(&config, FarEnd::new(false)).await;
     let relay = Arc::new(relay.unwrap());
-    let callers: Vec<_> = (0..32)
+    let callers: Vec<_> = (0..64)
         .map(|_| {
             let relay = Arc::clone(&relay);
             tokio::spawn(async move {

@@ -33,7 +33,7 @@ The sender's answer for a block decides where its records go:
 | `Backpressured`, `RetryAfter`, `Fatal` | stay, and the block goes again after a wait |
 | no answer in time | stay, and go again in half the block |
 | `Reject` or `FilteredDlq` of several | stay, and go again in halves until one is left |
-| `Reject` of one as too large, or its `FilteredDlq` | goes to a `corrupt-*` folder in the path |
+| `Reject` of one as too large, or its `FilteredDlq` | goes to a `corrupt-*` folder in the path, because its size is all that's left |
 | any other `Reject` of one | stays, and holds the queue |
 
 Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records beside one that was rejected are stored as usual, once and in order. If each of them is taken on its own, the block was too large, and later ones are kept to the size that went.
