@@ -21,8 +21,8 @@
 //!
 //! Six sources, tried in that order of fidelity to the kill decision:
 //!
-//! - **cgroup v2** `memory.current` less `inactive_file`, of the cgroup with
-//!   the least room under its limit.
+//! - **cgroup v2** `memory.current` less `inactive_file`. A guard that finds its
+//!   own limit reads every cgroup with one, and goes by the least room.
 //! - **cgroup v1** `memory.usage_in_bytes` less `total_inactive_file`.
 //! - **`/proc/self/status`** `VmRSS` -- this process alone, for a Linux host
 //!   running no cgroup memory controller, or with no limit on this process.
@@ -53,8 +53,7 @@ const PROC_SELF: &str = "/proc/self";
 const CACHE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Where a [`MemoryGuard`](super::MemoryGuard) reads this process's memory
-/// usage from. Resolved once per guard by [`UsageSource::detect`]; pass one
-/// explicitly to
+/// usage from. A guard finds its own; pass one explicitly to
 /// [`MemoryGuard::with_usage_source`](super::MemoryGuard::with_usage_source)
 /// to pin it (a test fixture directory, or a host where detection is wrong).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,40 +75,28 @@ pub enum UsageSource {
 }
 
 impl UsageSource {
-    /// Resolve the source, preferring the number the OOM killer acts on.
+    /// Resolve the source, preferring the number the OOM killer acts on: a
+    /// container's own cgroup, else this process.
     #[must_use]
     pub fn detect() -> Self {
-        let cgroups = Cgroups::own();
-        let tightest = cgroups.held_under(1.0).first().map(|&(_, at)| at);
-        Self::detect_with(Some(tightest.unwrap_or_else(|| cgroups.root())))
-    }
-
-    /// The source for a limit the config sets, which holds this service alone and
-    /// not what else is in a slice with it.
-    pub(crate) fn detect_alone() -> Self {
-        Self::detect_with(Cgroups::own().alone())
-    }
-
-    fn detect_with(cgroup: Option<&Path>) -> Self {
         Self::detect_in(
-            cgroup,
+            Cgroups::own().root(),
             Path::new(CGROUP_V1_MEMORY_ROOT),
             Path::new(PROC_SELF),
         )
     }
 
-    fn detect_in(v2: Option<&Path>, v1_root: &Path, proc_self: &Path) -> Self {
-        let v2 = v2.map(|at| Self::CgroupV2(at.to_path_buf()));
-        let others = [
+    fn detect_in(v2_root: &Path, v1_root: &Path, proc_self: &Path) -> Self {
+        [
+            Self::CgroupV2(v2_root.to_path_buf()),
             Self::CgroupV1(v1_root.to_path_buf()),
             Self::ProcStatus(proc_self.to_path_buf()),
             Self::WorkingSet,
             Self::TaskInfo,
-        ];
-        v2.into_iter()
-            .chain(others)
-            .find(|source| source.read().is_some())
-            .unwrap_or(Self::Reservations)
+        ]
+        .into_iter()
+        .find(|source| source.read().is_some())
+        .unwrap_or(Self::Reservations)
     }
 
     /// Short name for the init log line.
@@ -269,7 +256,7 @@ pub(crate) struct Usage {
 /// the per-payload path.
 pub(crate) struct UsageReader {
     source: UsageSource,
-    /// The other cgroups with a limit, and how much higher each one's is.
+    /// Other cgroups with a limit, and how much higher each one's is.
     beside: Vec<(UsageSource, u64)>,
     /// How long one reading is reused: [`CACHE_INTERVAL`] outside tests.
     interval: Duration,
@@ -297,33 +284,43 @@ impl UsageReader {
         Self::with_interval(source, CACHE_INTERVAL)
     }
 
-    /// A reader for a guard with `limit`, the lowest limit on any of `cgroups`.
-    /// It reads every one that has a limit, and answers for the one with the
-    /// least room.
-    pub(crate) fn under(cgroups: &Cgroups, limit: u64, headroom: f64) -> Self {
-        let levels = cgroups.held_under(headroom);
-        let tightest = levels.first().map_or_else(|| cgroups.root(), |&(_, at)| at);
-        let mut reader = Self::new(UsageSource::detect_with(Some(tightest)));
-        if matches!(reader.source, UsageSource::CgroupV2(_)) {
-            let beside = levels.iter().skip(1).map(|&(most, at)| {
+    /// A reader for a guard with `limit`, the lowest of the limits on `cgroups`
+    /// and the host's memory. It reads every cgroup that has a limit and can be
+    /// read, and answers for the one with the least room. `process` counts
+    /// against a limit none of them has.
+    pub(crate) fn under(
+        cgroups: &Cgroups,
+        limit: u64,
+        headroom: f64,
+        process: UsageSource,
+    ) -> Self {
+        let mut read: Vec<(UsageSource, u64)> = cgroups
+            .held_under(headroom)
+            .into_iter()
+            .map(|(most, at)| {
                 let source = UsageSource::CgroupV2(at.to_path_buf());
                 (source, most.saturating_sub(limit))
-            });
-            reader.beside = beside.collect();
-            reader.sample();
+            })
+            .filter(|(source, _)| source.read().is_some())
+            .collect();
+        if read.first().is_none_or(|&(_, higher)| higher > 0) {
+            read.insert(0, (process, 0));
         }
+        let (source, _) = read.remove(0);
+        let mut reader = Self::new(source);
+        reader.beside = read;
+        reader.sample();
         reader
     }
 
     /// Usage against the lowest limit. A cgroup with a higher one counts what it
     /// uses past the difference, so that the room left is the same.
     fn usage(&self) -> Option<u64> {
-        let used = self.source.read()?;
         let beside = self
             .beside
             .iter()
             .filter_map(|(source, higher)| Some(source.read()?.saturating_sub(*higher)));
-        Some(beside.fold(used, u64::max))
+        self.source.read().into_iter().chain(beside).max()
     }
 
     /// A reader that reuses each reading for `interval`, so a test decides
@@ -560,25 +557,25 @@ mod tests {
         let proc_self = fixture(&[("status", "VmRSS:\t  1024 kB\n")]);
 
         assert_eq!(
-            UsageSource::detect_in(Some(v2.path()), v1.path(), proc_self.path()),
+            UsageSource::detect_in(v2.path(), v1.path(), proc_self.path()),
             UsageSource::CgroupV2(v2.path().to_path_buf())
         );
 
         let no_v2 = fixture(&[]);
         assert_eq!(
-            UsageSource::detect_in(Some(no_v2.path()), v1.path(), proc_self.path()),
+            UsageSource::detect_in(no_v2.path(), v1.path(), proc_self.path()),
             UsageSource::CgroupV1(v1.path().to_path_buf())
         );
 
         let no_v1 = fixture(&[]);
         assert_eq!(
-            UsageSource::detect_in(Some(no_v2.path()), no_v1.path(), proc_self.path()),
+            UsageSource::detect_in(no_v2.path(), no_v1.path(), proc_self.path()),
             UsageSource::ProcStatus(proc_self.path().to_path_buf())
         );
 
         let no_proc = fixture(&[]);
         assert_eq!(
-            UsageSource::detect_in(Some(no_v2.path()), no_v1.path(), no_proc.path()),
+            UsageSource::detect_in(no_v2.path(), no_v1.path(), no_proc.path()),
             native_process_source().unwrap_or(UsageSource::Reservations),
             "no cgroup or procfs -> the OS's own figure, else reservations only"
         );
@@ -588,28 +585,36 @@ mod tests {
     /// the lowest limit.
     #[test]
     fn the_cgroup_with_the_least_room_decides() {
-        // (the service's usage, its slice's usage, the reading)
-        for (service, slice, want) in [
-            (200, 280, 200),
+        // (the limit, the service's usage, its slice's, the reading)
+        for (limit, service, slice, want) in [
+            (512, "200", 280, 200),
             // 100 of the slice's 600 left, and 312 of the service's 512.
-            (200, 500, 412),
-            (500, 510, 500),
-            (200, 700, 612),
+            (512, "200", 500, 412),
+            (512, "500", 510, 500),
+            (512, "200", 700, 612),
+            // The host's memory is the limit, so the process counts against it.
+            (300, "200", 280, 50),
+            (300, "200", 400, 100),
+            // The service's usage can't be read.
+            (512, "", 500, 412),
+            (512, "", 100, 50),
         ] {
             let at = "a.slice/app.service";
             let dir = fixture(&[]);
             std::fs::create_dir_all(dir.path().join(at)).unwrap();
             for (file, bytes) in [
-                (format!("{at}/memory.max"), 512),
-                (format!("{at}/memory.current"), service),
-                ("a.slice/memory.max".to_owned(), 600),
-                ("a.slice/memory.current".to_owned(), slice),
+                (format!("{at}/memory.max"), "512".to_owned()),
+                (format!("{at}/memory.current"), service.to_owned()),
+                ("a.slice/memory.max".to_owned(), "600".to_owned()),
+                ("a.slice/memory.current".to_owned(), slice.to_string()),
             ] {
                 std::fs::write(dir.path().join(file), format!("{bytes}\n")).unwrap();
             }
+            let process = fixture(&[("memory.current", "50\n")]);
+            let process = UsageSource::CgroupV2(process.path().to_path_buf());
             let cgroups = Cgroups::find(dir.path(), &format!("0::/{at}\n"));
-            let reader = UsageReader::under(&cgroups, 512, 1.0);
-            assert_eq!(reader.read(), Some(want), "{service} {slice}");
+            let reader = UsageReader::under(&cgroups, limit, 1.0, process);
+            assert_eq!(reader.read(), Some(want), "{limit} {service} {slice}");
         }
     }
 

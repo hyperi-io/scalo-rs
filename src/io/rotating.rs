@@ -372,7 +372,11 @@ fn rotated_files(live: &Path) -> io::Result<Vec<Rotated>> {
             });
         }
     }
-    found.sort_by(|a, b| (&b.stamp, b.number).cmp(&(&a.stamp, a.number)));
+    // An original comes before its compressed copy.
+    found.sort_by(|a, b| {
+        let newest_first = (&b.stamp, b.number).cmp(&(&a.stamp, a.number));
+        newest_first.then(a.compressed.cmp(&b.compressed))
+    });
     Ok(found)
 }
 
@@ -647,7 +651,8 @@ impl Retention<'_> {
         }
     }
 
-    fn delete(self, path: &Path, by: Limit) {
+    /// Whether `path` is gone.
+    fn delete(self, path: &Path, by: Limit) -> bool {
         let label = self.label;
         let lines = self.on_delete.map(|on_delete| {
             let (lines, ended) = count_lines(path);
@@ -662,9 +667,11 @@ impl Retention<'_> {
                 if let Some((on_delete, lines)) = lines {
                     on_delete(lines, by);
                 }
+                true
             }
             Err(e) => {
                 warn!(label, path = %path.display(), error = %e, "could not remove a rotated file");
+                false
             }
         }
     }
@@ -707,9 +714,7 @@ fn retain_numbered(live: &Path, retention: Retention<'_>) -> io::Result<Vec<Path
     let keep = retention.config.write.max_files.unwrap_or(u32::MAX);
     let mut kept = Vec::new();
     for (number, path) in numbered_files(live)? {
-        if number > keep {
-            retention.delete(&path, Limit::Count);
-        } else {
+        if number <= keep || !retention.delete(&path, Limit::Count) {
             kept.push(path);
         }
     }
@@ -731,12 +736,28 @@ fn retain_stamped(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathB
         .write
         .max_files
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    let mut files = rotated_files(live)?;
+    // A crash while compressing leaves a copy, which can be cut short.
+    files.dedup_by(|copy, original| {
+        let is_copy = copy.compressed
+            && !original.compressed
+            && (&copy.stamp, copy.number) == (&original.stamp, original.number);
+        is_copy && fs::remove_file(&copy.path).is_ok()
+    });
+    // A stamp further ahead than `next_stamp` goes on from is from a clock or a
+    // zone that was set back since, so its file is older than the rest.
+    let ahead = ZonedDateTime::now().checked_add(CLOCK_BACK);
+    if let Ok(ahead) = ahead.map(|at| stamp(&at)) {
+        files.sort_by_key(|file| file.stamp > ahead);
+    }
     let mut kept = Vec::new();
-    for (index, file) in rotated_files(live)?.into_iter().enumerate() {
+    for (index, file) in files.into_iter().enumerate() {
         let too_old = cutoff.as_ref().is_some_and(|c| file.stamp < *c);
         if too_old || index >= max_files {
             let by = if too_old { Limit::Age } else { Limit::Count };
-            retention.delete(&file.path, by);
+            if !retention.delete(&file.path, by) {
+                kept.push(file.path);
+            }
             continue;
         }
         let is_packed = file.compressed || config.compress_rotated.is_none();
@@ -752,8 +773,6 @@ fn retain_stamped(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathB
             }
         }
     }
-    // A copy a crash left beside its original has just been replaced.
-    kept.dedup();
     Ok(kept)
 }
 

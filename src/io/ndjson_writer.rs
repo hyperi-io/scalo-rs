@@ -413,9 +413,9 @@ impl NdjsonWriter {
             }
         };
         target.rotate.record_success();
-        self.open_live(target, OpenMode::Append)?;
-        if self.config.write.durable {
-            rotating::sync_dir(&self.output_path)?;
+        let mut opened = self.open_live(target, OpenMode::Append);
+        if opened.is_ok() && self.config.write.durable {
+            opened = rotating::sync_dir(&self.output_path);
         }
         info!(
             label = %self.label,
@@ -439,8 +439,9 @@ impl NdjsonWriter {
             incoming,
             on_delete: self.on_delete,
         };
+        // Whether or not the new file opened: a full disk needs the room.
         retention.apply(&self.file_path);
-        Ok(())
+        opened
     }
 
     /// Write `bytes` whole, rotating first when a trigger is due.

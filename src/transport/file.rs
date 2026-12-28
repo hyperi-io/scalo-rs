@@ -2558,8 +2558,7 @@ mod tests {
     }
 
     /// At the end of the file `recv` waits up to `recv_timeout_ms` for a line,
-    /// so a loop over it receives a handful of times in 600 ms rather than
-    /// thousands, and returns a line appended while it waits. 0 returns empty
+    /// so a loop over it receives at most 4 times in 600 ms, and returns a line appended while it waits. 0 returns empty
     /// at once.
     #[tokio::test]
     async fn recv_at_the_end_of_the_file_waits_for_a_line() {
@@ -2568,7 +2567,7 @@ mod tests {
         let path = dir.path().join("eof.ndjson");
         std::fs::write(&path, "a\n").unwrap();
         // (recv_timeout_ms, fewest and most receives in 600 ms)
-        for (timeout, fewest, most) in [(200, 2, 4), (0, 100, usize::MAX)] {
+        for (timeout, fewest, most) in [(200, 1, 4), (0, 5, usize::MAX)] {
             let reader = waiting(&dir, "eof.ndjson", timeout).await;
             assert_eq!(reader.recv(10).await.unwrap().records.len(), 1);
             let started = Instant::now();

@@ -56,16 +56,6 @@ impl Cgroups {
         self.0.first().map_or(Path::new(MOUNT), PathBuf::as_path)
     }
 
-    /// The process's own cgroup, where nothing but this service shares it: the
-    /// mount's root, as a container has, or one with a limit of its own.
-    #[cfg(feature = "memory")]
-    pub(crate) fn alone(&self) -> Option<&Path> {
-        let own = self.first();
-        let has_limit = |file: &str| read_bytes(&own.join(file)).is_some();
-        let is_alone = self.0.len() == 1 || has_limit("memory.max") || has_limit("memory.high");
-        is_alone.then_some(own)
-    }
-
     /// The cgroup with the lowest `memory.max`, else the mount's root.
     #[cfg(any(feature = "metrics", feature = "otel-metrics"))]
     pub(crate) fn limited(&self) -> &Path {
@@ -251,28 +241,6 @@ mod tests {
                 dir.path().join(want),
                 "{max:?} {slice:?}"
             );
-        }
-    }
-
-    /// A cgroup with no limit of its own can hold other programs, as a login
-    /// session does.
-    #[cfg(feature = "memory")]
-    #[test]
-    fn a_cgroup_with_no_limit_can_be_shared() {
-        for (max, high, of, want) in [
-            ("max\n", "max\n", SERVICE, None),
-            ("512\n", "max\n", SERVICE, Some("system.slice/app.service")),
-            ("max\n", "400\n", SERVICE, Some("system.slice/app.service")),
-            ("max\n", "max\n", "0::/\n", Some("")),
-        ] {
-            let dir = mount(&[
-                ("system.slice/app.service/memory.max", max),
-                ("system.slice/app.service/memory.high", high),
-                ("system.slice/memory.max", "300\n"),
-            ]);
-            let cgroups = Cgroups::find(dir.path(), of);
-            let want = want.map(|path| dir.path().join(path));
-            assert_eq!(cgroups.alone(), want.as_deref(), "{max:?} {high:?} {of:?}");
         }
     }
 

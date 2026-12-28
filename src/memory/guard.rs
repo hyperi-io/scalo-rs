@@ -379,10 +379,11 @@ impl MemoryGuard {
     pub fn new(config: MemoryGuardConfig) -> Self {
         let is_set = config.limit_bytes > 0;
         Self::build(config, |limit, headroom| {
+            let process = UsageSource::detect();
             if is_set {
-                UsageReader::new(UsageSource::detect_alone())
+                UsageReader::new(process)
             } else {
-                UsageReader::under(Cgroups::own(), limit, headroom)
+                UsageReader::under(Cgroups::own(), limit, headroom, process)
             }
         })
     }
@@ -1663,6 +1664,8 @@ mod tests {
         };
         let guard = MemoryGuard::new(config);
         assert_eq!(guard.limit_bytes(), 2_147_483_648);
+        // A set limit is the process's, so no slice's usage counts against it.
+        assert_eq!(*guard.usage.source(), UsageSource::detect());
     }
 
     #[test]

@@ -461,6 +461,60 @@ fn max_total_bytes_bounds_every_file_together() {
     }
 }
 
+/// Files stamped in the future, by a clock that was set back since, go before
+/// any written after them.
+#[test]
+fn files_from_a_clock_set_back_go_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for n in 0..7 {
+        let name = format!("out.ndjson.20990101T00000{n}");
+        std::fs::write(dir.path().join(name), "o".repeat(1_000)).expect("write");
+    }
+    let write = FileWriteOptions {
+        max_total_bytes: Some(8_000),
+        ..FileWriteOptions::default()
+    };
+    let config = with_write(dir.path(), RotationPeriod::Never, write);
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("open");
+    for n in 0..35 {
+        let line = format!("{n:03}{}\n", "x".repeat(96));
+        writer.write_line(line.as_bytes()).expect("write");
+    }
+    let (mut old, mut lines) = (0, 0);
+    for file in std::fs::read_dir(dir.path()).expect("list") {
+        let text = std::fs::read_to_string(file.expect("entry").path()).expect("read");
+        old += usize::from(text.starts_with('o'));
+        lines += text.lines().filter(|line| !line.starts_with('o')).count();
+    }
+    assert_eq!((old, lines), (4, 35));
+}
+
+/// A crash while compressing leaves a cut copy, and the original is what stays.
+#[test]
+fn a_cut_copy_never_outlives_its_original() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original = dir.path().join("out.ndjson.20200101T000000");
+    let copy = dir.path().join("out.ndjson.20200101T000000.gz");
+    std::fs::write(&original, "whole\n").expect("write");
+    std::fs::write(&copy, "cut").expect("write");
+    let write = FileWriteOptions {
+        max_bytes: Some(10),
+        max_files: Some(2),
+        ..FileWriteOptions::default()
+    };
+    let config = FileWriterConfig {
+        max_age_days: crate::io::config::NO_AGE_LIMIT,
+        compress_rotated: crate::compression::Compression::new(crate::compression::Codec::Gzip),
+        ..with_write(dir.path(), RotationPeriod::Never, write)
+    };
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("open");
+    for line in [b"12345678\n", b"abcdefgh\n"] {
+        writer.write_line(line).expect("write");
+    }
+    assert_eq!(std::fs::read(&original).expect("kept"), b"whole\n");
+    assert!(!copy.exists());
+}
+
 /// A file far over the limit, as one from before there was a limit, is kept until
 /// a newer one is rotated. A write larger than the live file's limit has its room
 /// made first.
