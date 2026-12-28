@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.14.92](https://github.com/hyperi-io/scalo-rs/compare/v2.14.91...v2.14.92) (2026-12-28)
+
+### Bug Fixes
+
+* **spool:** keep a queue locked when its lock files are deleted ([37363fa](https://github.com/hyperi-io/scalo-rs/commit/37363fa351f47ffee27b934872fd364997b2dd9c))
+
 ## [2.14.91](https://github.com/hyperi-io/scalo-rs/compare/v2.14.90...v2.14.91) (2026-12-27)
 
 ### Bug Fixes
