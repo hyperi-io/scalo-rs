@@ -477,7 +477,12 @@ impl Task {
                 () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                     self.repair().await;
                 }
-                _ = beats.tick() => self.beat(false).await,
+                _ = beats.tick() => {
+                    self.beat(false).await;
+                    // From now, or a beat the rate held back is due again at once
+                    // and no job has its turn.
+                    beats.reset();
+                }
                 Some(job) = self.jobs.recv(), if self.waiting_bytes < MOST_WAITING => {
                     self.take(job).await;
                 }

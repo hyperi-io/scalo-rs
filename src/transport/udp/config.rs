@@ -308,16 +308,17 @@ impl UdpListenConfig {
     }
 }
 
-/// The most one message of `len` bytes is charged while it gathers, in the
-/// smallest pieces there are.
+/// No less than one message of `len` bytes is charged while it gathers: the
+/// smallest pieces cost the most room, and the largest have the most padding.
 fn most_held(len: usize) -> usize {
-    message_cost(&Layout {
-        len,
-        crc: 0,
-        data: len.div_ceil(MIN_PIECE),
-        repair: 0,
-        piece: MIN_PIECE,
-    })
+    LARGEST_DATAGRAM
+        + message_cost(&Layout {
+            len,
+            crc: 0,
+            data: len.div_ceil(MIN_PIECE),
+            repair: 0,
+            piece: MIN_PIECE,
+        })
 }
 
 fn check_message_bytes(whose: &str, bytes: usize) -> TransportResult<()> {
@@ -387,6 +388,20 @@ mod tests {
             change(&mut config);
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains(named), "{named}: {error}");
+        }
+    }
+
+    /// The least `max_session_bytes` allowed holds the largest message, whatever
+    /// datagrams it comes in.
+    #[test]
+    fn the_largest_message_fits_the_least_budget() {
+        let repair = UdpConfig::default().repair();
+        for len in (300..20_000).step_by(61).chain([8192, 1 << 20]) {
+            for datagram in (576..=LARGEST_DATAGRAM).step_by(4) {
+                let layout = Layout::cut(len, datagram, repair).unwrap();
+                let (cost, least) = (message_cost(&layout), most_held(len));
+                assert!(cost <= least, "{len} in {datagram}: {cost} over {least}");
+            }
         }
     }
 

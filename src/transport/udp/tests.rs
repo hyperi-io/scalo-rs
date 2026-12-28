@@ -21,8 +21,11 @@ use super::assemble::{Assembler, Limits, MAX_ENDED, MESSAGE_BYTES, Records, writ
 use super::packet::{Heartbeat, Packet, Repair, Session, seal, write_heartbeat};
 use super::send::Packets;
 use super::{SENDER_HEADER, UdpConfig, UdpListenConfig, UdpReceiver, UdpTransport};
+use crate::transport::core::capture::Capture;
 use crate::transport::factory::{AnyReceiver, AnySender};
+use crate::transport::filter::{FilterAction, FilterRule};
 use crate::transport::in_flight::InFlightBudget;
+use crate::transport::ip_filter::{IpFilterConfig, IpFilterMode};
 use crate::transport::traits::{TransportBase, TransportReceiver, TransportSender};
 use crate::transport::types::{SendResult, TransportConfig, TransportType};
 use crate::transport::work_batch::{Record, RecordMeta};
@@ -556,6 +559,17 @@ fn to(receiver: &UdpReceiver) -> UdpConfig {
     }
 }
 
+/// Wait until `series` has been counted.
+async fn counted(capture: &Capture, series: &str) {
+    let is_counted = async {
+        while !capture.series().contains(series) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let is_counted = tokio::time::timeout(PATIENCE, is_counted).await;
+    is_counted.unwrap_or_else(|_| panic!("no {series} in {:?}", capture.series()));
+}
+
 /// Records of every size cross a real socket and a link that loses one packet in
 /// twenty, each as it was sent and with its sender's name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -608,7 +622,7 @@ async fn records_cross_a_link_that_loses_packets() {
 /// address is free.
 #[tokio::test]
 async fn a_session_ends_by_itself() {
-    let capture = crate::transport::core::capture::Capture::default();
+    let capture = Capture::default();
     let _recording = metrics::set_default_local_recorder(&capture);
     let config = UdpListenConfig {
         message_idle_ms: 100,
@@ -633,17 +647,74 @@ async fn a_session_ends_by_itself() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(!capture.series().contains(ended), "it is still in use");
     is_cut.store(true, Ordering::Relaxed);
-    let ending = async {
-        while !capture.series().contains(ended) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    let ending = tokio::time::timeout(Duration::from_secs(10), ending).await;
-    ending.expect("the session ends");
+    counted(&capture, ended).await;
 
     let address = receiver.local_addr().unwrap().to_string();
     receiver.close().await.unwrap();
     UdpReceiver::new(&UdpListenConfig { address, ..config }).expect("the address is free");
+}
+
+/// A packet from an address the filter has no place for is dropped and counted.
+#[tokio::test]
+async fn a_sender_the_ip_filter_refuses_is_not_read() {
+    let capture = Capture::default();
+    let _recording = metrics::set_default_local_recorder(&capture);
+    let receiver = UdpReceiver::new(&UdpListenConfig {
+        ip_filter: IpFilterConfig {
+            mode: IpFilterMode::Denylist,
+            cidrs: vec!["127.0.0.0/8".into()],
+        },
+        ..listen()
+    })
+    .unwrap();
+    let sender = UdpTransport::new(&to(&receiver)).unwrap();
+    std::assert_matches!(sender.send_record(&record("a")).await, SendResult::Ok);
+    sender.close().await.unwrap();
+    let refused = "transport_dropped_total{transport=\"udp\",reason=\"ip_filter\"}";
+    counted(&capture, refused).await;
+    assert_eq!(receiver.recv(1).await.unwrap().records.len(), 0);
+}
+
+/// An inbound filter's records don't come out of `recv`, and the rest do.
+#[tokio::test]
+async fn an_inbound_filter_applies() {
+    let receiver = UdpReceiver::new(&UdpListenConfig {
+        filters_in: vec![FilterRule {
+            expression: "has(noise)".into(),
+            action: FilterAction::Drop,
+        }],
+        ..listen()
+    })
+    .unwrap();
+    let sender = UdpTransport::new(&to(&receiver)).unwrap();
+    let block = [r#"{"noise":1}"#, r#"{"kept":1}"#].map(record);
+    std::assert_matches!(sender.send_batch(&block).await, SendResult::Ok);
+    let got = receive(&receiver, 1).await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, block[1].payload);
+}
+
+/// Heartbeats that take the whole rate leave room for records and a close.
+#[tokio::test]
+async fn heartbeats_do_not_hold_back_records() {
+    let receiver = UdpReceiver::new(&listen()).unwrap();
+    let sender = UdpTransport::new(&UdpConfig {
+        // A heartbeat takes over 13 ms of it.
+        rate_bytes_per_sec: 10_000,
+        heartbeat_ms: 1,
+        burst_packets: 0,
+        ..to(&receiver)
+    })
+    .unwrap();
+    let sending = async {
+        for payload in ["a", "b", "c"] {
+            std::assert_matches!(sender.send_record(&record(payload)).await, SendResult::Ok);
+        }
+        sender.close().await.unwrap();
+    };
+    let sending = tokio::time::timeout(PATIENCE, sending).await;
+    sending.expect("the records go");
+    assert_eq!(receive(&receiver, 3).await.len(), 3);
 }
 
 /// A record no message can hold is dead-lettered, and the rest of its block goes.

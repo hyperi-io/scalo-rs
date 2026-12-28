@@ -2159,9 +2159,11 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
+        all(feature = "transport-http", feature = "http-server"),
         all(
-            any(feature = "transport-http", feature = "transport-otlp"),
-            feature = "http-server"
+            feature = "transport-otlp",
+            feature = "http-server",
+            feature = "metrics"
         ),
         feature = "transport-memory",
         feature = "transport-syslog",
@@ -2174,9 +2176,11 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
+        all(feature = "transport-http", feature = "http-server"),
         all(
-            any(feature = "transport-http", feature = "transport-otlp"),
-            feature = "http-server"
+            feature = "transport-otlp",
+            feature = "http-server",
+            feature = "metrics"
         ),
         feature = "transport-memory",
         feature = "transport-syslog",
@@ -2190,9 +2194,11 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
+        all(feature = "transport-http", feature = "http-server"),
         all(
-            any(feature = "transport-http", feature = "transport-otlp"),
-            feature = "http-server"
+            feature = "transport-otlp",
+            feature = "http-server",
+            feature = "metrics"
         ),
         feature = "transport-memory",
         feature = "transport-syslog",
@@ -2839,6 +2845,55 @@ in_otlp: {type: otlp, otlp: {listen: {address: '127.0.0.1:0'}}}
                 panic!("must be Syslog variant");
             };
             socket.send_to(b"<14>under pressure", addr).await.unwrap();
+            got.push(receiver.recv(10).await.unwrap().records.len());
+            receiver.close().await.unwrap();
+        }
+        assert_eq!(got, [0, 1], "records queued while held, then not");
+    }
+
+    /// A factory-built UDP receiver refuses a message that begins while the
+    /// governor is pinned HIGH, and takes it with the governor below its band.
+    #[cfg(feature = "transport-udp")]
+    #[tokio::test]
+    async fn udp_governed_receiver_refuses_messages_under_pressure() {
+        use crate::transport::traits::TransportSender;
+        use crate::transport::udp::{UdpConfig, UdpListenConfig, UdpTransport};
+
+        let listen = UdpListenConfig {
+            address: "127.0.0.1:0".into(),
+            recv_timeout_ms: 300,
+            ..UdpListenConfig::default()
+        };
+        let cfg = crate::transport::TransportConfig {
+            transport_type: TransportType::Udp,
+            udp: Some(UdpConfig {
+                listen: Some(listen),
+                ..UdpConfig::default()
+            }),
+            ..Default::default()
+        };
+        let mut got = Vec::new();
+        for pinned_high in [true, false] {
+            let gov = governor(pinned_high);
+            let receiver = AnyReceiver::from_transport_config_with_governor(&cfg, &gov)
+                .await
+                .expect("governed UDP receiver must construct");
+            #[allow(
+                irrefutable_let_patterns,
+                reason = "one transport feature on its own leaves one variant"
+            )]
+            let address = if let AnyReceiver::Udp(ref udp) = receiver {
+                udp.local_addr().expect("receiver bound")
+            } else {
+                panic!("must be Udp variant");
+            };
+            let sender = UdpTransport::new(&UdpConfig {
+                address: address.to_string(),
+                ..UdpConfig::default()
+            })
+            .unwrap();
+            assert!(sender.send("one", "{}".into()).await.is_ok());
+            sender.close().await.unwrap();
             got.push(receiver.recv(10).await.unwrap().records.len());
             receiver.close().await.unwrap();
         }

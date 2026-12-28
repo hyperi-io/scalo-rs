@@ -18,7 +18,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-use super::error::{TransportError, TransportResult};
+#[cfg(feature = "compression")]
+use super::error::TransportError;
+use super::error::TransportResult;
 use super::finalizer::DeliveryStatus;
 use super::in_flight::InFlight;
 use super::inbox::{Inbox, Queued};

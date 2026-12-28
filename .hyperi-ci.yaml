@@ -80,7 +80,7 @@ quality:
       reason: "BaseDistro::libgit2_package is gone, because libgit2 is compiled in. Consumers move in lockstep per docs/migrations/2.14.91.md."
     - tool: cargo-semver-checks
       id: "2.15.0"
-      reason: "OtlpConfig gains header_files, reload_interval_secs, stored_count and listen, and AnyReceiver gains Otlp. Consumers move in lockstep per docs/migrations/2.15.0.md."
+      reason: "OtlpConfig gains header_files, reload_interval_secs, stored_count and listen, and TransportConfig gains udp. AnySender, AnyReceiver and TransportType gain Udp and are non_exhaustive, and AnyReceiver gains Otlp. Consumers move in lockstep per docs/migrations/2.15.0.md."
 test:
   enabled: true
   coverage: false
