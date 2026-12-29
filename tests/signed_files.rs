@@ -29,11 +29,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::spool::{Gather, StoreForward, StoreForwardConfig};
-use scalo::transport::signed_files::{
-    SITE_HEADER, SignedFileReceiver, SignedFileSender, SignedFilesConfig, SignedFilesListenConfig,
-};
+use scalo::transport::signed_files::SITE_HEADER;
 use scalo::transport::{
-    DeliveryStatus, PayloadFormat, Record, RecordMeta, TransportBase as _, TransportReceiver as _,
+    DeliveryStatus, PayloadFormat, Record, RecordMeta, SignedFileReceiver, SignedFileSender,
+    SignedFilesConfig, SignedFilesListenConfig, TransportBase as _, TransportReceiver as _,
     TransportSender as _,
 };
 

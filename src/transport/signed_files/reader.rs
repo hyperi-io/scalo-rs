@@ -151,7 +151,7 @@ struct Start {
     /// The highest file that failed since the mark last started over, so the
     /// files behind the bad ones get a turn.
     failed: Option<(bool, u64)>,
-    /// The highest finished file compared, for the same reason.
+    /// The highest finished file compared, or file that failed, for the same reason.
     seen: Option<(bool, u64)>,
 }
 
@@ -181,13 +181,20 @@ impl Turn {
     /// Those before the mark and those after it by turns, so neither waits for all
     /// of the other. One before goes first, or it would never get a single place.
     fn into_files(self) -> impl Iterator<Item = (bool, u64)> {
-        let (mut before, mut after) = (self.before.into_iter(), self.after.into_iter());
-        let by_turns = std::iter::from_fn(move || match (before.next(), after.next()) {
-            (None, None) => None,
-            two => Some(two),
-        });
-        by_turns.flat_map(|(before, after)| before.into_iter().chain(after))
+        by_turns(self.before.into_iter(), self.after.into_iter())
     }
+}
+
+/// One of each in turn, and then what is left of the longer.
+fn by_turns<T>(
+    mut first: impl Iterator<Item = T>,
+    mut second: impl Iterator<Item = T>,
+) -> impl Iterator<Item = T> {
+    let pairs = std::iter::from_fn(move || match (first.next(), second.next()) {
+        (None, None) => None,
+        pair => Some(pair),
+    });
+    pairs.flat_map(|(first, second)| first.into_iter().chain(second))
 }
 
 /// A file that is what its site signed, its records not out yet.
@@ -265,8 +272,8 @@ impl Reader {
     }
 
     /// Look at the folder for files to read, each site and start in turn and the
-    /// lowest numbers first. A finished file is only compared, so it comes after
-    /// the new ones.
+    /// lowest numbers first. New files and finished ones, which are compared, go by
+    /// turns, so neither keeps the other out.
     pub(super) fn scan(&mut self) -> io::Result<()> {
         let now = Instant::now();
         if now >= self.compare_again {
@@ -317,7 +324,7 @@ impl Reader {
         for (origin, [new, done]) in found {
             marks.push((origin.clone(), new.is_past_all(), done.is_past_all()));
             let (site, generation) = origin;
-            let files = new.into_files().chain(done.into_files());
+            let files = by_turns(new.into_files(), done.into_files());
             let files = files.take(MOST_FROM_ONE).enumerate();
             queue.extend(files.map(|(turn, (is_manifest, number))| {
                 let name = Name {
@@ -362,16 +369,20 @@ impl Reader {
                 let is_manifest = name.part == Part::Manifest;
                 self.tried = Some((name.site.clone(), name.generation, name.number, is_manifest));
             }
+            // From before the read, so a file that changes meanwhile is read again.
+            let stamp = stamp(&self.settings.folder, &name);
             let taken = if name.part == Part::List {
                 self.take_list(&name, &origin).map(|()| None)
             } else {
-                self.take_file(&name, &origin)
+                self.take_file(&name, &origin, stamp)
             };
             match taken {
                 Ok(None) => {}
                 Ok(checked) => return Ok(checked),
                 Err(Fault::Disk(e)) => return Err(e),
-                Err(Fault::File(state, why)) => self.note_trouble(&name, &origin, state, &why),
+                Err(Fault::File(state, why)) => {
+                    self.note_trouble(&name, &origin, stamp, state, &why);
+                }
             }
         }
         Ok(None)
@@ -390,15 +401,18 @@ impl Reader {
         Ok(())
     }
 
-    fn take_file(&mut self, name: &Name, origin: &Origin) -> Result<Option<Checked>, Fault> {
+    fn take_file(
+        &mut self,
+        name: &Name,
+        origin: &Origin,
+        stamp: Stamp,
+    ) -> Result<Option<Checked>, Fault> {
         let is_finished = |start: &Start| start.ledger.finished().contains(name.number);
         // One that is finished is compared, which takes no place.
         let is_compared = self.starts.get(origin).is_some_and(is_finished);
         if !is_compared && !self.has_place(&name.site) {
             return Ok(None);
         }
-        // From before the read, so a file replaced meanwhile is read as well.
-        let stamp = stamp(&self.settings.folder, name);
         let manifest = Manifest::open(name, &self.envelope(name)?, &self.keys).map_err(flawed)?;
         let number = manifest.number;
         if number > HIGHEST {
@@ -495,8 +509,14 @@ impl Reader {
             .ok_or_else(|| io::Error::other("a start was just added"))
     }
 
-    fn note_trouble(&mut self, name: &Name, origin: &Origin, state: SignedFileState, why: &str) {
-        let stamp = stamp(&self.settings.folder, name);
+    fn note_trouble(
+        &mut self,
+        name: &Name,
+        origin: &Origin,
+        stamp: Stamp,
+        state: SignedFileState,
+        why: &str,
+    ) {
         // Nothing is kept for a start that nothing signed has named.
         let Some(start) = self.starts.get_mut(origin) else {
             count_rejected(state);
@@ -536,7 +556,8 @@ impl Reader {
             start.in_hand.remove(number);
         }
         let why = "its records were released as failed, or its copy here couldn't be read";
-        self.note_trouble(&name, origin, SignedFileState::Failed, why);
+        let stamp = stamp(&self.settings.folder, &name);
+        self.note_trouble(&name, origin, stamp, SignedFileState::Failed, why);
     }
 
     /// The bytes of a manifest or a list.
@@ -781,6 +802,7 @@ impl Start {
             stamp,
         };
         self.failed = self.failed.max(Some(file));
+        self.seen = self.seen.max(Some(file));
         self.trouble.insert(file, trouble);
         if self.trouble.len() > MOST_TROUBLED {
             self.trouble.pop_last();

@@ -507,12 +507,15 @@ fn a_number_is_for_removal_while_its_file_here_is_a_finished_one() {
 }
 
 /// Files that a site didn't sign, more than are remembered, never keep one it
-/// signed waiting for long.
+/// signed waiting for long, nor other content under a finished number.
 #[test]
 fn forged_files_of_a_start_hold_up_no_signed_one() {
     let link = Link::new(&["a"]);
     let mut sender = link.sender("a");
     sender.put(&block("x")).unwrap();
+    let mut cp = Command::new("cp");
+    cp.arg("-r").args([link.path("a"), link.path("old")]);
+    assert!(cp.status().unwrap().success());
     link.copy("a", |_| true);
     let mut reader = link.reader(LONG);
     drain(&mut reader);
@@ -527,17 +530,24 @@ fn forged_files_of_a_start_hold_up_no_signed_one() {
         fs::write(link.path("in").join(forged.to_string()), "{}").unwrap();
     }
     sender.put(&block("y")).unwrap();
-    link.copy("a", |name| name.number == 2);
-    let mut looks = 1;
-    let given = loop {
-        let given = look(&mut reader);
-        if !given.is_empty() {
-            break given;
-        }
-        looks += 1;
-        assert!(looks < 40, "the forged files keep every place");
-    };
-    assert_eq!(numbers(&given), [2]);
+    link.sender_in("a", "old").put(&block("z")).unwrap();
+    for (from, payload) in [("a", "y0"), ("old", "z0")] {
+        link.copy(from, |name| name.number == 2);
+        let mut looks = 1;
+        let mut given = loop {
+            let given = look(&mut reader);
+            if !given.is_empty() {
+                break given;
+            }
+            looks += 1;
+            assert!(looks < 40, "{from}: the forged files keep every place");
+        };
+        assert_eq!(numbers(&given), [2]);
+        let checked = given.remove(0);
+        let (file, sha384) = ((checked.origin.clone(), 2), checked.sha384);
+        assert_eq!(payloads(checked)[0], payload);
+        reader.finish(&file, sha384).unwrap();
+    }
 }
 
 /// A sender set back to an old copy of its state uses numbers again. What it
