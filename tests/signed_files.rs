@@ -15,7 +15,7 @@
 //! copied again, every record the relay answered for must have come, and none
 //! that was forged.
 
-#![cfg(all(feature = "spool", feature = "transport-signed-files"))]
+#![cfg(all(feature = "spool", feature = "transport-signed-files", unix))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -80,7 +80,8 @@ async fn sender(dir: &Path, files: &str, key: &str) -> SignedFileSender {
 async fn relay(dir: &Path, sender: Arc<SignedFileSender>) -> StoreForward {
     let mut config = StoreForwardConfig::new(dir.join("queue"));
     config.max_block_bytes = 1_000;
-    let gather = Gather::new(4_000, Duration::from_millis(20));
+    // Small enough that a fast disk gives the copier files to lose.
+    let gather = Gather::new(1_000, Duration::from_millis(20));
     let relay = StoreForward::open_gathering(&config, sender, gather);
     relay.await.expect("a killed relay's queue opens")
 }
@@ -113,14 +114,15 @@ async fn run_relay(dir: &Path) {
     let sender = sender(dir, "files", "site.key").await;
     let relay = relay(dir, Arc::new(sender)).await;
     for number in first.parse().expect("a number")..=usize::MAX {
-        let stored = relay.store(&[record(number.to_string())]).await;
-        stored.expect("stored");
+        let records = [record(number.to_string())];
+        let stored = tokio::time::timeout(PATIENCE, relay.store(&records)).await;
+        stored.expect("stored in time").expect("stored");
         report(&number.to_string());
     }
 }
 
-/// Print each record before it is released, and give the first few back as
-/// failed.
+/// Print each record once it is released as delivered, and give the first few
+/// back as failed, which prints nothing.
 async fn run_reader(dir: &Path) {
     let receiver = receiver(dir).await;
     let mut outcome = DeliveryStatus::Errored;
@@ -134,14 +136,17 @@ async fn run_reader(dir: &Path) {
             eprintln!("no record of late: {sites:?} {gaps:?}");
             std::process::exit(1);
         }
-        for record in &batch.records {
-            report(std::str::from_utf8(&record.payload).expect("text"));
+        if batch.commit_tokens.is_empty() {
+            continue;
         }
-        if !batch.commit_tokens.is_empty() {
-            let released = receiver.release(&batch.commit_tokens, outcome).await;
-            released.expect("released");
-            outcome = DeliveryStatus::Delivered;
+        let released = receiver.release(&batch.commit_tokens, outcome).await;
+        released.expect("released");
+        if outcome == DeliveryStatus::Delivered {
+            for record in &batch.records {
+                report(std::str::from_utf8(&record.payload).expect("text"));
+            }
         }
+        outcome = DeliveryStatus::Delivered;
     }
 }
 
@@ -260,6 +265,15 @@ fn copy_badly(from: &Path, to: &Path, is_last: &AtomicBool) {
     }
 }
 
+/// Tells the copier to end, whatever became of the rest.
+struct Ends<'a>(&'a AtomicBool);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Leave files in the folder that the site never signed: another key's, under the
 /// site's name, and signed ones under another number.
 async fn forge(dir: &Path) {
@@ -279,23 +293,28 @@ async fn forge(dir: &Path) {
     }
 }
 
+/// The number of a data file.
+fn number(name: &str) -> Option<u64> {
+    let numbered = name.strip_suffix(".ndjson.zst")?;
+    numbered.rsplit('.').next()?.parse().ok()
+}
+
 /// The payloads of each file the relay kept, as any other tool reads them.
 fn kept(outbox: &Path) -> BTreeMap<u64, Vec<String>> {
     let mut kept = BTreeMap::new();
     for name in names(outbox) {
-        let Some(numbered) = name.strip_suffix(".ndjson.zst") else {
+        let Some(number) = number(&name) else {
             continue;
         };
-        let number = numbered.rsplit('.').next().expect("a number");
         let packed = fs::File::open(outbox.join(&name)).expect("open it");
         let lines = zstd::decode_all(packed).expect("a zstd file");
         let payloads = lines.split(|byte| *byte == b'\n').filter(|l| !l.is_empty());
         let payloads = payloads.map(|line| {
             let line: serde_json::Value = serde_json::from_slice(line).expect("JSON");
             // A number is a line of valid JSON by itself.
-            line["json"].to_string()
+            line.get("json").expect("a JSON payload").to_string()
         });
-        kept.insert(number.parse().expect("a number"), payloads.collect());
+        kept.insert(number, payloads.collect());
     }
     kept
 }
@@ -361,6 +380,7 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
     let mut answered = 0;
     let mut arrived: Vec<String> = Vec::new();
     std::thread::scope(|scope| {
+        let ends = Ends(&is_last);
         scope.spawn(|| copy_badly(&outbox, &folder, &is_last));
         let reading = scope.spawn(|| {
             let mut arrived = Vec::new();
@@ -389,8 +409,7 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
             !reading.is_finished()
         });
         let read = reading.join();
-        // The copier ends whatever became of the reader.
-        is_last.store(true, Ordering::Release);
+        drop(ends);
         arrived = read.expect("the reader ran");
     });
     assert!(answered >= KILLS * EACH);
@@ -468,7 +487,8 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
     );
 }
 
-/// Fill the disk `on` to all but `room` bytes.
+/// Fill the small disk `on` to all but `room` bytes.
+#[cfg(target_os = "linux")]
 fn fill(on: &Path, room: usize) {
     let mut filler = fs::File::create(on.join("filler")).expect("make the filler");
     while filler.write_all(&[0; 4096]).is_ok() {}
@@ -478,6 +498,7 @@ fn fill(on: &Path, room: usize) {
 }
 
 /// A record that doesn't compress, of the number `number`.
+#[cfg(target_os = "linux")]
 fn noise(number: usize) -> String {
     let mut word = number as u64 + 1;
     let words = std::iter::repeat_with(|| {
@@ -492,8 +513,14 @@ fn noise(number: usize) -> String {
 
 /// Every record goes in and comes out once, on a disk that fills up at each step
 /// of both and has room again after.
+#[cfg(target_os = "linux")]
 async fn run_on_a_small_disk(dir: &Path) {
     let disk = dir.join("in");
+    let size = rustix::fs::statvfs(&disk).expect("the disk's size");
+    assert!(
+        size.f_blocks * size.f_frsize <= 4 << 20,
+        "not the small disk"
+    );
     let filler = disk.join("filler");
     let sender = sender(dir, "in/files", "site.key").await;
     let rooms: Vec<usize> = (0..24).map(|step| step * 16 * 1024).collect();
@@ -514,27 +541,56 @@ async fn run_on_a_small_disk(dir: &Path) {
     assert!((1..rooms.len()).contains(&failed), "{failed} sends failed");
     sender.close().await.expect("the sender closes");
     let outbox = disk.join("files/outbox");
-    let kept = kept(&outbox);
-    assert_eq!(kept.len(), rooms.len(), "a file for each record");
-    assert!(kept.keys().copied().eq(1..=rooms.len() as u64));
+    let last = rooms.len() as u64;
+    let numbers: BTreeSet<u64> = names(&outbox).iter().filter_map(|n| number(n)).collect();
+    assert!(
+        numbers.iter().copied().eq(1..=last),
+        "a file for each record"
+    );
 
     let mut arrived = Vec::new();
-    let receiver = reader_of(dir, &outbox, &disk.join("state")).await;
-    let mut has_failed = false;
-    for room in rooms.iter().cycle() {
-        fill(&disk, *room);
+    let state = disk.join("state");
+    let receiver = reader_of(dir, &outbox, &state).await;
+    let read = async |arrived: &mut Vec<Bytes>| {
         let batch = receiver.recv(1).await.expect("records");
         let released = receiver.commit(&batch.commit_tokens).await;
         released.expect("released");
         arrived.extend(batch.records.into_iter().map(|record| record.payload));
-        has_failed |= !receiver.is_healthy();
+    };
+    until("the first record is here", 1, async || {
+        read(&mut arrived).await;
+        arrived.len()
+    })
+    .await;
+    // It can't copy the next file.
+    fill(&disk, 0);
+    until("the reader has no room", false, async || {
+        read(&mut arrived).await;
+        receiver.is_healthy()
+    })
+    .await;
+    for room in rooms.iter().cycle().take(4 * rooms.len()) {
+        fill(&disk, *room);
+        read(&mut arrived).await;
         fs::remove_file(&filler).expect("make room");
-        if arrived.len() >= rooms.len() {
-            break;
-        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(has_failed, "the reader never ran out of room");
+    until("every record is here", rooms.len(), async || {
+        read(&mut arrived).await;
+        arrived.len()
+    })
+    .await;
+    let generation = receiver.sites().await.expect("the sites")[0].generation;
+    until("every file is finished", vec![(1, last)], async || {
+        let finished = receiver.finished(SITE, generation).await;
+        finished.expect("what is read")
+    })
+    .await;
+    assert!(receiver.is_healthy());
+    receiver.close().await.expect("the receiver closes");
+    let receiver = reader_of(dir, &outbox, &state).await;
+    let finished = receiver.finished(SITE, generation).await;
+    assert_eq!(finished.expect("what is read"), [(1, last)], "on disk");
     receiver.close().await.expect("the receiver closes");
     arrived.sort_unstable();
     let mut sent: Vec<_> = (0..rooms.len()).map(noise).map(Bytes::from).collect();
@@ -542,6 +598,7 @@ async fn run_on_a_small_disk(dir: &Path) {
     assert!(arrived == sent, "{} of {}", arrived.len(), sent.len());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disk_that_fills_up_loses_nothing() {
     if let Ok(dir) = std::env::var(DIR) {
@@ -552,21 +609,25 @@ async fn a_disk_that_fills_up_loses_nothing() {
     write_keys(dir);
     fs::create_dir(dir.join("in")).expect("make the mount point");
     let small = "mount -t tmpfs -o size=4m none \"$SIGNED_FILES_DIR/in\"";
-    let in_namespace = |script: String| {
-        let mut command = Command::new("unshare");
-        command.args(["--user", "--map-root-user", "--mount", "sh", "-c", &script]);
+    let in_namespace = |own: &[&str], script: &str| {
+        let mut command = Command::new(own[0]);
+        command.args(&own[1..]);
+        command.arg(format!("{DIR}={}", dir.display()));
+        command.args(["sh", "-c", script]);
         command.arg(std::env::current_exe().expect("test binary"));
-        command.env(DIR, dir);
-        command
+        command.status().is_ok_and(|status| status.success())
     };
-    if !in_namespace(small.into())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
+    // A host can keep user namespaces from anyone but root.
+    let ways = [
+        &["unshare", "--user", "--map-root-user", "--mount", "env"][..],
+        &["sudo", "-n", "unshare", "--mount", "env"],
+    ];
+    let Some(way) = ways.iter().find(|way| in_namespace(way, small)) else {
+        let is_ci = std::env::var_os("CI").is_some();
+        assert!(!is_ci, "CI must mount a small disk for this test");
         eprintln!("skipped: this host lets nobody mount a small disk");
         return;
-    }
+    };
     let run = "exec \"$0\" --exact a_disk_that_fills_up_loses_nothing --nocapture";
-    let ran = in_namespace(format!("{small} && {run}")).status();
-    assert!(ran.expect("run it").success());
+    assert!(in_namespace(way, &format!("{small} && {run}")));
 }

@@ -40,6 +40,8 @@ pub(super) struct Pickup {
     last: Arc<AtomicU64>,
     /// The newest list copied since the start.
     list: u64,
+    /// The sender's lock, so nobody else opens the directory while a copy runs on.
+    _lock: Arc<File>,
 }
 
 impl Pickup {
@@ -50,6 +52,7 @@ impl Pickup {
         to: PathBuf,
         generation: Uuid,
         last: Arc<AtomicU64>,
+        lock: Arc<File>,
     ) -> io::Result<Self> {
         let mark_file = root.join(MARK);
         let mark = match fs::read(&mark_file) {
@@ -74,18 +77,29 @@ impl Pickup {
             generation,
             last,
             list: 0,
+            _lock: lock,
         })
     }
 
     /// Copy every file after the mark, then the newest list.
     pub(super) fn run(&mut self) -> io::Result<()> {
-        let there = names(&self.outbox)?;
         let last = self.last.load(Ordering::Acquire);
+        let mut there = names(&self.outbox)?;
+        let manifests = there.iter().filter(|name| name.part == Part::Manifest);
+        let numbers = manifests.map(|name| name.number);
+        let later: Vec<u64> = numbers.filter(|&number| number > last).collect();
+        let newest = later.iter().copied().max().unwrap_or(last);
+        if (later.len() as u64) < newest - last {
+            // A folder read while files come can show one and not the one before
+            // it, which was there first. A second look has every one up to it.
+            there = names(&self.outbox)?;
+        }
         let of = |part: Part| there.iter().filter(move |name| name.part == part);
         let data: BTreeSet<u64> = of(Part::Data).map(|name| name.number).collect();
-        let mut files: Vec<&Name> = of(Part::Manifest)
-            .filter(|name| name.number > last && data.contains(&name.number))
-            .collect();
+        let is_next = |name: &&Name| {
+            (last + 1..=newest).contains(&name.number) && data.contains(&name.number)
+        };
+        let mut files: Vec<&Name> = of(Part::Manifest).filter(is_next).collect();
         files.sort_unstable_by_key(|name| name.number);
         for manifest in files {
             let data = Name {
@@ -112,12 +126,18 @@ impl Pickup {
     fn copy(&self, name: &Name) -> io::Result<()> {
         let name = name.to_string();
         let temp = self.to.join(format!(".{name}.tmp"));
-        let mut from = File::open(self.outbox.join(&name))?;
-        let mut to = File::create(&temp)?;
-        io::copy(&mut from, &mut to)?;
-        sync_file(&to, &temp)?;
-        step()?;
-        fs::rename(&temp, self.to.join(&name))?;
+        let copy = || {
+            let mut from = File::open(self.outbox.join(&name))?;
+            let mut to = File::create(&temp)?;
+            io::copy(&mut from, &mut to)?;
+            sync_file(&to, &temp)?;
+            step()?;
+            fs::rename(&temp, self.to.join(&name))
+        };
+        copy().inspect_err(|_| {
+            // It holds room on a medium that may have none.
+            let _ = fs::remove_file(&temp);
+        })?;
         match sync_dir(&self.to) {
             // A network share can have no way to sync a folder.
             Err(e) if !matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {

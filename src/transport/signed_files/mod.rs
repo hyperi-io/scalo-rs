@@ -27,8 +27,12 @@ mod tests;
 
 pub use config::{SignedFilesConfig, SignedFilesListenConfig};
 pub use reader::{SITE_HEADER, SignedFileGap, SignedFileSite, SignedFileState};
+#[cfg(feature = "config")]
+pub(crate) use receive::check_acknowledgements;
 pub use receive::{SignedFileReceiver, SignedFileToken};
 pub use send::SignedFileSender;
+#[cfg(all(test, feature = "transport-all"))]
+pub(crate) use tests::sender_section;
 
 #[cfg(fuzzing)]
 #[doc(hidden)]

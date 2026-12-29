@@ -16,10 +16,6 @@ use crate::spool::SpoolError;
 /// The most a gathered block can hold.
 const LARGEST_GATHER: u64 = 64 * 1024 * 1024;
 
-/// Loads made without waiting after the queue is opened or read again: one for
-/// what it holds, and one for entries behind a damaged one, which it can't count.
-const LOADS_AT_ONCE: u8 = 2;
-
 /// How long a block waits to fill, for a sender that does better with a few
 /// large ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +55,9 @@ impl Gather {
 pub(super) struct Gathering {
     /// None sends whatever is synced.
     gather: Option<Gather>,
-    /// Loads still to make without waiting.
-    at_once: u8,
+    /// Whether blocks go without waiting, from an open or a restart until the
+    /// queue is found empty. What it held before isn't in `synced`.
+    is_at_once: bool,
     /// Encoded bytes written since the last sync.
     unsynced: u64,
     /// Encoded bytes synced and not loaded.
@@ -73,7 +70,7 @@ impl Gathering {
     pub(super) fn new(gather: Option<Gather>) -> Self {
         Self {
             gather,
-            at_once: LOADS_AT_ONCE,
+            is_at_once: true,
             unsynced: 0,
             synced: 0,
             since: None,
@@ -94,35 +91,91 @@ impl Gathering {
     /// A load took `bytes`, and `is_all` when none were left.
     pub(super) fn loaded(&mut self, bytes: u64, is_all: bool) {
         self.synced = if is_all {
-            self.at_once = self.at_once.saturating_sub(1);
             0
         } else {
             self.synced.saturating_sub(bytes)
         };
-        self.since = (self.synced > 0).then(Instant::now);
+        // Those left have waited no longer than the ones that went.
+        self.since = self.since.filter(|_| self.synced > 0);
     }
 
     /// The queue was found empty.
     pub(super) fn drained(&mut self) {
-        self.at_once = 0;
+        self.is_at_once = false;
     }
 
     /// The front of the queue is read again, or is past a damaged entry.
     pub(super) fn restart(&mut self) {
-        self.at_once = LOADS_AT_ONCE;
+        self.is_at_once = true;
     }
 
-    /// Whether the next block goes now.
-    pub(super) fn is_due(&self) -> bool {
+    /// Whether the next block goes at `now`.
+    pub(super) fn is_due(&self, now: Instant) -> bool {
         self.gather.is_none_or(|gather| {
-            self.at_once > 0
+            self.is_at_once
                 || self.synced >= gather.bytes
-                || self.due_at().is_some_and(|at| at <= Instant::now())
+                || self.due_at().is_some_and(|at| at <= now)
         })
     }
 
-    /// When it goes if no more comes.
+    /// When it goes if no more comes, `None` for a wait past the clock's end.
     pub(super) fn due_at(&self) -> Option<Instant> {
-        Some(self.since? + self.gather?.wait)
+        self.since?.checked_add(self.gather?.wait)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    fn gathering(wait: Duration) -> Gathering {
+        Gathering::new(Some(Gather::new(100, wait)))
+    }
+
+    #[test]
+    fn blocks_go_at_once_until_the_queue_is_empty() {
+        let mut gathering = gathering(WAIT);
+        let now = Instant::now();
+        for _ in 0..5 {
+            assert!(gathering.is_due(now), "the queue may hold more");
+            gathering.loaded(10, true);
+        }
+        gathering.drained();
+        assert!(!gathering.is_due(now));
+        gathering.restart();
+        assert!(gathering.is_due(now));
+        assert!(Gathering::new(None).is_due(now));
+    }
+
+    #[test]
+    fn what_a_block_leaves_keeps_its_wait() {
+        let mut gathering = gathering(WAIT);
+        gathering.drained();
+        gathering.wrote(150);
+        gathering.note_synced();
+        let due_at = gathering.due_at().unwrap();
+        assert!(gathering.is_due(Instant::now()), "over the bytes");
+        gathering.loaded(100, false);
+        assert_eq!(gathering.due_at(), Some(due_at), "waited since then");
+        assert!(!gathering.is_due(due_at - Duration::from_millis(1)));
+        assert!(gathering.is_due(due_at));
+        gathering.loaded(50, true);
+        assert_eq!(gathering.due_at(), None);
+        assert!(!gathering.is_due(due_at));
+    }
+
+    #[test]
+    fn a_wait_past_the_clocks_end_never_comes() {
+        let mut gathering = gathering(Duration::MAX);
+        gathering.drained();
+        gathering.wrote(99);
+        gathering.note_synced();
+        assert_eq!(gathering.due_at(), None);
+        assert!(!gathering.is_due(Instant::now()));
+        gathering.wrote(1);
+        gathering.note_synced();
+        assert!(gathering.is_due(Instant::now()), "full");
     }
 }

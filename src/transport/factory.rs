@@ -165,7 +165,8 @@ impl TransportSender for AnySender {
     /// backend. gRPC uses its native single-RPC `RouteBatch` override, OTLP
     /// sends it as one export request unless it is too big, and Kafka queues the whole block
     /// before awaiting any delivery report. HTTP posts each run of records with
-    /// the same key as one body, framed as configured. Every other backend
+    /// the same key as one body, framed as configured. Signed files write the
+    /// block as one file, or several when it is too big. Every other backend
     /// uses the trait's per-record default (see the at-least-once
     /// partial-send caveat on the trait method).
     async fn send_batch(&self, records: &[Record]) -> SendResult {
@@ -281,17 +282,15 @@ impl AnySender {
     /// Build the sender `config` names, then refuse it when its guarantee is
     /// below `config.delivery`. `key` is where the config was read from.
     async fn build(config: &super::TransportConfig, key: Option<&str>) -> TransportResult<Self> {
+        // Opening one writes to its directories, so its guarantee comes first.
+        #[cfg(all(feature = "transport-signed-files", unix))]
+        if config.transport_type == TransportType::SignedFiles {
+            let guarantee = super::signed_files::SignedFileSender::GUARANTEE;
+            check_delivery(config, "signed-files", guarantee, key)?;
+        }
         let sender = Self::construct(config).await?;
         let guarantee = sender.delivery_guarantee();
-        if let Err(refused) = config.delivery.check(sender.name(), guarantee, key) {
-            tracing::error!(
-                transport = sender.name(),
-                key = key.unwrap_or(""),
-                guarantee = %guarantee,
-                delivery = %config.delivery,
-                error = %refused,
-                "transport refused: its delivery guarantee is below the configured delivery"
-            );
+        if let Err(refused) = check_delivery(config, sender.name(), guarantee, key) {
             if let Err(e) = sender.close().await {
                 tracing::warn!(transport = sender.name(), error = %e, "refused transport did not close cleanly");
             }
@@ -1205,6 +1204,27 @@ impl TransportReceiver for AnyReceiver {
     }
 }
 
+/// The config's `delivery` against the `guarantee` of the sender it names.
+fn check_delivery(
+    config: &super::TransportConfig,
+    transport: &str,
+    guarantee: DeliveryGuarantee,
+    key: Option<&str>,
+) -> TransportResult<()> {
+    let checked = config.delivery.check(transport, guarantee, key);
+    if let Err(error) = &checked {
+        tracing::error!(
+            transport,
+            key = key.unwrap_or(""),
+            guarantee = %guarantee,
+            delivery = %config.delivery,
+            error = %error,
+            "transport refused: its delivery guarantee is below the configured delivery"
+        );
+    }
+    checked
+}
+
 /// Read a [`TransportConfig`](super::TransportConfig) from the global cascade
 /// under `key`. Shared by the `from_config*` constructors, whose futures hold it
 /// boxed because it has every backend's section.
@@ -1215,6 +1235,20 @@ fn read_transport_config(key: &str) -> TransportResult<Box<super::TransportConfi
     cfg.unmarshal_key::<super::TransportConfig>(key)
         .map(Box::new)
         .map_err(|e| TransportError::Config(format!("failed to read {key}: {e}")))
+}
+
+/// [`read_transport_config`] for a receiver. Signed files with acknowledgements
+/// off fail here, before the receiver starts to read its folder.
+#[cfg(feature = "config")]
+fn read_receiver_config(key: &str) -> TransportResult<Box<super::TransportConfig>> {
+    let config = read_transport_config(key)?;
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    if config.transport_type == TransportType::SignedFiles
+        && let Some(acknowledgements) = acknowledgements_section(key, "signed_files")?
+    {
+        super::signed_files::check_acknowledgements(acknowledgements)?;
+    }
+    Ok(config)
 }
 
 /// The `<key>.<type>.acknowledgements` section, `None` when it is absent.
@@ -1588,7 +1622,7 @@ impl AnyReceiver {
     pub async fn from_config(key: &str) -> TransportResult<Self> {
         #[cfg(feature = "config")]
         {
-            let config = read_transport_config(key)?;
+            let config = read_receiver_config(key)?;
             Self::from_transport_config(&config)
                 .await?
                 .apply_acknowledgements(key)
@@ -1616,7 +1650,7 @@ impl AnyReceiver {
     /// Same as [`from_config`](Self::from_config).
     #[cfg(feature = "config")]
     pub async fn from_config_armed(key: &str) -> TransportResult<Self> {
-        let config = read_transport_config(key)?;
+        let config = read_receiver_config(key)?;
         #[cfg(feature = "transport-grpc")]
         if config.transport_type == TransportType::Grpc {
             return armed_grpc(&config, key, |builder| builder)
@@ -1653,7 +1687,7 @@ impl AnyReceiver {
         key: &str,
         governor: &crate::SelfRegulationGovernor,
     ) -> TransportResult<Self> {
-        let config = read_transport_config(key)?;
+        let config = read_receiver_config(key)?;
         #[cfg(feature = "transport-grpc")]
         if config.transport_type == TransportType::Grpc {
             return armed_grpc(&config, key, |builder| {
@@ -1806,10 +1840,8 @@ impl AnyReceiver {
                 Ok(Self::Udp(t))
             }
             #[cfg(all(feature = "transport-signed-files", unix))]
-            Self::SignedFiles(t) => Ok(match acknowledgements_section(key, "signed_files")? {
-                Some(acks) => Self::SignedFiles(t.with_acknowledgements(acks)?),
-                None => Self::SignedFiles(t),
-            }),
+            // `read_receiver_config` has checked the section.
+            Self::SignedFiles(t) => Ok(Self::SignedFiles(t)),
         }
     }
 
@@ -1932,7 +1964,7 @@ impl AnyReceiver {
     ) -> TransportResult<Self> {
         #[cfg(feature = "config")]
         {
-            let config = read_transport_config(key)?;
+            let config = read_receiver_config(key)?;
             Self::from_transport_config_with_governor(&config, governor)
                 .await?
                 .apply_acknowledgements(key)
@@ -2080,12 +2112,6 @@ impl AnyReceiver {
                 )?;
                 Ok(Self::Udp(transport))
             }
-            #[cfg(all(feature = "transport-signed-files", unix))]
-            TransportType::SignedFiles => {
-                let listen = signed_files_listen(config)?;
-                let receiver = super::signed_files::SignedFileReceiver::open(listen).await?;
-                Ok(Self::SignedFiles(receiver))
-            }
 
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             TransportType::Otlp => {
@@ -2140,11 +2166,17 @@ mod tests {
             ("syslog", json!({"address": "127.0.0.1:1"})),
             ("udp", json!({"address": "127.0.0.1:1"})),
             ("kafka", json!({"brokers": ["127.0.0.1:1"]})),
+            #[cfg(unix)]
+            (
+                "signed-files",
+                crate::transport::signed_files::sender_section(dir.path()),
+            ),
         ] {
             for (action, has_one) in [("dlq", true), ("drop", false)] {
                 let mut section = section.clone();
                 section["filters_out"] = json!([{"expression": "has(dead)", "action": action}]);
-                let config = json!({"type": name, "delivery": "none", name: section});
+                let key = name.replace('-', "_");
+                let config = json!({"type": name, "delivery": "none", key: section});
                 let config = serde_json::from_value(config).unwrap();
                 let sender = AnySender::from_transport_config(&config).await;
                 let sender = sender.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2398,16 +2430,6 @@ mod governor_tests {
                 t.has_inbound_gate(),
                 "factory-built Kafka receiver must have the governor's inbound gate attached"
             ),
-            #[cfg(any(
-                feature = "transport-grpc",
-                feature = "transport-memory",
-                feature = "transport-pipe",
-                feature = "transport-file",
-                feature = "transport-http",
-                all(feature = "transport-otlp", feature = "http-server"),
-                feature = "transport-syslog",
-                feature = "transport-udp"
-            ))]
             _ => panic!("expected Kafka variant"),
         }
 
@@ -2420,16 +2442,6 @@ mod governor_tests {
                 !t.has_inbound_gate(),
                 "non-governor constructor must leave the inbound gate unattached"
             ),
-            #[cfg(any(
-                feature = "transport-grpc",
-                feature = "transport-memory",
-                feature = "transport-pipe",
-                feature = "transport-file",
-                feature = "transport-http",
-                all(feature = "transport-otlp", feature = "http-server"),
-                feature = "transport-syslog",
-                feature = "transport-udp"
-            ))]
             _ => panic!("expected Kafka variant"),
         }
     }

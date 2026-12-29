@@ -413,6 +413,20 @@ impl TransportFilterEngine {
         settled
     }
 
+    /// Whether a rule drops `payload` on its way out. Counts nothing, since the
+    /// send asks again.
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    pub(crate) fn drops_outbound(&self, payload: &[u8]) -> bool {
+        let (matched, _) = compiled::holding_misses(|| {
+            if crate::framing::looks_like_msgpack(payload) {
+                unreadable_action(&self.filters_out)
+            } else {
+                first_match(payload, &self.filters_out, &mut Tally::default())
+            }
+        });
+        matched == Some(FilterAction::Drop)
+    }
+
     /// [`Self::outbound_one`], adding its rule evaluations to `tally`.
     fn outbound_tallied(&self, payload: &[u8], tally: &mut Tally) -> Option<SendResult> {
         if !self.has_outbound_filters() {

@@ -410,6 +410,8 @@ async fn signed_files() {
                 "path": format!("{at}/files"),
                 "site": "site-a",
                 "signing_key_file": format!("{at}/site.key"),
+                // What each file reserves on the disk.
+                "max_unpacked_bytes": 65536,
             });
             json!({"type": "signed-files", "delivery": "flush", "signed_files": files})
         },

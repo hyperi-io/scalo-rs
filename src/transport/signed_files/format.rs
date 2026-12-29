@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -293,8 +294,8 @@ fn from_text(text: Option<Cow<'_, str>>, base64: Option<Cow<'_, str>>) -> Result
     }
 }
 
-/// Add `record` to `out` as one line, its newline included.
-pub(super) fn write_line(record: &Record, out: &mut Vec<u8>) -> serde_json::Result<()> {
+/// Write `record` to `out` as one line, its newline included.
+pub(super) fn write_line(record: &Record, out: &mut impl io::Write) -> io::Result<()> {
     let json = std::str::from_utf8(&record.payload).ok().and_then(as_json);
     let (text, base64) = match json {
         Some(_) => (None, None),
@@ -318,8 +319,7 @@ pub(super) fn write_line(record: &Record, out: &mut Vec<u8>) -> serde_json::Resu
         base64,
     };
     serde_json::to_writer(&mut *out, &line)?;
-    out.push(b'\n');
-    Ok(())
+    out.write_all(b"\n")
 }
 
 /// The record in `line`, which has no newline.

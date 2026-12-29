@@ -9,7 +9,7 @@
 //! Bytes to lowercase hex and back.
 
 /// `bytes` as lowercase hex.
-#[cfg(any(feature = "wasm", feature = "transport-signed-files", test))]
+#[cfg(any(feature = "wasm", all(feature = "transport-signed-files", unix), test))]
 pub(crate) fn encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
@@ -20,7 +20,6 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
 }
 
 /// The bytes `text` spells, in digits of either case.
-#[cfg(any(feature = "http-server", feature = "transport-signed-files", test))]
 pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let digit = |byte: u8| {
         char::from(byte)

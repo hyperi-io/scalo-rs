@@ -534,7 +534,7 @@ jsonschema = { version = ">=0.66.1, <0.67", default-features = false }
 
 # Pins the delivery_path bench to a CPU set and each otlp_wire process to one CPU, and reads otlp_wire's CPU clock. Already in the graph through tempfile.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = ">=1.1.6, <2", features = ["thread", "time"] }
+rustix = { version = ">=1.1.6, <2", features = ["fs", "thread", "time"] }
 # The instr bench's arms, counted loop, teardown checks and Gungraun, which it re-exports.
 # A git dependency, so packaging drops it.
 bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "8dcd5f63d67975a5aae079e63bf6a4d4c174199c" }

@@ -509,14 +509,17 @@ async fn a_gathered_block_goes_after_its_wait() {
     }
 }
 
-/// What the queue holds at open doesn't wait, nor does what is behind a damaged
-/// entry.
+/// What the queue holds at open doesn't wait, nor does what is behind an entry
+/// that is damaged or isn't records.
 #[tokio::test]
 async fn a_gathering_queue_sends_its_backlog_at_once() {
-    for is_damaged in [false, true] {
+    for (is_damaged, not_records) in [(false, 0), (true, 0), (false, 1), (false, 3)] {
         let dir = tempdir().unwrap();
         let config = quick(dir.path());
         let mut spool = Spool::open(config.spool().segment_bytes(1)).await.unwrap();
+        for _ in 0..not_records {
+            spool.push(b"not records").await.unwrap();
+        }
         for payload in ["first", "second", "third"] {
             spool.push(&encode(&[record(payload)])).await.unwrap();
         }

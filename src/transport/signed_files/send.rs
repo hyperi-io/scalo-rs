@@ -92,6 +92,8 @@ impl Meter for SignedFileSender {
 }
 
 impl SignedFileSender {
+    pub(crate) const GUARANTEE: DeliveryGuarantee = DeliveryGuarantee::Written;
+
     /// Open the directory in `config` and finish what a stop cut short.
     ///
     /// # Errors
@@ -114,9 +116,9 @@ impl SignedFileSender {
                 .map_err(|e| fail(format!("{}: {e}", key_file.display())))?;
             let key = SigningKey::from_pem(&pem)?;
             let picked_up = Arc::new(AtomicU64::new(u64::MAX));
-            let outbox = Outbox::open(settings, key, Arc::clone(&picked_up))?;
+            let outbox = Outbox::open(settings, key, picked_up)?;
             let pickup = to
-                .map(|to| outbox.pickup(to, picked_up))
+                .map(|to| outbox.pickup(to))
                 .transpose()
                 .map_err(|e| fail(e.to_string()))?;
             TransportResult::Ok((outbox, pickup))
@@ -169,22 +171,27 @@ impl SignedFileSender {
         if most <= self.max_unpacked {
             return None;
         }
-        let mut line = Vec::with_capacity(record.payload.len());
+        let mut line = Length(0);
         write_line(record, &mut line).ok()?;
-        (line.len() > self.max_unpacked).then_some(line.len())
+        (line.0 > self.max_unpacked).then_some(line.0)
     }
 
     async fn write(&self, records: Vec<Record>) -> SendResult {
         let mut files = Arc::clone(&self.files).lock_owned().await;
-        let write = move || files.as_mut().map(|outbox| outbox.put(&records));
+        let (failing, wake) = (Arc::clone(&self.failing), Arc::clone(&self.written));
+        // It ends the same where nobody waits for it any more.
+        let write = move || {
+            let written = files.as_mut()?.put(&records);
+            failing.store(written.is_err(), Ordering::Relaxed);
+            // Some of a block's files can be written before it fails.
+            wake.notify_one();
+            Some(written)
+        };
         let written = match spawn_blocking(write).await {
             Ok(Some(written)) => written,
             Ok(None) => return SendResult::Fatal(TransportError::Closed),
             Err(e) => Err(Stop::Transport(TransportError::Internal(e.to_string()))),
         };
-        self.failing.store(written.is_err(), Ordering::Relaxed);
-        // Some of a block's files can be written before it fails.
-        self.written.notify_one();
         let Err(stop) = written else {
             return SendResult::Ok;
         };
@@ -195,6 +202,20 @@ impl SignedFileSender {
             Stop::Transport(e) if e.is_undeliverable() => SendResult::Reject(e),
             Stop::Transport(e) => SendResult::Fatal(e),
         }
+    }
+}
+
+/// Counts the bytes written to it.
+struct Length(usize);
+
+impl std::io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -278,7 +299,7 @@ impl TransportBase for SignedFileSender {
     }
 
     fn delivery_guarantee(&self) -> DeliveryGuarantee {
-        DeliveryGuarantee::Written
+        Self::GUARANTEE
     }
 }
 
@@ -359,7 +380,8 @@ impl TransportSender for SignedFileSender {
             return Some(DeadLetterReason::OutboundFilter);
         }
         let limit = self.max_unpacked;
-        self.too_large(record)
-            .map(|bytes| DeadLetterReason::TooLarge { bytes, limit })
+        let bytes = self.too_large(record)?;
+        let is_dropped = self.filter_engine.drops_outbound(&record.payload);
+        (!is_dropped).then_some(DeadLetterReason::TooLarge { bytes, limit })
     }
 }

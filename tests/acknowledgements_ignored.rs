@@ -10,7 +10,7 @@
 //! `<key>.<type>.acknowledgements` sits under a memory, pipe, syslog or UDP
 //! source, which has no acknowledgement to hold, and builds the receiver
 //! anyway. Under an HTTP or file source the section is applied, with no
-//! warning.
+//! warning. Signed files need it on, and one turned off fails the receiver.
 //!
 //! The global config installs once per process, and each warning fires once
 //! per process, so this file owns both.
@@ -24,7 +24,8 @@
         feature = "transport-file",
         feature = "transport-http",
         feature = "transport-syslog",
-        feature = "transport-udp"
+        feature = "transport-udp",
+        all(feature = "transport-signed-files", unix)
     )
 ))]
 
@@ -122,6 +123,8 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
                http_in:\n    type: http\n    http:\n      listen: \"127.0.0.1:0\"\n      \
                  acknowledgements:\n        enabled: true\n  \
                http_off:\n    type: http\n    http:\n      listen: \"127.0.0.1:0\"\n      \
+                 acknowledgements:\n        enabled: false\n  \
+               signed_off:\n    type: signed-files\n    signed_files:\n      \
                  acknowledgements:\n        enabled: false\n",
             file_in.display(),
             file_plain.display(),
@@ -164,6 +167,13 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
     {
         build_twice("transport.http_in").await;
         http_section_applies().await;
+    }
+
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    {
+        let built = AnyReceiver::from_config("transport.signed_off").await;
+        let error = built.err().map_or_default(|e| e.to_string());
+        assert!(error.contains("acknowledgements must be on"), "{error}");
     }
 
     drop(guard);

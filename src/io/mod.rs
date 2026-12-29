@@ -30,6 +30,12 @@
 
 mod config;
 mod durable;
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+mod lock;
 mod ndjson_writer;
 #[cfg(all(test, unix))]
 pub(crate) mod power;
@@ -46,6 +52,10 @@ pub use config::{
     RotatedNaming, RotationPeriod,
 };
 pub use durable::write_durable;
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub(crate) use lock::lock_dir;
+#[cfg(any(feature = "spool", feature = "tiered-sink"))]
+pub(crate) use lock::retried;
 #[cfg(any(feature = "spool", feature = "tiered-sink"))]
 pub(crate) use ndjson_writer::same_file;
 pub use ndjson_writer::{AsyncNdjsonWriter, NdjsonWriter};

@@ -20,7 +20,8 @@ struct Disk {
     root: PathBuf,
     /// By inode, so a rename keeps what was synced under the old name.
     files: BTreeMap<u64, Vec<u8>>,
-    dirs: BTreeMap<u64, BTreeMap<OsString, u64>>,
+    /// Each name's inode, and whether it is a directory.
+    dirs: BTreeMap<u64, BTreeMap<OsString, (u64, bool)>>,
 }
 
 thread_local! {
@@ -48,7 +49,10 @@ pub(crate) fn synced(path: &Path) {
         let there = fs::metadata(&path).unwrap();
         if there.is_dir() {
             let entries = fs::read_dir(&path).unwrap().map(Result::unwrap);
-            let names = entries.map(|entry| (entry.file_name(), entry.metadata().unwrap().ino()));
+            let names = entries.map(|entry| {
+                let there = entry.metadata().unwrap();
+                (entry.file_name(), (there.ino(), there.is_dir()))
+            });
             disk.dirs.insert(there.ino(), names.collect());
         } else {
             disk.files.insert(there.ino(), fs::read(&path).unwrap());
@@ -68,9 +72,10 @@ pub(crate) fn cut(to: &Path) {
 impl Disk {
     fn leave(&self, dir: u64, to: &Path) {
         fs::create_dir(to).unwrap();
-        for (name, ino) in &self.dirs[&dir] {
+        // One never synced is there with nothing in it.
+        for (name, (ino, is_dir)) in self.dirs.get(&dir).into_iter().flatten() {
             let to = to.join(name);
-            if self.dirs.contains_key(ino) {
+            if *is_dir {
                 self.leave(*ino, &to);
             } else {
                 // A name can get there without the bytes.

@@ -301,8 +301,7 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
             r#"{"site":"a","generation":"00000000-0000-0000-0000-000000000000","number":1,"previous":null,"bytes":1,"unpacked_bytes":1,"records":1,"sha384":"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","time_ms":0}"#,
             r#"{"site":"a","generation":"00000000-0000-0000-0000-000000000000","count":1,"time_ms":0,"last":9,"kept":[[1,2],[4,9]],"not_picked_up":0}"#,
             r#"{"key":"k","timestamp_ms":1,"format":"json","headers":[{"name":"a","text":"b"},{"name":"c","base64":"/w=="}],"json":{"a":[1,null]}}"#,
-            r#"{"format":"json","text":"a
-b"}"#,
+            r#"{"format":"json","text":"a\nb"}"#,
         ]
         .map(|text| text.as_bytes().to_vec())
         .into(),

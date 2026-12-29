@@ -4,7 +4,7 @@ The transport layer is the boundary between an app and any message-carrying back
 
 | Fact | Value |
 | --- | --- |
-| Backends | Kafka, gRPC, HTTP, file, pipe, memory, syslog, OTLP, one-way UDP |
+| Backends | Kafka, gRPC, HTTP, file, pipe, memory, syslog, OTLP, one-way UDP, signed files |
 | Picked by | config, at start |
 | Features | `transport-<name>`, one per backend |
 | Dispatch | `AnySender` and `AnyReceiver` enums |
@@ -130,6 +130,7 @@ provenance.
 | OTLP | No-op -- `release` answers a held request |
 | Pipe | No-op -- stdin cannot be read again |
 | UDP | No-op -- nothing goes back to the sender |
+| Signed files | Finishes a file once all its records are committed |
 
 ### Releasing and closing
 
@@ -137,7 +138,7 @@ provenance.
 
 A source that can hold its acknowledgement exposes `ack_control()` (`AckControl`: `enabled`, `arm`, `held`) and names a `hold_deadline` where a sender waits on it. Kafka armed commits each partition only up to its lowest offset not yet released, so releases may arrive in any order. The `BatchEngine` pipeline builder drives all of this ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md)), and a hand-rolled loop uses `SourceAck`.
 
-Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka, gRPC, OTLP, HTTP and file are ack-capable, HTTP and file only with the section present. Pipe, memory, syslog and UDP have nothing to hold, so under those four the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
+Each ack-capable backend reads `acknowledgements.enabled` (default `true`) from `<key>.<type>.acknowledgements`, beside its own section. Only Kafka, gRPC, OTLP, HTTP, file and signed files are ack-capable, HTTP and file only with the section present. Signed files don't open with it off. Pipe, memory, syslog and UDP have nothing to hold, so under those four the section has no effect and the factory warns once per backend ([../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it)).
 
 After `close()` on a receiver, `recv` returns the records the source had acknowledged to their senders, then `TransportError::Closed`. A receiving service therefore shuts down with `close()`, then `recv` until `Closed`, then its final flush, and the `BatchEngine` run loops do this at shutdown ([../pipeline/batch-engine-run-loops.md](../pipeline/batch-engine-run-loops.md#shutdown)).
 
@@ -239,7 +240,7 @@ The public items of the `transport` module, each with its job.
 
 `send_batch_each` returns one `SendResult` per record in record order, so a caller dead-letters a record answered `Reject` or `FilteredDlq` and sends again the records left unsent. `send_batch_by` returns `Backpressured` once the `tokio::time::Instant` deadline passes, and every transport must report `delivery_guarantee()`. `HoldLadder` is covered in [backends-grpc-holds.md](backends-grpc-holds.md#hold-ladder) and `SendResult`'s `Ok`, `Backpressured`, `RetryAfter`, `Reject`, `FilteredDlq` and `Fatal` in [custom.md](custom.md#what-a-send-answers). `TransportConfig`'s `delivery: ack | flush | none` (default `ack`) rejects a sender below it.
 
-`TransportType` is `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http`, `Syslog`, `Udp`, `Otlp` or `Custom(name)`. An app's own sender is built from config by type name with `register_sender(name, constructor)`, as `AnySender::Custom` over `DynTransportSender` ([custom.md](custom.md)).
+`TransportType` is `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http`, `Syslog`, `Udp`, `SignedFiles`, `Otlp` or `Custom(name)`. An app's own sender is built from config by type name with `register_sender(name, constructor)`, as `AnySender::Custom` over `DynTransportSender` ([custom.md](custom.md)).
 
 Source: [../../src/transport/](../../src/transport/) -- particularly
 [mod.rs](../../src/transport/mod.rs),

@@ -359,7 +359,12 @@ fn a_reader_set_back_reads_again_what_it_finished_since() {
 fn finished_files_hold_up_no_new_one() {
     let link = Link::new(&["a"]);
     let mut sender = link.sender("a");
-    for _ in 0..70 {
+    for number in 1..=70 {
+        if number == 70 {
+            let mut cp = Command::new("cp");
+            cp.arg("-r").args([link.path("a"), link.path("old")]);
+            assert!(cp.status().unwrap().success());
+        }
         sender.put(&block("x")).unwrap();
     }
     link.copy("a", |_| true);
@@ -370,6 +375,54 @@ fn finished_files_hold_up_no_new_one() {
     }
     let last = look(&mut reader);
     assert_eq!(numbers(&last), [69, 70]);
+    for checked in last {
+        finish(&mut reader, checked);
+    }
+    assert!(look(&mut reader).is_empty());
+
+    // Other content under the last number is found, behind 64 that are the same.
+    link.sender_in("a", "old").put(&block("y")).unwrap();
+    link.copy("old", |name| name.number == 70);
+    let given = (0..4)
+        .map(|_| look(&mut reader))
+        .find(|given| !given.is_empty());
+    let mut given = given.expect("the other content is never compared");
+    assert_eq!(numbers(&given), [70]);
+    assert_eq!(payloads(given.remove(0)), ["y0", "y1", "y2"]);
+}
+
+/// Files that a site didn't sign, more than are remembered, never keep one it
+/// signed waiting for long.
+#[test]
+fn forged_files_of_a_start_hold_up_no_signed_one() {
+    let link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    sender.put(&block("x")).unwrap();
+    link.copy("a", |_| true);
+    let mut reader = link.reader(LONG);
+    drain(&mut reader);
+    let signed = names(&link.path("a").join("outbox")).unwrap().remove(0);
+    // A list is taken before any file, the lowest first.
+    for number in 1..=1_100 {
+        let forged = Name {
+            part: Part::List,
+            number,
+            ..signed.clone()
+        };
+        fs::write(link.path("in").join(forged.to_string()), "{}").unwrap();
+    }
+    sender.put(&block("y")).unwrap();
+    link.copy("a", |name| name.number == 2);
+    let mut looks = 1;
+    let given = loop {
+        let given = look(&mut reader);
+        if !given.is_empty() {
+            break given;
+        }
+        looks += 1;
+        assert!(looks < 40, "the forged files keep every place");
+    };
+    assert_eq!(numbers(&given), [2]);
 }
 
 /// A sender set back to an old copy of its state uses numbers again. What it
@@ -578,10 +631,14 @@ async fn a_restart_reads_what_was_not_released() {
     link.copy("a", |_| true);
     let config = link.config();
     let mut released = Vec::new();
+    let mut stale = Vec::new();
     while released.len() < 60 {
         let receiver = SignedFileReceiver::open(&config).await.unwrap();
         // The first file is kept, unless it is the last there is.
         let kept = some(&receiver).await;
+        // Tokens of the reader before name nothing of this one's.
+        receiver.commit(&stale).await.unwrap();
+        stale.clone_from(&kept.commit_tokens);
         let mut batch = receiver.recv(3).await.unwrap();
         if batch.records.is_empty() {
             batch = kept;

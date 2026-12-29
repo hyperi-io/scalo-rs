@@ -113,6 +113,10 @@ impl SignedFilesConfig {
         if self.signing_key_file.as_os_str().is_empty() {
             return bad("signing_key_file is required");
         }
+        let pickup = self.pickup_path.as_ref();
+        if pickup.is_some_and(|to| to.as_os_str().is_empty()) {
+            return bad("pickup_path must not be empty");
+        }
         if !(64 * 1024..=1 << 40).contains(&self.max_unpacked_bytes) {
             return bad("max_unpacked_bytes must be 65536 to 1099511627776");
         }

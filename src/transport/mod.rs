@@ -79,7 +79,7 @@ pub mod codec;
     feature = "transport-syslog",
     feature = "transport-udp",
     feature = "transport-otlp",
-    feature = "transport-signed-files"
+    all(feature = "transport-signed-files", unix)
 ))]
 mod core;
 mod custom;
@@ -93,7 +93,7 @@ pub mod hold;
 mod in_flight;
 #[cfg(any(
     feature = "transport-udp",
-    feature = "transport-signed-files",
+    all(feature = "transport-signed-files", unix),
     all(
         any(feature = "transport-http", feature = "transport-otlp"),
         feature = "http-server"

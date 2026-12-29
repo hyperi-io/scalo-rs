@@ -791,7 +791,7 @@ fn wasm(registry: &MetricRegistry) {
     feature = "transport-syslog",
     feature = "transport-proxy",
     feature = "transport-udp",
-    feature = "transport-signed-files",
+    all(feature = "transport-signed-files", unix),
     feature = "dlq",
     feature = "dlq-http",
     feature = "io",
@@ -872,16 +872,6 @@ mod tests {
                 "consumer_lag",
                 "consumer_partitions_assigned",
                 "consumer_rebalance_total",
-            ],
-        ),
-        // The signed files reader's totals, named by their callers.
-        (
-            "transport/signed_files/reader.rs",
-            "metric",
-            &[
-                "signed_files_conflicts_total",
-                "signed_files_read_total",
-                "signed_files_rejected_total",
             ],
         ),
         // The UDP receiver's totals, named by their callers.

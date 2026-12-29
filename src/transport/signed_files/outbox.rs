@@ -18,7 +18,7 @@
 //! `outbox/`. A restart finishes a move that was cut short.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,10 +33,11 @@ use uuid::Uuid;
 
 use super::format::{Hash, List, Manifest, Name, Part, write_line};
 use super::keys::SigningKey;
+use super::ledger::{HIGHEST, Runs};
 use super::pickup::Pickup;
 use crate::clock::epoch_millis;
 use crate::compression::{Codec, Compression};
-use crate::io::{sync_dir, sync_file, sync_to_root, write_durable};
+use crate::io::{lock_dir, sync_dir, sync_file, sync_to_root, write_durable};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::work_batch::Record;
 
@@ -55,13 +56,13 @@ pub(super) enum Stop {
     #[error("the disk has no room for the next file")]
     NoRoom,
     #[error(transparent)]
-    Disk(#[from] io::Error),
+    Disk(io::Error),
     #[error(transparent)]
     Transport(#[from] TransportError),
 }
 
-impl Stop {
-    fn of(error: io::Error) -> Self {
+impl From<io::Error> for Stop {
+    fn from(error: io::Error) -> Self {
         match error.kind() {
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoRoom,
             _ => Self::Disk(error),
@@ -78,9 +79,10 @@ struct State {
     lists: u64,
 }
 
-/// A data file in `outbox/`.
+/// A file in `outbox/`.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
+    /// Its data and its manifest.
     bytes: u64,
     time_ms: i64,
 }
@@ -100,10 +102,13 @@ pub(super) struct Outbox {
     /// A file that has its number and may not be in `outbox/` yet.
     unfinished: Option<(State, Kept)>,
     kept: BTreeMap<u64, Kept>,
+    /// The bytes of `kept`.
+    held: u64,
     /// The last number copied for pickup, `u64::MAX` where nothing copies.
     picked_up: Arc<AtomicU64>,
-    /// The directory's own lock, which a deleted lock file can't let go of.
-    _lock: File,
+    /// The directory's own lock, which a deleted lock file can't let go of. The
+    /// pickup copies share it.
+    lock: Arc<File>,
 }
 
 impl Outbox {
@@ -121,14 +126,8 @@ impl Outbox {
             fs::create_dir_all(root.join(dir)).map_err(disk)?;
         }
         sync_to_root(&root, sync_dir).map_err(disk)?;
-        let lock = File::open(&root).map_err(disk)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(fail("another sender has this directory".into()));
-            }
-            Err(TryLockError::Error(e)) => return Err(disk(e)),
-        }
+        let lock = lock_dir(&root).map_err(disk)?;
+        let lock = lock.ok_or_else(|| fail("another sender has this directory".into()))?;
         let there = names(&root.join(OUTBOX)).map_err(disk)?;
         let state = match fs::read(root.join(STATE)) {
             Ok(text) => serde_json::from_slice(&text)
@@ -171,8 +170,9 @@ impl Outbox {
             state,
             unfinished: None,
             kept: BTreeMap::new(),
+            held: 0,
             picked_up,
-            _lock: lock,
+            lock: Arc::new(lock),
         };
         this.recover(&there).map_err(disk)?;
         Ok(this)
@@ -189,11 +189,14 @@ impl Outbox {
             }
         }
         self.publish(last)?;
-        let has = |number, part| {
-            self.dir(OUTBOX)
-                .join(self.name(number, part).to_string())
-                .metadata()
-                .ok()
+        self.prune_lists()?;
+        let has = |number, part| -> io::Result<Option<Metadata>> {
+            let path = self.dir(OUTBOX).join(self.name(number, part).to_string());
+            match path.metadata() {
+                Ok(there) => Ok(Some(there)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
         };
         let mut numbers: Vec<u64> = there
             .iter()
@@ -203,13 +206,14 @@ impl Outbox {
         numbers.extend((last > 0).then_some(last));
         numbers.sort_unstable();
         numbers.dedup();
-        let mut kept = BTreeMap::new();
+        let (mut kept, mut held) = (BTreeMap::new(), 0);
         for number in numbers {
-            match (has(number, Part::Data), has(number, Part::Manifest)) {
-                (Some(data), Some(_)) => {
+            match (has(number, Part::Data)?, has(number, Part::Manifest)?) {
+                (Some(data), Some(manifest)) => {
                     let time = data.modified()?.duration_since(UNIX_EPOCH);
                     let time_ms = time.map_or(0, |t| i64::try_from(t.as_millis()).unwrap_or(0));
-                    let bytes = data.len();
+                    let bytes = data.len() + manifest.len();
+                    held += bytes;
                     kept.insert(number, Kept { bytes, time_ms });
                 }
                 // Its manifest went first.
@@ -224,7 +228,7 @@ impl Outbox {
                 ),
             }
         }
-        self.kept = kept;
+        (self.kept, self.held) = (kept, held);
         Ok(())
     }
 
@@ -244,30 +248,66 @@ impl Outbox {
     /// Write `records` as files. Those of a file that isn't finished go again
     /// under another number.
     pub(super) fn put(&mut self, mut records: &[Record]) -> Result<(), Stop> {
+        self.finish()?;
+        // Before the first file and not between them, so none of the block goes.
+        self.prune()?;
+        if self.is_over() {
+            return Err(Stop::NoRoom);
+        }
         while !records.is_empty() {
-            self.finish().map_err(Stop::of)?;
             let written = self.write_file(records)?;
             records = &records[written..];
+            self.finish()?;
         }
-        self.finish().map_err(Stop::of)
+        Ok(())
+    }
+
+    /// Whether what is kept is over `max_kept_bytes`. After a prune it is where
+    /// the oldest file isn't copied for pickup yet.
+    fn is_over(&self) -> bool {
+        let max = self.settings.max_kept_bytes;
+        max.is_some_and(|max| self.held > max)
     }
 
     /// Make the next file from as many records as fit it, up to where it has
     /// its number. Returns how many it took.
     fn write_file(&mut self, records: &[Record]) -> Result<usize, Stop> {
-        self.prune()?;
-        self.reserve().map_err(Stop::of)?;
         let number = self.state.last + 1;
-        let staged = self.dir(STAGED);
-        let data = staged.join(self.name(number, Part::Data).to_string());
-        fs::rename(self.settings.root.join(RESERVE), &data)?;
+        if number > HIGHEST {
+            let what =
+                format!("signed files: numbers go up to {HIGHEST}, so start a new directory");
+            return Err(TransportError::Config(what).into());
+        }
+        self.reserve()?;
+        let paths = [Part::Data, Part::Manifest].map(|part| {
+            let name = self.name(number, part).to_string();
+            self.dir(STAGED).join(name)
+        });
+        let staged = self.stage(number, &paths, records).inspect_err(|_| {
+            // They hold the disk space until they are gone.
+            for path in &paths {
+                let _ = remove(path);
+            }
+        });
+        let (unfinished, taken) = staged?;
+        // From here the number may be on disk as this file's, so it stays its.
+        self.unfinished = Some(unfinished);
+        Ok(taken)
+    }
+
+    /// Write and sync the data and the manifest of file `number` at `paths`.
+    fn stage(
+        &self,
+        number: u64,
+        [data, manifest]: &[PathBuf; 2],
+        records: &[Record],
+    ) -> Result<((State, Kept), usize), Stop> {
+        fs::rename(self.settings.root.join(RESERVE), data)?;
         step()?;
-        let (body, taken) = self.write_data(&data, records).inspect_err(|_| {
-            // It holds the disk space until it is gone.
-            let _ = remove(&data);
-        })?;
+        let (body, taken) = self.write_data(data, records)?;
         step()?;
-        let manifest = Manifest {
+        let time_ms = epoch_millis();
+        let sealed = Manifest {
             site: self.state.site.clone(),
             generation: self.state.generation,
             number,
@@ -276,24 +316,19 @@ impl Outbox {
             unpacked_bytes: body.unpacked,
             records: taken as u64,
             sha384: body.sha384,
-            time_ms: epoch_millis(),
-        };
-        let path = staged.join(self.name(number, Part::Manifest).to_string());
-        write_synced(&path, &manifest.seal(&self.key)?).map_err(Stop::of)?;
-        sync_dir(&staged)?;
+            time_ms,
+        }
+        .seal(&self.key)?;
+        write_synced(manifest, &sealed)?;
+        sync_dir(&self.dir(STAGED))?;
         step()?;
-        // From here the number may be on disk as this file's, so it stays its.
         let state = State {
             last: number,
             last_sha384: Some(body.sha384),
             ..self.state.clone()
         };
-        let kept = Kept {
-            bytes: body.bytes,
-            time_ms: manifest.time_ms,
-        };
-        self.unfinished = Some((state, kept));
-        Ok(taken)
+        let bytes = body.bytes + sealed.len() as u64;
+        Ok(((state, Kept { bytes, time_ms }), taken))
     }
 
     /// Fill the file at `path`, the reserve until now, and sync it.
@@ -310,7 +345,7 @@ impl Outbox {
         let mut encoder = Compression::new(Codec::Zstd).encoder(hashed)?;
         for record in records {
             line.clear();
-            write_line(record, &mut line).map_err(io::Error::from)?;
+            write_line(record, &mut line)?;
             let len = line.len() as u64;
             if unpacked + len > self.settings.max_unpacked_bytes {
                 if taken > 0 {
@@ -319,14 +354,14 @@ impl Outbox {
                 // The sender looks for these first.
                 return Err(too_large(line.len()).into());
             }
-            encoder.write_all(&line).map_err(Stop::of)?;
+            encoder.write_all(&line)?;
             unpacked += len;
             taken += 1;
         }
-        let Hashed { file, sha, bytes } = encoder.finish().map_err(Stop::of)?;
+        let Hashed { file, sha, bytes } = encoder.finish()?;
         // The rest of the reserve.
         file.set_len(bytes)?;
-        sync_file(&file, path).map_err(Stop::of)?;
+        sync_file(&file, path)?;
         let body = Body {
             bytes,
             unpacked,
@@ -343,6 +378,7 @@ impl Outbox {
         save(&self.settings.root, &state)?;
         step()?;
         self.publish(state.last)?;
+        self.held += kept.bytes;
         self.kept.insert(state.last, kept);
         self.state = state;
         self.unfinished = None;
@@ -392,12 +428,9 @@ impl Outbox {
         let picked_up = self.picked_up.load(Ordering::Acquire);
         let keep_ms = i64::try_from(self.settings.keep.as_millis()).unwrap_or(i64::MAX);
         let before = epoch_millis().saturating_sub(keep_ms);
-        let mut held: u64 = self.kept.values().map(|kept| kept.bytes).sum();
-        while let Some(oldest) = self.kept.first_entry() {
-            let (number, kept) = (*oldest.key(), *oldest.get());
+        while let Some((&number, &kept)) = self.kept.first_key_value() {
             let is_old = kept.time_ms < before;
-            let is_over = self.settings.max_kept_bytes.is_some_and(|max| held > max);
-            if number > picked_up || !(is_old || is_over) {
+            if number > picked_up || !(is_old || self.is_over()) {
                 break;
             }
             // The manifest first: data alone is a file nobody uses.
@@ -406,7 +439,7 @@ impl Outbox {
                 remove(&self.dir(OUTBOX).join(name))?;
             }
             self.kept.remove(&number);
-            held -= kept.bytes;
+            self.held -= kept.bytes;
             if !is_old {
                 metrics::counter!("signed_files_dropped_early_total").increment(1);
                 tracing::warn!(
@@ -421,32 +454,55 @@ impl Outbox {
 
     /// Sign and write the next list.
     pub(super) fn list(&mut self) -> Result<(), Stop> {
-        self.finish().map_err(Stop::of)?;
+        self.finish()?;
         let state = State {
             lists: self.state.lists + 1,
             ..self.state.clone()
         };
-        save(&self.settings.root, &state).map_err(Stop::of)?;
+        save(&self.settings.root, &state)?;
         self.state = state;
         step()?;
         let count = self.state.lists;
+        let mut kept = Runs::default();
+        for &number in self.kept.keys() {
+            kept.insert(number, number);
+        }
         let list = List {
             site: self.state.site.clone(),
             generation: self.state.generation,
             count,
             time_ms: epoch_millis(),
             last: self.state.last,
-            kept: runs(self.kept.keys().copied()),
+            kept: kept.iter().collect(),
             not_picked_up: self.not_picked_up(),
         };
         let (staged, outbox) = (self.dir(STAGED), self.dir(OUTBOX));
         let name = self.name(count, Part::List).to_string();
-        write_synced(&staged.join(&name), &list.seal(&self.key)?).map_err(Stop::of)?;
-        step()?;
-        fs::rename(staged.join(&name), outbox.join(&name))?;
+        let staged = staged.join(&name);
+        let sealed = list.seal(&self.key)?;
+        let publish = || {
+            write_synced(&staged, &sealed)?;
+            step()?;
+            fs::rename(&staged, outbox.join(&name))
+        };
+        publish().inspect_err(|_| {
+            // Its count is used, so no later list takes its place.
+            let _ = remove(&staged);
+        })?;
         sync_dir(&outbox)?;
-        if let Some(old) = count.checked_sub(KEPT_LISTS).filter(|old| *old > 0) {
-            remove(&outbox.join(self.name(old, Part::List).to_string()))?;
+        self.prune_lists()?;
+        Ok(())
+    }
+
+    /// Remove every list before the newest [`KEPT_LISTS`], one a stop left
+    /// included.
+    fn prune_lists(&self) -> io::Result<()> {
+        let outbox = self.dir(OUTBOX);
+        for name in names(&outbox)? {
+            if name.part == Part::List && name.number.saturating_add(KEPT_LISTS) <= self.state.lists
+            {
+                remove(&outbox.join(name.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -461,9 +517,18 @@ impl Outbox {
     }
 
     /// The job that copies this outbox to the folder `to`.
-    pub(super) fn pickup(&self, to: PathBuf, last: Arc<AtomicU64>) -> io::Result<Pickup> {
+    pub(super) fn pickup(&self, to: PathBuf) -> io::Result<Pickup> {
         let root = &self.settings.root;
-        Pickup::open(root, self.dir(OUTBOX), to, self.state.generation, last)
+        let last = Arc::clone(&self.picked_up);
+        let lock = Arc::clone(&self.lock);
+        Pickup::open(
+            root,
+            self.dir(OUTBOX),
+            to,
+            self.state.generation,
+            last,
+            lock,
+        )
     }
 
     /// Files here that a pickup copy has not been made of.
@@ -479,18 +544,6 @@ fn too_large(bytes: usize) -> TransportError {
         bytes,
         detail: "over max_unpacked_bytes".into(),
     }
-}
-
-/// The first and last of each run of numbers in a row.
-fn runs(numbers: impl Iterator<Item = u64>) -> Vec<(u64, u64)> {
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for number in numbers {
-        match runs.last_mut() {
-            Some((_, last)) if *last + 1 == number => *last = number,
-            _ => runs.push((number, number)),
-        }
-    }
-    runs
 }
 
 /// What a data file turned out to hold.
@@ -533,13 +586,13 @@ fn save(root: &Path, state: &State) -> io::Result<()> {
     write_durable(&root.join(STATE), &serde_json::to_vec(state)?)
 }
 
-pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     sync_file(&file, path)
 }
 
-pub(super) fn remove(path: &Path) -> io::Result<()> {
+fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),

@@ -23,7 +23,7 @@ The last column says whether the backend holds its source acknowledgement. File 
 - Syslog sends to receivers over TCP, TLS, UDP and RELP, and listens over TCP, TLS and UDP ([syslog.md](syslog.md)).
 - OTLP sends log records, and an SDK's metrics through `OtlpMetricExporter`, to an OpenTelemetry collector ([otlp.md](otlp.md)). It receives logs as a transport, and all three signals through a service the app mounts ([otlp-receiving.md](otlp-receiving.md)).
 - One-way UDP confirms nothing, so its sender needs `delivery: none` ([udp.md](udp.md)).
-- Signed files build on Linux and macOS. Their sender needs `delivery: flush` ([signed-files.md](signed-files.md)).
+- Signed files build on Linux and macOS. Their sender needs `delivery: flush` or `none` ([signed-files.md](signed-files.md)).
 
 A source that holds its acknowledgement releases it only once its records are delivered. See [../pipeline/acknowledgements.md](../pipeline/acknowledgements.md#which-sources-hold-it).
 
@@ -110,7 +110,7 @@ Source: [../../src/transport/pipe.rs](../../src/transport/pipe.rs).
 
 ## Filter wiring
 
-Every backend reads `filters_in` and `filters_out` from its own config section (for syslog, OTLP and UDP `filters_in` goes in the `listen` section) and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
+Every backend reads `filters_in` and `filters_out` from its own config section (for syslog, OTLP, UDP and signed files `filters_in` goes in the `listen` section) and instantiates a [`TransportFilterEngine`](filter-engine.md) at construction. No backend-specific filter code -- the engine is the same across all backends. A backend with no filters configured skips the engine, and Tier-1 filters run without [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md).
 
 ---
 

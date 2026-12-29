@@ -166,14 +166,15 @@ impl Ledger {
             Err(e) if e.kind() == ErrorKind::NotFound && slots.metadata()?.len() == 0 => {
                 let book = Book::default();
                 save(&dir, &book)?;
-                if let Some(parent) = dir.parent() {
-                    sync_dir(parent)?;
-                }
                 book
             }
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(unreadable(&dir, &e)),
             Err(e) => return Err(e),
         };
+        // Each time, since the open that made the directory can have failed here.
+        if let Some(parent) = dir.parent() {
+            sync_dir(parent)?;
+        }
         let finished = read_slots(&dir, &slots)?;
         let mut settled = finished.clone();
         for closed in &book.closed {
@@ -190,8 +191,19 @@ impl Ledger {
             settled,
             other,
         };
-        let finished = &this.finished;
-        this.book.begun.retain(|n, _| !finished.contains(*n));
+        // A finish is saved in the book with the change after it.
+        let mut begun = std::mem::take(&mut this.book.begun);
+        for (&number, files) in &mut begun {
+            let mut left = Vec::with_capacity(files.len());
+            for &sha384 in files.iter() {
+                if !this.is_read(number, sha384)? {
+                    left.push(sha384);
+                }
+            }
+            *files = left;
+        }
+        begun.retain(|_, files| !files.is_empty());
+        this.book.begun = begun;
         Ok(this)
     }
 
@@ -204,11 +216,15 @@ impl Ledger {
         Ok(())
     }
 
+    /// Whether every record of this file has been released.
+    fn is_read(&self, number: u64, sha384: Hash) -> io::Result<bool> {
+        Ok(self.finished.contains(number)
+            && (self.other.contains(&(number, sha384)) || self.slot(number)? == Some(sha384)))
+    }
+
     pub(super) fn standing(&self, number: u64, sha384: Hash) -> io::Result<Standing> {
         if self.finished.contains(number) {
-            let is_known =
-                self.slot(number)? == Some(sha384) || self.other.contains(&(number, sha384));
-            return Ok(if is_known {
+            return Ok(if self.is_read(number, sha384)? {
                 Standing::Finished
             } else {
                 Standing::Conflict
@@ -235,15 +251,15 @@ impl Ledger {
     /// and a second try writes it again.
     pub(super) fn finish(&mut self, number: u64, sha384: Hash) -> io::Result<()> {
         if self.finished.contains(number) {
-            if self.standing(number, sha384)? == Standing::Finished {
-                return Ok(());
+            if !self.is_read(number, sha384)? {
+                // The newline before it ends a line that a full disk cut short.
+                let other = serde_json::to_string(&Other { number, sha384 })?;
+                self.others.write_all(format!("\n{other}\n").as_bytes())?;
+                step()?;
+                sync_file(&self.others, &self.dir.join(CONFLICTS))?;
+                self.other.insert((number, sha384));
             }
-            let mut line = serde_json::to_vec(&Other { number, sha384 })?;
-            line.push(b'\n');
-            self.others.write_all(&line)?;
-            step()?;
-            sync_file(&self.others, &self.dir.join(CONFLICTS))?;
-            self.other.insert((number, sha384));
+            self.end(number, sha384);
             return Ok(());
         }
         let place = place(number).ok_or(ErrorKind::InvalidInput)?;
@@ -252,19 +268,38 @@ impl Ledger {
         sync_file(&self.slots, &self.dir.join(FINISHED))?;
         self.finished.insert(number, number);
         self.settled.insert(number, number);
-        // Saved with the next change, and dropped at open until then.
-        self.book.begun.remove(&number);
+        self.end(number, sha384);
         Ok(())
+    }
+
+    /// Forget that a file is begun. It's saved with the next change, and worked
+    /// out again at an open before that.
+    fn end(&mut self, number: u64, sha384: Hash) {
+        if let Some(files) = self.book.begun.get_mut(&number) {
+            files.retain(|file| *file != sha384);
+            if files.is_empty() {
+                self.book.begun.remove(&number);
+            }
+        }
     }
 
     /// Take the site's word that files up to `last` exist, and time their arrival
     /// from `now_ms`.
     pub(super) fn expect(&mut self, last: u64, now_ms: i64) -> io::Result<()> {
+        // A clock set back leaves times to come, which would hide what is missing
+        // until then. They are from now at the latest.
+        let is_ahead = |expected: &Expected| expected.since_ms > now_ms;
+        let was_set_back = self.book.expected.last().is_some_and(is_ahead);
         if last <= self.highest() {
-            return Ok(());
+            return if was_set_back {
+                self.change(|book| set_back(book, now_ms))
+            } else {
+                Ok(())
+            };
         }
         let ripe = self.ripe(now_ms);
         self.change(|book| {
+            set_back(book, now_ms);
             book.expected.drain(..ripe.saturating_sub(1));
             book.expected.push(Expected {
                 last,
@@ -343,6 +378,23 @@ impl Ledger {
         &self.finished
     }
 
+    /// The runs of finished numbers that have no other file still to be read.
+    pub(super) fn removable(&self) -> Vec<(u64, u64)> {
+        let mut runs = Vec::new();
+        for (mut first, last) in self.finished.iter() {
+            for (&number, _) in self.book.begun.range(first..=last) {
+                if number > first {
+                    runs.push((first, number - 1));
+                }
+                first = number + 1;
+            }
+            if first <= last {
+                runs.push((first, last));
+            }
+        }
+        runs
+    }
+
     pub(super) const fn is_accepted(&self) -> bool {
         self.book.is_accepted
     }
@@ -415,17 +467,12 @@ fn read_slots(dir: &Path, slots: &File) -> io::Result<Runs> {
 fn read_others(dir: &Path) -> io::Result<(File, HashSet<(u64, Hash)>)> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).create(true);
-    let mut file = options.open(dir.join(CONFLICTS))?;
+    let file = options.open(dir.join(CONFLICTS))?;
     let mut others = HashSet::new();
-    let mut is_whole = true;
     for line in BufReader::new(&file).split(b'\n') {
-        let other = serde_json::from_slice::<Other>(&line?);
-        is_whole = other.is_ok();
-        others.extend(other.ok().map(|other| (other.number, other.sha384)));
-    }
-    if !is_whole {
-        // Ends a line cut short, so the next one is whole.
-        file.write_all(b"\n")?;
+        // One cut short was never synced, so its file is read again.
+        let other = serde_json::from_slice::<Other>(&line?).ok();
+        others.extend(other.map(|other| (other.number, other.sha384)));
     }
     Ok((file, others))
 }
@@ -435,6 +482,13 @@ fn unreadable(dir: &Path, error: &dyn std::fmt::Display) -> io::Error {
     let what = format!("{} can't be read: {error}. Put it back", book.display());
     let what = format!("{what}, or remove the directory to read its files again");
     io::Error::new(ErrorKind::InvalidData, what)
+}
+
+/// Make no time in `book` later than `now_ms`.
+fn set_back(book: &mut Book, now_ms: i64) {
+    for expected in &mut book.expected {
+        expected.since_ms = expected.since_ms.min(now_ms);
+    }
 }
 
 fn save(dir: &Path, book: &Book) -> io::Result<()> {
@@ -520,6 +574,16 @@ mod tests {
         assert_eq!(ledger.standing(5, A).unwrap(), conflict);
         let runs: Vec<_> = ledger.finished().iter().collect();
         assert_eq!(runs, [(3, 3), (5, 5)]);
+        // The first is still to be read, so its number isn't for removal.
+        assert_eq!(ledger.removable(), [(3, 3)]);
+        drop(ledger);
+        let mut ledger = open(dir.path());
+        assert_eq!(ledger.removable(), [(3, 3)]);
+        ledger.finish(5, A).unwrap();
+        assert_eq!(ledger.removable(), [(3, 3), (5, 5)]);
+        drop(ledger);
+        let mut ledger = open(dir.path());
+        assert_eq!(ledger.removable(), [(3, 3), (5, 5)]);
         assert!(ledger.finish(HIGHEST + 1, A).is_err());
         assert!(ledger.finish(0, A).is_err());
     }
@@ -636,6 +700,21 @@ mod tests {
             let error = Ledger::open(dir.path().join("north-1.x"), HOUR).err();
             let error = error.map_or_default(|e| e.to_string());
             assert!(error.contains("book.json can't be read"), "{error}");
+        }
+    }
+
+    /// A clock set back holds off no number for longer than its hour.
+    #[test]
+    fn a_clock_set_back_hides_nothing_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = open(dir.path());
+        ledger.expect(3, 90 * HOUR_MS).unwrap();
+        assert_eq!(ledger.missing(HOUR_MS), []);
+        // What the site signs for next may be nothing later.
+        ledger.expect(2, 0).unwrap();
+        for ledger in [ledger, open(dir.path())] {
+            assert_eq!(ledger.missing(HOUR_MS - 1), []);
+            assert_eq!(ledger.missing(HOUR_MS), [(1, 3)]);
         }
     }
 

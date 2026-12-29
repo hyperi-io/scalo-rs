@@ -192,6 +192,10 @@ pub(super) fn trusted_root(path: Option<&std::path::Path>) -> Result<TrustedRoot
 
 /// `hex` as 32 bytes, or `None` when it isn't 64 hex digits.
 pub(super) fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
+    // Checked first, so a long one isn't decoded.
+    if hex.len() != 64 {
+        return None;
+    }
     crate::hex::decode(hex)?.try_into().ok()
 }
 

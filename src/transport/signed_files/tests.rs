@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -23,15 +24,31 @@ use super::outbox::steps::stop_after;
 use super::outbox::{Outbox, Settings, Stop, names};
 use super::{SignedFileSender, SignedFilesConfig};
 use crate::compression::{Codec, Compression};
-use crate::io::power;
+use crate::io::{power, sync_dir};
 use crate::transport::ack::DeadLetterReason;
+use crate::transport::delivery::DeliveryRequirement;
 use crate::transport::error::{TransportError, TransportResult};
+use crate::transport::factory::AnySender;
+#[cfg(feature = "expression")]
+use crate::transport::filter::{FilterAction, FilterRule};
 use crate::transport::traits::{TransportBase as _, TransportSender as _};
-use crate::transport::types::SendResult;
+use crate::transport::types::{SendResult, TransportConfig, TransportType};
 use crate::transport::work_batch::Record;
 
 const SITE: &str = "north-1";
 const HOUR: Duration = Duration::from_hours(1);
+
+/// The config section of a sender in `dir`, whose key it writes there.
+#[cfg(feature = "transport-all")]
+pub(crate) fn sender_section(dir: &Path) -> serde_json::Value {
+    let key = dir.join("signing.key");
+    fs::write(&key, pair().0).unwrap();
+    serde_json::json!({
+        "path": dir.join("signed"),
+        "site": SITE,
+        "signing_key_file": key,
+    })
+}
 
 /// A site's directory and its key pair.
 struct Site {
@@ -203,6 +220,10 @@ fn a_block_survives_a_stop_at_any_step() {
         let stopped = outbox.put(&block("b")).is_err();
         stop_after(None);
         assert_eq!(stopped, stops < 6, "the steps of a block");
+        if stops < 3 {
+            let staged = names(&site.path("files/staged")).unwrap();
+            assert_eq!(staged, [], "{what}: disk space held with no number");
+        }
         // A copy job may have taken what is there by now.
         seen.look(&site);
         if after != After::GoesOn {
@@ -213,10 +234,11 @@ fn a_block_survives_a_stop_at_any_step() {
             outbox = site.open();
             seen.look(&site);
         }
+        // Other content first, which shows a number used twice.
+        outbox.put(&block("c")).unwrap();
         if stopped {
             outbox.put(&block("b")).unwrap();
         }
-        outbox.put(&block("c")).unwrap();
         outbox.list().unwrap();
         seen.look(&site);
 
@@ -249,6 +271,9 @@ fn a_list_survives_a_stop_at_any_step() {
         if loses_power {
             site = site.cut();
         }
+        let list = site.newest_list(&site.path("files/outbox"));
+        let want = (if stopped { 1 } else { 2 }, 1, vec![(1, 1)]);
+        assert_eq!((list.count, list.last, list.kept), want, "{stops}");
         site.open().list().unwrap();
         let list = site.newest_list(&site.path("files/outbox"));
         assert_eq!(list.count, 3, "each counter is used once");
@@ -263,9 +288,25 @@ fn only_the_newest_lists_stay() {
     for _ in 0..50 {
         outbox.list().unwrap();
     }
-    let there = names(&site.path("files/outbox")).unwrap();
-    let counts: BTreeSet<u64> = there.iter().map(|name| name.number).collect();
-    assert!(counts.iter().copied().eq(3..=50), "{counts:?}");
+    let dir = site.path("files/outbox");
+    let counts = || -> BTreeSet<u64> {
+        let there = names(&dir).unwrap();
+        there.iter().map(|name| name.number).collect()
+    };
+    assert!(counts().iter().copied().eq(3..=50), "{:?}", counts());
+    // Ones that a stop left go at the next open.
+    drop(outbox);
+    let newest = names(&dir).unwrap().remove(0);
+    for number in [1, 2] {
+        let old = Name {
+            number,
+            ..newest.clone()
+        };
+        let old = dir.join(old.to_string());
+        fs::copy(dir.join(newest.to_string()), old).unwrap();
+    }
+    drop(site.open());
+    assert!(counts().iter().copied().eq(3..=50), "{:?}", counts());
 }
 
 #[test]
@@ -287,6 +328,38 @@ fn a_block_over_a_file_is_cut_into_several() {
         Stop::Transport(TransportError::MessageTooLarge { .. })
     );
     assert_eq!(outbox.last(), 3, "it takes no number");
+}
+
+/// A limit smaller than a block takes none of the block's own files, and holds
+/// the next block until they are copied.
+#[test]
+fn a_limit_under_a_block_keeps_the_whole_block() {
+    let site = Site::new();
+    let copied = Arc::new(AtomicU64::new(0));
+    let settings = || Settings {
+        max_kept_bytes: Some(1),
+        ..site.settings()
+    };
+    let mut outbox = site.open_with(settings(), &copied).unwrap();
+    let records: Vec<Record> = (0..5_u8).map(|n| record(vec![b'a' + n; 30_000])).collect();
+    let numbers = || -> Vec<u64> {
+        let files = site.read(&site.path("files/outbox"));
+        files.into_keys().collect()
+    };
+    for mark in [0, u64::MAX] {
+        copied.store(mark, Ordering::Relaxed);
+        outbox.put(&records).unwrap();
+        let last = outbox.last();
+        assert_eq!(numbers(), [last - 2, last - 1, last], "copied to {mark}");
+        copied.store(last - 1, Ordering::Relaxed);
+        std::assert_matches!(outbox.put(&block("b")), Err(Stop::NoRoom));
+        assert_eq!((numbers(), outbox.last()), (vec![last], last));
+        // A restart counts them the same.
+        drop(outbox);
+        outbox = site.open_with(settings(), &copied).unwrap();
+        std::assert_matches!(outbox.put(&block("b")), Err(Stop::NoRoom));
+        copied.store(last, Ordering::Relaxed);
+    }
 }
 
 /// Set the age of every data file in the outbox.
@@ -317,12 +390,13 @@ fn files_go_once_old_or_over_the_limit_and_copied() {
         }
         drop(outbox);
         age(&site, by);
-        let first = names(&site.path("files/outbox")).unwrap();
-        let first = first.iter().find(|name| name.part == Part::Data).unwrap();
-        let first = site.path("files/outbox").join(first.to_string());
-        let bytes = first.metadata().unwrap().len();
+        let last = names(&site.path("files/outbox")).unwrap();
+        let last = last.iter().filter(|name| name.number == 3);
+        let last = last.map(|name| site.path("files/outbox").join(name.to_string()));
+        let bytes: u64 = last.map(|file| file.metadata().unwrap().len()).sum();
         let settings = Settings {
-            max_kept_bytes: is_limited.then_some(bytes + 4),
+            // Two files' sizes can differ by a few bytes.
+            max_kept_bytes: is_limited.then_some(bytes + 100),
             ..site.settings()
         };
         let copied = Arc::new(AtomicU64::new(copied));
@@ -334,8 +408,10 @@ fn files_go_once_old_or_over_the_limit_and_copied() {
             let numbers: BTreeSet<u64> = of.map(|name| name.number).collect();
             assert!(numbers.iter().copied().eq(first_left..4), "{numbers:?}");
         }
-        outbox.put(&block("d")).unwrap();
-        assert_eq!(outbox.last(), 4, "numbers go on");
+        let is_full = is_limited && first_left < 3;
+        let put = outbox.put(&block("d"));
+        assert_eq!(matches!(put, Err(Stop::NoRoom)), is_full, "{put:?}");
+        assert_eq!(outbox.last(), if is_full { 3 } else { 4 });
     }
 }
 
@@ -400,47 +476,63 @@ fn a_directory_its_state_does_not_know_does_not_open() {
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file
-/// the tool took does not come back.
+/// the tool took does not come back. The mark is never ahead of the copies, on
+/// a disk that lost its power either.
 #[test]
 fn pickup_copies_survive_a_stop_at_any_step() {
-    let mut stops = 0;
+    let (mut stops, mut loses_power) = (0, false);
     loop {
-        let site = Site::new();
-        let to = site.path("pickup");
+        let mut site = Site::new();
+        let mut to = site.path("pickup");
         fs::create_dir(&to).unwrap();
+        power::watch(site.dir.path());
         let copied = Arc::new(AtomicU64::new(0));
         let mut outbox = site.open_with(site.settings(), &copied).unwrap();
         outbox.put(&block("a")).unwrap();
-        outbox
-            .pickup(to.clone(), Arc::clone(&copied))
-            .unwrap()
-            .run()
-            .unwrap();
+        outbox.pickup(to.clone()).unwrap().run().unwrap();
         // The tool takes the first file.
         let taken = names(&to).unwrap();
         assert_eq!(taken.len(), 2);
         for name in taken {
             fs::remove_file(to.join(name.to_string())).unwrap();
         }
+        sync_dir(&to).unwrap();
         outbox.put(&block("b")).unwrap();
         outbox.put(&block("c")).unwrap();
         outbox.list().unwrap();
         assert_eq!(outbox.not_picked_up(), 2);
-        let mut pickup = outbox.pickup(to.clone(), Arc::clone(&copied)).unwrap();
+        let mut pickup = outbox.pickup(to.clone()).unwrap();
         stop_after(Some(stops));
         let stopped = pickup.run().is_err();
         stop_after(None);
+        let left = fs::read_dir(&to).unwrap().map(Result::unwrap);
+        let left = left.filter(|file| file.file_name().as_encoded_bytes()[0] == b'.');
+        assert_eq!(left.count(), 0, "{stops}: a part of a file is left");
+        if loses_power {
+            drop((outbox, pickup));
+            site = site.cut();
+            to = site.path("pickup");
+            outbox = site.open_with(site.settings(), &copied).unwrap();
+            pickup = outbox.pickup(to.clone()).unwrap();
+        }
         let mark = copied.load(Ordering::Relaxed);
-        assert!(site.read(&to).len() as u64 >= mark - 1, "the mark is ahead");
-        let mut pickup = outbox.pickup(to.clone(), Arc::clone(&copied)).unwrap();
+        let there = site.read(&to);
+        let has_all = (2..=mark).all(|number| there.contains_key(&number));
+        assert!(has_all, "{stops}: the mark is ahead");
+        drop(pickup);
+        let mut pickup = outbox.pickup(to.clone()).unwrap();
         pickup.run().unwrap();
-        assert!(site.read(&to).keys().copied().eq(2..=3), "{stops}");
+        assert!(site.read(&to).into_keys().eq(2..=3), "{stops}");
         assert_eq!(site.newest_list(&to).last, 3);
         assert_eq!(outbox.not_picked_up(), 0);
-        if !stopped {
+        if stopped {
+            stops += 1;
+        } else if loses_power {
             break;
+        } else {
+            assert_eq!(stops, 10, "two for each of the five files");
+            (stops, loses_power) = (0, true);
         }
-        stops += 1;
     }
     assert_eq!(stops, 10, "two for each of the five files");
 }
@@ -500,17 +592,71 @@ async fn a_sender_writes_blocks_and_closes_with_a_list() {
 async fn a_send_given_up_on_leaves_whole_files() {
     let site = Site::new();
     let sender = SignedFileSender::open(&site.config()).await.unwrap();
-    for n in 0..20 {
-        let records = block(&format!("a{n}-"));
-        let wait = Duration::from_micros(n * 200);
-        let _ = tokio::time::timeout(wait, sender.send_batch(&records)).await;
-        assert!(sender.send_batch(&records).await.is_ok());
+    // After its first list the clock leaves the files alone for this test.
+    let has_list = || names(&site.path("files/outbox")).is_ok_and(|names| !names.is_empty());
+    while !has_list() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(sender.send_batch(&block("a")).await.is_ok());
+    let mut want = vec!["a0", "a1", "a2"];
+    for (given_up, next) in [("b", "c"), ("d", "e")] {
+        let records = block(given_up);
+        let mut send = Box::pin(sender.send_batch(&records));
+        // One poll starts the write.
+        let polled = std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "{given_up}: nothing to give up on");
+        drop(send);
+        assert!(sender.send_batch(&block(next)).await.is_ok());
+        for records in [records, block(next)] {
+            let texts = records.into_iter().map(|record| record.payload);
+            want.extend(texts.map(|text| &*String::from_utf8(text.to_vec()).unwrap().leak()));
+        }
     }
     sender.close().await.unwrap();
-    let sent: BTreeSet<Bytes> = payloads(&site, "files/outbox").into_iter().collect();
-    assert_eq!(sent.len(), 60);
-    let list = site.newest_list(&site.path("files/outbox"));
-    assert_eq!(list.kept, [(1, list.last)]);
+    assert_eq!(payloads(&site, "files/outbox"), want);
+}
+
+/// A record that a rule drops is dropped, whatever its size.
+#[cfg(feature = "expression")]
+#[tokio::test]
+async fn a_dropped_record_is_no_dead_letter() {
+    let site = Site::new();
+    let config = SignedFilesConfig {
+        filters_out: vec![FilterRule {
+            expression: "has(debug)".into(),
+            action: FilterAction::Drop,
+        }],
+        ..site.config()
+    };
+    let sender = SignedFileSender::open(&config).await.unwrap();
+    let large = "x".repeat(70_000);
+    for (name, is_dropped) in [("debug", true), ("other", false)] {
+        let record = record(format!("{{\"{name}\":\"{large}\"}}"));
+        let reason = sender.dead_letter_reason(&record);
+        assert_eq!(reason.is_none(), is_dropped, "{name}: {reason:?}");
+        let sent = sender.send_record(&record).await;
+        assert_eq!(sent.is_ok(), is_dropped, "{name}: {sent:?}");
+    }
+}
+
+/// A config that needs an acknowledged sender fails before it writes anything.
+#[tokio::test]
+async fn a_delivery_it_does_not_give_leaves_no_directory() {
+    let site = Site::new();
+    let config = TransportConfig {
+        transport_type: TransportType::SignedFiles,
+        signed_files: Some(site.config()),
+        ..TransportConfig::default()
+    };
+    let error = AnySender::from_transport_config(&config).await.err();
+    std::assert_matches!(error, Some(TransportError::Config(why)) if why.contains("delivery"));
+    assert!(!site.path("files").exists());
+    let config = TransportConfig {
+        delivery: DeliveryRequirement::Flush,
+        ..config
+    };
+    let sender = AnySender::from_transport_config(&config).await.unwrap();
+    sender.close().await.unwrap();
 }
 
 /// A medium that is out holds the copies and never the sends.

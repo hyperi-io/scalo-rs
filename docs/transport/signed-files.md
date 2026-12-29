@@ -6,7 +6,7 @@
 transport:
   output:
     type: signed-files
-    delivery: flush                # required: nothing says a file arrived
+    delivery: flush                # or none: nothing says a file arrived
     signed_files:
       path: /var/lib/relay/files   # a copy job reads its outbox/
       site: north-1
@@ -25,7 +25,7 @@ transport:
 
 ## Guarantees
 
-- `Ok` from a send means every record is in a file synced to the sender's disk. Nothing says that it arrived.
+- `Ok` from a send means every record is in a file synced to the sender's disk, or was dropped by a rule in `filters_out`. Nothing says that a file arrived.
 - The reader gives out a record only from a file its site signed. It checks a private copy, so a file changed while it's read is never used.
 - Every file has a number. The reader names each number that never came or came damaged.
 - Delivery is at least once. A restart, a record released as `Errored` or a restored backup can bring a whole file again.
@@ -45,13 +45,14 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 | `pickup_path` | - | a folder each file is copied to once |
 | `max_unpacked_bytes` | 268435456 | most bytes in a file, before compression |
 | `keep_hours` | 72 | how long a file stays in `outbox/` |
-| `max_kept_bytes` | - | most bytes kept, the oldest going first |
+| `max_kept_bytes` | - | most bytes in `outbox/`, the oldest files going first |
 | `list_interval_ms` | 3600000 | how often it lists what it has sent |
 | `filters_out` | - | outbound filters |
 
-- A copy job reads `path/outbox/` and removes nothing. For a tool that takes files away, set `pickup_path`.
-- Copy the files in any order and as often as you like.
+- A copy job reads `path/outbox/`, in any order and as often as you like, and removes nothing. For a tool that takes files away, set `pickup_path`.
 - The sender keeps `max_unpacked_bytes` of the disk for the next file. On a full disk a send answers `RetryAfter`.
+- `max_kept_bytes` is checked before each send, so a block's own files can pass it.
+- With `pickup_path` set, a file stays until it's copied there. While `max_kept_bytes` is full of files not copied yet, a send answers `RetryAfter` too.
 - A record over `max_unpacked_bytes` is dead-lettered (`FilteredDlq`).
 - A signed list goes out each `list_interval_ms` and at `close`. It shows the reader files that never came after the last one that did.
 - Two senders never share a `site` or a `path`.
@@ -61,7 +62,7 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 
 ## Receiving
 
-Each record arrives as it was sent, key, headers and timestamp included, with its site in a `site` header. A file is finished once every record in it is released, so the reader needs acknowledgements on, which is the default.
+Each record arrives as it was sent, key, headers and timestamp included. The reader sets the `site` header itself and drops any the record came with. A file is finished once every record in it is released, so the reader needs acknowledgements on, which is the default.
 
 | `signed_files.listen` key | Default | What it does |
 | --- | --- | --- |
@@ -72,14 +73,15 @@ Each record arrives as it was sent, key, headers and timestamp included, with it
 | `settle_ms` | 3600000 | how long a file has to arrive before it's missing |
 | `quiet_ms` | 7200000 | how old a site's newest list can be |
 | `max_open_files` | 4 | files read at once, half of them for one site |
-| `max_record_bytes` | 16777216 | largest record |
+| `max_record_bytes` | 16777216 | largest record as a line of the file |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 | `filters_in` | - | inbound filters |
 
 - `state_path` needs room for a copy of each file being read.
-- A key file can hold several keys. To replace a key, add the new one here before the sender uses it.
+- A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
+- A record's line is JSON, so a payload that isn't text takes a third more than its size. One line over `max_record_bytes` makes the whole file `Invalid`, so keep the sender's records under it.
 - A file that fails is tried again after a second and then up to 10 minutes apart, or as soon as it changes.
-- The reader never deletes from the folder. `finished` gives the numbers you can delete.
+- The reader never deletes from the folder. `finished` gives the numbers you can delete, and leaves out one with other content still to be read.
 
 ---
 
@@ -90,7 +92,7 @@ Each record arrives as it was sent, key, headers and timestamp included, with it
 | State | What to do |
 | --- | --- |
 | `Absent`, `Incomplete`, `Damaged` | copy the file again from the site's `outbox/` |
-| `Invalid` | the reader is older than the sender, or a record is over `max_record_bytes` |
+| `Invalid` | an older reader, or a record over `max_record_bytes` |
 | `Failed`, `InHand` | the app hasn't released its records |
 
 - A file the site no longer has is lost. `close_gap` takes its number off the list with your reason. The file is still read if it comes later.

@@ -1,11 +1,13 @@
 counter <metric>
-counter <metric> key=<label.to_owned()>
 counter <metric> key=<value>
 counter <name>
 counter file_reader_rotated_missing_total
 counter pipeline_dead_letters_dropped_total reason=<super::ack::TOO_LARGE>
 counter self_regulation_kafka_gate_errors_total op=<op>
+counter signed_files_conflicts_total site=<name.site.clone()>
 counter signed_files_dropped_early_total
+counter signed_files_read_total site=<origin.0.clone()>
+counter signed_files_rejected_total reason=<state.as_str()>
 counter transport_ack_refused_total transport=<inner.transport> reason=<reason.as_str()>
 counter transport_ack_refused_total transport=<self.label> reason=<reason>
 counter transport_ack_released_total transport="kafka" outcome=<label>

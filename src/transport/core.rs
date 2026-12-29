@@ -81,7 +81,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
-        feature = "transport-signed-files",
+        all(feature = "transport-signed-files", unix),
         feature = "transport-udp",
         all(
             any(feature = "transport-http", feature = "transport-otlp"),
@@ -105,7 +105,7 @@ pub(crate) trait Meter {
         feature = "transport-file",
         feature = "transport-pipe",
         feature = "transport-kafka",
-        feature = "transport-signed-files"
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_received_messages<T: super::traits::CommitToken>(
         messages: &[super::types::Message<T>],
@@ -124,7 +124,7 @@ pub(crate) trait Meter {
         feature = "transport-syslog",
         feature = "transport-udp",
         feature = "transport-otlp",
-        feature = "transport-signed-files"
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_backpressured() {
         count::<Self>(
@@ -141,7 +141,7 @@ pub(crate) trait Meter {
         feature = "transport-syslog",
         feature = "transport-udp",
         feature = "transport-otlp",
-        feature = "transport-signed-files"
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_send_error() {
         count::<Self>(
@@ -157,7 +157,7 @@ pub(crate) trait Meter {
         feature = "transport-kafka",
         feature = "transport-syslog",
         feature = "transport-udp",
-        feature = "transport-signed-files"
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_too_large() {
         count::<Self>(
@@ -189,7 +189,7 @@ pub(crate) trait Meter {
         feature = "transport-syslog",
         feature = "transport-udp",
         feature = "transport-otlp",
-        feature = "transport-signed-files"
+        all(feature = "transport-signed-files", unix)
     ))]
     fn send_timer() -> SendTimer<Self>
     where
@@ -211,7 +211,7 @@ pub(crate) trait Meter {
     feature = "transport-syslog",
     feature = "transport-udp",
     feature = "transport-otlp",
-    feature = "transport-signed-files"
+    all(feature = "transport-signed-files", unix)
 ))]
 pub(crate) struct SendTimer<M> {
     started: Option<std::time::Instant>,
@@ -225,7 +225,7 @@ pub(crate) struct SendTimer<M> {
     feature = "transport-syslog",
     feature = "transport-udp",
     feature = "transport-otlp",
-    feature = "transport-signed-files"
+    all(feature = "transport-signed-files", unix)
 ))]
 impl<M: Meter> SendTimer<M> {
     /// Record the time since the timer started.
@@ -247,7 +247,7 @@ impl<M: Meter> SendTimer<M> {
     feature = "transport-syslog",
     feature = "transport-udp",
     feature = "transport-otlp",
-    feature = "transport-signed-files"
+    all(feature = "transport-signed-files", unix)
 ))]
 pub(crate) use lifecycle::Lifecycle;
 
@@ -259,7 +259,7 @@ pub(crate) use lifecycle::Lifecycle;
     feature = "transport-syslog",
     feature = "transport-udp",
     feature = "transport-otlp",
-    feature = "transport-signed-files"
+    all(feature = "transport-signed-files", unix)
 ))]
 mod lifecycle {
     use super::Meter;

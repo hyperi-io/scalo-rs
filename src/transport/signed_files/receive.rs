@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -44,10 +44,14 @@ use crate::transport::work_batch::WorkBatch;
 const GROUP_BYTES: usize = 1024 * 1024;
 const GROUP_RECORDS: usize = 1024;
 
+/// Readings of files since the process started. A token kept from a receiver
+/// that has closed names no reading of the next one.
+static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
 /// Commit token of a [`SignedFileReceiver`]: one record of one reading of a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SignedFileToken {
-    /// Counts the files read since the start, one read again included.
+    /// Counts the readings of files in this process, one read again included.
     attempt: u64,
     line: u64,
 }
@@ -224,7 +228,7 @@ impl SignedFileReceiver {
         config: &SignedFilesListenConfig,
         acknowledgements: AcknowledgementsConfig,
     ) -> TransportResult<Self> {
-        check(acknowledgements)?;
+        check_acknowledgements(acknowledgements)?;
         let settings = config.settings()?;
         let max_open_files = settings.max_open_files;
         let filter_engine = TransportFilterEngine::new(
@@ -271,7 +275,6 @@ impl SignedFileReceiver {
             hands: Arc::clone(&hands),
             queue,
             failing: Arc::clone(&failing),
-            attempts: 0,
         };
         let every = Duration::from_millis(config.scan_interval_ms);
         let task = tokio::spawn(task.run(every, stop.clone()));
@@ -287,18 +290,6 @@ impl SignedFileReceiver {
             stop,
             task: tokio::sync::Mutex::new(Some(task)),
         })
-    }
-
-    /// Check the app's `acknowledgements` section once the receiver is open.
-    ///
-    /// # Errors
-    ///
-    /// `TransportError::Config` when it is off.
-    pub fn with_acknowledgements(
-        self,
-        acknowledgements: AcknowledgementsConfig,
-    ) -> TransportResult<Self> {
-        check(acknowledgements).map(|()| self)
     }
 
     /// The files that sites signed for and that haven't been read `settle_ms`
@@ -322,7 +313,8 @@ impl SignedFileReceiver {
     }
 
     /// The first and last number of each run of files read, which an operator
-    /// can remove from the folder.
+    /// can remove from the folder. One is left out while another file under its
+    /// number is still to be read.
     ///
     /// # Errors
     ///
@@ -367,9 +359,7 @@ impl SignedFileReceiver {
         asked.ok_or(TransportError::Closed)?.map_err(|e| {
             let what = format!("signed files: {e}");
             match e.kind() {
-                io::ErrorKind::InvalidInput | io::ErrorKind::NotFound => {
-                    TransportError::Config(what)
-                }
+                io::ErrorKind::InvalidInput => TransportError::Config(what),
                 _ => TransportError::Internal(what),
             }
         })
@@ -383,11 +373,10 @@ struct Task {
     queue: mpsc::Sender<Queued<SignedFileToken, ()>>,
     /// Set while the folder or this side's disk fails.
     failing: Arc<AtomicBool>,
-    attempts: u64,
 }
 
 impl Task {
-    async fn run(mut self, every: Duration, stop: CancellationToken) {
+    async fn run(self, every: Duration, stop: CancellationToken) {
         let mut looks = interval(every);
         looks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -462,10 +451,9 @@ impl Task {
         ran.await.map_err(io::Error::other)?
     }
 
-    /// Give out the records of a file, on a thread that waits for `recv`.
-    fn start(&mut self, checked: Checked) {
-        self.attempts += 1;
-        let attempt = self.attempts;
+    /// Give out the records of a file, as `recv` makes room for them.
+    fn start(&self, checked: Checked) {
+        let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
         let file = (checked.origin, checked.number);
         if checked.records == 0 {
             self.hands.note_ended(vec![Ended {
@@ -486,8 +474,9 @@ impl Task {
         };
         self.hands.out.lock().insert(attempt, hand);
         let (queue, hands) = (self.queue.clone(), Arc::clone(&self.hands));
-        spawn_blocking(move || {
-            if let Err(e) = give_out(checked.lines, attempt, &queue, &stop) {
+        tokio::spawn(async move {
+            let gave = give_out(checked.lines, attempt, &queue);
+            if let Some(Err(e)) = stop.run_until_cancelled(gave).await {
                 tracing::warn!(error = %e, "signed files: the copy of a file can't be read");
                 let any = SignedFileToken { attempt, line: 1 };
                 hands.release(&[any], false);
@@ -496,42 +485,60 @@ impl Task {
     }
 }
 
-/// Queue each record of `lines` until the end, a `stop`, or a close.
-fn give_out(
+/// Queue each record of `lines` until the end or a close. Only the reading
+/// takes a thread, never the wait for room.
+async fn give_out(
     mut lines: Lines,
     attempt: u64,
     queue: &mpsc::Sender<Queued<SignedFileToken, ()>>,
-    stop: &CancellationToken,
 ) -> io::Result<()> {
-    let mut line = 0;
-    let mut is_end = false;
-    while !is_end && !stop.is_cancelled() {
-        let mut group = Vec::new();
-        let mut bytes = 0;
-        while bytes < GROUP_BYTES && group.len() < GROUP_RECORDS {
-            let Some((record, len)) = lines.next()? else {
-                is_end = true;
-                break;
-            };
-            line += 1;
-            bytes += len;
-            group.push(Message {
-                key: record.key,
-                payload: record.payload,
-                token: SignedFileToken { attempt, line },
-                timestamp_ms: record.metadata.timestamp_ms,
-                format: record.metadata.format,
-                headers: record.headers,
-            });
-        }
-        if !group.is_empty() && queue.blocking_send(Queued::new(group, ())).is_err() {
-            return Ok(());
-        }
+    let mut before = 0;
+    while let Ok(room) = queue.reserve().await {
+        let read = move || {
+            let group = group(&mut lines, attempt, before);
+            (lines, group)
+        };
+        let (rest, group) = spawn_blocking(read).await.map_err(io::Error::other)?;
+        let group = group?;
+        let Some(last) = group.last() else {
+            break;
+        };
+        (lines, before) = (rest, last.token.line);
+        room.send(Queued::new(group, ()));
     }
     Ok(())
 }
 
-fn check(acknowledgements: AcknowledgementsConfig) -> TransportResult<()> {
+/// The next records of `lines`, after the `line` before. None at the end.
+fn group(
+    lines: &mut Lines,
+    attempt: u64,
+    mut line: u64,
+) -> io::Result<Vec<Message<SignedFileToken>>> {
+    let mut group = Vec::new();
+    let mut bytes = 0;
+    while bytes < GROUP_BYTES && group.len() < GROUP_RECORDS {
+        let Some((record, len)) = lines.next()? else {
+            break;
+        };
+        line += 1;
+        bytes += len;
+        group.push(Message {
+            key: record.key,
+            payload: record.payload,
+            token: SignedFileToken { attempt, line },
+            timestamp_ms: record.metadata.timestamp_ms,
+            format: record.metadata.format,
+            headers: record.headers,
+        });
+    }
+    Ok(group)
+}
+
+/// Only a record's release finishes a file, so acknowledgements are never off.
+pub(crate) fn check_acknowledgements(
+    acknowledgements: AcknowledgementsConfig,
+) -> TransportResult<()> {
     if acknowledgements.enabled {
         return Ok(());
     }

@@ -44,7 +44,7 @@ kafka:
     enabled: true   # the default
 ```
 
-The key sits beside the transport's own section: `AnyReceiver::from_config(key)` reads `<key>.kafka.acknowledgements`, `<key>.grpc.acknowledgements`, `<key>.otlp.acknowledgements`, `<key>.http.acknowledgements` or `<key>.file.acknowledgements`, and a transport built from an explicit config takes it with `KafkaTransport::with_acknowledgements`, `GrpcTransport::builder(..).acknowledgements(..)`, `OtlpReceiver::builder(..).acknowledgements(..)`, `HttpTransport::builder(..).acknowledgements(..)` or `FileTransport::with_acknowledgements`. Only those five sources hold their acknowledgement ([below](#which-sources-hold-it)), and HTTP and file only when their section is present: without one they are off. Under a memory, pipe, syslog or UDP source the key has no effect, and the factory logs one WARN per backend saying so.
+The key sits beside the transport's own section: `AnyReceiver::from_config(key)` reads `<key>.kafka.acknowledgements`, `<key>.grpc.acknowledgements`, `<key>.otlp.acknowledgements`, `<key>.http.acknowledgements`, `<key>.file.acknowledgements` or `<key>.signed_files.acknowledgements`, and a transport built from an explicit config takes it with `KafkaTransport::with_acknowledgements`, `GrpcTransport::builder(..).acknowledgements(..)`, `OtlpReceiver::builder(..).acknowledgements(..)`, `HttpTransport::builder(..).acknowledgements(..)`, `FileTransport::with_acknowledgements` or `SignedFileReceiver::open_with`. Only those six sources hold their acknowledgement ([below](#which-sources-hold-it)), and HTTP and file only when their section is present: without one they are off. Under a memory, pipe, syslog or UDP source the key has no effect, and the factory logs one WARN per backend saying so.
 
 - On: the loop arms the source (`AckControl::arm`) before the first `recv`. Kafka then commits each partition only up to its lowest offset not yet released, whatever order releases arrive in, and an `Errored` offset holds the commit below it. Once armed, a push source answers success only on release, and asks for a retry when the hold runs out or it shuts down. Before that it answers at enqueue, so a push that arrives between the server starting and the loop's `arm` is acknowledged with nothing to deliver it. Build a push source armed instead: `armed(true)` on the builder of `GrpcTransport`, `OtlpReceiver` or `HttpTransport` (which needs `acknowledgements(..)` as well), or `AnyReceiver::from_config_armed(key)` and `from_config_with_governor_armed(key, governor)`. The loop's own `arm` then changes nothing.
 - Off: the source is released at receipt, before the block is processed. A crash or a failed delivery loses what was released.
@@ -63,6 +63,7 @@ What each source holds, and what the key does under it.
 | OTLP | Yes, the answer to an export | Applied |
 | HTTP | Yes, when the section is present | Applied, absent is off |
 | File, as a source | Yes, when the section is present | Applied, absent saves the highest released |
+| Signed files | Yes, each file until all its records are released | Applied, off fails the open |
 | Pipe, memory | No | No effect, one WARN |
 | Syslog, UDP | No | No effect, one WARN |
 

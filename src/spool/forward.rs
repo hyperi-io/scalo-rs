@@ -538,15 +538,17 @@ impl<S: Sender + 'static> Task<S> {
         let closing = self.closing.clone();
         report_link(true);
         loop {
-            if self.is_due() {
+            if self.is_due(Instant::now()) {
                 self.send_next().await;
             }
+            // One `now` for both, or a block due between them would wait for more.
+            let now = Instant::now();
             // An entry was set aside or held no records, so the next is due.
-            let is_due = self.is_due();
+            let is_due = self.is_due(now);
             let checking = self.is_reserve_short || !self.disk.takes;
             let retry_at = self.retry_at;
             // One in the past waits for something else.
-            let due_at = self.gathering.due_at().filter(|at| *at > Instant::now());
+            let due_at = self.gathering.due_at().filter(|at| *at > now);
             tokio::select! {
                 () = closing.cancelled() => break,
                 arrived = self.arrivals.recv() => match arrived {
@@ -584,13 +586,15 @@ impl<S: Sender + 'static> Task<S> {
         ended
     }
 
-    /// Whether an entry can be read and sent now.
-    fn is_due(&self) -> bool {
+    /// Whether an entry can be read and sent at `now`.
+    fn is_due(&self, now: Instant) -> bool {
         self.sending.is_empty()
             && self.retry_at.is_none()
             && !self.is_drained
             && self.unsynced_from != Some(0)
-            && (self.unkept.is_some() || !self.loaded.records.is_empty() || self.gathering.is_due())
+            && (self.unkept.is_some()
+                || !self.loaded.records.is_empty()
+                || self.gathering.is_due(now))
     }
 
     /// Everything in the queue is synced.
@@ -813,6 +817,7 @@ impl<S: Sender + 'static> Task<S> {
                 if self.loaded.entries.is_empty() {
                     tracing::error!(error = %e, "a store and forward entry isn't records");
                     if self.keep(entry, "undecodable").await {
+                        self.gathering.restart();
                         self.remove(1).await;
                     } else {
                         self.wait(None);
