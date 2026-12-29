@@ -1,6 +1,6 @@
 # Store and Forward
 
-`StoreForward` is for a relay whose link to the next hop can be down for hours. `store` returns `Ok` once its records are synced to disk. The relay sends them on in order and removes them once the far end has stored them. It needs the `spool` and `transport` features.
+`StoreForward` is for a relay whose link to the next hop can be down for hours. `store` returns `Ok` once its records, if any, are synced to disk. The relay sends them on in order and removes them once the far end has stored them. It needs the `spool` and `transport` features.
 
 A [tiered sink](tiered-sink.md) is the other way round: it sends first and uses the disk when that fails.
 
@@ -19,7 +19,7 @@ let relay = StoreForward::open(&config, Arc::new(sender)).await?;
 relay.store(&batch.records).await?;
 ```
 
-`sender` is any `TransportSender` whose `Ok` means stored: Kafka unless `acks` is 0, gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. Check this yourself: the warning at open covers only a sender whose `confirms_delivery` is `None`, which none of these is. One with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
+`sender` is any `TransportSender` whose `Ok` means stored: Kafka with `acks` `all` (with 1, a leader that fails can lose records), gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A record that a `drop` rule in `filters_out` matches is `Ok` too, so it leaves the disk unsent. The warning at open catches none of these. It covers only a sender whose `confirms_delivery` is `None`, and Kafka, gRPC and OTLP never answer that. A sender with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
 
 ---
 
@@ -30,7 +30,8 @@ The sender's answer for a block decides where its records go:
 | The sender answers | The records |
 | --- | --- |
 | `Ok` | leave the disk |
-| `Backpressured`, `RetryAfter`, `Fatal` | stay and go again after a wait, in half the block if the answer was slow |
+| `RetryAfter` | stay and go again after the wait it names, no shorter than `retry_ms` and no longer than `max_retry_ms` (30 s by default) |
+| `Backpressured`, `Fatal` | stay and go again after a wait, in half the block if the answer was slow |
 | no answer in time | stay and go again in half the block |
 | `Reject` or `FilteredDlq` of several | stay and go again in halves until one is left |
 | `Reject` of one as too large, or its `FilteredDlq` | goes to a `corrupt-*` folder in the path, because it can never be sent |
@@ -50,9 +51,11 @@ Delivery is at least once. A restart sends again what the far end stored and thi
 
 ## Readiness
 
-With the `health` feature, the `store_forward` component follows the disk. A full disk, a failed write or a block that would pass `max_size_bytes` is an error to the caller and makes the service unready. It's checked each second until the disk and the limit have room for a full block again. A failed sync is an error too, though its records can still be sent. A disk that fails to read the front entry makes it unready until it can. A link that is down changes nothing here. A Kafka sender has a component of its own that does fail. Name `transport:kafka` under [`health.report_only`](../core-pillars/health.md#report-only-components) to keep a relay in its Service through an outage.
+With the `health` feature, the `store_forward` component follows the disk. A full disk, a failed write or a block that would pass `max_size_bytes` is an error to the caller and makes the service unready. It's checked each second until the disk and the limit have room for a full block again. A failed sync is an error too, though its records can still be sent. A disk that fails to read the front entry makes it unready until it can. A link that is down changes nothing here.
 
-The `reserve` file in the path keeps a full block and 64 KiB free, so a record can be set aside on a full disk. It fills up again once there is room. If the reserve is short or the copy fails, the queue waits and tries again.
+A Kafka sender has a component of its own, `transport:kafka`. An outage that starts once a broker has accepted the sender leaves it healthy. Before that it fails, so a relay restarted in an outage isn't ready. With `statistics.interval.ms` at 0 the sender can't tell and reads healthy. Refused credentials fail it too, and so does every destination topic missing. To stay in the Service through all of those, name it under [`health.report_only`](../core-pillars/health.md#report-only-components).
+
+The `reserve` file in the path holds a full block and 64 KiB of the disk, so a record can be set aside on a full disk. It fills up again once there is room. If a record still can't be copied, the queue waits and tries again.
 
 ---
 
@@ -77,8 +80,8 @@ With the `metrics` feature:
 
 | Metric | |
 | --- | --- |
-| `store_forward_link_up` | 0 after a send that held the queue or a failed read, 1 after the next block stored |
+| `store_forward_link_up` | 0 after a send or read that held the queue, 1 after the next block stored |
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
-| `spool_queue_depth` | entries on disk, one for each `store` |
+| `spool_queue_depth` | entries on disk, one for each `store` of records and a few from disk checks |
 
 The rest of the spool's series are in [spool-durability.md](spool-durability.md). Alert on `spool_queue_depth` growing, and on any rise in `store_forward_set_aside_total` or `spool_quarantined_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.

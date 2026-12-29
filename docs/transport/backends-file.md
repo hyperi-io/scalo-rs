@@ -42,9 +42,9 @@ Rotation renames the file to `<path>.<local YYYYMMDDTHHMMSS>`, adding `.1`, `.2`
 
 `naming: numbered` names rotated files by number, newest first: each rotation moves `<path>.1` onwards up one, renames the file to `<path>.1` and deletes numbers past `max_files` (`0` keeps none, unset keeps all). Numbered files carry no date and stay uncompressed, so `max_age_days` or a `compress_rotated` codec beside it fails the build. Rotated files of the other naming are left alone and don't count towards `max_total_bytes`.
 
-`max_total_bytes` is applied at each rotation. The oldest files go until the rest fit beside a full live file, or beside the block being written where that's larger. The newest rotated file stays whatever its size. A block larger than the live file's limit can take the total over until the next rotation.
+`max_total_bytes` is applied at each rotation. The oldest files go until the rest fit beside a full live file, or beside the block being written where that's larger. The newest rotated file stays whatever its size. A block larger than the live file's limit can take the total over, until the rotation after the one that makes its file the newest.
 
-The DLQ file backend (`dlq.file`) and the file output take `naming` too. Their `max_age_days` is unset by default, which means 30 days for the DLQ and 7 for the file output under `stamped`, and no age limit under `numbered`. Their `compress_rotated` defaults to gzip, so a numbered one sets `compress_rotated: {codec: none}`. The DLQ's `max_total_bytes` is 1 GiB when unset (twice `max_bytes` where that's more), or no limit with `max_bytes` and `max_files` both set.
+The DLQ file backend (`dlq.file`) and the file output take `naming` too. Their `max_age_days` is unset by default, which means 30 days for the DLQ and 7 for the file output under `stamped`, and no age limit under `numbered`. Their `compress_rotated` defaults to gzip, so a numbered one sets `compress_rotated: {codec: none}`. The DLQ's `max_total_bytes` is 1 GiB when unset, or twice `max_bytes` where that's more. Unset with `max_bytes` and `max_files` both set, it's no limit.
 
 ---
 

@@ -121,7 +121,7 @@ dlq:
     compress_rotated: {codec: gzip}  # none, gzip or zstd for all but the six newest rotated files
     max_bytes: null              # rotate before a write that would pass this many bytes
     max_files: null              # rotated files kept; null: no count limit
-    max_total_bytes: null        # every file together; null: the default above, 0: no limit
+    max_total_bytes: null        # every file together; null: 1 GiB, or twice max_bytes where that's more, none with max_bytes and max_files set; 0: no limit
     naming: stamped              # stamped | numbered: dlq.ndjson.1 newest, with `compress_rotated: {codec: none}`
     durable: false               # sync each batch and the folder after a rotation
     file_mode: null              # files created, before the umask; null: 0600. Unix only

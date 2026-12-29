@@ -16,10 +16,10 @@ The HARD sources feed one latch, and the latch drives the inbound gate and the b
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Self-regulation loop
-    accDescr: The memory guard, and the held-answer bytes of a governed gRPC or HTTP receive server, feed the UnifiedPressure latch as HARD sources. While the latch holds, the inbound gate pauses the receiver and the byte budget controller shrinks the sub-block size the batch engine uses.
+    accDescr: The memory guard, and the held-answer bytes of a governed gRPC, HTTP or OTLP receive server, feed the UnifiedPressure latch as HARD sources. While the latch holds, the inbound gate pauses the receiver and the byte budget controller shrinks the sub-block size the batch engine uses.
 
     memory["MemoryGuard"]
-    ackheld["Held answers<br/>gRPC, HTTP"]
+    ackheld["Held answers"]
     latch["UnifiedPressure<br/>latch"]
     gate["InboundGate"]
     budget["ByteBudget<br/>Controller"]
@@ -38,7 +38,7 @@ flowchart LR
     class latch core
 ```
 
-*Figure 1. L4 Detail -- Self-regulation loop. The held-answers source is attached only by a gRPC or HTTP receive server built with a governor.* Up: [L3 Components -- scalo](architecture.md).
+*Figure 1. L4 Detail -- Self-regulation loop. The held-answers source is attached only by a gRPC, HTTP or OTLP receive server built with a governor.* Up: [L3 Components -- scalo](architecture.md).
 
 While the latch holds, the gate pauses the inbound source and the byte budget shrinks the sub-blocks the batch engine runs. With `enabled: false` the runtime builds no governor, no inbound gate and no byte-budget controller. The data path is then the original whole-batch loop, with no half-on state.
 
@@ -70,7 +70,7 @@ Each controller answers its own question.
 | ScalingPressure | "Do we need more pods?" | the KEDA scaler signal | pool sizing, not the data path |
 | UnifiedPressure | "Should I pull more work now?" | the inbound gate and byte budget | derived from the sources |
 
-- `MemoryGuard` (`src/memory/`) is the authority. Its `pressure_ratio()` is the cgroup's memory, less inactive page cache, over `min(cgroup_headroom * memory.max, memory.high)` with `cgroup_headroom` 0.85. With `memory.limit_bytes` set it's the container's memory over that, or the process's outside a container. Bytes admitted since the last reading count too, and so does a registered heap figure when it's larger. Where a slice above the service has a limit too, its other services count against that one. How usage is read on each platform is in [runtime/memory.md](runtime/memory.md). The ratio enters the governor as a HARD source, never weighted or masked, so a saturated soft signal can't lower the level below what memory demands.
+- `MemoryGuard` (`src/memory/`) is the authority. Under a cgroup limit its `pressure_ratio()` is the cgroup's memory, less inactive page cache, over `min(cgroup_headroom * memory.max, memory.high)`, and `cgroup_headroom` is 0.85 by default. With `memory.limit_bytes` set it's the container's memory over that, or the process's outside a container. Bytes admitted since the last reading count too, and so does a registered heap figure when it's larger. Where a slice above the service has a limit too, its other services count against that one. How usage is read on each platform is in [runtime/memory.md](runtime/memory.md). The ratio enters the governor as a HARD source, never weighted or masked, so a saturated soft signal can't lower the level below what memory demands.
 - `ScalingPressure` (`src/scaling/`) publishes a 0-100 score a KEDA trigger can read. The scalo-service chart's default triggers read CPU and Kafka lag, not this score, and the score never pauses intake.
 - `UnifiedPressure` (`src/governor/source.rs`) samples every registered source and combines them into one level in `[0.0, 1.0]` under a hysteretic latch. The inbound gate and the byte-budget controller both consult it.
 
@@ -119,7 +119,7 @@ The hold then lasts while that source reads above `resume_below`. A soft source'
 
 ## Observe
 
-- `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the gate holds. Its `source` label names the actuator, and the Kafka attachment always uses `kafka`, so two Kafka receivers share one series unless given owned labels. HTTP, gRPC and syslog check `should_hold()` and register no gate, so the gauges and health component cover gated pull sources.
+- `self_regulation_inbound_paused` (gauge, 0 or 1) is 1 while the gate holds. Its `source` label names the actuator, and the Kafka attachment always uses `kafka`, so two Kafka receivers share one series unless given owned labels. HTTP, gRPC, OTLP, syslog and UDP check `should_hold()` and register no gate, so the gauges and health component cover gated pull sources.
 - `self_regulation_inbound_pauses_total` (counter) counts pause edges, never each evaluation, with the same `source` label.
 - `self_regulation_byte_budget` (gauge) is the current AIMD byte budget, written at start and on every change.
 - `self_regulation_receive_saturation` (gauge, 0 to 1) is how full the latest governed receive came back: the larger of records over the record limit, and an EMA of bytes over the byte limit (`ema_alpha`, 0.3 by default). `ByteBudgetController::saturation()` returns the same value.

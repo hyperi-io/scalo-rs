@@ -5,7 +5,7 @@ startup, cached in a `OnceLock`, read by every module that needs its
 deployment environment. Pod name, namespace, node name, cgroup memory
 limit, CPU quota -- all behind one `runtime_context()` call.
 
-Detection happens once, and everything else is a `&'static` borrow.
+Detection happens once and everything else is a `&'static` borrow.
 
 ---
 
