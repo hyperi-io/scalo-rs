@@ -66,11 +66,11 @@ pub enum SignedFileState {
     /// Its records were released as failed, or this side's copy of it couldn't be
     /// read. It is to be read again.
     Failed,
+    /// Its records are out and not all released.
+    InHand,
     /// The disk of `state_path` has no room for a copy of it, with no other copy
     /// there to wait for.
     NoRoom,
-    /// Its records are out and not all released.
-    InHand,
 }
 
 impl SignedFileState {
