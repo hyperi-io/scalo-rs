@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use reqwest::StatusCode;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
@@ -317,6 +318,9 @@ pub(super) struct Sender {
     refusals: Refusals,
     /// Whether an endpoint answers with a success that isn't counted as stored.
     unstored: Unstored,
+    /// Bodies stored so far. Held while a fault is noted or cleared, so one from
+    /// before a stored body can't outlast it.
+    stored: Mutex<u64>,
     targets: Vec<Target>,
     framing: Arc<dyn Framing>,
     /// One body codec context per send compressing at once, kept between
@@ -410,6 +414,7 @@ impl Sender {
             dialer,
             refusals: Refusals::default(),
             unstored: Unstored::default(),
+            stored: Mutex::new(0),
             targets,
             framing,
             compressors,
@@ -523,10 +528,12 @@ impl Sender {
 
         let mut retry = false;
         let mut wait: Option<Duration> = None;
-        // Why the first endpoint that answered stored nothing, noted when none did.
-        let mut unstored: Option<(LinkFault, reqwest::Url)> = None;
-        // The first refused tunnel, noted when no endpoint stored the body.
-        let mut tunnel: Option<ProxyRefused> = None;
+        let mut faults = Faults {
+            sender: self,
+            since: *self.stored.lock(),
+            tunnel: None,
+            unstored: None,
+        };
         let mut reasons = Vec::new();
         let total = self.targets.len();
         for (index, target) in self.targets.iter().enumerate() {
@@ -544,7 +551,6 @@ impl Sender {
                 Err(e) if e.is_builder() => {
                     let detail =
                         format!("HTTP request to {shown} cannot be built: {}", describe(e));
-                    self.note_faults(tunnel.as_ref(), unstored.as_ref());
                     tracing::warn!(endpoint = %shown, records, "{detail}");
                     HttpTransport::count_send_error();
                     return SendResult::Reject(TransportError::Send(detail));
@@ -560,7 +566,7 @@ impl Sender {
                     if let Some(tls) = tls {
                         // A handshake began, so the proxy opened the tunnel.
                         target.is_refused.store(false, Ordering::Relaxed);
-                        unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
+                        faults.unstored(LinkFault::Misconfigured, &shown);
                         reasons.push(format!("{shown}: TLS: {tls}"));
                         continue;
                     }
@@ -572,7 +578,7 @@ impl Sender {
                         Refusals::count("http");
                         target.is_refused.store(true, Ordering::Relaxed);
                         reasons.push(format!("{shown}: {refused}"));
-                        tunnel.get_or_insert(refused);
+                        faults.tunnel.get_or_insert(refused);
                         continue;
                     }
                     reasons.push(format!("{shown}: {detail}"));
@@ -584,11 +590,7 @@ impl Sender {
             let status = response.status();
             match classify(status, &self.success) {
                 Answer::Delivered => {
-                    self.unstored.clear("http");
-                    for target in &self.targets {
-                        target.is_refused.store(false, Ordering::Relaxed);
-                    }
-                    self.note_tunnels(None);
+                    self.note_stored();
                     tracing::debug!(
                         endpoint = %shown,
                         records,
@@ -600,7 +602,6 @@ impl Sender {
                     return SendResult::Ok;
                 }
                 Answer::Reject => {
-                    self.note_faults(tunnel.as_ref(), unstored.as_ref());
                     let detail = format!("HTTP {status} from {shown}");
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP batch rejected");
                     HttpTransport::count_send_error();
@@ -629,7 +630,7 @@ impl Sender {
                 }
                 Answer::Unstored => {
                     let fault = LinkFault::StatusNotStored(status.as_u16());
-                    unstored.get_or_insert_with(|| (fault, shown.clone()));
+                    faults.unstored(fault, &shown);
                     HttpTransport::count_backpressured();
                     retry = true;
                     wait = wait.max(retry_after(response.headers(), self.max_retry_after));
@@ -639,14 +640,13 @@ impl Sender {
                 }
                 Answer::Hold => {
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");
-                    unstored.get_or_insert_with(|| (LinkFault::Misconfigured, shown.clone()));
+                    faults.unstored(LinkFault::Misconfigured, &shown);
                     HttpTransport::count_send_error();
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }
             }
         }
 
-        self.note_faults(tunnel.as_ref(), unstored.as_ref());
         let reason = reasons.join("; ");
         if retry {
             tracing::debug!(records, reason = %reason, "HTTP batch to be sent again");
@@ -672,6 +672,43 @@ pub(super) fn uncompressed(error: &std::io::Error, detail: String) -> SendResult
         return SendResult::Backpressured;
     }
     SendResult::Fatal(TransportError::Internal(detail))
+}
+
+/// Why a send has stored nothing so far, noted however it ends, also by a caller
+/// that gives up part way. A body that is stored leaves nothing to note.
+struct Faults<'a> {
+    sender: &'a Sender,
+    /// The bodies stored before the send.
+    since: u64,
+    /// The first refused tunnel.
+    tunnel: Option<ProxyRefused>,
+    /// Why the first endpoint that answered stored nothing.
+    unstored: Option<(LinkFault, reqwest::Url)>,
+}
+
+impl Faults<'_> {
+    fn unstored(&mut self, fault: LinkFault, shown: &reqwest::Url) {
+        self.unstored.get_or_insert_with(|| (fault, shown.clone()));
+    }
+}
+
+impl Drop for Faults<'_> {
+    fn drop(&mut self) {
+        // A log call that panics while this thread unwinds aborts the process.
+        if std::thread::panicking() {
+            return;
+        }
+        let stored = self.sender.stored.lock();
+        // A body stored since, this one too, says more of the endpoints.
+        if *stored != self.since {
+            return;
+        }
+        self.sender.note_tunnels(self.tunnel.as_ref());
+        if let Some((fault, shown)) = &self.unstored {
+            let unstored = &self.sender.unstored;
+            unstored.note(*fault, "http", shown.as_str(), None);
+        }
+    }
 }
 
 impl Sender {
@@ -702,29 +739,25 @@ impl Sender {
         request
     }
 
-    /// Record why a send that no endpoint stored came to nothing.
-    fn note_faults(
-        &self,
-        tunnel: Option<&ProxyRefused>,
-        unstored: Option<&(LinkFault, reqwest::Url)>,
-    ) {
-        self.note_tunnels(tunnel);
-        if let Some((fault, shown)) = unstored {
-            self.unstored.note(*fault, "http", shown.as_str(), None);
+    /// End every fault: an endpoint stored a body.
+    fn note_stored(&self) {
+        let mut stored = self.stored.lock();
+        *stored += 1;
+        for target in &self.targets {
+            target.is_refused.store(false, Ordering::Relaxed);
         }
+        self.unstored.clear("http");
+        self.refusals.clear("http");
     }
 
     /// Start a run of proxy refusals for `refused`, or end one once no endpoint
     /// is behind a refused tunnel.
     fn note_tunnels(&self, refused: Option<&ProxyRefused>) {
-        if let Some(refused) = refused {
-            self.refusals.start(refused, "http");
-        } else if !self
-            .targets
-            .iter()
-            .any(|target| target.is_refused.load(Ordering::Relaxed))
-        {
+        let mut targets = self.targets.iter();
+        if !targets.any(|target| target.is_refused.load(Ordering::Relaxed)) {
             self.refusals.clear("http");
+        } else if let Some(refused) = refused {
+            self.refusals.start(refused, "http");
         }
     }
 

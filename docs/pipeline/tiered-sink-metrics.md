@@ -64,7 +64,7 @@ On `tiered_sink_dead_letters_total`, `outcome` is `dlq` when the DLQ confirmed t
 
 ## Drain
 
-Seven series report the drain's health.
+Eight series report the drain's health.
 
 | Metric | Type | Labels | What it reports |
 | --- | --- | --- | --- |
@@ -75,6 +75,7 @@ Seven series report the drain's health.
 | `spool_drain_cut_short_total` | counter | `store` | Drain reads the memory guard cut short |
 | `spool_position_save_failures_total` | counter | `store` | Read-position saves that failed |
 | `spool_segment_delete_failures_total` | counter | `store` | Delivered segment files that could not be deleted |
+| `spool_segments_lost_total` | counter | `store` | Segment files gone before their turn to be read |
 
 `tiered_sink_drain_held` is `1` while the drain holds at a spilled entry it cannot read, else `0`. See [Changing the codec](tiered-sink-drain.md#changing-the-codec). `tiered_sink_drain_stalled` is `1` while the spool counts records the drain has not found for 50 passes, else `0`.
 
@@ -97,7 +98,7 @@ Eight series cover what the spill writes, how long it takes and what it finds wr
 | `spool_dropped_without_shutdown_total` | counter | - | Sinks dropped with records spooled, no `shutdown()` |
 | `spool_quarantined_total` | counter | `trigger` | Spill caches, segments and records kept in `corrupt-*` |
 
-`spool_bytes_in_total` counts the spill's encoded records before compression, and `spool_bytes_written_total` what it appended to its segment files. `spool_sync_seconds` times one sync's flush, whether timed, explicit or `sync_on_spill`. A sync with nothing spilled since the last flushes nothing and records nothing.
+`spool_bytes_in_total` counts the spill's encoded records before compression, and `spool_bytes_written_total` what it appended to its segment files. `spool_sync_seconds` times one sync's flush, whether timed, explicit or `sync_on_spill`. A sync with nothing spilled since the last flushes nothing and records nothing, unless it fails.
 
 `spool_torn_entries_cut_total` counts torn records cut off the end of the spill when it opened. `spool_dropped_without_shutdown_total` counts sinks dropped with records still spooled and no completed `shutdown().await`, and stays flat after a clean `shutdown()`.
 
@@ -119,6 +120,7 @@ These alert on the drain and on damage:
 
 - `tiered_sink_drain_held` at `1`. The spill holds an entry this build cannot read, and nothing drains until a build that reads it opens the spill.
 - `spool_oldest_age_seconds` climbing. The drain is not keeping up, or the sink is down.
+- `spool_segments_lost_total` above 0. A segment's file was deleted from outside, or its disk lost it, and its records went with it. One put back after the reader has passed it stays on disk, unread. After a power cut or a restart it can count a file that was read just before. One that goes while the app is stopped, and was next to be read, isn't counted. The log then says that records may be delivered again.
 - `spool_damaged_entries_total` above 0. The spill's disk returned damaged bytes.
 - `spool_disk_full_refused_bytes_total` rising. The spill's disk is full and records are going to `when_full`.
 - `tiered_sink_drain_stalled` at `1`, or `tiered_sink_drain_read_errors_total` rising. The drain cannot read the spill.

@@ -15,11 +15,13 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::Bytes;
+use sha2::{Digest as _, Sha384};
 
 use super::config::SignedFilesListenConfig;
-use super::format::{Manifest, Name, Part};
+use super::format::{Hash, Manifest, Name, Part};
 use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
+use super::outbox::steps::set_room;
 use super::outbox::{self, Outbox, names};
 use super::reader::{Checked, Reader, SITE_HEADER, Settings, SignedFileState};
 use super::receive::{SignedFileReceiver, SignedFileToken};
@@ -92,6 +94,18 @@ impl Link {
         let mut there = there.iter();
         let name = there.find(|name| name.number == number && name.part == part);
         self.path("in").join(name.unwrap().to_string())
+    }
+
+    /// Change what a site signed of its first file.
+    fn sign_again(&self, site: &'static str, change: impl FnOnce(&mut Manifest)) {
+        let (private, public) = &self.sites[site];
+        let keys = SiteKeys::from_pem([(site, public.as_bytes())]).unwrap();
+        let path = self.arrived(site, 1, Part::Manifest);
+        let name = Name::parse(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        let mut manifest = Manifest::open(&name, &fs::read(&path).unwrap(), &keys).unwrap();
+        change(&mut manifest);
+        let key = SigningKey::from_pem(private.as_bytes()).unwrap();
+        fs::write(&path, manifest.seal(&key).unwrap()).unwrap();
     }
 
     fn reader(&self, settle: Duration) -> Reader {
@@ -297,6 +311,34 @@ fn what_nobody_signed_leaves_no_trace() {
     assert_eq!(fs::read_dir(link.path("state")).unwrap().count(), 1);
 }
 
+/// A site that signs with a key this side doesn't have is logged with the reason,
+/// once however many files it has.
+#[cfg(feature = "logger")]
+#[test]
+fn a_site_with_the_wrong_key_is_logged_once() {
+    let mut link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    for text in ["x", "y", "z"] {
+        sender.put(&block(text)).unwrap();
+    }
+    link.copy("a", |_| true);
+    link.sites.insert("a", pair());
+    let mut reader = link.reader(LONG);
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(log.reopen().unwrap()))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..3 {
+            assert!(look(&mut reader).is_empty());
+        }
+    });
+    let log = fs::read_to_string(log.path()).unwrap();
+    let reason = "no key of the site signed it";
+    assert_eq!(log.matches(reason).count(), 1, "{log}");
+}
+
 /// A finished file is never read again, across a restart and a late copy of it.
 /// One given out and not finished is.
 #[test]
@@ -442,6 +484,55 @@ fn a_site_whose_clock_is_ahead_still_becomes_quiet() {
     }
 }
 
+/// A file whose records failed waits before it goes out again, however many bad
+/// files of its start are remembered.
+#[test]
+fn a_failed_file_keeps_its_wait_among_many_bad_ones() {
+    let link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    sender.put(&block("x")).unwrap();
+    link.copy("a", |_| true);
+    let mut reader = link.reader(NONE);
+    let mut given = look(&mut reader);
+    let (origin, number) = (given[0].origin.clone(), given.remove(0).number);
+    for count in 1..=1100 {
+        let bad = Name {
+            site: origin.0.clone(),
+            generation: origin.1,
+            number: count,
+            part: Part::List,
+        };
+        fs::write(link.path("in").join(bad.to_string()), "bad").unwrap();
+    }
+    for _ in 0..40 {
+        assert!(look(&mut reader).is_empty());
+    }
+    reader.give_up(&(origin, number));
+    assert_eq!(states(&reader), [(1, 1, SignedFileState::Failed)]);
+    assert_eq!(reader.trouble(), 1024);
+}
+
+/// A file that goes between the look at the folder and its turn is absent, not
+/// damaged.
+#[test]
+fn a_file_that_went_before_its_turn_is_absent() {
+    let link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    sender.put(&block("x")).unwrap();
+    sender.put(&block("y")).unwrap();
+    sender.list().unwrap();
+    link.copy("a", |name| name.number == 1);
+    let mut reader = link.reader(NONE);
+    drain(&mut reader);
+    link.copy("a", |name| name.number == 2);
+    reader.scan().unwrap();
+    for part in [Part::Data, Part::Manifest] {
+        fs::remove_file(link.arrived("a", 2, part)).unwrap();
+    }
+    assert!(reader.next().unwrap().is_none());
+    assert_eq!(states(&reader), [(2, 2, SignedFileState::Absent)]);
+}
+
 /// A file whose data came late is read once it's here, however many newer ones
 /// wait.
 #[test]
@@ -550,35 +641,66 @@ fn forged_files_of_a_start_hold_up_no_signed_one() {
     }
 }
 
-/// A sender set back to an old copy of its state uses numbers again. What it
-/// signs under them is read as well, and once.
+/// A site whose sender went back to an old copy of its state after its second
+/// file, and signed another. The reader has finished the first of the two, or has
+/// it in hand.
+fn used_again(is_finished: bool) -> (Link, Reader) {
+    let link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    sender.put(&block("x")).unwrap();
+    drop(sender);
+    let mut cp = Command::new("cp");
+    cp.arg("-r").args([link.path("a"), link.path("old")]);
+    assert!(cp.status().unwrap().success());
+    link.sender("a").put(&block("y")).unwrap();
+    link.copy("a", |_| true);
+    let mut reader = link.reader(LONG);
+    if is_finished {
+        drain(&mut reader);
+    } else {
+        for checked in look(&mut reader) {
+            if checked.number == 1 {
+                finish(&mut reader, checked);
+            }
+        }
+        drop(reader);
+        reader = link.reader(LONG);
+    }
+    link.sender_in("a", "old").put(&block("z")).unwrap();
+    link.copy("old", |name| name.number == 2);
+    (link, reader)
+}
+
+/// A second content of a number counts once, however often it is read.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_number_used_again_counts_once() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    for is_finished in [true, false] {
+        let (link, reader) = used_again(is_finished);
+        drop(reader);
+        let recorder = DebuggingRecorder::new();
+        let shown = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..3 {
+                let mut reader = link.reader(LONG);
+                assert_eq!(numbers(&look(&mut reader)), [2], "{is_finished}");
+            }
+        });
+        let mut shown = shown.snapshot().into_vec().into_iter();
+        let count = shown.find(|(key, ..)| key.key().name() == "signed_files_conflicts_total");
+        let (.., value) = count.expect("the counter");
+        assert_eq!(value, DebugValue::Counter(1), "{is_finished}");
+    }
+}
+
+/// What a sender set back to an old copy of its state signs under numbers it had
+/// used is read as well, and once.
 #[test]
 fn a_number_used_again_is_read_again_and_once() {
     for is_finished in [true, false] {
-        let link = Link::new(&["a"]);
-        let mut sender = link.sender("a");
-        sender.put(&block("x")).unwrap();
-        drop(sender);
-        let mut cp = Command::new("cp");
-        cp.arg("-r").args([link.path("a"), link.path("old")]);
-        assert!(cp.status().unwrap().success());
-        link.sender("a").put(&block("y")).unwrap();
-        link.copy("a", |_| true);
-        let mut reader = link.reader(LONG);
-        if is_finished {
-            drain(&mut reader);
-        } else {
-            for checked in look(&mut reader) {
-                if checked.number == 1 {
-                    finish(&mut reader, checked);
-                }
-            }
-            drop(reader);
-            reader = link.reader(LONG);
-        }
-
-        link.sender_in("a", "old").put(&block("z")).unwrap();
-        link.copy("old", |name| name.number == 2);
+        let (link, mut reader) = used_again(is_finished);
         let mut given = look(&mut reader);
         assert_eq!(numbers(&given), [2], "{is_finished}");
         let again = given.remove(0);
@@ -790,32 +912,131 @@ async fn a_restart_reads_what_was_not_released() {
     assert_eq!((released.len(), each.len()), (60, 60), "each once");
 }
 
+/// Each site with one file of its own size, the least first, and those sizes.
+fn sized<const N: usize>(sites: [&'static str; N]) -> (Link, [u64; N]) {
+    let link = Link::new(&sites);
+    let mut records = 0;
+    let bytes = sites.map(|site| {
+        records += 20;
+        let random = |_| super::tests::record(uuid::Uuid::new_v4().to_string());
+        let block: Vec<_> = (0..records).map(random).collect();
+        link.sender(site).put(&block).unwrap();
+        link.copy(site, |_| true);
+        fs::metadata(link.arrived(site, 1, Part::Data))
+            .unwrap()
+            .len()
+    });
+    assert!(bytes.is_sorted_by(|a, b| a < b), "{bytes:?}");
+    (link, bytes)
+}
+
+fn sites(given: &[Checked]) -> Vec<&str> {
+    given.iter().map(|checked| &*checked.origin.0).collect()
+}
+
+/// A file with no room for its copy, and none in hand to wait for, holds up no
+/// other. The reader is short until it fits.
+#[test]
+fn a_file_with_no_room_holds_up_no_other() {
+    let (link, [_, most, _]) = sized(["c", "b", "a"]);
+    let mut reader = link.reader(NONE);
+    let room = |bytes| set_room(&link.path("state"), bytes);
+    room(most);
+    reader.scan().unwrap();
+    for site in ["b", "c"] {
+        let given = reader.next().unwrap().unwrap();
+        assert_eq!(given.origin.0, site);
+        finish(&mut reader, given);
+    }
+    for _ in 0..2 {
+        assert!(reader.next().unwrap().is_none());
+        assert!(reader.is_short());
+        assert_eq!(states(&reader), [(1, 1, SignedFileState::NoRoom)]);
+        // It isn't due yet, and is still short.
+        reader.scan().unwrap();
+    }
+    room(u64::MAX);
+    // One that changes goes before its wait is over.
+    let data = link.arrived("a", 1, Part::Data);
+    let again = link.path("again");
+    fs::copy(&data, &again).unwrap();
+    fs::rename(&again, &data).unwrap();
+    let given = look(&mut reader);
+    assert_eq!(sites(&given), ["a"]);
+    assert!(!reader.is_short());
+}
+
+/// A file the copies in hand leave no room for goes before any that would take
+/// what they free.
+#[test]
+fn a_file_waits_for_the_room_of_those_in_hand() {
+    let (link, [least, ..]) = sized(["a", "c", "d", "b"]);
+    let mut reader = link.reader(NONE);
+    let room = |bytes| set_room(&link.path("state"), bytes);
+    room(least);
+    let mut given = look(&mut reader);
+    assert_eq!(sites(&given), ["a"], "none after b");
+    assert!(!reader.is_short());
+    assert!(look(&mut reader).is_empty());
+    link.sender("a").put(&block("more")).unwrap();
+    link.copy("a", |_| true);
+    room(u64::MAX);
+    finish(&mut reader, given.remove(0));
+    let given = look(&mut reader);
+    assert_eq!(sites(&given), ["b", "a", "c", "d"]);
+}
+
+/// A receiver with a file that has no room is unhealthy until it fits or goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receiver_short_of_room_is_unhealthy() {
+    let (link, [least, _]) = sized(["a", "b"]);
+    let config = link.config();
+    set_room(&config.state_path, least);
+    let receiver = SignedFileReceiver::open(&config).await.unwrap();
+    let is_healthy = async |want: bool| {
+        for _ in 0..500 {
+            if receiver.is_healthy() == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    };
+    let batch = some(&receiver).await;
+    receiver.commit(&batch.commit_tokens).await.unwrap();
+    assert!(is_healthy(false).await);
+    tokio::fs::remove_file(link.arrived("b", 1, Part::Manifest))
+        .await
+        .unwrap();
+    assert!(is_healthy(true).await, "the file has gone");
+    receiver.close().await.unwrap();
+}
+
 /// What a site signed and this reader can't use is `Invalid`, and none of it goes
 /// out.
 #[test]
 fn a_signed_file_that_cannot_be_read_is_invalid() {
-    for is_large in [true, false] {
+    for what in ["a large record", "a record too few", "no bytes"] {
         let link = Link::new(&["a"]);
-        let bytes = if is_large { 5000 } else { 1 };
+        let bytes = if what == "a large record" { 5000 } else { 1 };
         let records = [super::tests::record(vec![b'x'; bytes])];
         link.sender("a").put(&records).unwrap();
         link.copy("a", |_| true);
-        if !is_large {
-            // The site says that the file has one more than it does.
-            let (private, public) = &link.sites["a"];
-            let keys = SiteKeys::from_pem([("a", public.as_bytes())]).unwrap();
-            let there = names(&link.path("in")).unwrap();
-            let name = there.iter().find(|name| name.part == Part::Manifest);
-            let (name, path) = (name.unwrap(), link.arrived("a", 1, Part::Manifest));
-            let mut manifest = Manifest::open(name, &fs::read(&path).unwrap(), &keys).unwrap();
-            manifest.records += 1;
-            let key = SigningKey::from_pem(private.as_bytes()).unwrap();
-            fs::write(&path, manifest.seal(&key).unwrap()).unwrap();
+        match what {
+            "a record too few" => link.sign_again("a", |manifest| manifest.records += 1),
+            "no bytes" => {
+                fs::write(link.arrived("a", 1, Part::Data), "").unwrap();
+                link.sign_again("a", |manifest| {
+                    manifest.bytes = 0;
+                    manifest.sha384 = Hash(Sha384::digest(b"").into());
+                });
+            }
+            _ => {}
         }
         let mut reader = link.reader(NONE);
-        assert!(look(&mut reader).is_empty(), "{is_large}");
+        assert!(look(&mut reader).is_empty(), "{what}");
         let want = [(1, 1, SignedFileState::Invalid)];
-        assert_eq!(states(&reader), want, "{is_large}");
+        assert_eq!(states(&reader), want, "{what}");
     }
 }
 

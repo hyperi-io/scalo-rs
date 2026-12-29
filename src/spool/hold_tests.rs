@@ -867,8 +867,18 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
         let config = holding(&path).on_corruption(policy);
         let mut spool = Spool::open(config).await.unwrap();
         assert_eq!(spool.len(), 12, "{what}");
+        #[cfg(feature = "metrics")]
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        #[cfg(feature = "metrics")]
+        let _metrics = ::metrics::set_default_local_recorder(&recorder);
         assert_reads(&mut spool, 0..3, what).await;
         assert_reads(&mut spool, 6..9, what).await;
+        #[cfg(feature = "metrics")]
+        {
+            let rendered = recorder.handle().render();
+            let line = "spool_segments_lost_total{store=\"spool\"} 1\n";
+            assert!(rendered.contains(line), "{what}: {rendered}");
+        }
 
         let front = path.join("3.q");
         let aside = path.join("3.aside");
@@ -899,6 +909,103 @@ async fn a_segment_that_is_gone_is_passed_and_a_missing_directory_is_not() {
         assert_reads(&mut spool, 9..16, what).await;
         assert_drained(&mut spool, what).await;
     }
+}
+
+/// A segment file deleted under an open spool takes its records off the counts,
+/// and a pop never takes another record in place of one its peek returned.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_segment_deleted_under_a_peek_takes_no_other_record() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("deleted");
+    let mut spool = filled(&path, 9).await;
+    assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
+    remove(&path.join("0.q"));
+    let popped = spool.pop_many(4).await;
+    std::assert_matches!(popped, Err(SpoolError::Queue(_)));
+    assert_reads(&mut spool, 3..9, "after").await;
+    assert_drained(&mut spool, "after").await;
+}
+
+/// A pop takes nothing a peek didn't return, also where a segment file went, came
+/// back or did both since, and the peek after it reads what is there.
+#[tokio::test]
+async fn a_pop_after_a_segment_changed_takes_nothing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("changed");
+    let (there, away) = (path.join("1.q"), dir.path().join("away"));
+    let mut spool = filled(&path, 15).await;
+    let take = || std::fs::rename(&there, &away).unwrap(); // allow-sync-in-async: one rename
+    let put_back = || std::fs::rename(&away, &there).unwrap(); // allow-sync-in-async: one rename
+    let items =
+        |records: &[usize]| -> Vec<Vec<u8>> { records.iter().map(|&i| record(i)).collect() };
+
+    take();
+    let peeked = spool.peek_many(4, u64::MAX).await.unwrap();
+    assert_eq!(peeked, items(&[0, 1, 2, 6]));
+    put_back();
+    let popped = spool.pop_many(4).await;
+    std::assert_matches!(popped, Err(SpoolError::Queue(_)), "back since the peek");
+
+    let peeked = spool.peek_many(4, u64::MAX).await.unwrap();
+    assert_eq!(peeked, items(&[0, 1, 2, 3]));
+    take();
+    let popped = spool.pop_many(4).await;
+    std::assert_matches!(popped, Err(SpoolError::Queue(_)), "gone again");
+
+    // A peek that passes the gap itself has a pop that does.
+    let peeked = spool.peek_many(4, u64::MAX).await.unwrap();
+    assert_eq!(peeked, items(&[0, 1, 2, 6]));
+    spool.pop_many(4).await.unwrap();
+    remove(&path.join("3.q"));
+    let peeked = spool.peek_many(3, u64::MAX).await.unwrap();
+    assert_eq!(peeked, items(&[7, 8, 12]));
+    spool.pop_many(3).await.unwrap();
+    assert_eq!(spool.pop_front().await.unwrap(), Some(record(13)));
+}
+
+/// `pop` leaves a record no peek returned, once the one it did return went with
+/// its segment file.
+#[tokio::test]
+async fn a_pop_leaves_what_no_peek_returned() {
+    for policy in [CorruptionPolicy::Fail, CorruptionPolicy::Hold] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("popped");
+        let mut spool = Spool::open(holding(&path).on_corruption(policy))
+            .await
+            .unwrap();
+        for i in 0..9 {
+            spool.push(&record(i)).await.unwrap();
+        }
+        // Reads into the next segment, so the first is opened again.
+        assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
+        remove(&path.join("0.q"));
+        std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)), "{policy:?}");
+        assert_eq!(spool.peek().await.unwrap(), Some(record(3)), "{policy:?}");
+    }
+    // With no record after it, there is nothing to leave.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("last");
+    let mut spool = filled(&path, 2).await;
+    flip(&path.join("0.q"), ENTRY - 1, 0x01);
+    spool.set_front_aside().await.unwrap().unwrap();
+    assert_eq!(spool.peek_many(2, u64::MAX).await.unwrap(), [record(1)]);
+    remove(&path.join("0.q"));
+    std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)));
+    assert_eq!(spool.peek().await.unwrap(), None);
+    // The next segment's first header is damaged, so the queue is set aside.
+    let path = dir.path().join("damaged");
+    let mut spool = Spool::open(holding(&path).on_corruption(CorruptionPolicy::Fail))
+        .await
+        .unwrap();
+    for i in 0..9 {
+        spool.push(&record(i)).await.unwrap();
+    }
+    assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
+    remove(&path.join("0.q"));
+    flip(&path.join("1.q"), 0, 0x04);
+    std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)));
+    assert_eq!(spool.peek().await.unwrap(), None);
 }
 
 /// `pop` takes the record `peek` returned, under every policy.

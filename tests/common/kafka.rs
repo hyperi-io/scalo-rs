@@ -47,7 +47,9 @@ pub async fn broker_alone(test: &str) -> (OwnedContainer, String) {
                 // Nothing holds a free port until Docker binds it.
                 if attempt < START_ATTEMPTS && lost_the_port(&*panic) {
                     // Made and never started.
-                    let _ = shared_service::docker(&["rm", "--force", "--volumes", &failed]);
+                    let remove =
+                        move || shared_service::docker(&["rm", "--force", "--volumes", &failed]);
+                    let _ = tokio::task::spawn_blocking(remove).await;
                     attempt += 1;
                     continue;
                 }
@@ -65,11 +67,7 @@ const START_ATTEMPTS: u32 = 5;
 /// Whether `docker start` failed because the host port was taken.
 fn lost_the_port(panic: &(dyn std::any::Any + Send)) -> bool {
     let said = panic.downcast_ref::<String>();
-    said.is_some_and(|said| port_is_taken(said))
-}
-
-fn port_is_taken(said: &str) -> bool {
-    said.contains("port is already allocated") || said.contains("address already in use")
+    said.is_some_and(|said| shared_service::port_is_taken(said))
 }
 
 /// Stop `node` at once, off the async runtime.
@@ -127,7 +125,10 @@ pub async fn restart(node: &OwnedContainer) {
             return;
         }
         let said = String::from_utf8_lossy(&out.stderr);
-        assert!(port_is_taken(&said) && seconds < 30, "docker start: {said}");
+        assert!(
+            shared_service::port_is_taken(&said) && seconds < 30,
+            "docker start: {said}"
+        );
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }

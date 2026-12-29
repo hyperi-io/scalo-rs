@@ -23,7 +23,7 @@ Config and logging are on by default, and each feature you add [wires itself in]
 - Applies CNSA 2.0 post-quantum [TLS](docs/tls-profiles.md) as standard to every client and server it builds.
 - Generates the Dockerfile, Helm chart input and [KEDA](docs/deployment/keda.md) scaling from a [deployment contract](docs/deployment/contract.md) you declare.
 - For transport use -- applies [backpressure](docs/backpressure.md) as memory fills, and a [tiered sink](docs/pipeline/tiered-sink.md) spills to disk when downstream stalls.
-- Moves records over Kafka, gRPC, HTTP, file, pipe or memory through [one interface](docs/transport/backends.md).
+- Moves records over Kafka, gRPC, OTLP, HTTP, syslog, one-way UDP, file, signed files, pipe or memory through [one interface](docs/transport/backends.md).
 - Use only what you need with [Cargo features](docs/feature-flags.md).
 
 ## Quick start

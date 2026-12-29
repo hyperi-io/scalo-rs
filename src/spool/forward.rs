@@ -32,9 +32,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::backoff::Backoff;
+use crate::io::is_full;
 use crate::spool::kept::{Kept, SetAside};
 use crate::spool::{CorruptionPolicy, Spool, SpoolConfig, SpoolError};
-use crate::spool_codec::is_full;
 use crate::transport::{
     DeadLetterReason, Record, SendResult, SinkConfirmation, TransportError,
     TransportSender as Sender,

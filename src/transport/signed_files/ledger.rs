@@ -240,13 +240,14 @@ impl Ledger {
         })
     }
 
-    /// Remember a file before its first record goes out.
-    pub(super) fn begin(&mut self, number: u64, sha384: Hash) -> io::Result<()> {
+    /// Remember a file before its first record goes out. Whether that is news.
+    pub(super) fn begin(&mut self, number: u64, sha384: Hash) -> io::Result<bool> {
         let begun = self.book.begun.get(&number);
         if begun.is_some_and(|begun| begun.contains(&sha384)) {
-            return Ok(());
+            return Ok(false);
         }
-        self.change(|book| book.begun.entry(number).or_default().push(sha384))
+        self.change(|book| book.begun.entry(number).or_default().push(sha384))?;
+        Ok(true)
     }
 
     /// Remember a file whose every record is released. After an error it isn't,
@@ -619,7 +620,7 @@ mod tests {
     fn a_stop_part_way_never_finishes_a_file_that_was_not() {
         type Call = fn(&mut Ledger) -> io::Result<()>;
         let calls: [(&str, Call); 5] = [
-            ("begin", |ledger| ledger.begin(1, A)),
+            ("begin", |ledger| ledger.begin(1, A).map(drop)),
             ("finish", |ledger| ledger.finish(1, A)),
             ("other", |ledger| ledger.finish(1, B)),
             ("expect", |ledger| ledger.expect(4, 0)),
@@ -661,7 +662,7 @@ mod tests {
             ("expect", |l| l.expect(4, 0), |l| l.highest() == 4),
             (
                 "begin",
-                |l| l.begin(9, A),
+                |l| l.begin(9, A).map(drop),
                 |l| l.standing(9, B).unwrap() == Standing::Conflict,
             ),
             (

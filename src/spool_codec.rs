@@ -746,15 +746,6 @@ pub(crate) fn is_damage(error: &io::Error) -> bool {
         .is_some_and(|code| codes.contains(&code))
 }
 
-/// Whether a write failed for want of space: a full disk, a quota, or a file
-/// size limit.
-pub(crate) fn is_full(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge
-    )
-}
-
 /// The wait before writing again after a write found the disk full. It
 /// doubles with each retry that finds the disk still full.
 const FULL_DISK_RETRY: Backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
@@ -888,6 +879,15 @@ impl StoreMetrics {
     pub(crate) fn new(store: &'static str, codec: Codec) -> Self {
         #[cfg(not(feature = "metrics"))]
         let _ = (store, codec);
+        // There at 0, so an alert on a rise sees the first.
+        #[cfg(feature = "metrics")]
+        {
+            ::metrics::counter!("spool_position_save_failures_total", "store" => store)
+                .increment(0);
+            ::metrics::counter!("spool_segment_delete_failures_total", "store" => store)
+                .increment(0);
+            ::metrics::counter!("spool_segments_lost_total", "store" => store).increment(0);
+        }
         Self {
             #[cfg(feature = "metrics")]
             bytes_in: ::metrics::counter!("spool_bytes_in_total", "store" => store, "codec" => codec.name()),
@@ -1053,23 +1053,55 @@ fn sync_now(path: &Path, shared: &yaque::Shared, end: Option<QueueState>) -> io:
                      starts a new segment",
                 ));
             }
+            // Not settled as failed: a file that went can come back, with its volume.
+            open_segment(path, shared)?;
             shared.save_position()?;
             return Ok(Synced::Unchanged);
         }
         _ => {}
     }
     let flushed = (|| {
-        let open = shared
-            .open_segment()
-            .ok_or_else(|| io::Error::other("the spool has no open segment"))?;
-        // A segment deleted under the open handle would sync to a file no restart finds.
-        std::fs::metadata(path.join(format!("{}.q", open.0)))?;
-        let segment = sync_segments(path, shared.synced(), open)?;
+        let segment = sync_segments(path, shared.synced(), open_segment(path, shared)?)?;
         shared.mark_synced(segment);
         shared.save_position()
     })();
     shared.settle(end, flushed.is_ok());
     flushed.map(|()| Synced::Flushed)
+}
+
+/// The open segment, once its file is known to be in the directory: one deleted
+/// or replaced under the open handle would sync to a file no restart finds.
+fn open_segment(path: &Path, shared: &yaque::Shared) -> io::Result<(u64, Arc<std::fs::File>)> {
+    let open = || {
+        let open = shared.open_segment();
+        open.ok_or_else(|| io::Error::other("the spool has no open segment"))
+    };
+    let mut segment = open()?;
+    loop {
+        let gone = match std::fs::metadata(path.join(format!("{}.q", segment.0))) {
+            Ok(there) if crate::io::same_file(&there, &segment.1.metadata()?) => {
+                return Ok(segment);
+            }
+            Ok(_) => io::Error::new(
+                io::ErrorKind::NotFound,
+                "another file has replaced the spool's open segment",
+            ),
+            // Read to its end and deleted, while the next can't be opened.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && shared.committed().segment > segment.0 =>
+            {
+                return Ok(segment);
+            }
+            Err(e) => e,
+        };
+        let now = open()?;
+        // The sender started another, so the receiver may have deleted this one.
+        if now.0 == segment.0 {
+            return Err(gone);
+        }
+        segment = now;
+    }
 }
 
 /// Syncs a queue every interval, and once more at shutdown, so a power loss
@@ -1283,6 +1315,7 @@ pub(crate) fn age(written_ms: u64) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::is_full;
 
     const SEVEN: Counted = Counted {
         records: 7,
@@ -1685,6 +1718,48 @@ mod tests {
             Synced::Flushed,
             "the new segment flushes"
         );
+
+        let (there, away) = (path.join("1.q"), path.join("away"));
+        std::fs::rename(&there, &away).unwrap();
+        for what in ["gone", "gone", "replaced"] {
+            if what == "replaced" {
+                std::fs::write(&there, "").unwrap();
+            }
+            let failed = sync(&shared).unwrap_err();
+            assert_eq!(failed.kind(), io::ErrorKind::NotFound, "{what}");
+        }
+        std::fs::rename(&away, &there).unwrap();
+        assert_eq!(sync(&shared).unwrap(), Synced::Unchanged, "back");
+        shared.request_roll();
+        sender.send(&[], b"four").unwrap();
+        assert_eq!(sync(&shared).unwrap(), Synced::Flushed, "and another");
+    }
+
+    /// A drained segment goes though the next can't be opened, and a sync has
+    /// nothing to miss in it.
+    #[test]
+    fn a_drained_segment_goes_when_the_next_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let (mut sender, mut receiver) =
+            open_queue(&path, CorruptionPolicy::Fail, options()).unwrap();
+        let shared = sender.shared();
+        let sync = || sync_now(&path, &shared, shared.published());
+        sender.send(&[], b"one").unwrap();
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        receiver.commit(1, None);
+        std::fs::create_dir(path.join("1.q")).unwrap();
+        assert!(sender.roll().is_err(), "a directory is in its place");
+        receiver.sweep().unwrap();
+        assert!(!path.join("0.q").exists());
+        for _ in 0..2 {
+            sync().unwrap();
+        }
+        std::fs::remove_dir(path.join("1.q")).unwrap();
+        sender.send(&[], b"two").unwrap();
+        assert_eq!(sync().unwrap(), Synced::Flushed);
+        assert_eq!(receiver.read(1, u64::MAX, None).unwrap().entries, 1);
+        assert_eq!(receiver.taken(), [b"two"]);
     }
 
     /// A sync tells its waiters whether the queue it flushed is still the open

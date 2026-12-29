@@ -740,7 +740,7 @@ async fn a_record_too_large_is_dead_lettered() {
     );
 }
 
-/// The rate holds, and a sender with nowhere to send hands its records back.
+/// A sender paces what it sends to its rate.
 #[tokio::test]
 async fn a_sender_keeps_to_its_rate() {
     let receiver = UdpReceiver::new(&listen()).unwrap();
@@ -764,15 +764,24 @@ async fn a_sender_keeps_to_its_rate() {
     .unwrap();
     std::assert_matches!(jumbo.send_record(&large).await, SendResult::Ok);
     receive(&receiver, 1).await;
+}
 
+/// A sender with nowhere to send hands its record back, counted once.
+#[tokio::test]
+async fn a_record_with_nowhere_to_go_comes_back() {
     let nowhere = UdpTransport::new(&UdpConfig {
         // Too long a label for any name, so nothing is looked up.
         address: format!("{}:7400", "x".repeat(64)),
         ..UdpConfig::default()
     })
     .unwrap();
+    let capture = Capture::default();
+    let recording = metrics::set_default_local_recorder(&capture);
     let sent = nowhere.send_record(&record("x")).await;
+    drop(recording);
     std::assert_matches!(sent, SendResult::Backpressured);
+    let counted = |name| capture.counted(&format!("transport_{name}_total{{transport=\"udp\"}}"));
+    assert_eq!((counted("backpressured"), counted("send_errors")), (1, 0));
     assert!(nowhere.healthcheck().await.is_err());
     assert!(nowhere.is_healthy());
 }

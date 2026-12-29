@@ -955,6 +955,51 @@ mod tests {
         assert!(!receiver.is_lost().unwrap(), "another directory");
     }
 
+    /// Each lost segment counts once, however often it is read across, one before
+    /// another found lost earlier too.
+    #[cfg(all(unix, feature = "metrics"))]
+    #[test]
+    fn every_lost_segment_counts() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        ::metrics::with_local_recorder(&recorder, || {
+            let (_dir, path) = test_queue_dir();
+            let (mut sender, mut receiver) = channel(&path, options(16)).unwrap();
+            for _ in 0..5 {
+                send(&mut sender, b"a-record-of-twenty-b");
+            }
+            for gone in [1, 3] {
+                std::fs::remove_file(segment_filename(&path, gone)).unwrap();
+            }
+            assert_eq!(receiver.read(10, u64::MAX, None).unwrap().entries, 3);
+            receiver.commit(0, None);
+            std::fs::remove_file(segment_filename(&path, 0)).unwrap();
+            assert_eq!(receiver.read(10, u64::MAX, None).unwrap().entries, 2);
+            receiver.commit(2, None);
+        });
+        let rendered = recorder.handle().render();
+        let line = "spool_segments_lost_total{store=\"test\"} 3\n";
+        assert!(rendered.contains(line), "{rendered}");
+    }
+
+    /// A segment put back once the reader is past it was never read, so the commit
+    /// that deletes the ones around it leaves it.
+    #[test]
+    fn a_segment_put_back_behind_the_reader_is_not_deleted() {
+        let (_dir, path) = test_queue_dir();
+        let (mut sender, mut receiver) = channel(&path, options(16)).unwrap();
+        for _ in 0..4 {
+            send(&mut sender, b"a-record-of-twenty-b");
+        }
+        let lost = segment_filename(&path, 1);
+        let kept = std::fs::read(&lost).unwrap();
+        std::fs::remove_file(&lost).unwrap();
+        assert_eq!(receiver.read(10, u64::MAX, None).unwrap().entries, 3);
+        std::fs::write(&lost, &kept).unwrap();
+        receiver.commit(3, None);
+        assert!(!segment_filename(&path, 0).exists(), "it was read");
+        assert_eq!(std::fs::read(&lost).unwrap(), kept);
+    }
+
     /// A roll writes nothing into the mount point an unmounted volume leaves,
     /// and goes on once the volume is back.
     #[cfg(unix)]

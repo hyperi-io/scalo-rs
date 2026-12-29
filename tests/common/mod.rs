@@ -49,17 +49,32 @@ pub fn unique(name: &str) -> String {
     format!("{name}-p{}", std::process::id())
 }
 
-/// The ports [`free_port`] gives: below the range outgoing connections and
-/// `:0` binds take theirs from, 20 to a process by its pid.
-const PORT_BASE: u32 = 14_000;
+/// The ports [`free_port`] gives a process.
 const PORT_WINDOW: u32 = 20;
+
+/// The processes with ports of their own.
 const PORT_WINDOWS: u32 = 300;
+
+/// The first port of this process, by its pid. All are below the range this host
+/// gives outgoing connections and `:0` binds, where there is room: a client that
+/// tries a stopped listener's port again and again can be given that port, connect
+/// to itself and keep it.
+fn first_port() -> u32 {
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range");
+    let first = range
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok());
+    let ports = PORT_WINDOWS * PORT_WINDOW;
+    let has_room = |first: &u32| *first >= 1_024 + ports;
+    let end = first.filter(has_room).unwrap_or(20_000).min(20_000);
+    end - ports + std::process::id() % PORT_WINDOWS * PORT_WINDOW
+}
 
 /// A loopback port nothing holds for TCP or UDP, for a listener that starts
 /// later or keeps it across a restart.
 pub fn free_port() -> u16 {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let window = PORT_BASE + std::process::id() % PORT_WINDOWS * PORT_WINDOW;
+    let window = first_port();
     for _ in 0..PORT_WINDOW {
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let port = u16::try_from(window + next % PORT_WINDOW).expect("under 65536");

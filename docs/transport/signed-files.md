@@ -85,10 +85,10 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 | `filters_in` | - | inbound filters |
 
-- `state_path` needs room for a copy of each file being read.
+- `state_path` needs room for a copy of each file being read. A file with no room for its copy waits for the copies in hand to go, and the files after it wait too. With none in hand it's passed over as `NoRoom`, the receiver is unhealthy until it fits, and the others are read.
 - A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
 - A record's line is JSON. A payload that isn't text takes a third more than its size, and text that isn't JSON on one line up to six times. One line over the reader's `max_record_bytes` makes the whole file `Invalid`, so never set the sender's above it.
-- A file that fails is tried again after a second and then up to 10 minutes apart, or as soon as it changes.
+- A file that fails is tried again after a second and then up to 10 minutes apart (1 minute for `NoRoom`), or as soon as it changes.
 - The reader never deletes from the folder. `finished` gives the numbers you can delete. It leaves out one whose file here has other content still to be read, once the reader has looked at that file. So delete nothing of a site whose `path` went back to an old copy until its new files are read.
 
 ---
@@ -102,6 +102,7 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `Absent`, `Incomplete`, `Damaged` | copy the file again from the site's `outbox/` |
 | `Invalid` | raise `max_record_bytes` or update the reader |
 | `Failed` | find the `Errored` record or the disk fault |
+| `NoRoom` | free space on the disk of `state_path` |
 | `InHand` | release the records the app still has |
 
 - A file the site no longer has is lost. `close_gap` takes a gap off the list with your reason. A file in it is still read if it comes later.
@@ -116,4 +117,4 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `signed_files_conflicts_total{site}` | a number used again for other content |
 | `signed_files_dropped_early_total` | files deleted for `max_kept_bytes` before `keep_hours` |
 
-The reasons are `incomplete`, `damaged`, `invalid` and `failed`. Alert on `signed_files_missing` and `signed_files_site_quiet`. A rise in `signed_files_conflicts_total` means a site's `path` went back to an old copy, or its key is used elsewhere.
+The reasons are `incomplete`, `damaged`, `invalid`, `failed` and `no_room`. Files of a site with no key here are passed over. A site that has one and signs with another shows as `damaged`. The log says so for each file, or once for the site while nothing of that start of its sender was ever read. Alert on `signed_files_missing` and `signed_files_site_quiet`. A rise in `signed_files_conflicts_total` means a site's `path` went back to an old copy, or its key is used elsewhere.

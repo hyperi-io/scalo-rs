@@ -8,7 +8,7 @@
 
 use std::io::{self, Read};
 
-/// The first buffer for a body whose size isn't known.
+/// The least first buffer for a body whose size isn't known.
 const FIRST_BYTES: usize = 256;
 
 /// What is read past a full buffer to see whether there is more, before it grows.
@@ -23,9 +23,20 @@ pub(super) fn over_limit(limit: usize) -> io::Error {
     )
 }
 
-/// Reads `reader` into `dst`, refusing more than `limit` bytes. `dst` grows to
-/// `limit` and the one byte that shows there is more, so a caller that reserved
-/// `limit` bytes has reserved what it takes.
+/// The buffer for `bytes` of a body held to `limit`: the least that holds them of
+/// `limit`, its half, half of that and so on. The last move is then from half of
+/// `limit`, so the old buffer and the new take one and a half times `limit` at most.
+pub(crate) fn buffer_for(bytes: usize, limit: usize) -> usize {
+    let bytes = bytes.max(FIRST_BYTES).min(limit);
+    let mut size = limit;
+    while size.div_ceil(2) >= bytes && size > 1 {
+        size = size.div_ceil(2);
+    }
+    size
+}
+
+/// Reads `reader` into `dst`, refusing more than `limit` bytes. An empty `dst`
+/// grows as [`buffer_for`] says.
 pub(crate) fn read_limited(
     mut reader: impl Read,
     dst: &mut Vec<u8>,
@@ -43,11 +54,12 @@ pub(crate) fn read_limited(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
-            dst.try_reserve_exact(dst.len().max(FIRST_BYTES).min(left))?;
-            dst.extend_from_slice(&probe[..read]);
-            if dst.len() > limit {
+            if read > limit.saturating_sub(dst.len()) {
                 return Err(over_limit(limit));
             }
+            let larger = buffer_for(dst.len() + read, limit);
+            dst.try_reserve_exact(larger - dst.len())?;
+            dst.extend_from_slice(&probe[..read]);
         }
         let left = most - dst.len();
         let room = left.min(dst.capacity() - dst.len());
@@ -74,8 +86,9 @@ mod tests {
     #[test]
     fn a_buffer_stays_within_the_limit() {
         const LIMIT: usize = 100_000;
+        const FIRST: usize = LIMIT.div_ceil(256);
         for reserved in [0, 1, LIMIT + 1] {
-            for len in [0, 1, FIRST_BYTES, 70_000, LIMIT, LIMIT + 1, 3 * LIMIT] {
+            for len in [0, 1, FIRST, 70_000, LIMIT, LIMIT + 1, 3 * LIMIT] {
                 let body: Vec<u8> = (0..=u8::MAX).cycle().take(len).collect();
                 let mut dst = Vec::new();
                 dst.reserve_exact(reserved);
@@ -89,13 +102,47 @@ mod tests {
                 }
                 assert!(dst.capacity() <= LIMIT + 1, "{len}: {}", dst.capacity());
                 if reserved == 0 && len <= LIMIT {
-                    let most = (2 * len).max(FIRST_BYTES);
-                    assert!(dst.capacity() <= most, "{len}: {}", dst.capacity());
+                    let want = if len == 0 { 0 } else { buffer_for(len, LIMIT) };
+                    assert_eq!(dst.capacity(), want, "{len}");
                 }
-                if len == FIRST_BYTES && reserved == 0 {
+                if len == FIRST && reserved == 0 {
                     assert_eq!(dst.capacity(), len, "a buffer it fills doesn't grow");
                 }
             }
+        }
+    }
+
+    /// Each buffer is at most twice the one before, and no two are over one and a
+    /// half limits.
+    #[test]
+    fn a_buffer_moves_within_one_and_a_half_limits() {
+        for limit in [
+            1,
+            255,
+            256,
+            257,
+            1000,
+            65_536,
+            65_537,
+            100_000,
+            16 << 20,
+            17 << 20,
+        ] {
+            let mut size = buffer_for(0, limit);
+            assert!(size <= 2 * FIRST_BYTES, "{limit}: {size} first");
+            while size < limit {
+                let larger = buffer_for(size + 1, limit);
+                assert!(
+                    larger > size && larger <= 2 * size,
+                    "{limit}: {size} to {larger}"
+                );
+                assert!(
+                    size + larger <= limit + limit.div_ceil(2),
+                    "{limit}: {size}"
+                );
+                size = larger;
+            }
+            assert_eq!(size, limit);
         }
     }
 }

@@ -4,7 +4,7 @@ counter <name>
 counter file_reader_rotated_missing_total
 counter pipeline_dead_letters_dropped_total reason=<super::ack::TOO_LARGE>
 counter self_regulation_kafka_gate_errors_total op=<op>
-counter signed_files_conflicts_total site=<name.site.clone()>
+counter signed_files_conflicts_total site=<site.to_owned()>
 counter signed_files_dropped_early_total
 counter signed_files_read_total site=<origin.0.clone()>
 counter signed_files_rejected_total reason=<state.as_str()>
@@ -35,6 +35,7 @@ counter transport_connections_closed_total transport="grpc" reason="no_preface"
 counter transport_connections_closed_total transport="grpc" reason="over_limit"
 counter transport_connections_closed_total transport="syslog" reason=<self.as_str()>
 counter transport_consumer_rebuilds_total transport="kafka" protocol=<protocol.as_str()>
+counter transport_dropped_total transport="grpc" reason=<reason>
 counter transport_dropped_total transport="kafka" reason="header_key_not_utf8"
 counter transport_dropped_total transport="kafka" reason="headers_over_cap"
 counter transport_dropped_total transport="syslog" reason="header_not_printable_ascii"

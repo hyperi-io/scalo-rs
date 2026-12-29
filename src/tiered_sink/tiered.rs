@@ -72,7 +72,7 @@ impl Spill {
                 Ok(sender.position())
             }
             Err(e) => {
-                if spool_codec::is_full(&e) {
+                if crate::io::is_full(&e) {
                     self.full.failed(now, written, &e);
                 }
                 Err(e)
@@ -1107,7 +1107,7 @@ impl<S: TransportSender + 'static> TieredSink<S> {
             // A full disk backpressures exactly as a full spool does. An
             // acknowledged spill's piece already reported Errored, so its
             // source holds and backpressures instead.
-            Err(e) if spool_codec::is_full(&e) => {
+            Err(e) if crate::io::is_full(&e) => {
                 if !acked && self.on_full(records).await.is_some() {
                     return Ok(());
                 }

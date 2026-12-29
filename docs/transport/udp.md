@@ -57,7 +57,7 @@ On the defaults a message has at least 5 repair packets, so one short record alo
 - Set `rate_bytes_per_sec` under what the slowest hop takes. Above that, packets are lost. Set it high enough to send a block within the caller's deadline too: a block given up part way goes again from the start, so some of it can arrive twice.
 - At a low rate the repair delay grows to twice the time `burst_packets` take. The receiver's `message_idle_ms` must be over 5 times that, because the repair packets of many short messages wait for each other. A sender whose delay reaches 600 ms warns when it's built, as the default covers no more. A delay over 30 seconds is a config error.
 - Repair packets that can't be sent are dropped with a warning and counted in `transport_send_errors_total`. A failure costs one message's, and the third in a row costs every waiting message's but still counts once. The warning's `messages` says how many.
-- Any other failure to send is `Backpressured`.
+- Any other failure of the socket is `Backpressured`, counted in `transport_backpressured_total`. A send after `close` is `Fatal`, and neither counter has it.
 - A record that doesn't fit in one message is dead-lettered (`FilteredDlq`).
 - `close` says how much was sent, waits to send the repair packets, then says it three times more. Straight after a send it takes twice the repair delay (over 4 seconds at 140,000 bytes a second) and 150 ms more. Without `close` the receiver can't tell how many messages were lost at the end.
 
@@ -81,7 +81,7 @@ Each record arrives as it was sent, key, headers and timestamp included, with it
 | `message_max_ms` | 30000 | and this long after its first |
 | `session_idle_ms` | 60000 | a sender with no packet for this long is over |
 | `decoders` | 2 | large messages read or repaired at once |
-| `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
+| `recv_timeout_ms` | 100 | how long `recv` waits for a first record, 0 for no wait |
 | `filters_in` | - | inbound filters |
 
 - `ip_filter` works as it does for [syslog](syslog-receiving.md#who-gets-in).

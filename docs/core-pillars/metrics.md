@@ -76,7 +76,7 @@ mgr.start_server("0.0.0.0:9090").await?;
 
 Names are namespace-prefixed automatically -- `counter("foo")` records as
 `loader_foo`. The `metrics::counter!` / `gauge!` / `histogram!` macros take the bare name too: the recorder prefixes every key, so `counter!("loader_foo")` records as `loader_loader_foo`. Use `*_with_labels` so the label keys and group land in the
-manifest (nearly always: unlabelled metrics are rare in data-plane pipelines).
+manifest (nearly always: unlabelled metrics are rare in data-plane pipelines). One with label keys serves nothing until something is recorded.
 
 Single-binary services use `ServiceRuntime` from `cli`, which constructs the manager, attaches its `ScalingPressure` so `/scaling/pressure` serves it, and starts the listener with `start_server`. The app sets its own readiness callback. `/memory/pressure` is served by `start_server_with_routes` only, so a service on `ServiceRuntime` does not answer it. See [../runtime/service-runtime.md](../runtime/service-runtime.md).
 

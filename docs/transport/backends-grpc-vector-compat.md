@@ -18,7 +18,9 @@ A `PushEvents` request is queued whole or not at all: every event is converted f
 
 A `PushEvents` goes through the same intake as a native push: refused with `Unavailable` while the pressure governor holds intake (`GrpcTransport::with_pressure`), and counted in `transport_received_events_total` and `transport_received_bytes_total` (the JSON queued for `recv`) once queued. A refusal because the receiver closed counts in `transport_refused_total`.
 
-Armed, a `PushEvents` is held like a native push, over the same registry, ceiling and hold budget, one entry per request: `OK` once its events are released, `Unavailable`, which Vector retries, when any was not delivered or the hold ran out. Metric events are skipped rather than queued, and a request that skipped any is released no better than `Dropped`. A request larger than `recv_buffer_size` that the receiver closes part-way is answered `Unavailable`, and the events queued still release.
+Metric events and events with nothing in them are skipped rather than queued, and a push of those alone is answered `OK` while intake is open. `transport_dropped_total{transport="grpc"}` counts them as `reason="metric_event"` and `reason="empty_event"` once their push is answered `OK`.
+
+Armed, a `PushEvents` is held like a native push, over the same registry, ceiling and hold budget, one entry per request: `OK` once its events are released, `Unavailable`, which Vector retries, when any was not delivered or the hold ran out. A request that skipped an event is released no better than `Dropped`. A request larger than `recv_buffer_size` that the receiver closes part-way is answered `Unavailable`, and the events queued still release.
 
 ---
 

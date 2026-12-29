@@ -429,6 +429,11 @@ impl ServiceMetrics {
                     )
                     .labels(&store),
                     Series::counter(
+                        "spool_segments_lost_total",
+                        "Spool segment files that were gone when their turn to be read came",
+                    )
+                    .labels(&store),
+                    Series::counter(
                         "spool_torn_entries_cut_total",
                         "Torn entries cut off the end of a spool when it opened",
                     )

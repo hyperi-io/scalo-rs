@@ -101,6 +101,8 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 
 `request.token_id` is the `id` of the token the request came with. `request.peer` has the sender's address and the certificate it proved, which the app's server puts there: an `OtlpPeer` in the request's extensions, or as tonic's or axum's connect info. `PeerCertificate::of(connection)` reads the certificate from a rustls connection, with its DNS and URI names.
 
+An app that authenticates in its own layer finds what the layer left in `request.extensions`. `receive` runs in the request's own task, inside the app's layers, so a task-local one of them set can be read there and in `ByteSource::open`. A `ByteHold` can grow on another thread, where it isn't set.
+
 ---
 
 ## A counted answer
@@ -111,18 +113,20 @@ With `stored_count`, a request that has `sent_header` is answered with the numbe
 
 ## Limits
 
-A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded, its size again with 256 bytes for each entry and 768 for each list. A body in many parts takes 128 bytes more for each until it's whole. An `OtlpReceiver` reserves what the records take as well: their headers, and the JSON of any list or map.
+A request reserves its bytes before it takes memory: as the body arrives, before it's decompressed, and before it's decoded. Decompressing takes up to half as much again as the size it is held to, since its buffer doubles, and the decoder on top, which for zstd is mostly its window. Decoding takes its size again, with the room each of its lists grows to and the largest buffer that is copied on the way. That last part goes back once it's decoded, and JSON reserves more than protobuf does. A body in many parts takes 128 bytes more for each, and its size again while they're joined. An `OtlpReceiver` reserves what the records take as well: their headers, and the JSON of any list or map.
+
+A compressed body that could need more than all of `max_in_flight_bytes` is decompressed only with no other request in flight. It can go over by its decoder: zstd's window, or up to 336 KiB for gzip.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `max_body_bytes` | 16 MiB | largest request, as sent and once decompressed |
 | `max_in_flight_bytes` | 256 MiB | bytes of every request read, decoded or handled |
-| `max_entries` | 1000000 | records, attributes, points, spans and list entries |
+| `max_entries` | 1000000 | entries of every list, counted as below before it's decoded |
 | `body_timeout_ms` | 30000 | time a body has to arrive, 0 for ever |
 | `max_hold_ms` | 25000 | longest an answer is held |
 | `max_held_bytes` | 256 MiB | bytes of requests held, for `OtlpReceiver` |
 | `max_connections` | 10000 | connections open at once, 0 for no limit |
-| `header_read_timeout_ms` | 30000 | time for headers to arrive, and the longest idle time, 0 for no limit |
+| `header_read_timeout_ms` | 30000 | time for headers, and the longest idle time, 0 for no limit |
 | `tcp_recv_buffer_bytes` | unset | `SO_RCVBUF` ([listener-buffers.md](listener-buffers.md)) |
 | `recv_buffer_size` | 1000 | requests queued for `recv` |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
@@ -131,9 +135,8 @@ A gRPC sender's deadline shortens the hold, and `self_regulation.hop_depth` sets
 
 - An `OtlpService` on an app's own server reads `max_body_bytes`, `max_in_flight_bytes`, `max_entries`, `body_timeout_ms` and `max_hold_ms` of these. The app's server sets the connection limits, and the other three do nothing there.
 - `max_in_flight_bytes` is at least twice `max_body_bytes`, or the build fails.
-- JSON entries are counted by their brackets and commas.
-- A request with no room now is told to try again in 1 s, or after the wait a `ByteHold` names, and counted in `transport_backpressured_total{transport="otlp"}`.
-- One that needs more than all of `max_in_flight_bytes` is answered as too large, so the sender splits it.
+- For `max_entries`, each 32 bytes of packed varints or part of that count as one entry and packed 8-byte numbers as none. In JSON each object and each list counts, and so does each 8 commas or part of that.
+- A request with no room now is told to try again in 1 s, or after the wait a `ByteHold` names, and counted in `transport_backpressured_total{transport="otlp"}`. One that needs more than all of `max_in_flight_bytes` to arrive or to be decoded is answered as too large, so the sender splits it. So is a compressed body whose text turns out longer than it says, once that passes two thirds of what the budget has left beside it. A zstd body whose text is over 64 times its size has the same limit, which only an app's own budget of under one and a half times `max_body_bytes` reaches.
 - `transport_message_too_large_total{transport="otlp"}` counts requests over a limit. Its `reason` is `body_bytes`, `entries` or `in_flight_bytes`.
 - A body cut off part way is answered to be sent again. One that ends cleanly with half a gRPC message in it is rejected.
 - JSON with a metric that has no data is rejected, and so is an exemplar with no value or a point with none, unless its flags say none was recorded. That is how `"asDouble": "NaN"` reads.

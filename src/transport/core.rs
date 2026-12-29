@@ -371,7 +371,10 @@ pub(crate) mod capture {
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::AtomicU64;
-    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    #[cfg(any(
+        feature = "transport-udp",
+        all(feature = "transport-otlp", feature = "http-server")
+    ))]
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
@@ -385,7 +388,10 @@ pub(crate) mod capture {
         }
 
         /// What a counter has counted, 0 for one never registered.
-        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        #[cfg(any(
+            feature = "transport-udp",
+            all(feature = "transport-otlp", feature = "http-server")
+        ))]
         pub(crate) fn counted(&self, series: &str) -> u64 {
             let series = self.0.lock().unwrap().get(series).cloned();
             series.map_or(0, |count| count.load(Ordering::Relaxed))

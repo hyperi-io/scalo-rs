@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{Options, Scan, scan, segment_filename, segments};
-use crate::spool_codec::is_full;
+use crate::io::is_full;
 use crate::yaque::count;
 use crate::yaque::header::{EOF, Header, MAX_LEN};
 use crate::yaque::state::{Persistence, QueueState};
@@ -230,6 +230,8 @@ impl Sender {
             self.ended = true;
             self.state.position += 4;
             self.shared.add_disk(4);
+            // A drained segment then goes though the next can't be opened, as on
+            // a disk with no room for another file.
             self.shared.publish(self.state.segment, self.state.position);
         }
         let next = self.state.next_segment();

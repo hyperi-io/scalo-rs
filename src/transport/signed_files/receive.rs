@@ -372,7 +372,7 @@ struct Task {
     reader: Shared,
     hands: Arc<Hands>,
     queue: mpsc::Sender<Queued<SignedFileToken, ()>>,
-    /// Set while the folder or this side's disk fails.
+    /// Set while the folder or this side's disk fails, or a file has no room here.
     failing: Arc<AtomicBool>,
 }
 
@@ -390,11 +390,11 @@ impl Task {
             let mut is_first = true;
             while !stop.is_cancelled() {
                 let looked = self.step(std::mem::take(&mut is_first)).await;
-                self.failing.store(looked.is_err(), Ordering::Relaxed);
                 match looked {
                     Ok(Some(checked)) => self.start(checked),
                     Ok(None) => break,
                     Err(e) => {
+                        self.failing.store(true, Ordering::Relaxed);
                         tracing::warn!(error = %e, "signed files: the folder or state_path can't be used now");
                         break;
                     }
@@ -419,11 +419,16 @@ impl Task {
             self.with(report).await?;
         }
         self.settle().await?;
+        let failing = Arc::clone(&self.failing);
         self.with(move |reader| {
             if is_first {
                 reader.scan()?;
             }
-            reader.next()
+            let next = reader.next()?;
+            if next.is_none() {
+                failing.store(reader.is_short(), Ordering::Relaxed);
+            }
+            Ok(next)
         })
         .await
         .map(Option::flatten)

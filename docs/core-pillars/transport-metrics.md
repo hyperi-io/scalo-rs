@@ -58,7 +58,7 @@ These series count what a listener, a proxy or a full queue cost.
 - `transport_proxy_refused_total` (`transport`) counts CONNECT requests the egress proxy rejected. Each holds the records as `Backpressured` and fails readiness until a send goes through. For HTTP and OTLP any answer from the target ends it too. gRPC, HTTP, OTLP and syslog emit it.
 - `transport_connections_closed_total` (`transport`, `reason`) counts connections a listener closed. The syslog receiver emits it, and the gRPC receiver emits `over_limit` and `no_preface`.
 - `http_server_connections_closed_total` (`server`, `reason`) counts HTTP connections closed at accept. `reason="over_limit"` is past the open-connection cap, and `reason="handshakes_over_limit"` past the TLS handshake cap. `server` is `http` for `HttpServer`, `transport` for the HTTP transport receiver, `otlp` for the OTLP one, and `metrics` for the metrics server under `start_server_with_routes`, while `start_server` counts its refusals in `metrics_server_connections_refused_total`.
-- `transport_dropped_total` (`transport`, `reason`) counts what a transport dropped: datagrams, frames, record headers or header bytes. The syslog receiver and sender emit it, and so does the UDP receiver ([udp.md](../transport/udp.md#what-was-lost)). Kafka emits `reason="headers_over_cap"` and `reason="header_key_not_utf8"`.
+- `transport_dropped_total` (`transport`, `reason`) counts what a transport dropped: datagrams, frames, record headers, header bytes or events that aren't records. The syslog receiver and sender emit it, and so does the UDP receiver ([udp.md](../transport/udp.md#what-was-lost)). Kafka emits `reason="headers_over_cap"` and `reason="header_key_not_utf8"`, and the Vector-compatible source `reason="metric_event"` and `reason="empty_event"`.
 
 ### Reasons for `transport_connections_closed_total`
 
@@ -78,6 +78,7 @@ These series count what a listener, a proxy or a full queue cost.
 - `kernel` for datagrams the kernel dropped on a full socket buffer before any read, from `/proc/net/udp` and `/proc/net/udp6` every 10 s on Linux.
 - `headers_over_cap` (Kafka) is one count per record header left off past 64 headers or 64 KiB, sent or received.
 - `header_key_not_utf8` (Kafka) is for a received header whose key is not UTF-8.
+- `metric_event` and `empty_event` (gRPC) are for events of a Vector push that aren't records.
 
 For both Kafka header drops the record itself goes on.
 

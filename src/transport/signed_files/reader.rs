@@ -24,11 +24,12 @@ use uuid::Uuid;
 use super::format::{Flaw, Hash, List, Manifest, Name, Part, read_line};
 use super::keys::SiteKeys;
 use super::ledger::{HIGHEST, Heard, Ledger, Standing};
+use super::outbox::hold_space;
 use crate::backoff::Backoff;
 use crate::capped_read;
 use crate::clock::epoch_millis;
 use crate::compression::{Codec, Compression, Decoder};
-use crate::io::{lock_dir, sync_dir, sync_to_root};
+use crate::io::{is_full, lock_dir, sync_dir, sync_to_root};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::work_batch::Record;
 
@@ -47,6 +48,9 @@ const MOST_TROUBLED: usize = 1024;
 /// Waits before a file that failed is tried again. One that changes goes sooner.
 const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(10));
 
+/// The same for a file with no room here, which nothing done to it can change.
+const ROOM_AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(1));
+
 /// Why a number of a site is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -62,6 +66,9 @@ pub enum SignedFileState {
     /// Its records were released as failed, or this side's copy of it couldn't be
     /// read. It is to be read again.
     Failed,
+    /// The disk of `state_path` has no room for a copy of it, with no other copy
+    /// there to wait for.
+    NoRoom,
     /// Its records are out and not all released.
     InHand,
 }
@@ -76,6 +83,7 @@ impl SignedFileState {
             Self::Damaged => "damaged",
             Self::Invalid => "invalid",
             Self::Failed => "failed",
+            Self::NoRoom => "no_room",
             Self::InHand => "in_hand",
         }
     }
@@ -209,6 +217,8 @@ pub(super) struct Checked {
 /// Why a file can't be read now.
 enum Fault {
     File(SignedFileState, String),
+    /// This side's disk has no room for a copy of it.
+    NoRoom(io::Error),
     /// This side's disk.
     Disk(io::Error),
 }
@@ -225,10 +235,18 @@ pub(super) struct Reader {
     starts: BTreeMap<Origin, Start>,
     /// What the last look at the folder found to read.
     queue: VecDeque<Name>,
+    /// The file the copies in hand are to make room for. It goes first in the next
+    /// look, or smaller ones would keep taking what those free.
+    room_for: Option<Name>,
+    /// The files in the folder with no room here, by start and number.
+    short: BTreeSet<(Origin, u64)>,
     /// The last name tried of a start nobody has signed for, so each gets a turn.
     tried: Option<(String, Uuid, u64, bool)>,
     /// The sites with no list of late.
     quiet: BTreeSet<String>,
+    /// Why files of a site's unknown starts were rejected, each reason logged once
+    /// until a new start of the site is accepted.
+    told: BTreeSet<(String, String)>,
     /// Since when a site's first list has been looked for.
     opened_ms: i64,
     /// When finished files are compared again.
@@ -261,11 +279,14 @@ impl Reader {
         Ok(Self {
             compare_again: Instant::now() + settings.settle,
             quiet: BTreeSet::new(),
+            told: BTreeSet::new(),
             opened_ms: epoch_millis(),
             settings,
             keys,
             starts,
             queue: VecDeque::new(),
+            room_for: None,
+            short: BTreeSet::new(),
             tried: None,
             _lock: lock,
         })
@@ -287,6 +308,7 @@ impl Reader {
         let mut found: BTreeMap<&Origin, [Turn; 2]> = BTreeMap::new();
         let mut unknown = BTreeSet::new();
         let mut unknown_before = BTreeSet::new();
+        let mut short = BTreeSet::new();
         for entry in fs::read_dir(folder)? {
             let name = entry?.file_name();
             let Some(name) = name.to_str().and_then(Name::parse) else {
@@ -310,6 +332,10 @@ impl Reader {
                 keep_lowest(into, name, MOST_UNKNOWN);
                 continue;
             };
+            let trouble = start.trouble.get(&file);
+            if trouble.is_some_and(|trouble| trouble.state == SignedFileState::NoRoom) {
+                short.insert((origin.clone(), name.number));
+            }
             if start.wants(folder, &name, now) {
                 let [new, done] = found.entry(origin).or_default();
                 if start.is_finished(&name) {
@@ -351,6 +377,13 @@ impl Reader {
         );
         queue.sort_by_key(|(turn, _)| *turn);
         self.queue = queue.into_iter().map(|(_, name)| name).collect();
+        if let Some(first) = self.room_for.take()
+            && let Some(at) = self.queue.iter().position(|name| *name == first)
+            && let Some(first) = self.queue.remove(at)
+        {
+            self.queue.push_front(first);
+        }
+        self.short = short;
         for (origin, is_past_new, is_past_done) in marks {
             if let Some(start) = self.starts.get_mut(&origin) {
                 start.failed = start.failed.filter(|_| !is_past_new);
@@ -378,14 +411,38 @@ impl Reader {
             };
             match taken {
                 Ok(None) => {}
-                Ok(checked) => return Ok(checked),
+                Ok(Some(checked)) => {
+                    self.short.remove(&(origin, name.number));
+                    return Ok(Some(checked));
+                }
                 Err(Fault::Disk(e)) => return Err(e),
+                Err(Fault::NoRoom(_)) if self.has_copies() => {
+                    self.room_for = Some(name);
+                    self.queue.clear();
+                }
+                Err(Fault::NoRoom(e)) => {
+                    let why = format!("no room in state_path for a copy of it: {e}");
+                    self.short.insert((origin.clone(), name.number));
+                    self.note_trouble(&name, &origin, stamp, SignedFileState::NoRoom, &why);
+                }
+                // One that went since the look at the folder is absent.
+                Err(Fault::File(..)) if is_gone(&self.settings.folder, &name) => {}
                 Err(Fault::File(state, why)) => {
                     self.note_trouble(&name, &origin, stamp, state, &why);
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Whether a file waits that has no room here.
+    pub(super) fn is_short(&self) -> bool {
+        !self.short.is_empty()
+    }
+
+    /// Whether files are out, whose copies here go once they are read.
+    fn has_copies(&self) -> bool {
+        self.starts.values().any(|start| !start.in_hand.is_empty())
     }
 
     fn take_list(&mut self, name: &Name, origin: &Origin) -> Result<(), Fault> {
@@ -426,7 +483,8 @@ impl Reader {
         let standing = start.ledger.standing(number, manifest.sha384)?;
         if standing == Standing::Conflict && start.ledger.finished().contains(number) {
             // Before its data is here, so the number isn't for removal meanwhile.
-            start.ledger.begin(number, manifest.sha384)?;
+            let is_new = start.ledger.begin(number, manifest.sha384)?;
+            count_conflict(&name.site, is_new);
         }
         match standing {
             Standing::Finished => {
@@ -455,13 +513,15 @@ impl Reader {
             );
         }
         let lines = self.copy(name, &manifest)?;
-        if is_conflict {
-            metrics::counter!("signed_files_conflicts_total", "site" => name.site.clone())
-                .increment(1);
-        }
         let start = self.start(origin)?;
-        start.ledger.begin(number, manifest.sha384)?;
+        let is_new = start.ledger.begin(number, manifest.sha384)?;
+        count_conflict(&name.site, is_conflict && is_new);
         start.in_hand.insert(number);
+        let file = (true, number);
+        let trouble = start.trouble.get(&file);
+        if trouble.is_some_and(|trouble| trouble.state == SignedFileState::NoRoom) {
+            start.trouble.remove(&file);
+        }
         Ok(Some(Checked {
             origin: origin.clone(),
             number,
@@ -469,6 +529,12 @@ impl Reader {
             records: manifest.records,
             lines,
         }))
+    }
+
+    /// Failed files remembered, over every start.
+    #[cfg(test)]
+    pub(super) fn trouble(&self) -> usize {
+        self.starts.values().map(|start| start.trouble.len()).sum()
     }
 
     /// Whether another file of `site` may be out. One site leaves room for the rest.
@@ -503,6 +569,7 @@ impl Reader {
                 ledger.accept()?;
             }
             self.starts.insert(origin.clone(), Start::new(ledger));
+            self.told.retain(|(of, _)| of != site);
         }
         self.starts
             .get_mut(origin)
@@ -517,9 +584,17 @@ impl Reader {
         state: SignedFileState,
         why: &str,
     ) {
-        // Nothing is kept for a start that nothing signed has named.
+        // Nothing more is kept for a start that nothing signed has named.
         let Some(start) = self.starts.get_mut(origin) else {
             count_rejected(state);
+            if self.told.insert((origin.0.clone(), why.to_owned())) {
+                tracing::warn!(
+                    %name,
+                    why,
+                    "signed files: a file of a start that nothing signed has named is rejected. \
+                     More like it from this site are only counted"
+                );
+            }
             return;
         };
         if start.fail((name.part == Part::Manifest, name.number), state, stamp) {
@@ -588,7 +663,17 @@ impl Reader {
         if len > manifest.bytes {
             return Err(damaged("the data is longer than the site signed"));
         }
-        let mut ours = tempfile::tempfile_in(&self.settings.state_path)?;
+        let unwritten = |e: io::Error| {
+            if is_full(&e) {
+                Fault::NoRoom(e)
+            } else {
+                Fault::Disk(e)
+            }
+        };
+        let mut ours = tempfile::tempfile_in(&self.settings.state_path).map_err(unwritten)?;
+        #[cfg(test)]
+        super::outbox::steps::room(&self.settings.state_path, manifest.bytes).map_err(unwritten)?;
+        hold_space(&ours, manifest.bytes).map_err(unwritten)?;
         // One byte more shows a file that grows while it is read.
         let mut from = from.take(manifest.bytes + 1);
         let mut sha = Sha384::new();
@@ -602,13 +687,17 @@ impl Reader {
                 Err(e) => return Err(unread(e)),
             };
             sha.update(&buffer[..read]);
-            ours.write_all(&buffer[..read])?;
+            ours.write_all(&buffer[..read]).map_err(unwritten)?;
             copied += read as u64;
         }
         if copied != manifest.bytes || Hash(sha.finalize().into()) != manifest.sha384 {
             return Err(damaged("the data is not what the site signed"));
         }
-        let invalid = |e: io::Error| Fault::File(SignedFileState::Invalid, e.to_string());
+        let invalid = |e: io::Error| match e.raw_os_error() {
+            // Reading the copy back failed, which says nothing of the site's file.
+            Some(_) => Fault::Disk(e),
+            None => Fault::File(SignedFileState::Invalid, e.to_string()),
+        };
         let open = |mut file: File| -> io::Result<Lines> {
             file.rewind()?;
             Lines::new(file, manifest, &name.site, self.settings.max_record_bytes)
@@ -796,17 +885,30 @@ impl Start {
         let before = self.trouble.get(&file).copied();
         let same = before.filter(|before| before.stamp == stamp && before.state == state);
         let tries = same.map_or(1, |same| same.tries.saturating_add(1));
+        let wait = if state == SignedFileState::NoRoom {
+            ROOM_AGAIN
+        } else {
+            AGAIN
+        };
         let trouble = Trouble {
             state,
             tries,
-            due: Instant::now() + AGAIN.delay(tries),
+            due: Instant::now() + wait.delay(tries),
             stamp,
         };
         self.failed = self.failed.max(Some(file));
         self.seen = self.seen.max(Some(file));
         self.trouble.insert(file, trouble);
         if self.trouble.len() > MOST_TROUBLED {
-            self.trouble.pop_last();
+            // One whose records failed, or that has no room, goes last: with no wait
+            // remembered it would be read again at once.
+            let keeps = [SignedFileState::Failed, SignedFileState::NoRoom];
+            let mut others = self.trouble.iter();
+            let other = others.rfind(|(_, trouble)| !keeps.contains(&trouble.state));
+            match other.map(|(&file, _)| file) {
+                Some(file) => self.trouble.remove(&file),
+                None => self.trouble.pop_last().map(|(_, trouble)| trouble),
+            };
         }
         before.is_none_or(|before| before.state != state)
     }
@@ -948,6 +1050,18 @@ fn stamp(folder: &Path, name: &Name) -> Stamp {
         let there = fs::symlink_metadata(folder.join(name.to_string())).ok()?;
         Some((there.len(), there.mtime(), there.mtime_nsec(), there.ino()))
     })
+}
+
+fn is_gone(folder: &Path, name: &Name) -> bool {
+    let there = fs::symlink_metadata(folder.join(name.to_string()));
+    there.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+}
+
+/// Count a second content of a number the first time it's seen.
+fn count_conflict(site: &str, is_new: bool) {
+    if is_new {
+        metrics::counter!("signed_files_conflicts_total", "site" => site.to_owned()).increment(1);
+    }
 }
 
 fn count_rejected(state: SignedFileState) {

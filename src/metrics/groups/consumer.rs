@@ -8,12 +8,10 @@
 
 //! Kafka consumer metrics for pipeline apps.
 
-use std::sync::Arc;
-
-use metrics::{Counter, CounterFn, Gauge, GaugeFn, Histogram};
+use metrics::{Counter, Gauge, Histogram};
 
 use super::super::MetricsManager;
-use super::super::Series;
+use super::super::{Series, on_first_write};
 
 const LAG: &str = "consumer_lag";
 const PARTITIONS_ASSIGNED: &str = "consumer_partitions_assigned";
@@ -65,8 +63,8 @@ impl ConsumerMetrics {
         manager.registry().describe("consumer", &series());
 
         Self {
-            partitions_assigned: Gauge::from_arc(Arc::new(Unlabelled(PARTITIONS_ASSIGNED))),
-            rebalance: Counter::from_arc(Arc::new(Unlabelled(REBALANCES))),
+            partitions_assigned: on_first_write::gauge(PARTITIONS_ASSIGNED),
+            rebalance: on_first_write::counter(REBALANCES),
             poll_duration: manager.histogram_with_labels(
                 "consumer_poll_duration_seconds",
                 "Time per Kafka poll/recv call",
@@ -112,34 +110,6 @@ impl ConsumerMetrics {
     #[inline]
     pub fn record_offsets_committed(&self, count: u64) {
         self.offsets_committed.increment(count);
-    }
-}
-
-/// A handle on the series `name` with no labels, registered at its first
-/// write: registered up front it would sit at 0 beside every group's series.
-struct Unlabelled(&'static str);
-
-impl GaugeFn for Unlabelled {
-    fn increment(&self, value: f64) {
-        metrics::gauge!(self.0).increment(value);
-    }
-
-    fn decrement(&self, value: f64) {
-        metrics::gauge!(self.0).decrement(value);
-    }
-
-    fn set(&self, value: f64) {
-        metrics::gauge!(self.0).set(value);
-    }
-}
-
-impl CounterFn for Unlabelled {
-    fn increment(&self, value: u64) {
-        metrics::counter!(self.0).increment(value);
-    }
-
-    fn absolute(&self, value: u64) {
-        metrics::counter!(self.0).absolute(value);
     }
 }
 

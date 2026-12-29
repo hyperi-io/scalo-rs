@@ -294,7 +294,7 @@ impl Spool {
         }
         match queue.sender.send(&prefix, body) {
             Ok(()) => self.full.wrote(now),
-            Err(e) if spool_codec::is_full(&e) => {
+            Err(e) if crate::io::is_full(&e) => {
                 self.full.failed(now, 4 + written, &e);
                 return Err(SpoolError::DiskFull(e.to_string()));
             }
@@ -341,7 +341,12 @@ impl Spool {
 
     /// Take one record of `written` bytes off the counts.
     fn taken(&mut self, written: usize) {
-        self.len = self.len.saturating_sub(1);
+        self.taken_many(1, written);
+    }
+
+    /// Take `records`, of `written` bytes in all, off the counts.
+    fn taken_many(&mut self, records: usize, written: usize) {
+        self.len = self.len.saturating_sub(records);
         self.bytes = self.bytes.saturating_sub(written as u64);
         report_depth(self.len);
     }
@@ -354,17 +359,10 @@ impl Spool {
         let Some(queue) = self.queue.as_mut() else {
             return;
         };
-        let released = queue
-            .sender
-            .release_drained(queue.receiver.position())
-            .and_then(|released| {
-                if released {
-                    queue.receiver.sweep()
-                } else {
-                    Ok(())
-                }
-            });
-        if let Err(e) = released {
+        let released = queue.sender.release_drained(queue.receiver.position());
+        // Whatever that did: one that failed can have ended the segment.
+        let swept = queue.receiver.sweep();
+        if let Err(e) = released.and(swept) {
             #[cfg(feature = "tracing")]
             tracing::warn!(error = %e, "cannot release the spool's drained segment");
             let _ = e;
@@ -390,7 +388,14 @@ impl Spool {
     /// queue is empty, or after a damaged header quarantined it.
     fn read_front(&mut self) -> Result<Option<usize>> {
         match self.read_raw()? {
-            Ok(taken) if taken.entries == 0 => Ok(None),
+            Ok(taken) if taken.entries == 0 => {
+                // The records of a segment whose file has gone are still counted.
+                if self.len > 0 {
+                    self.recount();
+                    self.release_drained();
+                }
+                Ok(None)
+            }
             Ok(_) => Ok(Some(live(&mut self.queue)?.receiver.taken()[0].len())),
             Err(e) if spool_codec::is_damaged_header(&e) => {
                 if self.holds() {
@@ -508,11 +513,23 @@ impl Spool {
     ///
     /// Returns an error if an I/O error occurs, and under the `Hold` policy
     /// for an item [`peek`](Self::peek) could not return, which stays.
+    /// [`SpoolError::Queue`], with nothing removed, when the segment file of the
+    /// item `peek` returned has gone since.
     pub async fn pop(&mut self) -> Result<()> {
-        if self.holds() && (self.peeked.is_none() || self.peeked != self.front()) {
+        let peeked = self.peeked.take();
+        let is_peeked = peeked.is_some() && peeked == self.front();
+        if self.holds() && !is_peeked {
             return self.pop_front_into(&mut Vec::new()).await.map(|_| ());
         }
-        if let Some(written) = self.read_front()? {
+        live(&mut self.queue)?.receiver.take_changed();
+        let front = self.read_front()?;
+        // A damaged header behind a segment that has gone opens the queue afresh,
+        // and nothing is then in front.
+        if is_peeked && (live(&mut self.queue)?.receiver.take_changed() || front.is_none()) {
+            self.finish(false);
+            return Err(changed());
+        }
+        if let Some(written) = front {
             self.finish(true);
             self.taken(written);
             self.release_drained();
@@ -579,7 +596,8 @@ impl Spool {
     /// # Errors
     ///
     /// [`SpoolError::Queue`], with nothing removed, for more items than that or
-    /// once the front has moved. An I/O error leaves the rest in the queue.
+    /// once the front has moved. An I/O error leaves the rest in the queue, and so
+    /// does a segment file of theirs that has gone, or come back, since.
     pub async fn pop_many(&mut self, items: usize) -> Result<()> {
         let peeked = self.peeked_many.take();
         let peeked =
@@ -589,6 +607,7 @@ impl Spool {
                 "the front {items} items aren't the ones peek_many returned"
             )));
         };
+        live(&mut self.queue)?.receiver.take_changed();
         let mut left = items;
         while left > 0 {
             #[cfg(feature = "memory")]
@@ -599,15 +618,19 @@ impl Spool {
             receiver
                 .read(left, u64::MAX, guard)
                 .map_err(SpoolError::Io)?;
-            let written: Vec<usize> = receiver.taken().iter().map(Vec::len).collect();
-            if written.is_empty() {
+            // Those read are then not the ones peeked.
+            if receiver.take_changed() {
+                self.finish(false);
+                return Err(changed());
+            }
+            let taken = receiver.taken();
+            let (records, written) = (taken.len(), taken.iter().map(Vec::len).sum());
+            if records == 0 {
                 return Err(SpoolError::Queue("the queue ended early".into()));
             }
-            self.finish_many(written.len());
-            left = left.saturating_sub(written.len());
-            for bytes in written {
-                self.taken(bytes);
-            }
+            self.finish_many(records);
+            left = left.saturating_sub(records);
+            self.taken_many(records, written);
         }
         self.release_drained();
         self.peeked_many = self.front().map(|front| (front, count - items));
@@ -956,6 +979,11 @@ fn report_depth(len: usize) {
 /// The error for a record the host has no memory to decode.
 fn no_memory(reason: String) -> SpoolError {
     SpoolError::Io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, reason))
+}
+
+/// The error for a peek that no longer says what the front of the queue is.
+fn changed() -> SpoolError {
+    SpoolError::Queue("a segment file has gone or come back since the peek".into())
 }
 
 /// The queue options a spool opens with.
