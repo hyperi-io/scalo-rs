@@ -37,7 +37,7 @@ features = [
     "http", "http-server",
     "transport", "transport-trace",
     "transport-memory", "transport-grpc", "transport-file",
-    "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-udp", "transport-kafka-config", "transport-proxy",
+    "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-udp", "transport-signed-files", "transport-kafka-config", "transport-proxy",
     "directory-config",
     "secrets", "secrets-vault",
     "dlq", "dlq-http",

@@ -109,7 +109,7 @@ impl SignedFileSender {
         let to = config.pickup_path.clone();
         let open = move || {
             let fail = |what: String| TransportError::Config(format!("signed files: {what}"));
-            let pem = std::fs::read(&key_file)
+            let pem = std::fs::read(&key_file) // allow-sync-in-async: inside spawn_blocking
                 .map(zeroize::Zeroizing::new)
                 .map_err(|e| fail(format!("{}: {e}", key_file.display())))?;
             let key = SigningKey::from_pem(&pem)?;

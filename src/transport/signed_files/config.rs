@@ -67,6 +67,8 @@ pub struct SignedFilesConfig {
     pub list_interval_ms: u64,
     /// Outbound message filters.
     pub filters_out: Vec<FilterRule>,
+    /// Where this side reads files from. Absent, it only sends.
+    pub listen: Option<SignedFilesListenConfig>,
 }
 
 impl Default for SignedFilesConfig {
@@ -81,6 +83,7 @@ impl Default for SignedFilesConfig {
             max_kept_bytes: None,
             list_interval_ms: 3_600_000,
             filters_out: Vec::new(),
+            listen: None,
         }
     }
 }

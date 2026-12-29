@@ -275,6 +275,7 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 - [otlp.md](otlp.md) -- OTLP log records and metrics to a collector
 - [otlp-receiving.md](otlp-receiving.md) -- OTLP over gRPC and HTTP on one port, as a transport or a service
 - [udp.md](udp.md) -- records one way over UDP, what repair covers and what was lost
+- [signed-files.md](signed-files.md) -- records in signed files over a one-way link, and what never came
 - [filter-engine.md](filter-engine.md) -- tiered [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filtering
 - [filter-config.md](filter-config.md) -- filter rules, tier gates, the budget, reload
 - [filter-engine-api.md](filter-engine-api.md) -- the filter API, where each backend embeds it, tests

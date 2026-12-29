@@ -224,10 +224,7 @@ impl SignedFileReceiver {
         config: &SignedFilesListenConfig,
         acknowledgements: AcknowledgementsConfig,
     ) -> TransportResult<Self> {
-        if !acknowledgements.enabled {
-            let why = "signed files: acknowledgements must be on to receive";
-            return Err(TransportError::Config(why.into()));
-        }
+        check(acknowledgements)?;
         let settings = config.settings()?;
         let max_open_files = settings.max_open_files;
         let filter_engine = TransportFilterEngine::new(
@@ -239,7 +236,8 @@ impl SignedFileReceiver {
         let open = move || {
             let mut pems = Vec::with_capacity(sites.len());
             for (site, file) in &sites {
-                let pem = std::fs::read(file).map_err(|e| {
+                let pem = std::fs::read(file); // allow-sync-in-async: inside spawn_blocking
+                let pem = pem.map_err(|e| {
                     TransportError::Config(format!("signed files: {}: {e}", file.display()))
                 })?;
                 pems.push((site.as_str(), pem));
@@ -289,6 +287,18 @@ impl SignedFileReceiver {
             stop,
             task: tokio::sync::Mutex::new(Some(task)),
         })
+    }
+
+    /// Check the app's `acknowledgements` section once the receiver is open.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` when it is off.
+    pub fn with_acknowledgements(
+        self,
+        acknowledgements: AcknowledgementsConfig,
+    ) -> TransportResult<Self> {
+        check(acknowledgements).map(|()| self)
     }
 
     /// The files that sites signed for and that haven't been read `settle_ms`
@@ -519,6 +529,14 @@ fn give_out(
         }
     }
     Ok(())
+}
+
+fn check(acknowledgements: AcknowledgementsConfig) -> TransportResult<()> {
+    if acknowledgements.enabled {
+        return Ok(());
+    }
+    let why = "signed_files: acknowledgements must be on to receive";
+    Err(TransportError::Config(why.into()))
 }
 
 impl TransportBase for SignedFileReceiver {

@@ -149,7 +149,34 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
         )
         .labels(&["transport", "reason"])],
     );
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    describe_signed_files(registry);
     #[cfg(feature = "transport-udp")]
+    describe_udp(registry);
+    #[cfg(all(feature = "transport-proxy", feature = "metrics"))]
+    registry.describe(
+        "platform",
+        &[Series::counter(
+            "transport_proxy_refused_total",
+            "CONNECT requests a proxy refused, by transport",
+        )
+        .labels(&["transport"])],
+    );
+    #[cfg(feature = "wasm")]
+    wasm(registry);
+    #[cfg(feature = "service-metrics")]
+    registry.describe(
+        "usage",
+        &[Series::counter(
+            "usage_ingested_bytes_total",
+            "Payload bytes accepted for delivery, by the org each record was stamped with",
+        )
+        .labels(&["org_id"])],
+    );
+}
+
+#[cfg(feature = "transport-udp")]
+fn describe_udp(registry: &MetricRegistry) {
     registry.describe(
         "platform",
         &[
@@ -174,25 +201,43 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
             ),
         ],
     );
-    #[cfg(all(feature = "transport-proxy", feature = "metrics"))]
+}
+
+#[cfg(all(feature = "transport-signed-files", unix))]
+fn describe_signed_files(registry: &MetricRegistry) {
     registry.describe(
         "platform",
-        &[Series::counter(
-            "transport_proxy_refused_total",
-            "CONNECT requests a proxy refused, by transport",
-        )
-        .labels(&["transport"])],
-    );
-    #[cfg(feature = "wasm")]
-    wasm(registry);
-    #[cfg(feature = "service-metrics")]
-    registry.describe(
-        "usage",
-        &[Series::counter(
-            "usage_ingested_bytes_total",
-            "Payload bytes accepted for delivery, by the org each record was stamped with",
-        )
-        .labels(&["org_id"])],
+        &[
+            Series::counter(
+                "signed_files_read_total",
+                "Signed files read whole, every record released",
+            )
+            .labels(&["site"]),
+            Series::counter(
+                "signed_files_rejected_total",
+                "Signed files that couldn't be used, by reason. Each is tried again",
+            )
+            .labels(&["reason"]),
+            Series::counter(
+                "signed_files_conflicts_total",
+                "Signed files under a number their site had used for other content",
+            )
+            .labels(&["site"]),
+            Series::counter(
+                "signed_files_dropped_early_total",
+                "Signed files deleted for room before keep_hours",
+            ),
+            Series::gauge(
+                "signed_files_missing",
+                "Files a site signed for that haven't been read",
+            )
+            .labels(&["site"]),
+            Series::gauge(
+                "signed_files_site_quiet",
+                "1 while a site's newest list is older than quiet_ms",
+            )
+            .labels(&["site"]),
+        ],
     );
 }
 
@@ -746,6 +791,7 @@ fn wasm(registry: &MetricRegistry) {
     feature = "transport-syslog",
     feature = "transport-proxy",
     feature = "transport-udp",
+    feature = "transport-signed-files",
     feature = "dlq",
     feature = "dlq-http",
     feature = "io",
@@ -826,6 +872,16 @@ mod tests {
                 "consumer_lag",
                 "consumer_partitions_assigned",
                 "consumer_rebalance_total",
+            ],
+        ),
+        // The signed files reader's totals, named by their callers.
+        (
+            "transport/signed_files/reader.rs",
+            "metric",
+            &[
+                "signed_files_conflicts_total",
+                "signed_files_read_total",
+                "signed_files_rejected_total",
             ],
         ),
         // The UDP receiver's totals, named by their callers.

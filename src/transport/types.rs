@@ -39,6 +39,8 @@ pub enum TransportType {
     Otlp,
     /// One-way UDP: records over a network with no path back.
     Udp,
+    /// Signed files: records in files, for a link that takes only files one way.
+    SignedFiles,
     /// A sender registered under this type name.
     Custom(String),
 }
@@ -46,7 +48,16 @@ pub enum TransportType {
 impl TransportType {
     /// The built-in type names, which no custom sender may take.
     pub const BUILT_IN: &'static [&'static str] = &[
-        "kafka", "grpc", "memory", "file", "pipe", "http", "syslog", "otlp", "udp",
+        "kafka",
+        "grpc",
+        "memory",
+        "file",
+        "pipe",
+        "http",
+        "syslog",
+        "otlp",
+        "udp",
+        "signed-files",
     ];
 
     /// The config name of this type.
@@ -62,6 +73,7 @@ impl TransportType {
             Self::Syslog => "syslog",
             Self::Otlp => "otlp",
             Self::Udp => "udp",
+            Self::SignedFiles => "signed-files",
             Self::Custom(name) => name,
         }
     }
@@ -79,6 +91,7 @@ impl TransportType {
             "syslog" => Self::Syslog,
             "otlp" => Self::Otlp,
             "udp" => Self::Udp,
+            "signed-files" => Self::SignedFiles,
             other => Self::Custom(other.to_string()),
         }
     }
@@ -322,7 +335,7 @@ impl BlockOutcome {
 /// matching `transport_type` is read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportConfig {
-    /// Transport type (kafka, grpc, memory, file, pipe, http, syslog, otlp, udp), or the
+    /// Transport type (kafka, grpc, memory, file, pipe, http, syslog, otlp, udp, signed-files), or the
     /// name a custom sender was registered under.
     #[serde(rename = "type", default)]
     pub transport_type: TransportType,
@@ -382,6 +395,11 @@ pub struct TransportConfig {
     #[serde(default)]
     pub udp: Option<super::udp::UdpConfig>,
 
+    /// Signed files configuration: the sender, and the `listen` section to receive.
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    #[serde(default)]
+    pub signed_files: Option<super::signed_files::SignedFilesConfig>,
+
     // Placeholder fields when features are disabled
     #[cfg(not(feature = "transport-kafka"))]
     #[serde(default, skip)]
@@ -416,6 +434,9 @@ pub struct TransportConfig {
     #[cfg(not(feature = "transport-udp"))]
     #[serde(default, skip)]
     pub udp: Option<()>,
+    #[cfg(not(all(feature = "transport-signed-files", unix)))]
+    #[serde(default, skip)]
+    pub signed_files: Option<()>,
 
     /// Every other key, by name. A custom sender reads its section from the
     /// key named after its type.
@@ -585,6 +606,7 @@ mod tests {
             ("syslog", TransportType::Syslog),
             ("otlp", TransportType::Otlp),
             ("udp", TransportType::Udp),
+            ("signed-files", TransportType::SignedFiles),
             ("audit_log", TransportType::Custom("audit_log".into())),
             ("Kafka", TransportType::Custom("Kafka".into())),
         ];
