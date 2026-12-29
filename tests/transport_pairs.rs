@@ -393,8 +393,6 @@ async fn signed_files() {
         let written = tokio::fs::write(dir.path().join(name), pem).await;
         written.expect("the key");
     }
-    let outbox = dir.path().join("files/outbox");
-    tokio::fs::create_dir_all(outbox).await.expect("the outbox");
     Box::pin(check(Pair {
         input: |at| {
             let listen = json!({

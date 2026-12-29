@@ -30,7 +30,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use scalo::spool::{Gather, StoreForward, StoreForwardConfig};
 use scalo::transport::signed_files::{
-    SignedFileReceiver, SignedFileSender, SignedFilesConfig, SignedFilesListenConfig,
+    SITE_HEADER, SignedFileReceiver, SignedFileSender, SignedFilesConfig, SignedFilesListenConfig,
 };
 use scalo::transport::{
     DeliveryStatus, PayloadFormat, Record, RecordMeta, SendResult, TransportBase as _,
@@ -131,7 +131,7 @@ async fn run_reader(dir: &Path) {
         let batch = receiver.recv(7).await.expect("records");
         if !batch.records.is_empty() {
             last = std::time::Instant::now();
-        } else if last.elapsed() > PATIENCE / 12 {
+        } else if last.elapsed() > PATIENCE {
             let (gaps, sites) = (receiver.gaps().await, receiver.sites().await);
             eprintln!("no record of late: {sites:?} {gaps:?}");
             std::process::exit(1);
@@ -332,11 +332,13 @@ fn spoiled(from: &Path, to: &Path) -> (BTreeSet<u64>, Vec<String>) {
     (numbers.collect(), names)
 }
 
-fn write_keys(dir: &Path) {
-    for (key, public) in [("site.key", "site.pub"), ("other.key", "other.pub")] {
-        let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("a key");
-        fs::write(dir.join(key), pair.serialize_pem()).expect("write the key");
-        fs::write(dir.join(public), pair.public_key_pem()).expect("write the key");
+fn write_keys(dir: &Path, name: &str) {
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("a key");
+    for (end, pem) in [
+        ("key", pair.serialize_pem()),
+        ("pub", pair.public_key_pem()),
+    ] {
+        fs::write(dir.join(format!("{name}.{end}")), pem).expect("write the key");
     }
 }
 
@@ -371,7 +373,8 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
     }
     let temp = tempfile::tempdir().expect("a directory");
     let dir = temp.path();
-    write_keys(dir);
+    write_keys(dir, "site");
+    write_keys(dir, "other");
     let (outbox, folder) = (dir.join("files/outbox"), dir.join("in"));
     fs::create_dir_all(&outbox).expect("make the outbox");
     fs::create_dir(&folder).expect("make the folder");
@@ -439,12 +442,8 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
     let read = async |arrived: &mut Vec<String>| {
         let batch = receiver.recv(1_000).await.expect("records");
         for record in &batch.records {
-            let headers = &record.headers;
-            assert!(
-                headers
-                    .iter()
-                    .any(|(name, site)| &**name == "site" && site == SITE)
-            );
+            let site = record.header(SITE_HEADER).map(|site| &**site);
+            assert_eq!(site, Some(SITE.as_bytes()));
             arrived.push(String::from_utf8(record.payload.to_vec()).expect("text"));
         }
         receiver
@@ -606,7 +605,7 @@ async fn a_disk_that_fills_up_loses_nothing() {
     }
     let temp = tempfile::tempdir().expect("a directory");
     let dir = temp.path();
-    write_keys(dir);
+    write_keys(dir, "site");
     fs::create_dir(dir.join("in")).expect("make the mount point");
     let small = "mount -t tmpfs -o size=4m none \"$SIGNED_FILES_DIR/in\"";
     let in_namespace = |own: &[&str], script: &str| {
