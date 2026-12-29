@@ -22,9 +22,10 @@
 //! `-- dlq.ndjson.20260302T080000.gz  # Compressed, past the six newest
 //! ```
 
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::io::AsyncNdjsonWriter;
+use crate::io::Limit;
 use crate::io::NdjsonWriter;
 
 use super::config::FileDlqConfig;
@@ -74,7 +75,10 @@ impl FileDlqInner {
         check: impl FnOnce(&NdjsonWriter) -> std::io::Result<()>,
     ) -> Result<Self, DlqError> {
         let writer_config = config.to_writer_config();
-        let writer = NdjsonWriter::new(&writer_config, service_name, "dlq.ndjson", "dlq")
+        // Other services can share the folder above, so the DLQ's own mode isn't its.
+        let above = config.path.parent().map_or(Ok(()), std::fs::create_dir_all);
+        let writer = above
+            .and_then(|()| NdjsonWriter::new(&writer_config, service_name, "dlq.ndjson", "dlq"))
             .and_then(|writer| check(&writer).map(|()| writer))
             .map_err(|e| {
                 DlqError::File(format!(
@@ -84,9 +88,9 @@ impl FileDlqInner {
             })?;
 
         Ok(Self {
-            writer: AsyncNdjsonWriter::new(writer),
+            writer: AsyncNdjsonWriter::new(writer.on_delete(count_deleted)),
             service_name: service_name.to_string(),
-            max_bytes: writer_config.write.max_bytes,
+            max_bytes: writer_config.write.rotates_at(),
             written_before_failure: 0,
         })
     }
@@ -162,6 +166,22 @@ impl FileDlqInner {
     pub fn write_errors(&self) -> u64 {
         self.writer.write_errors()
     }
+}
+
+/// Dead letters a rotated file took with it. Age is a retention the operator
+/// expects, and the other two mean more came than there was room for.
+fn count_deleted(entries: u64, by: Limit) {
+    let limit = by.as_str();
+    if by == Limit::Age {
+        debug!(entries, limit, "old dead letters deleted");
+    } else {
+        warn!(
+            entries,
+            limit, "dead letters deleted to keep the DLQ files within their limit"
+        );
+    }
+    #[cfg(feature = "metrics")]
+    metrics::counter!("dlq_entries_deleted_total", "limit" => limit).increment(entries);
 }
 
 /// `lines` in runs of at most `max` bytes, each with its line count. A line over
@@ -270,6 +290,96 @@ mod tests {
             .collect();
         lines_in_each.sort_unstable();
         assert_eq!(lines_in_each, [1, 1, 3, 3]);
+    }
+
+    /// Dead letters are readable by their own user alone unless a mode is set.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_files_are_private_unless_a_mode_is_set() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::io::{FileMode, FileWriteOptions};
+
+        let shared = FileWriteOptions {
+            file_mode: FileMode::new(0o640).ok(),
+            dir_mode: FileMode::new(0o750).ok(),
+            ..FileWriteOptions::default()
+        };
+        for (write, want) in [
+            (FileWriteOptions::default(), (0o700, 0o600)),
+            (shared, (0o750, 0o640)),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = FileDlqConfig {
+                write,
+                ..cfg(&dir.path().join("spool/dlq"))
+            };
+            let mut backend = FileDlqInner::new(&config, "svc").expect("create");
+            let entry = DlqEntry::new("svc", "refused", b"a".to_vec());
+            backend.send_batch(&[entry]).await.expect("send");
+            let mode = |path: &str| {
+                let meta = std::fs::metadata(dir.path().join(path)).expect("stat");
+                meta.permissions().mode() & 0o777
+            };
+            std::fs::create_dir(dir.path().join("plain")).expect("create");
+            let shared = mode("plain");
+            assert_eq!(mode("spool"), shared, "the folder above has the umask's");
+            // The umask holds back what it does for any other folder.
+            let (folder, file) = (want.0 & shared, want.1 & shared);
+            assert_eq!(mode("spool/dlq"), folder);
+            assert_eq!(
+                (mode("spool/dlq/svc"), mode("spool/dlq/svc/dlq.ndjson")),
+                (folder, file)
+            );
+        }
+    }
+
+    /// Past the limit the oldest go, and each one is counted.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn dead_letters_deleted_for_room_are_counted() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = FileDlqConfig {
+            write: crate::io::FileWriteOptions {
+                max_total_bytes: Some(20_000),
+                ..Default::default()
+            },
+            ..cfg(dir.path())
+        };
+        // The writer itself, so the count is made on this thread.
+        let backend = FileDlqInner::new(&config, "svc").expect("create");
+        let writer = backend.writer.shared();
+        let entry = |n: u8| DlqEntry::new("svc", "refused", vec![n; 100]);
+        for n in 0..200 {
+            let line = DlqEntry::ndjson(&[entry(n)]).expect("serialise");
+            writer.write_buf(&line, 1).expect("write");
+        }
+        let kept: usize = std::fs::read_dir(dir.path().join("svc"))
+            .expect("list")
+            .map(|file| std::fs::read(file.expect("file").path()).expect("read"))
+            .map(|body| body.split_inclusive(|&byte| byte == b'\n').count())
+            .sum();
+        let deleted: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "dlq_entries_deleted_total")
+            .map(|(key, _, _, value)| {
+                let labels: Vec<_> = key.key().labels().map(|l| (l.key(), l.value())).collect();
+                assert_eq!(labels, [("limit", "size")]);
+                match value {
+                    DebugValue::Counter(count) => count,
+                    other => panic!("not a counter: {other:?}"),
+                }
+            })
+            .sum();
+        assert!(deleted > 0 && kept > 0, "{deleted} deleted, {kept} kept");
+        assert_eq!(deleted + kept as u64, 200);
     }
 
     #[tokio::test]

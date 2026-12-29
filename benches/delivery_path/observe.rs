@@ -120,6 +120,10 @@ impl<S: TransportSender> TransportSender for Observed<S> {
         self.inner.confirms_delivery()
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        self.inner.has_dead_letter_filter()
+    }
+
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         self.inner.dead_letter_reason(record)
     }

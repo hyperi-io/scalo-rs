@@ -24,9 +24,11 @@ A drain whose reservation is refused ends that read after its first record, so i
 
 | Priority | Source | File |
 | --- | --- | --- |
-| 1 | cgroup v2 | `/sys/fs/cgroup/memory.max` |
+| 1 | cgroup v2 | `memory.max`, the lowest from the process's own cgroup up to `/sys/fs/cgroup` |
 | 2 | cgroup v1 | `/sys/fs/cgroup/memory/memory.limit_in_bytes` |
 | 3 | system memory | `sysinfo::System::total_memory()` |
+
+A container sees its own cgroup at `/sys/fs/cgroup`. A systemd service's is further down, such as `system.slice/app.service`, so `MemoryMax` on the service or on a slice above it is the limit. A cgroup limit above the host's memory gives way to the host's.
 
 The detected limit is scaled by `cgroup_headroom`, 0.85 by default, to leave room for code, stacks, allocator fragmentation and cgroup-charged page cache. Rust has no GC, so no spike headroom is needed. Where cgroup v2 sets `memory.high` below that figure the limit is `memory.high` instead, because the kernel throttles allocations there before `memory.max` OOM-kills (`detect_memory_high`, `effective_auto_limit`).
 
@@ -45,7 +47,11 @@ Both halves of the pressure ratio come from the kernel. `UsageSource` is picked 
 | 5 | macOS task info | `pti_resident_size` | `task-info` |
 | 6 | reservations | - | `reservations` |
 
-Rung 1 reads `/sys/fs/cgroup/memory.current` and `inactive_file` from `memory.stat`, and rung 2 the same files under `/sys/fs/cgroup/memory/`. Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) mostly don't count, whatever allocator the binary installed, though a failed read of `memory.stat` leaves the full charge in place. Rung 3 covers a Linux host with no cgroup memory controller, and reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
+Rung 1 reads `memory.current` and `inactive_file` from `memory.stat` in every cgroup with a limit. Each has its own limit, and the one with the least room under it decides, so other services that fill a shared slice hold this one back too. Where none has a limit, or the host's memory is lower, a second reading counts too, from the first rung that can be read: `/sys/fs/cgroup` itself in a container, `VmRSS` on a cgroup v2 host. With `limit_bytes` set that one is the only reading. Rung 2 reads v1's under `/sys/fs/cgroup/memory/`.
+
+Both read the working set kubelet evicts on: usage less the inactive page cache, which the kernel reclaims before it OOM-kills. So file writes (a spool, staged uploads) mostly don't count, whatever allocator the binary installed, though a failed read of `memory.stat` leaves the full charge in place.
+
+Rung 3 is for a Linux process where neither cgroup rung can be read. It reads kB, so no page-size constant can be wrong on a 16K or 64K kernel. Rungs 4 and 5 read this process's resident memory on Windows and macOS (`proc_pidinfo(PROC_PIDTASKINFO)` on macOS).
 
 Rung 6 is the last resort, where the OS exposes none of these. The guard then sees only bytes callers reserved by hand, and says so with a warning at init. A binary can add an allocator figure beside any rung with `set_heap_source` ([allocator.md](allocator.md)).
 
@@ -145,7 +151,7 @@ The public items of the `memory` module and their job.
 | `MemoryGuardConfig::from_env(prefix)` | build from `{PREFIX}_MEMORY_*` |
 | `MemoryPressure` | `Low`, `Medium`, `High` |
 | `cgroup::detect_memory_limit() -> u64` | limit detection on its own |
-| `cgroup::detect_memory_pressure() -> Option<f64>` | this container's `current/limit` |
+| `cgroup::detect_memory_pressure() -> Option<f64>` | highest usage, less inactive page cache, over a cgroup's limits |
 
 </details>
 

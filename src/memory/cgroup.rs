@@ -8,7 +8,8 @@
 
 //! Cgroup-aware memory limit and pressure detection.
 //!
-//! Three signals, all container-first (what the kernel/OOM-killer act on, not
+//! Three signals, the first two from the process's own cgroup and those above
+//! it, the third from its own alone (what the kernel/OOM-killer act on, not
 //! host-wide `used/total`):
 //!
 //! - **limit** (`memory.max`): the hard ceiling -- crossing it is an OOM-kill.
@@ -22,68 +23,57 @@
 use std::fs;
 use std::path::Path;
 
-/// cgroup v2 mount root. The `*_at` helpers take a root so tests can point at
-/// a fixture directory. The public functions use this real path.
-const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+use super::usage::UsageSource;
+use crate::cgroup::Cgroups;
 
 /// Detect the memory limit for this process.
 ///
 /// Priority:
-/// 1. Cgroup v2: `/sys/fs/cgroup/memory.max`
+/// 1. Cgroup v2: the lowest `memory.max` from the process's own cgroup up
 /// 2. Cgroup v1: `/sys/fs/cgroup/memory/memory.limit_in_bytes`
-/// 3. System available memory (via sysinfo)
+/// 3. The host's memory (via sysinfo), and where a cgroup limit is above it
 ///
 /// Returns the limit in bytes.
 pub fn detect_memory_limit() -> u64 {
-    // Try cgroup v2
-    if let Some(limit) = read_cgroup_v2_limit_at(Path::new(CGROUP_V2_ROOT)) {
-        tracing::info!(
-            limit_bytes = limit,
-            source = "cgroup-v2",
-            "detected memory limit"
-        );
-        return limit;
-    }
-
-    // Try cgroup v1
-    if let Some(limit) = read_cgroup_v1_limit() {
-        tracing::info!(
-            limit_bytes = limit,
-            source = "cgroup-v1",
-            "detected memory limit"
-        );
-        return limit;
-    }
-
-    // Fallback to system memory
     // 0 on a platform sysinfo does not support, the value callers already read as unknown.
     let total = sysinfo::System::new().map_or_default(|mut sys| {
         sys.refresh_memory();
         sys.total_memory()
     });
-    tracing::info!(
-        limit_bytes = total,
-        source = "system-memory",
-        "detected memory limit (no cgroup)"
-    );
-    total
+    let v2 = Cgroups::own()
+        .memory_max()
+        .map(|limit| (limit, "cgroup-v2"));
+    let v1 = || read_cgroup_v1_limit().map(|limit| (limit, "cgroup-v1"));
+    let (limit, source) = within_host(v2.or_else(v1), total);
+    tracing::info!(limit_bytes = limit, source, "detected memory limit");
+    limit
 }
 
-/// Soft throttle ceiling: cgroup v2 `memory.high`.
+/// The cgroup's limit, or the host's memory where that's less. A `total` of 0
+/// is a host that doesn't say.
+fn within_host(cgroup: Option<(u64, &'static str)>, total: u64) -> (u64, &'static str) {
+    cgroup
+        .filter(|&(limit, _)| total == 0 || limit < total)
+        .unwrap_or((total, "system-memory"))
+}
+
+/// Soft throttle ceiling: the lowest cgroup v2 `memory.high`.
 ///
 /// The kernel begins aggressive reclaim and allocation throttling here, before
 /// the hard `memory.max` OOM-kill, so an app that sheds before `memory.high`
 /// avoids the throughput cliff. `None` when unset (`max`) or not cgroup v2.
 #[must_use]
 pub fn detect_memory_high() -> Option<u64> {
-    read_cgroup_v2_high_at(Path::new(CGROUP_V2_ROOT))
+    Cgroups::own().memory_high()
 }
 
-/// Detect THIS container's own memory pressure as a 0.0-1.0+ usage fraction.
+/// Detect this container's or service's own memory pressure as a 0.0-1.0+
+/// usage fraction.
 ///
-/// Returns the WORST of `current/max` and `current/high` (v2), so the signal
-/// rises as the container approaches EITHER the hard OOM ceiling or the soft
-/// throttle, whichever is nearer. Falls back to v1 `usage/limit`. `None` when
+/// Returns the worst of usage over `memory.max` and over `memory.high` in each
+/// cgroup this process is in (v2), so the signal rises as any of them nears a
+/// limit. Usage leaves out the inactive page cache, which the kernel reclaims
+/// first. Falls back to v1 `usage/limit`. `None` when
 /// no cgroup memory limit is in force (bare metal, or `memory.max == max`), in
 /// which case callers fall back to a process/host signal.
 ///
@@ -92,7 +82,14 @@ pub fn detect_memory_high() -> Option<u64> {
 /// host is unrelated to this container's limit.
 #[must_use]
 pub fn detect_memory_pressure() -> Option<f64> {
-    detect_memory_pressure_at(Path::new(CGROUP_V2_ROOT))
+    // v1 has usage and limit only, no `memory.high`.
+    let v1 = || {
+        let limit = read_cgroup_v1_limit().filter(|&limit| limit > 0)?;
+        let used = UsageSource::CgroupV1("/sys/fs/cgroup/memory".into()).read()?;
+        Some(used as f64 / limit as f64)
+    };
+    let used = |at: &Path| UsageSource::CgroupV2(at.to_path_buf()).read();
+    Cgroups::own().memory_pressure(used).or_else(v1)
 }
 
 /// Memory PSI stall fraction: cgroup v2 `memory.pressure` `some avg10`, as a
@@ -108,57 +105,7 @@ pub fn detect_memory_pressure() -> Option<f64> {
 /// `None` when PSI is unavailable (kernel < 4.20, PSI disabled, or cgroup v1).
 #[must_use]
 pub fn detect_memory_stall() -> Option<f64> {
-    read_memory_psi_some_avg10_at(Path::new(CGROUP_V2_ROOT))
-}
-
-fn detect_memory_pressure_at(root: &Path) -> Option<f64> {
-    // v2: worst of current/max (hard) and current/high (soft throttle).
-    if let Some(current) = read_cgroup_v2_current_at(root) {
-        let mut worst: Option<f64> = None;
-        for limit in [read_cgroup_v2_limit_at(root), read_cgroup_v2_high_at(root)]
-            .into_iter()
-            .flatten()
-            .filter(|l| *l > 0)
-        {
-            let ratio = current as f64 / limit as f64;
-            worst = Some(worst.map_or(ratio, |w| w.max(ratio)));
-        }
-        return worst;
-    }
-
-    // v1 fallback: usage/limit only (no memory.high equivalent).
-    let limit = read_cgroup_v1_limit()?;
-    if limit == 0 {
-        return None;
-    }
-    let current = read_cgroup_v1_current()?;
-    Some(current as f64 / limit as f64)
-}
-
-fn read_cgroup_v2_limit_at(root: &Path) -> Option<u64> {
-    let content = fs::read_to_string(root.join("memory.max")).ok()?;
-    let trimmed = content.trim();
-    if trimmed == "max" {
-        return None; // No limit set
-    }
-    trimmed.parse::<u64>().ok()
-}
-
-fn read_cgroup_v2_high_at(root: &Path) -> Option<u64> {
-    let content = fs::read_to_string(root.join("memory.high")).ok()?;
-    let trimmed = content.trim();
-    if trimmed == "max" {
-        return None; // No soft throttle set
-    }
-    trimmed.parse::<u64>().ok()
-}
-
-fn read_cgroup_v2_current_at(root: &Path) -> Option<u64> {
-    fs::read_to_string(root.join("memory.current"))
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
+    read_memory_psi_some_avg10_at(Cgroups::own().first())
 }
 
 /// Parse `some avg10=N` from a cgroup v2 `memory.pressure` file, as a 0-1
@@ -180,14 +127,6 @@ fn read_memory_psi_some_avg10_at(root: &Path) -> Option<f64> {
         return None;
     }
     Some((avg10 / 100.0).clamp(0.0, 1.0))
-}
-
-fn read_cgroup_v1_current() -> Option<u64> {
-    fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
 }
 
 fn read_cgroup_v1_limit() -> Option<u64> {
@@ -221,6 +160,19 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_memory_wins_over_a_larger_limit() {
+        let host = |total| (total, "system-memory");
+        for (limit, total, want) in [
+            (Some((5, "cgroup-v2")), 9, (5, "cgroup-v2")),
+            (Some((5, "cgroup-v2")), 0, (5, "cgroup-v2")),
+            (Some((9, "cgroup-v2")), 5, host(5)),
+            (None, 5, host(5)),
+        ] {
+            assert_eq!(within_host(limit, total), want, "{limit:?} of {total}");
+        }
+    }
+
+    #[test]
     fn test_detect_memory_pressure_is_none_or_valid_fraction() {
         // Either no cgroup limit is in force (None) or a finite, non-negative
         // ratio. We can't assert an exact value -- it depends on the host.
@@ -231,73 +183,6 @@ mod tests {
                 "cgroup pressure must be finite and non-negative, got {r}"
             ),
         }
-    }
-
-    #[test]
-    fn v2_limit_reads_max_and_treats_literal_max_as_unlimited() {
-        let dir = cgroup_fixture(&[("memory.max", "536870912\n")]);
-        assert_eq!(read_cgroup_v2_limit_at(dir.path()), Some(536_870_912));
-
-        let dir = cgroup_fixture(&[("memory.max", "max\n")]);
-        assert_eq!(
-            read_cgroup_v2_limit_at(dir.path()),
-            None,
-            "'max' = no limit"
-        );
-    }
-
-    #[test]
-    fn v2_high_reads_soft_throttle_and_handles_unset() {
-        let dir = cgroup_fixture(&[("memory.high", "402653184\n")]);
-        assert_eq!(read_cgroup_v2_high_at(dir.path()), Some(402_653_184));
-
-        let dir = cgroup_fixture(&[("memory.high", "max\n")]);
-        assert_eq!(
-            read_cgroup_v2_high_at(dir.path()),
-            None,
-            "'max' = no throttle"
-        );
-
-        // File absent entirely (kernel/cgroup without memory.high).
-        let dir = cgroup_fixture(&[]);
-        assert_eq!(read_cgroup_v2_high_at(dir.path()), None);
-    }
-
-    #[test]
-    fn pressure_takes_worst_of_max_and_high() {
-        // current=300M, max=512M (0.586), high=400M (0.75). Worst = 0.75:
-        // the soft-throttle ratio is nearer, so we shed on it.
-        let dir = cgroup_fixture(&[
-            ("memory.current", "314572800\n"),
-            ("memory.max", "536870912\n"),
-            ("memory.high", "419430400\n"),
-        ]);
-        let p = detect_memory_pressure_at(dir.path()).expect("v2 pressure");
-        assert!(
-            (p - 0.75).abs() < 0.01,
-            "worst-of should pick current/high, got {p}"
-        );
-    }
-
-    #[test]
-    fn pressure_uses_max_when_high_unset() {
-        let dir = cgroup_fixture(&[
-            ("memory.current", "268435456\n"), // 256M
-            ("memory.max", "536870912\n"),     // 512M -> 0.5
-            ("memory.high", "max\n"),          // unset
-        ]);
-        let p = detect_memory_pressure_at(dir.path()).expect("v2 pressure");
-        assert!((p - 0.5).abs() < 0.01, "falls back to current/max, got {p}");
-    }
-
-    #[test]
-    fn pressure_is_none_when_no_limit_in_force() {
-        let dir = cgroup_fixture(&[
-            ("memory.current", "268435456\n"),
-            ("memory.max", "max\n"),
-            ("memory.high", "max\n"),
-        ]);
-        assert_eq!(detect_memory_pressure_at(dir.path()), None);
     }
 
     #[test]

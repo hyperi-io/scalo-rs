@@ -455,6 +455,21 @@ impl ServiceMetrics {
                 "Records in a standalone spool queue",
             )],
         );
+        #[cfg(all(feature = "spool", feature = "transport"))]
+        reg.describe(
+            "platform",
+            &[
+                Series::gauge(
+                    "store_forward_link_up",
+                    "0 from a store and forward block that wasn't stored until one is",
+                ),
+                Series::counter(
+                    "store_forward_set_aside_total",
+                    "Records a store and forward queue kept aside, or entries for damaged and undecodable",
+                )
+                .labels(&["reason"]),
+            ],
+        );
         #[cfg(feature = "rules")]
         reg.describe(
             "platform",

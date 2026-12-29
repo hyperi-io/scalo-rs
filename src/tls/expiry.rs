@@ -68,20 +68,33 @@ impl Expiry {
 #[derive(Debug, Default)]
 struct Held {
     expiries: Vec<Expiry>,
-    warned: Option<i64>,
+    /// The certificates warned about in the last day, and when.
+    warned: Vec<(Expiry, i64)>,
 }
 
 impl Held {
-    /// The first to expire and how many are within [`WARN_FROM`], when a
-    /// warning is due at `now`.
-    fn warning(&mut self, now: i64) -> Option<(&Expiry, usize)> {
+    /// Hold these instead.
+    fn replace(&mut self, mut expiries: Vec<Expiry>) {
+        expiries.sort_by_key(|e| e.at);
+        self.expiries = expiries;
+    }
+
+    /// The certificates within [`WARN_FROM`] that no warning has named in the
+    /// last day, and how many are within it.
+    fn due(&mut self, now: i64) -> (Vec<Expiry>, usize) {
+        // A warning from after `now` was before the clock was set back.
+        self.warned
+            .retain(|(_, at)| (0..DAY).contains(&now.saturating_sub(*at)));
         let near = |e: &&Expiry| e.at.saturating_sub(now) < WARN_FROM;
-        let count = self.expiries.iter().take_while(near).count();
-        if count == 0 || self.warned.is_some_and(|at| now.saturating_sub(at) < DAY) {
-            return None;
+        let (mut due, mut count) = (Vec::new(), 0);
+        for cert in self.expiries.iter().take_while(near) {
+            count += 1;
+            if !self.warned.iter().any(|(told, _)| told == cert) {
+                self.warned.push((cert.clone(), now));
+                due.push(cert.clone());
+            }
         }
-        self.warned = Some(now);
-        self.expiries.first().map(|first| (first, count))
+        (due, count)
     }
 }
 
@@ -100,10 +113,9 @@ impl ExpiryWatch {
         }
     }
 
-    /// Replaces the certificates held for `role`. The next
-    /// [`report`](Self::report) warns about them again.
+    /// Replaces the certificates held for `role`.
     pub(super) fn hold(&self, role: Role, certs: &[CertificateDer<'_>]) {
-        let mut expiries: Vec<Expiry> = certs.iter().filter_map(Expiry::of).collect();
+        let expiries: Vec<Expiry> = certs.iter().filter_map(Expiry::of).collect();
         let unread = certs.len() - expiries.len();
         if unread > 0 {
             tracing::warn!(
@@ -113,16 +125,12 @@ impl ExpiryWatch {
                 "Can't read when a TLS certificate expires"
             );
         }
-        expiries.sort_by_key(|e| e.at);
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         if expiries.is_empty() {
             // Under the lock, so a report can't put the last certificate's date back.
             self.publish(role, f64::NAN);
         }
-        held[role as usize] = Held {
-            expiries,
-            warned: None,
-        };
+        held[role as usize].replace(expiries);
     }
 
     #[cfg_attr(
@@ -141,8 +149,8 @@ impl ExpiryWatch {
         let _ = (role, at);
     }
 
-    /// Sets the gauge, and warns once a day about a certificate within 30 days
-    /// of its expiry or past it.
+    /// Sets the gauge, and warns once a day about each certificate within 30
+    /// days of its expiry or past it.
     pub(super) fn report(&self, now: SystemTime) {
         let now = now.duration_since(UNIX_EPOCH).map_or(0, |since| {
             i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
@@ -153,8 +161,9 @@ impl ExpiryWatch {
             if let Some(first) = held.expiries.first() {
                 self.publish(role, first.at as f64);
             }
-            if let Some((first, count)) = held.warning(now) {
-                let days_left = first.at.saturating_sub(now).div_euclid(DAY);
+            let (due, count) = held.due(now);
+            for cert in due {
+                let days_left = cert.at.saturating_sub(now).div_euclid(DAY);
                 let message = if days_left < 0 {
                     "TLS certificate has expired"
                 } else {
@@ -163,8 +172,8 @@ impl ExpiryWatch {
                 tracing::warn!(
                     listener = self.listener,
                     role = role.label(),
-                    subject = first.subject,
-                    sha256 = first.sha256,
+                    subject = cert.subject,
+                    sha256 = cert.sha256,
                     days_left,
                     count,
                     "{message}"
@@ -178,32 +187,59 @@ impl ExpiryWatch {
 mod tests {
     use super::*;
 
-    /// Certificates that expire on day 100 and day 110 warn once a day from
-    /// day 70, name the first of them, and go on after it expires.
-    #[test]
-    fn a_warning_comes_once_a_day_from_thirty_days_out() {
-        let expiry = |day: i64| Expiry {
+    fn expiry(day: i64) -> Expiry {
+        Expiry {
             at: day * DAY,
             subject: format!("CN=day {day}"),
             sha256: String::new(),
-        };
-        let mut held = Held {
-            expiries: vec![expiry(100), expiry(110)],
-            warned: None,
-        };
-        for (now, want) in [
-            (70 * DAY, None),
-            (70 * DAY + 1, Some(1)),
-            (71 * DAY, None),
-            (71 * DAY + 1, Some(1)),
-            (81 * DAY, Some(2)),
-            (101 * DAY, Some(2)),
+        }
+    }
+
+    /// The days of the certificates warned about at `now`, and how many are near.
+    fn due(held: &mut Held, now: i64) -> (Vec<i64>, usize) {
+        let (due, count) = held.due(now);
+        (due.iter().map(|e| e.at / DAY).collect(), count)
+    }
+
+    /// Each certificate is warned about once a day from thirty days before it
+    /// expires, and goes on after, whichever way the clock is set.
+    #[test]
+    fn a_warning_comes_once_a_day_from_thirty_days_out() {
+        let mut held = Held::default();
+        held.replace(vec![expiry(110), expiry(100)]);
+        for (now, want, near) in [
+            (70 * DAY, vec![], 0),
+            (70 * DAY + 1, vec![100], 1),
+            (71 * DAY, vec![], 1),
+            (71 * DAY + 1, vec![100], 1),
+            (81 * DAY, vec![100, 110], 2),
+            (81 * DAY + 1, vec![], 2),
+            (101 * DAY, vec![100, 110], 2),
+            (75 * DAY, vec![100], 1),
+            (75 * DAY + 1, vec![], 1),
         ] {
-            let warned = held.warning(now).map(|(first, count)| {
-                assert_eq!(first.subject, "CN=day 100", "{now}");
-                count
-            });
-            assert_eq!(warned, want, "at {now}");
+            assert_eq!(due(&mut held, now), (want, near), "at {now}");
+        }
+    }
+
+    /// A reload warns at once about a certificate not yet named, and about no
+    /// other again that day.
+    #[test]
+    fn a_reload_warns_about_a_new_certificate() {
+        let now = 95 * DAY;
+        let mut held = Held::default();
+        for (days, want) in [
+            (vec![100, 105], vec![100, 105]),
+            (vec![105], vec![]),
+            // Day 125 is still 30 days off.
+            (vec![125, 100], vec![]),
+            (vec![120, 100], vec![120]),
+            (vec![99, 100, 99], vec![99]),
+            (vec![], vec![]),
+            (vec![99], vec![]),
+        ] {
+            held.replace(days.iter().copied().map(expiry).collect());
+            assert_eq!(due(&mut held, now).0, want, "{days:?}");
         }
     }
 }

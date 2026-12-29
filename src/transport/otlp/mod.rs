@@ -69,6 +69,7 @@ pub use record::{SEVERITY_HEADER, SEVERITY_NUMBER_HEADER, SPAN_ID_HEADER, TRACE_
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::collector::logs::v1::logs_service_client::LogsServiceClient;
@@ -139,7 +140,9 @@ pub struct OtlpTransport {
     refusals: crate::transport::proxy::Refusals,
     /// The headers that confirm a delivery, and why the last answer didn't.
     stored_count: Option<CountHeaders>,
-    unstored: Faults,
+    unstored: EachSignal<Unstored>,
+    /// Whether the last 2xx had a body that made no sense, so a run is one line.
+    is_unread: EachSignal<AtomicBool>,
     too_big: TooBig,
     /// Bodies compressing at once. One given up on keeps its place until it
     /// ends, so sends that come back can't pile up behind it.
@@ -150,16 +153,16 @@ pub struct OtlpTransport {
     settings: Option<crate::tls::ProfileSettings>,
 }
 
-/// Why each signal's last answer left it unstored: a collector can take one and
-/// not the other.
+/// What each signal's last answer left: a collector can take one and not the
+/// other.
 #[derive(Default)]
-struct Faults {
-    logs: Unstored,
-    metrics: Unstored,
+struct EachSignal<T> {
+    logs: T,
+    metrics: T,
 }
 
-impl Faults {
-    const fn of(&self, signal: Signal) -> &Unstored {
+impl<T> EachSignal<T> {
+    const fn of(&self, signal: Signal) -> &T {
         match signal {
             Signal::Logs => &self.logs,
             Signal::Metrics => &self.metrics,
@@ -491,7 +494,7 @@ impl OtlpTransport {
             .as_ref()
             .map(config::StoredCount::compile)
             .transpose()?;
-        let unstored = Faults::default();
+        let unstored = EachSignal::default();
         let files = Files::new(
             config.files(&source.read_header),
             Duration::from_secs(config.reload_interval_secs),
@@ -548,6 +551,7 @@ impl OtlpTransport {
             refusals,
             stored_count,
             unstored,
+            is_unread: EachSignal::default(),
             too_big: TooBig::default(),
             compressing: Arc::new(tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, usize::from),
@@ -983,7 +987,10 @@ impl OtlpTransport {
         let body = crate::response_body::read_capped(response, MAX_RESPONSE_BYTES).await;
         if status.is_success() {
             return match body.map(|b| signal.refused(&b)) {
-                Ok(Ok(refused)) => accepted(refused, counted, is_partial),
+                Ok(Ok(refused)) => {
+                    self.is_unread.of(signal).store(false, Ordering::Relaxed);
+                    accepted(refused, counted, is_partial)
+                }
                 _ if self.stored_count.is_some() => {
                     let said = "the answer's body can't be read";
                     let fault = LinkFault::Unconfirmed;
@@ -998,7 +1005,18 @@ impl OtlpTransport {
                     SendResult::Backpressured
                 }
                 // The status took the export, whatever its body is.
-                _ => SendResult::Ok,
+                _ => {
+                    if !self.is_unread.of(signal).swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            endpoint = %self.endpoint,
+                            ?signal,
+                            most_bytes = MAX_RESPONSE_BYTES,
+                            "An OTLP HTTP answer is too long or isn't an OTLP one, so records it \
+                             says were rejected aren't counted"
+                        );
+                    }
+                    SendResult::Ok
+                }
             };
         }
         let message = match status.as_u16() {
@@ -1160,6 +1178,10 @@ impl TransportSender for OtlpTransport {
     /// The collector answered that it took the records.
     fn confirms_delivery(&self) -> SinkConfirmation {
         SinkConfirmation::Remote
+    }
+
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
     }
 
     /// A record an outbound `dlq` filter matches.

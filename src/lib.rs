@@ -121,6 +121,7 @@
 )]
 
 // Core modules (always available)
+mod cgroup;
 pub mod cpu_floor;
 pub mod crypto;
 pub mod env;

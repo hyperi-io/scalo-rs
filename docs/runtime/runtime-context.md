@@ -5,8 +5,7 @@ startup, cached in a `OnceLock`, read by every module that needs its
 deployment environment. Pod name, namespace, node name, cgroup memory
 limit, CPU quota -- all behind one `runtime_context()` call.
 
-Stops modules each rolling their own env-var probes and cgroup file
-reads. Detection happens once, and everything else is a `&'static` borrow.
+Detection happens once and everything else is a `&'static` borrow.
 
 ---
 
@@ -19,8 +18,8 @@ pub struct RuntimeContext {
     pub namespace: Option<String>,
     pub node_name: Option<String>,
     pub container_id: Option<String>,
-    pub memory_limit_bytes: Option<u64>,  // None when uncapped or bare metal
-    pub cpu_quota_cores: Option<f64>,     // None when uncapped or bare metal
+    pub memory_limit_bytes: Option<u64>,  // None when uncapped
+    pub cpu_quota_cores: Option<f64>,     // None when uncapped
 }
 ```
 
@@ -55,15 +54,14 @@ The fields use these sources and fallbacks:
 | `namespace` | `POD_NAMESPACE` env, then the service account `namespace` |
 | `node_name` | `NODE_NAME` env |
 | `container_id` | `HOSTNAME` env when in any container |
-| `memory_limit_bytes` | `/sys/fs/cgroup/memory.max` (cgroup v2) |
-| `cpu_quota_cores` | `/sys/fs/cgroup/cpu.max` (cgroup v2) |
+| `memory_limit_bytes` | the lowest `memory.max` (cgroup v2) |
+| `cpu_quota_cores` | the lowest `cpu.max` (cgroup v2) |
 
 - The service account file is `/var/run/secrets/kubernetes.io/serviceaccount/namespace`.
-- `memory_limit_bytes` is `None` if the value is `"max"`.
-- `cpu_quota_cores` is parsed as `quota / period`, and is `None` if `"max"`.
+- The two limits are the lowest from the process's own cgroup up to `/sys/fs/cgroup`, so a systemd service with `MemoryMax` or `CPUQuota`, or a slice above it, has them as a container does. `"max"` is no limit.
+- `cpu_quota_cores` is `quota / period`.
 
-Bare metal short-circuits container-only reads -- no cgroup probes
-fire, all container-only fields stay `None`.
+On bare metal `container_id` is `None`, and so are the pod fields unless their env vars are set.
 
 The cgroup v1 fallback for the memory limit lives in
 [`memory/cgroup.rs`](../../src/memory/cgroup.rs) -- the

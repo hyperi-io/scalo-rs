@@ -1674,6 +1674,10 @@ impl Meter for HttpTransport {
 }
 
 impl TransportSender for HttpTransport {
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
+    }
+
     /// A record an outbound `dlq` filter matches.
     fn dead_letter_reason(
         &self,

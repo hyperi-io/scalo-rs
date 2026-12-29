@@ -783,6 +783,10 @@ impl TransportSender for UdpTransport {
         outcome.finish()
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
+    }
+
     /// A record an outbound `dlq` filter matches, or one no message can hold.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         if self.filter_engine.outbound_dead_letter(&record.payload) {

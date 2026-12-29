@@ -116,7 +116,8 @@ pub(crate) struct Unsaved {
     pub(crate) unmoved: bool,
 }
 
-/// Fails the next durable saves on a test's thread, after their rename.
+/// Fails the next durable saves on a test's thread, after their rename, or its
+/// segment reads.
 #[cfg(all(test, feature = "spool"))]
 pub(crate) mod fault {
     use std::cell::Cell;
@@ -124,6 +125,29 @@ pub(crate) mod fault {
 
     thread_local! {
         static LEFT: Cell<u32> = const { Cell::new(0) };
+        static READS: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Makes every segment read fail as a damaged sector does, or none.
+    #[cfg(feature = "transport")]
+    pub(crate) fn fail_reads(fails: bool) {
+        READS.set(fails.then_some(0));
+    }
+
+    /// How many have failed so.
+    #[cfg(feature = "transport")]
+    pub(crate) fn failed_reads() -> u32 {
+        READS.get().unwrap_or(0)
+    }
+
+    pub(crate) fn check_read() -> io::Result<()> {
+        let Some(failed) = READS.get() else {
+            return Ok(());
+        };
+        READS.set(Some(failed + 1));
+        // ERROR_CRC, or EIO.
+        let code = if cfg!(windows) { 23 } else { 5 };
+        Err(io::Error::from_raw_os_error(code))
     }
 
     pub(crate) fn fail_saves(count: u32) {

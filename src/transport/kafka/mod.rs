@@ -2856,6 +2856,10 @@ impl TransportSender for KafkaTransport {
         SinkConfirmation::Remote
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
+    }
+
     /// A record whose payload and headers are over `message.max.bytes`, less
     /// the framing librdkafka adds, or one an outbound `dlq` filter matches.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {

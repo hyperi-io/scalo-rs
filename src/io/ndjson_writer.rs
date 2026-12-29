@@ -36,7 +36,7 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use super::config::FileWriterConfig;
-use super::rotating::{self, LiveFile, OpenMode, Trigger};
+use super::rotating::{self, LiveFile, OnDelete, OpenMode, Retention, Trigger};
 use crate::backoff::Backoff;
 
 /// Shortest wait between reopen attempts after a failed write, before jitter.
@@ -52,7 +52,7 @@ const RETRY_SCHEDULE: Backoff = Backoff::new(REOPEN_BACKOFF_MIN, REOPEN_BACKOFF_
 ///
 /// Each line written is expected to be a complete JSON object (NDJSON format).
 /// The writer rotates by time and size, compresses rotated files, and removes
-/// them by age and count. Each write lands whole: a failed one is cut back off
+/// them by age, count and total size. Each write lands whole: a failed one is cut back off
 /// the file, and opening a file whose last line has no newline, as a crash
 /// mid-write leaves it, cuts that line off before appending.
 ///
@@ -75,6 +75,7 @@ pub struct NdjsonWriter {
     lines_written: AtomicU64,
     write_errors: AtomicU64,
     cut_bytes: AtomicU64,
+    on_delete: Option<OnDelete>,
 }
 
 /// The open file plus the schedules that follow a failed write or rotation.
@@ -241,6 +242,7 @@ impl NdjsonWriter {
             lines_written: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             cut_bytes: AtomicU64::new(0),
+            on_delete: None,
         };
         {
             let mut target = writer.target.lock();
@@ -260,12 +262,22 @@ impl NdjsonWriter {
             label,
             path = %writer.file_path.display(),
             rotation = ?config.rotation,
-            max_bytes = ?config.write.max_bytes,
+            max_bytes = ?config.write.rotates_at(),
             max_files = ?config.write.max_files,
+            max_total_bytes = ?config.write.total(),
             durable = config.write.durable,
             "{label} writer opened",
         );
         Ok(writer)
+    }
+
+    /// Tell `on_delete` of each rotated file a limit deletes.
+    #[cfg(feature = "dlq")]
+    pub(crate) fn on_delete(self, on_delete: OnDelete) -> Self {
+        Self {
+            on_delete: Some(on_delete),
+            ..self
+        }
     }
 
     /// Open the live file now if it isn't open, rather than at the next write.
@@ -376,7 +388,12 @@ impl NdjsonWriter {
     /// Rename the live file away and open a fresh one. A failed rename
     /// reopens the live file to write on into, and holds rotation off with
     /// backoff.
-    fn rotate(&self, target: &mut Target, trigger: Trigger) -> Result<(), std::io::Error> {
+    fn rotate(
+        &self,
+        target: &mut Target,
+        trigger: Trigger,
+        incoming: usize,
+    ) -> Result<(), std::io::Error> {
         let from_len = target.file.as_ref().map_or_default(LiveFile::len);
         target.file = None;
         let rotated = match rotating::rename_live(&self.file_path, self.config.write.naming) {
@@ -396,9 +413,9 @@ impl NdjsonWriter {
             }
         };
         target.rotate.record_success();
-        self.open_live(target, OpenMode::Append)?;
-        if self.config.write.durable {
-            rotating::sync_dir(&self.output_path)?;
+        let mut opened = self.open_live(target, OpenMode::Append);
+        if opened.is_ok() && self.config.write.durable {
+            opened = rotating::sync_dir(&self.output_path);
         }
         info!(
             label = %self.label,
@@ -416,8 +433,15 @@ impl NdjsonWriter {
             "trigger" => trigger.as_str()
         )
         .increment(1);
-        rotating::retain(&self.file_path, &self.config, &self.label);
-        Ok(())
+        let retention = Retention {
+            config: &self.config,
+            label: &self.label,
+            incoming,
+            on_delete: self.on_delete,
+        };
+        // Whether or not the new file opened: a full disk needs the room.
+        retention.apply(&self.file_path);
+        opened
     }
 
     /// Write `bytes` whole, rotating first when a trigger is due.
@@ -442,7 +466,7 @@ impl NdjsonWriter {
                 if held {
                     target.rotate.schedule_next(Instant::now());
                 }
-                self.rotate(target, trigger)?;
+                self.rotate(target, trigger, bytes.len())?;
             }
         }
         let live = target.file.as_mut().ok_or_else(not_open)?;

@@ -1506,6 +1506,10 @@ impl TransportSender for GrpcTransport {
         SinkConfirmation::Remote
     }
 
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
+    }
+
     /// A record over `max_message_size` on its own, as a field of a
     /// `RouteBatch`, or one an outbound `dlq` filter matches.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
@@ -1705,9 +1709,9 @@ impl GrpcTransport {
                 record.key.as_deref().unwrap_or(""),
                 batch::record_field_len(record),
                 self.max_message_size,
-                &match &answer.result {
-                    SendResult::Reject(refusal) => refusal.to_string(),
-                    _ => "over the receiver's limit".to_string(),
+                match &answer.result {
+                    SendResult::Reject(TransportError::MessageTooLarge { detail, .. }) => detail,
+                    _ => "over the receiver's limit",
                 },
             );
         }
@@ -1849,6 +1853,7 @@ impl Wire {
     /// `send_timeout_ms`.
     async fn route_batch(&self, body: Arc<Body>, id: Option<&BlockId>) -> Answer {
         let sent_count = body.records.len();
+        let encoded_len = body.encoded_len();
         #[cfg(feature = "metrics")]
         let payload_bytes = body.payload_len();
 
@@ -1927,13 +1932,25 @@ impl Wire {
                     });
                     retry_in = pushback(&status);
                 }
-                failed_rpc_result(
+                let result = failed_rpc_result(
                     &status,
                     &self.refusals,
                     &self.passing,
                     self.settings.as_ref(),
                     id,
-                )
+                );
+                match result {
+                    // The caller can send fewer records.
+                    SendResult::Reject(TransportError::Send(detail))
+                        if code == Some(tonic::Code::OutOfRange) =>
+                    {
+                        SendResult::Reject(TransportError::MessageTooLarge {
+                            bytes: encoded_len,
+                            detail,
+                        })
+                    }
+                    result => result,
+                }
             }
         };
 
@@ -3550,8 +3567,18 @@ mod tests {
                     let alone = client.send("events", sent[*large].payload.clone()).await;
                     assert!(alone.is_filtered_dlq(), "{case}: sent alone got {alone:?}");
                     let block = client.send_batch(&sent[*large..=*large]).await;
+                    let size = batch::record_field_len(&sent[*large]);
+                    let is_size = matches!(
+                        &block,
+                        SendResult::Reject(TransportError::MessageTooLarge { bytes, .. })
+                            if *bytes == size
+                    );
                     assert!(
-                        block.is_reject() || block.is_filtered_dlq(),
+                        if ours < theirs {
+                            block.is_filtered_dlq()
+                        } else {
+                            is_size
+                        },
                         "{case}: a block of it got {block:?}"
                     );
                 }
@@ -3901,6 +3928,14 @@ mod tests {
         assert!(
             refused.is_filtered_dlq(),
             "over the receiver's limit only: got {refused:?}"
+        );
+        let mut block = [json_record(b"{}")];
+        block[0].payload = filled(LIMIT - 100);
+        let refused = client.send_batch(&block).await;
+        assert!(
+            matches!(&refused, SendResult::Reject(TransportError::MessageTooLarge { bytes, .. })
+                if *bytes >= LIMIT - 100),
+            "a block says that its size is why: got {refused:?}"
         );
         let small = client.send("events", filled(16)).await;
         assert!(small.is_ok(), "the sender carries on: got {small:?}");

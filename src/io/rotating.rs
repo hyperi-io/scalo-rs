@@ -14,20 +14,20 @@
 //! limits and compresses all but the six newest rotated files with
 //! `compress_rotated`. Numbered rotation moves `<name>.1` onwards up one,
 //! renames the live file to `<name>.1`, then deletes numbers past `max_files`.
+//! Either then deletes the oldest files past `max_total_bytes`.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use tracing::{debug, warn};
 
 use super::config::{FileMode, FileWriterConfig, RotatedNaming, RotationPeriod};
-use crate::compression::Codec;
+use crate::compression::{Codec, Compression};
 
 /// Rotated files left uncompressed when `compress_rotated` names a codec, newest first.
 const KEEP_UNCOMPRESSED: usize = 6;
@@ -41,6 +41,9 @@ const CLOCK_BACK: SignedDuration = SignedDuration::from_hours(2);
 
 /// Length of a formatted [`STAMP_FORMAT`] for years 1000 to 9999.
 const STAMP_LEN: usize = 15;
+
+/// How much of a file its lines are counted in at a time.
+const COUNT_CHUNK: usize = 64 * 1024;
 
 /// How far back the partial-line scan reads at a time.
 const SCAN_CHUNK: u64 = 64 * 1024;
@@ -179,7 +182,7 @@ impl LiveFile {
         config: &FileWriterConfig,
     ) -> Option<Trigger> {
         let incoming = u64::try_from(incoming).unwrap_or(u64::MAX);
-        if let Some(max) = config.write.max_bytes
+        if let Some(max) = config.write.rotates_at()
             && self.len > 0
             && self.len.saturating_add(incoming) > max
         {
@@ -368,7 +371,11 @@ fn rotated_files(live: &Path) -> io::Result<Vec<Rotated>> {
             });
         }
     }
-    found.sort_by(|a, b| (&b.stamp, b.number).cmp(&(&a.stamp, a.number)));
+    // An original comes before its compressed copy.
+    found.sort_by(|a, b| {
+        let newest_first = (&b.stamp, b.number).cmp(&(&a.stamp, a.number));
+        newest_first.then(a.compressed.cmp(&b.compressed))
+    });
     Ok(found)
 }
 
@@ -472,25 +479,31 @@ pub(super) fn rename_live(live: &Path, naming: RotatedNaming) -> io::Result<Path
     }
 }
 
-/// The stamp and number of the next rotated file. A reader takes the files in
-/// name order, so a clock that went back keeps the newest file's stamp.
-fn next_stamp(now: &ZonedDateTime, newest: Option<&Rotated>) -> (String, u32) {
+/// The last stamp a rotation at `now` goes on from. A file with a later one is
+/// from a clock or a zone that was set back since, so it's older than the rest.
+fn last_near(now: &ZonedDateTime) -> String {
+    let now = now.datetime();
+    let last = now.checked_add(CLOCK_BACK).unwrap_or(now);
+    last.strftime(STAMP_FORMAT).to_string()
+}
+
+/// The stamp and number of the next rotated file after `existing`, newest first.
+/// A reader takes the files in name order, so a clock that went back keeps the
+/// stamp of the newest file near it.
+fn next_stamp(now: &ZonedDateTime, existing: &[Rotated]) -> (String, u32) {
     let at = stamp(now);
-    let Some(newest) = newest.filter(|newest| newest.stamp >= at) else {
-        return (at, 0);
-    };
-    let is_near = DateTime::strptime(STAMP_FORMAT, &newest.stamp)
-        .is_ok_and(|newest| newest.duration_since(now.datetime()) <= CLOCK_BACK);
-    if is_near {
-        (newest.stamp.clone(), newest.number.saturating_add(1))
-    } else {
-        (at, 0)
+    let last = last_near(now);
+    match existing.iter().find(|file| file.stamp <= last) {
+        Some(newest) if newest.stamp >= at => {
+            (newest.stamp.clone(), newest.number.saturating_add(1))
+        }
+        _ => (at, 0),
     }
 }
 
 fn rename_stamped(live: &Path) -> io::Result<PathBuf> {
     let existing = rotated_files(live)?;
-    let (at, mut number) = next_stamp(&ZonedDateTime::now(), existing.first());
+    let (at, mut number) = next_stamp(&ZonedDateTime::now(), &existing);
     loop {
         let target = rotated_name(live, &at, number);
         let taken = Codec::ALL
@@ -577,47 +590,146 @@ fn rename_numbered(live: &Path) -> io::Result<PathBuf> {
     Ok(first)
 }
 
-/// Applies the retention `naming` calls for to the rotated files of `live`.
-/// Failures are logged and skipped: retention never fails a write.
-pub(super) fn retain(live: &Path, config: &FileWriterConfig, label: &str) {
-    match config.write.naming {
-        RotatedNaming::Stamped => retain_stamped(live, config, label),
-        RotatedNaming::Numbered => retain_numbered(live, config.write.max_files, label),
+/// The limit a rotated file was deleted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Limit {
+    Age,
+    Count,
+    Size,
+}
+
+impl Limit {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Age => "age",
+            Self::Count => "count",
+            Self::Size => "size",
+        }
     }
 }
 
-/// Deletes the numbered files of `live` past `keep`.
-fn retain_numbered(live: &Path, keep: Option<u32>, label: &str) {
-    let Some(keep) = keep else {
-        return;
-    };
-    let files = match numbered_files(live) {
-        Ok(files) => files,
-        Err(e) => {
-            warn!(label, path = %live.display(), error = %e, "could not list rotated files");
+/// Told how many lines each deleted file held, and by which limit it went.
+pub(crate) type OnDelete = fn(lines: u64, by: Limit);
+
+/// Deletes rotated files for one writer.
+#[derive(Clone, Copy)]
+pub(super) struct Retention<'a> {
+    pub(super) config: &'a FileWriterConfig,
+    pub(super) label: &'a str,
+    /// Bytes about to be written to the new live file.
+    pub(super) incoming: usize,
+    /// Set, each file is read for its lines before it goes.
+    pub(super) on_delete: Option<OnDelete>,
+}
+
+impl Retention<'_> {
+    /// Applies the retention `naming` calls for to the rotated files of `live`.
+    /// Failures are logged and skipped: retention never fails a write.
+    pub(super) fn apply(self, live: &Path) {
+        let kept = match self.config.write.naming {
+            RotatedNaming::Stamped => retain_stamped(live, self),
+            RotatedNaming::Numbered => retain_numbered(live, self),
+        };
+        let kept = match kept {
+            Ok(kept) => kept,
+            Err(e) => {
+                let label = self.label;
+                warn!(label, path = %live.display(), error = %e, "could not list rotated files");
+                return;
+            }
+        };
+        let Some(total) = self.config.write.total() else {
             return;
+        };
+        // The live file can grow to its own limit before the next rotation, or
+        // past it by one write.
+        let live_most = self.config.write.rotates_at().unwrap_or(0);
+        let incoming = u64::try_from(self.incoming).unwrap_or(u64::MAX);
+        let room = total.saturating_sub(live_most.max(incoming));
+        let mut used = 0_u64;
+        for (index, path) in kept.into_iter().enumerate() {
+            used = used.saturating_add(fs::metadata(&path).map_or(0, |meta| meta.len()));
+            // The newest stays whatever its size, until one is newer.
+            if index > 0 && used > room {
+                self.delete(&path, Limit::Size);
+            }
         }
-    };
-    for (_, path) in files.iter().filter(|(number, _)| *number > keep) {
+    }
+
+    /// Whether `path` is gone.
+    fn delete(self, path: &Path, by: Limit) -> bool {
+        let label = self.label;
+        let lines = self.on_delete.map(|on_delete| {
+            let (lines, ended) = count_lines(path);
+            if let Err(e) = ended {
+                warn!(label, path = %path.display(), lines, error = %e, "counted only some of a rotated file's lines");
+            }
+            (on_delete, lines)
+        });
         match fs::remove_file(path) {
-            Ok(()) => debug!(label, path = %path.display(), "rotated file removed"),
+            Ok(()) => {
+                debug!(label, path = %path.display(), limit = by.as_str(), "rotated file removed");
+                if let Some((on_delete, lines)) = lines {
+                    on_delete(lines, by);
+                }
+                true
+            }
             Err(e) => {
                 warn!(label, path = %path.display(), error = %e, "could not remove a rotated file");
+                false
             }
         }
     }
 }
 
-/// Applies the count and age limits to the stamped rotated files of `live`,
-/// then compresses those past the newest six.
-fn retain_stamped(live: &Path, config: &FileWriterConfig, label: &str) {
-    let mut kept = match rotated_files(live) {
-        Ok(files) => files,
-        Err(e) => {
-            warn!(label, path = %live.display(), error = %e, "could not list rotated files");
-            return;
+/// The lines in a rotated file, decompressed where its name says so, up to the
+/// first error.
+fn count_lines(path: &Path) -> (u64, io::Result<()>) {
+    let mut lines = 0;
+    let ended = each_chunk(path, |chunk| {
+        lines += memchr::memchr_iter(b'\n', chunk).count() as u64;
+    });
+    (lines, ended)
+}
+
+fn each_chunk(path: &Path, mut read: impl FnMut(&[u8])) -> io::Result<()> {
+    let extension = path.extension().and_then(OsStr::to_str);
+    let codec = Codec::ALL
+        .into_iter()
+        .find(|codec| extension.is_some() && codec.extension() == extension)
+        .unwrap_or(Codec::None);
+    let mut reader = BufReader::with_capacity(
+        COUNT_CHUNK,
+        Compression::new(codec).decoder(File::open(path)?)?,
+    );
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(());
         }
-    };
+        read(chunk);
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+/// Deletes the numbered files of `live` past `max_files`, and returns the rest,
+/// newest first.
+fn retain_numbered(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathBuf>> {
+    let keep = retention.config.write.max_files.unwrap_or(u32::MAX);
+    let mut kept = Vec::new();
+    for (number, path) in numbered_files(live)? {
+        if number <= keep || !retention.delete(&path, Limit::Count) {
+            kept.push(path);
+        }
+    }
+    Ok(kept)
+}
+
+/// Applies the count and age limits to the stamped rotated files of `live`,
+/// compresses those past the newest six, and returns the rest, newest first.
+fn retain_stamped(live: &Path, retention: Retention<'_>) -> io::Result<Vec<PathBuf>> {
+    let Retention { config, label, .. } = retention;
     let cutoff = Timestamp::now()
         .checked_sub(SignedDuration::from_hours(
             24 * i64::from(config.max_age_days),
@@ -629,38 +741,50 @@ fn retain_stamped(live: &Path, config: &FileWriterConfig, label: &str) {
         .write
         .max_files
         .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
-    let mut index = 0;
-    kept.retain(|file| {
-        let too_old = cutoff.as_ref().is_some_and(|c| file.stamp < *c);
-        let expired = too_old || index >= max_files;
-        index += 1;
-        if !expired {
-            return true;
-        }
-        match fs::remove_file(&file.path) {
-            Ok(()) => debug!(label, path = %file.path.display(), "rotated file removed"),
-            Err(e) => warn!(label, path = %file.path.display(), error = %e, "could not remove a rotated file"),
-        }
-        false
+    let mut files = rotated_files(live)?;
+    // A crash while compressing leaves a copy, which can be cut short.
+    files.dedup_by(|copy, original| {
+        let is_copy = copy.compressed
+            && !original.compressed
+            && (&copy.stamp, copy.number) == (&original.stamp, original.number);
+        is_copy && fs::remove_file(&copy.path).is_ok()
     });
-    if !config.compress_rotated.is_none() {
-        for file in kept
-            .iter()
-            .skip(KEEP_UNCOMPRESSED)
-            .filter(|f| !f.compressed)
-        {
-            if let Err(e) = compress(&file.path, config) {
+    let last = last_near(&ZonedDateTime::now());
+    files.sort_by_key(|file| file.stamp > last);
+    let mut kept = Vec::new();
+    // Files within the age limit so far.
+    let mut index = 0;
+    for file in files {
+        let too_old = cutoff.as_ref().is_some_and(|c| file.stamp < *c);
+        if too_old || index >= max_files {
+            let by = if too_old { Limit::Age } else { Limit::Count };
+            if !retention.delete(&file.path, by) {
+                kept.push(file.path);
+            }
+            continue;
+        }
+        index += 1;
+        let is_packed = file.compressed || config.compress_rotated.is_none();
+        if index <= KEEP_UNCOMPRESSED || is_packed {
+            kept.push(file.path);
+            continue;
+        }
+        match compress(&file.path, config) {
+            Ok(packed) => kept.push(packed),
+            Err(e) => {
                 warn!(label, path = %file.path.display(), error = %e, "could not compress a rotated file");
+                kept.push(file.path);
             }
         }
     }
+    Ok(kept)
 }
 
-/// Compresses `path` to `<path>.<codec extension>` and removes it. A failed
-/// copy removes the partial file and leaves `path`.
-fn compress(path: &Path, config: &FileWriterConfig) -> io::Result<()> {
+/// Compresses `path` to `<path>.<codec extension>`, removes it and returns the
+/// new path. A failed copy removes the partial file and leaves `path`.
+fn compress(path: &Path, config: &FileWriterConfig) -> io::Result<PathBuf> {
     let Some(ext) = config.compress_rotated.codec.extension() else {
-        return Ok(());
+        return Ok(path.to_path_buf());
     };
     let packed = with_extension(path, ext);
     if let Err(e) = write_compressed(path, &packed, config) {
@@ -669,7 +793,7 @@ fn compress(path: &Path, config: &FileWriterConfig) -> io::Result<()> {
     }
     fs::remove_file(path)?;
     debug!(path = %path.display(), "rotated file compressed");
-    Ok(())
+    Ok(packed)
 }
 
 fn write_compressed(source: &Path, packed: &Path, config: &FileWriterConfig) -> io::Result<()> {
@@ -814,26 +938,33 @@ mod tests {
 
     #[test]
     fn a_clock_that_goes_back_keeps_the_names_in_order() {
-        // (newest rotated stamp and number, stamp and number of the next)
-        let cases = [
-            (None, ("20260405T021000", 0)),
-            (Some(("20260405T020959", 3)), ("20260405T021000", 0)),
-            (Some(("20260405T021000", 0)), ("20260405T021000", 1)),
-            (Some(("20260405T025000", 4)), ("20260405T025000", 5)),
-            (Some(("20260405T041000", 0)), ("20260405T041000", 1)),
-            (Some(("20260405T041001", 0)), ("20260405T021000", 0)),
-            (Some(("20269999T999999", 0)), ("20260405T021000", 0)),
+        // (rotated stamps and numbers, newest first, stamp and number of the next)
+        let cases: [(&[(&str, u32)], _); 8] = [
+            (&[], ("20260405T021000", 0)),
+            (&[("20260405T020959", 3)], ("20260405T021000", 0)),
+            (&[("20260405T021000", 0)], ("20260405T021000", 1)),
+            (&[("20260405T025000", 4)], ("20260405T025000", 5)),
+            (&[("20260405T041000", 0)], ("20260405T041000", 1)),
+            (&[("20260405T041001", 0)], ("20260405T021000", 0)),
+            (&[("20269999T999999", 0)], ("20260405T021000", 0)),
+            (
+                &[("20260405T090000", 0), ("20260405T025000", 4)],
+                ("20260405T025000", 5),
+            ),
         ];
         let now: ZonedDateTime = "2026-04-05T02:10:00+10:00[+10:00]".parse().unwrap();
-        for (newest, (at, number)) in cases {
-            let newest = newest.map(|(at, number)| Rotated {
-                path: PathBuf::new(),
-                stamp: at.to_owned(),
-                number,
-                compressed: false,
-            });
-            let next = next_stamp(&now, newest.as_ref());
-            assert_eq!(next, (at.to_owned(), number), "{newest:?}");
+        for (rotated, (at, number)) in cases {
+            let existing: Vec<Rotated> = rotated
+                .iter()
+                .map(|&(at, number)| Rotated {
+                    path: PathBuf::new(),
+                    stamp: at.to_owned(),
+                    number,
+                    compressed: false,
+                })
+                .collect();
+            let next = next_stamp(&now, &existing);
+            assert_eq!(next, (at.to_owned(), number), "{rotated:?}");
         }
     }
 }

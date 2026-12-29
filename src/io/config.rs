@@ -154,14 +154,22 @@ impl schemars::JsonSchema for FileMode {
 #[serde(default)]
 pub struct FileWriteOptions {
     /// Rotate before a write that would take the file past this many bytes.
-    /// A write into an empty file always lands, however large. Unset: no size
-    /// rotation. Works beside the time rotation: either rotates.
+    /// A write into an empty file always lands, however large. Unset: an eighth
+    /// of `max_total_bytes`, or no size rotation without one. Works beside the
+    /// time rotation: either rotates.
     pub max_bytes: Option<u64>,
 
     /// Rotated files kept, newest first. Older ones are deleted at each
     /// rotation. Unset: no count limit, only the age limit. Under `numbered`,
     /// the highest number kept, and `0` deletes the file at each rotation.
     pub max_files: Option<u32>,
+
+    /// The most bytes the file and its rotated files take together. The oldest
+    /// rotated ones are deleted at each rotation, and `max_bytes` is an eighth
+    /// of this when unset. Unset or `0`: no limit. The file DLQ has a default of
+    /// its own, 1 GiB or twice `max_bytes`, unless `max_files` is set with
+    /// `max_bytes`.
+    pub max_total_bytes: Option<u64>,
 
     /// How rotated files are named: `stamped` (default) or `numbered`.
     pub naming: RotatedNaming,
@@ -172,18 +180,30 @@ pub struct FileWriteOptions {
     pub durable: bool,
 
     /// Mode for files the writer creates, before the umask. Unset: `0666`
-    /// before the umask, except in the file transport, where it is `0600`.
+    /// before the umask, except in the file transport and the file DLQ, where it
+    /// is `0600`.
     /// Unix only: a Windows file takes its folder's ACL. Existing files keep
     /// theirs.
     pub file_mode: Option<FileMode>,
 
     /// Mode for directories the writer creates, before the umask. Unset:
-    /// `0777` before the umask, except in the file transport, where it is
-    /// `0700`. Unix only.
+    /// `0777` before the umask, except in the file transport and the file DLQ,
+    /// where it is `0700`. Unix only.
     pub dir_mode: Option<FileMode>,
 }
 
 impl FileWriteOptions {
+    /// The limit on every file together, if there is one.
+    pub(crate) fn total(&self) -> Option<u64> {
+        self.max_total_bytes.filter(|&total| total > 0)
+    }
+
+    /// The size the live file rotates at, if there is one.
+    pub(crate) fn rotates_at(&self) -> Option<u64> {
+        self.max_bytes
+            .or_else(|| self.total().map(|total| total / 8))
+    }
+
     /// These options with an unset mode made private: `0600` for files,
     /// `0700` for directories.
     #[must_use]
@@ -257,16 +277,27 @@ impl FileWriterConfig {
         super::ROTATED_ACCEPTS
             .check(self.compress_rotated)
             .map_err(|e| e.to_string())?;
-        self.check_naming()
+        self.check_retention()
     }
 
-    /// Refuse what `naming: numbered` can't apply.
+    /// Refuse a retention that keeps nothing, and what `naming: numbered` can't
+    /// apply.
     ///
     /// # Errors
     ///
-    /// Under `numbered`, a `compress_rotated` codec, or an age limit, since
-    /// numbered names carry no date.
-    pub(crate) fn check_naming(&self) -> Result<(), String> {
+    /// `max_total_bytes` under twice `max_bytes`, which has no room for a full
+    /// rotated file beside the live one. Under `numbered`, a
+    /// `compress_rotated` codec, or an age limit, since numbered names carry no
+    /// date.
+    pub(crate) fn check_retention(&self) -> Result<(), String> {
+        if let (Some(total), Some(max)) = (self.write.total(), self.write.max_bytes)
+            && total < max.saturating_mul(2)
+        {
+            return Err(format!(
+                "max_total_bytes {total} has no room for a rotated file beside the live one; \
+                 set it to at least twice max_bytes {max}"
+            ));
+        }
         if self.write.naming != RotatedNaming::Numbered {
             return Ok(());
         }
@@ -343,6 +374,7 @@ mod tests {
             write: FileWriteOptions {
                 max_bytes: Some(1024),
                 max_files: Some(3),
+                max_total_bytes: Some(1 << 20),
                 naming: RotatedNaming::Numbered,
                 durable: true,
                 file_mode: FileMode::new(0o640).ok(),
@@ -383,9 +415,10 @@ mod tests {
     }
 
     /// `numbered` refuses a rotated-file codec and an age limit, naming the
-    /// key, and `stamped` takes both.
+    /// key, and `stamped` takes both. A total has to leave room for a rotated
+    /// file.
     #[test]
-    fn numbered_naming_refuses_compression_and_an_age_limit() {
+    fn a_retention_that_cannot_apply_is_refused() {
         let numbered = FileWriteOptions {
             naming: RotatedNaming::Numbered,
             ..FileWriteOptions::default()
@@ -394,6 +427,14 @@ mod tests {
             max_age_days: NO_AGE_LIMIT,
             compress_rotated: Compression::NONE,
             write: numbered,
+            ..FileWriterConfig::default()
+        };
+        let total = |max_bytes, total| FileWriterConfig {
+            write: FileWriteOptions {
+                max_bytes,
+                max_total_bytes: Some(total),
+                ..FileWriteOptions::default()
+            },
             ..FileWriterConfig::default()
         };
         let cases = [
@@ -415,15 +456,22 @@ mod tests {
                 Some("max_age_days 30"),
             ),
             ("stamped takes both", FileWriterConfig::default(), None),
+            ("a total with room", total(Some(5), 10), None),
+            ("a total and no size", total(None, 10), None),
+            ("no total", total(Some(10), 0), None),
+            (
+                "a total with none",
+                total(Some(6), 10),
+                Some("max_total_bytes 10"),
+            ),
         ];
         for (name, config, refused) in cases {
-            match (config.check_naming(), refused) {
+            match (config.check_retention(), refused) {
                 (Ok(()), None) => {}
                 (Err(e), Some(key)) => {
-                    assert!(
-                        e.contains("naming: numbered") && e.contains(key),
-                        "{name}: {e}"
-                    );
+                    assert!(e.contains(key), "{name}: {e}");
+                    let is_numbered = config.write.naming == RotatedNaming::Numbered;
+                    assert_eq!(e.contains("naming: numbered"), is_numbered, "{name}: {e}");
                 }
                 (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
             }

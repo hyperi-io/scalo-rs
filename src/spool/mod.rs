@@ -51,6 +51,8 @@
 
 mod config;
 mod error;
+#[cfg(feature = "transport")]
+mod forward;
 mod kept;
 #[cfg(test)]
 pub(crate) use kept::fault;
@@ -58,6 +60,9 @@ mod queue;
 
 pub use config::{CorruptionPolicy, SpoolConfig};
 pub use error::SpoolError;
+#[cfg(feature = "transport")]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "spool", feature = "transport"))))]
+pub use forward::{StoreForward, StoreForwardConfig, StoreForwardError};
 pub use kept::SetAside;
 pub use queue::Spool;
 

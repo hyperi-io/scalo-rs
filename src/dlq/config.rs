@@ -294,6 +294,13 @@ const FLAT_ENV: &[FlatVar<DlqConfig>] = &[
     FlatVar::new("FILE_MAX_FILES", &[], "file.max_files", "u32", |c, v| {
         put_some(&mut c.file.write.max_files, v.parse().ok())
     }),
+    FlatVar::new(
+        "FILE_MAX_TOTAL_BYTES",
+        &[],
+        "file.max_total_bytes",
+        "u64",
+        |c, v| put_some(&mut c.file.write.max_total_bytes, v.parse().ok()),
+    ),
     FlatVar::new("FILE_NAMING", &[], "file.naming", "string", |c, v| {
         put(&mut c.file.write.naming, parse_named(v))
     }),
@@ -395,7 +402,10 @@ pub struct FileDlqConfig {
     )]
     pub compress_rotated: Compression,
 
-    /// Size rotation, retention by count, `durable` and file modes.
+    /// Size rotation, retention by count and by size, `durable` and file modes.
+    /// With `max_total_bytes` unset the files take 1 GiB in all, or twice
+    /// `max_bytes` where that is more. Set both `max_bytes` and `max_files` and
+    /// those are the limit.
     #[serde(flatten)]
     pub write: FileWriteOptions,
 }
@@ -416,10 +426,19 @@ impl Default for FileDlqConfig {
 /// The age limit of a stamped file DLQ with `max_age_days` unset.
 const DEFAULT_MAX_AGE_DAYS: u32 = 30;
 
+/// What a file DLQ's files take together when no limit bounds them.
+const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
 impl FileDlqConfig {
     /// Convert to the shared `FileWriterConfig` for use with `NdjsonWriter`.
     #[must_use]
     pub fn to_writer_config(&self) -> FileWriterConfig {
+        let mut write = self.write.private_by_default();
+        let is_bounded = write.max_bytes.is_some() && write.max_files.is_some();
+        if write.max_total_bytes.is_none() && !is_bounded {
+            let twice = write.max_bytes.unwrap_or(0).checked_mul(2);
+            write.max_total_bytes = twice.map(|twice| DEFAULT_MAX_TOTAL_BYTES.max(twice));
+        }
         FileWriterConfig {
             path: self.path.clone(),
             rotation: self.rotation,
@@ -429,7 +448,7 @@ impl FileDlqConfig {
                 self.write.naming,
             ),
             compress_rotated: self.compress_rotated,
-            write: self.write,
+            write,
         }
     }
 }
@@ -722,6 +741,37 @@ mod tests {
         }
     }
 
+    /// The files take 1 GiB in all unless the operator bounds them otherwise,
+    /// and a `max_bytes` of theirs always fits.
+    #[test]
+    fn the_file_dlq_is_bounded_by_default() {
+        const GIB: u64 = 1 << 30;
+        // (max_bytes, max_files, max_total_bytes, the writer's total and size)
+        for (max_bytes, max_files, total, want) in [
+            (None, None, None, (Some(GIB), Some(GIB / 8))),
+            (None, Some(5), None, (Some(GIB), Some(GIB / 8))),
+            (Some(10), None, None, (Some(GIB), Some(10))),
+            (Some(GIB), None, None, (Some(2 * GIB), Some(GIB))),
+            (Some(10), Some(5), None, (None, Some(10))),
+            (None, None, Some(800), (Some(800), Some(100))),
+            (None, None, Some(0), (None, None)),
+        ] {
+            let config = FileDlqConfig {
+                write: FileWriteOptions {
+                    max_bytes,
+                    max_files,
+                    max_total_bytes: total,
+                    ..FileWriteOptions::default()
+                },
+                ..FileDlqConfig::default()
+            };
+            let writer = config.to_writer_config();
+            assert_eq!(writer.check(), Ok(()));
+            let got = (writer.write.total(), writer.write.rotates_at());
+            assert_eq!(got, want, "{max_bytes:?} {max_files:?} {total:?}");
+        }
+    }
+
     /// `docs/pipeline/dlq.md` documents this default in its config example.
     #[cfg(feature = "dlq-kafka")]
     #[test]
@@ -783,6 +833,9 @@ mod tests {
                 c.file.write.max_bytes == Some(1_048_576)
             }),
             ("FILE_MAX_FILES", "4", |c| c.file.write.max_files == Some(4)),
+            ("FILE_MAX_TOTAL_BYTES", "0", |c| {
+                c.file.write.max_total_bytes == Some(0)
+            }),
             ("FILE_NAMING", "numbered", |c| {
                 c.file.write.naming == crate::io::RotatedNaming::Numbered
             }),

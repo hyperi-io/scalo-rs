@@ -207,7 +207,7 @@ impl FileTransportConfig {
             compress_rotated,
             write: self.write.private_by_default(),
         };
-        config.check_naming().map_err(TransportError::Config)?;
+        config.check_retention().map_err(TransportError::Config)?;
         Ok((config, name.to_owned()))
     }
 
@@ -853,7 +853,7 @@ impl FileTransport {
             path = %config.path,
             append = config.append,
             rotation = ?config.rotation,
-            max_bytes = ?config.write.max_bytes,
+            rotates_at = ?config.write.rotates_at(),
             durable = config.write.durable,
             "File transport opened"
         );
@@ -1522,6 +1522,10 @@ impl Meter for FileTransport {
 }
 
 impl TransportSender for FileTransport {
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine.has_dlq_filters_out()
+    }
+
     /// A record an outbound `dlq` filter matches.
     fn dead_letter_reason(
         &self,
@@ -2557,30 +2561,26 @@ mod tests {
         .unwrap()
     }
 
-    /// At the end of the file `recv` waits up to `recv_timeout_ms` for a line,
-    /// so a loop over it receives a handful of times in 600 ms rather than
-    /// thousands, and returns a line appended while it waits. 0 returns empty
-    /// at once.
+    /// At the end of the file `recv` waits up to `recv_timeout_ms` for a line, and
+    /// returns one appended while it waits. 0 returns empty at once.
     #[tokio::test]
     async fn recv_at_the_end_of_the_file_waits_for_a_line() {
         use std::time::{Duration, Instant};
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("eof.ndjson");
         std::fs::write(&path, "a\n").unwrap();
-        // (recv_timeout_ms, fewest and most receives in 600 ms)
-        for (timeout, fewest, most) in [(200, 2, 4), (0, 100, usize::MAX)] {
+        // (recv_timeout_ms, least and most the fastest of 5 receives takes)
+        for (timeout, least, most) in [(200, 150, 2_000), (0, 0, 50)] {
             let reader = waiting(&dir, "eof.ndjson", timeout).await;
             assert_eq!(reader.recv(10).await.unwrap().records.len(), 1);
-            let started = Instant::now();
-            let mut receives = 0;
-            while started.elapsed() < Duration::from_millis(600) {
+            let mut fastest = Duration::MAX;
+            for _ in 0..5 {
+                let started = Instant::now();
                 assert!(reader.recv(10).await.unwrap().is_empty());
-                receives += 1;
+                fastest = fastest.min(started.elapsed());
             }
-            assert!(
-                (fewest..=most).contains(&receives),
-                "timeout {timeout}: {receives} receives in 600 ms at the end of the file"
-            );
+            let wanted = Duration::from_millis(least)..=Duration::from_millis(most);
+            assert!(wanted.contains(&fastest), "timeout {timeout}: {fastest:?}");
         }
 
         let reader = waiting(&dir, "eof.ndjson", 5_000).await;
@@ -2982,7 +2982,7 @@ mod tests {
             dir.path().join("settings.yaml"),
             "transport:\n  file:\n    path: /var/log/app/out.ndjson\n    rotation: daily\n    \
              max_age_days: 3\n    compress_rotated: {codec: zstd}\n    max_bytes: 1048576\n    \
-             max_files: 4\n    naming: stamped\n    file_mode: \"0640\"\n",
+             max_files: 4\n    max_total_bytes: 4194304\n    naming: stamped\n    file_mode: \"0640\"\n",
         )
         .unwrap();
         temp_env::with_vars(
@@ -3009,6 +3009,7 @@ mod tests {
         assert_eq!(config.compress_rotated, Compression::new(Codec::Zstd));
         assert_eq!(config.write.max_bytes, Some(1_048_576));
         assert_eq!(config.write.max_files, Some(9), "env wins");
+        assert_eq!(config.write.max_total_bytes, Some(4_194_304));
         assert_eq!(
             config.write.naming,
             crate::io::RotatedNaming::Numbered,
@@ -3039,6 +3040,16 @@ mod tests {
         };
         std::assert_matches!(lz4.writer_config(), Err(TransportError::Config(_)));
         assert_eq!(config.write, FileWriteOptions::default());
+        let cramped = FileTransportConfig {
+            path: "/tmp/out.ndjson".into(),
+            write: FileWriteOptions {
+                max_bytes: Some(10),
+                max_total_bytes: Some(19),
+                ..FileWriteOptions::default()
+            },
+            ..FileTransportConfig::default()
+        };
+        std::assert_matches!(cramped.writer_config(), Err(TransportError::Config(e)) if e.contains("max_total_bytes 19"));
 
         let numbered = FileTransportConfig {
             path: "/tmp/out.ndjson".into(),

@@ -18,7 +18,7 @@
 //! `NdjsonWriter` handles:
 //! - Rotation by local time (hourly, daily), by size, or both
 //! - Compression of rotated files (`compress_rotated`, gzip by default), keeping the six newest plain
-//! - Removal of rotated files by age and by count
+//! - Removal of rotated files by age, by count and by their size in all
 //! - Optional `durable` writes, synced to disk before they return
 //! - File and directory modes on Unix, the umask's unless set
 //! - Whole writes: a failed write is cut back off, and a partial last line
@@ -47,5 +47,7 @@ pub use durable::write_durable;
 #[cfg(any(feature = "spool", feature = "tiered-sink"))]
 pub(crate) use ndjson_writer::same_file;
 pub use ndjson_writer::{AsyncNdjsonWriter, NdjsonWriter};
+#[cfg(feature = "dlq")]
+pub(crate) use rotating::Limit;
 #[cfg(feature = "transport-file")]
 pub(crate) use rotating::{RotatedFile, Stamp, rotated_oldest_first};

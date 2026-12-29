@@ -277,6 +277,12 @@ impl Meter for PipeTransport {
 }
 
 impl TransportSender for PipeTransport {
+    fn has_dead_letter_filter(&self) -> bool {
+        self.filter_engine
+            .as_ref()
+            .is_ok_and(super::filter::TransportFilterEngine::has_dlq_filters_out)
+    }
+
     /// A record an outbound `dlq` filter matches. Filters that did not compile
     /// refuse every send as `Fatal`, so they name none.
     fn dead_letter_reason(

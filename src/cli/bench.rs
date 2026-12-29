@@ -12,7 +12,7 @@
 //! Producers offer JSON records of `--record-bytes` to an in-memory source at
 //! `--records-per-second`, and a drain discards whatever reaches the sink.
 //! After `--warmup-seconds` the figure [`UsageSource::detect`] picks, the one
-//! the memory guard reads by default, is sampled every `--sample-interval-ms`
+//! the memory guard reads in a container, is sampled every `--sample-interval-ms`
 //! for `--window-seconds`, and the profile goes to `--output` for
 //! `generate-artefacts --memory-profile`. The profile also records the rate
 //! the pipeline took records at, and the bench process's own resident size

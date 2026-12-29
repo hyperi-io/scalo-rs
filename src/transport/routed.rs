@@ -624,6 +624,14 @@ impl TransportSender for RoutedSender {
             .unwrap_or_default()
     }
 
+    /// Whether any route's sender, or the default, has one.
+    fn has_dead_letter_filter(&self) -> bool {
+        self.routes
+            .values()
+            .chain(self.default.as_ref())
+            .any(AnySender::has_dead_letter_filter)
+    }
+
     /// The answer of the sender this record's key routes to, as `send_batch`
     /// resolves it. An unroutable record has none: it fails the block instead.
     fn dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {

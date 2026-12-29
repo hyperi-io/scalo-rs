@@ -126,6 +126,10 @@ pub trait DynTransportSender: Send + Sync {
     fn dyn_confirms_delivery(&self) -> SinkConfirmation;
     /// [`TransportSender::dead_letter_reason`].
     fn dyn_dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason>;
+    /// [`TransportSender::has_dead_letter_filter`].
+    fn dyn_has_dead_letter_filter(&self) -> bool {
+        false
+    }
     /// [`TransportSender::needs_refresh`].
     fn dyn_needs_refresh(&self, cause: &TransportError) -> bool;
     /// [`TransportSender::refresh`].
@@ -179,6 +183,9 @@ impl<T: TransportSender> DynTransportSender for T {
     }
     fn dyn_dead_letter_reason(&self, record: &Record) -> Option<DeadLetterReason> {
         self.dead_letter_reason(record)
+    }
+    fn dyn_has_dead_letter_filter(&self) -> bool {
+        self.has_dead_letter_filter()
     }
     fn dyn_needs_refresh(&self, cause: &TransportError) -> bool {
         self.needs_refresh(cause)
@@ -335,6 +342,10 @@ mod tests {
     }
 
     impl TransportSender for Kept {
+        fn has_dead_letter_filter(&self) -> bool {
+            true
+        }
+
         async fn send(&self, _destination: &str, payload: bytes::Bytes) -> SendResult {
             self.payloads
                 .lock()
@@ -512,6 +523,7 @@ mod tests {
         assert_eq!(sender.delivery_guarantee(), DeliveryGuarantee::Written);
         assert_eq!(sender.confirms_delivery(), SinkConfirmation::None);
         assert!(sender.dead_letter_reason(&record(b"a")).is_none());
+        assert!(sender.has_dead_letter_filter());
         assert!(
             sender
                 .send("x", bytes::Bytes::from_static(b"one"))

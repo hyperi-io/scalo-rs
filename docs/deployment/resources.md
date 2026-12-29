@@ -58,7 +58,7 @@ my-app bench-memory --output ci/memory-profile.json
 my-app generate-artefacts --output-dir ci/ --memory-profile ci/memory-profile.json
 ```
 
-`bench-memory` loads the config and builds the runtime as `run` does, then hands `ServiceApp::bench_pipeline` an in-memory source and sink. Producers offer JSON records to the source, a drain discards what reaches the sink, and after the warm-up the figure the memory guard reads by default is sampled at the end of each interval. An app with no `bench_pipeline` exits non-zero and writes nothing.
+`bench-memory` loads the config and builds the runtime as `run` does, then hands `ServiceApp::bench_pipeline` an in-memory source and sink. Producers offer JSON records to the source, a drain discards what reaches the sink, and after the warm-up the figure the memory guard reads in a container is sampled at the end of each interval. An app with no `bench_pipeline` exits non-zero and writes nothing.
 
 | Flag | Default | Recorded as |
 | --- | --- | --- |

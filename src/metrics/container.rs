@@ -11,6 +11,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::cgroup::Cgroups;
+
 /// Container metrics collector.
 ///
 /// Emits BARE metric names (e.g. `container_memory_limit_bytes`). Namespacing
@@ -30,9 +32,8 @@ enum CgroupVersion {
 impl ContainerMetrics {
     /// Create a new container metrics collector.
     ///
-    /// The `namespace` argument is accepted for API compatibility but no longer
-    /// used to build names -- names are bare and the recorder's prefix layer
-    /// adds the namespace.
+    /// The `namespace` argument is unused: names are bare and the recorder's
+    /// prefix layer adds the namespace.
     #[must_use]
     pub fn new(_namespace: &str) -> Self {
         let cgroup_version = detect_cgroup_version();
@@ -61,17 +62,14 @@ impl ContainerMetrics {
 
     /// Update container metrics.
     pub fn update(&self) {
-        // Memory limit
         if let Some(limit) = self.read_memory_limit() {
             metrics::gauge!("container_memory_limit_bytes").set(limit as f64);
         }
 
-        // Memory usage
         if let Some(usage) = self.read_memory_usage() {
             metrics::gauge!("container_memory_usage_bytes").set(usage as f64);
         }
 
-        // CPU limit
         if let Some(cores) = self.read_cpu_limit() {
             metrics::gauge!("container_cpu_limit_cores").set(cores);
         }
@@ -80,13 +78,9 @@ impl ContainerMetrics {
     /// Read memory limit from cgroups.
     fn read_memory_limit(&self) -> Option<u64> {
         match self.cgroup_version {
-            CgroupVersion::V2 => {
-                // cgroup v2: /sys/fs/cgroup/memory.max
-                read_cgroup_value("/sys/fs/cgroup/memory.max")
-            }
+            CgroupVersion::V2 => read_cgroup_value(&Cgroups::own().limited().join("memory.max")),
             CgroupVersion::V1 => {
-                // cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
-                read_cgroup_value("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                read_cgroup_value(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
             }
             CgroupVersion::Unknown => None,
         }
@@ -96,12 +90,10 @@ impl ContainerMetrics {
     fn read_memory_usage(&self) -> Option<u64> {
         match self.cgroup_version {
             CgroupVersion::V2 => {
-                // cgroup v2: /sys/fs/cgroup/memory.current
-                read_cgroup_value("/sys/fs/cgroup/memory.current")
+                read_cgroup_value(&Cgroups::own().limited().join("memory.current"))
             }
             CgroupVersion::V1 => {
-                // cgroup v1: /sys/fs/cgroup/memory/memory.usage_in_bytes
-                read_cgroup_value("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                read_cgroup_value(Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes"))
             }
             CgroupVersion::Unknown => None,
         }
@@ -110,15 +102,11 @@ impl ContainerMetrics {
     /// Read CPU limit from cgroups (returns cores).
     fn read_cpu_limit(&self) -> Option<f64> {
         match self.cgroup_version {
-            CgroupVersion::V2 => {
-                // cgroup v2: /sys/fs/cgroup/cpu.max contains "quota period"
-                let content = fs::read_to_string("/sys/fs/cgroup/cpu.max").ok()?;
-                parse_cpu_max_v2(&content)
-            }
+            CgroupVersion::V2 => Cgroups::own().cpu_cores(),
             CgroupVersion::V1 => {
                 // cgroup v1: quota and period in separate files
-                let quota = read_cgroup_value("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?;
-                let period = read_cgroup_value("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?;
+                let quota = read_cgroup_value(Path::new("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"))?;
+                let period = read_cgroup_value(Path::new("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))?;
 
                 if quota == u64::MAX || period == 0 {
                     None
@@ -147,7 +135,7 @@ fn detect_cgroup_version() -> CgroupVersion {
 }
 
 /// Read a numeric value from a cgroup file.
-fn read_cgroup_value(path: &str) -> Option<u64> {
+fn read_cgroup_value(path: &Path) -> Option<u64> {
     let content = fs::read_to_string(path).ok()?;
     let trimmed = content.trim();
 
@@ -159,24 +147,6 @@ fn read_cgroup_value(path: &str) -> Option<u64> {
     trimmed.parse().ok()
 }
 
-/// Parse cpu.max format: "quota period" or "max period".
-fn parse_cpu_max_v2(content: &str) -> Option<f64> {
-    let parts: Vec<&str> = content.split_whitespace().collect();
-    if parts.len() != 2 {
-        return None;
-    }
-
-    let quota = parts[0];
-    let period: u64 = parts[1].parse().ok()?;
-
-    if quota == "max" || period == 0 {
-        return None;
-    }
-
-    let quota_us: u64 = quota.parse().ok()?;
-    Some(quota_us as f64 / period as f64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,14 +156,6 @@ mod tests {
         let cm = ContainerMetrics::new("test");
         // Names are bare now. Just confirm construction succeeds.
         let _ = cm;
-    }
-
-    #[test]
-    fn test_parse_cpu_max_v2() {
-        assert_eq!(parse_cpu_max_v2("100000 100000"), Some(1.0));
-        assert_eq!(parse_cpu_max_v2("50000 100000"), Some(0.5));
-        assert_eq!(parse_cpu_max_v2("max 100000"), None);
-        assert_eq!(parse_cpu_max_v2("invalid"), None);
     }
 
     #[test]

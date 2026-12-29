@@ -387,6 +387,198 @@ fn rotation_renames_a_file_a_reader_holds_open() {
     );
 }
 
+#[cfg(feature = "dlq")]
+std::thread_local! {
+    /// What the writer under test said of the files it deleted.
+    static DELETED: std::cell::RefCell<Vec<(u64, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `max_total_bytes` bounds the file and its rotated files together, deletes the
+/// oldest first and says how many lines went with each. A compressed file counts
+/// for what it takes.
+#[cfg(feature = "dlq")]
+#[test]
+fn max_total_bytes_bounds_every_file_together() {
+    use crate::compression::{Codec, Compression};
+    use crate::io::RotatedNaming;
+
+    let gzip = Compression::new(Codec::Gzip);
+    let line = |n: usize| format!("{n:03}{}\n", "x".repeat(96));
+    for (name, naming, compress_rotated) in [
+        ("stamped", RotatedNaming::Stamped, Compression::NONE),
+        ("numbered", RotatedNaming::Numbered, Compression::NONE),
+        ("compressed", RotatedNaming::Stamped, gzip),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = FileWriteOptions {
+            max_total_bytes: Some(8_000),
+            naming,
+            ..FileWriteOptions::default()
+        };
+        let config = FileWriterConfig {
+            max_age_days: crate::io::config::NO_AGE_LIMIT,
+            compress_rotated,
+            ..with_write(dir.path(), RotationPeriod::Never, write)
+        };
+        DELETED.take();
+        let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test")
+            .expect(name)
+            .on_delete(|lines, by| DELETED.with_borrow_mut(|all| all.push((lines, by.as_str()))));
+        let size = || -> u64 {
+            let files = std::fs::read_dir(dir.path()).expect("list");
+            files
+                .map(|file| file.expect("entry").metadata().expect("stat").len())
+                .sum()
+        };
+        for n in 0..300 {
+            writer.write_line(line(n).as_bytes()).expect(name);
+            assert!(size() <= 8_000, "{name}: {} bytes at line {n}", size());
+        }
+        let mut kept = 0;
+        for file in std::fs::read_dir(dir.path()).expect("list") {
+            let path = file.expect("entry").path();
+            let codec = if path.extension().is_some_and(|ext| ext == "gz") {
+                gzip
+            } else {
+                Compression::NONE
+            };
+            let packed = std::fs::read(path).expect("read");
+            let text = codec.decompress(&packed, 1 << 20).expect("decode");
+            kept += text.split_inclusive(|&byte| byte == b'\n').count() as u64;
+        }
+        let deleted = DELETED.take();
+        assert!(
+            deleted.iter().all(|&(_, by)| by == "size"),
+            "{name}: {deleted:?}"
+        );
+        let gone: u64 = deleted.iter().map(|&(lines, _)| lines).sum();
+        assert!(gone > 0, "{name}: nothing was deleted");
+        assert_eq!(kept + gone, 300, "{name}: every line is kept or counted");
+        // Ten lines a file, so 70 rotated and up to ten live fill the 8,000.
+        assert!(kept > 70, "{name}: only {kept} lines kept");
+        let newest = std::fs::read_to_string(dir.path().join("out.ndjson")).expect("read");
+        assert!(newest.ends_with(&line(299)), "{name}");
+    }
+}
+
+/// Files stamped in the future, by a clock that was set back since, go before
+/// any written after them, however far back that was.
+#[test]
+fn files_from_a_clock_set_back_go_first() {
+    let soon = jiff::ZonedDateTime::now().datetime() + jiff::SignedDuration::from_mins(90);
+    let soon = soon.strftime("%Y%m%dT%H%M%S").to_string();
+    // How many of the seven are stamped soon, not in 2099.
+    for near in [0, 6, 7] {
+        only_old_files_go(&soon, near);
+    }
+}
+
+fn only_old_files_go(soon: &str, near: usize) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for n in 1..=7 {
+        let stamp = if n <= near { soon } else { "20990101T000000" };
+        let name = format!("out.ndjson.{stamp}.{n}");
+        std::fs::write(dir.path().join(name), "o".repeat(1_000)).expect("write");
+    }
+    let write = FileWriteOptions {
+        max_total_bytes: Some(8_000),
+        ..FileWriteOptions::default()
+    };
+    let config = with_write(dir.path(), RotationPeriod::Never, write);
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("open");
+    for n in 0..35 {
+        let line = format!("{n:03}{}\n", "x".repeat(96));
+        writer.write_line(line.as_bytes()).expect("write");
+    }
+    let (mut old, mut lines) = (0, 0);
+    for file in std::fs::read_dir(dir.path()).expect("list") {
+        let text = std::fs::read_to_string(file.expect("entry").path()).expect("read");
+        old += usize::from(text.starts_with('o'));
+        lines += text.lines().filter(|line| !line.starts_with('o')).count();
+    }
+    assert_eq!((old, lines), (4, 35), "{near} stamped soon");
+}
+
+/// A file the age limit deletes takes no place under `max_files`.
+#[test]
+fn a_file_too_old_is_not_counted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for stamp in ["20200101T000000", "20990101T000000"] {
+        std::fs::write(dir.path().join(format!("out.ndjson.{stamp}")), "old\n").expect("write");
+    }
+    let write = FileWriteOptions {
+        max_bytes: Some(10),
+        max_files: Some(2),
+        ..FileWriteOptions::default()
+    };
+    let config = with_write(dir.path(), RotationPeriod::Never, write);
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("open");
+    for line in [b"12345678\n", b"abcdefgh\n"] {
+        writer.write_line(line).expect("write");
+    }
+    let names = rotated_names(dir.path(), "out.ndjson");
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[1], "out.ndjson.20990101T000000");
+}
+
+/// A crash while compressing leaves a cut copy, and the original is what stays.
+#[test]
+fn a_cut_copy_never_outlives_its_original() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let original = dir.path().join("out.ndjson.20200101T000000");
+    let copy = dir.path().join("out.ndjson.20200101T000000.gz");
+    std::fs::write(&original, "whole\n").expect("write");
+    std::fs::write(&copy, "cut").expect("write");
+    let write = FileWriteOptions {
+        max_bytes: Some(10),
+        ..FileWriteOptions::default()
+    };
+    let config = FileWriterConfig {
+        max_age_days: crate::io::config::NO_AGE_LIMIT,
+        compress_rotated: crate::compression::Compression::new(crate::compression::Codec::Gzip),
+        ..with_write(dir.path(), RotationPeriod::Never, write)
+    };
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("open");
+    for line in [b"12345678\n", b"abcdefgh\n"] {
+        writer.write_line(line).expect("write");
+    }
+    assert_eq!(std::fs::read(&original).expect("kept"), b"whole\n");
+    assert!(!copy.exists());
+}
+
+/// A file far over the limit is kept until a newer one is rotated. A write larger
+/// than the live file's limit has its room made first.
+#[test]
+fn the_newest_rotated_file_is_kept_whatever_its_size() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = dir.path().join("out.ndjson");
+    std::fs::write(&old, format!("{}\n", "o".repeat(9_000))).expect("write");
+    let write = FileWriteOptions {
+        max_total_bytes: Some(8_000),
+        ..FileWriteOptions::default()
+    };
+    let config = with_write(dir.path(), RotationPeriod::Never, write);
+    let writer = NdjsonWriter::new(&config, "", "out.ndjson", "test").expect("create");
+    let sizes = || {
+        let names = rotated_names(dir.path(), "out.ndjson");
+        let len = |name| {
+            std::fs::metadata(dir.path().join(name))
+                .expect("stat")
+                .len()
+        };
+        let mut sizes: Vec<u64> = names.into_iter().map(len).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+    let line = |len: usize| format!("{}\n", "n".repeat(len - 1));
+    writer.write_line(line(600).as_bytes()).expect("write");
+    assert_eq!(sizes(), [9_001]);
+    writer.write_line(line(700).as_bytes()).expect("write");
+    assert_eq!(sizes(), [600]);
+    writer.write_line(line(7_000).as_bytes()).expect("write");
+    assert_eq!(sizes(), [700], "8,000 less the 7,000 being written");
+}
+
 /// Retention only touches names of the rotated form, so a sidecar beside the
 /// file survives `max_files: 0`.
 #[test]
