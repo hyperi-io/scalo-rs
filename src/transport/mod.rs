@@ -209,7 +209,7 @@ pub use error::{TransportError, TransportResult};
 pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
-pub use in_flight::{InFlight, InFlightBudget};
+pub use in_flight::{ByteHold, ByteSource, BytesKind, InFlight, InFlightBudget, NoRoom};
 #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 pub use link::LinkFault;
 pub use listener::{GUARDED_RECV_BUFFER_BYTES, Listening, bind_tcp, check_listen};

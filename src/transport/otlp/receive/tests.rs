@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -33,6 +34,7 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1 as trace;
 use prost::Message as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tonic_types::StatusExt as _;
 use tower::ServiceExt as _;
 
 use super::super::{
@@ -49,10 +51,12 @@ use super::{
 use crate::compression::{Codec, Compression};
 use crate::tls::PeerCertificate;
 use crate::tls::test_pki::TestCa;
+use crate::transport::core::capture::Capture;
 use crate::transport::{
-    AcknowledgementsConfig, DeliveryStatus, InFlightBudget, LinkFault, PayloadFormat, Record,
-    RecordMeta, RecvLimits, SendResult, TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError,
-    TransportReceiver as _, TransportSender as _,
+    AcknowledgementsConfig, ByteHold, ByteSource, BytesKind, DeliveryStatus, InFlightBudget,
+    LinkFault, NoRoom, PayloadFormat, Record, RecordMeta, RecvLimits, SendResult,
+    TIME_UNIX_NANO_HEADER, TransportBase as _, TransportError, TransportReceiver as _,
+    TransportSender as _,
 };
 
 const PROTOCOLS: [OtlpProtocol; 2] = [OtlpProtocol::Grpc, OtlpProtocol::Http];
@@ -1029,6 +1033,180 @@ async fn a_full_budget_is_a_retry_and_a_budget_too_small_is_a_size() {
         .await;
         assert_eq!(got.code, too_large, "{protocol:?}: {got:?}");
         assert_eq!(budget.available(), 64 * 1024, "{protocol:?}");
+    }
+}
+
+/// An app's own total, which can turn down one kind of bytes.
+#[derive(Debug, Default)]
+struct Total {
+    held: AtomicUsize,
+    most: AtomicUsize,
+    turns_down: Mutex<Option<(BytesKind, NoRoom)>>,
+}
+
+struct AppHold(Arc<Total>, usize);
+
+impl ByteSource for Arc<Total> {
+    fn max_bytes(&self) -> usize {
+        self.most.load(Ordering::Relaxed)
+    }
+
+    fn available(&self) -> usize {
+        self.max_bytes() - self.held.load(Ordering::Relaxed)
+    }
+
+    fn open(&self) -> Box<dyn ByteHold> {
+        Box::new(AppHold(Arc::clone(self), 0))
+    }
+}
+
+impl ByteHold for AppHold {
+    fn bytes(&self) -> usize {
+        self.1
+    }
+
+    fn try_grow(&mut self, bytes: usize, kind: BytesKind) -> Result<(), NoRoom> {
+        let turns_down = self.0.turns_down.lock().unwrap();
+        if let Some((_, why)) = turns_down.as_ref().filter(|(of, _)| *of == kind) {
+            return Err(why.clone());
+        }
+        if self.0.available() < bytes {
+            return Err(NoRoom::now("the app is full"));
+        }
+        self.0.held.fetch_add(bytes, Ordering::Relaxed);
+        self.1 += bytes;
+        Ok(())
+    }
+
+    fn shrink_to(&mut self, bytes: usize) {
+        let spare = self.1.saturating_sub(bytes);
+        self.0.held.fetch_sub(spare, Ordering::Relaxed);
+        self.1 -= spare;
+    }
+}
+
+impl Drop for AppHold {
+    fn drop(&mut self) {
+        self.shrink_to(0);
+    }
+}
+
+/// A budget on an app's own total answers as that says, in its words, and gives
+/// back every byte.
+#[tokio::test]
+async fn a_budget_on_an_apps_total_answers_as_it_says() {
+    const MOST: usize = 1024 * 1024;
+    let total = Arc::new(Total::default());
+    total.most.store(MOST, Ordering::Relaxed);
+    let budget = InFlightBudget::from_source(Arc::new(Arc::clone(&total)));
+    let seen = Arc::clone(&total);
+    let app = App(move |mut request: OtlpRequest| {
+        let before = seen.held.load(Ordering::Relaxed);
+        assert_eq!(request.in_flight.bytes(), before);
+        assert!(before > 0, "a request holds its bytes in the app's total");
+        if let Err(answer) = request.reserve(100) {
+            return answer;
+        }
+        assert_eq!(seen.held.load(Ordering::Relaxed), before + 100);
+        OtlpAnswer::stored()
+    });
+    let config = OtlpListenConfig::default();
+    let service = OtlpService::builder(&config, app).unwrap();
+    let router = service.budget(budget.clone()).build().router();
+    let later = NoRoom::Now {
+        message: "the app is busy".into(),
+        after: Some(Duration::from_millis(6500)),
+    };
+    // what the app says, the HTTP status, the gRPC code, and the wait in seconds
+    let rows = [
+        (NoRoom::now("the app is full"), 503, 14, Some(1.0)),
+        (later, 503, 14, Some(6.5)),
+        (NoRoom::never("over the app's own limit"), 413, 8, None),
+    ];
+    let logs = empty_logs(20);
+    for (protocol, is_grpc) in [(OtlpProtocol::Http, false), (OtlpProtocol::Grpc, true)] {
+        for body in [(&logs[..], None), (&gzip(&logs), Some("gzip"))] {
+            for kind in [BytesKind::Arrived, BytesKind::ToAllocate] {
+                for (why, http, grpc, wait) in &rows {
+                    let case = format!("{why:?} for {kind:?} over {protocol:?}, {:?}", body.1);
+                    *total.turns_down.lock().unwrap() = Some((kind, why.clone()));
+                    let got = call(router.clone(), logs_request(protocol, body.0, body.1)).await;
+                    assert_eq!(got.code, if is_grpc { *grpc } else { *http }, "{case}");
+                    let (NoRoom::Now { message, .. } | NoRoom::Never { message }) = why;
+                    if is_grpc {
+                        let status = tonic::Status::from_header_map(&got.headers).unwrap();
+                        assert!(status.message().contains(&**message), "{case}: {status:?}");
+                        let retry = status.get_details_retry_info();
+                        let after = retry.and_then(|retry| retry.retry_delay);
+                        assert_eq!(after, wait.map(Duration::from_secs_f64), "{case}");
+                    } else {
+                        let has = |part: &[u8]| part == message.as_bytes();
+                        assert!(got.body.windows(message.len()).any(has), "{case}: {got:?}");
+                        let after = got.headers.get(RETRY_AFTER);
+                        let after = after.map(|after| after.to_str().unwrap().to_owned());
+                        assert_eq!(after, wait.map(|wait| wait.ceil().to_string()), "{case}");
+                    }
+                    assert_eq!(total.held.load(Ordering::Relaxed), 0, "{case}");
+                }
+            }
+            *total.turns_down.lock().unwrap() = None;
+            let got = call(router.clone(), logs_request(protocol, body.0, body.1)).await;
+            assert!(matches!(got.code, 0 | 200), "{protocol:?}: {got:?}");
+            assert_eq!(budget.available(), MOST, "{protocol:?}");
+        }
+        // The limit moves, and a request over it is a size.
+        total.most.store(logs.len(), Ordering::Relaxed);
+        let got = call(router.clone(), logs_request(protocol, &logs, None)).await;
+        assert!(matches!(got.code, 8 | 413), "{protocol:?}: {got:?}");
+        assert_eq!(total.held.load(Ordering::Relaxed), 0, "{protocol:?}");
+        total.most.store(MOST, Ordering::Relaxed);
+    }
+}
+
+/// Each limit a request can be over is counted under its own reason.
+#[test]
+fn a_request_over_a_limit_counts_the_limit() {
+    let config = OtlpListenConfig {
+        max_body_bytes: 64 * 1024,
+        max_in_flight_bytes: 128 * 1024,
+        max_entries: 1000,
+        ..OtlpListenConfig::default()
+    };
+    let router = OtlpService::new(&config, App(|_| OtlpAnswer::stored()));
+    let router = router.unwrap().router();
+    let bomb = gzip(&vec![0; 1024 * 1024]);
+    for (body, coding, reason) in [
+        (padded_logs(64 * 1024 + 1), None, "body_bytes"),
+        (bomb, Some("gzip"), "body_bytes"),
+        (empty_logs(1200), None, "entries"),
+        (empty_logs(900), None, "in_flight_bytes"),
+    ] {
+        for protocol in PROTOCOLS {
+            // A compressed body is decoded on a blocking thread, which needs the recorder too.
+            let capture: &'static Capture = Box::leak(Box::default());
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .on_thread_start(|| {
+                    std::mem::forget(::metrics::set_default_local_recorder(capture));
+                })
+                .build()
+                .unwrap();
+            let _recording = ::metrics::set_default_local_recorder(capture);
+            let got = runtime.block_on(call(router.clone(), logs_request(protocol, &body, coding)));
+            assert!(
+                matches!(got.code, 8 | 413),
+                "{reason}, {protocol:?}: {got:?}"
+            );
+            let name = "transport_message_too_large_total";
+            let mut series = capture.series();
+            series.retain(|series| series.starts_with(name));
+            let want = format!("{name}{{transport=\"otlp\",reason=\"{reason}\"}}");
+            assert_eq!(series.into_iter().collect::<Vec<_>>(), [&*want]);
+            assert_eq!(capture.counted(&want), 1, "{want}, {protocol:?}");
+            let answer = String::from_utf8_lossy(&got.body).into_owned()
+                + &format!("{:?}", got.headers.get("grpc-message"));
+            assert_eq!(answer.matches("too").count(), 1, "{protocol:?}: {answer}");
+        }
     }
 }
 

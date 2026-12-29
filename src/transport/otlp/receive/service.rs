@@ -24,12 +24,15 @@ use super::super::config::CountHeaders;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
 use super::tokens::Tokens;
-use super::wire::{Protocol, Refusal, Taken, is_grpc, no_room, read_body, reserve};
+use super::wire::{
+    Protocol, Refusal, Taken, count_too_large, is_grpc, out_of_memory, read_body, reserve,
+    too_large,
+};
 use crate::compression::Codec;
 use crate::tls::PeerCertificate;
 use crate::transport::error::TransportResult;
 use crate::transport::hold::hold_budget;
-use crate::transport::in_flight::{InFlight, InFlightBudget};
+use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget};
 use crate::transport::request_queue::{BodyDecoders, body_codec};
 
 /// What a repeated entry is taken to cost once decoded, in bytes: about a
@@ -85,7 +88,6 @@ pub struct OtlpRequest {
     /// The memory reserved for it, given back when this drops. Move it out to
     /// hold it for as long as the records are held.
     pub in_flight: InFlight,
-    budget: InFlightBudget,
 }
 
 impl OtlpRequest {
@@ -97,7 +99,7 @@ impl OtlpRequest {
     /// The answer to give when they don't fit: try again, or too large when the
     /// whole budget couldn't hold them.
     pub fn reserve(&mut self, bytes: usize) -> Result<(), OtlpAnswer> {
-        reserve(&mut self.in_flight, &self.budget, bytes)
+        reserve(&mut self.in_flight, bytes, BytesKind::ToAllocate)
             .map_err(|refusal| OtlpAnswer::new(Outcome::Refused(refusal)))
     }
 }
@@ -152,7 +154,7 @@ impl OtlpAnswer {
     /// `after` when there is one.
     pub fn busy(after: Option<Duration>) -> Self {
         Self::new(Outcome::Refused(Refusal::Busy {
-            message: "the records are not stored: send them again",
+            message: "the records are not stored: send them again".into(),
             after,
         }))
     }
@@ -422,7 +424,7 @@ impl<H: OtlpHandler> Inner<H> {
         if self.pressure.as_ref().is_some_and(|p| p.should_hold()) {
             shed("pressure");
             return Err(Refusal::Busy {
-                message: "the receiver is short of memory: send it again",
+                message: "the receiver is short of memory: send it again".into(),
                 after: Some(Duration::from_secs(1)),
             });
         }
@@ -436,7 +438,7 @@ impl<H: OtlpHandler> Inner<H> {
                 tokio::time::timeout(limit, read)
                     .await
                     .map_err(|_| Refusal::Busy {
-                        message: "the body took too long to arrive: send it again",
+                        message: "the body took too long to arrive: send it again".into(),
                         after: None,
                     })??
             }
@@ -456,7 +458,7 @@ impl<H: OtlpHandler> Inner<H> {
         let hold = hold_budget(self.max_hold, sender);
         if hold.is_zero() {
             return Err(Refusal::Busy {
-                message: "the deadline passed as the request arrived: send it again",
+                message: "the deadline passed as the request arrived: send it again".into(),
                 after: None,
             });
         }
@@ -472,7 +474,6 @@ impl<H: OtlpHandler> Inner<H> {
             deadline,
             bytes,
             in_flight,
-            budget: self.budget.clone(),
         };
         let answer = tokio::time::timeout_at(deadline, self.handler.receive(request))
             .await
@@ -520,7 +521,10 @@ impl<H: OtlpHandler> Inner<H> {
         };
         let encoding = protocol.encoding();
         let refused = |e: OtlpDecodeError| match e {
-            OtlpDecodeError::TooManyEntries { .. } => Refusal::TooLarge(e.to_string()),
+            OtlpDecodeError::TooManyEntries { .. } => {
+                count_too_large("entries");
+                Refusal::TooLarge(e.to_string())
+            }
             OtlpDecodeError::Malformed(_) => Refusal::Invalid(e.to_string()),
         };
         let counted =
@@ -532,7 +536,7 @@ impl<H: OtlpHandler> Inner<H> {
         // The decoder copies every string and byte field out of the message.
         let bytes = message.len();
         let decoded = entries.saturating_mul(ENTRY_BYTES).saturating_add(bytes);
-        reserve(&mut in_flight, &self.budget, decoded)?;
+        reserve(&mut in_flight, decoded, BytesKind::ToAllocate)?;
         let export = OtlpExport::decode_counted(signal, encoding, &message).map_err(refused)?;
         drop(message);
         in_flight.shrink_to(decoded);
@@ -565,20 +569,24 @@ impl<H: OtlpHandler> Inner<H> {
         let tries = if guess == most { 1 } else { 2 };
         for &limit in limits.iter().take(tries) {
             in_flight.shrink_to(sent);
-            reserve(in_flight, &self.budget, limit)?;
+            reserve(in_flight, limit, BytesKind::ToAllocate)?;
             match self.decoders.decode(codec, body, limit) {
                 Ok(plain) => {
                     in_flight.shrink_to(sent + plain.capacity());
                     return Ok(plain);
                 }
                 Err(e) if e.kind() == ErrorKind::FileTooLarge => {}
-                Err(e) if e.kind() == ErrorKind::OutOfMemory => return Err(no_room()),
+                Err(e) if e.kind() == ErrorKind::OutOfMemory => return Err(out_of_memory()),
                 Err(e) => return Err(Refusal::Invalid(format!("the {codec} body: {e}"))),
             }
         }
-        Err(Refusal::TooLarge(format!(
-            "too large: over {most} bytes once decompressed"
-        )))
+        let reason = if most == self.max_body_bytes {
+            "body_bytes"
+        } else {
+            "in_flight_bytes"
+        };
+        let text = format!("over {most} bytes once decompressed");
+        Err(too_large(reason, &text))
     }
 }
 

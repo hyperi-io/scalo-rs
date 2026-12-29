@@ -361,32 +361,43 @@ fn count<M: Meter + ?Sized>(key: &Key, n: u64) {
     any(
         feature = "transport-grpc",
         feature = "transport-syslog",
-        feature = "transport-udp"
+        feature = "transport-udp",
+        all(feature = "transport-otlp", feature = "http-server")
     )
 ))]
 pub(crate) mod capture {
     use metrics::{
         Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
     };
-    use std::collections::BTreeSet;
-    use std::sync::Mutex;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::AtomicU64;
+    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    pub(crate) struct Capture(Mutex<BTreeSet<String>>);
+    pub(crate) struct Capture(Mutex<BTreeMap<String, Arc<AtomicU64>>>);
 
     impl Capture {
         /// The series registered so far.
         pub(crate) fn series(&self) -> BTreeSet<String> {
-            self.0.lock().unwrap().clone()
+            self.0.lock().unwrap().keys().cloned().collect()
         }
 
-        fn note(&self, key: &Key) {
+        /// What a counter has counted, 0 for one never registered.
+        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        pub(crate) fn counted(&self, series: &str) -> u64 {
+            let series = self.0.lock().unwrap().get(series).cloned();
+            series.map_or(0, |count| count.load(Ordering::Relaxed))
+        }
+
+        fn note(&self, key: &Key) -> Arc<AtomicU64> {
             let labels: Vec<String> = key
                 .labels()
                 .map(|l| format!("{}=\"{}\"", l.key(), l.value()))
                 .collect();
             let series = format!("{}{{{}}}", key.name(), labels.join(","));
-            self.0.lock().unwrap().insert(series);
+            Arc::clone(self.0.lock().unwrap().entry(series).or_default())
         }
     }
 
@@ -395,8 +406,7 @@ pub(crate) mod capture {
         fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
         fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
         fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-            self.note(key);
-            Counter::noop()
+            Counter::from_arc(self.note(key))
         }
         fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
             self.note(key);

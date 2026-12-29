@@ -126,6 +126,7 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 - gRPC counts a record over `max_message_size` that `send` rejects before sending, or that the receiver rejects as over its `max_message_size` or `max_batch_records`, and one `send_batch` leaves out of a block for being over `max_message_size` or `max_batch_records` by itself, which answers the block `FilteredDlq` and counts in `pipeline_dead_letters_dropped_total{reason="too_large"}`.
 - File counts a line over `max_line_bytes` on receive, and returns it as a dead letter.
 - Kafka counts a record librdkafka rejects as over `message.max.bytes`.
+- OTLP counts a request received over a limit, not a record. A `reason` label names the limit: `body_bytes`, `entries` or `in_flight_bytes`.
 - Syslog counts a message over `max_message_bytes` on TCP, TLS or RELP, and the syslog receiver a TCP or TLS message over `listen.max_message_bytes`, which it skips.
 - UDP counts a record that doesn't fit in one message.
 

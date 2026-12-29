@@ -92,6 +92,8 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 
 - `header(name, value)` adds a response header, or gRPC metadata, to any answer. One the protocol sets, such as `grpc-status`, is left out.
 - `signals([OtlpSignal::Logs])` on the builder takes those signals alone. `budget(..)` shares one `InFlightBudget` with the app's other handlers, and `pressure(..)` sheds while a governor holds intake.
+- `InFlightBudget::from_source(..)` draws on a total the app keeps itself, through a `ByteSource`. The source sees each request grow and says `NoRoom::Now` or `NoRoom::Never` in its own words, which are the sender's answer: try again, or too large.
+- `otlp::proto` has the message types of the requests, so an app needs no version of `opentelemetry-proto` to match.
 - `request.deadline` is when the sender is told to try again. `receive` is dropped then, so records stored later come twice.
 - `log_records(logs)` takes the `ExportLogsServiceRequest` in `OtlpExport::Logs` and gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take an estimate of the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
 
@@ -132,6 +134,7 @@ A gRPC sender's deadline shortens the hold, and `self_regulation.hop_depth` sets
 - JSON entries are counted by their brackets and commas.
 - A request with no room now is told to try again in 1 s, and counted in `transport_backpressured_total{transport="otlp"}`.
 - One that needs more than all of `max_in_flight_bytes` is answered as too large, so the sender splits it.
+- `transport_message_too_large_total{transport="otlp"}` counts requests over a limit. Its `reason` is `body_bytes`, `entries` or `in_flight_bytes`.
 - A body cut off part way is answered to be sent again. One that ends cleanly with half a gRPC message in it is rejected.
 - JSON with a metric that has no data is rejected, and so is an exemplar with no value or a point with none, unless its flags say none was recorded. That is how `"asDouble": "NaN"` reads.
 - A body that nests more than 100 messages in protobuf, or past the [JSON limit](../../src/parse_guard.rs), is rejected.

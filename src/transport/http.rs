@@ -83,7 +83,7 @@ use super::error::{TransportError, TransportResult};
 #[cfg(feature = "http-server")]
 use super::finalizer::DeliveryStatus;
 #[cfg(feature = "http-server")]
-use super::in_flight::{InFlight, InFlightBudget};
+use super::in_flight::{BytesKind, InFlight, InFlightBudget, NoRoom};
 #[cfg(feature = "http-server")]
 use super::pending::{Held, HoldSettings, Outcome, PendingRegistry};
 #[cfg(feature = "http-server")]
@@ -1505,13 +1505,14 @@ fn queue(
             return Err((axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response());
         }
     };
-    if !in_flight.try_grow(overhead) {
-        if in_flight.bytes().saturating_add(overhead) > state.in_flight.max_bytes() {
+    match in_flight.grow(overhead, BytesKind::ToAllocate) {
+        Ok(()) => {}
+        Err(NoRoom::Now { .. }) => return Err(budget_spent()),
+        Err(NoRoom::Never { .. }) => {
             let answer = "the body's records need more memory than the receiver has: \
                           send fewer per request";
             return Err((axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response());
         }
-        return Err(budget_spent());
     }
     let queued = state
         .intake
