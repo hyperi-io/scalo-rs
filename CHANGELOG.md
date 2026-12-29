@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.2](https://github.com/hyperi-io/scalo-rs/compare/v2.15.1...v2.15.2) (2026-12-29)
+
+### Bug Fixes
+
+* send records over a one-way link in signed files ([5a389dc](https://github.com/hyperi-io/scalo-rs/commit/5a389dc1d8ae3ffbf4d270ce768bfb7b39f0a8ce)), closes [#141](https://github.com/hyperi-io/scalo-rs/issues/141)
+
 ## [2.15.1](https://github.com/hyperi-io/scalo-rs/compare/v2.15.0...v2.15.1) (2026-12-29)
 
 ### Bug Fixes
