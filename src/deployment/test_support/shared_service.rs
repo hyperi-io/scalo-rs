@@ -553,7 +553,7 @@ fn start_owned(
             String::from_utf8_lossy(&copied.stderr)
         );
     }
-    let started = docker(&["start", name]);
+    let started = start_with(name, docker);
     assert!(
         started.status.success(),
         "start {name}: {}",
@@ -645,6 +645,24 @@ fn pull_with(
             return Err(out);
         }
         pause(PULL_BACKOFF.delay(failures));
+    }
+}
+
+/// Start attempts for a container whose host port another process took.
+const START_ATTEMPTS: u32 = 3;
+
+/// Start the created container `name` through `run`. The daemon picks a free host
+/// port on each start and can lose it to another process before it binds, so
+/// that failure alone is tried again, [`START_ATTEMPTS`] times in all.
+fn start_with(name: &str, mut run: impl FnMut(&[&str]) -> Output) -> Output {
+    let mut attempt = 1;
+    loop {
+        let out = run(&["start", name]);
+        let is_port_taken = String::from_utf8_lossy(&out.stderr).contains("address already in use");
+        if out.status.success() || !is_port_taken || attempt == START_ATTEMPTS {
+            return out;
+        }
+        attempt += 1;
     }
 }
 
@@ -1217,6 +1235,31 @@ mod tests {
                 }
             }
             assert_eq!(pauses.get(), want_pauses, "{case}: pauses");
+        }
+    }
+
+    /// Only a taken host port is tried again.
+    #[test]
+    fn a_start_that_lost_its_port_is_retried() {
+        let taken = "failed to listen on TCP socket: address already in use";
+        for (case, failing, stderr, want_starts, is_started) in [
+            ("a free port", 0, taken, 1, true),
+            ("one lost port", 1, taken, 2, true),
+            ("every port lost", usize::MAX, taken, 3, false),
+            ("another fault", 1, "no such image", 1, false),
+        ] {
+            let mut starts = 0;
+            let out = start_with("c", |args| {
+                assert_eq!(args, ["start", "c"], "{case}");
+                starts += 1;
+                let is_ok = starts > failing;
+                exit(is_ok, if is_ok { "" } else { stderr })
+            });
+            assert_eq!(
+                (starts, out.status.success()),
+                (want_starts, is_started),
+                "{case}"
+            );
         }
     }
 
