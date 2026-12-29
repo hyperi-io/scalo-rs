@@ -8,6 +8,7 @@ The general rules are hyperi-ai's testing standard (`standards/universal/testing
 | --- | --- | --- |
 | core | locally, every push and PR | `cargo nextest run --all-features` |
 | full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `cargo nextest run --all-features --run-ignored all --ignore-default-filter` |
+| proofs | every push to main and before every release | `cargo kani` |
 
 Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real broker, OpenBao or a docker build out of it, bar one main-cases test per service and `kafka_tls_floor`. Full adds those and the `#[ignore]` tests. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
 
@@ -22,6 +23,8 @@ Core holds:
 The last two share one Kafka and one OpenBao container per run. `kafka_tls_floor` is in core too and starts a TLS broker of its own.
 
 Full adds the rest of the real-broker tests (`kafka_send_batch`, `kafka_recv_runtime`, `kafka_pause_gate`, `kafka_consumer_outage`, `dlq_kafka_durable`, `kafka_tls`, the `e2e::kafka` modules), the OpenBao rotation tests in `secrets_refresh`, the `e2e::contract_artefacts` docker builds, and the ignored OTLP collector, Prometheus and operational tests.
+
+The proofs are the `#[cfg(kani)]` modules beside the decoders. Each covers every input up to a size. `[package.metadata.kani]` in `Cargo.toml` names their features, so a proof behind another feature needs it added there. A proof through `format!` or a value built on the heap takes over 5 minutes, so stub the first with `crate::no_text` and prove the reader rather than what it builds.
 
 ## Services, one instance each per run
 

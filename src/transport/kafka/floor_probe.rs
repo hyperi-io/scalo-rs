@@ -222,6 +222,29 @@ fn parse(hello: &[u8]) -> Result<Offered, String> {
     Ok(Offered { tls12, tls13 })
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// One field from any 8 bytes, which stands for any number of fields in a row.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::no_text)]
+    fn a_field_stays_inside_the_hello() {
+        let bytes: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let mut fields = Fields(&bytes[..len]);
+        let taken = match kani::any::<u8>() % 4 {
+            0 => fields.take(kani::any()).ok().map(<[u8]>::len),
+            1 => fields.u16().ok().map(|_| 2),
+            2 => fields.vec8().ok().map(|field| field.len() + 1),
+            _ => fields.vec16().ok().map(|field| field.len() + 2),
+        };
+        kani::cover!(taken == Some(len), "all of it");
+        assert!(taken.is_none_or(|taken| fields.0.len() + taken == len));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;

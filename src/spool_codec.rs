@@ -1312,6 +1312,59 @@ pub(crate) fn age(written_ms: u64) -> Option<Duration> {
     (written_ms > 0).then(|| Duration::from_millis(now_ms().saturating_sub(written_ms)))
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any sum at all, as CRC32C runs on CPU instructions Kani has no model of.
+    fn any_checksum(_tag: u8, _rest: &[u8], _body: &[u8]) -> u32 {
+        kani::any()
+    }
+
+    /// A sum that is the same for the same tag, which a round trip needs.
+    fn tag_checksum(tag: u8, _rest: &[u8], _body: &[u8]) -> u32 {
+        u32::from(tag) | 1
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::no_text)]
+    #[kani::unwind(26)]
+    #[kani::stub(checksum, any_checksum)]
+    fn an_entry_of_up_to_24_bytes_never_panics_with_a_stubbed_crc() {
+        let bytes: [u8; 24] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let raw = &bytes[..len];
+        assert!(shape(raw).records >= 1);
+        if let Ok(entry) = unframe(raw) {
+            kani::cover!(entry.counted.is_some(), "an entry with a record count");
+            kani::cover!(entry.counted.is_none(), "an entry of the format before");
+            assert!(entry.body.len() < raw.len());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::no_text)]
+    #[kani::unwind(26)]
+    #[kani::stub(checksum, tag_checksum)]
+    fn a_prefix_reads_back_as_written_with_a_stubbed_crc() {
+        let tag: u8 = kani::any();
+        // A codec tag stays under the two flag bits.
+        kani::assume(tag & (CHECKED | COUNTED) == 0);
+        let counted = Counted {
+            records: kani::any(),
+            decoded: kani::any(),
+        };
+        let raw = tagged(tag, kani::any(), kani::any(), counted, &[]);
+        let Ok(entry) = unframe(&raw) else {
+            unreachable!("a written prefix reads back");
+        };
+        assert_eq!(entry.counted, Some(counted));
+        assert_eq!(entry.codec, Codec::from_tag(tag).ok_or(tag));
+        assert!(entry.body.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
