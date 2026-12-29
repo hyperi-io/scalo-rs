@@ -38,6 +38,14 @@ mod durable;
 mod lock;
 mod ndjson_writer;
 #[cfg(all(test, unix))]
+#[cfg_attr(
+    not(any(
+        feature = "spool",
+        feature = "tiered-sink",
+        feature = "transport-signed-files"
+    )),
+    allow(dead_code, reason = "their tests are what cuts the power")
+)]
 pub(crate) mod power;
 mod rotating;
 
