@@ -539,9 +539,14 @@ rustix = { version = ">=1.1.6, <2", features = ["fs", "thread", "time"] }
 # A git dependency, so packaging drops it.
 bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "8dcd5f63d67975a5aae079e63bf6a4d4c174199c" }
 
+# `cargo kani` proves the harnesses in these features' modules.
+[package.metadata.kani]
+flags = { features = "spool,transport-kafka,transport-udp" }
+unstable = { stubbing = true }
+
 [lints.rust]
 unsafe_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(kani)'] }
 
 [lints.cargo]
 unused_dependencies = "deny"

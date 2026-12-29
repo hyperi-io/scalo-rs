@@ -86,6 +86,46 @@ fn parity(len: u32) -> u32 {
         .fold(0, |bits, mask| bits << 1 | ((len & mask).count_ones() & 1))
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A length a header can hold: `for_len` returns `None` past it.
+    fn any_header() -> Header {
+        let len: u32 = kani::any();
+        kani::assume(len <= MAX_LEN);
+        Header { len }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::no_text)]
+    #[kani::unwind(7)]
+    fn every_header_decodes_to_what_was_encoded() {
+        let header = any_header();
+        assert!(matches!(Header::decode(header.encode()), Ok(read) if read == header));
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::no_text)]
+    #[kani::unwind(7)]
+    fn every_accepted_word_is_one_encode_writes() {
+        let bytes: [u8; 4] = kani::any();
+        if let Ok(header) = Header::decode(bytes) {
+            assert_eq!(header.encode(), bytes);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, crate::no_text)]
+    #[kani::unwind(7)]
+    fn every_single_bit_flip_is_an_error() {
+        let bit: u32 = kani::any();
+        kani::assume(bit < 32);
+        let word = u32::from_be_bytes(any_header().encode()) ^ (1 << bit);
+        assert!(Header::decode(word.to_be_bytes()).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

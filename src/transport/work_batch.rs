@@ -613,6 +613,33 @@ impl<T: CommitToken> From<crate::transport::traits::RecvBatch<T>> for WorkBatch<
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// One read from any place in any frame of up to 16 bytes, which stands for
+    /// any number of reads in a row.
+    #[kani::proof]
+    fn a_read_from_any_place_stays_inside_the_frame() {
+        let bytes: [u8; 16] = kani::any();
+        let (len, pos): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(pos <= len && len <= bytes.len());
+        let mut reader = FrameReader {
+            buf: &bytes[..len],
+            pos,
+        };
+        let is_read = match kani::any::<u8>() % 5 {
+            0 => reader.take(kani::any()).is_ok(),
+            1 => reader.u8().is_ok(),
+            2 => reader.u32().is_ok(),
+            3 => reader.i64().is_ok(),
+            _ => reader.bytes().is_ok(),
+        };
+        kani::cover!(is_read && reader.pos == len, "read to the end");
+        assert!(pos <= reader.pos && reader.pos <= len);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

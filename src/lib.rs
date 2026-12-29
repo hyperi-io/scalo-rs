@@ -665,3 +665,10 @@ mod runner {
         );
     }
 }
+
+/// Stands in for `format!` in the Kani proofs, which can't finish through the
+/// code that writes numbers as text.
+#[cfg(kani)]
+pub(crate) fn no_text(_: std::fmt::Arguments<'_>) -> String {
+    String::new()
+}

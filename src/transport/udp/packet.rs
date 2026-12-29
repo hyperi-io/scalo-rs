@@ -353,6 +353,58 @@ pub(super) fn fit(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// What follows a packet's head, up to 16 bytes of the piece included.
+    #[kani::proof]
+    fn a_piece_that_is_read_agrees_with_its_layout() {
+        let bytes: [u8; PIECE_HEAD - HEAD + 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let (is_repair, max_message) = (kani::any(), kani::any());
+        if let Ok((layout, place, piece)) = read_piece(&bytes[..len], is_repair, max_message) {
+            kani::cover!(!is_repair, "a data piece");
+            kani::cover!(is_repair, "a repair piece");
+            assert!(place < layout.pieces() && (place >= layout.data) == is_repair);
+            assert!(piece.len() == layout.piece && layout.len <= max_message);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn a_heartbeat_of_up_to_18_bytes_never_panics() {
+        let bytes: [u8; 18] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let read = read_heartbeat(&bytes[..len], [0; 16], kani::any());
+        kani::cover!(read.is_some(), "a heartbeat");
+        if let Some(heartbeat) = read {
+            // Its length is the byte before it.
+            assert!(heartbeat.name.len() == usize::from(bytes[9]));
+            assert!(heartbeat.name.len() + 10 == len);
+        }
+    }
+
+    /// A message cut into more than one piece fits in them, with less than one to
+    /// spare.
+    #[kani::proof]
+    fn a_sound_layout_holds_its_message() {
+        let layout = Layout {
+            len: usize::try_from(kani::any::<u32>()).unwrap(),
+            crc: 0,
+            data: usize::from(kani::any::<u16>()),
+            repair: usize::from(kani::any::<u16>()),
+            piece: 1_400,
+        };
+        kani::assume(layout.data > 1 && layout.is_sound());
+        kani::cover!(layout.repair > layout.data, "more repair than data");
+        assert!(layout.len <= layout.stored());
+        assert!(layout.stored() - layout.len < layout.piece);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
