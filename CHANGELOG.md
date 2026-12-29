@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.3](https://github.com/hyperi-io/scalo-rs/compare/v2.15.2...v2.15.3) (2026-12-29)
+
+### Bug Fixes
+
+* name lost spool files, wrong keys and full disks ([1dca464](https://github.com/hyperi-io/scalo-rs/commit/1dca4646009a9905c2872dfd71a72dc11b3669be))
+
 ## [2.15.2](https://github.com/hyperi-io/scalo-rs/compare/v2.15.1...v2.15.2) (2026-12-29)
 
 ### Bug Fixes
