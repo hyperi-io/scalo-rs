@@ -45,7 +45,7 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 | `pickup_path` | - | a folder each file is copied to once |
 | `max_unpacked_bytes` | 268435456 | most bytes in a file, before compression |
 | `keep_hours` | 72 | how long a file stays in `outbox/` |
-| `max_kept_bytes` | - | most bytes in `outbox/`, the oldest files going first |
+| `max_kept_bytes` | - | most bytes of files in `outbox/`, its lists not counted, the oldest files going first |
 | `list_interval_ms` | 3600000 | how often it lists what it has sent |
 | `filters_out` | - | outbound filters |
 
@@ -79,9 +79,9 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 
 - `state_path` needs room for a copy of each file being read.
 - A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
-- A record's line is JSON, so a payload that isn't text takes a third more than its size. One line over `max_record_bytes` makes the whole file `Invalid`, so keep the sender's records under it.
+- A record's line is JSON. A payload that isn't text takes a third more than its size, and text that isn't JSON on one line up to six times. One line over `max_record_bytes` makes the whole file `Invalid`, so keep the sender's records under it.
 - A file that fails is tried again after a second and then up to 10 minutes apart, or as soon as it changes.
-- The reader never deletes from the folder. `finished` gives the numbers you can delete, and leaves out one with other content still to be read.
+- The reader never deletes from the folder. `finished` gives the numbers you can delete, and leaves out one whose file here has other content still to be read.
 
 ---
 

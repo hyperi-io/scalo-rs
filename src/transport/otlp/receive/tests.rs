@@ -1151,7 +1151,7 @@ async fn a_budget_on_an_apps_total_answers_as_it_says() {
             }
             *total.turns_down.lock().unwrap() = None;
             let got = call(router.clone(), logs_request(protocol, body.0, body.1)).await;
-            assert!(matches!(got.code, 0 | 200), "{protocol:?}: {got:?}");
+            assert_eq!(got.code, if is_grpc { 0 } else { 200 }, "{got:?}");
             assert_eq!(budget.available(), MOST, "{protocol:?}");
         }
         // The limit moves, and a request over it is a size.
@@ -1205,7 +1205,9 @@ fn a_request_over_a_limit_counts_the_limit() {
             assert_eq!(capture.counted(&want), 1, "{want}, {protocol:?}");
             let answer = String::from_utf8_lossy(&got.body).into_owned()
                 + &format!("{:?}", got.headers.get("grpc-message"));
-            assert_eq!(answer.matches("too").count(), 1, "{protocol:?}: {answer}");
+            let answer = answer.replace("%20", " ");
+            assert!(answer.contains("too large"), "{protocol:?}: {answer}");
+            assert!(!answer.contains("too large: too large"), "{answer}");
         }
     }
 }

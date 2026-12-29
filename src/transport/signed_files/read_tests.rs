@@ -391,6 +391,61 @@ fn finished_files_hold_up_no_new_one() {
     assert_eq!(payloads(given.remove(0)), ["y0", "y1", "y2"]);
 }
 
+/// A file whose data came late is read once it's here, however many newer ones
+/// wait.
+#[test]
+fn a_file_that_failed_waits_for_no_backlog() {
+    let link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    for _ in 0..80 {
+        sender.put(&block("x")).unwrap();
+    }
+    link.copy("a", |name| name.number > 1 || name.part == Part::Manifest);
+    let mut reader = link.reader(LONG);
+    let first = look(&mut reader);
+    assert_eq!(numbers(&first), [2, 3]);
+    for checked in first {
+        finish(&mut reader, checked);
+    }
+    link.copy("a", |name| name.number == 1);
+    assert!(numbers(&look(&mut reader)).contains(&1));
+}
+
+/// A finished number is for removal unless its file in the folder is another one,
+/// which has the same name.
+#[test]
+fn a_number_is_for_removal_while_its_file_here_is_a_finished_one() {
+    let link = Link::new(&["a"]);
+    link.sender("a").put(&block("x")).unwrap();
+    let mut cp = Command::new("cp");
+    cp.arg("-r").args([link.path("a"), link.path("old")]);
+    assert!(cp.status().unwrap().success());
+    link.sender("a").put(&block("y")).unwrap();
+    link.sender_in("a", "old").put(&block("z")).unwrap();
+    link.copy("a", |_| true);
+    let mut reader = link.reader(NONE);
+    drain(&mut reader);
+    let origin = ("a".to_owned(), reader.sites()[0].generation);
+    assert_eq!(reader.finished(&origin), [(1, 2)]);
+
+    // Another file's manifest comes before its data, and then the first file again.
+    link.copy("old", |name| {
+        name.number == 2 && name.part == Part::Manifest
+    });
+    assert!(look(&mut reader).is_empty());
+    assert_eq!(reader.finished(&origin), [(1, 1)]);
+    link.copy("a", |name| name.number == 2);
+    assert!(look(&mut reader).is_empty());
+    assert_eq!(reader.finished(&origin), [(1, 2)]);
+
+    link.copy("old", |name| name.number == 2);
+    let mut other = look(&mut reader);
+    assert_eq!(numbers(&other), [2]);
+    assert_eq!(reader.finished(&origin), [(1, 1)]);
+    finish(&mut reader, other.remove(0));
+    assert_eq!(reader.finished(&origin), [(1, 2)]);
+}
+
 /// Files that a site didn't sign, more than are remembered, never keep one it
 /// signed waiting for long.
 #[test]
@@ -609,6 +664,20 @@ async fn a_failed_record_brings_its_whole_file_again() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(receiver.gaps().await.unwrap(), []);
+
+    // The rest of a reading that has ended doesn't come before the next one.
+    sender.put(&block("y")).unwrap();
+    link.copy("a", |_| true);
+    let one = loop {
+        let one = receiver.recv(1).await.unwrap();
+        if !one.records.is_empty() {
+            break one;
+        }
+    };
+    assert_eq!(text(&one), ["y0"]);
+    let release = receiver.release(&one.commit_tokens, errored);
+    release.await.unwrap();
+    assert_eq!(text(&some(&receiver).await), ["y0", "y1", "y2"]);
 
     // Another reader gets the state once this one is closed.
     let taken = SignedFileReceiver::open(&config).await.err();

@@ -56,7 +56,7 @@ pub(super) struct Gathering {
     /// None sends whatever is synced.
     gather: Option<Gather>,
     /// Whether blocks go without waiting, from an open or a restart until the
-    /// queue is found empty. What it held before isn't in `synced`.
+    /// queue has only what came since. What it held before isn't in `synced`.
     is_at_once: bool,
     /// Encoded bytes written since the last sync.
     unsynced: u64,
@@ -90,6 +90,9 @@ impl Gathering {
 
     /// A load took `bytes`, and `is_all` when none were left.
     pub(super) fn loaded(&mut self, bytes: u64, is_all: bool) {
+        if is_all && bytes <= self.synced {
+            self.is_at_once = false;
+        }
         self.synced = if is_all {
             0
         } else {
@@ -147,6 +150,13 @@ mod tests {
         gathering.restart();
         assert!(gathering.is_due(now));
         assert!(Gathering::new(None).is_due(now));
+        // Records that keep coming don't keep it from gathering again.
+        for (bytes, is_due) in [(30, true), (10, false)] {
+            gathering.wrote(10);
+            gathering.note_synced();
+            gathering.loaded(bytes, true);
+            assert_eq!(gathering.is_due(now), is_due, "{bytes} of 10 since");
+        }
     }
 
     #[test]

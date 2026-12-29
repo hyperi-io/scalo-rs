@@ -147,14 +147,14 @@ struct Start {
     compared: BTreeMap<u64, Stamp>,
     /// The count of missing files last logged.
     logged: u64,
-    /// The last file that failed, where a look had more than it could take, so
-    /// the files behind the bad ones get a turn.
+    /// The highest file that failed since the mark last started over, so the
+    /// files behind the bad ones get a turn.
     failed: Option<(bool, u64)>,
-    /// The last finished file compared, for the same reason.
+    /// The highest finished file compared, for the same reason.
     seen: Option<(bool, u64)>,
 }
 
-/// The files of one start to take from one look, those after a mark first.
+/// The files of one start to take from one look.
 #[derive(Default)]
 struct Turn {
     after: BTreeSet<(bool, u64)>,
@@ -172,13 +172,20 @@ impl Turn {
         keep_lowest(into, file, MOST_FROM_ONE);
     }
 
-    /// Whether a look had room for every file.
-    fn has_all(&self) -> bool {
-        self.after.len() + self.before.len() < MOST_FROM_ONE
+    /// Whether the mark has gone past every file, so it starts over.
+    fn is_past_all(&self) -> bool {
+        self.after.is_empty()
     }
 
+    /// Those after the mark and those before it by turns, so neither waits for all
+    /// of the other.
     fn into_files(self) -> impl Iterator<Item = (bool, u64)> {
-        self.after.into_iter().chain(self.before)
+        let (mut after, mut before) = (self.after.into_iter(), self.before.into_iter());
+        let by_turns = std::iter::from_fn(move || match (after.next(), before.next()) {
+            (None, None) => None,
+            two => Some(two),
+        });
+        by_turns.flat_map(|(after, before)| after.into_iter().chain(before))
     }
 }
 
@@ -306,7 +313,7 @@ impl Reader {
         let mut queue: Vec<(usize, Name)> = Vec::new();
         let mut marks = Vec::new();
         for (origin, [new, done]) in found {
-            marks.push((origin.clone(), new.has_all(), done.has_all()));
+            marks.push((origin.clone(), new.is_past_all(), done.is_past_all()));
             let (site, generation) = origin;
             let files = new.into_files().chain(done.into_files());
             let files = files.take(MOST_FROM_ONE).enumerate();
@@ -335,10 +342,10 @@ impl Reader {
         );
         queue.sort_by_key(|(turn, _)| *turn);
         self.queue = queue.into_iter().map(|(_, name)| name).collect();
-        for (origin, has_all_new, has_all_done) in marks {
+        for (origin, is_past_new, is_past_done) in marks {
             if let Some(start) = self.starts.get_mut(&origin) {
-                start.failed = start.failed.filter(|_| !has_all_new);
-                start.seen = start.seen.filter(|_| !has_all_done);
+                start.failed = start.failed.filter(|_| !is_past_new);
+                start.seen = start.seen.filter(|_| !is_past_done);
             }
         }
         Ok(())
@@ -398,13 +405,19 @@ impl Reader {
         let start = self.start(origin)?;
         start.ledger.expect(number, epoch_millis())?;
         let mut is_conflict = false;
-        match start.ledger.standing(number, manifest.sha384)? {
+        let standing = start.ledger.standing(number, manifest.sha384)?;
+        if standing == Standing::Conflict && start.ledger.finished().contains(number) {
+            // Before its data is here, so the number isn't for removal meanwhile.
+            start.ledger.begin(number, manifest.sha384)?;
+        }
+        match standing {
             Standing::Finished => {
                 let stamp = stamp(&self.settings.folder, name);
                 let start = self.start(origin)?;
                 start.compared.insert(number, stamp);
-                start.seen = Some((true, number));
+                start.seen = start.seen.max(Some((true, number)));
                 start.trouble.remove(&(true, number));
+                start.ledger.forget_others(number);
                 return Ok(None);
             }
             _ if !has_place => return Ok(None),
@@ -643,7 +656,8 @@ impl Reader {
             // shows an old one.
             let starts = self.starts.iter().filter(|((of, _), _)| of == site);
             let lists = starts.filter_map(|(_, start)| start.ledger.list());
-            let newest_ms = lists.map(|heard| heard.time_ms).max();
+            // By this clock at most, or a list from one set ahead would hide the rest.
+            let newest_ms = lists.map(|heard| heard.time_ms.min(heard.read_ms)).max();
             let last = newest_ms.unwrap_or(self.opened_ms);
             let quiet_ms = i64::try_from(self.settings.quiet.as_millis()).unwrap_or(i64::MAX);
             let is_quiet = now.saturating_sub(last) > quiet_ms;
@@ -766,7 +780,11 @@ impl Start {
             due: Instant::now() + AGAIN.delay(tries),
             stamp,
         };
-        self.failed = Some(file);
+        if file.0 && self.ledger.finished().contains(file.1) {
+            self.seen = self.seen.max(Some(file));
+        } else {
+            self.failed = self.failed.max(Some(file));
+        }
         self.trouble.insert(file, trouble);
         if self.trouble.len() > MOST_TROUBLED {
             self.trouble.pop_last();

@@ -24,8 +24,7 @@
         feature = "transport-file",
         feature = "transport-http",
         feature = "transport-syslog",
-        feature = "transport-udp",
-        all(feature = "transport-signed-files", unix)
+        feature = "transport-udp"
     )
 ))]
 
@@ -171,9 +170,14 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
 
     #[cfg(all(feature = "transport-signed-files", unix))]
     {
-        let built = AnyReceiver::from_config("transport.signed_off").await;
-        let error = built.err().map_or_default(|e| e.to_string());
-        assert!(error.contains("acknowledgements must be on"), "{error}");
+        let key = "transport.signed_off";
+        for built in [
+            AnyReceiver::from_config(key).await,
+            AnyReceiver::from_config_armed(key).await,
+        ] {
+            let error = built.err().map_or_default(|e| e.to_string());
+            assert!(error.contains("acknowledgements must be on"), "{error}");
+        }
     }
 
     drop(guard);

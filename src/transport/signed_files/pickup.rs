@@ -9,7 +9,7 @@
 //! A folder for a tool that removes what it has sent. Files are copied there in
 //! order and each once, so what the tool removes doesn't come back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::format::{Name, Part};
-use super::outbox::{names, step};
+use super::outbox::{names, remove, step};
 use crate::io::{sync_dir, sync_file, write_durable};
 
 const MARK: &str = "picked_up.json";
@@ -84,24 +84,8 @@ impl Pickup {
     /// Copy every file after the mark, then the newest list.
     pub(super) fn run(&mut self) -> io::Result<()> {
         let last = self.last.load(Ordering::Acquire);
-        let mut there = names(&self.outbox)?;
-        let manifests = there.iter().filter(|name| name.part == Part::Manifest);
-        let numbers = manifests.map(|name| name.number);
-        let later: Vec<u64> = numbers.filter(|&number| number > last).collect();
-        let newest = later.iter().copied().max().unwrap_or(last);
-        if (later.len() as u64) < newest - last {
-            // A folder read while files come can show one and not the one before
-            // it, which was there first. A second look has every one up to it.
-            there = names(&self.outbox)?;
-        }
-        let of = |part: Part| there.iter().filter(move |name| name.part == part);
-        let data: BTreeSet<u64> = of(Part::Data).map(|name| name.number).collect();
-        let is_next = |name: &&Name| {
-            (last + 1..=newest).contains(&name.number) && data.contains(&name.number)
-        };
-        let mut files: Vec<&Name> = of(Part::Manifest).filter(is_next).collect();
-        files.sort_unstable_by_key(|name| name.number);
-        for manifest in files {
+        let (files, newest_list) = look(last, || names(&self.outbox))?;
+        for manifest in &files {
             let data = Name {
                 part: Part::Data,
                 ..manifest.clone()
@@ -115,10 +99,9 @@ impl Pickup {
             write_durable(&self.mark_file, &serde_json::to_vec(&mark)?)?;
             self.last.store(mark.last, Ordering::Release);
         }
-        let newest = of(Part::List).max_by_key(|name| name.number);
-        if let Some(list) = newest.filter(|list| list.number > self.list) {
-            self.copy(list)?;
-            self.list = list.number;
+        if let Some(name) = newest_list.filter(|name| name.number > self.list) {
+            self.copy(&name)?;
+            self.list = name.number;
         }
         Ok(())
     }
@@ -128,7 +111,9 @@ impl Pickup {
         let temp = self.to.join(format!(".{name}.tmp"));
         let copy = || {
             let mut from = File::open(self.outbox.join(&name))?;
-            let mut to = File::create(&temp)?;
+            // Made new, since another user can put a link here for the write to follow.
+            remove(&temp)?;
+            let mut to = File::create_new(&temp)?;
             io::copy(&mut from, &mut to)?;
             sync_file(&to, &temp)?;
             step()?;
@@ -146,4 +131,37 @@ impl Pickup {
             _ => step(),
         }
     }
+}
+
+/// The manifests after `last` whose data is there too, in order, and the newest
+/// list.
+///
+/// A folder read while files come can show one and not another that was there
+/// first. So where the first look has a hole, a second has every file up to it.
+pub(super) fn look(
+    last: u64,
+    mut names: impl FnMut() -> io::Result<Vec<Name>>,
+) -> io::Result<(Vec<Name>, Option<Name>)> {
+    let mut there = names()?;
+    let manifests = there.iter().filter(|name| name.part == Part::Manifest);
+    let newest = manifests.map(|name| name.number).max().unwrap_or(0);
+    let whole = |there: &[Name]| -> BTreeMap<u64, Name> {
+        let data = there.iter().filter(|name| name.part == Part::Data);
+        let data: BTreeSet<u64> = data.map(|name| name.number).collect();
+        let is_next = |name: &&Name| {
+            name.part == Part::Manifest
+                && (last + 1..=newest).contains(&name.number)
+                && data.contains(&name.number)
+        };
+        let next = there.iter().filter(is_next);
+        next.map(|name| (name.number, name.clone())).collect()
+    };
+    let mut files = whole(&there);
+    if (files.len() as u64) < newest.saturating_sub(last) {
+        there = names()?;
+        files = whole(&there);
+    }
+    let lists = there.into_iter().filter(|name| name.part == Part::List);
+    let newest_list = lists.max_by_key(|name| name.number);
+    Ok((files.into_values().collect(), newest_list))
 }

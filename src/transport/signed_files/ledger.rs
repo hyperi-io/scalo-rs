@@ -283,6 +283,12 @@ impl Ledger {
         }
     }
 
+    /// The file in the folder under `number` is a finished one, and the folder has
+    /// one file a number, so no other is still to be read.
+    pub(super) fn forget_others(&mut self, number: u64) {
+        self.book.begun.remove(&number);
+    }
+
     /// Take the site's word that files up to `last` exist, and time their arrival
     /// from `now_ms`.
     pub(super) fn expect(&mut self, last: u64, now_ms: i64) -> io::Result<()> {
@@ -584,6 +590,11 @@ mod tests {
         drop(ledger);
         let mut ledger = open(dir.path());
         assert_eq!(ledger.removable(), [(3, 3), (5, 5)]);
+        ledger.finish(4, A).unwrap();
+        ledger.begin(4, B).unwrap();
+        assert_eq!(ledger.removable(), [(3, 3), (5, 5)]);
+        ledger.forget_others(4);
+        assert_eq!(ledger.removable(), [(3, 5)]);
         assert!(ledger.finish(HIGHEST + 1, A).is_err());
         assert!(ledger.finish(0, A).is_err());
     }

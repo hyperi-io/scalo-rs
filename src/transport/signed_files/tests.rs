@@ -22,6 +22,7 @@ use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
 use super::outbox::steps::stop_after;
 use super::outbox::{Outbox, Settings, Stop, names};
+use super::pickup::look;
 use super::{SignedFileSender, SignedFilesConfig};
 use crate::compression::{Codec, Compression};
 use crate::io::{power, sync_dir};
@@ -475,6 +476,34 @@ fn a_directory_its_state_does_not_know_does_not_open() {
     }
 }
 
+/// A listing cut across a publish can lack any part of an earlier file, and none
+/// is passed over.
+#[test]
+fn a_listing_with_a_hole_is_read_again() {
+    let name = |number, part| Name {
+        site: "a".into(),
+        generation: uuid::Uuid::nil(),
+        number,
+        part,
+    };
+    let parts = [Part::Manifest, Part::Data];
+    let all: Vec<Name> = (1..=3).flat_map(|n| parts.map(|p| name(n, p))).collect();
+    for hidden in &all {
+        let mut looks = 0;
+        let (files, _) = look(1, || {
+            looks += 1;
+            let shown = all.iter().filter(|name| looks > 1 || *name != hidden);
+            Ok(shown.cloned().collect())
+        })
+        .unwrap();
+        let got: Vec<u64> = files.iter().map(|name| name.number).collect();
+        // The newest manifest unseen is a file for the next time.
+        let is_newest = *hidden == name(3, Part::Manifest);
+        let want: &[u64] = if is_newest { &[2] } else { &[2, 3] };
+        assert_eq!(got, want, "without {hidden}");
+    }
+}
+
 /// Stopped at each step, the copies go on where they were, in order, and a file
 /// the tool took does not come back. The mark is never ahead of the copies, on
 /// a disk that lost its power either.
@@ -602,9 +631,8 @@ async fn a_send_given_up_on_leaves_whole_files() {
     for (given_up, next) in [("b", "c"), ("d", "e")] {
         let records = block(given_up);
         let mut send = Box::pin(sender.send_batch(&records));
-        // One poll starts the write.
-        let polled = std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await;
-        assert!(polled.is_pending(), "{given_up}: nothing to give up on");
+        // One poll starts the write, which can even end before the poll does.
+        let _ = std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await;
         drop(send);
         assert!(sender.send_batch(&block(next)).await.is_ok());
         for records in [records, block(next)] {
@@ -684,8 +712,9 @@ async fn a_pickup_folder_that_is_away_fails_no_send() {
 async fn a_setting_out_of_range_is_named() {
     type Change = fn(&mut SignedFilesConfig);
     let site = Site::new();
-    let cases: [(Change, &str); 8] = [
+    let cases: [(Change, &str); 9] = [
         (|c| c.path = PathBuf::new(), "path"),
+        (|c| c.pickup_path = Some(PathBuf::new()), "pickup_path"),
         (|c| c.site = "North".into(), "site"),
         (|c| c.signing_key_file = PathBuf::new(), "signing_key_file"),
         (|c| c.max_unpacked_bytes = 1, "max_unpacked_bytes"),

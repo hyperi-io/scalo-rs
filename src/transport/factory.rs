@@ -1765,7 +1765,6 @@ impl AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
-            all(feature = "transport-signed-files", unix),
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -2120,18 +2119,8 @@ impl AnyReceiver {
                 Ok(Self::Otlp(transport))
             }
 
-            // Backends with no inbound brake: construct identically to the
-            // non-governor path. The byte-budget lever reaches these via the
-            // governed driver, not an inbound gate.
-            #[cfg(any(
-                feature = "transport-memory",
-                feature = "transport-pipe",
-                feature = "transport-file"
-            ))]
-            _ => Self::from_transport_config(config).await,
-
-            // No brakeable backend enabled at all: defer entirely to the
-            // non-governor path (handles the "feature not enabled" error too).
+            // No inbound brake, so built as without a governor. The byte budget reaches
+            // these through the governed driver.
             _ => Self::from_transport_config(config).await,
         }
     }
@@ -2184,6 +2173,8 @@ mod tests {
                 let routes = std::collections::HashMap::from([("a".into(), sender)]);
                 let by_key = crate::transport::RoutedSender::new(routes, None);
                 assert_eq!(by_key.has_dead_letter_filter(), has_one, "routed {name}");
+                // The next one opens the same directory.
+                let _ = by_key.close().await;
             }
         }
     }

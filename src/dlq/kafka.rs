@@ -562,7 +562,8 @@ mod tests {
         let plain = DlqEntry::new("loader", "err", b"x".to_vec());
         let to_table = plain.clone().with_destination("acme.auth");
         for (routing, common_topic, entry, topic) in [
-            (PerTable, None, &to_table, "acme.auth.dlq"),
+            (PerTable, None, &to_table, "acme.auth-dead"),
+            (PerTable, Some("all-errors"), &to_table, "acme.auth-dead"),
             (PerTable, None, &plain, "loader.dlq"),
             (PerTable, Some("all-errors"), &plain, "all-errors"),
             (Common, None, &to_table, "loader.dlq"),
@@ -571,7 +572,7 @@ mod tests {
             let config = KafkaDlqConfig {
                 routing,
                 common_topic: common_topic.map(Into::into),
-                topic_suffix: ".dlq".into(),
+                topic_suffix: "-dead".into(),
                 ..KafkaDlqConfig::default()
             };
             let backend =

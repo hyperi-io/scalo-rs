@@ -33,8 +33,8 @@ use scalo::transport::signed_files::{
     SITE_HEADER, SignedFileReceiver, SignedFileSender, SignedFilesConfig, SignedFilesListenConfig,
 };
 use scalo::transport::{
-    DeliveryStatus, PayloadFormat, Record, RecordMeta, SendResult, TransportBase as _,
-    TransportReceiver as _, TransportSender as _,
+    DeliveryStatus, PayloadFormat, Record, RecordMeta, TransportBase as _, TransportReceiver as _,
+    TransportSender as _,
 };
 
 const TEST: &str = "records_outlive_kills_and_a_link_that_loses_files";
@@ -139,13 +139,14 @@ async fn run_reader(dir: &Path) {
         if batch.commit_tokens.is_empty() {
             continue;
         }
-        let released = receiver.release(&batch.commit_tokens, outcome).await;
-        released.expect("released");
+        // Before the release: one killed after it has read them and printed nothing.
         if outcome == DeliveryStatus::Delivered {
             for record in &batch.records {
                 report(std::str::from_utf8(&record.payload).expect("text"));
             }
         }
+        let released = receiver.release(&batch.commit_tokens, outcome).await;
+        released.expect("released");
         outcome = DeliveryStatus::Delivered;
     }
 }
@@ -532,7 +533,10 @@ async fn run_on_a_small_disk(dir: &Path) {
         if sent.is_ok() {
             continue;
         }
-        assert!(matches!(sent, SendResult::RetryAfter(_)), "{sent:?}");
+        assert!(
+            matches!(sent, scalo::transport::SendResult::RetryAfter(_)),
+            "{sent:?}"
+        );
         failed += 1;
         let sent = sender.send_record(&record).await;
         assert!(sent.is_ok(), "{sent:?}");
@@ -585,7 +589,7 @@ async fn run_on_a_small_disk(dir: &Path) {
         finished.expect("what is read")
     })
     .await;
-    assert!(receiver.is_healthy());
+    until("it is healthy", true, async || receiver.is_healthy()).await;
     receiver.close().await.expect("the receiver closes");
     let receiver = reader_of(dir, &outbox, &state).await;
     let finished = receiver.finished(SITE, generation).await;

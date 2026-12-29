@@ -817,7 +817,6 @@ impl<S: Sender + 'static> Task<S> {
                 if self.loaded.entries.is_empty() {
                     tracing::error!(error = %e, "a store and forward entry isn't records");
                     if self.keep(entry, "undecodable").await {
-                        self.gathering.restart();
                         self.remove(1).await;
                     } else {
                         self.wait(None);

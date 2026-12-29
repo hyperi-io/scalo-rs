@@ -217,15 +217,16 @@ impl Outbox {
                     kept.insert(number, Kept { bytes, time_ms });
                 }
                 // Its manifest went first.
-                (Some(_), None) if number != last => {
+                (Some(_), None) => {
                     let name = self.name(number, Part::Data).to_string();
                     remove(&self.dir(OUTBOX).join(name))?;
                 }
-                _ => tracing::warn!(
+                (None, Some(_)) => tracing::warn!(
                     site = %self.state.site,
                     number,
-                    "signed files: a file's data or manifest is gone, so the reader will report the number missing"
+                    "signed files: a file's data is gone, so the reader will report the number missing"
                 ),
+                (None, None) => {}
             }
         }
         (self.kept, self.held) = (kept, held);
@@ -592,7 +593,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     sync_file(&file, path)
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),

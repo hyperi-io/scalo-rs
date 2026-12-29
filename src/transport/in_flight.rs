@@ -216,7 +216,7 @@ impl InFlightBudget {
                     hold: source.open(),
                     source: Arc::clone(source),
                 });
-                (bytes == 0 || held.try_grow(bytes)).then_some(held)
+                held.try_grow(bytes).then_some(held)
             }
         }
     }
@@ -284,6 +284,9 @@ impl InFlight {
     ///
     /// Why they don't fit, with the reservation as it was.
     pub fn grow(&mut self, bytes: usize, kind: BytesKind) -> Result<(), NoRoom> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let needed = self.bytes().checked_add(bytes);
         let most = match &self.0 {
             Held::Permit { max_bytes, .. } => *max_bytes,

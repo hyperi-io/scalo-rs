@@ -96,14 +96,15 @@ struct Hands {
 }
 
 impl Hands {
-    fn note_returned(&self, messages: &[Message<SignedFileToken>]) {
+    /// Note what `recv` returns. Records of a reading that has ended are left out,
+    /// since their file goes again whole.
+    fn note_returned(&self, messages: &mut Vec<Message<SignedFileToken>>) {
         let mut out = self.out.lock();
-        for of_one in messages.chunk_by(|a, b| a.token.attempt == b.token.attempt) {
-            let last = &of_one[of_one.len() - 1].token;
-            if let Some(hand) = out.get_mut(&last.attempt) {
-                hand.returned = last.line;
-            }
-        }
+        messages.retain(|message| {
+            let hand = out.get_mut(&message.token.attempt);
+            hand.map(|hand| hand.returned = message.token.line)
+                .is_some()
+        });
     }
 
     /// Take the files `tokens` complete, or fail, out of hand. A token of a
@@ -596,8 +597,8 @@ impl TransportReceiver for SignedFileReceiver {
             return Err(TransportError::Closed);
         }
         let mut inbox = self.inbox.lock().await;
-        let messages = inbox.take(limits, self.recv_timeout).await?;
-        self.hands.note_returned(&messages);
+        let mut messages = inbox.take(limits, self.recv_timeout).await?;
+        self.hands.note_returned(&mut messages);
         drop(inbox);
         let batch = self.filter_engine.partition_batch(
             messages,

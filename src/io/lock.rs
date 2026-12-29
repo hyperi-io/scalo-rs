@@ -37,7 +37,10 @@ pub(crate) fn lock_dir(dir: &std::path::Path) -> io::Result<Option<File>> {
     let locked = retried(|| match dir.try_lock() {
         Ok(()) => Ok(Some(())),
         Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e),
+        Err(TryLockError::Error(e)) => {
+            let why = format!("the filesystem can't lock a directory: {e}");
+            Err(io::Error::new(e.kind(), why))
+        }
     })?;
     Ok(locked.map(|()| dir))
 }

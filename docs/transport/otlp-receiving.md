@@ -92,7 +92,7 @@ The answer goes out when `receive` ends, so return `stored` once the records are
 
 - `header(name, value)` adds a response header, or gRPC metadata, to any answer. One the protocol sets, such as `grpc-status`, is left out.
 - `signals([OtlpSignal::Logs])` on the builder takes those signals alone. `budget(..)` shares one `InFlightBudget` with the app's other handlers, and `pressure(..)` sheds while a governor holds intake.
-- `InFlightBudget::from_source(..)` draws on a total the app keeps itself, through a `ByteSource`. The source sees each request grow and says `NoRoom::Now` or `NoRoom::Never` in its own words, which are the sender's answer: try again, or too large.
+- `InFlightBudget::from_source(..)` draws on a total the app keeps itself, through a `ByteSource`. The source sees each request grow and says `NoRoom::Now` or `NoRoom::Never` in its own words, which are the sender's answer: try again, or too large. A request over the source's `max_bytes` is answered as too large without asking it.
 - `otlp::proto` has the message types of the requests, so an app needs no version of `opentelemetry-proto` to match.
 - `request.deadline` is when the sender is told to try again. `receive` is dropped then, so records stored later come twice.
 - `log_records(logs)` takes the `ExportLogsServiceRequest` in `OtlpExport::Logs` and gives the records an `OtlpReceiver` would, each with its own list of the resource's attributes. Take an estimate of the memory that needs with `request.reserve(bytes)` first. `log_rows` gives [rows for ClickHouse](otlp.md#log-rows). `OtlpExport::decode` reads a request that came another way.
