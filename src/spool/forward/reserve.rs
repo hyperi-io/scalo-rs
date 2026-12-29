@@ -11,7 +11,7 @@
 //! does.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 
 const NAME: &str = "reserve";
@@ -20,16 +20,18 @@ const CHUNK: usize = 64 * 1024;
 /// What a copy takes beside its bytes: a folder, and the blocks of both.
 const OVERHEAD: u64 = 64 * 1024;
 
+/// Not opened to append: Windows can't shorten a file opened that way.
 fn open(dir: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.append(true).create(true).open(dir.join(NAME))
+    options.write(true).create(true).truncate(false);
+    options.open(dir.join(NAME))
 }
 
 /// Hold space for a copy of `bytes`. With no room for all of it, what was held
 /// before stays.
 pub(super) fn fill(dir: &Path, bytes: u64) -> io::Result<()> {
     let mut file = open(dir)?;
-    let held = file.metadata()?.len();
+    let held = file.seek(SeekFrom::End(0))?;
     let missing = (bytes + OVERHEAD).saturating_sub(held);
     let filled = write_noise(&mut file, missing).and_then(|()| file.sync_all());
     if filled.is_err() {
@@ -86,6 +88,9 @@ mod tests {
         assert!(zeros < bytes.len() / 64, "{zeros} zeros, stored as nothing");
         assert!(give(dir.path(), 60_000).unwrap());
         assert_eq!(held(), 40_000);
+        fill(dir.path(), 100_000).unwrap();
+        assert_eq!(held(), 100_000 + OVERHEAD, "filled up from part");
+        assert!(give(dir.path(), 60_000).unwrap());
         assert!(give(dir.path(), 60_000).unwrap());
         assert_eq!(held(), 0);
         fill(dir.path(), 100_000).unwrap();
