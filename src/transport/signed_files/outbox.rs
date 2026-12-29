@@ -24,7 +24,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rustix::fs::{FallocateFlags, fallocate};
 use rustix::io::Errno;
@@ -46,6 +46,10 @@ const STATE: &str = "state.json";
 const STAGED: &str = "staged";
 const OUTBOX: &str = "outbox";
 const RESERVE: &str = "reserve";
+
+/// How far this host's clock and the time that passed can differ before the clock
+/// was set.
+const CLOCK_STEP_MS: i64 = 60_000;
 
 /// Lists that stay in `outbox/`.
 const KEPT_LISTS: u64 = 48;
@@ -106,11 +110,29 @@ pub(super) struct Outbox {
     kept: BTreeMap<u64, Kept>,
     /// The bytes of `kept`.
     held: u64,
+    /// Records of a block that failed that have files: how many, their hash and
+    /// the first file. Its sender was told it failed, so the next block that
+    /// starts with the same ones takes the files as its own, once.
+    filed: Option<(usize, Hash, u64)>,
+    /// This host's clock at the last look, and when that was.
+    clock: (i64, Instant),
     /// The last number copied for pickup, `u64::MAX` where nothing copies.
     picked_up: Arc<AtomicU64>,
     /// The directory's own lock, which a deleted lock file can't let go of. The
     /// pickup copies share it.
     lock: Arc<File>,
+}
+
+/// The hash of `records` as lines of a file.
+fn hash_of(records: &[Record]) -> io::Result<Hash> {
+    let mut sha = Sha384::new();
+    let mut line = Vec::new();
+    for record in records {
+        line.clear();
+        write_line(record, &mut line)?;
+        sha.update(&line);
+    }
+    Ok(Hash(sha.finalize().into()))
 }
 
 impl Outbox {
@@ -173,10 +195,13 @@ impl Outbox {
             unfinished: None,
             kept: BTreeMap::new(),
             held: 0,
+            filed: None,
+            clock: (epoch_millis(), Instant::now()),
             picked_up,
             lock: Arc::new(lock),
         };
         this.recover(&there).map_err(disk)?;
+        this.hold_space();
         Ok(this)
     }
 
@@ -248,21 +273,102 @@ impl Outbox {
         }
     }
 
-    /// Write `records` as files. Those of a file that isn't finished go again
-    /// under another number.
-    pub(super) fn put(&mut self, mut records: &[Record]) -> Result<(), Stop> {
-        self.finish()?;
+    /// Write `records` as files. A block that failed part way and comes again goes
+    /// on after the records that have a file.
+    pub(super) fn put(&mut self, records: &[Record]) -> Result<(), Stop> {
         // Before the first file and not between them, so none of the block goes.
+        self.make_room()?;
+        let (mut filed, mut first) = (0, self.state.last + 1);
+        if let Some((count, hash, number)) = self.filed.take()
+            && self.kept.contains_key(&number)
+            && let Some(records) = records.get(..count)
+            && hash_of(records)? == hash
+        {
+            (filed, first) = (count, number);
+        }
+        while filed < records.len() {
+            let written = self.write_file(&records[filed..]);
+            filed += *written.as_ref().unwrap_or(&0);
+            if let Err(stop) = written.and_then(|_| Ok(self.finish()?)) {
+                if filed > 0 {
+                    self.filed = Some((filed, hash_of(&records[..filed])?, first));
+                }
+                return Err(stop);
+            }
+        }
+        self.hold_space();
+        Ok(())
+    }
+
+    /// Whether a disk or a limit that stopped a block would take one now.
+    pub(super) fn takes_a_block(&mut self) -> Result<(), Stop> {
+        self.make_room()?;
+        Ok(self.reserve()?)
+    }
+
+    /// Finish the last file and remove old ones. They go before it too, or a disk
+    /// they fill has no room to give it its number.
+    fn make_room(&mut self) -> Result<(), Stop> {
+        self.prune()?;
+        self.finish()?;
         self.prune()?;
         if self.is_over() {
             return Err(Stop::NotPickedUp);
         }
-        while !records.is_empty() {
-            let written = self.write_file(records)?;
-            records = &records[written..];
-            self.finish()?;
+        Ok(())
+    }
+
+    /// Move the files' times with a clock that was set, here and on disk, where a
+    /// restart reads them. No file is taken for older than it is, or a host that
+    /// starts days behind and is put right would remove files minutes old.
+    fn follow_clock(&mut self) -> io::Result<()> {
+        let (now_ms, now) = (epoch_millis(), Instant::now());
+        let (then_ms, then) = self.clock;
+        self.clock = (now_ms, now);
+        let passed = i64::try_from(now.duration_since(then).as_millis()).unwrap_or(i64::MAX);
+        let step = now_ms.saturating_sub(then_ms).saturating_sub(passed);
+        if step.saturating_abs() <= CLOCK_STEP_MS {
+            return Ok(());
+        }
+        self.move_times(|time_ms| time_ms.saturating_add(step.max(0)).min(now_ms))
+    }
+
+    /// Give each file the time `to` makes of its own.
+    fn move_times(&mut self, to: impl Fn(i64) -> i64) -> io::Result<()> {
+        let unfinished = self.unfinished.iter_mut();
+        let unfinished = unfinished.map(|(state, kept)| (state.last, kept));
+        let kept = self.kept.iter_mut().map(|(&number, kept)| (number, kept));
+        let mut moved = Vec::new();
+        for (number, kept) in kept.chain(unfinished) {
+            let time_ms = to(kept.time_ms);
+            if time_ms != kept.time_ms {
+                kept.time_ms = time_ms;
+                moved.push((number, time_ms));
+            }
+        }
+        for (number, time_ms) in moved {
+            let data = self.name(number, Part::Data).to_string();
+            let since = Duration::from_millis(u64::try_from(time_ms).unwrap_or(0));
+            for path in [STAGED, OUTBOX].map(|dir| self.dir(dir).join(&data)) {
+                match OpenOptions::new().write(true).open(path) {
+                    Ok(file) => file.set_modified(UNIX_EPOCH + since)?,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Set the clock by `hours`, with the files stamped by the wrong clock or by
+    /// a right one.
+    #[cfg(test)]
+    pub(super) fn set_clock(&mut self, hours: i64, is_stamped_wrong: bool) {
+        let by = hours * 3_600_000;
+        self.clock.0 -= by;
+        if is_stamped_wrong {
+            self.move_times(|time_ms| time_ms - by).unwrap();
+        }
     }
 
     /// Whether what is kept is over `max_kept_bytes`. After a prune it is where
@@ -403,6 +509,12 @@ impl Outbox {
         sync_dir(&staged)
     }
 
+    /// Reserve for the next file. That file asks again, and answers for a disk
+    /// with no room.
+    fn hold_space(&self) {
+        let _ = self.reserve();
+    }
+
     /// Hold disk space for the largest file, so what else writes to the disk
     /// can't take it. A filesystem that can't hold space gets an empty file.
     fn reserve(&self) -> io::Result<()> {
@@ -415,8 +527,11 @@ impl Outbox {
         if file.metadata()?.len() >= bytes {
             return Ok(());
         }
+        // The first two are one number on Linux and not on macOS.
+        let cannot_hold = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
         match fallocate(&file, FallocateFlags::empty(), 0, bytes) {
-            Ok(()) | Err(Errno::OPNOTSUPP | Errno::NOSYS) => Ok(()),
+            Ok(()) => Ok(()),
+            Err(e) if cannot_hold.contains(&e) => Ok(()),
             Err(e) => {
                 // A part of it can be held.
                 file.set_len(0)?;
@@ -428,6 +543,7 @@ impl Outbox {
     /// Remove files past their time, then the oldest over `max_kept_bytes`. One
     /// not copied for pickup stays.
     pub(super) fn prune(&mut self) -> io::Result<()> {
+        self.follow_clock()?;
         let picked_up = self.picked_up.load(Ordering::Acquire);
         let keep_ms = i64::try_from(self.settings.keep.as_millis()).unwrap_or(i64::MAX);
         let before = epoch_millis().saturating_sub(keep_ms);

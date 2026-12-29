@@ -165,9 +165,10 @@ fn run_and_kill(role: &str, dir: &Path, first: usize, mut on_line: impl FnMut(&s
     let mut line = String::new();
     let mut is_killed = false;
     while out.read_line(&mut line).expect("read it") > 0 {
-        // The test harness prints lines too, and the kill can cut one short.
+        // The harness prints too, on the same line where it runs one test at a
+        // time, and the kill can cut one short.
         let whole = line.strip_suffix('\n');
-        if let Some(reported) = whole.and_then(|line| line.strip_prefix('='))
+        if let Some((_, reported)) = whole.and_then(|line| line.rsplit_once('='))
             && !on_line(reported)
             && !is_killed
         {
@@ -532,6 +533,7 @@ async fn run_on_a_small_disk(dir: &Path) {
         if sent.is_ok() {
             continue;
         }
+        assert!(number > 0, "the first file has its space on a full disk");
         assert!(
             matches!(sent, scalo::transport::SendResult::RetryAfter(_)),
             "{sent:?}"

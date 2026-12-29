@@ -181,6 +181,8 @@ impl Ledger {
             settled.insert(closed.first, closed.last);
         }
         let (others, other) = read_others(&dir)?;
+        // This open can have made it, and no later sync covers its name.
+        sync_dir(&dir)?;
         let mut this = Self {
             dir,
             settle_ms: i64::try_from(settle.as_millis()).unwrap_or(i64::MAX),
@@ -458,9 +460,13 @@ fn read_slots(dir: &Path, slots: &File) -> io::Result<Runs> {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             read => read?,
         }
+        // Numbers a site skipped can be billions, too many to hash.
+        if bytes == [0; SLOT_BYTES] {
+            continue;
+        }
         if read_slot(number, &bytes).is_some() {
             finished.insert(number, number);
-        } else if bytes != [0; SLOT_BYTES] {
+        } else {
             damaged += 1;
         }
     }
@@ -641,12 +647,7 @@ mod tests {
         type Call = fn(&mut Ledger) -> io::Result<()>;
         type Holds = fn(&Ledger) -> bool;
         let calls: [(&str, Call, Holds); 5] = [
-            ("expect", |l| l.expect(4, 0), |l| l.highest() == 4),
-            (
-                "begin",
-                |l| l.begin(9, A),
-                |l| l.standing(9, B).unwrap() == Standing::Conflict,
-            ),
+            // The first two come before a saved book syncs the directory.
             (
                 "finish",
                 |l| l.finish(1, A),
@@ -656,6 +657,12 @@ mod tests {
                 "other",
                 |l| l.finish(1, B),
                 |l| l.standing(1, B).unwrap() == Standing::Finished,
+            ),
+            ("expect", |l| l.expect(4, 0), |l| l.highest() == 4),
+            (
+                "begin",
+                |l| l.begin(9, A),
+                |l| l.standing(9, B).unwrap() == Standing::Conflict,
             ),
             (
                 "close",

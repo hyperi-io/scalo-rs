@@ -373,6 +373,142 @@ fn age(site: &Site, by: Duration) {
     }
 }
 
+/// A clock put right makes no file old that was written under the wrong one.
+#[test]
+fn a_clock_that_is_set_removes_no_file() {
+    for (hours, is_stamped_wrong) in [(100, true), (100, false), (-100, true), (-100, false)] {
+        let what = format!("{hours} hours, stamped wrong: {is_stamped_wrong}");
+        let site = Site::new();
+        let mut outbox = site.open();
+        outbox.put(&block("a")).unwrap();
+        outbox.set_clock(hours, is_stamped_wrong);
+        outbox.put(&block("b")).unwrap();
+        drop(outbox);
+        site.open().prune().unwrap();
+        let dir = site.path("files/outbox");
+        assert!(site.read(&dir).into_keys().eq([1, 2]), "{what}");
+        // A time ahead would keep the file, and those after it, for longer.
+        for name in names(&dir).unwrap() {
+            let data = dir.join(name.to_string()).metadata().unwrap();
+            assert!(data.modified().unwrap() <= SystemTime::now(), "{what}");
+        }
+    }
+}
+
+/// The same for a file that has its number and isn't in `outbox/` yet, where the
+/// clock is set before the next send.
+#[test]
+fn a_clock_that_is_set_removes_no_unfinished_file() {
+    for steps in 0.. {
+        let site = Site::new();
+        let mut outbox = site.open();
+        stop_after(Some(steps));
+        let stopped = outbox.put(&block("a")).is_err();
+        stop_after(None);
+        if !stopped {
+            assert!(steps > 3, "{steps} steps for a file");
+            return;
+        }
+        outbox.set_clock(100, true);
+        outbox.prune().unwrap();
+        outbox.put(&block("b")).unwrap();
+        let last = outbox.last();
+        drop(outbox);
+        site.open().prune().unwrap();
+        let files = site.read(&site.path("files/outbox"));
+        assert!(files.into_keys().eq(1..=last), "stopped at step {steps}");
+    }
+}
+
+/// A block that stops part way and comes again gets no second file for the
+/// records that have one.
+#[test]
+fn a_block_that_comes_again_goes_on_from_its_files() {
+    let site = Site::new();
+    let records: Vec<Record> = (0..5_u8).map(|n| record(vec![b'a' + n; 30_000])).collect();
+    let want: Vec<&Bytes> = records.iter().map(|record| &record.payload).collect();
+    for steps in 1.. {
+        let dir = format!("files{steps}");
+        let settings = Settings {
+            root: site.path(&dir),
+            ..site.settings()
+        };
+        let copied = Arc::new(AtomicU64::new(u64::MAX));
+        let mut outbox = site.open_with(settings, &copied).unwrap();
+        stop_after(Some(steps));
+        let stopped = outbox.put(&records).is_err();
+        stop_after(None);
+        if !stopped {
+            assert!(steps > 10, "{steps} steps for three files");
+            return;
+        }
+        outbox.put(&records).unwrap();
+        let files = site.read(&site.path(&dir).join("outbox"));
+        let got: Vec<&Bytes> = files.values().flat_map(|(_, payloads)| payloads).collect();
+        assert_eq!(got.len(), want.len(), "stopped at step {steps}");
+        assert!(got == want, "stopped at step {steps}");
+        // The same records sent later are another block.
+        outbox.put(&records).unwrap();
+        let files = site.read(&site.path(&dir).join("outbox"));
+        let again: usize = files.values().map(|(_, payloads)| payloads.len()).sum();
+        assert_eq!(again, 2 * want.len(), "stopped at step {steps}");
+    }
+}
+
+/// A block that comes again is written again where the limit took its first
+/// files in between.
+#[test]
+fn a_block_that_comes_again_is_whole_after_a_prune() {
+    let records: Vec<Record> = (0..5_u8).map(|n| record(vec![b'a' + n; 30_000])).collect();
+    let want: Vec<&Bytes> = records.iter().map(|record| &record.payload).collect();
+    for steps in 0.. {
+        let site = Site::new();
+        let settings = Settings {
+            max_kept_bytes: Some(1),
+            ..site.settings()
+        };
+        let copied = Arc::new(AtomicU64::new(u64::MAX));
+        let mut outbox = site.open_with(settings, &copied).unwrap();
+        stop_after(Some(steps));
+        let stopped = outbox.put(&records).is_err();
+        stop_after(None);
+        if !stopped {
+            assert!(steps > 10, "{steps} steps for three files");
+            return;
+        }
+        outbox.put(&records).unwrap();
+        let got = payloads(&site, "files/outbox");
+        assert!(
+            got.iter().eq(want.iter().copied()),
+            "stopped at step {steps}"
+        );
+    }
+}
+
+/// Old files go before a file that waits for its number, which a disk they fill
+/// has no room for.
+#[test]
+fn old_files_go_while_the_last_one_can_not_finish() {
+    let site = Site::new();
+    let settings = Settings {
+        keep: Duration::from_millis(20),
+        ..site.settings()
+    };
+    let copied = Arc::new(AtomicU64::new(u64::MAX));
+    let mut outbox = site.open_with(settings, &copied).unwrap();
+    outbox.put(&block("a")).unwrap();
+    // The step after `state.json` has the number.
+    stop_after(Some(3));
+    outbox.put(&block("b")).unwrap_err();
+    std::thread::sleep(Duration::from_millis(40));
+    stop_after(Some(0));
+    outbox.takes_a_block().unwrap_err();
+    stop_after(None);
+    let there = names(&site.path("files/outbox")).unwrap();
+    assert!(there.is_empty(), "{there:?}");
+    assert_eq!(outbox.last(), 1, "the second file has no number yet");
+}
+
 #[test]
 fn files_go_once_old_or_over_the_limit_and_copied() {
     // (age, a limit of one file, the last number copied, the first left of 3)
@@ -617,6 +753,7 @@ async fn a_sender_writes_blocks_and_closes_with_a_list() {
     fs::create_dir(site.path("pickup")).unwrap();
     let config = SignedFilesConfig {
         pickup_path: Some(site.path("pickup")),
+        max_record_bytes: 32 * 1024,
         ..site.config()
     };
     let sender = SignedFileSender::open(&config).await.unwrap();
@@ -628,8 +765,8 @@ async fn a_sender_writes_blocks_and_closes_with_a_list() {
             .is_ok()
     );
 
-    let large = record(vec![b'\0'; 11_000]);
-    let limit = 64 * 1024;
+    let large = record(vec![b'\0'; 6_000]);
+    let limit = config.max_record_bytes;
     let reason = sender.dead_letter_reason(&large);
     std::assert_matches!(reason, Some(DeadLetterReason::TooLarge { bytes, limit: l }) if bytes > limit && l == limit);
     let mut mixed = block("b");
@@ -748,16 +885,98 @@ async fn a_pickup_folder_that_is_away_fails_no_send() {
     assert_eq!(payloads(&site, "medium"), ["a0", "a1", "a2"]);
 }
 
+/// A send told to try again counts as that and as no error.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn a_send_told_to_wait_is_no_send_error() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let site = Site::new();
+    let config = SignedFilesConfig {
+        pickup_path: Some(site.path("medium")),
+        max_kept_bytes: Some(1),
+        ..site.config()
+    };
+    let sender = SignedFileSender::open(&config).await.unwrap();
+    assert!(sender.send_batch(&block("a")).await.is_ok());
+    let recorder = DebuggingRecorder::new();
+    let shown = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let sent = sender.send_batch(&block("b")).await;
+    std::assert_matches!(sent, SendResult::RetryAfter(_));
+    let shown = shown.snapshot().into_vec().into_iter();
+    let counted: BTreeMap<String, DebugValue> = shown
+        .map(|(key, .., value)| (key.key().name().to_owned(), value))
+        .collect();
+    let waits = counted.get("transport_backpressured_total");
+    assert_eq!(waits, Some(&DebugValue::Counter(1)));
+    assert!(!counted.contains_key("transport_send_errors_total"));
+}
+
+/// A sender that failed is healthy once a send would do, with none sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sender_recovers_with_no_send() {
+    let site = Site::new();
+    let config = SignedFilesConfig {
+        pickup_path: Some(site.path("medium")),
+        max_kept_bytes: Some(1),
+        ..site.config()
+    };
+    let sender = SignedFileSender::open(&config).await.unwrap();
+    assert!(sender.send_batch(&block("a")).await.is_ok());
+    assert!(!sender.send_batch(&block("b")).await.is_ok());
+    assert!(!sender.is_healthy());
+    // The copies go on by themselves too.
+    fs::create_dir(site.path("medium")).unwrap(); // allow-sync-in-async: one empty folder
+    let recovered = async {
+        while !sender.is_healthy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let recovered = tokio::time::timeout(Duration::from_secs(60), recovered);
+    recovered.await.expect("healthy again");
+    assert!(sender.send_batch(&block("b")).await.is_ok());
+}
+
+/// A sender and a reader left alone agree on the largest record.
+#[test]
+fn a_reader_takes_the_largest_record_a_sender_sends() {
+    let (sent, read) = (
+        SignedFilesConfig::default(),
+        super::config::SignedFilesListenConfig::default(),
+    );
+    assert_eq!(sent.max_record_bytes, read.max_record_bytes);
+    assert!(sent.max_record_bytes as u64 <= sent.max_unpacked_bytes);
+}
+
+/// The next file has its space while no file is being written.
+#[test]
+fn a_file_has_its_space_before_it_comes() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let site = Site::new();
+    let held = || {
+        let reserve = site.path("files/reserve").metadata().unwrap();
+        reserve.blocks() * 512
+    };
+    let mut outbox = site.open();
+    assert!(held() >= 64 * 1024, "{}", held());
+    outbox.put(&block("a")).unwrap();
+    assert!(held() >= 64 * 1024, "{}", held());
+}
+
 #[tokio::test]
 async fn a_setting_out_of_range_is_named() {
     type Change = fn(&mut SignedFilesConfig);
     let site = Site::new();
-    let cases: [(Change, &str); 9] = [
+    let cases: [(Change, &str); 11] = [
         (|c| c.path = PathBuf::new(), "path"),
         (|c| c.pickup_path = Some(PathBuf::new()), "pickup_path"),
         (|c| c.site = "North".into(), "site"),
         (|c| c.signing_key_file = PathBuf::new(), "signing_key_file"),
         (|c| c.max_unpacked_bytes = 1, "max_unpacked_bytes"),
+        (|c| c.max_record_bytes = 1, "max_record_bytes"),
+        (|c| c.max_kept_bytes = Some(0), "max_kept_bytes"),
         (|c| c.keep_hours = 0, "keep_hours"),
         (|c| c.list_interval_ms = 0, "list_interval_ms"),
         (

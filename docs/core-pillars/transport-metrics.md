@@ -127,7 +127,7 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 - OTLP counts a request received over a limit, not a record. A `reason` label names the limit: `body_bytes`, `entries` or `in_flight_bytes`.
 - Syslog counts a message over `max_message_bytes` on TCP, TLS or RELP, and the syslog receiver a TCP or TLS message over `listen.max_message_bytes`, which it skips.
 - UDP counts a record that doesn't fit in one message.
-- Signed files count a record whose line in the file is over `max_unpacked_bytes`.
+- Signed files count a record whose line in the file is over `max_record_bytes` or `max_unpacked_bytes`.
 
 ---
 

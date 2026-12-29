@@ -1172,14 +1172,21 @@ fn a_request_over_a_limit_counts_the_limit() {
         max_entries: 1000,
         ..OtlpListenConfig::default()
     };
-    let router = OtlpService::new(&config, App(|_| OtlpAnswer::stored()));
-    let router = router.unwrap().router();
+    let own = OtlpService::new(&config, App(|_| OtlpAnswer::stored()));
+    let own = own.unwrap().router();
+    // An app's total that has less than one body can be.
+    let total = Arc::new(Total::default());
+    total.most.store(32 * 1024, Ordering::Relaxed);
+    let budget = InFlightBudget::from_source(Arc::new(total));
+    let small = OtlpService::builder(&config, App(|_| OtlpAnswer::stored())).unwrap();
+    let small = small.budget(budget).build().router();
     let bomb = gzip(&vec![0; 1024 * 1024]);
-    for (body, coding, reason) in [
-        (padded_logs(64 * 1024 + 1), None, "body_bytes"),
-        (bomb, Some("gzip"), "body_bytes"),
-        (empty_logs(1200), None, "entries"),
-        (empty_logs(900), None, "in_flight_bytes"),
+    for (router, body, coding, reason) in [
+        (&own, padded_logs(64 * 1024 + 1), None, "body_bytes"),
+        (&own, bomb.clone(), Some("gzip"), "body_bytes"),
+        (&own, empty_logs(1200), None, "entries"),
+        (&own, empty_logs(900), None, "in_flight_bytes"),
+        (&small, bomb, Some("gzip"), "in_flight_bytes"),
     ] {
         for protocol in PROTOCOLS {
             // A compressed body is decoded on a blocking thread, which needs the recorder too.

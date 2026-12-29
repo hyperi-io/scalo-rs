@@ -12,11 +12,12 @@
 #[cfg(any(feature = "wasm", all(feature = "transport-signed-files", unix), test))]
 pub(crate) fn encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
+    let digits = bytes
         .iter()
-        .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]])
-        .map(char::from)
-        .collect()
+        .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 0xf)]]);
+    let mut text = String::with_capacity(2 * bytes.len());
+    text.extend(digits.map(char::from));
+    text
 }
 
 /// The bytes `text` spells, in digits of either case.

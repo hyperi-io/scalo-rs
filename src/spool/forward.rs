@@ -594,6 +594,8 @@ impl<S: Sender + 'static> Task<S> {
             && self.unsynced_from != Some(0)
             && (self.unkept.is_some()
                 || !self.loaded.records.is_empty()
+                // Only a send frees a disk this queue fills.
+                || !self.disk.takes
                 || self.gathering.is_due(now))
     }
 

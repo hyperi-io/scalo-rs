@@ -667,13 +667,13 @@ pub(crate) fn sync_segments(
             .write(true)
             .open(path.join(format!("{number}.q")))
         {
-            Ok(closed) => closed.sync_data()?,
+            Ok(closed) => sync_segment(&closed, path, number)?,
             // The receiver consumed and deleted it since.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    file.sync_data()?;
+    sync_segment(&file, path, segment)?;
     if last != Some(segment) {
         if last.is_none() {
             sync_to_root(path, sync_directory)?;
@@ -682,6 +682,22 @@ pub(crate) fn sync_segments(
         }
     }
     Ok(segment)
+}
+
+/// Syncs the bytes of segment `number` of the queue at `path`.
+fn sync_segment(file: &std::fs::File, path: &Path, number: u64) -> io::Result<()> {
+    file.sync_data()?;
+    #[cfg(all(test, unix))]
+    {
+        let segment = path.join(format!("{number}.q"));
+        // The receiver can have deleted it.
+        if segment.exists() {
+            crate::io::power::synced(&segment);
+        }
+    }
+    #[cfg(not(all(test, unix)))]
+    let _ = (path, number);
+    Ok(())
 }
 
 /// Errors that describe the host, not the queue: quarantining would not help.
@@ -1602,11 +1618,25 @@ mod tests {
             // The queue's directory is new, so the one above it is synced as well.
             let left = dir.path().join("left");
             crate::io::power::cut(&left);
-            assert!(left.join("queue").join("2.q").exists());
+            for number in 0..3 {
+                let name = format!("{number}.q");
+                let written = std::fs::read(path.join(&name)).unwrap();
+                assert_eq!(
+                    std::fs::read(left.join("queue").join(&name)).unwrap(),
+                    written
+                );
+            }
         }
         std::fs::remove_file(path.join("1.q")).unwrap();
         let again = sync_segments(&path, Some(1), open(&sender)).unwrap();
         assert_eq!(again, 2);
+        #[cfg(unix)]
+        {
+            // A new segment has its directory synced, which shows what went.
+            let left = dir.path().join("left-again");
+            crate::io::power::cut(&left);
+            assert!(!left.join("queue").join("1.q").exists());
+        }
         assert_eq!(sync_segments(&path, Some(2), open(&sender)).unwrap(), 2);
     }
 

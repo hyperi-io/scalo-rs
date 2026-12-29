@@ -9,8 +9,8 @@
 //! Kafka backend variant for the DLQ enum.
 //!
 //! Routes failed messages to Kafka topics using scalo's [`KafkaProducer`].
-//! The producer uses the `LowLatency` profile, since DLQ volume is low and a
-//! failure should show quickly.
+//! The producer uses the `LowLatency` profile -- DLQ volume is low and we
+//! want failures visible quickly.
 //!
 //! ## Topic Routing
 //!

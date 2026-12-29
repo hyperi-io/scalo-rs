@@ -892,7 +892,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(synced, every);
-        assert!(sync_to_root(&dir, denied).is_err(), "its own must sync");
+        for (at, kind) in [
+            (0, io::ErrorKind::PermissionDenied),
+            (1, io::ErrorKind::PermissionDenied),
+            (2, io::ErrorKind::Other),
+        ] {
+            let failing = |dir: &Path| {
+                let is_it = dir == every[at];
+                if is_it { Err(kind.into()) } else { Ok(()) }
+            };
+            assert!(sync_to_root(&dir, failing).is_err(), "{kind} at {at}");
+        }
     }
 
     #[test]

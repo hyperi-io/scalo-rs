@@ -17,7 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use super::config::SignedFilesListenConfig;
-use super::format::{Name, Part};
+use super::format::{Manifest, Name, Part};
 use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
 use super::outbox::{self, Outbox, names};
@@ -26,6 +26,8 @@ use super::receive::{SignedFileReceiver, SignedFileToken};
 use super::tests::block;
 use crate::transport::ack::AcknowledgementsConfig;
 use crate::transport::error::TransportError;
+#[cfg(feature = "expression")]
+use crate::transport::filter::{FilterAction, FilterRule};
 use crate::transport::finalizer::DeliveryStatus;
 use crate::transport::traits::{TransportBase as _, TransportReceiver as _};
 use crate::transport::work_batch::WorkBatch;
@@ -253,11 +255,9 @@ fn a_file_that_is_not_what_was_signed_gives_no_records() {
             finish(&mut reader, checked);
         }
 
-        for broken in [data, manifest] {
-            if fs::remove_file(&broken).is_err() {
-                let _ = fs::remove_dir(&broken);
-            }
-        }
+        // A copy replaces all but a folder. The files stay until then, or a new one
+        // could get the same inode and so the same stamp.
+        let _ = fs::remove_dir(&data);
         link.copy("a", |name| name.number == 2);
         // The change shows before its wait is over.
         let mut given = look(&mut reader);
@@ -788,6 +788,81 @@ async fn a_restart_reads_what_was_not_released() {
     }
     let each: BTreeSet<&Bytes> = released.iter().collect();
     assert_eq!((released.len(), each.len()), (60, 60), "each once");
+}
+
+/// What a site signed and this reader can't use is `Invalid`, and none of it goes
+/// out.
+#[test]
+fn a_signed_file_that_cannot_be_read_is_invalid() {
+    for is_large in [true, false] {
+        let link = Link::new(&["a"]);
+        let bytes = if is_large { 5000 } else { 1 };
+        let records = [super::tests::record(vec![b'x'; bytes])];
+        link.sender("a").put(&records).unwrap();
+        link.copy("a", |_| true);
+        if !is_large {
+            // The site says that the file has one more than it does.
+            let (private, public) = &link.sites["a"];
+            let keys = SiteKeys::from_pem([("a", public.as_bytes())]).unwrap();
+            let there = names(&link.path("in")).unwrap();
+            let name = there.iter().find(|name| name.part == Part::Manifest);
+            let (name, path) = (name.unwrap(), link.arrived("a", 1, Part::Manifest));
+            let mut manifest = Manifest::open(name, &fs::read(&path).unwrap(), &keys).unwrap();
+            manifest.records += 1;
+            let key = SigningKey::from_pem(private.as_bytes()).unwrap();
+            fs::write(&path, manifest.seal(&key).unwrap()).unwrap();
+        }
+        let mut reader = link.reader(NONE);
+        assert!(look(&mut reader).is_empty(), "{is_large}");
+        let want = [(1, 1, SignedFileState::Invalid)];
+        assert_eq!(states(&reader), want, "{is_large}");
+    }
+}
+
+/// A record a rule takes out counts towards its file, and one for the dead
+/// letters comes with the batch.
+#[cfg(feature = "expression")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filtered_record_holds_up_no_file() {
+    let link = Link::new(&["a"]);
+    let records = [r#"{"keep":1}"#, r#"{"debug":1}"#, r#"{"bad":1}"#];
+    let records = records.map(|payload| super::tests::record(payload.to_owned()));
+    link.sender("a").put(&records).unwrap();
+    link.copy("a", |_| true);
+    let rule = |expression: &str, action| FilterRule {
+        expression: expression.into(),
+        action,
+    };
+    let config = SignedFilesListenConfig {
+        filters_in: vec![
+            rule("has(debug)", FilterAction::Drop),
+            rule("has(bad)", FilterAction::Dlq),
+        ],
+        ..link.config()
+    };
+    let receiver = SignedFileReceiver::open(&config).await.unwrap();
+    let (mut kept, mut dead, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..500 {
+        let batch = receiver.recv(100).await.unwrap();
+        kept.extend(text(&batch));
+        dead.extend(batch.dlq_entries.into_iter().map(|entry| entry.payload));
+        tokens.extend(batch.commit_tokens);
+        if tokens.len() == 3 {
+            break;
+        }
+    }
+    assert_eq!(kept, [r#"{"keep":1}"#]);
+    assert_eq!(dead, [br#"{"bad":1}"#]);
+    receiver.commit(&tokens).await.unwrap();
+    let site = receiver.sites().await.unwrap().remove(0);
+    for _ in 0..500 {
+        let finished = receiver.finished(&site.site, site.generation).await;
+        if finished.unwrap() == [(1, 1)] {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the file isn't finished");
 }
 
 #[tokio::test]

@@ -668,7 +668,8 @@ impl Reader {
                 );
             }
             start.logged = missing;
-            *by_site.entry(site).or_default() += missing;
+            let of_site = by_site.entry(site).or_default();
+            *of_site = of_site.saturating_add(missing);
         }
         for (site, missing) in by_site {
             #[allow(clippy::cast_precision_loss, reason = "a gauge")]
@@ -775,7 +776,7 @@ impl Start {
                 .is_none_or(|trouble| now >= trouble.due || trouble.stamp != stamp(folder, name))
     }
 
-    /// Whether the number of the file `name` is finished.
+    /// Whether `name` is the manifest of a finished file.
     fn is_finished(&self, name: &Name) -> bool {
         name.part == Part::Manifest && self.ledger.finished().contains(name.number)
     }

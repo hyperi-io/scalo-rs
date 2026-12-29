@@ -195,6 +195,7 @@ async fn a_section_under_a_source_that_does_not_hold_it_warns_once() {
         let lines = warnings_for(&out, &section);
         assert_eq!(lines.len(), usize::from(is_built), "{backend}: {out}");
         for line in lines {
+            assert!(line.contains("WARN"), "{out}");
             assert!(
                 line.contains("this source has no acknowledgement to hold"),
                 "{out}"

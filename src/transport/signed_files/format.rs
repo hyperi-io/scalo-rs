@@ -21,6 +21,7 @@ use serde_json::value::RawValue;
 use uuid::Uuid;
 
 use super::keys::{Kind, SigningKey, SiteKeys};
+use super::ledger::HIGHEST;
 use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
 use crate::transport::error::TransportResult;
 use crate::transport::types::PayloadFormat;
@@ -205,6 +206,9 @@ impl List {
         if this.site != name.site || this.generation != name.generation || this.count != name.number
         {
             return Err(Flaw::OtherFile);
+        }
+        if this.last > HIGHEST {
+            return Err(Flaw::Malformed);
         }
         let mut below = 0;
         for &(first, last) in &this.kept {
@@ -466,11 +470,17 @@ mod tests {
             let opened = List::open(&ours, &list.seal(&key).unwrap(), &keys);
             opened.map(|opened| assert_eq!(opened, list))
         };
-        for (last, kept) in [(0, &[][..]), (9, &[(2, 2), (3, 9)]), (9, &[(9, 9)])] {
+        for (last, kept) in [
+            (0, &[][..]),
+            (HIGHEST, &[]),
+            (9, &[(2, 2), (3, 9)]),
+            (9, &[(9, 9)]),
+        ] {
             assert_eq!(open(5, last, kept), Ok(()), "{last} {kept:?}");
         }
         assert_eq!(open(6, 0, &[]), Err(Flaw::OtherFile));
         for (last, kept) in [
+            (HIGHEST + 1, &[][..]),
             (9, &[(0, 3)][..]),
             (9, &[(4, 3)]),
             (9, &[(2, 10)]),

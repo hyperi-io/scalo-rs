@@ -34,6 +34,9 @@ use crate::transport::work_batch::{Record, RecordMeta};
 /// How long to wait for room on a full disk.
 const NO_ROOM_WAIT: Duration = Duration::from_secs(10);
 
+/// Between looks at whether a disk or a limit that stopped a send has room.
+const ROOM_CHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
 /// How long a close waits for the last pickup copies.
 const LAST_COPIES: Duration = Duration::from_secs(10);
 
@@ -51,9 +54,9 @@ type Files = Arc<Mutex<Option<Outbox>>>;
 /// dropped by a rule in `filters_out`.
 pub struct SignedFileSender {
     files: Files,
-    max_unpacked: usize,
+    max_record: usize,
     filter_engine: TransportFilterEngine,
-    /// Set by a block that could not be written, until one is.
+    /// Set by a block that could not be written, until one is or would be.
     failing: Arc<AtomicBool>,
     lifecycle: Lifecycle,
     clock: Mutex<Option<Task>>,
@@ -141,7 +144,8 @@ impl SignedFileSender {
         let every = Duration::from_millis(config.list_interval_ms);
         let clock = {
             let (files, written) = (Arc::clone(&files), Arc::clone(&written));
-            Task::start(|stop| write_lists(files, written, every, stop))
+            let failing = Arc::clone(&failing);
+            Task::start(|stop| tend(files, written, failing, every, stop))
         };
         let pickup = pickup.map(|pickup| {
             let written = Arc::clone(&written);
@@ -150,7 +154,10 @@ impl SignedFileSender {
         let is_failing = Arc::clone(&failing);
         Ok(Self {
             files,
-            max_unpacked: usize::try_from(config.max_unpacked_bytes).unwrap_or(usize::MAX),
+            max_record: usize::try_from(config.max_unpacked_bytes)
+                .map_or(config.max_record_bytes, |most| {
+                    most.min(config.max_record_bytes)
+                }),
             filter_engine,
             failing,
             lifecycle: Lifecycle::new::<Self>(move || !is_failing.load(Ordering::Relaxed)),
@@ -160,7 +167,7 @@ impl SignedFileSender {
         })
     }
 
-    /// The bytes of `record` as a line, when that is over what a file holds.
+    /// The bytes of `record` as a line, when that is over the limit.
     fn too_large(&self, record: &Record) -> Option<usize> {
         let headers = record.headers.iter();
         let headers: usize = headers
@@ -169,12 +176,12 @@ impl SignedFileSender {
         let key = record.key.as_ref().map_or(0, |key| key.len());
         // JSON writes one byte as six at most.
         let most = 256 + 6 * (record.payload.len() + key + headers);
-        if most <= self.max_unpacked {
+        if most <= self.max_record {
             return None;
         }
         let mut line = Length(0);
         write_line(record, &mut line).ok()?;
-        (line.0 > self.max_unpacked).then_some(line.0)
+        (line.0 > self.max_record).then_some(line.0)
     }
 
     async fn write(&self, records: Vec<Record>) -> SendResult {
@@ -220,12 +227,43 @@ impl std::io::Write for Length {
     }
 }
 
-/// Write a list at the start and on each tick, and remove old files.
-async fn write_lists(files: Files, written: Arc<Notify>, every: Duration, stop: CancellationToken) {
+/// Write a list at the start and on each tick, and remove old files. After a
+/// send that failed, see when one would do: a service that isn't ready may get
+/// no other send.
+async fn tend(
+    files: Files,
+    written: Arc<Notify>,
+    failing: Arc<AtomicBool>,
+    every: Duration,
+    stop: CancellationToken,
+) {
     let mut ticks = interval(every);
-    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    while stop.run_until_cancelled(ticks.tick()).await.is_some() {
+    let mut checks = interval(ROOM_CHECK);
+    for each in [&mut ticks, &mut checks] {
+        each.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    }
+    loop {
+        let is_list = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            _ = ticks.tick() => true,
+            _ = checks.tick() => false,
+        };
+        if !is_list && !failing.load(Ordering::Relaxed) {
+            continue;
+        }
         let mut files = Arc::clone(&files).lock_owned().await;
+        if !is_list {
+            let failing = Arc::clone(&failing);
+            let check = move || {
+                let is_failing = files.as_mut().is_some_and(|f| f.takes_a_block().is_err());
+                failing.store(is_failing, Ordering::Relaxed);
+            };
+            let _ = spawn_blocking(check).await;
+            // It can finish a file.
+            written.notify_one();
+            continue;
+        }
         let list = move || {
             let outbox = files.as_mut()?;
             // A list says what is kept even where old files can't be removed.
@@ -338,8 +376,8 @@ impl TransportSender for SignedFileSender {
                 Self::count_too_large();
                 tracing::warn!(
                     bytes,
-                    limit = self.max_unpacked,
-                    "signed files: record over max_unpacked_bytes dead-lettered"
+                    limit = self.max_record,
+                    "signed files: a record over the limit is dead-lettered"
                 );
                 let _ = outcome.add(SendResult::FilteredDlq);
             } else {
@@ -352,17 +390,13 @@ impl TransportSender for SignedFileSender {
         let count = block.len() as u64;
         let bytes: usize = block.iter().map(|record| record.payload.len()).sum();
         let result = self.write(block).await;
-        if result.is_ok() {
-            Self::count_sent(count, bytes as u64);
-            timer.record();
-        } else {
-            Self::count_send_error();
-        }
-        if matches!(
-            result,
-            SendResult::Backpressured | SendResult::RetryAfter(_)
-        ) {
-            Self::count_backpressured();
+        match result {
+            SendResult::Ok => {
+                Self::count_sent(count, bytes as u64);
+                timer.record();
+            }
+            SendResult::Backpressured | SendResult::RetryAfter(_) => Self::count_backpressured(),
+            _ => Self::count_send_error(),
         }
         outcome.add(result).unwrap_or_else(|| outcome.finish())
     }
@@ -380,7 +414,7 @@ impl TransportSender for SignedFileSender {
         if self.filter_engine.outbound_dead_letter(&record.payload) {
             return Some(DeadLetterReason::OutboundFilter);
         }
-        let limit = self.max_unpacked;
+        let limit = self.max_record;
         let bytes = self.too_large(record)?;
         let is_dropped = self.filter_engine.drops_outbound(&record.payload);
         (!is_dropped).then_some(DeadLetterReason::TooLarge { bytes, limit })

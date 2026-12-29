@@ -19,6 +19,10 @@ use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::FilterRule;
 use crate::transport::traits::FromCascade;
 
+/// The largest record of both halves, so a reader left alone takes what a sender
+/// left alone sends.
+const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
 /// Signed files: records written to numbered files for a link that takes only
 /// files, as `type: signed-files`.
 ///
@@ -53,10 +57,14 @@ pub struct SignedFilesConfig {
     /// has taken. Unset, a copy job reads `outbox/` and removes nothing.
     pub pickup_path: Option<PathBuf>,
     /// The most a file holds before compression. A block over it is cut into
-    /// several files and a record over it is dead-lettered. The sender keeps
+    /// several files and a record over it is dead-lettered too. The sender keeps
     /// this much of the disk for the next file, where the filesystem can hold
     /// space. Default 268435456.
     pub max_unpacked_bytes: u64,
+    /// The largest record sent, as a line of its file. A larger one is
+    /// dead-lettered, since a reader with this limit could use none of its file.
+    /// Default 16777216.
+    pub max_record_bytes: usize,
     /// Hours a file stays in `outbox/`, to be copied again if the reader misses
     /// it. Default 72.
     pub keep_hours: u32,
@@ -80,6 +88,7 @@ impl Default for SignedFilesConfig {
             signing_key_file: PathBuf::new(),
             pickup_path: None,
             max_unpacked_bytes: 256 * 1024 * 1024,
+            max_record_bytes: MAX_RECORD_BYTES,
             keep_hours: 72,
             max_kept_bytes: None,
             list_interval_ms: 3_600_000,
@@ -120,6 +129,12 @@ impl SignedFilesConfig {
         }
         if !(64 * 1024..=1 << 40).contains(&self.max_unpacked_bytes) {
             return bad("max_unpacked_bytes must be 65536 to 1099511627776");
+        }
+        if !(1024..=1 << 30).contains(&self.max_record_bytes) {
+            return bad("max_record_bytes must be 1024 to 1073741824");
+        }
+        if self.max_kept_bytes == Some(0) {
+            return bad("max_kept_bytes must be above 0, or unset for no limit");
         }
         if self.keep_hours == 0 || self.list_interval_ms < 1000 {
             return bad("keep_hours must be above 0 and list_interval_ms at least 1000");
@@ -191,7 +206,7 @@ impl Default for SignedFilesListenConfig {
             settle_ms: 3_600_000,
             quiet_ms: 7_200_000,
             max_open_files: 4,
-            max_record_bytes: 16 * 1024 * 1024,
+            max_record_bytes: MAX_RECORD_BYTES,
             recv_timeout_ms: 100,
             filters_in: Vec::new(),
         }

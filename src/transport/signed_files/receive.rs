@@ -395,7 +395,7 @@ impl Task {
                     Ok(Some(checked)) => self.start(checked),
                     Ok(None) => break,
                     Err(e) => {
-                        tracing::warn!(error = %e, "signed files: the folder can't be read now");
+                        tracing::warn!(error = %e, "signed files: the folder or state_path can't be used now");
                         break;
                     }
                 }
@@ -410,11 +410,18 @@ impl Task {
     /// Finish the files released, look at the folder on the `is_first` of a
     /// round, and check the next file.
     async fn step(&self, is_first: bool) -> io::Result<Option<Checked>> {
+        if is_first {
+            // Before what can fail, so a folder that is away can't hide what is missing.
+            let report = |reader: &mut Reader| {
+                reader.report();
+                Ok(())
+            };
+            self.with(report).await?;
+        }
         self.settle().await?;
         self.with(move |reader| {
             if is_first {
                 reader.scan()?;
-                reader.report();
             }
             reader.next()
         })

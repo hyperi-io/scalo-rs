@@ -86,7 +86,7 @@ quality:
       reason: "FileWriteOptions gains max_total_bytes. Consumers move in lockstep per docs/migrations/2.15.1.md."
     - tool: cargo-semver-checks
       id: "2.15.2"
-      reason: "TransportConfig gains signed_files. AnySender, AnyReceiver, AnyToken and TransportType gain SignedFiles and are non_exhaustive. Consumers move in lockstep per docs/migrations/2.15.2.md."
+      reason: "TransportConfig gains signed_files. AnySender, AnyReceiver, AnyToken and TransportType gain SignedFiles and are non_exhaustive. InFlightBudget::max_bytes is no longer const, and the DLQ's Kafka backend loses entries_written and write_errors. Consumers move in lockstep per docs/migrations/2.15.2.md."
 test:
   enabled: true
   coverage: false

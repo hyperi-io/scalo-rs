@@ -499,14 +499,38 @@ async fn a_gathered_block_goes_after_its_wait() {
     let relay = StoreForward::open_gathering(&config, Arc::clone(&far), gather);
     let relay = relay.await.unwrap();
     for round in 1..=2 {
+        let before = far.tries.load(Ordering::Relaxed);
         let started = Instant::now();
         for payload in ["first", "second"] {
             relay.store(&[record(payload)]).await.unwrap();
         }
+        let both_in = started.elapsed();
         far.stored(2 * round).await;
         assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
-        assert_eq!(far.tries.load(Ordering::Relaxed), round);
+        // On a disk slower than the wait the first can go by itself.
+        if both_in < wait {
+            assert_eq!(far.tries.load(Ordering::Relaxed), before + 1);
+        }
     }
+}
+
+/// A disk that takes no block ends the wait, since sending is what frees it.
+#[tokio::test]
+async fn a_full_disk_ends_the_gathering() {
+    let dir = tempdir().unwrap();
+    // A folder in its place fails each write of the file.
+    for name in ["reserve", PROBE] {
+        let file = dir.path().join(name);
+        tokio::fs::create_dir(file).await.unwrap();
+    }
+    let config = quick(dir.path());
+    let far = FarEnd::new(true);
+    let gather = Gather::new(config.max_block_bytes, HOUR);
+    let relay = StoreForward::open_gathering(&config, Arc::clone(&far), gather);
+    let relay = relay.await.unwrap();
+    until(|| !relay.takes_records()).await;
+    relay.store(&[record("small")]).await.unwrap();
+    assert_eq!(far.stored(1).await, ["small"]);
 }
 
 /// What the queue holds at open doesn't wait, nor does what is behind an entry
@@ -541,8 +565,7 @@ async fn a_gathering_queue_sends_its_backlog_at_once() {
     }
 }
 
-/// New records behind an entry that turns out not to be records go without more
-/// coming.
+/// New records behind an entry that isn't records go without more coming.
 #[tokio::test]
 async fn an_entry_that_is_not_records_keeps_none_behind_it_waiting() {
     use std::io::SeekFrom;
@@ -845,11 +868,15 @@ async fn settings_out_of_range_do_not_open() {
     }
     let config = with(&|c| c.max_size_bytes = Some(4 * c.max_block_bytes));
     let most = config.max_block_bytes;
-    for bytes in [most - 1, 2 * most + 1, (64 << 20) + 1] {
+    for bytes in [most - 1, 2 * most + 1] {
         let gather = Gather::new(bytes, HOUR);
         let opened = StoreForward::open_gathering(&config, FarEnd::new(true), gather).await;
         assert!(matches!(opened, Err(SpoolError::Queue(_))), "{bytes}");
     }
+    // With no limit on the queue, one on a block is left.
+    let gather = Gather::new((64 << 20) + 1, HOUR);
+    let opened = StoreForward::open_gathering(&with(&|_| {}), FarEnd::new(true), gather).await;
+    assert!(matches!(opened, Err(SpoolError::Queue(_))));
 }
 
 /// A small block that is stored in one go with a larger one that doesn't fit
