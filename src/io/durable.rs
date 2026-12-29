@@ -62,6 +62,20 @@ pub fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     sync_dir(parent_of(path))
 }
 
+/// Whether a write failed for want of space: a full disk, a quota, or a file
+/// size limit.
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+pub(crate) fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

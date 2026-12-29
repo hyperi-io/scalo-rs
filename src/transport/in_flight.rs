@@ -112,6 +112,10 @@ pub trait ByteSource: Send + Sync + Debug {
     fn available(&self) -> usize;
 
     /// A hold of no bytes, for one request.
+    ///
+    /// The OTLP listener calls it in the request's own task, inside the app's
+    /// layers. The hold can grow on another thread, where a task-local isn't
+    /// set, so keep what it needs in the hold.
     fn open(&self) -> Box<dyn ByteHold>;
 }
 

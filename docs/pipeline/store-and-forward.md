@@ -96,4 +96,4 @@ With the `metrics` feature:
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
 | `spool_queue_depth` | entries on disk, one for each `store` of records and a few from disk checks |
 
-The rest of the spool's series are in [spool-durability.md](spool-durability.md). Alert on `spool_queue_depth` growing, and on any rise in `store_forward_set_aside_total` or `spool_quarantined_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.
+The rest of the spool's series are in [spool-durability.md](spool-durability.md). Alert on `spool_queue_depth` growing, and on any rise in `store_forward_set_aside_total`, `spool_quarantined_total` or `spool_segments_lost_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.

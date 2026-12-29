@@ -132,14 +132,14 @@ pub struct Refused<T> {
 pub enum PlacementEnd {
     /// Every entry is in [`Placement::placed`] or [`Placement::dropped`].
     Settled,
-    /// The hold deadline came first. The entries not in
-    /// [`Placement::dropped`] are not placed.
+    /// The hold deadline came first. A backend may have some of the entries not in
+    /// [`Placement::dropped`], so writing those again can place one twice.
     GaveUp,
-    /// The abandon future resolved first. The entries not in
-    /// [`Placement::dropped`] are not placed.
+    /// The abandon future resolved first, with the rest as for
+    /// [`GaveUp`](Self::GaveUp).
     Abandoned,
-    /// The DLQ's drain has exited. The entries not in
-    /// [`Placement::dropped`] are not placed.
+    /// The DLQ's drain has exited, with the rest as for
+    /// [`GaveUp`](Self::GaveUp).
     Closed,
 }
 
@@ -692,7 +692,8 @@ impl Dlq {
     /// disabled DLQ drops every entry. The caller releases each placed entry
     /// as rejected (dead-lettered) and each dropped one as dropped.
     ///
-    /// Waiting on `give_up` and `abandon` cancels a write still in flight.
+    /// Waiting on `give_up` and `abandon` cancels a write still in flight, which a
+    /// backend may have part of.
     #[cfg(feature = "transport")]
     pub async fn place_confirmed<T>(
         &self,

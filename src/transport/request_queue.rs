@@ -28,7 +28,7 @@ use super::pending::{Held, PendingRegistry};
 use super::traits::CommitToken;
 use super::types::Message;
 use crate::compression::Codec;
-use crate::compression::limited::read_limited;
+use crate::compression::limited::{buffer_for, read_limited};
 #[cfg(feature = "compression")]
 use crate::compression::{Compression, CompressorPool};
 
@@ -67,7 +67,7 @@ impl BodyDecoders {
                 let named = body.last_chunk().map_or(0, |size| {
                     usize::try_from(u32::from_le_bytes(*size)).unwrap_or(limit)
                 });
-                decoded.try_reserve_exact(named.min(limit).saturating_add(1))?;
+                decoded.try_reserve_exact(buffer_for(named, limit))?;
                 let gzip = flate2::read::MultiGzDecoder::new(body);
                 read_limited(gzip, &mut decoded, limit)?;
             }

@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -40,7 +40,7 @@ use tower::ServiceExt as _;
 use super::super::{
     OtlpConfig, OtlpProtocol, OtlpTransport, SEVERITY_HEADER, StoredCount, TRACE_ID_HEADER,
 };
-use super::decode::count_entries;
+use super::decode::{count_entries, quoted};
 use super::tokens::Tokens;
 use super::wire::PART_BYTES;
 use super::{
@@ -669,46 +669,6 @@ async fn a_request_past_its_deadline_is_not_queued() {
     }
 }
 
-/// The first entry of a list makes room for four, so a request of many short
-/// lists is charged for that.
-#[tokio::test]
-async fn a_list_of_one_is_charged_as_four() {
-    let config = OtlpListenConfig {
-        max_body_bytes: 64 * 1024,
-        max_in_flight_bytes: 1024 * 1024,
-        ..OtlpListenConfig::default()
-    };
-    let router = OtlpService::new(&config, App(|_| OtlpAnswer::stored()))
-        .unwrap()
-        .router();
-    for (lists, want) in [(500, 200), (1000, 413)] {
-        let attribute = KeyValue {
-            key: "k".to_string(),
-            value: Some(AnyValue {
-                value: Some(Value::ArrayValue(ArrayValue {
-                    values: vec![AnyValue::default()],
-                })),
-            }),
-            ..KeyValue::default()
-        };
-        let request = ExportLogsServiceRequest {
-            resource_logs: vec![ResourceLogs {
-                scope_logs: vec![ScopeLogs {
-                    log_records: vec![LogRecord {
-                        attributes: vec![attribute; lists],
-                        ..LogRecord::default()
-                    }],
-                    ..ScopeLogs::default()
-                }],
-                ..ResourceLogs::default()
-            }],
-        };
-        let request = logs_request(OtlpProtocol::Http, &request.encode_to_vec(), None);
-        let got = call(router.clone(), request).await;
-        assert_eq!(got.code, want, "{lists} lists: {got:?}");
-    }
-}
-
 /// A body in tiny parts takes more memory than its bytes, and is turned down for
 /// that. Empty parts take none.
 #[tokio::test]
@@ -1036,12 +996,101 @@ async fn a_full_budget_is_a_retry_and_a_budget_too_small_is_a_size() {
     }
 }
 
+/// A compressed body that names its size takes one buffer, so its text can be
+/// nearly all the budget has left beside it.
+#[tokio::test]
+async fn a_text_of_the_size_it_names_needs_no_room_to_move() {
+    const LIMIT: usize = 1 << 20;
+    let config = OtlpListenConfig {
+        max_body_bytes: LIMIT,
+        max_in_flight_bytes: 2 * LIMIT,
+        ..OtlpListenConfig::default()
+    };
+    let budget = InFlightBudget::new(config.max_in_flight_bytes).unwrap();
+    let service = OtlpService::builder(&config, App(|_| OtlpAnswer::stored())).unwrap();
+    let router = service.budget(budget.clone()).build().router();
+    // Six random bits a byte, so it goes as three quarters of its size.
+    let mut state = 1_u64;
+    let schema_url: String = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+        char::from(b'0' + (state >> 58) as u8)
+    })
+    .take(1_000_000)
+    .collect();
+    let plain = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            schema_url,
+            ..ResourceLogs::default()
+        }],
+    }
+    .encode_to_vec();
+    let zstd = ::zstd::bulk::compress(&plain, 3).unwrap();
+    for (body, coding) in [(gzip(&plain), "gzip"), (zstd, "zstd")] {
+        assert!((2 * LIMIT - body.len()) / 3 * 2 < plain.len(), "{coding}");
+        for protocol in PROTOCOLS {
+            let got = call(router.clone(), logs_request(protocol, &body, Some(coding))).await;
+            assert!(
+                matches!(got.code, 0 | 200),
+                "{coding}, {protocol:?}: {got:?}"
+            );
+            assert_eq!(budget.available(), 2 * LIMIT, "{coding}, {protocol:?}");
+        }
+        // A body whose size lies is still held to what the budget can move.
+        if coding == "gzip" {
+            let two = [
+                gzip(&plain[..plain.len() / 2]),
+                gzip(&plain[plain.len() / 2..]),
+            ]
+            .concat();
+            let got = call(
+                router.clone(),
+                logs_request(PROTOCOLS[1], &two, Some(coding)),
+            )
+            .await;
+            assert_eq!(got.code, 413, "{got:?}");
+        }
+    }
+}
+
+/// zstd takes the buffer of a text far larger than its body in steps, so under an
+/// app's own small budget the text is held to what leaves room to move.
+#[tokio::test]
+async fn a_text_far_larger_than_its_body_is_held_to_the_room_to_move() {
+    const LIMIT: usize = 1 << 20;
+    let config = OtlpListenConfig {
+        max_body_bytes: LIMIT,
+        max_in_flight_bytes: 2 * LIMIT,
+        ..OtlpListenConfig::default()
+    };
+    let plain = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            schema_url: "0".repeat(900_000),
+            ..ResourceLogs::default()
+        }],
+    }
+    .encode_to_vec();
+    let zstd = ::zstd::bulk::compress(&plain, 3).unwrap();
+    // gzip makes its one buffer first, and is refused later, for the decoding.
+    for (body, coding, held) in [(zstd, "zstd", true), (gzip(&plain), "gzip", false)] {
+        let service = OtlpService::builder(&config, App(|_| OtlpAnswer::stored())).unwrap();
+        let budget = InFlightBudget::new(LIMIT).unwrap();
+        let router = service.budget(budget.clone()).build().router();
+        let got = call(router, logs_request(PROTOCOLS[1], &body, Some(coding))).await;
+        assert_eq!(got.code, 413, "{coding}: {got:?}");
+        let text = String::from_utf8_lossy(&got.body);
+        assert_eq!(text.contains("once decompressed"), held, "{coding}: {text}");
+        assert_eq!(budget.available(), LIMIT, "{coding}");
+    }
+}
+
 /// An app's own total, which can turn down one kind of bytes.
 #[derive(Debug, Default)]
 struct Total {
     held: AtomicUsize,
     most: AtomicUsize,
     turns_down: Mutex<Option<(BytesKind, NoRoom)>>,
+    /// Whether it has room for no more than is held once a request shrinks.
+    closes: AtomicBool,
 }
 
 struct AppHold(Arc<Total>, usize);
@@ -1080,8 +1129,11 @@ impl ByteHold for AppHold {
 
     fn shrink_to(&mut self, bytes: usize) {
         let spare = self.1.saturating_sub(bytes);
-        self.0.held.fetch_sub(spare, Ordering::Relaxed);
+        let held = self.0.held.fetch_sub(spare, Ordering::Relaxed) - spare;
         self.1 -= spare;
+        if self.0.closes.load(Ordering::Relaxed) {
+            self.0.most.store(held, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1159,6 +1211,17 @@ async fn a_budget_on_an_apps_total_answers_as_it_says() {
         let got = call(router.clone(), logs_request(protocol, &logs, None)).await;
         assert!(matches!(got.code, 8 | 413), "{protocol:?}: {got:?}");
         assert_eq!(total.held.load(Ordering::Relaxed), 0, "{protocol:?}");
+        // Nothing is left once the body is there, which is no text and a window of
+        // 8 MiB.
+        #[cfg(feature = "compression")]
+        {
+            total.most.store(MOST, Ordering::Relaxed);
+            total.closes.store(true, Ordering::Relaxed);
+            let wide = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x68, 1, 0, 0];
+            let got = call(router.clone(), logs_request(protocol, &wide, Some("zstd"))).await;
+            assert!(matches!(got.code, 8 | 413), "{protocol:?}: {got:?}");
+            total.closes.store(false, Ordering::Relaxed);
+        }
         total.most.store(MOST, Ordering::Relaxed);
     }
 }
@@ -1587,7 +1650,7 @@ fn every_repeated_entry_is_counted() {
         ),
     ] {
         let count =
-            |max| count_entries(signal, OtlpEncoding::Protobuf, &body, max).map(|e| e.entries);
+            |max| count_entries(signal, OtlpEncoding::Protobuf, &body, max).map(|e| e.count);
         assert_eq!(count(want), Ok(want), "{signal:?}");
         let over = OtlpDecodeError::TooManyEntries { max: want - 1 };
         assert_eq!(count(want - 1), Err(over), "{signal:?}");
@@ -1621,7 +1684,7 @@ fn every_repeated_entry_is_counted() {
     }
     .encode_to_vec();
     let got = count_entries(OtlpSignal::Metrics, OtlpEncoding::Protobuf, &buckets, 1000);
-    assert_eq!(got.map(|e| e.entries), Ok(4 + 640 / 32));
+    assert_eq!(got.map(|e| e.count), Ok(4 + 640 / 32));
 
     // The same list with each number in a field of its own: tag 2, a varint.
     let nest = |field: u8, body: &[u8]| {
@@ -1637,7 +1700,7 @@ fn every_repeated_entry_is_counted() {
         .into_iter()
         .fold(numbers, |inner, field| nest(field, &inner));
     let got = count_entries(OtlpSignal::Metrics, OtlpEncoding::Protobuf, &unpacked, 1000);
-    assert_eq!(got.map(|e| e.entries), Ok(4 + 640));
+    assert_eq!(got.map(|e| e.count), Ok(4 + 640));
 
     // Objects, lists and each 8 commas, but nothing inside a string.
     for (json, want) in [
@@ -1647,12 +1710,32 @@ fn every_repeated_entry_is_counted() {
         (&format!(r#"{{"x":[0{}]}}"#, ",0".repeat(80)), 12),
     ] {
         let got = count_entries(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 1000);
-        assert_eq!(got.map(|e| e.entries), Ok(want), "{json}");
+        assert_eq!(got.map(|e| e.count), Ok(want), "{json}");
+    }
+
+    // Cut off anywhere, in a string and in an escape too.
+    let whole = r#"{"resourceLogs":[{"schemaUrl":"a\\b\"","x":[1.5e3,"\u00e9",{}]}]}"#;
+    for end in 0..whole.len() {
+        let cut = &whole.as_bytes()[..end];
+        let got = OtlpExport::decode(OtlpSignal::Logs, OtlpEncoding::Json, cut, 1000);
+        assert!(matches!(got, Err(OtlpDecodeError::Malformed(_))), "{end}");
     }
 
     let json = "[".repeat(100_000);
     let refused = OtlpExport::decode(OtlpSignal::Logs, OtlpEncoding::Json, json.as_bytes(), 10);
     assert!(matches!(refused, Err(OtlpDecodeError::Malformed(_))));
+}
+
+/// serde's error shows no character longer than the room kept for it.
+#[test]
+fn a_quote_fits_whatever_the_character() {
+    for character in '\0'..=char::MAX {
+        let text = character.to_string();
+        let json = serde_json::to_vec(&text).unwrap();
+        let shown = format!("{text:?}");
+        let room = quoted(&json[1..json.len() - 1]);
+        assert!(room >= 3 * (shown.len() - 2), "{shown}");
+    }
 }
 
 /// A metrics request is as long as its data points, whatever kind they are and
@@ -1941,6 +2024,66 @@ async fn an_apps_own_server_mounts_it_and_says_who_the_client_is() {
     assert_eq!(call(service.router(), request).await.code, 200);
     let peer = seen.lock().unwrap().pop().unwrap();
     assert_eq!(peer.certificate, Some(certificate));
+}
+
+tokio::task_local! {
+    static SENDER: &'static str;
+}
+
+/// What an app's own layer finds of the sender reaches its handler and its
+/// budget, in the request and in a task-local, over both protocols.
+#[tokio::test]
+async fn an_apps_layer_reaches_its_handler() {
+    #[derive(Debug, Clone, PartialEq)]
+    struct Tenant(&'static str);
+
+    /// Notes whose request each hold is opened for.
+    #[derive(Debug, Default)]
+    struct Named(Mutex<Vec<&'static str>>, Arc<Total>);
+
+    impl ByteSource for Named {
+        fn max_bytes(&self) -> usize {
+            self.1.max_bytes()
+        }
+
+        fn available(&self) -> usize {
+            self.1.available()
+        }
+
+        fn open(&self) -> Box<dyn ByteHold> {
+            self.0.lock().unwrap().push(SENDER.get());
+            self.1.open()
+        }
+    }
+
+    let named = Arc::new(Named::default());
+    named.1.most.store(1024 * 1024, Ordering::Relaxed);
+    let app = App(|request: OtlpRequest| {
+        assert_eq!(request.extensions.get(), Some(&Tenant("acme")));
+        assert_eq!(SENDER.get(), "acme");
+        OtlpAnswer::stored()
+    });
+    let budget = InFlightBudget::from_source(Arc::clone(&named) as Arc<dyn ByteSource>);
+    let service = OtlpService::builder(&OtlpListenConfig::default(), app).unwrap();
+    let router = service.budget(budget).build().router();
+    let router = router.layer(axum::middleware::from_fn(
+        |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            request.extensions_mut().insert(Tenant("acme"));
+            SENDER.scope("acme", next.run(request))
+        },
+    ));
+    let logs = empty_logs(20);
+    for protocol in PROTOCOLS {
+        // A compressed body is decoded on another thread before the handler runs.
+        for (body, coding) in [(&logs, None), (&gzip(&logs), Some("gzip"))] {
+            let got = call(router.clone(), logs_request(protocol, body, coding)).await;
+            assert!(
+                matches!(got.code, 0 | 200),
+                "{protocol:?} {coding:?}: {got:?}"
+            );
+        }
+    }
+    assert_eq!(*named.0.lock().unwrap(), ["acme"; 4]);
 }
 
 /// A receiver with TLS takes a sender on its CA, over both protocols.

@@ -1193,8 +1193,10 @@ async fn decode_body(
 ) -> std::io::Result<(Vec<u8>, InFlight)> {
     // The job holds the reservation, because it runs on when the client goes.
     tokio::task::spawn_blocking(move || {
-        let decoded = decoders.decode(codec, &body, limit)?;
+        let mut decoded = decoders.decode(codec, &body, limit)?;
         drop(body);
+        // The records wait in it, so it gives back the room it grew into.
+        decoded.shrink_to_fit();
         in_flight.shrink_to(decoded.capacity());
         Ok((decoded, in_flight))
     })
@@ -3724,6 +3726,29 @@ pub(in crate::transport) mod tests {
             "only the small POSTs were queued: {records:?}"
         );
         receiver.close().await.expect("close");
+    }
+
+    /// A decompressed body that waits for `recv` holds its own bytes and no more.
+    #[cfg(feature = "http-server")]
+    #[tokio::test]
+    async fn a_decompressed_body_is_held_by_its_size() {
+        use std::io::Write as _;
+
+        const LIMIT: usize = 1 << 20;
+        let text = vec![b'x'; LIMIT / 2 + 1];
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&text).unwrap();
+        let body = bytes::Bytes::from(gzip.finish().unwrap());
+        let held = InFlightBudget::new(LIMIT)
+            .unwrap()
+            .try_reserve(LIMIT)
+            .unwrap();
+        let decoders = Arc::new(BodyDecoders::new().unwrap());
+        let (decoded, held) = decode_body(decoders, Codec::Gzip, body, held, LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(held.bytes(), text.len());
     }
 
     /// A budget below the largest accepted body could never admit one.

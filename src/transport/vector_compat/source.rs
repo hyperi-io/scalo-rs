@@ -13,7 +13,7 @@
 //! converted to JSON and fed into the same receive channel as native traffic.
 
 use super::convert::event_wrapper_to_json;
-use super::proto::vector;
+use super::proto::{event, vector};
 use crate::transport::core::Meter;
 use crate::transport::finalizer::DeliveryStatus;
 use crate::transport::grpc::pending::PendingRegistry;
@@ -48,9 +48,10 @@ use tonic::{Request, Response, Status};
 /// Built by an armed `GrpcTransport`, a request is answered only once its
 /// events are released, over the native pushes' registry and ceiling: `OK`
 /// when they were delivered, dropped or dead-lettered, `Unavailable`, which
-/// Vector retries, when they were not. Metric events are skipped rather than
-/// queued, and a request that skipped any is released no better than
-/// `Dropped`.
+/// Vector retries, when they were not. Metric events and empty ones are
+/// skipped rather than queued, and a request that skipped any is released no better than
+/// `Dropped`. `transport_dropped_total{transport="grpc"}` counts them once the
+/// push is answered `OK`.
 pub struct VectorCompatService {
     sender: mpsc::Sender<Message<GrpcToken>>,
     sequence: Arc<AtomicU64>,
@@ -130,6 +131,40 @@ impl VectorCompatService {
     }
 }
 
+/// Events of a request that aren't records.
+#[derive(Default)]
+struct Skipped {
+    metrics: u64,
+    empty: u64,
+}
+
+impl Skipped {
+    fn add(&mut self, event: &event::EventWrapper) {
+        match event.event {
+            Some(_) => self.metrics += 1,
+            None => self.empty += 1,
+        }
+    }
+
+    /// Count them once the request is answered with success. Vector sends the
+    /// whole of any other again.
+    fn count(self) {
+        #[cfg(feature = "metrics")]
+        for (reason, count) in [("metric_event", self.metrics), ("empty_event", self.empty)] {
+            if count > 0 {
+                metrics::counter!(
+                    "transport_dropped_total",
+                    "transport" => "grpc",
+                    "reason" => reason
+                )
+                .increment(count);
+            }
+        }
+        #[cfg(not(feature = "metrics"))]
+        let _ = (self.metrics, self.empty);
+    }
+}
+
 #[tonic::async_trait]
 impl vector::vector_server::Vector for VectorCompatService {
     async fn push_events(
@@ -151,9 +186,10 @@ impl vector::vector_server::Vector for VectorCompatService {
 
         // Convert every event before queueing any, so a failure queues nothing.
         let mut payloads = Vec::with_capacity(req.events.len());
+        let mut skipped = Skipped::default();
         for event_wrapper in &req.events {
-            // Convert Vector event to JSON (skip metrics)
             let Some(json_value) = event_wrapper_to_json(event_wrapper) else {
+                skipped.add(event_wrapper);
                 continue;
             };
             let payload = serde_json::to_vec(&json_value)
@@ -161,6 +197,10 @@ impl vector::vector_server::Vector for VectorCompatService {
             payloads.push(bytes::Bytes::from(payload));
         }
         if payloads.is_empty() {
+            if self.sender.is_closed() {
+                return Err(self.closed());
+            }
+            skipped.count();
             return Ok(Response::new(vector::PushEventsResponse {}));
         }
 
@@ -221,13 +261,17 @@ impl vector::vector_server::Vector for VectorCompatService {
         }
 
         let response = vector::PushEventsResponse {};
-        match held {
+        let answered = match held {
             Some(mut held) => {
                 held.queued();
                 answer(held.outcome().await, response)
             }
             None => Ok(Response::new(response)),
+        };
+        if answered.is_ok() {
+            skipped.count();
         }
+        answered
     }
 
     async fn health_check(
@@ -456,5 +500,87 @@ mod tests {
             "the queued payload bytes:\n{rendered}"
         );
         let _ = server.close().await;
+    }
+
+    /// Metric events and empty ones are counted by reason, and never for a request
+    /// that is refused.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn events_that_are_no_records_are_counted() {
+        let metric = || event::EventWrapper {
+            event: Some(event::event_wrapper::Event::Metric(event::Metric::default())),
+        };
+        let nothing = || event::EventWrapper { event: None };
+        let log = || json_to_event_wrapper(&serde_json::json!({ "a": 1 }));
+        for (events, is_open, want) in [
+            (vec![metric(), metric()], true, [Some(2), None]),
+            (vec![metric(), log(), nothing()], true, [Some(1), Some(1)]),
+            (vec![log()], true, [None, None]),
+            (vec![metric(), log()], false, [None, None]),
+            (vec![metric()], false, [None, None]),
+        ] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let local = metrics::set_default_local_recorder(&recorder);
+            let (tx, mut rx) = mpsc::channel(4);
+            if !is_open {
+                rx.close();
+            }
+            let service = VectorCompatService::new(tx, Arc::new(AtomicU64::new(0)));
+            let what = format!("{events:?}");
+            let request = Request::new(vector::PushEventsRequest { events });
+            let pushed = service.push_events(request).await;
+            drop(local);
+            assert_eq!(pushed.is_ok(), is_open, "{what}");
+            let rendered = recorder.handle().render();
+            let counted = ["metric_event", "empty_event"].map(|reason| {
+                let labels = format!("{{transport=\"grpc\",reason=\"{reason}\"}} ");
+                let series = format!("transport_dropped_total{labels}");
+                let mut lines = rendered.lines();
+                lines.find_map(|line| line.strip_prefix(&*series)?.parse::<u64>().ok())
+            });
+            assert_eq!(counted, want, "{what}: {rendered}");
+        }
+    }
+
+    /// An armed source counts a metric event once, however often its push comes
+    /// again for a log that was released as failed.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn an_event_of_a_push_sent_again_is_counted_once() {
+        use crate::transport::grpc::{GrpcConfig, GrpcTransport};
+        use crate::transport::{TransportBase, TransportReceiver};
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        // Current-thread runtime: the server's tasks run on this thread and see it.
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let mut config = GrpcConfig::server("127.0.0.1:0").with_vector_compat();
+        config.recv_timeout_ms = 60_000;
+        let server = GrpcTransport::builder(&config).armed(true).start().await;
+        let server = server.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let mut client = vector::vector_client::VectorClient::connect(url)
+            .await
+            .unwrap();
+        let events = vec![
+            event::EventWrapper {
+                event: Some(event::event_wrapper::Event::Metric(event::Metric::default())),
+            },
+            json_to_event_wrapper(&serde_json::json!({ "a": 1 })),
+        ];
+        for outcome in [DeliveryStatus::Errored, DeliveryStatus::Delivered] {
+            let events = events.clone();
+            let release = async {
+                let batch = server.recv(10).await.unwrap();
+                assert_eq!(batch.records.len(), 1);
+                server.release(&batch.commit_tokens, outcome).await.unwrap();
+            };
+            let push = client.push_events(vector::PushEventsRequest { events });
+            let (pushed, ()) = tokio::join!(push, release);
+            assert_eq!(pushed.is_ok(), outcome == DeliveryStatus::Delivered);
+        }
+        let rendered = recorder.handle().render();
+        let line = "transport_dropped_total{transport=\"grpc\",reason=\"metric_event\"} 1\n";
+        assert!(rendered.contains(line), "{rendered}");
+        server.close().await.unwrap();
     }
 }

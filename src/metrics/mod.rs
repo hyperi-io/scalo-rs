@@ -81,6 +81,7 @@ mod catalogue;
 mod container;
 pub mod labels;
 pub mod manifest;
+mod on_first_write;
 #[cfg(any(feature = "metrics", feature = "otel-metrics"))]
 mod prefix;
 mod process;
@@ -884,8 +885,9 @@ impl MetricsManager {
     /// Create a counter with label keys and group metadata for the manifest.
     ///
     /// The `labels` parameter declares label **key names** for the manifest.
-    /// The returned `Counter` is label-free -- apply label values at recording
-    /// time via `metrics::counter!(key, "label" => value)`.
+    /// The returned `Counter` is label-free, and with `labels` its series starts at
+    /// its first write -- apply label values at recording time via
+    /// `metrics::counter!(key, "label" => value)`.
     #[must_use]
     pub fn counter_with_labels(
         &self,
@@ -898,7 +900,11 @@ impl MetricsManager {
         // and the registry each apply the namespace once, so they match.
         let series = Series::counter(name, description).labels(labels);
         self.registry.describe(group, &[series]);
-        metrics::counter!(name.to_string())
+        if labels.is_empty() {
+            metrics::counter!(name.to_string())
+        } else {
+            on_first_write::counter(name)
+        }
     }
 
     /// Create a gauge metric.
@@ -910,7 +916,8 @@ impl MetricsManager {
         self.gauge_with_labels(name, description, &[], "custom")
     }
 
-    /// Create a gauge with label keys and group metadata for the manifest.
+    /// Create a gauge with label keys and group metadata for the manifest. With
+    /// `labels`, the label-free series of the handle starts at its first write.
     #[must_use]
     pub fn gauge_with_labels(
         &self,
@@ -921,7 +928,11 @@ impl MetricsManager {
     ) -> Gauge {
         let series = Series::gauge(name, description).labels(labels);
         self.registry.describe(group, &[series]);
-        metrics::gauge!(name.to_string())
+        if labels.is_empty() {
+            metrics::gauge!(name.to_string())
+        } else {
+            on_first_write::gauge(name)
+        }
     }
 
     /// Create a histogram metric with default buckets.
@@ -933,7 +944,9 @@ impl MetricsManager {
         self.histogram_with_labels(name, description, &[], "custom", None)
     }
 
-    /// Create a histogram with label keys, group, and optional buckets for the manifest.
+    /// Create a histogram with label keys, group, and optional buckets for the
+    /// manifest. With `labels`, the label-free series of the handle starts at its
+    /// first write.
     #[must_use]
     pub fn histogram_with_labels(
         &self,
@@ -947,7 +960,11 @@ impl MetricsManager {
             .labels(labels)
             .buckets(buckets);
         self.registry.describe(group, &[series]);
-        metrics::histogram!(name.to_string())
+        if labels.is_empty() {
+            metrics::histogram!(name.to_string())
+        } else {
+            on_first_write::histogram(name)
+        }
     }
 
     /// Create a histogram metric with custom buckets.
@@ -2010,6 +2027,45 @@ mod tests {
             Some(Duration::from_secs(300))
         );
         assert!(serde_json::from_str::<MetricsSettings>(r#"{"idle_timeout_secs":0}"#).is_err());
+    }
+
+    /// A metric declared with labels serves no series without them until its handle
+    /// is written, and one declared without any is there from the start.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn a_labelled_metric_serves_nothing_before_a_write() {
+        let (recorder, handle) = prometheus_recorder(None);
+        let manager = MetricsManager::new_for_test("");
+        metrics::with_local_recorder(&recorder, || {
+            let _plain = manager.gauge("plain", "No labels");
+            let labels = &["table"];
+            let count = manager.counter_with_labels("rows_total", "Rows", labels, "app");
+            let rows = manager.gauge_with_labels("table_rows", "Rows", labels, "app");
+            let wait = manager.histogram_with_labels("wait_seconds", "Wait", labels, "app", None);
+            metrics::gauge!("table_rows", "table" => "geo").set(3.0);
+            let series = |text: &str| -> Vec<String> {
+                let lines = text.lines().filter(|line| !line.starts_with('#'));
+                lines
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let mut served = series(&handle.render());
+            served.sort();
+            assert_eq!(served, ["plain 0", "table_rows{table=\"geo\"} 3"]);
+            count.clone().increment(0);
+            assert!(series(&handle.render()).contains(&"rows_total 0".to_owned()));
+            count.absolute(5);
+            rows.set(4.0);
+            rows.increment(3.0);
+            rows.decrement(1.0);
+            wait.record(0.5);
+            wait.record_many(0.5, 2);
+            let served = series(&handle.render());
+            for want in ["rows_total 5", "table_rows 6", "wait_seconds_sum 1.5"] {
+                assert!(served.iter().any(|line| line == want), "{want}: {served:?}");
+            }
+        });
     }
 
     /// Render after `idle` with the given timeout: what a once-touched

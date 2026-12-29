@@ -79,7 +79,7 @@ A push copies nothing: the record goes to the disk from the caller's bytes, or f
 
 ## Metrics
 
-With the `metrics` feature, a spool reports `spool_queue_depth` and `spool_quarantined_total{trigger}`, and with `store="spool"` the series the tiered sink's spill reports under `store="tiered_sink"`: `spool_bytes_in_total`, `spool_bytes_written_total`, `spool_codec_microseconds_total`, `spool_disk_bytes`, `spool_disk_full_refused_bytes_total`, `spool_disk_full_wait_milliseconds_total`, `spool_sync_seconds`, `spool_memory_reserved_bytes`, `spool_position_save_failures_total`, `spool_segment_delete_failures_total`, `spool_torn_entries_cut_total` and `spool_damaged_entries_total`. [tiered-sink-metrics.md](tiered-sink-metrics.md) describes each.
+With the `metrics` feature, a spool reports `spool_queue_depth` and `spool_quarantined_total{trigger}`, and with `store="spool"` the series the tiered sink's spill reports under `store="tiered_sink"`: `spool_bytes_in_total`, `spool_bytes_written_total`, `spool_codec_microseconds_total`, `spool_disk_bytes`, `spool_disk_full_refused_bytes_total`, `spool_disk_full_wait_milliseconds_total`, `spool_sync_seconds`, `spool_memory_reserved_bytes`, `spool_position_save_failures_total`, `spool_segment_delete_failures_total`, `spool_segments_lost_total`, `spool_torn_entries_cut_total` and `spool_damaged_entries_total`. [tiered-sink-metrics.md](tiered-sink-metrics.md) describes each.
 
 ---
 

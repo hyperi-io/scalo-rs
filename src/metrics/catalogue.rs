@@ -139,7 +139,8 @@ pub(crate) fn describe_library(registry: &MetricRegistry) {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-syslog",
-        feature = "transport-udp"
+        feature = "transport-udp",
+        feature = "transport-grpc-vector-compat"
     ))]
     registry.describe(
         "platform",
@@ -857,11 +858,6 @@ mod tests {
         ),
         // The consumer group's names, held in constants.
         ("metrics/groups/consumer.rs", "LAG", &["consumer_lag"]),
-        (
-            "metrics/groups/consumer.rs",
-            "self.0",
-            &["consumer_partitions_assigned", "consumer_rebalance_total"],
-        ),
         // The Kafka statistics writers take their name from a constant.
         (
             "transport/kafka/metrics.rs",
@@ -893,10 +889,16 @@ mod tests {
                 "spool_torn_entries_cut_total",
                 "spool_position_save_failures_total",
                 "spool_segment_delete_failures_total",
+                "spool_segments_lost_total",
             ],
         ),
         // The manager's own constructors, which write an app's series under its names.
         ("metrics/mod.rs", "name.to_string()", &[]),
+        (
+            "metrics/on_first_write.rs",
+            "self.name.clone()",
+            &["consumer_partitions_assigned", "consumer_rebalance_total"],
+        ),
     ];
 
     /// The names a manager describes with every scalo describer run on it, bare.

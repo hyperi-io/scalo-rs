@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use rustix::fs::{FallocateFlags, fallocate};
+use rustix::fs::{FallocateFlags, fallocate, fstatvfs};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
@@ -527,17 +527,9 @@ impl Outbox {
         if file.metadata()?.len() >= bytes {
             return Ok(());
         }
-        // The first two are one number on Linux and not on macOS.
-        let cannot_hold = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
-        match fallocate(&file, FallocateFlags::empty(), 0, bytes) {
-            Ok(()) => Ok(()),
-            Err(e) if cannot_hold.contains(&e) => Ok(()),
-            Err(e) => {
-                // A part of it can be held.
-                file.set_len(0)?;
-                Err(e.into())
-            }
-        }
+        // What a smaller one held counts as free.
+        file.set_len(0)?;
+        hold_space(&file, bytes)
     }
 
     /// Remove files past their time, then the oldest over `max_kept_bytes`. One
@@ -732,10 +724,59 @@ pub(super) fn step() -> io::Result<()> {
 #[cfg(test)]
 pub(super) use steps::step;
 
+/// Have `bytes` of space for the empty `file` before they come, on a disk that
+/// can. After an error it holds none.
+pub(super) fn hold_space(file: &File, bytes: u64) -> io::Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let hold = |bytes| fallocate(file, FallocateFlags::empty(), 0, bytes);
+    // The first two are one number on Linux and not on macOS.
+    let cannot_hold = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
+    let probe = hold(1);
+    if probe.is_err_and(|e| cannot_hold.contains(&e)) {
+        return Ok(());
+    }
+    probe?;
+    // Asked first, because a hold that fails can fill the disk until it's undone.
+    // Some mounts name no size at all.
+    let is_short = fstatvfs(file)
+        .is_ok_and(|disk| disk.f_blocks > 0 && disk.f_bavail.saturating_mul(disk.f_frsize) < bytes);
+    let result = if is_short {
+        Err(Errno::NOSPC)
+    } else {
+        hold(bytes)
+    };
+    if result.is_err() {
+        // A part of it can be held.
+        file.set_len(0)?;
+    }
+    Ok(result?)
+}
+
 #[cfg(test)]
 pub(super) mod steps {
     use std::cell::Cell;
+    use std::collections::BTreeMap;
     use std::io;
+    use std::path::{Path, PathBuf};
+
+    use parking_lot::Mutex;
+
+    /// The largest file each directory has room for, for the readers of any thread.
+    static ROOM: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+    /// Give `dir` room for no file over `bytes`.
+    pub(in crate::transport::signed_files) fn set_room(dir: &Path, bytes: u64) {
+        ROOM.lock().insert(dir.to_owned(), bytes);
+    }
+
+    pub(in crate::transport::signed_files) fn room(dir: &Path, bytes: u64) -> io::Result<()> {
+        match ROOM.lock().get(dir) {
+            Some(&most) if bytes > most => Err(io::ErrorKind::StorageFull.into()),
+            _ => Ok(()),
+        }
+    }
 
     thread_local! {
         static LEFT: Cell<Option<u32>> = const { Cell::new(None) };

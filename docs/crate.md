@@ -16,7 +16,7 @@ Config and logging are on by default, and each feature you add [wires itself in]
 - Applies CNSA 2.0 post-quantum [TLS](https://github.com/hyperi-io/scalo-rs/blob/main/docs/tls-profiles.md) as standard to every client and server it builds.
 - Generates the Dockerfile, Helm chart input and [KEDA](https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/keda.md) scaling from a [deployment contract](https://github.com/hyperi-io/scalo-rs/blob/main/docs/deployment/contract.md) you declare.
 - For transport use -- applies [backpressure](https://github.com/hyperi-io/scalo-rs/blob/main/docs/backpressure.md) as memory fills, and a [tiered sink](https://github.com/hyperi-io/scalo-rs/blob/main/docs/pipeline/tiered-sink.md) spills to disk when downstream stalls.
-- Moves records over Kafka, gRPC, HTTP, file, pipe or memory through [one interface](https://github.com/hyperi-io/scalo-rs/blob/main/docs/transport/backends.md).
+- Moves records over Kafka, gRPC, OTLP, HTTP, syslog, one-way UDP, file, signed files, pipe or memory through [one interface](https://github.com/hyperi-io/scalo-rs/blob/main/docs/transport/backends.md).
 - Use only what you need with [Cargo features](https://github.com/hyperi-io/scalo-rs/blob/main/docs/feature-flags.md).
 
 ## Example

@@ -124,8 +124,8 @@ mod wire_schema {
         /// entry (counted) or into a nested message (walked).
         pub fn write(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
             let mut out = String::from(
-                "/// Per message, `(field number, counted, nested message)` sorted by number.\n\
-                 pub(crate) static MESSAGES: &[&[(u32, bool, Option<usize>)]] = &[\n",
+                "/// Per message, `(field number, 1 for a list, nested message)` sorted by number.\n\
+                 pub(crate) static MESSAGES: &[&[(u32, usize, Option<usize>)]] = &[\n",
             );
             for ((package, name), message) in &self.messages {
                 let mut fields = Vec::new();
@@ -141,7 +141,7 @@ mod wire_schema {
                     let counted = field.label() == Label::Repeated
                         && matches!(field.r#type(), Type::Message | Type::String | Type::Bytes);
                     if counted || nested.is_some() {
-                        fields.push((field.number(), counted, nested));
+                        fields.push((field.number(), usize::from(counted), nested));
                     }
                 }
                 fields.sort_unstable();

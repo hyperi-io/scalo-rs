@@ -221,6 +221,11 @@ impl Shared {
         self.position.lock().committed = state;
     }
 
+    /// The receiver's committed position.
+    pub(crate) fn committed(&self) -> QueueState {
+        self.position.lock().committed
+    }
+
     /// Saves the committed position if it moved since the last save. Saves
     /// run one at a time, so the file never goes back to an older position.
     ///

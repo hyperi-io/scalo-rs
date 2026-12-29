@@ -9,9 +9,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
@@ -19,6 +21,7 @@ use super::{HttpAuth, HttpEndpoint, HttpTransport, HttpTransportConfig};
 use crate::framing::FramingConfig;
 use crate::sensitive::SensitiveString;
 use crate::transport::error::TransportError;
+use crate::transport::link::LinkFault;
 use crate::transport::proxy::ProxyConfig;
 #[cfg(all(feature = "transport-proxy-test-support", unix))]
 use crate::transport::proxy::squid::{Squid, TARGET_HOST, USER};
@@ -93,6 +96,54 @@ async fn a_compression_keeps_its_place_until_it_ends() {
     assert!(ended.is_ok(), "the place comes back");
 }
 
+/// A refusal that comes after a newer send stored its body says nothing of the
+/// endpoint, and one after that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_sends_refusal_is_no_link_fault() {
+    let has_stored = Arc::new(AtomicBool::new(false));
+    let may_refuse = Arc::clone(&has_stored);
+    let server = Server::start(move |seen| {
+        if seen.path() == "/new" {
+            return reply(200, &[]);
+        }
+        // The tasks queued on this thread go on elsewhere.
+        tokio::task::block_in_place(|| {
+            while !may_refuse.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1)); // allow-sync-in-async: the stub answers from a plain function
+            }
+        });
+        reply(401, &[])
+    })
+    .await;
+    let config = HttpTransportConfig {
+        endpoint: Some(server.url()),
+        ..HttpTransportConfig::default()
+    };
+    let transport = Arc::new(HttpTransport::new(&config).await.unwrap());
+    let older = Arc::clone(&transport);
+    let older = tokio::spawn(async move { older.send("old", Bytes::from_static(b"a")).await });
+    // Its request is sent once a connection waits for the answer.
+    while server.read.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        transport
+            .send("new", Bytes::from_static(b"b"))
+            .await
+            .is_ok()
+    );
+    has_stored.store(true, Ordering::SeqCst);
+    assert!(!older.await.unwrap().is_ok());
+    assert_eq!(transport.link_fault(), None);
+    assert!(
+        !transport
+            .send("old", Bytes::from_static(b"c"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(transport.link_fault(), Some(LinkFault::Misconfigured));
+}
+
 /// More headers than a map holds are an error, where `insert` panics.
 #[tokio::test]
 async fn too_many_headers_fail_the_build() {
@@ -137,6 +188,8 @@ type Reply = Arc<dyn Fn(&Seen) -> String + Send + Sync>;
 pub(super) struct Server {
     pub(super) addr: SocketAddr,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// Requests read so far.
+    read: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -146,14 +199,18 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let read = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&read);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let reply = Arc::clone(&reply);
                 let log = Arc::clone(&log);
+                let count = Arc::clone(&count);
                 tokio::spawn(async move {
                     let Some(request) = read_request(&mut stream).await else {
                         return;
                     };
+                    count.fetch_add(1, Ordering::SeqCst);
                     let answer = reply(&request);
                     log.lock().unwrap().push(request);
                     let _ = stream.write_all(answer.as_bytes()).await;
@@ -161,7 +218,7 @@ impl Server {
                 });
             }
         });
-        Self { addr, seen }
+        Self { addr, seen, read }
     }
 
     /// Answers every request with `status` and no body.
@@ -182,6 +239,7 @@ impl Server {
         Self {
             addr,
             seen: Arc::default(),
+            read: Arc::default(),
         }
     }
 
@@ -821,6 +879,73 @@ async fn a_refused_tunnel_outlasts_another_endpoints_answer() {
                 "{first}, HTTP {answer}"
             );
         }
+    }
+}
+
+/// A refused tunnel is noted when the caller gives up on the next endpoint, and
+/// not by a send that ends after another one stored its body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_tunnel_is_noted_by_how_its_send_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::transport::LinkFault;
+
+    for gives_up in [true, false] {
+        let (has_come, goes_on) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let (come, go) = (Arc::clone(&has_come), Arc::<AtomicBool>::clone(&goes_on));
+        // A failed assertion lets the stub's thread go too.
+        let _go = std::mem::DropGuard::new(Arc::clone(&goes_on), |go| {
+            go.store(true, Ordering::Release);
+        });
+        // It refuses every tunnel, and answers for the plain endpoint itself.
+        let proxy = Server::start(move |request| {
+            if request.line.starts_with("CONNECT ") {
+                return reply(403, &[]);
+            }
+            if request.body != b"slow" {
+                return reply(200, &[]);
+            }
+            come.store(true, Ordering::Release);
+            // The tasks queued on this thread go on elsewhere.
+            tokio::task::block_in_place(|| {
+                while !go.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2)); // allow-sync-in-async: the stub answers from a plain function
+                }
+            });
+            reply(503, &[])
+        })
+        .await;
+        let config = HttpTransportConfig {
+            proxy: ProxyConfig::Url(secret(&proxy.url())),
+            failover: vec![HttpEndpoint {
+                url: "http://second.example".to_string(),
+                auth: None,
+            }],
+            ..HttpTransportConfig::sender("https://first.example")
+        };
+        let sender = Arc::new(sender(&config).await);
+        let slow = tokio::spawn({
+            let sender = Arc::clone(&sender);
+            async move { sender.send("ingest", "slow".into()).await }
+        });
+        while !has_come.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(sender.link_fault(), None, "{gives_up}: still going");
+        let fault = if gives_up {
+            slow.abort();
+            assert!(slow.await.unwrap_err().is_cancelled());
+            Some(LinkFault::ProxyRefused)
+        } else {
+            assert!(sender.send("ingest", "{}".into()).await.is_ok());
+            goes_on.store(true, Ordering::Release);
+            let result = slow.await.unwrap();
+            assert_eq!(got(&result), Got::Backpressured, "{result:?}");
+            None
+        };
+        goes_on.store(true, Ordering::Release);
+        assert_eq!(sender.link_fault(), fault, "gives up {gives_up}");
+        assert_eq!(sender.is_healthy(), fault.is_none(), "gives up {gives_up}");
     }
 }
 

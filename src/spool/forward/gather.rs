@@ -105,6 +105,9 @@ impl Gathering {
     /// The queue was found empty.
     pub(super) fn drained(&mut self) {
         self.is_at_once = false;
+        // A damaged entry was counted and never loaded.
+        self.synced = 0;
+        self.since = None;
     }
 
     /// The front of the queue is read again, or is past a damaged entry.
@@ -174,6 +177,21 @@ mod tests {
         gathering.loaded(50, true);
         assert_eq!(gathering.due_at(), None);
         assert!(!gathering.is_due(due_at));
+    }
+
+    /// An entry set aside is never loaded, and no longer counts once it's gone.
+    #[test]
+    fn an_empty_queue_has_nothing_waiting() {
+        let mut gathering = gathering(WAIT);
+        gathering.drained();
+        gathering.wrote(99);
+        gathering.note_synced();
+        gathering.drained();
+        assert_eq!(gathering.due_at(), None);
+        gathering.wrote(1);
+        gathering.note_synced();
+        let since = gathering.due_at().unwrap() - WAIT;
+        assert!(!gathering.is_due(since), "1 byte of 100");
     }
 
     #[test]

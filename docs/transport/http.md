@@ -76,7 +76,7 @@ register_framing("counted", Arc::new(Counted))?;
 
 ## Receiving: body framing
 
-On the receive side `framing` splits each body into records. `single`, the default, queues the body as one record. Each record is a slice of the body as sent, never parsed and written back, so an integer wider than `u64` arrives intact. A body's records are queued together or not at all, and each holds the memory of its queued message in `max_in_flight_bytes` too.
+On the receive side `framing` splits each body into records. `single`, the default, queues the body as one record. Each record is a slice of the body as sent, never parsed and written back, so an integer wider than `u64` arrives intact. A body's records are queued together or not at all. Each record of a body that was split holds the memory of its queued message in `max_in_flight_bytes` too.
 
 - `json_array`: one record per element, when every element parses. An array nested deeper than 65, one holding an element that doesn't parse or anything after its `]`, and a body that is not an array stay one record, for the consumer's parser to refuse. `[]` is answered 200 and queues nothing.
 - `ndjson`: one record per non-blank line, trimmed, when there are two or more and the first is a whole JSON value. A pretty-printed object, a first line that is not JSON or nests deeper than 64, and a single line stay one record. A later bad line is a record of its own.

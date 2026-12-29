@@ -223,12 +223,12 @@ impl UdpTransport {
             done,
         };
         if link.jobs.send(job).await.is_err() {
+            Self::count_send_error();
             return SendResult::Fatal(TransportError::Closed);
         }
         match answer.await {
             Ok(Ok(())) => SendResult::Ok,
             Ok(Err(error)) => {
-                Self::count_send_error();
                 if is_too_long(&error) {
                     return self.misfit("datagram_bytes is over what the path takes");
                 }
@@ -236,7 +236,10 @@ impl UdpTransport {
                 Self::count_backpressured();
                 SendResult::Backpressured
             }
-            Err(_) => SendResult::Fatal(TransportError::Closed),
+            Err(_) => {
+                Self::count_send_error();
+                SendResult::Fatal(TransportError::Closed)
+            }
         }
     }
 
@@ -258,6 +261,7 @@ impl UdpTransport {
     }
 
     fn misfit(&self, what: &str) -> SendResult {
+        Self::count_send_error();
         tracing::error!(address = %self.address, datagram_bytes = self.datagram, "one-way UDP: {what}");
         SendResult::Fatal(TransportError::Config(format!(
             "udp {}: {what}",
@@ -803,6 +807,7 @@ impl TransportSender for UdpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::core::capture::Capture;
 
     /// Repair packets that can't go cost their own message's, and everyone's once
     /// it happens a few times running.
@@ -833,6 +838,35 @@ mod tests {
             left.push((task.waiting.len(), task.waiting_bytes));
         }
         assert_eq!(left, [(9, 4500), (8, 4000), (0, 0)]);
+    }
+
+    /// A send that can't be tried again counts once, as an error.
+    #[tokio::test]
+    async fn a_send_that_fails_for_good_counts_one_error() {
+        let counted = |capture: &Capture| {
+            let of =
+                |name| capture.counted(&format!("transport_{name}_total{{transport=\"udp\"}}"));
+            (of("send_errors"), of("backpressured"))
+        };
+        let sender = UdpTransport::new(&UdpConfig {
+            address: "127.0.0.1:9".into(),
+            ..UdpConfig::default()
+        })
+        .unwrap();
+        let capture = Capture::default();
+        let recording = metrics::set_default_local_recorder(&capture);
+        std::assert_matches!(sender.misfit("too long"), SendResult::Fatal(_));
+        assert_eq!(counted(&capture), (1, 0));
+        // No task takes the message.
+        let link = Link {
+            jobs: mpsc::channel(1).0,
+            closing: CancellationToken::new(),
+            task: tokio::spawn(async {}),
+        };
+        let sent = sender.send_message(&link, vec![b"a".to_vec()]).await;
+        std::assert_matches!(sent, SendResult::Fatal(TransportError::Closed));
+        assert_eq!(counted(&capture), (2, 0));
+        drop(recording);
     }
 
     /// A message none of which left keeps no number, or the receiver would count

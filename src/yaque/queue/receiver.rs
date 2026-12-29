@@ -5,6 +5,7 @@
 //! The receiving half: reads whole entries in transactions, deleting each
 //! segment once every entry in it is committed.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,6 +56,12 @@ pub(crate) struct Receiver {
     state: QueueState,
     /// Where the open transaction started.
     committed: QueueState,
+    /// Segments passed over because their files were gone, from the committed
+    /// position on. A transaction given up brings the read back over them.
+    lost: BTreeSet<u64>,
+    /// Whether one was found gone, or there again, since the last look.
+    #[cfg(feature = "spool")]
+    has_changed: bool,
     /// The open transaction's entries, the position after each, and the
     /// records each holds.
     taken: Vec<Vec<u8>>,
@@ -109,6 +116,9 @@ impl Receiver {
             ),
             state,
             committed: state,
+            lost: BTreeSet::new(),
+            #[cfg(feature = "spool")]
+            has_changed: false,
             taken: Vec::new(),
             ends: Vec::new(),
             records: Vec::new(),
@@ -359,15 +369,28 @@ impl Receiver {
             let sealed = limit == Limit::Sealed;
             let end = match self.follower.end(limit) {
                 Err(e) if sealed && e.kind() == io::ErrorKind::NotFound && self.is_lost()? => {
-                    tracing::warn!(
-                        segment = self.state.segment,
-                        "a spool segment's file is gone; reading on from the next"
-                    );
+                    if self.lost.insert(self.state.segment) {
+                        #[cfg(feature = "spool")]
+                        {
+                            self.has_changed = true;
+                        }
+                        count("spool_segments_lost_total", self.store);
+                        tracing::warn!(
+                            segment = self.state.segment,
+                            "a spool segment's file is gone; reading on from the next"
+                        );
+                    }
                     self.end_of_segment(false);
                     continue;
                 }
                 end => end?,
             };
+            if !self.lost.is_empty() && self.lost.remove(&self.state.segment) {
+                #[cfg(feature = "spool")]
+                {
+                    self.has_changed = true;
+                }
+            }
             let left = end.saturating_sub(self.state.position);
             // The sender publishes whole entries, so a cut one in the open
             // segment is damage, and any push behind it would never be read.
@@ -623,8 +646,18 @@ impl Receiver {
         }
     }
 
+    /// Whether a segment was found gone, or there again, since this was last
+    /// asked.
+    #[cfg(feature = "spool")]
+    pub(crate) fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.has_changed)
+    }
+
+    /// Delete what was read. A lost segment's file wasn't, so one put back since
+    /// stays.
     fn remove_segments(&mut self, from: u64, to: u64) {
-        for number in from..to {
+        let lost = std::mem::take(&mut self.lost);
+        for number in (from..to).filter(|number| !lost.contains(number)) {
             let path = segment_filename(&self.base, number);
             let size = std::fs::metadata(&path).map_or_default(|m| m.len());
             match std::fs::remove_file(&path) {
@@ -640,6 +673,7 @@ impl Receiver {
                 }
             }
         }
+        self.lost = lost.into_iter().filter(|&lost| lost >= to).collect();
     }
 }
 

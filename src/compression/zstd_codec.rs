@@ -15,7 +15,7 @@ use super::limited::{over_limit, read_limited};
 
 /// Decoded bytes per input byte a frame's size claim may reserve up front.
 /// A frame claiming more is streamed, so its buffer grows with what it decodes.
-const RESERVE_PER_BYTE: usize = 64;
+pub(crate) const RESERVE_PER_BYTE: usize = 64;
 
 /// A level and the contexts, each made on first use.
 pub(super) struct Block {
@@ -83,9 +83,14 @@ pub(super) fn decoder<R: io::BufRead>(
     limit: usize,
 ) -> io::Result<::zstd::stream::read::Decoder<'static, R>> {
     let mut decoder = ::zstd::stream::read::Decoder::with_buffer(src)?;
-    let window = limit.clamp(*WINDOWS.start(), *WINDOWS.end());
-    decoder.window_log_max(window.next_power_of_two().ilog2())?;
+    decoder.window_log_max(largest_window(limit).ilog2())?;
     Ok(decoder)
+}
+
+/// The largest window a [`decoder`] with this limit takes.
+pub(crate) fn largest_window(limit: usize) -> usize {
+    let window = limit.clamp(*WINDOWS.start(), *WINDOWS.end());
+    window.next_power_of_two()
 }
 
 /// A zstd stream writer at `level` whose frames end with a content checksum.

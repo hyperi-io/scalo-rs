@@ -15,7 +15,8 @@ use super::assemble::{Limits, message_cost};
 use super::packet::{Layout, MAX_NAME, MIN_MESSAGE, MIN_PIECE, Repair, WIRE_BYTES};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::FilterRule;
-use crate::transport::ip_filter::IpFilterConfig;
+use crate::transport::in_flight::InFlightBudget;
+use crate::transport::ip_filter::{IpFilter, IpFilterConfig};
 use crate::transport::traits::FromCascade;
 
 /// The largest `max_message_bytes`: 64 MiB is 48,000 full packets of 1,400
@@ -143,8 +144,13 @@ impl UdpConfig {
         Duration::from_millis(self.repair_delay_ms).max(Duration::from_nanos(nanos))
     }
 
-    /// Whether a sender can be built from these.
-    pub(super) fn validate(&self) -> TransportResult<()> {
+    /// Whether a sender can be built from these. The rules of `filters_out` are
+    /// compiled, and checked, when it is.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` naming the setting that can't be used.
+    pub fn validate(&self) -> TransportResult<()> {
         let fail = |what: &str| Err(TransportError::Config(format!("udp: {what}")));
         let is_address = |(host, port): (&str, &str)| {
             !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
@@ -227,7 +233,8 @@ pub struct UdpListenConfig {
     /// Messages with lost packets repaired at once, each on a thread of its
     /// own. Default 2.
     pub decoders: usize,
-    /// How long `recv` waits for a first record, in ms. Default 100.
+    /// How long `recv` waits for a first record, in ms. 0 takes what is queued and
+    /// never waits. Default 100.
     pub recv_timeout_ms: u64,
     /// Inbound message filters, applied on `recv`.
     pub filters_in: Vec<FilterRule>,
@@ -278,8 +285,13 @@ impl UdpListenConfig {
         }
     }
 
-    /// The address to bind, once every setting is one that works.
-    pub(super) fn validate(&self) -> TransportResult<SocketAddr> {
+    /// The address to bind, once every setting is one that works. The rules of
+    /// `filters_in` are compiled, and checked, when a receiver is built.
+    ///
+    /// # Errors
+    ///
+    /// `TransportError::Config` naming the setting that can't be used.
+    pub fn validate(&self) -> TransportResult<SocketAddr> {
         let fail = |what: String| Err(TransportError::Config(format!("udp listen: {what}")));
         let address: SocketAddr = match self.address.parse() {
             Ok(address) => address,
@@ -304,6 +316,8 @@ impl UdpListenConfig {
                  before its records are read, and max_in_flight_bytes at least max_session_bytes"
             ));
         }
+        InFlightBudget::new(self.max_in_flight_bytes)?;
+        IpFilter::new(&self.ip_filter, "udp listen")?;
         Ok(address)
     }
 }
@@ -366,7 +380,7 @@ mod tests {
             let error = config.validate().unwrap_err().to_string();
             assert!(error.contains(named), "{named}: {error}");
         }
-        let listen: [(&str, Change<UdpListenConfig>); 11] = [
+        let listen: [(&str, Change<UdpListenConfig>); 13] = [
             ("address", |c| c.address = "host:7400".into()),
             ("max_message_bytes", |c| c.max_message_bytes = 10),
             ("max_message_bytes", |c| c.max_message_bytes = usize::MAX),
@@ -380,6 +394,10 @@ mod tests {
                 c.max_session_bytes = most_held(c.max_message_bytes) - 1;
             }),
             ("max_in_flight_bytes", |c| c.max_in_flight_bytes = 1 << 20),
+            ("is over", |c| c.max_in_flight_bytes = usize::MAX),
+            ("udp listen", |c| {
+                c.ip_filter.mode = crate::transport::IpFilterMode::Allowlist;
+            }),
         ];
         for (named, change) in listen {
             let mut config = UdpListenConfig {

@@ -23,6 +23,7 @@ use super::super::OFF_WORKER_BYTES;
 use super::super::config::CountHeaders;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
+use super::plain_size::{decoder_needs, named_size, takes_one_buffer};
 use super::tokens::Tokens;
 use super::wire::{
     Protocol, Refusal, Taken, count_too_large, is_grpc, out_of_memory, read_body, reserve,
@@ -35,17 +36,8 @@ use crate::transport::hold::hold_budget;
 use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget};
 use crate::transport::request_queue::{BodyDecoders, body_codec};
 
-/// What a repeated entry is taken to cost once decoded, in bytes: about a
-/// `LogRecord` or a `Span`. An attribute costs less.
-const ENTRY_BYTES: usize = 256;
-
-/// The entries a list is charged beside those in it: a `Vec`'s first one makes
-/// room for four.
-const LIST_ENTRIES: usize = 3;
-
-/// How many times its size a zstd body is first taken to be, where a gzip one
-/// ends with its size. One that is larger is decompressed again with the whole
-/// of `max_body_bytes` reserved.
+/// How many times its size a zstd body that names none is first taken to be. One
+/// that is larger is decompressed again, held to the most it may be.
 const EXPANSION: usize = 16;
 
 /// The codings a request's body may have, in `grpc-accept-encoding`'s form.
@@ -77,6 +69,9 @@ pub struct OtlpRequest {
     pub export: OtlpExport,
     /// The request's headers, gRPC metadata included.
     pub headers: HeaderMap,
+    /// What the app's own layers and server left with the request, such as who
+    /// a layer found it to be from. An [`OtlpPeer`] is in `peer` instead.
+    pub extensions: http::Extensions,
     /// Who sent it.
     pub peer: OtlpPeer,
     /// The id of the bearer token it came with. `None` when none is asked for.
@@ -186,6 +181,9 @@ impl OtlpAnswer {
 /// to send again, so records stored after that come twice.
 pub trait OtlpHandler: Send + Sync + 'static {
     /// Take `request`, and say what became of it.
+    ///
+    /// It runs in the request's own task, inside the app's layers, so a
+    /// task-local one of them set can be read here.
     fn receive(&self, request: OtlpRequest) -> impl Future<Output = OtlpAnswer> + Send;
 }
 
@@ -469,6 +467,7 @@ impl<H: OtlpHandler> Inner<H> {
         let request = OtlpRequest {
             export,
             headers: parts.headers,
+            extensions: parts.extensions,
             peer,
             token_id,
             deadline,
@@ -492,11 +491,11 @@ impl<H: OtlpHandler> Inner<H> {
         in_flight: InFlight,
     ) -> Result<(OtlpExport, usize, InFlight), Refusal> {
         if codec == Codec::None && body.len() < OFF_WORKER_BYTES {
-            return self.decode_now(signal, protocol, codec, body, in_flight);
+            return self.decode_now(signal, protocol, codec, in_flight, body);
         }
         let inner = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            inner.decode_now(signal, protocol, codec, body, in_flight)
+            inner.decode_now(signal, protocol, codec, in_flight, body)
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
@@ -507,8 +506,9 @@ impl<H: OtlpHandler> Inner<H> {
         signal: OtlpSignal,
         protocol: Protocol,
         codec: Codec,
-        body: Bytes,
+        // Goes after the body, which it is for.
         mut in_flight: InFlight,
+        body: Bytes,
     ) -> Result<(OtlpExport, usize, InFlight), Refusal> {
         let message = if codec == Codec::None {
             body
@@ -529,16 +529,12 @@ impl<H: OtlpHandler> Inner<H> {
         };
         let counted =
             count_entries(signal, encoding, &message, self.max_entries).map_err(refused)?;
-        let entries = counted
-            .lists
-            .saturating_mul(LIST_ENTRIES)
-            .saturating_add(counted.entries);
         // The decoder copies every string and byte field out of the message.
         let bytes = message.len();
-        let decoded = entries.saturating_mul(ENTRY_BYTES).saturating_add(bytes);
-        reserve(&mut in_flight, decoded, BytesKind::ToAllocate)?;
-        let export = OtlpExport::decode_counted(signal, encoding, &message).map_err(refused)?;
-        drop(message);
+        let decoded = counted.held.saturating_add(bytes);
+        let most = decoded.saturating_add(counted.moved);
+        reserve(&mut in_flight, most, BytesKind::ToAllocate)?;
+        let export = OtlpExport::decode_counted(signal, encoding, message).map_err(refused)?;
         in_flight.shrink_to(decoded);
         Ok((export, bytes, in_flight))
     }
@@ -553,23 +549,30 @@ impl<H: OtlpHandler> Inner<H> {
         use std::io::ErrorKind;
 
         let sent = in_flight.bytes();
-        // What the budget could hold beside the body as sent.
-        let most = self
-            .max_body_bytes
-            .min(self.budget.max_bytes().saturating_sub(sent));
-        let named = match (codec, body.last_chunk()) {
-            // A gzip body ends with its size. One that lies costs a second try.
-            (Codec::Gzip, Some(size)) => usize::try_from(u32::from_le_bytes(*size)).ok(),
-            _ => None,
-        };
+        let invalid = |e: std::io::Error| Refusal::Invalid(format!("the {codec} body: {e}"));
+        let decoder = decoder_needs(codec, body, self.max_body_bytes).map_err(invalid)?;
+        // What the budget could hold beside the body as sent. The text's old buffer,
+        // half of the new one, is there while it moves. One buffer never does.
+        let left = self.budget.max_bytes().saturating_sub(sent);
+        let fits = self.max_body_bytes.min(left);
+        let named = named_size(codec, body);
+        let whole = named
+            .filter(|&size| size <= fits && takes_one_buffer(codec, body, size))
+            .unwrap_or_default();
+        let most = fits.min(left / 3 * 2).max(whole);
+        // A size that lies costs a second try.
         let guess = named
             .unwrap_or_else(|| body.len().saturating_mul(EXPANSION))
+            .max(decoder.limit)
             .clamp(OFF_WORKER_BYTES.min(most), most);
         let limits = [guess, most];
         let tries = if guess == most { 1 } else { 2 };
         for &limit in limits.iter().take(tries) {
             in_flight.shrink_to(sent);
-            reserve(in_flight, limit, BytesKind::ToAllocate)?;
+            // One that needs more than the budget gets all of it, alone. With none
+            // left, one byte is still asked for, and refused.
+            let needed = (decoder.bytes + limit + limit.div_ceil(2)).min(left.max(1));
+            reserve(in_flight, needed, BytesKind::ToAllocate)?;
             match self.decoders.decode(codec, body, limit) {
                 Ok(plain) => {
                     in_flight.shrink_to(sent + plain.capacity());
@@ -577,7 +580,7 @@ impl<H: OtlpHandler> Inner<H> {
                 }
                 Err(e) if e.kind() == ErrorKind::FileTooLarge => {}
                 Err(e) if e.kind() == ErrorKind::OutOfMemory => return Err(out_of_memory()),
-                Err(e) => return Err(Refusal::Invalid(format!("the {codec} body: {e}"))),
+                Err(e) => return Err(invalid(e)),
             }
         }
         let reason = if most == self.max_body_bytes {

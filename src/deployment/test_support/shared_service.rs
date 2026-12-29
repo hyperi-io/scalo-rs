@@ -651,6 +651,12 @@ fn pull_with(
 /// Start attempts for a container whose host port another process took.
 const START_ATTEMPTS: u32 = 3;
 
+/// Whether `docker start`'s error is a host port that something else has.
+#[must_use]
+pub fn port_is_taken(said: &str) -> bool {
+    said.contains("port is already allocated") || said.contains("address already in use")
+}
+
 /// Start the created container `name` through `run`. The daemon picks a free host
 /// port on each start and can lose it to another process before it binds, so
 /// that failure alone is tried again, [`START_ATTEMPTS`] times in all.
@@ -658,7 +664,7 @@ fn start_with(name: &str, mut run: impl FnMut(&[&str]) -> Output) -> Output {
     let mut attempt = 1;
     loop {
         let out = run(&["start", name]);
-        let is_port_taken = String::from_utf8_lossy(&out.stderr).contains("address already in use");
+        let is_port_taken = port_is_taken(&String::from_utf8_lossy(&out.stderr));
         if out.status.success() || !is_port_taken || attempt == START_ATTEMPTS {
             return out;
         }
@@ -1242,9 +1248,11 @@ mod tests {
     #[test]
     fn a_start_that_lost_its_port_is_retried() {
         let taken = "failed to listen on TCP socket: address already in use";
+        let allocated = "Bind for 127.0.0.1:32768 failed: port is already allocated";
         for (case, failing, stderr, want_starts, is_started) in [
             ("a free port", 0, taken, 1, true),
             ("one lost port", 1, taken, 2, true),
+            ("a port of another container", 1, allocated, 2, true),
             ("every port lost", usize::MAX, taken, 3, false),
             ("another fault", 1, "no such image", 1, false),
         ] {

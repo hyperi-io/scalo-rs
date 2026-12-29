@@ -55,7 +55,7 @@ mod lz4_codec;
 #[cfg(feature = "compression-snappy")]
 mod snappy_codec;
 #[cfg(feature = "compression")]
-mod zstd_codec;
+pub(crate) mod zstd_codec;
 
 #[cfg(all(feature = "compression", feature = "tokio"))]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "compression", feature = "tokio"))))]

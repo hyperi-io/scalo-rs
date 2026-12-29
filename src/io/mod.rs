@@ -59,6 +59,12 @@ pub use config::{
     DEFAULT_SPOOL_ROOT, FileMode, FileWriteOptions, FileWriterConfig, ROTATED_ACCEPTS,
     RotatedNaming, RotationPeriod,
 };
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+pub(crate) use durable::is_full;
 pub use durable::write_durable;
 #[cfg(all(feature = "transport-signed-files", unix))]
 pub(crate) use lock::lock_dir;
