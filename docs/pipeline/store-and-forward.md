@@ -82,7 +82,7 @@ let gather = Gather::new(64 * 1024 * 1024, Duration::from_secs(60));
 let relay = StoreForward::open_gathering(&config, Arc::new(sender), gather).await?;
 ```
 
-A block goes once that many encoded bytes are synced, with the entries that fit in them, or once its oldest records have waited that long. What the queue holds at open goes at once. The bytes are from `max_block_bytes` to 64 MiB, at most half of `max_size_bytes`, and all in memory while they're sent.
+A block goes once that many encoded bytes are synced, with the entries that fit in them. It goes sooner when that long has passed since its oldest records were synced. What the queue holds at open goes at once. The bytes are from `max_block_bytes` to 64 MiB, at most half of `max_size_bytes`, and all in memory while they're sent.
 
 ---
 

@@ -56,6 +56,7 @@
 //! | **Syslog** | Yes | Yes | RFC 5424 and 3164 over TCP, TLS and UDP, and RELP to send |
 //! | **UDP** | Yes | Yes | One way, for a network with no path back |
 //! | **OTLP** | Yes | Yes | Log records over gRPC or HTTP, from and to OpenTelemetry |
+//! | **Signed files** | Yes | Yes | A link that takes only files one way, as a data diode does |
 //! | **Custom** | Yes | No | A sender the app registers with [`register_sender`] |
 //!
 //! ## Example
@@ -267,3 +268,9 @@ pub use otlp::{OtlpListenConfig, OtlpReceiver, OtlpReceiverBuilder, OtlpToken};
 pub use ip_filter::{IpFilterConfig, IpFilterMode};
 #[cfg(feature = "transport-udp")]
 pub use udp::{UdpConfig, UdpListenConfig, UdpReceiver, UdpToken, UdpTransport};
+
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub use signed_files::{
+    SignedFileGap, SignedFileReceiver, SignedFileSender, SignedFileSite, SignedFileState,
+    SignedFileToken, SignedFilesConfig, SignedFilesListenConfig,
+};

@@ -27,8 +27,8 @@ transport:
 
 - `Ok` from a send means every record is in a file synced to the sender's disk, or was dropped by a rule in `filters_out`. Nothing says that a file arrived.
 - The reader gives out a record only from a file its site signed. It checks a private copy, so a file changed while it's read is never used.
-- Every file has a number. The reader names each number that never came or came damaged.
-- Delivery is at least once. A restart, a record released as `Errored` or a restored backup can bring a whole file again.
+- Every file has a number. The reader names each one missing or damaged, up to the highest number a file or signed list has shown it.
+- A file the reader can use is delivered at least once. A restart, a record released as `Errored` or a restored backup can bring the whole file again.
 - The files are signed and not encrypted. Who can read the folder can read the records.
 
 ---
@@ -45,15 +45,15 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 | `pickup_path` | - | a folder each file is copied to once |
 | `max_unpacked_bytes` | 268435456 | most bytes in a file, before compression |
 | `keep_hours` | 72 | how long a file stays in `outbox/` |
-| `max_kept_bytes` | - | most bytes of files in `outbox/`, its lists not counted, the oldest files going first |
+| `max_kept_bytes` | - | most bytes of files in `outbox/`, the oldest going first |
 | `list_interval_ms` | 3600000 | how often it lists what it has sent |
 | `filters_out` | - | outbound filters |
 
 - A copy job reads `path/outbox/`, in any order and as often as you like, and removes nothing. For a tool that takes files away, set `pickup_path`.
-- The sender keeps `max_unpacked_bytes` of the disk for the next file. On a full disk a send answers `RetryAfter`.
-- `max_kept_bytes` is checked before each send, so a block's own files can pass it.
+- The sender keeps `max_unpacked_bytes` of the disk for the next file, where the filesystem can hold space. On a full disk a send answers `RetryAfter`.
+- `max_kept_bytes` is checked before each send, so a block's own files can pass it. The signed lists don't count.
 - With `pickup_path` set, a file stays until it's copied there. While `max_kept_bytes` is full of files not copied yet, a send answers `RetryAfter` too.
-- A record over `max_unpacked_bytes` is dead-lettered (`FilteredDlq`).
+- A record whose line in the file is over `max_unpacked_bytes` is dead-lettered (`FilteredDlq`).
 - A signed list goes out each `list_interval_ms` and at `close`. It shows the reader files that never came after the last one that did.
 - Two senders never share a `site` or a `path`.
 - Never restore `path` from a backup. Start with an empty one, then accept the new start at the reader.
@@ -62,7 +62,7 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 
 ## Receiving
 
-Each record arrives as it was sent, key, headers and timestamp included. The reader sets the `site` header itself and drops any the record came with. A file is finished once every record in it is released, so the reader needs acknowledgements on, which is the default.
+Each record arrives as it was sent, key, headers and timestamp included. The reader sets the `site` header itself and drops any the record came with. A file is finished once every record in it is released, and one released as `Errored` brings the whole file again. So the reader needs acknowledgements on, which is the default.
 
 | `signed_files.listen` key | Default | What it does |
 | --- | --- | --- |
@@ -70,9 +70,9 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `state_path` | required | what has been read, on a volume that outlives the pod |
 | `sites` | required | each site's public key file, in PEM |
 | `scan_interval_ms` | 1000 | how often it looks at the folder |
-| `settle_ms` | 3600000 | how long a file has to arrive before it's missing |
+| `settle_ms` | 3600000 | how long after the reader hears of a file it's missing |
 | `quiet_ms` | 7200000 | how old a site's newest list can be |
-| `max_open_files` | 4 | files read at once, half of them for one site |
+| `max_open_files` | 4 | files read at once, half of them (rounded up) for one site |
 | `max_record_bytes` | 16777216 | largest record as a line of the file |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 | `filters_in` | - | inbound filters |
@@ -81,7 +81,7 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 - A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
 - A record's line is JSON. A payload that isn't text takes a third more than its size, and text that isn't JSON on one line up to six times. One line over `max_record_bytes` makes the whole file `Invalid`, so keep the sender's records under it.
 - A file that fails is tried again after a second and then up to 10 minutes apart, or as soon as it changes.
-- The reader never deletes from the folder. `finished` gives the numbers you can delete, and leaves out one whose file here has other content still to be read.
+- The reader never deletes from the folder. `finished` gives the numbers you can delete. It leaves out one whose file here has other content still to be read, once the reader has looked at that file. So delete nothing of a site whose `path` went back to an old copy until its new files are read.
 
 ---
 
@@ -93,7 +93,8 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | --- | --- |
 | `Absent`, `Incomplete`, `Damaged` | copy the file again from the site's `outbox/` |
 | `Invalid` | an older reader, or a record over `max_record_bytes` |
-| `Failed`, `InHand` | the app hasn't released its records |
+| `Failed` | a record failed or this copy can't be read. It's tried again |
+| `InHand` | the app hasn't released all its records |
 
 - A file the site no longer has is lost. `close_gap` takes its number off the list with your reason. The file is still read if it comes later.
 - A site whose sender starts again with an empty `path` counts from 1 under a new generation. Its files are read at once. `accept_generation` says you meant it.

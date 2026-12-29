@@ -541,6 +541,55 @@ async fn a_gathering_queue_sends_its_backlog_at_once() {
     }
 }
 
+/// New records behind an entry that turns out not to be records go without more
+/// coming.
+#[tokio::test]
+async fn an_entry_that_is_not_records_keeps_none_behind_it_waiting() {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+
+    let payloads = ["1", "2", "3", "4"].map(|digit| digit.repeat(LONGEST));
+    let each = encoded_len(&record(&payloads[0]));
+    for damaged in 0..2 {
+        let dir = tempdir().unwrap();
+        // The frame that an entry as long gets in a queue of its own.
+        let other = dir.path().join("other");
+        let mut spool = Spool::open(quick(&other).spool()).await.unwrap();
+        spool.push(&vec![0xff; each]).await.unwrap();
+        spool.close().await.unwrap();
+        let frame = tokio::fs::read(other.join("0.q")).await.unwrap();
+
+        let queue = dir.path().join("queue");
+        let config = StoreForwardConfig {
+            max_block_bytes: 4 * each as u64,
+            ..quick(&queue)
+        };
+        let far = FarEnd::new(true);
+        let gather = Gather::new(config.max_block_bytes, HOUR);
+        let relay = StoreForward::open_gathering(&config, Arc::clone(&far), gather);
+        let relay = relay.await.unwrap();
+        for payload in &payloads[..3] {
+            relay.store(&[record(payload)]).await.unwrap();
+        }
+        let mut segment = tokio::fs::File::options()
+            .write(true)
+            .open(queue.join("0.q"))
+            .await
+            .unwrap();
+        let at = SeekFrom::Start((damaged * frame.len()) as u64);
+        segment.seek(at).await.unwrap();
+        segment.write_all(&frame).await.unwrap();
+        segment.flush().await.unwrap();
+        // The fourth fills the block.
+        relay.store(&[record(&payloads[3])]).await.unwrap();
+
+        let mut want = payloads.to_vec();
+        want.remove(damaged);
+        assert_eq!(far.stored(3).await, want, "entry {damaged}");
+        assert_eq!(set_aside(&queue).len(), 1);
+    }
+}
+
 /// A block too slow for the timeout, or for the sender's own, goes again in
 /// halves, and one record by itself with longer.
 #[tokio::test]

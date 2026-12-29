@@ -294,7 +294,7 @@ impl SignedFileReceiver {
     }
 
     /// The files that sites signed for and that haven't been read `settle_ms`
-    /// after. The site copies those again from its `outbox/`, or a person closes
+    /// after this side heard of them. The site copies those again from its `outbox/`, or a person closes
     /// the gap.
     ///
     /// # Errors

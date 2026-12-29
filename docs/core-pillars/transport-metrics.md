@@ -10,8 +10,6 @@ The transport layer counts both events and bytes in both directions. All carry t
 
 Bytes are payload bytes, summed `payload.len()`. HTTP counts the framed body, compressed when it sends and decompressed when it receives. OTLP counts payloads when it sends, and the whole request, decompressed, when it receives. UDP counts payloads when it sends and whole messages when it receives, so compare its records. Syslog counts the formatted message bytes. A gRPC `RouteBatch` send also labels `transport_sent_total` with `path="batch"`.
 
-The table lists each series with its direction.
-
 | Metric | Direction | Meaning |
 | --- | --- | --- |
 | `transport_sent_total` | egress | events written to the wire |
@@ -118,7 +116,7 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 
 ## Size limits
 
-- `transport_message_too_large_total` (`transport`, and `reason` for OTLP) counts records over a transport's size ceiling. A `send` of such a record answers `FilteredDlq`.
+- `transport_message_too_large_total` (`transport`, and `reason` for OTLP) counts records over a transport's size ceiling, and OTLP requests over a limit. A `send` of such a record answers `FilteredDlq`.
 - `transport_truncated_total` (`transport`) counts messages cut to a sender's size ceiling and sent. Syslog over UDP counts a message over `max_message_bytes`.
 
 ### Too-large records by backend
@@ -129,14 +127,14 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 - OTLP counts a request received over a limit, not a record. A `reason` label names the limit: `body_bytes`, `entries` or `in_flight_bytes`.
 - Syslog counts a message over `max_message_bytes` on TCP, TLS or RELP, and the syslog receiver a TCP or TLS message over `listen.max_message_bytes`, which it skips.
 - UDP counts a record that doesn't fit in one message.
-- Signed files count a record over `max_unpacked_bytes`.
+- Signed files count a record whose line in the file is over `max_unpacked_bytes`.
 
 ---
 
 ## Held acknowledgements
 
 - `transport_ack_held` and `transport_ack_held_bytes` (`transport`) count records whose acknowledgement is held and their bytes, a gRPC record's key and headers included. For `Tickets` it counts requests.
-- `transport_ack_oldest_held_seconds` (`transport`) is the age of the oldest of them, 0 with none. A file source knows no bytes or age, so both stay 0. It rises with no traffic, so one stuck record shows beside a busy source.
+- `transport_ack_oldest_held_seconds` (`transport`) is the age of the oldest of them, 0 with none. File and signed-files sources know no bytes or age, so both stay 0. It rises with no traffic, so one stuck record shows beside a busy source.
 - These and `transport_ack_withheld` are read at each scrape, and every `metrics.update_interval_secs` for an OTLP push. Sources with one label add up, and the oldest of them sets the age.
 - `transport_ack_withheld` (`transport`) counts Kafka offsets released `Errored` and still held. Each pins its partition's commit until a restart or a revoke, so alert on it staying above 0.
 - `transport_ack_released_total` (`transport`, `outcome`) counts releases, by merged status: records for Kafka, requests for gRPC, HTTP, OTLP and `Tickets`.
@@ -144,4 +142,4 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 - `transport_ack_refused_total` (`transport`, `reason`) counts requests refused before their acknowledgement was held.
 - `transport_redelivered_total` counts sends retried after a held response ran out of budget. See [Retries and redelivery](#retries-and-redelivery).
 
-Kafka emits the `transport_ack_*` series once armed. An armed gRPC, HTTP or OTLP receiver emits them with `transport="grpc"`, `transport="http"` or `transport="otlp"`, from admission to release. `transport_ack_held` counts their records, and the counters one a request. The bytes go back when the answer goes out, so a record not released by then stays in `transport_ack_held` with no bytes. Their outcomes and refusal reasons are in [backends-grpc-holds.md](../transport/backends-grpc-holds.md#tokens-and-counters). An OTLP receiver has no `pressure` reason there: a request shed under pressure counts in `transport_backpressured_total` with `reason="pressure"`. A file source with acknowledgements on has the held gauges, as `transport="file"`. `Tickets` emits them for an app's own listener, under the name it was given.
+Kafka emits the `transport_ack_*` series once armed. An armed gRPC, HTTP or OTLP receiver emits them with `transport="grpc"`, `transport="http"` or `transport="otlp"`, from admission to release. `transport_ack_held` counts their records, and the counters one a request. The bytes go back when the answer goes out, so a record not released by then stays in `transport_ack_held` with no bytes. Their outcomes and refusal reasons are in [backends-grpc-holds.md](../transport/backends-grpc-holds.md#tokens-and-counters). An OTLP receiver has no `pressure` reason there: a request shed under pressure counts in `transport_backpressured_total` with `reason="pressure"`. A file source with acknowledgements on has the held gauges, as `transport="file"`, and so does a signed-files one, as `transport="signed-files"`. `Tickets` emits them for an app's own listener, under the name it was given.

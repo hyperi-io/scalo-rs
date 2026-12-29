@@ -12,9 +12,9 @@ Every transport states what its `Ok` proves, through `TransportBase::delivery_gu
 
 | Guarantee | `Ok` means | Built-ins |
 | --- | --- | --- |
-| `Acknowledged` | the destination answered | Kafka, gRPC, HTTP, OTLP, memory |
-| `Written` | written and flushed here, no answer | file, pipe |
-| `FireAndForget` | handed off, no flush, no answer | Kafka with `acks=0` |
+| `Acknowledged` | the destination answered | Kafka, gRPC, HTTP, OTLP, memory, syslog over RELP |
+| `Written` | written and flushed here, no answer | file, pipe, signed files, syslog over TCP or TLS |
+| `FireAndForget` | handed off, no flush, no answer | Kafka with `acks=0`, UDP, syslog over UDP |
 
 The config's `delivery` key is the weakest guarantee the factory accepts: `ack` (the default), `flush` or `none`. A sender below it is refused at build, and the error names the setting that would accept it:
 

@@ -78,7 +78,9 @@ impl Link {
             .filter(|name| is_copied(name))
         {
             let name = name.to_string();
-            fs::copy(outbox.join(&name), self.path("in").join(&name)).unwrap();
+            // A new file, whose stamp isn't that of the one it replaces.
+            fs::copy(outbox.join(&name), self.path("part")).unwrap();
+            fs::rename(self.path("part"), self.path("in").join(&name)).unwrap();
         }
     }
 
@@ -91,12 +93,16 @@ impl Link {
     }
 
     fn reader(&self, settle: Duration) -> Reader {
+        self.reader_with(settle, LONG, 4)
+    }
+
+    fn reader_with(&self, settle: Duration, quiet: Duration, max_open_files: usize) -> Reader {
         let settings = Settings {
             folder: self.path("in"),
             state_path: self.path("state"),
             settle,
-            quiet: LONG,
-            max_open_files: 4,
+            quiet,
+            max_open_files,
             max_record_bytes: 4096,
         };
         let keys = self.sites.iter();
@@ -389,6 +395,51 @@ fn finished_files_hold_up_no_new_one() {
     let mut given = given.expect("the other content is never compared");
     assert_eq!(numbers(&given), [70]);
     assert_eq!(payloads(given.remove(0)), ["y0", "y1", "y2"]);
+
+    // Nor do they when each is copied again after it was compared.
+    drop(reader);
+    let mut reader = link.reader(LONG);
+    for _ in 0..2 {
+        drain(&mut reader);
+    }
+    sender.put(&block("z")).unwrap();
+    link.copy("a", |name| name.number != 70);
+    assert_eq!(numbers(&look(&mut reader)), [71]);
+}
+
+/// A list from a site whose clock is ahead still gets old.
+#[cfg(feature = "metrics")]
+#[test]
+fn a_site_whose_clock_is_ahead_still_becomes_quiet() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let link = Link::new(&["a"]);
+    let mut sender = link.sender("a");
+    sender.put(&block("x")).unwrap();
+    sender.list().unwrap();
+    link.copy("a", |_| true);
+    let mut reader = link.reader(LONG);
+    drain(&mut reader);
+    let start = format!("a.{}", reader.sites()[0].generation);
+    drop(reader);
+    let book = link.path("state").join(start).join("book.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&book).unwrap()).unwrap();
+    let ahead = saved["list"]["time_ms"].as_i64().unwrap() + 86_400_000;
+    saved["list"]["time_ms"] = ahead.into();
+    fs::write(&book, saved.to_string()).unwrap();
+
+    for (quiet, want) in [(LONG, 0.0), (NONE, 1.0)] {
+        let mut reader = link.reader_with(LONG, quiet, 4);
+        assert_eq!(reader.sites()[0].listed_ms, Some(ahead));
+        std::thread::sleep(Duration::from_millis(5));
+        let recorder = DebuggingRecorder::new();
+        let shown = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || reader.report());
+        let mut shown = shown.snapshot().into_vec().into_iter();
+        let gauge = shown.find(|(key, ..)| key.key().name() == "signed_files_site_quiet");
+        let (.., value) = gauge.expect("the gauge");
+        assert_eq!(value, DebugValue::Gauge(f64::into(want)), "{quiet:?}");
+    }
 }
 
 /// A file whose data came late is read once it's here, however many newer ones
@@ -400,15 +451,24 @@ fn a_file_that_failed_waits_for_no_backlog() {
     for _ in 0..80 {
         sender.put(&block("x")).unwrap();
     }
-    link.copy("a", |name| name.number > 1 || name.part == Part::Manifest);
-    let mut reader = link.reader(LONG);
-    let first = look(&mut reader);
-    assert_eq!(numbers(&first), [2, 3]);
-    for checked in first {
-        finish(&mut reader, checked);
+    // A site can have half the files that are out.
+    for (max_open_files, want) in [(4, &[2, 3][..]), (2, &[2])] {
+        for file in fs::read_dir(link.path("in")).unwrap() {
+            fs::remove_file(file.unwrap().path()).unwrap();
+        }
+        link.copy("a", |name| name.number > 1 || name.part == Part::Manifest);
+        let mut reader = link.reader_with(LONG, LONG, max_open_files);
+        let first = look(&mut reader);
+        assert_eq!(numbers(&first), want);
+        for checked in first {
+            finish(&mut reader, checked);
+        }
+        link.copy("a", |name| name.number == 1);
+        let next = numbers(&look(&mut reader));
+        assert!(next.contains(&1), "{max_open_files}: {next:?}");
+        drop(reader);
+        fs::remove_dir_all(link.path("state")).unwrap();
     }
-    link.copy("a", |name| name.number == 1);
-    assert!(numbers(&look(&mut reader)).contains(&1));
 }
 
 /// A finished number is for removal unless its file in the folder is another one,

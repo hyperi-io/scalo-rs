@@ -168,7 +168,7 @@ impl NoRoom {
         }
     }
 
-    /// [`Never`](Self::Never).
+    /// It can't fit however long the sender waits, so it has to send less at once.
     pub fn never(message: impl Into<Cow<'static, str>>) -> Self {
         Self::Never {
             message: message.into(),

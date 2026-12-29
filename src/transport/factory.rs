@@ -1998,7 +1998,8 @@ impl AnyReceiver {
     /// - **UDP**: built with `with_pressure` as well, so a message that begins
     ///   while the latch holds is lost, and counted.
     ///
-    /// Backends with no inbound brake the governor works (memory, pipe, file)
+    /// Backends with no inbound brake the governor works (memory, pipe, file,
+    /// signed files)
     /// construct exactly as in
     /// [`from_transport_config`](Self::from_transport_config). The byte-budget
     /// lever reaches them through the governed driver.
@@ -2120,7 +2121,8 @@ impl AnyReceiver {
             }
 
             // No inbound brake, so built as without a governor. The byte budget reaches
-            // these through the governed driver.
+            // these through the governed driver. A transport that isn't built in gets its
+            // error here too.
             _ => Self::from_transport_config(config).await,
         }
     }

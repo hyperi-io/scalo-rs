@@ -353,12 +353,12 @@ fn a_limit_under_a_block_keeps_the_whole_block() {
         let last = outbox.last();
         assert_eq!(numbers(), [last - 2, last - 1, last], "copied to {mark}");
         copied.store(last - 1, Ordering::Relaxed);
-        std::assert_matches!(outbox.put(&block("b")), Err(Stop::NoRoom));
+        std::assert_matches!(outbox.put(&block("b")), Err(Stop::NotPickedUp));
         assert_eq!((numbers(), outbox.last()), (vec![last], last));
         // A restart counts them the same.
         drop(outbox);
         outbox = site.open_with(settings(), &copied).unwrap();
-        std::assert_matches!(outbox.put(&block("b")), Err(Stop::NoRoom));
+        std::assert_matches!(outbox.put(&block("b")), Err(Stop::NotPickedUp));
         copied.store(last, Ordering::Relaxed);
     }
 }
@@ -411,7 +411,7 @@ fn files_go_once_old_or_over_the_limit_and_copied() {
         }
         let is_full = is_limited && first_left < 3;
         let put = outbox.put(&block("d"));
-        assert_eq!(matches!(put, Err(Stop::NoRoom)), is_full, "{put:?}");
+        assert_eq!(matches!(put, Err(Stop::NotPickedUp)), is_full, "{put:?}");
         assert_eq!(outbox.last(), if is_full { 3 } else { 4 });
     }
 }
@@ -502,6 +502,46 @@ fn a_listing_with_a_hole_is_read_again() {
         let want: &[u64] = if is_newest { &[2] } else { &[2, 3] };
         assert_eq!(got, want, "without {hidden}");
     }
+}
+
+/// A stop between the two removals of a file leaves its data, which goes at the
+/// next open.
+#[test]
+fn data_whose_manifest_is_gone_is_removed() {
+    for number in 1..=2 {
+        let site = Site::new();
+        let mut outbox = site.open();
+        outbox.put(&block("a")).unwrap();
+        outbox.put(&block("b")).unwrap();
+        drop(outbox);
+        let dir = site.path("files/outbox");
+        let there = names(&dir).unwrap();
+        let is_manifest = |name: &&Name| name.number == number && name.part == Part::Manifest;
+        let manifest = there.iter().find(is_manifest).unwrap();
+        fs::remove_file(dir.join(manifest.to_string())).unwrap();
+        assert_eq!(site.open().last(), 2);
+        let left = names(&dir).unwrap();
+        assert!(left.iter().all(|name| name.number != number), "{left:?}");
+    }
+}
+
+/// A link that another user puts in the pickup folder, under the name a copy is
+/// written as, has nothing written to the file it names.
+#[test]
+fn a_link_in_the_pickup_folder_is_not_written_through() {
+    let site = Site::new();
+    let (to, other) = (site.path("pickup"), site.path("other"));
+    fs::create_dir(&to).unwrap();
+    fs::write(&other, "kept").unwrap();
+    let copied = Arc::new(AtomicU64::new(0));
+    let mut outbox = site.open_with(site.settings(), &copied).unwrap();
+    outbox.put(&block("a")).unwrap();
+    for name in names(&site.path("files/outbox")).unwrap() {
+        std::os::unix::fs::symlink(&other, to.join(format!(".{name}.tmp"))).unwrap();
+    }
+    outbox.pickup(to.clone()).unwrap().run().unwrap();
+    assert_eq!(fs::read(&other).unwrap(), b"kept");
+    assert!(site.read(&to).into_keys().eq([1]));
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file

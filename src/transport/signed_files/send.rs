@@ -47,7 +47,8 @@ type Files = Arc<Mutex<Option<Outbox>>>;
 /// Writes records to numbered, signed files. Build it from a
 /// [`SignedFilesConfig`].
 ///
-/// `Ok` means every record is in a file that is synced to this disk.
+/// `Ok` means every record is in a file that is synced to this disk, or was
+/// dropped by a rule in `filters_out`.
 pub struct SignedFileSender {
     files: Files,
     max_unpacked: usize,
@@ -197,7 +198,7 @@ impl SignedFileSender {
         };
         tracing::warn!(error = %stop, "signed files: a block could not be written");
         match stop {
-            Stop::NoRoom => SendResult::RetryAfter(NO_ROOM_WAIT),
+            Stop::NoRoom | Stop::NotPickedUp => SendResult::RetryAfter(NO_ROOM_WAIT),
             Stop::Disk(_) => SendResult::Backpressured,
             Stop::Transport(e) if e.is_undeliverable() => SendResult::Reject(e),
             Stop::Transport(e) => SendResult::Fatal(e),

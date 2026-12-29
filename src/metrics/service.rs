@@ -114,7 +114,7 @@ impl ServiceMetrics {
                 .labels(&transport),
                 Series::counter(
                     "transport_message_too_large_total",
-                    "Records over a sender's size ceiling, and OTLP requests over a receiver's limit, named by reason",
+                    "Records over a sender's or receiver's size ceiling, and OTLP requests over a limit, named by reason",
                 )
                 .labels(&["transport", "reason"]),
                 Series::counter(

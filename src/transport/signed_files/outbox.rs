@@ -12,6 +12,7 @@
 //! - `staged/`: files being made, which nothing outside reads
 //! - `outbox/`: finished files, for a copy job to read
 //! - `reserve`: disk space held for the next file
+//! - `picked_up.json`: the last number copied to `pickup_path`
 //!
 //! A number has one content, ever. A file is whole and synced in `staged/`
 //! first, then `state.json` takes its number and hash, then it moves to
@@ -52,9 +53,10 @@ const KEPT_LISTS: u64 = 48;
 /// Why a block didn't become files.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Stop {
-    /// The disk is full, or `max_kept_bytes` holds files nobody has picked up.
     #[error("the disk has no room for the next file")]
     NoRoom,
+    #[error("`max_kept_bytes` is full of files not yet copied to `pickup_path`")]
+    NotPickedUp,
     #[error(transparent)]
     Disk(io::Error),
     #[error(transparent)]
@@ -253,7 +255,7 @@ impl Outbox {
         // Before the first file and not between them, so none of the block goes.
         self.prune()?;
         if self.is_over() {
-            return Err(Stop::NoRoom);
+            return Err(Stop::NotPickedUp);
         }
         while !records.is_empty() {
             let written = self.write_file(records)?;

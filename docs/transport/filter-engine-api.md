@@ -67,6 +67,7 @@ Every transport backend builds the engine at construction time from its own conf
 - Syslog: [src/transport/syslog/mod.rs](../../src/transport/syslog/mod.rs)
 - OTLP: [src/transport/otlp/](../../src/transport/otlp/)
 - UDP: [src/transport/udp/](../../src/transport/udp/)
+- Signed files: [src/transport/signed_files/](../../src/transport/signed_files/)
 
 `PipeTransport::new` returns the transport rather than a `Result`, so a rule that fails to compile cannot fail its constructor. The pipe starts unhealthy instead: `send` returns `SendResult::Fatal` and `recv` returns `TransportError::Config`, both carrying the compile error, until it is rebuilt with valid rules. `AnySender` and `AnyReceiver` fail construction on the same rule, as for every other backend.
 

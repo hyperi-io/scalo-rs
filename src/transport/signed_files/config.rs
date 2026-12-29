@@ -23,7 +23,7 @@ use crate::transport::traits::FromCascade;
 /// files, as `type: signed-files`.
 ///
 /// `Ok` means the file is on this disk. Nothing says it arrived, so a sender
-/// needs `delivery: flush` beside it.
+/// needs `delivery: flush` or `none` beside it.
 ///
 /// ```yaml
 /// transport:
@@ -54,7 +54,8 @@ pub struct SignedFilesConfig {
     pub pickup_path: Option<PathBuf>,
     /// The most a file holds before compression. A block over it is cut into
     /// several files and a record over it is dead-lettered. The sender keeps
-    /// this much of the disk for the next file. Default 268435456.
+    /// this much of the disk for the next file, where the filesystem can hold
+    /// space. Default 268435456.
     pub max_unpacked_bytes: u64,
     /// Hours a file stays in `outbox/`, to be copied again if the reader misses
     /// it. Default 72.
@@ -163,7 +164,7 @@ pub struct SignedFilesListenConfig {
     pub sites: BTreeMap<String, PathBuf>,
     /// Milliseconds between looks at the folder. Default 1000.
     pub scan_interval_ms: u64,
-    /// How long after a site signed for a file it is missing, in ms.
+    /// How long after this side first hears of a file it is missing, in ms.
     /// Default 3600000.
     pub settle_ms: u64,
     /// How old a site's newest list can be before the site is reported quiet, in

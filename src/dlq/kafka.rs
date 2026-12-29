@@ -9,8 +9,8 @@
 //! Kafka backend variant for the DLQ enum.
 //!
 //! Routes failed messages to Kafka topics using scalo's [`KafkaProducer`].
-//! The producer uses the `LowLatency` profile -- DLQ volume is low and we
-//! want failures visible quickly.
+//! The producer uses the `LowLatency` profile, since DLQ volume is low and a
+//! failure should show quickly.
 //!
 //! ## Topic Routing
 //!
@@ -269,7 +269,7 @@ impl KafkaDlqInner {
     /// queue. The producer's background delivery thread does the network
     /// I/O -- `send()` is sync-shaped and returns immediately.
     ///
-    /// On `Err` the entries before the one that failed are already queued;
+    /// On `Err` the entries before the one that failed are already queued, and
     /// `queued_before_failure` says how many.
     ///
     /// Takes the delivery failures reported since the last write first, so
@@ -293,7 +293,7 @@ impl KafkaDlqInner {
     /// takes is no loss.
     pub(crate) fn send_copies(&self, entries: &[DlqEntry]) {
         for entry in entries {
-            // `enqueue` logs and counts the failure.
+            // `enqueue` logs the failure.
             let _ = self.enqueue(entry, KafkaProducer::send_copy);
         }
     }

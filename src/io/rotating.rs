@@ -334,7 +334,7 @@ pub(crate) fn sync_to_root(
     Ok(())
 }
 
-/// Syncs `file`, which is at `path`.
+/// Syncs `file`. A power-cut test goes by its `path`.
 pub(crate) fn sync_file(file: &File, path: &Path) -> io::Result<()> {
     file.sync_all()?;
     #[cfg(all(test, unix))]

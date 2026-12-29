@@ -9,7 +9,7 @@
 //! A relay process stores records with [`StoreForward`] and writes them to signed
 //! files. A copier takes the files to a folder and loses, repeats, delays, cuts
 //! short and changes some. A reader process reads the folder. Both are killed with
-//! SIGKILL again and again.
+//! SIGKILL many times.
 //!
 //! The reader must name every file that is gone and no other. Once those are
 //! copied again, every record the relay answered for must have come, and none

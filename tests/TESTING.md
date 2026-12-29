@@ -16,7 +16,7 @@ The test profile in `Cargo.toml` sets `debug = "line-tables-only"`: panic backtr
 Core holds:
 
 - the unit tests in `src/`, the smoke test and the integration tests that need no server
-- `transport_pairs`: the gRPC, HTTP, OTLP, file, syslog, UDP and Kafka senders, each against its own receiver and both built from config, Kafka on the shared broker
+- `transport_pairs`: the gRPC, HTTP, OTLP, file, syslog, UDP, signed-files (Unix) and Kafka senders, each against its own receiver and both built from config, Kafka on the shared broker
 - `secrets_vault_resolve`: a `vault:` spec resolving a real secret, a missing path and a refused token, on the shared OpenBao
 
 The last two share one Kafka and one OpenBao container per run. `kafka_tls_floor` is in core too and starts a TLS broker of its own.

@@ -628,6 +628,8 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(any(unix, windows)))]
     let _ = path;
+    #[cfg(all(test, unix))]
+    crate::io::power::synced(path);
     Ok(())
 }
 
@@ -1581,6 +1583,8 @@ mod tests {
     #[test]
     fn a_sync_covers_what_was_written_since_the_last() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        crate::io::power::watch(dir.path());
         let path = dir.path().join("queue");
         let (mut sender, _receiver) = open_queue(&path, CorruptionPolicy::Fail, options()).unwrap();
         for _ in 0..3 {
@@ -1593,6 +1597,13 @@ mod tests {
         assert_eq!(found, [0, 1, 2]);
         let first = sync_segments(&path, None, open(&sender)).unwrap();
         assert_eq!(first, 2, "the open segment");
+        #[cfg(unix)]
+        {
+            // The queue's directory is new, so the one above it is synced as well.
+            let left = dir.path().join("left");
+            crate::io::power::cut(&left);
+            assert!(left.join("queue").join("2.q").exists());
+        }
         std::fs::remove_file(path.join("1.q")).unwrap();
         let again = sync_segments(&path, Some(1), open(&sender)).unwrap();
         assert_eq!(again, 2);

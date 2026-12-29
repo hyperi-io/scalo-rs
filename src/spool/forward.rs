@@ -813,6 +813,8 @@ impl<S: Sender + 'static> Task<S> {
             let before = records.len();
             if let Err(e) = decode(&entry, &mut records) {
                 records.truncate(before);
+                // It and those behind it were counted as loaded.
+                self.gathering.restart();
                 // Those before it go first, then it's at the front.
                 if self.loaded.entries.is_empty() {
                     tracing::error!(error = %e, "a store and forward entry isn't records");

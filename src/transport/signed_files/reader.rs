@@ -59,7 +59,8 @@ pub enum SignedFileState {
     Damaged,
     /// The site signed it, and it isn't in a format this version reads.
     Invalid,
-    /// Its records were released as failed, and it is to be read again.
+    /// Its records were released as failed, or this side's copy of it couldn't be
+    /// read. It is to be read again.
     Failed,
     /// Its records are out and not all released.
     InHand,
@@ -177,15 +178,15 @@ impl Turn {
         self.after.is_empty()
     }
 
-    /// Those after the mark and those before it by turns, so neither waits for all
-    /// of the other.
+    /// Those before the mark and those after it by turns, so neither waits for all
+    /// of the other. One before goes first, or it would never get a single place.
     fn into_files(self) -> impl Iterator<Item = (bool, u64)> {
-        let (mut after, mut before) = (self.after.into_iter(), self.before.into_iter());
-        let by_turns = std::iter::from_fn(move || match (after.next(), before.next()) {
+        let (mut before, mut after) = (self.before.into_iter(), self.after.into_iter());
+        let by_turns = std::iter::from_fn(move || match (before.next(), after.next()) {
             (None, None) => None,
             two => Some(two),
         });
-        by_turns.flat_map(|(after, before)| after.into_iter().chain(before))
+        by_turns.flat_map(|(before, after)| before.into_iter().chain(after))
     }
 }
 
@@ -219,8 +220,9 @@ pub(super) struct Reader {
     queue: VecDeque<Name>,
     /// The last name tried of a start nobody has signed for, so each gets a turn.
     tried: Option<(String, Uuid, u64, bool)>,
-    /// The sites with no list of late, and since when one was looked for.
+    /// The sites with no list of late.
     quiet: BTreeSet<String>,
+    /// Since when a site's first list has been looked for.
     opened_ms: i64,
     /// When finished files are compared again.
     compare_again: Instant,
@@ -303,7 +305,7 @@ impl Reader {
             };
             if start.wants(folder, &name, now) {
                 let [new, done] = found.entry(origin).or_default();
-                if start.is_as_finished(&name) {
+                if start.is_finished(&name) {
                     done.add(file, start.seen);
                 } else {
                     new.add(file, start.failed);
@@ -395,6 +397,8 @@ impl Reader {
         if !is_compared && !self.has_place(&name.site) {
             return Ok(None);
         }
+        // From before the read, so a file replaced meanwhile is read as well.
+        let stamp = stamp(&self.settings.folder, name);
         let manifest = Manifest::open(name, &self.envelope(name)?, &self.keys).map_err(flawed)?;
         let number = manifest.number;
         if number > HIGHEST {
@@ -412,12 +416,10 @@ impl Reader {
         }
         match standing {
             Standing::Finished => {
-                let stamp = stamp(&self.settings.folder, name);
-                let start = self.start(origin)?;
+                start.ledger.forget_others(number)?;
                 start.compared.insert(number, stamp);
                 start.seen = start.seen.max(Some((true, number)));
                 start.trouble.remove(&(true, number));
-                start.ledger.forget_others(number);
                 return Ok(None);
             }
             _ if !has_place => return Ok(None),
@@ -533,7 +535,7 @@ impl Reader {
         if let Some(start) = self.starts.get_mut(origin) {
             start.in_hand.remove(number);
         }
-        let why = "its records were released as failed";
+        let why = "its records were released as failed, or its copy here couldn't be read";
         self.note_trouble(&name, origin, SignedFileState::Failed, why);
     }
 
@@ -752,11 +754,9 @@ impl Start {
                 .is_none_or(|trouble| now >= trouble.due || trouble.stamp != stamp(folder, name))
     }
 
-    /// Whether the file `name` is finished, and not known to have changed since.
-    fn is_as_finished(&self, name: &Name) -> bool {
-        name.part == Part::Manifest
-            && self.ledger.finished().contains(name.number)
-            && !self.compared.contains_key(&name.number)
+    /// Whether the number of the file `name` is finished.
+    fn is_finished(&self, name: &Name) -> bool {
+        name.part == Part::Manifest && self.ledger.finished().contains(name.number)
     }
 
     /// Whether `manifest` names the file read before it, or that one isn't read.
@@ -780,11 +780,7 @@ impl Start {
             due: Instant::now() + AGAIN.delay(tries),
             stamp,
         };
-        if file.0 && self.ledger.finished().contains(file.1) {
-            self.seen = self.seen.max(Some(file));
-        } else {
-            self.failed = self.failed.max(Some(file));
-        }
+        self.failed = self.failed.max(Some(file));
         self.trouble.insert(file, trouble);
         if self.trouble.len() > MOST_TROUBLED {
             self.trouble.pop_last();

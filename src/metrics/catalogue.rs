@@ -229,7 +229,7 @@ fn describe_signed_files(registry: &MetricRegistry) {
             ),
             Series::gauge(
                 "signed_files_missing",
-                "Files a site signed for that haven't been read",
+                "Files a site signed for that haven't been read within settle_ms, less those closed",
             )
             .labels(&["site"]),
             Series::gauge(
