@@ -82,7 +82,16 @@ One writer thread writes every line to stderr. A logging thread formats and mask
 
 The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_bytes` (8 MiB). With a fifth of it or less free, TRACE, DEBUG and INFO lines are dropped. WARN and ERROR wait up to 10 ms for room, then drop. A `security` event or one with an `audit` field is always queued. Drops are counted in `log_lines_dropped_total{level}` with `metrics` on, and failed writes in `log_write_errors_total`. The writer thread writes a WARN line with the drops per level at most every 10 seconds, straight to stderr so a full queue can't drop it.
 
-At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. Before a panic message, on every platform, it waits the same 2 seconds. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+
+## Panics
+
+From `setup` on, a panic is one ERROR line in the log's own format with the target `panic`. It has the message, masked as any line is, the thread, the file and the line, and a backtrace when `RUST_BACKTRACE` asks for one. Rust's plain text doesn't show beside it, so a pipeline that reads JSON gets every panic and no secret from one.
+
+- The line goes to the queue directly, so `RUST_LOG`, the throttle and the extra layers don't see it.
+- A panic that a task or thread ends on waits for nothing. One that ends the process first waits up to 2 seconds for the queue: any with `panic = "abort"`, one that can't unwind, and one of the main thread on Windows. Rust adds one plain line when it aborts on a panic that can't unwind.
+- A panic while a log line is masked or queued is one plain line on stderr that says where.
+- It takes the place of the panic hook set before it, which no longer runs. Set a hook of your own after `setup` and call the one `std::panic::take_hook` returns.
 
 ## Long lines
 
@@ -198,7 +207,7 @@ The table lists the public items of the logger module, with the detail behind th
 
 - `setup_with_layers` takes extra `Box<dyn Layer<Registry> + Send + Sync>` layers, each seeing every level.
 - `LoggerOptions` holds `level`, `format`, `add_source`, `enable_masking`, `sensitive_fields`, `span_events`, `throttle`, `service_name` and `service_version`.
-- `logger::flush()` runs by itself before a panic message and, on Unix, at exit.
+- `logger::flush()` runs by itself at exit on Unix and after a panic that ends the process.
 - `logger::level_handle() -> Option<LevelHandle>` gives `set(level)` and `current()` on the running level of the printed output and the span export.
 - `LoggerSettings` holds `level`, `format`, `color`, `hash_redaction`, `scrub`, `buffer`, `queue_max_lines`, `queue_max_bytes` and `max_line_bytes` under the `logger` config key, read by `LoggerSettings::from_cascade()`.
 - `ThrottleConfig` holds `enabled`, `burst`, `rate`, `max_signatures` and `excluded_fields`.

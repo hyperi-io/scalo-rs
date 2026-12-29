@@ -976,6 +976,7 @@ mod tests {
         // (process gauge, unit). Open descriptors are read on Linux, handles on Windows.
         let process_units = [
             ("process_cpu_seconds_total", "s"),
+            ("process_max_fds", "{count}"),
             ("process_open_fds", "{count}"),
             ("process_open_handles", "{count}"),
             ("process_resident_memory_bytes", "By"),

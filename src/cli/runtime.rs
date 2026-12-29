@@ -140,6 +140,7 @@ impl ServiceRuntime {
         #[cfg(feature = "version-check")] version_check_defaults: crate::VersionCheckConfig,
     ) -> Result<Self, CliError> {
         let ctx = runtime_context();
+        super::OpenFilesConfig::from_cascade()?.apply();
 
         // --- Metrics ---
         // Namespace is DECOUPLED from app_name: sourced from the `metrics`

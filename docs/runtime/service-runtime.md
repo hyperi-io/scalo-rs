@@ -80,6 +80,7 @@ For the default `run` subcommand, `run_app`:
    JSON output. It comes after the config because the OTLP span exporter
    reads its settings from the cascade. Then call `app.on_config_loaded`.
 4. Build `ServiceRuntime`:
+   - Raise the [open-file limit](open-files.md).
    - Construct `MetricsManager` under `metrics.namespace`, describe the
      scalo runtime set (`ServiceMetrics`, app info, worker pool and batch
      engine metrics when compiled in) -- the same set the manifest lists.
@@ -88,7 +89,7 @@ For the default `run` subcommand, `run_app`:
    - Construct the self-regulation governor from the same guard if
      `governor` is on and not opted out. Built before the worker pool,
      batch engine, and transports so its pressure and byte budget can
-     thread into all of them.
+     reach them.
    - Construct `ScalingPressure` from cascade if `scaling` is on,
      wire it into the metrics manager.
    - Construct `AdaptiveWorkerPool` from cascade if `worker-pool`

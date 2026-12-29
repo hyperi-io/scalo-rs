@@ -32,6 +32,7 @@ use tracing::Metadata;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::line_cap::{self, TRUNCATED_JSON, cut_at, object_span};
+use super::queue::{QueueWriter, QueuedLine, Writing};
 use super::{LoggerError, ScrubAllowMarker, ScrubSettings};
 use crate::spare::{self, Spare};
 
@@ -298,6 +299,7 @@ where
 }
 
 /// Makes a [`MaskingWriter`] around the writer `inner` makes for each event.
+#[derive(Clone)]
 pub(crate) struct MakeMaskingWriter<M> {
     inner: M,
     scrubber: Option<Arc<Scrubber>>,
@@ -324,6 +326,13 @@ impl<M> MakeMaskingWriter<M> {
             service_version: self.service_version.clone(),
             max_line_bytes: self.max_line_bytes,
         }
+    }
+}
+
+impl MakeMaskingWriter<QueueWriter> {
+    /// A masked writer for one ERROR line.
+    pub(super) fn make_error(&self) -> MaskingWriter<QueuedLine<'static>> {
+        self.wrap(self.inner.make_error())
     }
 }
 
@@ -394,6 +403,7 @@ impl<W: io::Write> MaskingWriter<W> {
         if self.line.is_empty() {
             return Ok(());
         }
+        let _writing = Writing::start();
         let max = self.max_line_bytes;
         let mut cut = None;
         if self.is_json {

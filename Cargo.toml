@@ -53,7 +53,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 # Feature tree and costs: docs/feature-flags.md.
 default = ["config", "logger"]
 
-health = []
+health = ["tracing"]
 shutdown = ["tokio", "tokio-util", "tracing"]
 runtime = ["dirs"]
 config = ["figment", "dep:strsim", "dotenvy", "yaml", "serde_json", "dirs", "tracing", "dep:windows-registry", "dep:plist"]
@@ -116,7 +116,7 @@ grippo-scrub-json = ["grippo/scrub-json"]
 
 # Tiers, and why `metrics` pulls the OTLP exporters: docs/core-pillars/metrics.md#feature-tiers.
 metrics-core = ["dep:metrics", "tracing"]
-metrics-process = ["metrics-core", "sysinfo", "dep:windows"]
+metrics-process = ["metrics-core", "sysinfo", "dep:windows", "dep:rustix"]
 metrics = ["metrics-process", "concurrency", "metrics-exporter-prometheus", "dep:crossbeam-epoch", "tokio", "serde_json", "otel-metrics", "otel-tracing", "grippo/metrics"]
 
 # `metrics` enables `otel-metrics`, never the reverse: the other direction is a cargo feature cycle.
@@ -175,7 +175,7 @@ worker-msgpack = ["worker", "rmpv"]
 
 # `cli-service` pulls no transport and no worker pool, and `health` so /readyz reads the registry: docs/feature-flags.md#cli
 cli = ["clap", "tracing"]
-cli-service = ["cli", "health", "metrics", "memory", "scaling", "shutdown", "governor", "lifecycle"]
+cli-service = ["cli", "health", "metrics", "memory", "scaling", "shutdown", "governor", "lifecycle", "dep:rustix"]
 
 # Folded into cli-service: docs/core-pillars/lifecycle.md
 lifecycle = ["config", "tokio", "tracing"]
@@ -479,7 +479,7 @@ plist = { version = ">=1.11.0, <2", default-features = false, optional = true }
 # `client-proxy-system` takes, so a consumer's macOS build compiles one copy.
 system-configuration = { version = ">=0.8.0, <0.9", optional = true }
 
-# The process's user, which owns an operator's OpenSSL config for the Kafka TLS floor.
+# The process's open-file limit, and its user, which owns an operator's OpenSSL config for the Kafka TLS floor.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = ">=1.1.6, <2", features = ["process"], optional = true }
 # The test-support staging directory, in the unix-only shared_service module,

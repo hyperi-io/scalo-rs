@@ -23,7 +23,7 @@
 //!   feature, which `cli-service` pulls: no registered component may be
 //!   `Unhealthy`.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 use super::ReadinessFn;
@@ -79,6 +79,8 @@ impl ReadyAnswer {
 pub(crate) struct Readiness {
     check: RwLock<Option<ReadinessFn>>,
     phase: AtomicU8,
+    /// Whether the app's check failed when it was last read.
+    check_failed: AtomicBool,
 }
 
 impl Readiness {
@@ -102,20 +104,34 @@ impl Readiness {
         ServicePhase::from_code(self.phase.load(Ordering::Acquire))
     }
 
+    /// What the app's check says, logged when it changes.
+    fn app_ready(&self) -> bool {
+        let check = self
+            .check
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let is_ready = check.is_none_or(|check| check());
+        let had_failed = self.check_failed.swap(!is_ready, Ordering::Relaxed);
+        match (had_failed, is_ready) {
+            (false, false) => tracing::warn!("not ready: the app's readiness check fails"),
+            (true, true) => tracing::info!("the app's readiness check passes again"),
+            _ => {}
+        }
+        is_ready
+    }
+
     /// What `/readyz` answers right now.
     #[must_use]
     pub(crate) fn answer(&self) -> ReadyAnswer {
         let app_ready = match self.phase() {
             ServicePhase::Starting => return ReadyAnswer::Starting,
             ServicePhase::Idle => true,
-            ServicePhase::Running => self
-                .check
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-                .is_none_or(|check| check()),
+            ServicePhase::Running => self.app_ready(),
         };
-        if app_ready && registry_ready() {
+        // Both are read, so each that fails is named in the log.
+        let registry_ready = registry_ready();
+        if app_ready && registry_ready {
             ReadyAnswer::Ready
         } else {
             ReadyAnswer::NotReady

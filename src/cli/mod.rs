@@ -68,6 +68,8 @@ mod app;
 #[cfg(feature = "bench-memory")]
 mod bench;
 #[cfg(feature = "cli-service")]
+mod open_files;
+#[cfg(feature = "cli-service")]
 mod runtime;
 #[cfg(feature = "cli-service")]
 mod scaling_feed;
@@ -83,6 +85,8 @@ pub use version::VersionInfo;
 pub use app::{ServiceApp, run_app};
 #[cfg(feature = "bench-memory")]
 pub use bench::BenchPipeline;
+#[cfg(feature = "cli-service")]
+pub use open_files::OpenFilesConfig;
 #[cfg(feature = "cli-service")]
 pub use runtime::ServiceRuntime;
 
